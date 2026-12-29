@@ -2491,7 +2491,7 @@ layer	kind	symbol	id	consumer
 233	type	upload.fileCdnRedirect	f18cda44	binding only
 233	rpc	upload.getCdnFile	395f69da	binding only
 233	rpc	upload.getCdnFileHashes	91dc3f31	binding only
-233	rpc	upload.getFile	be5335be	binding only
+233	rpc	upload.getFile	be5335be	documents.rs
 233	rpc	upload.getFileHashes	9156982a	binding only
 233	rpc	upload.getWebFile	24e6818d	binding only
 233	rpc	upload.reuploadCdnFile	9b2754a8	binding only
@@ -2514,7 +2514,7 @@ layer	kind	symbol	id	consumer
 233	type	userStatusRecently	7b197dc8	binding only
 233	type	userWallet	454d2737	binding only
 233	type	username	b4073647	binding only
-233	rpc	users.getFullUser	b60f5918	binding only
+233	rpc	users.getFullUser	b60f5918	documents.rs
 233	rpc	users.getRequirementsToContact	d89a83a3	binding only
 233	rpc	users.getSavedMusic	788d7fe3	binding only
 233	rpc	users.getSavedMusicByID	7573a4e9	binding only

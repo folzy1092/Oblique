@@ -437,6 +437,15 @@ impl<'a> Connected<'a> {
                 )
                 .await?,
             },
+            Command::Download {
+                ref document,
+                ref ticket,
+            } => {
+                self.targets
+                    .documents
+                    .download(&self.wire, document, ticket)
+                    .await?
+            }
             Command::Send {
                 peer,
                 ref mut text,
@@ -579,13 +588,20 @@ impl<'a> Connected<'a> {
                 _ => continue,
             };
             self.targets.observe(&raw, owner)?;
-            if editing && !matches!(&raw, e::Message::Message(m) if chats::visible(m)) {
+            let document = self
+                .targets
+                .documents
+                .get(&raw, self.wire.session.home_dc_id()?);
+            if editing
+                && document.is_none()
+                && !matches!(&raw, e::Message::Message(m) if chats::visible(m))
+            {
                 // Revoke a previously visible projection without retaining
                 // restricted content or sending a deletion to Telegram.
                 let (peer, id) = chats::row_key(&raw);
                 self.deleted(peer.map(chats::peer_id).transpose()?, vec![id])
                     .await?;
-            } else if let Some(message) = chats::project(raw)? {
+            } else if let Some(message) = chats::project(raw, document)? {
                 self.account.emit(Event::Message(message)).await?;
             }
         }

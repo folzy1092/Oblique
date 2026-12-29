@@ -167,11 +167,14 @@ pub(crate) fn visible(message: &t::Message) -> bool {
     }
 }
 
-pub(crate) fn project(raw: e::Message) -> Result<Option<Message>, Failure> {
+pub(crate) fn project(
+    raw: e::Message,
+    document: Option<crate::Document>,
+) -> Result<Option<Message>, Failure> {
     let e::Message::Message(message) = raw else {
         return Ok(None);
     };
-    if !visible(&message) {
+    if document.is_none() && !visible(&message) {
         return Ok(None);
     }
     if message.id <= 0 || message.date < 0 {
@@ -181,6 +184,7 @@ pub(crate) fn project(raw: e::Message) -> Result<Option<Message>, Failure> {
         peer: peer_id(&message.peer_id)?,
         id: MessageId(message.id),
         text: message.message,
+        document,
         outgoing: message.out,
         date: message.date,
         edited: message.edit_date.is_some() && !message.edit_hide,
@@ -356,7 +360,8 @@ pub(crate) async fn history(
             return Err(Failure::Protocol);
         }
         targets.observe(&raw, owner)?;
-        if let Some(message) = project(raw)? {
+        let document = targets.documents.get(&raw, wire.session.home_dc_id()?);
+        if let Some(message) = project(raw, document)? {
             result.push(message);
         }
     }

@@ -303,6 +303,9 @@ impl App {
         ctx.request_repaint();
     }
     fn defer(&mut self, action: AfterSave) {
+        // Revoke an unfinished document transfer as soon as the user
+        // requests a lock, account change or exit, before the save barrier.
+        self.model.save_document = None;
         if self.job.is_some()
             || self.pending.is_some()
             || self.save_error

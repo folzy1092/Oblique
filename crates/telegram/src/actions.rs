@@ -21,6 +21,7 @@ type Key = (PeerId, MessageId);
 const WINDOW: usize = 2048;
 #[derive(Default)]
 pub(crate) struct Targets {
+    pub(crate) documents: crate::documents::Selections,
     current: HashMap<Key, u64>,
     previous: HashMap<Key, u64>,
     hasher: RandomState,
@@ -69,6 +70,7 @@ impl Targets {
     }
 
     pub(crate) fn deleted(&mut self, peer: Option<PeerId>, ids: &[i32]) {
+        self.documents.deleted(peer, ids);
         if let Some(peer) = peer {
             for &id in ids {
                 self.forget((peer, MessageId(id)));
@@ -92,6 +94,7 @@ impl Targets {
     }
 
     pub(crate) fn observe(&mut self, raw: &e::Message, owner: i64) -> Result<(), Failure> {
+        self.documents.observe(raw, owner);
         if let e::Message::Message(m) = raw {
             let key = (peer_id(&m.peer_id)?, MessageId(m.id));
             if own_plain(m, owner) {
@@ -212,7 +215,7 @@ impl Targets {
         }
         let raw = confirmed.ok_or(Failure::Unconfirmed)?;
         self.observe(&raw, owner)?;
-        project(raw)?.ok_or(Failure::Unconfirmed)
+        project(raw, None)?.ok_or(Failure::Unconfirmed)
     }
 
     pub(crate) async fn delete_for_me(

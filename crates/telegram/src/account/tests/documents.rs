@@ -1,0 +1,290 @@
+//! All bytes and peers are local. Any unexpected request fails the test.
+use super::*;
+use crate::Document;
+
+const USER: u32 = f::users::GetFullUser::CONSTRUCTOR_ID;
+const ROW: u32 = f::messages::GetMessages::CONSTRUCTOR_ID;
+const FILE: u32 = f::upload::GetFile::CONSTRUCTOR_ID;
+const HISTORY: u32 = f::messages::GetHistory::CONSTRUCTOR_ID;
+
+fn message(dc: i32, reference: u8) -> t::Message {
+    let mut row = text(11);
+    row.message.clear();
+    let file = t::Document {
+        id: 42,
+        access_hash: 81,
+        file_reference: vec![reference],
+        date: 120,
+        mime_type: "text/plain".to_owned(),
+        size: 5,
+        thumbs: None,
+        video_thumbs: None,
+        dc_id: dc,
+        attributes: vec![
+            t::DocumentAttributeFilename {
+                file_name: "note.txt".into(),
+            }
+            .into(),
+        ],
+    };
+    let mut media = t::MessageMediaDocument::from_bytes(&[0; 4]).unwrap();
+    media.document = Some(file.into());
+    row.media = Some(media.into());
+    row
+}
+
+fn rows(row: Option<t::Message>) -> Vec<u8> {
+    e::messages::Messages::Messages(t::messages::Messages {
+        messages: row.into_iter().map(Into::into).collect(),
+        chats: vec![],
+        topics: vec![],
+        users: vec![],
+    })
+    .to_bytes()
+}
+
+fn full(protected: bool) -> Vec<u8> {
+    let mut bare = vec![0; 8];
+    bare.extend_from_slice(&6i64.to_le_bytes());
+    bare.extend_from_slice(&t::PeerSettings::CONSTRUCTOR_ID.to_le_bytes());
+    bare.extend_from_slice(&[0; 4]);
+    bare.extend_from_slice(&t::PeerNotifySettings::CONSTRUCTOR_ID.to_le_bytes());
+    bare.extend_from_slice(&[0; 8]);
+    let mut info = t::UserFull::from_bytes(&bare).unwrap();
+    info.noforwards_peer_enabled = protected;
+    e::users::UserFull::Full(t::users::UserFull {
+        full_user: info.into(),
+        chats: vec![],
+        users: vec![user(6, false)],
+    })
+    .to_bytes()
+}
+
+fn bytes(data: &[u8]) -> Vec<u8> {
+    e::upload::File::File(t::upload::File {
+        r#type: e::storage::FileType::FileUnknown,
+        mtime: 123,
+        bytes: data.to_vec(),
+    })
+    .to_bytes()
+}
+fn dc() -> i32 {
+    grammers_session::SessionData::default().home_dc
+}
+fn obtain(c: &mut Connected<'_>) -> Document {
+    let raw = message(dc(), 1).into();
+    c.targets.observe(&raw, 5).unwrap();
+    c.targets.documents.get(&raw, dc()).unwrap()
+}
+fn request(doc: &Document, ticket: &Arc<()>) -> Command {
+    Command::Download {
+        document: doc.clone(),
+        ticket: Arc::downgrade(ticket),
+    }
+}
+
+#[tokio::test]
+async fn selected_captionless_file_uses_refreshed_reference_and_exact_user_scope() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let initial = rows(Some(message(dc(), 1)));
+    let fresh = rows(Some(message(dc(), 2)));
+    let script = scripted(vec![
+        (HISTORY, Ok(initial)),
+        (USER, Ok(full(false))),
+        (ROW, Ok(fresh.clone())),
+        (FILE, Ok(bytes(b"hello"))),
+        (USER, Ok(full(false))),
+        (ROW, Ok(fresh)),
+    ]);
+    let rpc: Script = Box::new(move |raw| {
+        match u32::from_le_bytes(raw[..4].try_into().unwrap()) {
+            USER => {
+                let get = f::users::GetFullUser::from_boxed_bytes(&raw).unwrap();
+                assert!(matches!(get.id,e::InputUser::User(u) if u.user_id==6));
+            }
+            ROW => {
+                let get = f::messages::GetMessages::from_boxed_bytes(&raw).unwrap();
+                assert!(matches!(get.id.as_slice(), [e::InputMessage::Id(i)] if i.id == 11));
+            }
+            FILE => {
+                let get = f::upload::GetFile::from_boxed_bytes(&raw).unwrap();
+                assert!(
+                    !get.cdn_supported
+                        && !get.precise
+                        && get.offset == 0
+                        && get.limit == 256 * 1024
+                );
+                assert!(
+                    matches!(get.location, e::InputFileLocation::InputDocumentFileLocation(l)
+                    if l.id==42 && l.access_hash==81 && l.file_reference==[2] && l.thumb_size.is_empty())
+                );
+            }
+            HISTORY => (),
+            _ => panic!("unexpected call"),
+        }
+        script(raw)
+    });
+    let mut c = authorized_fixture(&a, rpc).await;
+    c.command(Command::History {
+        peer: PeerId(6),
+        before: None,
+    })
+    .await
+    .unwrap();
+    let Event::History { messages, .. } = events.try_recv().unwrap() else {
+        panic!()
+    };
+    let doc = messages[0].document.as_ref().unwrap();
+    assert_eq!((doc.name(), doc.size()), ("note.txt", 5));
+    assert!(messages[0].text.is_empty());
+    let consent = Arc::new(());
+    c.command(request(doc, &consent)).await.unwrap();
+    assert!(
+        matches!(events.try_recv(),Ok(Event::Downloaded {document,bytes,ticket})
+        if &document==doc && bytes.as_slice()==b"hello" && ticket.ptr_eq(&Arc::downgrade(&consent)))
+    );
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn revoked_deleted_stale_and_foreign_selections_never_issue_requests() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let doc = obtain(&mut c);
+    let consent = Arc::new(());
+    assert!(doc == obtain(&mut c));
+    let cancelled = request(&doc, &Arc::new(()));
+    assert_eq!(c.command(cancelled).await, Err(Failure::Stale));
+    c.targets.deleted(None, &[11]);
+    assert_eq!(
+        c.command(request(&doc, &consent)).await,
+        Err(Failure::Changed)
+    );
+    let new_doc = obtain(&mut c);
+    assert_eq!(
+        c.command(request(&doc, &consent)).await,
+        Err(Failure::Changed)
+    );
+    c.transition(Auth::Login).await.unwrap();
+    assert_eq!(
+        c.command(request(&new_doc, &consent)).await,
+        Err(Failure::State)
+    );
+    c.transition(Auth::Authorized).await.unwrap();
+    assert_eq!(
+        c.command(request(&new_doc, &consent)).await,
+        Err(Failure::Changed)
+    );
+}
+
+#[tokio::test]
+async fn restricted_messages_and_unsupported_media_have_no_export_action() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    for kind in 0..18 {
+        let mut row = message(dc(), 1);
+        let Some(e::MessageMedia::Document(media)) = &mut row.media else {
+            panic!()
+        };
+        let Some(e::Document::Document(file)) = &mut media.document else {
+            panic!()
+        };
+        match kind {
+            0 => row.noforwards = true,
+            1 => row.ttl_period = Some(0),
+            2 => row.paid_message_stars = Some(2),
+            3 => row.fwd_from = Some(t::MessageFwdHeader::from_bytes(&[0; 8]).unwrap().into()),
+            4 => row.saved_peer_id = Some(peer()),
+            5 => row.restriction_reason = Some(vec![]),
+            6 => media.spoiler = true,
+            7 => media.nopremium = true,
+            8 => media.ttl_seconds = Some(5),
+            9 => media.voice = true,
+            10 => file.size = 256 * 1024 + 1,
+            11 => file.size = -1,
+            12 => file.file_reference.clear(),
+            13 => file.dc_id += 1,
+            14 => file.mime_type = "application/octet-stream".into(),
+            15 => {
+                file.attributes = vec![
+                    t::DocumentAttributeFilename {
+                        file_name: "../file.txt".into(),
+                    }
+                    .into(),
+                ]
+            }
+            16 => row.peer_id = t::PeerChannel { channel_id: 23 }.into(),
+            _ => row.via_bot_id = Some(4),
+        }
+        let raw = row.into();
+        c.targets.observe(&raw, 5).unwrap();
+        assert!(
+            c.targets.documents.get(&raw, dc()).is_none(),
+            "variant {kind}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn changed_permissions_bad_lengths_unknown_flags_and_cdn_never_release_bytes() {
+    let consent = Arc::new(());
+    for kind in 0..12 {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let row = rows(Some(message(dc(), 2)));
+        let mut script = vec![
+            (USER, Ok(full(false))),
+            (ROW, Ok(row.clone())),
+            (FILE, Ok(bytes(b"hello"))),
+            (USER, Ok(full(false))),
+            (ROW, Ok(row.clone())),
+        ];
+        let mut changed = message(dc(), 2);
+        match kind {
+            0 => script[0].1 = Ok(full(true)),
+            1 => script[3].1 = Ok(full(true)),
+            2 => script[4].1 = Ok(rows(None)),
+            3 => {
+                changed.noforwards = true;
+                script[4].1 = Ok(rows(Some(changed)));
+            }
+            4 => {
+                changed.id += 1;
+                script[1].1 = Ok(rows(Some(changed)));
+            }
+            5 => {
+                changed.peer_id = t::PeerUser { user_id: 7 }.into();
+                script[1].1 = Ok(rows(Some(changed)));
+            }
+            6 => script[2].1 = Ok(bytes(b"hell")),
+            7 => script[2].1 = Ok(bytes(b"hello!")),
+            8 => script[2].1 = Ok(bytes(&[0xff; 5])),
+            9 => script[2].1 = Err(RpcFailure::Other(Failure::Denied)),
+            10 => {
+                script[2].1 = Ok(e::upload::File::CdnRedirect(t::upload::FileCdnRedirect {
+                    dc_id: 1,
+                    file_token: vec![],
+                    encryption_key: vec![],
+                    encryption_iv: vec![],
+                    file_hashes: vec![],
+                })
+                .to_bytes())
+            }
+            _ => {
+                let mut unknown = row;
+                let pos = unknown
+                    .windows(4)
+                    .position(|w| w == t::MessageMediaDocument::CONSTRUCTOR_ID.to_le_bytes())
+                    .unwrap();
+                unknown[pos + 7] |= 128;
+                script[1].1 = Ok(unknown);
+            }
+        }
+        let mut c = authorized_fixture(&a, scripted(script)).await;
+        let doc = obtain(&mut c);
+        assert!(
+            c.command(request(&doc, &consent)).await.is_err(),
+            "variant {kind}"
+        );
+        assert!(events.try_recv().is_err());
+    }
+}

@@ -22,6 +22,7 @@ ROUTES = {
         messages.getDialogs messages.getHistory messages.search messages.setTyping
         messages.readHistory channels.readHistory messages.sendMessage
     """,
+    "documents.rs": "users.getFullUser upload.getFile",
     "actions.rs": """
         messages.getMessages channels.getMessages messages.editMessage messages.deleteMessages
         messages.toggleDialogPin folders.editPeerFolders

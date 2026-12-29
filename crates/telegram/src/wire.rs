@@ -157,6 +157,26 @@ impl Wire {
         &self,
         request: &R,
     ) -> Result<R::Return, RpcFailure> {
+        let body = self.raw(request).await?;
+        decode(&body).map_err(RpcFailure::Other)
+    }
+
+    // Generated TL readers discard unknown flag bits. On a content export
+    // boundary, demand a lossless round trip before trusting the decoded flags.
+    pub(crate) async fn checked<R: tl::RemoteCall>(&self, request: &R) -> Result<R::Return, Failure>
+    where
+        R::Return: tl::Serializable,
+    {
+        use tl::Serializable;
+        let body = self.raw(request).await?;
+        let decoded: R::Return = decode(&body)?;
+        if Zeroizing::new(decoded.to_bytes()) != body {
+            return Err(Failure::Unsupported);
+        }
+        Ok(decoded)
+    }
+
+    async fn raw<R: tl::RemoteCall>(&self, request: &R) -> Result<Zeroizing<Vec<u8>>, RpcFailure> {
         let body = match &self.endpoint {
             Endpoint::Live(live) => {
                 let dc = self
@@ -174,7 +194,7 @@ impl Wire {
             #[cfg(test)]
             Endpoint::Fixture(script) => script(request.to_bytes())?,
         };
-        decode(&Zeroizing::new(body)).map_err(RpcFailure::Other)
+        Ok(Zeroizing::new(body))
     }
 
     pub(crate) async fn migrate(&self, dc: i32) -> Result<(), Failure> {

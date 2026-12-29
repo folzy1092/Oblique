@@ -7,6 +7,8 @@ mod account;
 mod actions;
 mod auth;
 mod chats;
+mod documents;
+pub use documents::Document;
 mod outbox;
 mod session;
 mod wire;
@@ -118,6 +120,11 @@ pub enum Command {
         peer: PeerId,
         query: String,
     },
+    /// The native view holds the only strong ticket until cancellation or completion.
+    Download {
+        document: Document,
+        ticket: std::sync::Weak<()>,
+    },
     Send {
         peer: PeerId,
         text: String,
@@ -197,6 +204,11 @@ pub enum Event {
         messages: Vec<Message>,
     },
     Message(Message),
+    Downloaded {
+        document: Document,
+        ticket: std::sync::Weak<()>,
+        bytes: Zeroizing<Vec<u8>>,
+    },
     /// Evict deleted rows and rows made ineligible for display by an edit.
     /// A missing peer denotes account-global non-channel message IDs.
     Deleted {
@@ -257,6 +269,7 @@ pub struct Message {
     pub outgoing: bool,
     pub date: i32,
     pub edited: bool,
+    pub document: Option<Document>,
 }
 
 /// Closed set of errors. Raw RPC messages, OS errors and exception contents

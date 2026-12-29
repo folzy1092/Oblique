@@ -81,6 +81,7 @@ pub struct Model {
     #[cfg(feature = "lab")]
     pub offline_fixture: bool,
     pub change: Option<crate::actions::Change>,
+    pub save_document: Option<crate::attachment::Save>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
     pub dialogs: Vec<Dialog>,
@@ -112,6 +113,7 @@ impl Model {
             #[cfg(feature = "lab")]
             offline_fixture: false,
             change: None,
+            save_document: None,
             auth: Auth::Offline,
             qr: None,
             dialogs: vec![],
@@ -272,6 +274,7 @@ impl Model {
         self.fail_action(message);
     }
     fn fail_action(&mut self, message: impl Into<String>) {
+        self.save_document = None;
         self.error = true;
         self.notice = Some(message.into());
         self.send_requested.clear();
@@ -380,6 +383,11 @@ impl Model {
                     self.reorder();
                 }
             }
+            Event::Downloaded {
+                document,
+                ticket,
+                bytes,
+            } => crate::attachment::received(self, document, ticket, bytes),
             Event::Message(m) => {
                 if let Some(&index) = self.indices.get(&m.peer) {
                     self.dialogs[index].preview = m.text.clone();
@@ -469,6 +477,7 @@ impl Model {
                         && t.rows.binary_search_by_key(&id.0, |m| m.id.0).is_err()
                     {
                         t.upsert(Message {
+                            document: None,
                             peer,
                             id,
                             text: sent.text,
@@ -482,6 +491,7 @@ impl Model {
             Event::Aborted(id) => self.pending.retain(|p| p.id != id),
         }
         self.restore_view();
+        crate::attachment::revoke_if_stale(self);
     }
 }
 
@@ -571,6 +581,7 @@ pub mod fixture {
         ];
         let messages = (0..n)
             .map(|i| Message {
+                document: None,
                 peer,
                 id: MessageId(i as i32 + 1),
                 text: words[(i + peer.0 as usize) % words.len()].into(),

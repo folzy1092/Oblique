@@ -6,7 +6,9 @@
 //! destination. A separate opt-in feature exercises ordered **synthetic** slots.
 #![forbid(unsafe_code)]
 
+mod attachment;
 mod diagnostics;
+pub use attachment::export_text_attachment;
 mod export;
 #[cfg(feature = "fixtures")]
 mod fixtures;

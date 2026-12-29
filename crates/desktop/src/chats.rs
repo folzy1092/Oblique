@@ -581,6 +581,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
     }
     let mut last = None;
     let mut reply = None;
+    let mut save = None;
     let width = ui.available_width();
     let bubble_width = (width * 0.81).clamp(150., 670.);
     t.heights.prepare(bubble_width, t.rows.len());
@@ -639,8 +640,18 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                 .painter()
                 .layout_no_wrap(suffix, FontId::proportional(11.5), p.muted);
             let space = stamp.size().x + 39.;
+            let label = match &message.document {
+                Some(file) => format!(
+                    "{} · {} Б · Сохранить…{}{}",
+                    file.name(),
+                    file.size(),
+                    if message.text.is_empty() { "" } else { "\n" },
+                    message.text
+                ),
+                None => message.text.clone(),
+            };
             let galley = ui.painter().layout(
-                message.text.clone(),
+                label,
                 FontId::proportional(15.),
                 p.text,
                 (bubble_width - space).max(70.),
@@ -669,25 +680,49 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                 ui.scope_id().with(("message", peer, message.id)),
                 Sense::click(),
             );
-            response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &message.text));
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    if message.document.is_some() {
+                        egui::Role::Button
+                    } else {
+                        egui::Role::Label
+                    },
+                    true,
+                    galley.text(),
+                )
+            });
+            if let Some(file) = &message.document
+                && response.clicked()
+            {
+                save = Some(file.clone());
+            }
             response.context_menu(|ui| {
+                if let Some(file) = &message.document
+                    && ui.button("Сохранить текстовый файл…").clicked()
+                {
+                    save = Some(file.clone());
+                    ui.close();
+                }
                 if ui.button("Ответить").clicked() {
                     reply = Some(message.id);
                     ui.close();
                 }
-                if message.outgoing && ui.button("Изменить…").clicked() {
+                if message.outgoing
+                    && message.document.is_none()
+                    && ui.button("Изменить…").clicked()
+                {
                     m.change = crate::actions::Change::new(m.scope, message, false);
                     ui.close();
                 }
                 if message.outgoing
+                    && message.document.is_none()
                     && message.peer.0 > -1_000_000_000_000
                     && ui.button("Удалить у меня…").clicked()
                 {
                     m.change = crate::actions::Change::new(m.scope, message, true);
                     ui.close();
                 }
-                if ui.button("Копировать").clicked() {
+                if !message.text.is_empty() && ui.button("Копировать").clicked() {
                     ui.ctx().copy_text(message.text.clone());
                     ui.close();
                 }
@@ -717,6 +752,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
     {
         m.commands.push(Command::Read { peer, through: id });
         t.last_read = id.0;
+    }
+    if let Some(file) = save {
+        crate::attachment::choose(m, file);
     }
 }
 
@@ -970,6 +1008,7 @@ pub fn render(
     p: Palette,
     wallpaper: &mut oblique_wallpaper::Wallpaper,
 ) -> Option<Route> {
+    crate::attachment::status(ui, m);
     let mut style = ChatAppearance {
         palette: p,
         wallpaper,
