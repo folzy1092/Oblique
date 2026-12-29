@@ -109,3 +109,28 @@ startup sequence includes an extra settle interval. Exclude it from launch
 comparisons. This is a diagnostic of a single synthetic client with forced
 test teardown. It does not cover the full PERF-07 scenarios or prove a
 performance gain on Windows or Apple Silicon.
+
+## Completed 30-minute synthetic run
+
+29 December 2026 23:04–23:34 UTC, isolated copy from `69e91c8` with SHA-256
+`4859175a369428fc41990a774bba4a47e8bad101db986ac7ed98050019bf52df`.
+This was a development build on the virtual display with concurrent builds
+and software GL. The collector could not attest the build profile. Two
+short setup attempts failed on window sizing and search activation before
+successful preflight. The full run completed all 1,000 alternating chat
+switches and 100 search cycles in 1,800.05 seconds.
+
+|Resource or interaction|Observed on Oblique alone|
+|---|---|
+|RSS, mean / peak / last, KiB|143,044 / 143,176 / 142,984|
+|PSS, mean / peak / last, KiB|129,703 / 130,483 / 130,236|
+|CPU as a fraction of a single core|13.88%|
+|Process samples / maximum processes / threads / descriptors|101 / 1 / 15 / 10|
+|Click to observed heading p50 / p95 / p99, ms|212.15 / 700.33 / 1,008.55|
+|Click mean, ms and sample variance, ms²|277.36 and 43,640.03|
+
+The high tail includes the automation loop and screen readback. The first
+paint with content took 1,457 ms and the first observed response took
+2,705 ms with setup waits in the driver. Neither is a paired release
+measurement. GPU presentation, missed frames, physical device latency,
+an eight-hour soak and the MawGram run are all outstanding.
