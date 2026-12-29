@@ -4,18 +4,25 @@ Run from a trusted checkout. This inspection never launches downloaded code.
 It complements the native OS checks performed by the packaging workflow.
 """
 from argparse import ArgumentParser
+import gzip
 from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
 import plistlib
 import re
+import stat
 import struct
 import subprocess
 import tarfile
+import tomllib
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO = "https://github.com/folzy1092/Oblique"
+DOCUMENTS = ("README.md", "LEGAL", "LICENSE", "AUTHORS.md", "THIRD_PARTY_NOTICES.md",
+             "docs/LICENSE.MawGram")
+MAC = "Oblique.app/Contents/"
 
 
 def require(value, message):
@@ -39,7 +46,13 @@ def one(names, suffix):
 
 def structure(archive):
     entries = archive.infolist()
+    require(len(entries) <= 64, "Unexpected ZIP file count")
     require(len(entries) == len(set(archive.namelist())), "Duplicate ZIP entries")
+    for entry in entries:
+        kind = stat.S_IFMT(entry.external_attr >> 16)
+        require(entry.orig_filename == entry.filename and
+                kind in (0, stat.S_IFDIR if entry.is_dir() else stat.S_IFREG),
+                "Invalid ZIP entry or link")
     require(sum(e.file_size for e in entries) < 512 * 1024 * 1024, "ZIP too large")
     require(archive.testzip() is None, "ZIP CRC mismatch")
 
@@ -84,20 +97,106 @@ def pe(data):
 
 def source_archive(data, commit, legacy_crlf):
     prefix = "Oblique-" + commit + "/"
-    with tarfile.open(fileobj=BytesIO(data), mode="r:gz") as tar:
+    # Recreate the trusted tar stream first. Limit decompression to that size
+    # and never parse potentially hostile tar headers or extract to disk.
+    reference = git("-c", f"core.autocrlf={'true' if legacy_crlf else 'false'}",
+                    "-c", "core.eol=lf", "-c", "tar.umask=0002",
+                    "archive", "--format=tar", f"--prefix={prefix}", commit)
+    require(len(reference) < 256 * 1024**2, "Source too large")
+    with gzip.GzipFile(fileobj=BytesIO(data)) as archive:
+        require(archive.read(len(reference) + 1) == reference, "Source content mismatch")
+    with tarfile.open(fileobj=BytesIO(reference), mode="r:") as tar:
         members = [m for m in tar if not m.isdir()]
-        require(len(members) < 20000 and sum(m.size for m in members) < 256 * 1024**2,
-                "Source too large")
-        require(all(m.isfile() and m.name.startswith(prefix) for m in members),
-                "Unexpected source entry")
+        require(len(members) < 20000 and all(m.isfile() and m.name.startswith(prefix)
+                                            for m in members), "Unexpected source entry")
         names = [m.name[len(prefix):] for m in members]
         expected = git("ls-tree", "--name-only", "-rz", commit).decode().strip("\0").split("\0")
         require(sorted(names) == sorted(expected), "Git file list mismatch")
-        with tarfile.open(fileobj=BytesIO(git("archive", "--format=tar", commit))) as ref:
-            for member, name in zip(members, names):
-                body, original = tar.extractfile(member).read(), ref.extractfile(name).read()
-                require(body == original or (legacy_crlf and b"\0" not in original and
-                        body == original.replace(b"\n", b"\r\n")), "Source content mismatch")
+        return {name: tar.extractfile(prefix + name).read()
+                for name in (*DOCUMENTS, "Cargo.toml", "Cargo.lock")}
+
+
+def package_layout(app, mac):
+    root = MAC + "Resources/Notices/" if mac else "Oblique/"
+    names = {root + Path(name).name for name in DOCUMENTS}
+    names.update(root + name for name in ("BUILD.json", "SBOM.cdx.json", "DEPENDENCY_NOTICES.txt"))
+    if mac:
+        names.add("Oblique.app/")
+        names.update(MAC + name for name in (
+            "", "_CodeSignature/", "_CodeSignature/CodeResources", "Info.plist",
+            "MacOS/", "MacOS/oblique", "Resources/", "Resources/Oblique.icns", "Resources/Notices/"))
+    else:
+        names.add("Oblique/oblique.exe")
+    require(set(app.namelist()) == names, "Unexpected application package layout")
+    return root
+
+
+def check_sbom(data, notices, manifest, lock):
+    sbom = json.loads(data)
+    root = sbom["metadata"]["component"]
+    require(sbom["bomFormat"] == "CycloneDX" and sbom["specVersion"] == "1.6" and
+            root["type"] == "application" and root["name"] == "oblique" and
+            root["version"] == manifest["version"] and root["properties"] == [
+                {"name": "oblique:target", "value": manifest["target"]},
+                {"name": "oblique:source-commit", "value": manifest["source_commit"]}],
+            "SBOM identity mismatch")
+    locked = {(p["name"], p["version"]): p for p in tomllib.loads(lock.decode())["package"]}
+    records = set()
+    expected = []
+    for item in [root, *sbom["components"]]:
+        name, version = item["name"], item["version"]
+        ref = f"pkg:cargo/{name}@{version}"
+        require(item["bom-ref"] == ref and ref not in records and (name, version) in locked,
+                "Unexpected or duplicate SBOM component")
+        records.add(ref)
+        package = locked[name, version]
+        if "source" not in package:
+            require(item["externalReferences"] == [{"type": "vcs", "url": manifest["source"]}],
+                    "Workspace source mismatch")
+            continue
+        url = f"https://crates.io/api/v1/crates/{name}/{version}/download"
+        checksum = package["checksum"]
+        require(package["source"] == "registry+https://github.com/rust-lang/crates.io-index" and
+                item["purl"] == ref and item["externalReferences"] == [{
+                    "type": "distribution", "url": url,
+                    "hashes": [{"alg": "SHA-256", "content": checksum}]}], "Registry source mismatch")
+        expression = item["licenses"][0]["expression"]
+        expected.append(f"=== {name} {version} | {expression} ===\n{url}\nSHA-256 {checksum}".encode())
+    sections = re.split(rb"(?=^=== [^\n]+ ===\n)", notices, flags=re.M)[1:]
+    headers = [section.split(b"\n", 3) for section in sections]
+    require(expected and all(len(fields) == 4 and fields[3].strip().startswith(b"--- ")
+                             for fields in headers) and
+            sorted(b"\n".join(fields[:3]) for fields in headers) == sorted(expected),
+            "Crate notice inventory mismatch")
+    require(sorted(d["ref"] for d in sbom["dependencies"]) == sorted(records) and
+            all(set(d["dependsOn"]) <= records for d in sbom["dependencies"]),
+            "SBOM dependency mismatch")
+
+
+def check_documents(app, root, manifest, source, sbom):
+    build = json.loads(app.read(root + "BUILD.json"))
+    require(build == {k: v for k, v in manifest.items() if k not in ("files", "native")},
+            "Embedded provenance mismatch")
+    for name in DOCUMENTS:
+        require(source[name].strip() and app.read(root + Path(name).name) == source[name],
+                "Packaged document mismatch")
+    require(app.read(root + "SBOM.cdx.json") == sbom, "SBOM mismatch")
+    check_sbom(sbom, app.read(root + "DEPENDENCY_NOTICES.txt"), manifest, source["Cargo.lock"])
+
+
+def check_mac_bundle(app, manifest):
+    plist = plistlib.loads(app.read(MAC + "Info.plist"))
+    require(plist["CFBundleIdentifier"] == manifest["app_id"] and
+            plist["CFBundleExecutable"] == "oblique" and
+            plist["CFBundleVersion"] == manifest["native"]["bundle_version"] and
+            plist["ObliqueSourceCommit"] == manifest["source_commit"] and
+            plist["ObliqueDevelopmentVersion"] == manifest["version"] and
+            "CFBundleURLTypes" not in plist, "Incorrect bundle identity")
+    resources = plistlib.loads(app.read(MAC + "_CodeSignature/CodeResources"))["files2"]
+    expected = {n[len(MAC):]: sha256(app.read(n)).digest() for n in app.namelist()
+                if n.startswith(MAC + "Resources/") and not n.endswith("/")}
+    require({name: record["hash2"] for name, record in resources.items()} == expected,
+            "Bundle resource mismatch")
 
 
 def verify(path, expected_digest, commit, output=None):
@@ -114,7 +213,8 @@ def verify(path, expected_digest, commit, output=None):
     sums = files["SHA256SUMS.txt"].decode().splitlines()
     require(sorted(sums) == sorted(f"{digest(body)}  {name}" for name, body in files.items()
                                    if name != "SHA256SUMS.txt"), "Payload digest mismatch")
-    manifest = json.loads(files[one(files, "-manifest.json")])
+    manifest_name = one(files, "-manifest.json")
+    manifest = json.loads(files[manifest_name])
     git_lock = git("show", commit + ":Cargo.lock")
     lock_hashes = {digest(git_lock)}
     # Early Windows runners checked out text with CRLF. After .gitattributes
@@ -130,38 +230,53 @@ def verify(path, expected_digest, commit, output=None):
     require(manifest["channel"] == "development" and all(
         manifest[key] is False for key in ("lab", "owner_signed", "updates", "notarized")
     ), "Unexpected development flags")
-    require(manifest["app_id"] == "io.github.folzy1092.Oblique", "Unexpected app ID")
-    for entry in manifest["files"] + [manifest["source_archive"]]:
+    require(manifest["app_id"] == "io.github.folzy1092.Oblique" and
+            manifest["source"] == f"{REPO}/tree/{commit}" and
+            re.fullmatch(re.escape(REPO) + r"/actions/runs/[1-9][0-9]*", manifest["run"]),
+            "Unexpected project identity")
+    payloads = files.keys() - {manifest_name, "SHA256SUMS.txt"}
+    require(sorted(p["file"] for p in manifest["files"]) == sorted(payloads) and
+            manifest["source_archive"] in manifest["files"] and
+            manifest["source_archive"]["file"] == one(files, "-source.tar.gz"),
+            "Incomplete manifest")
+    for entry in manifest["files"]:
         body = files[entry["file"]]
         require(digest(body) == entry["sha256"] and len(body) == entry["bytes"],
                 "File metadata mismatch")
-    source_archive(files[one(files, "-source.tar.gz")], commit, legacy_crlf)
+    source = source_archive(files[one(files, "-source.tar.gz")], commit,
+                            legacy_crlf and manifest["cargo_lock_sha256"] != digest(git_lock))
     target = manifest["target"]
     mac = target == "aarch64-apple-darwin"
     require(mac or target == "x86_64-pc-windows-msvc", "Excluded platform")
+    platform = "macos-arm64" if mac else "windows-x64"
+    package_info = tomllib.loads(source["Cargo.toml"].decode())["workspace"]["package"]
+    version = package_info["version"]
+    require(manifest["version"] == version and manifest["platform"] == platform and
+            manifest["architecture"] == target.split("-")[0] and
+            manifest["cargo_lock_sha256"] == digest(source["Cargo.lock"]) and
+            f"host: {target}" in manifest["rustc"].splitlines(), "Build target mismatch")
+    prefix = f"Oblique-{version}-{platform}-{commit[:12]}-dev-unsigned"
+    suffixes = (".app.zip", ".dmg") if mac else ("-portable.zip", "-setup.msi")
+    require(set(files) == {"SHA256SUMS.txt"} | {prefix + s for s in
+            (*suffixes, "-manifest.json", "-source.tar.gz", "-sbom.cdx.json")},
+            "Unexpected development artifact names")
     package = one(files, ".app.zip" if mac else "-portable.zip")
     installer = one(files, ".dmg" if mac else "-setup.msi")
     with ZipFile(BytesIO(files[package])) as app:
         structure(app)
-        root = "Oblique.app/Contents/Resources/Notices/" if mac else "Oblique/"
-        build = json.loads(app.read(root + "BUILD.json"))
-        require(all(manifest[k] == v for k, v in build.items()), "Embedded provenance mismatch")
-        for name in ("LEGAL", "LICENSE", "AUTHORS.md", "THIRD_PARTY_NOTICES.md",
-                     "LICENSE.MawGram", "DEPENDENCY_NOTICES.txt"):
-            require(app.read(root + name).strip(), "Missing notices")
-        require(app.read(root + "SBOM.cdx.json") == files[one(files, "-sbom.cdx.json")],
-                "SBOM mismatch")
+        root = package_layout(app, mac)
+        check_documents(app, root, manifest, source, files[one(files, "-sbom.cdx.json")])
         if mac:
-            plist = plistlib.loads(app.read("Oblique.app/Contents/Info.plist"))
-            require(plist["CFBundleIdentifier"] == manifest["app_id"], "Incorrect bundle ID")
-            binary = app.read("Oblique.app/Contents/MacOS/oblique")
+            check_mac_bundle(app, manifest)
+            binary = app.read(MAC + "MacOS/oblique")
             require(digest(binary) == manifest["native"]["adhoc_executable_sha256"],
                     "Ad-hoc binary mismatch")
             description = macho(binary)
             require(files[installer][-512:-508] == b"koly", "Invalid UDIF trailer")
         else:
             binary = app.read("Oblique/oblique.exe")
-            require(digest(binary) == manifest["cargo_executable"]["sha256"], "EXE mismatch")
+            require(manifest["cargo_executable"] == {"file": "oblique.exe", "bytes": len(binary),
+                    "sha256": digest(binary)}, "EXE mismatch")
             description = pe(binary)
             require(files[installer][:8] == bytes.fromhex("d0cf11e0a1b11ae1"), "Invalid MSI header")
     if output:

@@ -32,6 +32,22 @@ the full source commit and lockfile hash to a trusted checkout and verify
 Checksums detect corruption. They cannot authenticate a malicious replacement.
 No wrapper starts the old client or downloads an update.
 
+### Check a download before opening it
+
+From a trusted checkout containing the build commit, run the following command
+with the original, unmodified Actions ZIP, its SHA-256 from the authenticated
+Actions run and the full commit from that run. The ZIP's own checksum list
+cannot establish provenance.
+
+```text
+python qa/verify_artifact.py ARTIFACT.zip ACTIONS_SHA256 COMMIT
+```
+
+Use `python3` on macOS. The default check reads the archive without writing
+files. Add `--output NEW_DIRECTORY` to save the six verified outer files in a
+new directory. The [independent review](reviews/packaging.md) describes the
+evidence and limits. Keep native OS protections enabled.
+
 The installed notices carry the GPL, original attribution, Rust dependency
 sources, versions, license expressions, available license texts and hashes.
 The SBOM uses actual Cargo compiler artifacts, including build dependencies.

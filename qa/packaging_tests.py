@@ -1,6 +1,9 @@
 """Offline platform-independent packaging invariants. No installer is executed."""
+import gzip
 import io
+import json
 from pathlib import Path
+import plistlib
 import re
 import struct
 import sys
@@ -8,18 +11,124 @@ import tarfile
 import tempfile
 import unittest
 from xml.etree import ElementTree
+from zipfile import ZipFile, ZipInfo
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging"))
 from build import check_architecture, checksums
 from common import ROOT, digest
 from identity import APP_ID, TARGETS, Build, ico, pixel, png
 import macos
 import notices
+import verify_artifact as verify
 import windows
 
 COMMIT = "18" * 20
 EXAMPLE = Build("0.1.0-alpha.1", "windows-x64", COMMIT, 1790000000)
+
+
+class ArtifactRules(unittest.TestCase):
+    def test_source_tar_matches_on_both_checkout_styles(self):
+        commit = verify.git("rev-parse", "HEAD").decode().strip()
+        args = ("-c", "tar.umask=0002", "archive", "--format=tar", f"--prefix=Oblique-{commit}/", commit)
+        lf = verify.git("-c", "core.autocrlf=false", *args)
+        self.assertEqual(lf, verify.git("-c", "core.autocrlf=true", *args))
+        docs = verify.source_archive(gzip.compress(lf, 1), commit, False)
+        self.assertEqual(docs["Cargo.lock"], verify.git("show", commit + ":Cargo.lock"))
+        with self.assertRaisesRegex(ValueError, "Source content mismatch"):
+            verify.source_archive(gzip.compress(lf + b"x", 1), commit, False)
+
+    def setUp(self):
+        self.build = {"target": EXAMPLE.target, "source_commit": COMMIT,
+                      "source": f"{verify.REPO}/tree/{COMMIT}", "version": EXAMPLE.version}
+        self.manifest = {**self.build, "files": [], "native": {}}
+        checksum = "3" * 64
+        lock = f'''[[package]]
+name = "oblique"
+version = "{EXAMPLE.version}"
+[[package]]
+name = "fixture"
+version = "1"
+source = "{notices.REGISTRY}"
+checksum = "{checksum}"
+'''
+        self.source = {name: name.encode() for name in verify.DOCUMENTS}
+        self.source["Cargo.lock"] = lock.encode()
+        url = "https://crates.io/api/v1/crates/fixture/1/download"
+        root = {"bom-ref": f"pkg:cargo/oblique@{EXAMPLE.version}", "name": "oblique",
+                "version": EXAMPLE.version, "type": "application",
+                "properties": [{"name": "oblique:target", "value": EXAMPLE.target},
+                               {"name": "oblique:source-commit", "value": COMMIT}],
+                "externalReferences": [{"type": "vcs", "url": self.build["source"]}]}
+        lib = {"bom-ref": "pkg:cargo/fixture@1", "purl": "pkg:cargo/fixture@1", "name": "fixture",
+               "version": "1", "licenses": [{"expression": "MIT"}],
+               "externalReferences": [{"type": "distribution", "url": url,
+                                       "hashes": [{"alg": "SHA-256", "content": checksum}]}]}
+        self.sbom = json.dumps({
+            "bomFormat": "CycloneDX", "specVersion": "1.6", "metadata": {"component": root},
+            "components": [lib], "dependencies": [
+                {"ref": root["bom-ref"], "dependsOn": [lib["bom-ref"]]},
+                {"ref": lib["bom-ref"], "dependsOn": []}]}).encode()
+        header = f"=== fixture 1 | MIT ===\n{url}\nSHA-256 {checksum}\n"
+        self.payload = {Path(name).name: self.source[name] for name in verify.DOCUMENTS}
+        self.payload.update({"BUILD.json": json.dumps(self.build).encode(), "oblique.exe": b"fixture",
+                             "SBOM.cdx.json": self.sbom, "DEPENDENCY_NOTICES.txt":
+                             (header + "\n--- fixture/LICENSE ---\nTest notice\n").encode()})
+
+    def check_payload(self, changes):
+        stream = io.BytesIO()
+        with ZipFile(stream, "w") as archive:
+            for name, body in (self.payload | changes).items():
+                archive.writestr("Oblique/" + name, body)
+        with ZipFile(stream) as archive:
+            verify.structure(archive)
+            root = verify.package_layout(archive, False)
+            verify.check_documents(archive, root, self.manifest, self.source,
+                                   changes.get("SBOM.cdx.json", self.sbom))
+
+    def test_rejects_unexpected_entries_or_incomplete_provenance(self):
+        self.check_payload({})
+        for name, body, error in [
+            ("extra.txt", b"unexpected", "package layout"),
+            ("BUILD.json", b"{}", "provenance"),
+            ("LICENSE", b"different", "document mismatch"),
+            ("DEPENDENCY_NOTICES.txt", b"placeholder", "notice inventory"),
+            ("SBOM.cdx.json", self.sbom.replace(b"3" * 64, b"4" * 64), "Registry source"),
+        ]:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, error):
+                self.check_payload({name: body})
+
+    def test_rejects_link_entry(self):
+        stream = io.BytesIO()
+        link = ZipInfo("Oblique/README.md")
+        link.external_attr = 0o120777 << 16
+        with ZipFile(stream, "w") as archive:
+            archive.writestr(link, b"other")
+        with ZipFile(stream) as archive, self.assertRaisesRegex(ValueError, "link"):
+            verify.structure(archive)
+
+    def test_mac_bundle_identity_and_resource_map(self):
+        build = Build(EXAMPLE.version, "macos-arm64", COMMIT, EXAMPLE.epoch)
+        plist = macos.info(build)
+        manifest = {"version": build.version, "source_commit": COMMIT, "app_id": APP_ID,
+                    "native": {"bundle_version": plist["CFBundleVersion"]}}
+        name = "Resources/Notices/LEGAL"
+        resources = {"files2": {name: {"hash2": verify.sha256(b"fixture").digest()}}}
+        for text, error in [(b"fixture", None), (b"modified", "resource mismatch")]:
+            stream = io.BytesIO()
+            with ZipFile(stream, "w") as archive:
+                archive.writestr(verify.MAC + name, text)
+                archive.writestr(verify.MAC + "Info.plist", plistlib.dumps(plist))
+                archive.writestr(verify.MAC + "_CodeSignature/CodeResources", plistlib.dumps(resources))
+            with ZipFile(stream) as archive:
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        verify.check_mac_bundle(archive, manifest)
+                else:
+                    verify.check_mac_bundle(archive, manifest)
+                    with self.assertRaisesRegex(ValueError, "bundle identity"):
+                        verify.check_mac_bundle(archive, {**manifest, "source_commit": "0" * 40})
 
 
 class PackageRules(unittest.TestCase):
