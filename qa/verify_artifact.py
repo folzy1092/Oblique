@@ -57,31 +57,91 @@ def structure(archive):
     require(archive.testzip() is None, "ZIP CRC mismatch")
 
 
-def macho(data):
-    require(data[:8] == bytes.fromhex("cffaedfe0c000001"), "Expected thin arm64 Mach-O")
-    count = struct.unpack_from("<I", data, 16)[0]
+def mac_version(number):
+    major, minor, patch = number >> 16, (number >> 8) & 255, number & 255
+    return f"{major}.{minor}" + (f".{patch}" if patch else "")
+
+
+def load_path(command, header):
+    require(len(command) > header and struct.unpack_from("<I", command, 8)[0] == header,
+            "Invalid load path offset")
+    path, nul, padding = command[header:].partition(b"\0")
+    require(nul and not padding.strip(b"\0"), "Invalid load path")
+    return path.decode("ascii")
+
+
+def macho(data, plist, libraries):
+    require(len(data) >= 32 and data[:8] == bytes.fromhex("cffaedfe0c000001"),
+            "Expected thin arm64 Mach-O")
+    subtype, kind, count, nbytes = struct.unpack_from("<4I", data, 8)
+    require((subtype, kind) == (0, 2), "Expected generic arm64 executable")
+    require(count <= 4096 and count * 8 <= nbytes <= len(data) - 32, "Invalid Mach-O command table")
     cursor = 32
-    signatures = []
+    end = cursor + nbytes
+    signature = None
+    versions = []
+    imports = []
+    loaders = []
     for _ in range(count):
+        require(cursor + 8 <= end, "Short Mach-O command table")
         command, size = struct.unpack_from("<II", data, cursor)
-        require(size >= 8 and cursor + size <= len(data), "Invalid Mach-O load command")
-        if command == 0x1d:  # LC_CODE_SIGNATURE
-            offset, length = struct.unpack_from("<II", data, cursor + 8)
-            signatures.append(data[offset:offset + length])
+        require(size >= 8 and size % 8 == 0 and cursor + size <= end, "Invalid Mach-O load command")
+        body = data[cursor:cursor + size]
+        if command == 0x32:  # LC_BUILD_VERSION
+            require(size >= 24, "Missing Mach-O build version")
+            platform, minimum, sdk, tools = struct.unpack_from("<4I", body, 8)
+            require(platform == 1 and size == 24 + tools * 8 and sdk >= minimum >= (11 << 16),
+                    "Expected macOS deployment target and SDK")
+            versions.append(mac_version(minimum))
+        elif command == 0xe:  # LC_LOAD_DYLINKER
+            loaders.append(load_path(body, 12))
+        elif command in (0xc, 0x80000018, 0x8000001f, 0x20, 0x80000023):
+            # Normal, weak, re-exported, lazy and upward dylibs.
+            path = load_path(body, 24)
+            require(path.startswith(("/System/Library/", "/usr/lib/")) and
+                    all(p not in ("", ".", "..") for p in path.split("/")[1:]),
+                    "Unexpected non-system library")
+            imports.append(path)
+        elif command in (0x8000001c, 0x27):  # LC_RPATH, LC_DYLD_ENVIRONMENT
+            raise ValueError("Unexpected dynamic loader override")
+        elif command == 0x1d:  # LC_CODE_SIGNATURE
+            require(size == 16 and signature is None, "Invalid or duplicate signature command")
+            offset, length = struct.unpack_from("<II", body, 8)
+            require(end <= offset and length >= 12 and offset + length <= len(data),
+                    "Invalid signature bounds")
+            signature = data[offset:offset + length]
         cursor += size
-    require(len(signatures) == 1, "Missing or multiple Mach-O code signatures")
-    signature = signatures[0]
+    require(cursor == end, "Incorrect Mach-O command length")
+    require(versions == [plist.get("LSMinimumSystemVersion")], "Deployment target mismatch")
+    require(loaders == ["/usr/lib/dyld"], "Unexpected dynamic loader")
+    require(imports and imports == libraries, "Mach-O library inventory mismatch")
+    require(signature is not None, "Missing Mach-O code signature")
+    check_adhoc(signature, plist["CFBundleIdentifier"])
+    return "arm64, ad-hoc, no Developer ID"
+
+
+def check_adhoc(signature, identifier):
+    # Inspect metadata only. Native codesign verifies the complete local seal.
     magic, length, count = struct.unpack_from(">III", signature)
-    require(magic == 0xfade0cc0 and length <= len(signature), "Invalid SuperBlob")
+    require(magic == 0xfade0cc0 and count <= 64 and 12 + 8 * count <= length <= len(signature),
+            "Invalid SuperBlob")
     primary = False
     for i in range(count):
         slot, offset = struct.unpack_from(">II", signature, 12 + 8 * i)
+        require(12 + 8 * count <= offset <= length - 8, "Invalid signature slot")
+        magic, size = struct.unpack_from(">II", signature, offset)
+        require(8 <= size <= length - offset, "Invalid signature blob size")
         if slot == 0:
-            magic, _, _, flags = struct.unpack_from(">IIII", signature, offset)
-            require(magic == 0xfade0c02 and flags & 2, "Expected CS_ADHOC")
+            require(not primary and magic == 0xfade0c02 and size >= 44, "Invalid CodeDirectory")
+            flags, _, start = struct.unpack_from(">III", signature, offset + 12)
+            require(flags & 2, "Expected CS_ADHOC")
+            require(44 <= start < size and
+                    signature.startswith(identifier.encode() + b"\0", offset + start, offset + size),
+                    "CodeDirectory identifier mismatch")
             primary = True
+        elif slot == 0x10000:
+            require(magic == 0xfade0b01 and size == 8, "Unexpected CMS signature")
     require(primary, "Missing CodeDirectory")
-    return "arm64, ad-hoc, no Developer ID"
 
 
 def pe(data):
@@ -128,6 +188,10 @@ def package_layout(app, mac):
     else:
         names.add("Oblique/oblique.exe")
     require(set(app.namelist()) == names, "Unexpected application package layout")
+    if mac:
+        mode = app.getinfo(MAC + "MacOS/oblique").external_attr >> 16
+        require(stat.S_ISREG(mode) and mode & stat.S_IXUSR and not mode & 0o7022,
+                "Unsafe or missing Mac executable permissions")
     return root
 
 
@@ -188,6 +252,10 @@ def check_mac_bundle(app, manifest):
     plist = plistlib.loads(app.read(MAC + "Info.plist"))
     require(plist["CFBundleIdentifier"] == manifest["app_id"] and
             plist["CFBundleExecutable"] == "oblique" and
+            plist.get("CFBundlePackageType") == "APPL" and
+            plist.get("CFBundleIconFile") == "Oblique.icns" and
+            plist.get("CFBundleShortVersionString") == manifest["version"].split("-")[0] and
+            plist.get("NSHighResolutionCapable") is True and
             plist["CFBundleVersion"] == manifest["native"]["bundle_version"] and
             plist["ObliqueSourceCommit"] == manifest["source_commit"] and
             plist["ObliqueDevelopmentVersion"] == manifest["version"] and
@@ -197,6 +265,7 @@ def check_mac_bundle(app, manifest):
                 if n.startswith(MAC + "Resources/") and not n.endswith("/")}
     require({name: record["hash2"] for name, record in resources.items()} == expected,
             "Bundle resource mismatch")
+    return plist
 
 
 def verify(path, expected_digest, commit, output=None):
@@ -267,11 +336,11 @@ def verify(path, expected_digest, commit, output=None):
         root = package_layout(app, mac)
         check_documents(app, root, manifest, source, files[one(files, "-sbom.cdx.json")])
         if mac:
-            check_mac_bundle(app, manifest)
+            plist = check_mac_bundle(app, manifest)
             binary = app.read(MAC + "MacOS/oblique")
             require(digest(binary) == manifest["native"]["adhoc_executable_sha256"],
                     "Ad-hoc binary mismatch")
-            description = macho(binary)
+            description = macho(binary, plist, manifest["native"]["libraries"])
             require(files[installer][-512:-508] == b"koly", "Invalid UDIF trailer")
         else:
             binary = app.read("Oblique/oblique.exe")

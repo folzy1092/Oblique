@@ -26,9 +26,78 @@ import windows
 
 COMMIT = "18" * 20
 EXAMPLE = Build("0.1.0-alpha.1", "windows-x64", COMMIT, 1790000000)
+SYSTEM_LIB = "/usr/lib/libSystem.B.dylib"
+
+
+def mac_fixture(platform=1, library=SYSTEM_LIB, loader="/usr/lib/dyld", extra=b"", flags=2):
+    """Minimal metadata fixture. No program code or working signature."""
+    def path_command(tag, header, path):
+        name = path.encode() + b"\0"
+        size = (header + len(name) + 7) & ~7
+        return (struct.pack("<III", tag, size, header) + bytes(header - 12) + name).ljust(size, b"\0")
+
+    identity = APP_ID.encode() + b"\0"
+    directory = struct.pack(">6I", 0xfade0c02, 44 + len(identity), 0x20001, flags, 0, 44)
+    directory += bytes(20) + identity
+    signature = struct.pack(">5I", 0xfade0cc0, 20 + len(directory), 1, 0, 20) + directory
+    commands = (struct.pack("<6I", 0x32, 24, platform, 11 << 16, 15 << 16, 0) +
+                path_command(0xe, 12, loader) + path_command(0xc, 24, library) + extra)
+    commands += struct.pack("<4I", 0x1d, 16, 32 + len(commands) + 16, len(signature))
+    header = struct.pack("<8I", 0xfeedfacf, 0x100000c, 0, 2, 4 + bool(extra), len(commands), 0, 0)
+    return header + commands + signature
 
 
 class ArtifactRules(unittest.TestCase):
+    def test_macos_architecture_deployment_and_dependencies(self):
+        plist = {"LSMinimumSystemVersion": "11.0", "CFBundleIdentifier": APP_ID}
+        data = mac_fixture()
+        self.assertIn("arm64", verify.macho(data, plist, [SYSTEM_LIB]))
+        for binary, info, imports, error in [
+                (data[:8] + bytes([2]) + data[9:], plist, [SYSTEM_LIB], "generic arm64"),
+                (data[:12] + bytes([6]) + data[13:], plist, [SYSTEM_LIB], "executable"),
+                (mac_fixture(platform=2), plist, [SYSTEM_LIB], "macOS deployment"),
+                (data, {**plist, "LSMinimumSystemVersion": "14.0"}, [SYSTEM_LIB], "Deployment"),
+                (data, {}, [SYSTEM_LIB], "Deployment"),
+                (data, plist, [], "inventory"),
+                (mac_fixture(loader="/tmp/dyld"), plist, [SYSTEM_LIB], "dynamic loader"),
+                (mac_fixture(extra=struct.pack("<II", 0x8000001c, 8)), plist, [SYSTEM_LIB], "override"),
+                (mac_fixture(flags=0), plist, [SYSTEM_LIB], "CS_ADHOC"),
+                (data, {**plist, "CFBundleIdentifier": "other"}, [SYSTEM_LIB], "identifier"),
+                (data[:-1], plist, [SYSTEM_LIB], "signature bounds"),
+                (data[:20] + bytes(4) + data[24:], plist, [SYSTEM_LIB], "command table"),
+        ]:
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                verify.macho(binary, info, imports)
+        for path in ("@rpath/local.dylib", "/usr/lib/../../local.dylib", "/opt/homebrew/lib/test"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "non-system"):
+                verify.macho(mac_fixture(library=path), plist, [path])
+
+    def test_mac_zip_and_mounted_payload_match(self):
+        with tempfile.TemporaryDirectory() as root:
+            app = Path(root) / "Oblique.app"
+            app.mkdir()
+            file = app / "Info.plist"
+            file.write_bytes(b"original")
+            stream = io.BytesIO()
+            with ZipFile(stream, "w") as archive:
+                archive.write(app, app.name)
+                archive.write(file, f"{app.name}/{file.name}")
+            macos.verify_image(stream, app)
+            file.write_bytes(b"modified")
+            with self.assertRaisesRegex(RuntimeError, "payloads differ"):
+                macos.verify_image(stream, app)
+            file.write_bytes(b"original")
+            (app / "extra").mkdir()
+            with self.assertRaisesRegex(RuntimeError, "layouts differ"):
+                macos.verify_image(stream, app)
+            changed = io.BytesIO()
+            with ZipFile(changed, "w") as archive:
+                entry = ZipInfo.from_file(app, app.name)
+                entry.external_attr ^= 0o100 << 16
+                archive.writestr(entry, b"")
+            with self.assertRaisesRegex(RuntimeError, "modes differ"):
+                macos.verify_image(changed, app)
+
     def test_source_tar_matches_on_both_checkout_styles(self):
         commit = verify.git("rev-parse", "HEAD").decode().strip()
         args = ("-c", "tar.umask=0002", "archive", "--format=tar", f"--prefix=Oblique-{commit}/", commit)

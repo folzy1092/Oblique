@@ -77,6 +77,9 @@ earlier 4.4.0 dependency triggered RUSTSEC-2026-0724. Recheck every lock change.
   Oblique data directory. Do not start both on one profile. The Actions-only
   test checks installation, repair, removal and preservation of unrelated files.
 * macOS verifies the CPU, library paths, local seal and mounted read-only DMG.
+  The packager compares the ZIP and mounted app file by file, including modes.
+  The [Apple Silicon review](reviews/apple-silicon.md) records the inspected
+  deployment target and remaining M5 acceptance checks.
   The bundle declares camera and microphone purpose strings. Device access,
   calls and screen recording still require separate implementation, user consent
   and testing.
