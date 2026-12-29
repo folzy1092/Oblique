@@ -4,7 +4,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod permissions;
-pub use permissions::require_private;
+mod publication;
+pub use permissions::{require_local_drive, require_private};
+pub use publication::publish_stage;
 
 use windows_sys::{Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID, core::w};
 

@@ -25,6 +25,21 @@ profile. This checks one point in time. It cannot protect against later
 permission changes by the owner, privileged processes or code already running
 as that user.
 
+## Publication and drive selection
+
+Use `require_local_drive` on the drive root before opening the directory.
+[GetDriveTypeW](https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getdrivetypew)
+classifies mapped drives independently of the drive letter. Oblique accepts
+fixed, removable and memory drives. The handle checks still apply.
+
+The Windows vault and settings export publish a synced new file with one
+[FileRenameInformation](https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information)
+request on the original file object. It uses a single UTF-16 component, a
+null root and no replacement flag. It checks ownership, permissions, link
+count and attributes immediately before rename. An interrupted write can
+leave an unpublished stage. Oblique never tries to recover by relaxing the
+single-link rule or deleting files it did not create.
+
 ## Native verification
 
 Run `cargo test --locked --release -p oblique-windows-shell` on a Windows x64

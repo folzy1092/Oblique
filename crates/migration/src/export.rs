@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::{
-    ffi::OsStr,
     io::{self, Write},
     path::Path,
 };
 
+#[cfg(not(windows))]
 use cap_std::fs::Dir;
+#[cfg(not(windows))]
+use std::ffi::OsStr;
 
 use crate::{Error, Profile, paths};
 
@@ -36,13 +38,28 @@ pub fn export_settings_to(profile: &Profile, path: &Path) -> Result<(), Error> {
     let result = (|| {
         file.write_all(&bytes)?;
         file.sync_all()?;
-        drop(file);
-        let staged = paths::read_file(&dir, OsStr::new(&temp), bytes.len() as u64, true)?;
-        if *staged.data != bytes {
-            return Err(Error::Checksum);
-        }
-        drop(staged);
-        publish(&dir, &temp, name).map_err(|e| match e.kind() {
+        #[cfg(windows)]
+        let publication = {
+            use std::io::{Read, Seek};
+            file.rewind()?;
+            let mut staged = vec![0; bytes.len()];
+            file.read_exact(&mut staged)?;
+            if staged != bytes || file.metadata()?.len() != bytes.len() as u64 {
+                return Err(Error::Checksum);
+            }
+            oblique_windows_shell::publish_stage(&file, name)
+        };
+        #[cfg(not(windows))]
+        let publication = {
+            drop(file);
+            let staged = paths::read_file(&dir, OsStr::new(&temp), bytes.len() as u64, true)?;
+            if *staged.data != bytes {
+                return Err(Error::Checksum);
+            }
+            drop(staged);
+            publish(&dir, &temp, name)
+        };
+        publication.map_err(|e| match e.kind() {
             io::ErrorKind::AlreadyExists => Error::ExportExists,
             _ => e.into(),
         })
@@ -51,7 +68,7 @@ pub fn export_settings_to(profile: &Profile, path: &Path) -> Result<(), Error> {
         let _ = dir.remove_file(&temp);
         return result;
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     dir.remove_file(&temp)
         .map_err(|_| Error::CheckAfterRestart)?;
     paths::sync_dir(&dir).map_err(|_| Error::CheckAfterRestart)
@@ -63,7 +80,7 @@ fn publish(dir: &Dir, source: &str, target: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn publish(dir: &Dir, source: &str, target: &OsStr) -> io::Result<()> {
     dir.hard_link(source, dir, target)
 }

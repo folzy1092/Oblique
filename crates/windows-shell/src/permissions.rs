@@ -18,12 +18,42 @@ use windows_sys::Win32::{
         PSID, SECURITY_MAX_SID_SIZE, SID, TOKEN_QUERY, TOKEN_USER, TokenUser,
         WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
-    Storage::FileSystem::{FILE_READ_DATA, GetVolumeInformationByHandleW},
+    Storage::FileSystem::{FILE_READ_DATA, GetDriveTypeW, GetVolumeInformationByHandleW},
     System::{
         SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, FILE_PERSISTENT_ACLS},
         Threading::{GetCurrentProcess, OpenProcessToken},
+        WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
     },
 };
+
+/// Check a drive root before opening it. A drive letter can map to a remote
+/// share, including when the picker gave us a normal DOS path.
+///
+/// # Errors
+///
+/// Deny unknown, remote and non-drive roots before accessing profile files.
+pub fn require_local_drive(root: &std::path::Path) -> io::Result<()> {
+    check_drive(root, |name| {
+        // SAFETY: name is a NUL-terminated drive root on this stack.
+        unsafe { GetDriveTypeW(name.as_ptr()) }
+    })
+}
+
+fn check_drive(root: &std::path::Path, kind: impl FnOnce(&[u16; 4]) -> u32) -> io::Result<()> {
+    use std::path::{Component, Prefix};
+    let mut parts = root.components();
+    if let (Some(Component::Prefix(prefix)), Some(Component::RootDir), None) =
+        (parts.next(), parts.next(), parts.next())
+        && let Prefix::Disk(letter) = prefix.kind()
+        && matches!(
+            kind(&[letter.into(), b':'.into(), b'\\'.into(), 0]),
+            DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK
+        )
+    {
+        return Ok(());
+    }
+    Err(io::ErrorKind::PermissionDenied.into())
+}
 
 struct Descriptor(PSECURITY_DESCRIPTOR);
 

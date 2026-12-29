@@ -185,3 +185,67 @@ fn crash_reopen_authenticates_before_repair_and_recovers_durable_slots() {
     }
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
 }
+
+#[test]
+fn creation_publishes_only_one_name_after_initial_settings_succeed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = temporary_root(&tmp).join("profile");
+    let oversized = vec![0; 8 * 1024 * 1024 + 1];
+    assert!(Store::create(&root, TEST, &oversized).is_err());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+    let store = Store::create(&root, TEST, b"active=7").unwrap();
+    let names: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["profile.redb"]);
+    assert_eq!(
+        &**store.read(Record::Preferences).unwrap().unwrap(),
+        b"active=7"
+    );
+    drop(store);
+    let reopened = Store::open(&root, TEST, false).unwrap();
+    assert_eq!(
+        &**reopened.read(Record::Preferences).unwrap().unwrap(),
+        b"active=7"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_handle_publication_preserves_a_late_destination_and_keeps_the_open_file() {
+    use oblique_windows_shell::publish_stage;
+    use std::{ffi::OsStr, io::Write, os::windows::fs::OpenOptionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = temporary_root(&tmp);
+    let stage = root.join("new.part");
+    let target = root.join("original.redb");
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .access_mode(0xc001_0000) // GENERIC_READ | GENERIC_WRITE | DELETE
+        .share_mode(0)
+        .create_new(true)
+        .open(&stage)
+        .unwrap();
+    let duplicate = file.try_clone().unwrap();
+    file.write_all(b"new").unwrap();
+    file.sync_all().unwrap();
+
+    fs::write(&target, b"existing").unwrap();
+    let result = publish_stage(&duplicate, target.file_name().unwrap());
+    assert_eq!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"existing");
+    let name = OsStr::new("Настройки.obliquepreset");
+    publish_stage(&duplicate, name).unwrap();
+    assert!(!stage.exists());
+    file.write_all(b"-data").unwrap();
+    drop(duplicate);
+    drop(file);
+    assert_eq!(fs::read(root.join(name)).unwrap(), b"new-data");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+}

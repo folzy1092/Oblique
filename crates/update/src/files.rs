@@ -99,6 +99,8 @@ fn directory(path: &Path) -> Result<Dir, Error> {
         return Err(Error::UnsafePath);
     }
     let root = path.ancestors().last().ok_or(Error::UnsafePath)?;
+    #[cfg(windows)]
+    oblique_windows_shell::require_local_drive(root).map_err(|_| Error::UnsafePath)?;
     let mut dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
     for part in path.components() {
         match part {
@@ -124,10 +126,19 @@ pub(super) fn private_dir(path: &Path) -> Result<Dir, Error> {
         return Err(Error::UnsafePath);
     }
     let dir = directory(path)?;
-    private(&dir.dir_metadata()?)?;
-    #[cfg(windows)]
-    oblique_windows_shell::require_private(&dir).map_err(|_| Error::UnsafePath)?;
+    check_private_dir(&dir)?;
     Ok(dir)
+}
+
+/// Recheck the retained handle when confirmation resumes. Directory ownership
+/// or permissions may have changed since the preview was produced.
+pub(super) fn check_private_dir(dir: &Dir) -> Result<(), Error> {
+    let meta = dir.dir_metadata()?;
+    ordinary(&meta)?;
+    private(&meta)?;
+    #[cfg(windows)]
+    oblique_windows_shell::require_private(dir).map_err(|_| Error::UnsafePath)?;
+    Ok(())
 }
 
 fn open(dir: &Dir, name: &OsStr, writable: bool) -> Result<File, Error> {
@@ -168,6 +179,7 @@ pub(super) fn private_file(dir: &Dir, name: &str) -> Result<File, Error> {
 }
 
 pub(super) fn create(dir: &Dir, name: &str) -> Result<File, Error> {
+    check_private_dir(dir)?;
     let mut options = OpenOptions::new();
     options
         .read(true)

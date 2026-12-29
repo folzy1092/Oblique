@@ -126,6 +126,8 @@ pub(crate) fn open_dir(path: &Path) -> Result<Dir, Error> {
         .last()
         .filter(|root| root.is_absolute())
         .ok_or(Error::UnsafePath)?;
+    #[cfg(windows)]
+    oblique_windows_shell::require_local_drive(root).map_err(|_| Error::UnsafePath)?;
     let mut dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
     for component in path.components() {
         match component {

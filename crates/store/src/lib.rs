@@ -19,6 +19,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("oblique.records.v1");
+const PROFILE_NAME: &str = "profile.redb";
 const HEADER: &[u8] = b"oblique/v1/argon2id/65536/3/1";
 const MAX_RECORD: usize = 8 * 1024 * 1024;
 const NONCE_BYTES: usize = 24;
@@ -99,6 +100,8 @@ fn directory(root: &Path, create: bool) -> Result<Dir, Error> {
         return Err(Error::Unavailable);
     }
     let anchor = root.ancestors().last().ok_or(Error::Unavailable)?;
+    #[cfg(windows)]
+    oblique_windows_shell::require_local_drive(anchor).map_err(unavailable)?;
     let mut dir =
         Dir::open_ambient_dir(anchor, cap_std::ambient_authority()).map_err(unavailable)?;
     let mut builder = DirBuilder::new();
@@ -214,7 +217,7 @@ impl Store {
             return Err(Error::Invalid);
         }
         let dir = directory(root, create)?;
-        let path = "profile.redb";
+        let path = PROFILE_NAME;
         let mut options = OpenOptions::new();
         options
             .read(true)
@@ -228,6 +231,16 @@ impl Store {
                 .mode(0o600)
                 .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
         }
+        #[cfg(windows)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            // Only the new, unpublished stage needs DELETE access for rename.
+            // Redb and recovery use duplicates of this exclusive handle.
+            options.share_mode(0);
+            if create {
+                options.access_mode(0xc001_0000);
+            }
+        }
         if create && dir.symlink_metadata(path).is_ok() {
             return Err(Error::Unavailable);
         }
@@ -239,12 +252,7 @@ impl Store {
         let file = dir
             .open_with(&stage, &options)
             .map_err(|_| Error::Unavailable)?;
-        let result = Self::initialize(&dir, file, passphrase, create).and_then(|store| {
-            if let Some(initial) = initial {
-                store.write(Record::Preferences, initial)?;
-            }
-            Ok(store)
-        });
+        let result = Self::initialize(&dir, file, passphrase, create, initial);
         if create {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let publish = result.is_ok()
@@ -256,9 +264,11 @@ impl Store {
                     rustix::fs::RenameFlags::NOREPLACE,
                 )
                 .is_ok();
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(windows)]
+            let publish = result.is_ok(); // Published through the stage handle in initialize.
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             let publish = result.is_ok() && dir.hard_link(&stage, &dir, path).is_ok();
-            if !publish || !cfg!(any(target_os = "linux", target_os = "macos")) {
+            if !publish || !cfg!(any(windows, target_os = "linux", target_os = "macos")) {
                 dir.remove_file(&stage).map_err(|_| Error::Unavailable)?;
             }
             if !publish {
@@ -276,6 +286,7 @@ impl Store {
         file: cap_std::fs::File,
         passphrase: &[u8],
         create: bool,
+        initial: Option<&[u8]>,
     ) -> Result<Self, Error> {
         #[cfg(windows)]
         oblique_windows_shell::require_private(&file).map_err(|_| Error::Unavailable)?;
@@ -326,6 +337,11 @@ impl Store {
                 .map_err(|_| Error::Locked)?;
             (header, key)
         };
+        #[cfg(windows)]
+        let stage = create
+            .then(|| file.try_clone())
+            .transpose()
+            .map_err(|_| Error::Unavailable)?;
         let db = builder
             .create_with_backend(redb::backends::FileBackend::new(file))
             .map_err(recovery::open_error)?;
@@ -339,6 +355,14 @@ impl Store {
             let mut header = header;
             header.extend(store.encrypt(HEADER, &[])?);
             store.put(HEADER, Some(&header))?;
+            if let Some(initial) = initial {
+                store.write(Record::Preferences, initial)?;
+            }
+            #[cfg(windows)]
+            if let Some(stage) = stage {
+                oblique_windows_shell::publish_stage(&stage, std::ffi::OsStr::new(PROFILE_NAME))
+                    .map_err(|_| Error::Unavailable)?;
+            }
         } else if store.raw(HEADER)?.as_ref() != Some(&header) {
             return Err(Error::Corrupt);
         }

@@ -128,6 +128,7 @@ impl Verifier {
 impl VerifiedUpdate {
     pub(super) fn commit(mut self) -> Result<(), Error> {
         let dir = &self.dir;
+        files::check_private_dir(dir)?;
         let state = self.verifier.snapshot(dir, Access::Commit)?;
         self.verifier.check_newer(&self.release, &state)?;
 
@@ -146,6 +147,7 @@ impl VerifiedUpdate {
             drop(temp);
             files::sync_dir(dir)?;
             self.release.check_time(now()?)?;
+            files::check_private_dir(dir)?;
             dir.rename(TEMP, dir, RECEIPT)?;
             Ok::<(), Error>(())
         })();

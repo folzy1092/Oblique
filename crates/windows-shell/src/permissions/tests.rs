@@ -66,6 +66,9 @@ fn rejects_missing_or_wrong_owner_and_missing_or_ineffective_dacl() {
         "O:S-1-5-424242",
         "O:S-1-5-424242D:P",
         "O:S-1-5-424242D:P(A;;FA;;;BA)(A;;FA;;;SY)",
+        // CPython 3.13 mkdir(0700) uses OWNER RIGHTS in place of an explicit
+        // token-user SID. The strict private-directory contract rejects it.
+        "O:S-1-5-424242D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
         "O:S-1-5-424242D:P(A;;FW;;;S-1-5-424242)(A;;FA;;;BA)",
         "O:S-1-5-424242D:P(A;OICIIO;FA;;;S-1-5-424242)",
     ] {
@@ -102,4 +105,28 @@ fn verifies_an_exclusive_recovery_file_before_any_write() {
         .unwrap();
     require_private(&file).expect("run with a private per-user temporary directory");
     assert_eq!(file.metadata().unwrap().len(), 0);
+}
+
+#[test]
+fn drive_letters_are_not_proof_of_local_storage() {
+    use std::path::Path;
+    use windows_sys::Win32::System::WindowsProgramming::{
+        DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, DRIVE_UNKNOWN,
+    };
+    let root = Path::new("Z:\\");
+    for bad in [DRIVE_REMOTE, DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR] {
+        assert!(check_drive(root, |_| bad).is_err());
+    }
+    for good in [DRIVE_FIXED, DRIVE_REMOVABLE, DRIVE_RAMDISK] {
+        assert!(
+            check_drive(root, |name| {
+                assert_eq!(*name, [90, 58, 92, 0]);
+                good
+            })
+            .is_ok()
+        );
+    }
+    for invalid in ["Z:", "Z:\\subdir", r"\\server\share\", r"\\?\Z:\"] {
+        assert!(check_drive(Path::new(invalid), |_| panic!("unexpected query")).is_err());
+    }
 }

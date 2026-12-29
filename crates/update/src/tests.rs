@@ -404,3 +404,16 @@ fn package_selection_and_file_errors_do_not_expose_user_paths() {
     assert_eq!(f.verify().err(), Some(Error::File));
     f.pristine();
 }
+
+#[cfg(unix)]
+#[test]
+fn changing_state_permissions_during_confirmation_prevents_any_stage_creation() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(Platform::WINDOWS);
+    let preview = f.verify().unwrap();
+    fs::set_permissions(&f.dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = preview.stage();
+    fs::set_permissions(&f.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result, Err(Error::UnsafePath));
+    f.pristine();
+}

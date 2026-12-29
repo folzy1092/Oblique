@@ -28,9 +28,9 @@ All source paths below are relative to Telegram/SourceFiles in that revision.
   settings object. This detects accidental corruption, and conveys no trust.
   Export omits accounts, source path, report and named presets.
   Use `export_settings_to` for exclusive creation. The selected file must
-  be new and outside tdata. Linux and macOS publish by exclusive rename.
-  Windows requires a filesystem supporting hard links. An interrupted
-  Windows export may need to be repeated using a new name.
+  be new and outside tdata. Windows publishes the checked stage using a
+  same-directory rename through its handle. Linux and macOS use exclusive
+  rename relative to the directory. None of these paths replaces a file.
 * `src/rules.rs` defines 222 typed preferences. The rules are derived from
   MawGram's defaults, preset schema and actual UI consumers, with stricter
   navigation and color validation. Values remain inert until an Oblique
@@ -60,8 +60,9 @@ These are advisory locks on Unix. They do not replace closing the old app.
 The private destination must be a dedicated directory inside a trusted user
 app-data path with an existing parent. Unix directories use mode 0700 and files
 0600. Component-wise capability opens disallow symlinks, reparse points, parent
-traversal, special files and multiply linked inputs. Windows inherits its
-parent ACL. Native Windows DACL and power-loss durability checks remain open.
+traversal, special files and multiply linked inputs. Windows checks the
+drive type before opening a root. It checks inherited permissions and owner
+on private handles. Native DACL and power-loss durability checks remain open.
 
 The append-only journal stages one complete verified record and fsyncs it.
 An exclusively created zero-length marker carrying the sanitized record's
