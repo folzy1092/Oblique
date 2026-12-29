@@ -504,7 +504,7 @@ mod tests {
         assert!(ctx.memory(|mem| mem.has_focus(list)));
         assert_eq!(m.filter, "あ");
         let row = &m.timelines[&PeerId(1)].rows[1];
-        m.change = crate::actions::Change::new(m.scope, row, false);
+        m.change = crate::actions::Change::new(m.scope, row, crate::actions::Operation::Edit);
         draw(&ctx, &mut m, key(Key::F, CTRL));
         assert!(ctx.memory(|mem| mem.has_focus(list)));
         m.change = None;

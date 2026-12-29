@@ -5,19 +5,33 @@ use eframe::egui::{self, Button, TextEdit};
 use oblique_telegram::{Auth, Command, Message, MessageId, PeerId, Scope};
 use zeroize::Zeroize;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Edit,
+    // An empty editor keeps protected history out of egui's clipboard and undo state.
+    Replace,
+    Delete,
+}
+
 pub struct Change {
     scope: Scope,
     pub peer: PeerId,
     pub id: MessageId,
     expected: String,
     replacement: Option<String>,
+    operation: Operation,
+    fresh: bool,
     sensitive: bool,
     confirmed: bool,
 }
 
 impl Change {
-    pub fn new(scope: Scope, row: &Message, delete: bool) -> Option<Self> {
-        if !row.outgoing || row.id.0 <= 0 || (delete && row.peer.0 <= -1_000_000_000_000) {
+    pub fn new(scope: Scope, row: &Message, operation: Operation) -> Option<Self> {
+        if !row.outgoing
+            || row.document.is_some()
+            || row.id.0 <= 0
+            || (operation == Operation::Delete && row.peer.0 <= -1_000_000_000_000)
+        {
             return None;
         }
         Some(Self {
@@ -25,7 +39,13 @@ impl Change {
             peer: row.peer,
             id: row.id,
             expected: row.text.clone(),
-            replacement: (!delete).then(|| row.text.clone()),
+            replacement: match operation {
+                Operation::Edit => Some(row.text.clone()),
+                Operation::Replace => Some(String::new()),
+                Operation::Delete => None,
+            },
+            operation,
+            fresh: true,
             sensitive: false,
             confirmed: false,
         })
@@ -35,6 +55,9 @@ impl Change {
         if self.scope != model.scope
             || model.auth != Auth::Authorized
             || !(model.primary == Some(self.peer) || model.secondary == Some(self.peer))
+            || model.dialog(self.peer).is_none()
+            || model.group_unavailable(self.peer)
+            || (self.operation == Operation::Edit && !crate::chats::may_copy(model, self.peer))
         {
             return false;
         }
@@ -45,7 +68,10 @@ impl Change {
             .binary_search_by_key(&self.id.0, |m| m.id.0)
             .is_ok_and(|i| {
                 let row = &t.rows[i];
-                row.outgoing && row.peer == self.peer && row.text == self.expected
+                row.outgoing
+                    && row.document.is_none()
+                    && row.peer == self.peer
+                    && row.text == self.expected
             })
     }
     fn command(&mut self, model: &Model) -> Option<Command> {
@@ -87,10 +113,18 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model) {
     let Some(mut change) = m.change.take() else {
         return;
     };
+    let dialog = egui::Id::unique(("change", change.scope, change.peer, change.id));
+    let editor = dialog.with("edit");
+    let forget = || ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(editor));
     if !change.current(m) {
+        forget();
         return;
     }
-    let dialog = egui::Id::unique(("change", change.scope, change.peer, change.id));
+    // A deletion, revocation or disconnect can remove the old modal without
+    // a cancel click. Never inherit its selection or undo history on reopening.
+    if std::mem::take(&mut change.fresh) {
+        forget();
+    }
     let mut ok = false;
     let mut cancel = false;
     let result=egui::Modal::new(dialog).show(ctx,|ui|{
@@ -100,10 +134,16 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model) {
         if let Some(chat)=m.dialog(change.peer) {
             ui.label(format!("Аккаунт №{} · {}",change.scope.account.0,chat.title.chars().take(60).collect::<String>()));
         }
+        if change.operation != Operation::Edit {
+            ui.add(egui::Label::new(change.expected.chars().take(128).collect::<String>()).selectable(false));
+        }
+        if change.operation == Operation::Replace {
+            ui.label("Копирование недоступно. Введите новый текст сообщения.");
+        }
         let valid=if let Some(value)=&mut change.replacement {
             let edit = egui::ScrollArea::vertical().max_height(200.).show(ui,|ui|{
                 TextEdit::multiline(value).desired_width(f32::INFINITY)
-                    .desired_rows(3).char_limit(4096).id(dialog.with("edit")).show(ui)
+                    .desired_rows(3).char_limit(4096).id(editor).show(ui)
             }).inner;
             let mut state = edit.state;
             let was_sensitive = change.sensitive;
@@ -124,7 +164,6 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model) {
             value!=&change.expected && !value.trim().is_empty() && n<=4096
                 && (!m.guard.enabled || !change.sensitive || change.confirmed)
         }else{
-            ui.label(change.expected.chars().take(128).collect::<String>());
             ui.label("Это сообщение исчезнет из вашей истории на всех устройствах. У собеседника оно останется. Отменить удаление нельзя.");
             true
         };
@@ -134,7 +173,7 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model) {
         });
     });
     if ok || cancel || result.should_close() {
-        ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(dialog.with("edit")));
+        forget();
         if ok && let Some(command) = change.command(m) {
             m.commands.push(command);
         }
@@ -146,7 +185,95 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oblique_telegram::{AccountId, Event};
+    use oblique_telegram::{AccountId, Event, GroupDetails, GroupInfo, GroupKind};
+
+    #[test]
+    fn protection_revokes_the_prefilled_editor_and_replacement_starts_empty() {
+        let mut m = Model::new(Scope {
+            account: AccountId(3),
+            generation: 1,
+        });
+        crate::model::fixture::load(&mut m, 1, 2);
+        let peer = PeerId(-73);
+        let mut row = m.timelines[&PeerId(1)].rows[1].clone();
+        row.peer = peer;
+        let mut info = GroupDetails {
+            kind: GroupKind::Group,
+            members: None,
+            role: None,
+            protected: false,
+            admin: Box::default(),
+            personal: None,
+            defaults: None,
+        };
+        m.dialogs[0].peer = peer;
+        m.dialogs[0].group = Some(GroupInfo::Active(info.clone()).into());
+        m.indices.clear();
+        m.indices.insert(peer, 0);
+        m.open(peer);
+        m.ingest(
+            m.scope,
+            Event::History {
+                peer,
+                messages: vec![row.clone()],
+            },
+        );
+        m.commands.clear();
+        let ctx = egui::Context::default();
+        let editor = egui::Id::unique(("change", m.scope, peer, row.id)).with("edit");
+        let frame = |m: &mut Model, events| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |_| confirm(&ctx, m),
+            );
+            assert!(!output.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(s) | egui::OutputCommand::TextSelectionSettled(s)
+                    if !s.is_empty() && row.text.contains(s)
+            )));
+            output.drop_without_applying_deltas();
+        };
+        m.change = Change::new(m.scope, &row, Operation::Edit);
+        frame(&mut m, vec![]);
+        assert_eq!(
+            m.change.as_ref().unwrap().replacement.as_ref(),
+            Some(&row.text)
+        );
+        let mut state = TextEdit::load_state(&ctx, editor).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(row.text.chars().count()),
+            )));
+        state.store(&ctx, editor);
+        ctx.memory_mut(|mem| mem.request_focus(editor));
+        info.protected = true;
+        m.ingest(
+            m.scope,
+            Event::Groups(vec![(peer, GroupInfo::Active(info).into())]),
+        );
+        frame(&mut m, vec![egui::Event::Copy]);
+        assert!(m.change.is_none() && TextEdit::load_state(&ctx, editor).is_none());
+        assert!(m.commands.is_empty());
+        let mut stale = Change::new(m.scope, &row, Operation::Edit).unwrap();
+        stale.replacement = Some("changed".into());
+        assert!(stale.command(&m).is_none());
+        m.change = Change::new(m.scope, &row, Operation::Replace);
+        frame(&mut m, vec![]);
+        assert_eq!(m.change.as_ref().unwrap().replacement.as_deref(), Some(""));
+        let mut update = m.change.take().unwrap();
+        assert!(update.command(&m).is_none());
+        update.replacement = Some("replacement".into());
+        assert!(
+            matches!(update.command(&m).as_ref(), Some(Command::Edit {text, expected, ..}) if text == "replacement" && expected == &row.text)
+        );
+        assert!(m.drafts.is_empty() && !m.guard.transient(peer));
+    }
 
     #[test]
     fn only_confirm_current_outgoing_revision_and_generation() {
@@ -157,11 +284,11 @@ mod tests {
         crate::model::fixture::load(&mut model, 4, 20);
         let peer = PeerId(1);
         let row = model.timelines[&peer].rows[1].clone();
-        let mut edit = Change::new(model.scope, &row, false).unwrap();
+        let mut edit = Change::new(model.scope, &row, Operation::Edit).unwrap();
         assert!(edit.command(&model).is_none());
         edit.replacement = Some("one".into());
         assert!(matches!(edit.command(&model), Some(Command::Edit { .. })));
-        let mut delete = Change::new(model.scope, &row, true).unwrap();
+        let mut delete = Change::new(model.scope, &row, Operation::Delete).unwrap();
         assert!(matches!(
             delete.command(&model),
             Some(Command::DeleteForMe { .. })
@@ -183,9 +310,9 @@ mod tests {
         assert!(edit.command(&model).is_none());
         let mut incoming = row.clone();
         incoming.outgoing = false;
-        assert!(Change::new(model.scope, &incoming, false).is_none());
+        assert!(Change::new(model.scope, &incoming, Operation::Edit).is_none());
         let mut channel = row;
         channel.peer = PeerId(-1_000_000_000_003);
-        assert!(Change::new(model.scope, &channel, true).is_none());
+        assert!(Change::new(model.scope, &channel, Operation::Delete).is_none());
     }
 }

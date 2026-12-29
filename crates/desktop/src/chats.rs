@@ -1,6 +1,7 @@
 mod details;
 mod markers;
 
+use crate::actions::{Change, Operation};
 use crate::chat_keys;
 use crate::model::{DialogPage, Model, text_prefix};
 use crate::profile::Settings;
@@ -672,6 +673,13 @@ fn local_message_clock_tracks_offset_edit_marker_and_seconds() {
     assert_eq!(message_clock(0, false, false, &zone), "отправлено");
 }
 
+pub(crate) fn may_copy(m: &Model, peer: PeerId) -> bool {
+    m.auth == oblique_telegram::Auth::Authorized
+        && (m.primary == Some(peer) || m.secondary == Some(peer))
+        && m.dialog(peer)
+            .is_some_and(|d| d.peer == peer && markers::may_copy(peer, d.group.as_deref()))
+}
+
 fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
     if m.group_unavailable(peer) {
         ui.centered_and_justified(|ui| {
@@ -680,7 +688,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
         return;
     }
     let dialog = m.dialog(peer);
-    let can_copy = markers::may_copy(peer, dialog.and_then(|d| d.group.as_deref()));
+    let can_copy = may_copy(m, peer);
     let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
     let Some(t) = m.timelines.get_mut(&peer) else {
@@ -724,11 +732,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                     }
                 });
                 ScrollArea::vertical()
-                    .id_salt(("results", peer))
+                    .id_salt(("results", m.scope, peer))
                     .max_height(124.)
                     .show(ui, |ui| {
                         for row in &t.results {
-                            ui.label(&row.text);
+                            // Selectable labels also publish PRIMARY on X11/Wayland.
+                            ui.add(egui::Label::new(&row.text).selectable(can_copy));
                         }
                     });
             });
@@ -830,7 +839,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
             }
             let response = ui.interact(
                 bubble,
-                ui.scope_id().with(("message", peer, message.id)),
+                ui.scope_id().with(("message", m.scope, peer, message.id)),
                 Sense::click(),
             );
             response.widget_info(|| {
@@ -864,7 +873,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                     && message.document.is_none()
                     && ui.button("Изменить…").clicked()
                 {
-                    m.change = crate::actions::Change::new(m.scope, message, false);
+                    let op = if can_copy {
+                        Operation::Edit
+                    } else {
+                        Operation::Replace
+                    };
+                    m.change = Change::new(m.scope, message, op);
                     ui.close();
                 }
                 if message.outgoing
@@ -872,7 +886,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                     && message.peer.0 > -1_000_000_000_000
                     && ui.button("Удалить у меня…").clicked()
                 {
-                    m.change = crate::actions::Change::new(m.scope, message, true);
+                    m.change = Change::new(m.scope, message, Operation::Delete);
                     ui.close();
                 }
                 if can_copy && !message.text.is_empty() && ui.button("Копировать").clicked()

@@ -478,7 +478,7 @@ fn message_edit_requires_fresh_review_after_every_change() {
     let mut m = model();
     let row = &m.timelines[&A].rows[1];
     let editor = egui::Id::unique(("change", m.scope, A, row.id)).with("edit");
-    m.change = crate::actions::Change::new(m.scope, row, false);
+    m.change = crate::actions::Change::new(m.scope, row, crate::actions::Operation::Edit);
     draw(&ctx, &mut m, vec![], "");
     draw(&ctx, &mut m, vec![], "");
     m.commands.clear();

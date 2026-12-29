@@ -149,7 +149,11 @@ fn scoped_and_peerless_deletes_preserve_channels_and_title_matches() {
     m.filter = " СТУДИЯ ".into();
     m.refilter();
     assert_eq!(m.filtered, [0, 1, 2]);
-    m.change = crate::actions::Change::new(m.scope, &m.timelines[&one].rows[1], false);
+    m.change = crate::actions::Change::new(
+        m.scope,
+        &m.timelines[&one].rows[1],
+        crate::actions::Operation::Edit,
+    );
     assert!(m.change.is_some());
     let delete = |peer| Event::Deleted {
         peer,

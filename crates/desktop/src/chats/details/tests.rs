@@ -415,3 +415,87 @@ fn revocation_closes_search_and_shortcuts_cannot_reopen_hidden_editors() {
     );
     assert!(m.primary.is_none());
 }
+
+#[test]
+fn search_selection_can_only_reach_the_clipboards_while_copy_is_allowed() {
+    use egui::OutputCommand::{CopyText, TextSelectionSettled};
+    const BODY: &str = "Synthetic search result";
+    for protected in [false, true] {
+        let mut m = model(false);
+        let mut info = forum();
+        info.protected = protected;
+        m.ingest(
+            m.scope,
+            Network::Groups(vec![(FIRST, GroupInfo::Active(info).into())]),
+        );
+        m.ingest(
+            m.scope,
+            Network::Search {
+                peer: FIRST,
+                messages: vec![oblique_telegram::Message {
+                    peer: FIRST,
+                    id: MessageId(9),
+                    text: BODY.into(),
+                    outgoing: false,
+                    date: 1234,
+                    edited: false,
+                    document: None,
+                }],
+            },
+        );
+        let ctx = Context::default();
+        let mut settings = Settings::default();
+        crate::chat_keys::show_search(&ctx, m.scope, FIRST, true);
+        let mut frame =
+            |model: &mut Model, events| draw(&ctx, model, &mut settings, vec2(480., 650.), events);
+        frame(&mut m, vec![]);
+        let center = position(&frame(&mut m, vec![]), BODY).unwrap();
+        let start = center - vec2(35., 0.);
+        let end = center + vec2(35., 0.);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut m,
+            vec![Event::PointerMoved(start), button(start, true)],
+        );
+        frame(&mut m, vec![Event::PointerMoved(end)]);
+        let release = frame(&mut m, vec![button(end, false)]);
+        let copy = frame(&mut m, vec![Event::Copy]);
+        let commands = || {
+            release
+                .platform_output
+                .commands
+                .iter()
+                .chain(&copy.platform_output.commands)
+        };
+        let body = |s: &str| !s.is_empty() && BODY.contains(s);
+        assert_eq!(
+            commands().any(|c| matches!(c, TextSelectionSettled(s) if body(s))),
+            !protected
+        );
+        assert_eq!(
+            commands().any(|c| matches!(c, CopyText(s) if body(s))),
+            !protected
+        );
+
+        // A selection made before the incoming restriction may still exist in egui.
+        m.ingest(
+            m.scope,
+            Network::Groups(vec![(FIRST, GroupInfo::Active(forum()).into())]),
+        );
+        for event in [Event::Copy, Event::Cut] {
+            let output = frame(&mut m, vec![event]);
+            assert!(
+                !output
+                    .platform_output
+                    .commands
+                    .iter()
+                    .any(|c| { matches!(c, CopyText(s) | TextSelectionSettled(s) if body(s)) })
+            );
+        }
+    }
+}
