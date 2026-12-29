@@ -184,6 +184,9 @@ impl App {
         });
     }
     fn go(&mut self, page: Page) {
+        if self.page == Page::Wizard && page != Page::Wizard && !self.wizard.leave() {
+            return;
+        }
         self.entry.zeroize();
         self.repeat.zeroize();
         if page != Page::Login {
@@ -300,7 +303,7 @@ impl App {
         self.go(Page::Chats);
     }
     fn switch(&mut self, ctx: &egui::Context, slot: u64) {
-        if !self.settings.slots.contains(&slot) || self.job.is_some() {
+        if !self.settings.slots.contains(&slot) || self.job.is_some() || self.wizard.busy() {
             return;
         }
         #[cfg(feature = "lab")]
@@ -316,6 +319,7 @@ impl App {
         // requests a lock, account change or exit, before the save barrier.
         self.model.save_document = None;
         if self.job.is_some()
+            || self.wizard.busy()
             || self.pending.is_some()
             || self.save_error
             || (self.read_error && matches!(action, AfterSave::Switch(_)))
@@ -1029,7 +1033,8 @@ impl App {
         if self.model.auth == Auth::Offline {
             if self.local.is_some() && self.wizard.mismatch(&self.settings) {
                 ui.colored_label(p.danger, "Перенос не согласован с профилем. До подключения проверьте настройки и предупреждения перед отправкой.");
-                if p.action(ui, "Проверить перенос", false).clicked() {
+                if self.client.is_none() && p.action(ui, "Проверить перенос", false).clicked()
+                {
                     self.go(Page::Wizard);
                     return;
                 }
@@ -1502,7 +1507,13 @@ impl eframe::App for App {
                     });
                 });
         }
-        if self.local.is_some() && self.page != Page::Player && self.player.has_selection() {
+        if self.local.is_some()
+            && self.page != Page::Player
+            && self.job.is_none()
+            && !self.wizard.busy()
+            && !self.updates.busy()
+            && self.player.has_selection()
+        {
             egui::Panel::top("audio")
                 .frame(Frame::new().fill(p.low).inner_margin(6))
                 .show(ui, |ui| {

@@ -120,6 +120,19 @@ impl Wizard {
         );
     }
 
+    // A worker may already have published the journal. Consume its reply
+    // and pair it with the active settings before leaving this profile.
+    pub fn leave(&mut self) -> bool {
+        if self.busy() {
+            return false;
+        }
+        self.plan = None;
+        self.confirm_undo = false;
+        self.confirmed_closed = false;
+        self.status = None;
+        true
+    }
+
     pub fn busy(&self) -> bool {
         self.rx.is_some()
     }
@@ -544,5 +557,39 @@ impl Wizard {
             return Some(Action::Return { proceed: false });
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaving_waits_for_publication_then_forgets_only_transient_consent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = crate::lab_dir(&tmp).unwrap().join("sample.mawpreset");
+        std::fs::write(
+            &source,
+            br#"{"format":"mawgram-preset-v1","settings":{"md3":true}}"#,
+        )
+        .unwrap();
+        let profile = mig::preview_preset(&source).unwrap().profile().clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut wizard = Wizard {
+            rx: Some(rx),
+            ..Default::default()
+        };
+        tx.send(Ok(Step::Finished(Some(profile.clone()), None)))
+            .unwrap();
+        assert!(!wizard.leave());
+        assert!(matches!(wizard.poll(), Some(Action::Changed { .. })));
+        wizard.plan = Some(mig::preview_preset(&source).unwrap());
+        wizard.confirmed_closed = true;
+        wizard.confirm_undo = true;
+        assert!(wizard.leave());
+        assert_eq!(wizard.current.as_ref(), Some(&profile));
+        assert!(wizard.valid_selection && wizard.selected.is_some());
+        assert!(wizard.plan.is_none() && wizard.status.is_none());
+        assert!(!wizard.confirmed_closed && !wizard.confirm_undo);
     }
 }
