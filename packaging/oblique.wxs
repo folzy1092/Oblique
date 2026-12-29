@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Oblique $(var.Version) (unsigned development build)"
+           Language="1033" Version="$(var.MsiVersion)"
+           Manufacturer="Oblique developers"
+           UpgradeCode="DAFC5AF5-862E-4EB1-8C44-B0EB4C0EAB14">
+    <Package InstallerVersion="500" Compressed="yes"
+             InstallPrivileges="limited" InstallScope="perUser"/>
+    <MediaTemplate EmbedCab="yes"/>
+    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer Oblique test build is already installed."/>
+    <Condition Message="This development installer is for the current user only.">
+      NOT ALLUSERS
+    </Condition>
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable"/>
+    <Property Id="MSIDISABLERMRESTART" Value="1"/>
+    <Property Id="ARPPRODUCTICON" Value="Oblique.exe"/>
+    <Icon Id="Oblique.exe" SourceFile="Oblique.ico"/>
+    <UIRef Id="WixUI_Minimal"/>
+    <WixVariable Id="WixUILicenseRtf" Value="License.rtf"/>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramMenuFolder"/>
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ApplicationFolder" Name="Oblique">
+          <Component Id="ObliqueApp" Win64="yes" Guid="C651FFB7-FBDB-432B-A78A-49A7CA239B01">
+            <File Id="Client" Source="payload/oblique.exe" Checksum="yes">
+              <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Oblique"
+                        Advertise="no" WorkingDirectory="ApplicationFolder" Icon="Oblique.exe">
+                <ShortcutProperty Key="System.AppUserModel.ID" Value="io.github.folzy1092.Oblique"/>
+              </Shortcut>
+            </File>
+            <File Id="Readme" Source="payload/README.md"/>
+            <File Id="License" Source="payload/LICENSE"/>
+            <File Id="UpstreamLicense" Source="payload/LICENSE.MawGram"/>
+            <File Id="Legal" Source="payload/LEGAL"/>
+            <File Id="Authors" Source="payload/AUTHORS.md"/>
+            <File Id="Notices" Source="payload/THIRD_PARTY_NOTICES.md"/>
+            <File Id="CrateNotices" Source="payload/DEPENDENCY_NOTICES.txt"/>
+            <File Id="Build" Source="payload/BUILD.json"/>
+            <File Id="BillOfMaterials" Source="payload/SBOM.cdx.json"/>
+            <RegistryValue Root="HKCU" Key="Software\io.github.folzy1092.Oblique\Installer"
+                           Name="Build" Type="string" Value="$(var.Commit)" KeyPath="yes"/>
+            <!-- RemoveFolder only removes empty folders. No recursive file deletion. -->
+            <RemoveFolder Id="CleanInstallFolder" On="uninstall"/>
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Title="Oblique" Level="1">
+      <ComponentRef Id="ObliqueApp"/>
+    </Feature>
+  </Product>
+</Wix>

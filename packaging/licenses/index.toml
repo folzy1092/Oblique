@@ -1,0 +1,203 @@
+# Texts outside .crate archives, tied to the exact published source revision.
+# See docs/PACKAGING.md for the two macOS review items.
+
+[hashes]
+"SPDX-MIT-template.txt" = "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+"accesskit-LICENSE-APACHE.txt" = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+"accesskit-LICENSE-MIT.txt" = "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+"clipboard-win-LICENSE.txt" = "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+"egui-LICENSE-APACHE.txt" = "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90"
+"egui-LICENSE-MIT.txt" = "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
+"gl-rs-LICENSE.txt" = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+"grammers-LICENSE-APACHE.txt" = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+"grammers-LICENSE-MIT.txt" = "3dfe4aab7aa5676496afeee00d802d84c2bc44dfb7f3ba2338a7a8b65dfc9d9a"
+"objc2-LICENSE.md" = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+"objc2-LICENSE.txt" = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
+"profiling-LICENSE-APACHE.txt" = "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551"
+"profiling-LICENSE-MIT.txt" = "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333"
+
+[[source]]
+commit = "f3026222559c7f5f46d8f25cb7404de68eb149f0"
+crates = [
+    "accesskit@0.25.2",
+]
+[source.texts]
+"accesskit-LICENSE-APACHE.txt" = "https://github.com/AccessKit/accesskit/blob/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-APACHE"
+"accesskit-LICENSE-MIT.txt" = "https://github.com/AccessKit/accesskit/blob/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-MIT"
+
+[[source]]
+commit = "6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8"
+crates = [
+    "accesskit_atspi_common@0.21.2",
+    "accesskit_consumer@0.39.3",
+    "accesskit_macos@0.27.3",
+    "accesskit_unix@0.24.2",
+    "accesskit_windows@0.35.3",
+    "accesskit_winit@0.34.3",
+]
+[source.texts]
+"accesskit-LICENSE-APACHE.txt" = "https://github.com/AccessKit/accesskit/blob/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/LICENSE-APACHE"
+"accesskit-LICENSE-MIT.txt" = "https://github.com/AccessKit/accesskit/blob/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/LICENSE-MIT"
+
+[[source]]
+commit = "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2"
+crates = [
+    "block2@0.5.1",
+    "objc-sys@0.3.5",
+]
+[source.texts]
+"objc2-LICENSE.txt" = "https://github.com/madsmtm/objc2/blob/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt"
+
+[[source]]
+commit = "b4167b582b2f75f9a1be75495c41b765344fd03c"
+crates = [
+    "block2@0.6.2",
+]
+review = "Review Apple SDK redistribution terms. See the upstream notice. Standard MIT terms follow as a reference."
+[source.texts]
+"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
+"objc2-LICENSE.md" = "https://github.com/madsmtm/objc2/blob/b4167b582b2f75f9a1be75495c41b765344fd03c/LICENSE.md"
+
+[[source]]
+commit = "f5c82a7986ab40b61fc11969cdc10a243e73c175"
+crates = [
+    "clipboard-win@5.5.1",
+]
+[source.texts]
+"clipboard-win-LICENSE.txt" = "https://github.com/DoumanAsh/clipboard-win/blob/f5c82a7986ab40b61fc11969cdc10a243e73c175/LICENSE"
+
+[[source]]
+commit = "8852b424193ca41602281b3d7540d7c8ed51e49a"
+crates = [
+    "dispatch2@0.3.1",
+]
+review = "Review Apple SDK redistribution terms. See the upstream notice. Standard MIT terms follow as a reference."
+[source.texts]
+"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
+"objc2-LICENSE.md" = "https://github.com/madsmtm/objc2/blob/8852b424193ca41602281b3d7540d7c8ed51e49a/LICENSE.md"
+
+[[source]]
+commit = "82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748"
+crates = [
+    "dispatch@0.2.0",
+]
+review = "Steven Sheldon declares MIT in rust-dispatch Cargo.toml. No license file was supplied. The SPDX text below is a reference template."
+manifest = "https://github.com/SSheldon/rust-dispatch/blob/82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748/Cargo.toml"
+[source.texts]
+"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
+
+[[source]]
+commit = "4c9460b644b27168d16fdadf646f4390aab2250f"
+crates = [
+    "ecolor@0.38.1",
+    "eframe@0.38.1",
+    "egui-wgpu@0.38.1",
+    "egui-winit@0.38.1",
+    "egui@0.38.1",
+    "egui_glow@0.38.1",
+    "egui_system_font_provider@0.38.1",
+    "emath@0.38.1",
+    "epaint@0.38.1",
+    "epaint_default_fonts@0.38.1",
+]
+[source.texts]
+"egui-LICENSE-APACHE.txt" = "https://github.com/emilk/egui/blob/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-APACHE"
+"egui-LICENSE-MIT.txt" = "https://github.com/emilk/egui/blob/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-MIT"
+
+[[source]]
+commit = "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e"
+crates = [
+    "gl_generator@0.14.0",
+]
+[source.texts]
+"gl-rs-LICENSE.txt" = "https://github.com/rust-windowing/gl-rs/blob/ea503e8d5fb6d73c6030e6191ce738cd3bf3433e/LICENSE"
+
+[[source]]
+commit = "e61cf8585e1e9969ab81eda9fb4725a1500e2d86"
+crates = [
+    "grammers-client@0.12.0",
+    "grammers-crypto@0.12.0",
+    "grammers-mtproto@0.12.0",
+    "grammers-mtsender@0.12.0",
+    "grammers-session@0.12.0",
+    "grammers-tl-gen@0.12.0",
+    "grammers-tl-parser@2.0.0",
+    "grammers-tl-types@0.12.0",
+]
+[source.texts]
+"grammers-LICENSE-APACHE.txt" = "https://codeberg.org/Lonami/grammers/src/commit/e61cf8585e1e9969ab81eda9fb4725a1500e2d86/LICENSE-APACHE"
+"grammers-LICENSE-MIT.txt" = "https://codeberg.org/Lonami/grammers/src/commit/e61cf8585e1e9969ab81eda9fb4725a1500e2d86/LICENSE-MIT"
+
+[[source]]
+commit = "f150967b1c44ae888e6676f93f639ebc82771bdc"
+crates = [
+    "khronos_api@3.1.0",
+]
+[source.texts]
+"gl-rs-LICENSE.txt" = "https://github.com/rust-windowing/gl-rs/blob/f150967b1c44ae888e6676f93f639ebc82771bdc/LICENSE"
+
+[[source]]
+commit = "e282618be4c3a3b9542957e0c8540e9588472ce8"
+crates = [
+    "objc2-app-kit@0.2.2",
+    "objc2-core-data@0.2.2",
+    "objc2-core-image@0.2.2",
+    "objc2-foundation@0.2.2",
+    "objc2-metal@0.2.2",
+    "objc2-quartz-core@0.2.2",
+]
+[source.texts]
+"objc2-LICENSE.txt" = "https://github.com/madsmtm/objc2/blob/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt"
+
+[[source]]
+commit = "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"
+crates = [
+    "objc2-app-kit@0.3.2",
+    "objc2-core-foundation@0.3.2",
+    "objc2-core-graphics@0.3.2",
+    "objc2-core-text@0.3.2",
+    "objc2-foundation@0.3.2",
+    "objc2-io-surface@0.3.2",
+    "objc2-uniform-type-identifiers@0.3.2",
+]
+review = "Review Apple SDK redistribution terms. See the upstream notice. Standard MIT terms follow as a reference."
+[source.texts]
+"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
+"objc2-LICENSE.md" = "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+
+[[source]]
+commit = "8d214f5477365ffcbcbb7de058c86ed9a518efb7"
+crates = [
+    "objc2-encode@4.1.0",
+]
+review = "Review Apple SDK redistribution terms. See the upstream notice. Standard MIT terms follow as a reference."
+[source.texts]
+"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
+"objc2-LICENSE.md" = "https://github.com/madsmtm/objc2/blob/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md"
+
+[[source]]
+commit = "5237cbf081d04ef75a1f6a207b4018e7c1ae7438"
+crates = [
+    "objc2@0.5.3",
+]
+[source.texts]
+"objc2-LICENSE.txt" = "https://github.com/madsmtm/objc2/blob/5237cbf081d04ef75a1f6a207b4018e7c1ae7438/LICENSE.txt"
+
+[[source]]
+commit = "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df"
+crates = [
+    "objc2@0.6.5",
+]
+review = "Review Apple SDK redistribution terms. See the upstream notice. Standard MIT terms follow as a reference."
+[source.texts]
+"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
+"objc2-LICENSE.md" = "https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md"
+
+[[source]]
+commit = "8271551172eb6fa4cba47369aedd93790c623df9"
+crates = [
+    "profiling@1.0.18",
+]
+[source.texts]
+"profiling-LICENSE-APACHE.txt" = "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE"
+"profiling-LICENSE-MIT.txt" = "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT"

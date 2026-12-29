@@ -1,0 +1,3 @@
+# Preserve the upstream byte sequences used in index.toml on Windows.
+*.txt -text
+*.md -text

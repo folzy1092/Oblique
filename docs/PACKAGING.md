@@ -1,0 +1,119 @@
+# Development packages
+
+Only test prereleases with synthetic data in a disposable OS user account.
+Keep the existing client, account sessions and data in place. These builds
+have no owner signature, trusted update metadata or approval for production.
+Do not disable SmartScreen, Gatekeeper or antivirus checks.
+
+## Build from the source commit
+
+Use a clean Git checkout with Git, Python 3.11+ and rustup. Rustup reads
+`rust-toolchain.toml`. Cargo resolves `Cargo.lock` before a frozen release build
+of the desktop binary with the lab feature disabled. Use a native host for each row.
+
+| Target | Build command | Tools and output |
+|---|---|---|
+| Windows x64 | `python packaging/build.py --platform windows-x64` | MSVC, Windows SDK x64 resource compiler, WiX 3.14.1. Per-user MSI and portable ZIP |
+| Intel Mac | `python3 packaging/build.py --platform macos-intel` | Xcode and system tools. App ZIP and DMG |
+| Apple Silicon | `python3 packaging/build.py --platform macos-arm64` | Xcode and system tools. App ZIP and DMG |
+| Linux x86_64 | `python3 packaging/build.py --platform linux-x64` | Debian tools, X11/Wayland and GL. DEB and tar.gz |
+
+On Ubuntu 24.04 use the development packages in
+[the native workflow](../.github/workflows/native.yml). The selected runners
+are test environments. Supported OS versions and physical device behaviour
+are still under evaluation.
+
+Each directory under `dist/` contains packages, a Git source archive with
+build scripts, CycloneDX 1.6 SBOM, JSON build manifest and `SHA256SUMS.txt`.
+Names include the prerelease version, native platform, short commit and
+`dev-unsigned`. Existing output for the same commit is preserved. Compare
+the full source commit and lockfile hash to a trusted checkout and verify
+`sha256sum --check SHA256SUMS.txt` in that directory. On macOS use
+`shasum -a 256 -c SHA256SUMS.txt`. On Windows compare the output of
+`Get-FileHash -Algorithm SHA256 .\*.msi,.\*.zip` with the listed hashes.
+Checksums detect corruption. They cannot authenticate a malicious replacement.
+No wrapper starts the old client or downloads an update.
+
+The installed notices carry the GPL, original attribution, Rust dependency
+sources, versions, license expressions, available license texts and hashes.
+The SBOM uses actual Cargo compiler artifacts, including build dependencies.
+It excludes operating system libraries. Its dependency edges come from Cargo
+metadata filtered to those artifacts. Missing archive texts are flagged for
+review. The macOS manifest distinguishes the original Cargo binary from the
+locally ad-hoc sealed executable in the app. There is no Developer ID or
+notarization. Rebuilding from a pinned commit does not imply byte-identical
+MSI, DMG or native toolchain output.
+
+## Tests and boundaries
+
+Run `python3 qa/packaging_tests.py` for offline cases. Run
+`cargo deny --locked --config packaging/deny.toml check advisories licenses sources`
+with cargo-deny 0.22.3 for the four desktop targets. The Actions check pins
+the scanner archive by SHA-256. The RustSec database is refreshed on each run.
+The Linux integration lockfile
+`8544e641c4a2e613f41e66245ad0f8766e1fe2aca204e3d64b4899a68dd78afc`
+passed that command with secret-service 5.1.0 and zbus 5.19.2 after the
+earlier 4.4.0 dependency triggered RUSTSEC-2026-0724. Recheck every lock change.
+
+* The Windows installer writes `%LOCALAPPDATA%\Oblique`, its own HKCU marker
+  and Start menu shortcut. Its UpgradeCode is
+  `DAFC5AF5-862E-4EB1-8C44-B0EB4C0EAB14`. MSI version numbers encode prerelease
+  ordering. Replacements within one prerelease are allowed for dev testing.
+  The portable package requires no installer and uses the same per-user
+  Oblique data directory. Do not start both on one profile. The Actions-only
+  test checks installation, repair, removal and preservation of unrelated files.
+* macOS verifies the CPU, library paths, local seal and mounted read-only DMG.
+  The bundle declares camera and microphone purpose strings. Device access,
+  calls and screen recording still require separate implementation, user consent
+  and testing.
+* Linux checks ELF architecture, imported symbols, desktop entry, DEB metadata
+  and extracted program bytes. The tar archive unpacks under `Oblique/`.
+  An XDG desktop portal and Secret Service are needed for file dialogs and
+  credentials. A working graphics driver is required. The Xvfb check launches
+  the extracted binary on an isolated home and requests window closure.
+  It provides no hardware, Wayland, Arch Linux or performance guarantee.
+
+Uninstall only Oblique through the applicable package manager or remove
+its standalone application files. Keep profiles and migration sources.
+No association, sign-out, profile import, service or automatic updater is
+installed. Verify real cross-version upgrades, interrupted installs, rollback,
+permissions, high-DPI input and native display behaviour before any release.
+
+[Checks](../.github/workflows/ci.yml) runs on pull requests and manual dispatch.
+[Native packages](../.github/workflows/native.yml) is manual on the project's
+main branch. Select one platform from the table or `all`. Only the selected
+build directory is uploaded as a three-day Actions artifact. Anyone with
+repository read access may download those test files. Neither workflow creates
+a release, tag, publication or signature.
+
+## License evidence
+
+[The supplemental index](../packaging/licenses/index.toml) binds 50 registry
+package versions to 17 source revisions. It records upstream URLs and SHA-256
+for the unmodified license texts. The packager verifies the archive hash from
+Cargo.lock, checks the clean revision in the archive's `.cargo_vcs_info.json`,
+and checks each supplemental text before using it. These files are local.
+Packaging does not fetch legal documents from moving branch heads.
+
+A stand containing the desktop workspace and `oblique-media` resolved 520
+distinct registry archives across the four target metadata graphs. They include
+dev and build dependencies. The actual binary-specific SBOM selects compiled
+packages only. All 520 archive checksums and indexed revisions matched.
+All targets passed the same source, license and RustSec checks with the media
+dependencies added. The desktop audio backend loads ALSA on Linux, WASAPI
+on Windows and CoreAudio on macOS. The DEB declares ALSA when the backend
+appears in the SBOM. Symphonia and its MPL-2.0 decoders are used unmodified.
+Download links and SHA-256 for their exact sources accompany the program.
+
+Two macOS questions remain open for distribution review.
+
+* The [objc2 license note](../packaging/licenses/objc2-LICENSE.md) discusses
+  redistribution of Apple SDK-derived bindings. Preserve the note, consult the
+  applicable Apple agreements and confirm the obligations before publication.
+* [dispatch 0.2.0](https://github.com/SSheldon/rust-dispatch/blob/82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748/Cargo.toml)
+  declares MIT and credits Steven Sheldon. Its source revision has no license
+  text. The package identifies the standard SPDX MIT template as a reference.
+  Obtain confirmation of attribution requirements before distribution.
+
+The SBOM flags the affected dependencies. License metadata and scanner results
+do not constitute legal clearance.
