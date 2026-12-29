@@ -194,6 +194,20 @@ fn prefix_retains_jump_targets_and_does_not_fill_gaps_with_search_hits() {
 }
 
 #[test]
+fn a_loaded_page_discards_only_contradicted_search_text() {
+    let peer = PeerId(1);
+    let mut t = Timeline::default();
+    t.page(peer, (101..=150).map(|id| row(peer, id, 20)).collect());
+    let mut stale = row(peer, 75, 20);
+    stale.text = "old revision".into();
+    t.results = vec![stale, row(peer, 74, 20), row(peer, 30, 20)];
+    t.page(peer, (51..=100).map(|id| row(peer, id, 20)).collect());
+    assert!(t.results.iter().map(|m| m.id.0).eq([74, 30]));
+    assert!(t.rows.iter().map(|m| m.id.0).eq(51..=150));
+    check_bytes(&t);
+}
+
+#[test]
 fn pending_reads_sends_and_both_panes_survive_pressure() {
     let mut m = model();
     let [a, b, c] = [1, 2, 3].map(PeerId);

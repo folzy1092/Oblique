@@ -104,6 +104,13 @@ impl Timeline {
             incoming.sort_by_key(|m| m.id.0);
             incoming.dedup_by_key(|m| m.id);
         }
+        // A history page can reveal an edit to a previously unloaded hit.
+        // Never offer a jump from stale text to a different revision.
+        self.results.retain(|hit| {
+            !incoming
+                .binary_search_by_key(&hit.id.0, |row| row.id.0)
+                .is_ok_and(|i| incoming[i].text != hit.text)
+        });
         let oldest = incoming[0].id;
         if self.before.is_none() {
             // A stale live edit can arrive before the initial page. Remove
