@@ -53,8 +53,10 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --locked -p oblique --features lab app::captures::tests::both_capture_directories_are_private_before_graphics -- --exact
       - name: Check the seven-slot wizard and four styles in light and dark modes
-        shell: python
+        # Use the same runner shell and native process token as the
+        # directory preflight. Rust still validates owner and grants.
         run: |
+          python - <<'PYCODE'
           import json
           import os
           from pathlib import Path
@@ -74,6 +76,7 @@ jobs:
               raise ValueError("Missing evidence")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as dest:
               print(f"FRAMES={root}", file=dest)
+          PYCODE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Synthetic-UI-${{ matrix.platform }}-${{ github.sha }}-${{ github.run_attempt }}
