@@ -93,6 +93,7 @@ pub struct Model {
     #[cfg(feature = "lab")]
     pub offline_fixture: bool,
     pub change: Option<crate::actions::Change>,
+    pub details: Option<(PeerId, eframe::egui::Id)>,
     pub save_document: Option<crate::attachment::Save>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
@@ -127,6 +128,7 @@ impl Model {
             #[cfg(feature = "lab")]
             offline_fixture: false,
             change: None,
+            details: None,
             save_document: None,
             auth: Auth::Offline,
             qr: None,
@@ -423,7 +425,13 @@ impl Model {
                 dialog.unread = dialog.unread.saturating_add(1);
             }
             dialog.top_message = m.id;
-            dialog.preview = m.text.chars().take(256).collect();
+            if !dialog
+                .group
+                .as_deref()
+                .is_some_and(oblique_telegram::GroupInfo::hide_preview)
+            {
+                dialog.preview = m.text.chars().take(256).collect();
+            }
             if !self.filter.is_empty() {
                 let q = self.filter.trim().to_lowercase();
                 let d = &self.dialogs[index];
@@ -493,6 +501,7 @@ impl Model {
                 } else {
                     self.pages = Default::default();
                     self.change = None;
+                    self.details = None;
                     self.dialogs.clear();
                     self.filtered.clear();
                     self.indices.clear();
@@ -741,6 +750,7 @@ pub mod fixture {
         ];
         let (archive, inbox): (Vec<_>, Vec<_>) = (0..dialogs)
             .map(|i| Dialog {
+                group: None,
                 peer: PeerId(i as i64 + 1),
                 title: if i < names.len() {
                     names[i].into()
@@ -826,6 +836,7 @@ mod tests {
             archived,
             dialogs: range
                 .map(|id| Dialog {
+                    group: None,
                     peer: PeerId(id),
                     title: format!("Dialog {id}"),
                     preview: String::new(),

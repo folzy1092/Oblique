@@ -8,7 +8,9 @@ mod actions;
 mod auth;
 mod chats;
 mod documents;
+mod groups;
 pub use documents::Document;
+pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 mod outbox;
 mod session;
 mod wire;
@@ -279,6 +281,7 @@ impl QrImage {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Dialog {
+    pub group: Option<Box<GroupInfo>>,
     pub peer: PeerId,
     pub title: String,
     pub preview: String,

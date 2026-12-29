@@ -221,3 +221,5 @@ async fn ten_thousand_dialogs_advance_one_bounded_request_at_a_time() {
     }
     assert_eq!(seen, 10_000);
 }
+
+mod groups;

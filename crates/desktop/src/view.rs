@@ -200,6 +200,7 @@ mod tests {
         let peer = PeerId(id);
         m.indices.insert(peer, m.dialogs.len());
         m.dialogs.push(Dialog {
+            group: None,
             peer,
             title: format!("test {id}"),
             preview: "not a draft".to_owned(),

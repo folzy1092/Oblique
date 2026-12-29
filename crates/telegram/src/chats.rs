@@ -11,7 +11,7 @@ use crate::actions::Targets;
 use crate::outbox::Intent;
 use crate::session::{channel_id, chat_id};
 use crate::wire::Wire;
-use crate::{Dialog, Failure, Message, MessageId, PeerId};
+use crate::{Dialog, Failure, GroupInfo, Message, MessageId, PeerId};
 
 const PAGE: i32 = 50;
 
@@ -113,7 +113,12 @@ pub(crate) async fn cache(
     Ok(())
 }
 
-fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, String> {
+struct Identity {
+    title: String,
+    group: Option<Box<GroupInfo>>,
+}
+
+fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> {
     let mut result = HashMap::with_capacity(users.len() + chats.len());
     for user in users {
         if let e::User::User(user) = user {
@@ -127,13 +132,20 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, String> {
             } else {
                 name.trim().to_owned()
             };
-            result.insert(PeerId(user.id), label);
+            result.insert(
+                PeerId(user.id),
+                Identity {
+                    title: label,
+                    group: None,
+                },
+            );
         }
     }
     for chat in chats {
         let Some(id) = PeerInfo::from(&chat).id().bot_api_dialog_id() else {
             continue;
         };
+        let group = Some(Box::new(GroupInfo::project(&chat)));
         let label = match chat {
             e::Chat::Empty(_) => continue,
             e::Chat::Chat(c) => c.title,
@@ -143,7 +155,13 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, String> {
             e::Chat::Community(c) => c.title,
             e::Chat::CommunityForbidden(c) => c.title,
         };
-        result.insert(PeerId(id), label);
+        result.insert(
+            PeerId(id),
+            Identity {
+                title: label,
+                group,
+            },
+        );
     }
     result
 }
@@ -264,7 +282,7 @@ pub(crate) async fn dialogs(
         if !last && !dialog.pinned && dialog.top_message > 0 && date > 0 {
             anchors.push((peer, dialog.top_message, date));
         }
-        let Some(title) = titles.remove(&peer) else {
+        let Some(Identity { title, group }) = titles.remove(&peer) else {
             continue;
         };
         if let (e::Peer::Channel(c), Some(pts)) = (&dialog.peer, dialog.pts)
@@ -275,7 +293,12 @@ pub(crate) async fn dialogs(
         result.push(Dialog {
             peer,
             title,
-            preview,
+            preview: if group.as_deref().is_some_and(GroupInfo::hide_preview) {
+                String::new()
+            } else {
+                preview
+            },
+            group,
             top_message: MessageId(dialog.top_message),
             read_inbox_max_id: MessageId(dialog.read_inbox_max_id),
             unread: u32::try_from(dialog.unread_count).map_err(|_| Failure::Protocol)?,

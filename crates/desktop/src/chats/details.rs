@@ -1,0 +1,258 @@
+//! One read-only details view, docked when space allows and modal in a
+//! narrow window or split chat. It never queues a Telegram command.
+use super::{Glyph, avatar, icon};
+use crate::model::Model;
+use crate::theme::Palette;
+use eframe::egui::{self, Align, Frame, Layout, RichText, ScrollArea, Sense, Ui, Vec2, vec2};
+use oblique_telegram::{
+    Auth, GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits, PeerId,
+};
+
+fn action_label(action: GroupAction) -> &'static str {
+    use GroupAction::*;
+    match action {
+        ChangeInfo => "Изменение сведений",
+        PostMessages => "Публикация сообщений",
+        EditMessages => "Изменение сообщений",
+        DeleteMessages => "Удаление сообщений",
+        BanUsers => "Блокировка участников",
+        InviteUsers => "Приглашение участников",
+        PinMessages => "Закрепление сообщений",
+        AddAdmins => "Назначение администраторов",
+        ManageCall => "Управление видеочатами",
+        ManageTopics => "Управление темами",
+        PostStories => "Публикация историй",
+        EditStories => "Изменение историй",
+        DeleteStories => "Удаление историй",
+        ManageDirectMessages => "Управление личными сообщениями",
+        ManageRanks => "Управление званиями",
+        ManageLinkedPeers => "Управление связанными чатами",
+        ManageWelcomeMessages => "Управление приветствиями",
+        SendMessages => "Отправка сообщений",
+        SendMedia => "Отправка медиа",
+        SendStickers => "Стикеры",
+        SendGifs => "GIF",
+        SendGames => "Игры",
+        SendInline => "Встроенные боты",
+        EmbedLinks => "Предпросмотр ссылок",
+        SendPolls => "Опросы",
+        SendPhotos => "Фотографии",
+        SendVideos => "Видео",
+        SendRoundVideos => "Видеосообщения",
+        SendAudios => "Музыка",
+        SendVoices => "Голосовые сообщения",
+        SendDocs => "Файлы",
+        SendPlain => "Текстовые сообщения",
+        EditRank => "Изменение звания",
+        SendReactions => "Реакции",
+    }
+}
+
+fn summary(info: &GroupDetails) -> String {
+    use GroupKind::*;
+    let kind = match info.kind {
+        Group => "Группа",
+        Supergroup => "Супергруппа",
+        Forum => "Форум",
+        Gigagroup => "Группа для трансляций",
+        Broadcast => "Канал",
+        Community => "Сообщество",
+    };
+    let Some(n) = info.members else {
+        return kind.into();
+    };
+    let forms = if info.kind == Broadcast {
+        ["подписчик", "подписчика", "подписчиков"]
+    } else {
+        ["участник", "участника", "участников"]
+    };
+    let form = match (n % 100, n % 10) {
+        (11..=14, _) => 2,
+        (_, 1) => 0,
+        (_, 2..=4) => 1,
+        _ => 2,
+    };
+    format!("{kind} · {n} {}", forms[form])
+}
+
+fn card(ui: &mut Ui, p: Palette, contents: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(p.high)
+        .inner_margin(14)
+        .corner_radius(p.round)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            contents(ui);
+        });
+    ui.add_space(8.);
+}
+
+fn actions(ui: &mut Ui, p: Palette, heading: &str, items: &[GroupAction], until: i32) {
+    if items.is_empty() {
+        return;
+    }
+    card(ui, p, |ui| {
+        ui.strong(heading);
+        if until > 0
+            && let Ok(date) = jiff::Timestamp::from_second(i64::from(until))
+        {
+            ui.colored_label(
+                p.muted,
+                format!("До {} UTC", date.strftime("%d.%m.%Y, %H:%M")),
+            );
+        }
+        ui.separator();
+        for &item in items {
+            ui.label(action_label(item));
+        }
+    });
+}
+
+fn permissions(ui: &mut Ui, p: Palette, info: &GroupDetails) {
+    if let Some(role) = info.role {
+        let role = match role {
+            GroupRole::Owner => "Владелец",
+            GroupRole::Admin => "Администратор",
+            GroupRole::Member if info.kind == GroupKind::Broadcast => "Подписчик",
+            GroupRole::Member => "Участник",
+        };
+        card(ui, p, |ui| {
+            ui.label("Ваша роль");
+            ui.strong(role);
+        });
+    }
+    actions(ui, p, "Права администратора", &info.admin, 0);
+    for (title, limits) in [
+        ("Ваши ограничения", &info.personal),
+        ("Ограничения по умолчанию", &info.defaults),
+    ] {
+        if let Some(Limits {
+            actions: items,
+            until_date,
+        }) = limits
+        {
+            actions(ui, p, title, items, *until_date);
+        }
+    }
+}
+
+pub(super) fn panel(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
+    let Some(d) = m.dialog(peer) else { return true };
+    let close = ui
+        .allocate_ui_with_layout(
+            vec2(ui.available_width(), 42.),
+            Layout::right_to_left(Align::Center),
+            |ui| icon(ui, Glyph::Close, "Закрыть сведения", false, p).clicked(),
+        )
+        .inner;
+    let group = d.group.as_deref();
+    ScrollArea::vertical()
+        .id_salt(("details", m.scope, peer))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(98.), Sense::hover());
+                avatar(ui, r.center(), 46., d.peer, &d.title, p);
+                ui.add_space(8.);
+                ui.label(RichText::new(&d.title).size(18.).strong());
+                if let Some(group) = group {
+                    match group {
+                        GroupInfo::Active(info) => {
+                            ui.colored_label(p.muted, summary(info));
+                            if info.protected {
+                                ui.colored_label(p.muted, "Пересылка ограничена");
+                            }
+                        }
+                        GroupInfo::Unavailable => {
+                            ui.colored_label(p.danger, "Доступ ограничен");
+                        }
+                        GroupInfo::Inactive => {
+                            ui.label("Группа больше не активна");
+                        }
+                        GroupInfo::Migrated => {
+                            ui.label("Группа преобразована в супергруппу");
+                        }
+                        GroupInfo::Left => {
+                            ui.label("Вы не состоите в этом чате");
+                        }
+                        GroupInfo::Partial => {
+                            ui.label("Недостаточно данных о чате");
+                        }
+                    }
+                }
+                if d.archived || d.pinned || group.is_none() {
+                    ui.colored_label(
+                        p.muted,
+                        if d.archived {
+                            "В архиве"
+                        } else if d.pinned {
+                            "Закреплён"
+                        } else {
+                            "Чат"
+                        },
+                    );
+                }
+                if group.is_some() {
+                    ui.label(
+                        RichText::new("По данным при загрузке списка чатов")
+                            .small()
+                            .color(p.muted),
+                    );
+                }
+            });
+            ui.add_space(16.);
+            if let Some(GroupInfo::Active(info)) = group {
+                permissions(ui, p, info);
+            }
+            if !matches!(group, Some(GroupInfo::Unavailable)) {
+                card(ui, p, |ui| {
+                    ui.label("Непрочитанные");
+                    ui.strong(d.unread.to_string());
+                    ui.separator();
+                    ui.label("Загружено сообщений");
+                    ui.strong(
+                        m.timelines
+                            .get(&peer)
+                            .map_or(0, |t| t.rows.len())
+                            .to_string(),
+                    );
+                });
+            }
+        });
+    close
+}
+
+pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool) {
+    let Some((peer, opener)) = m.details.take() else {
+        return;
+    };
+    if m.auth != Auth::Authorized
+        || m.change.is_some()
+        || !(m.primary == Some(peer) || (split && m.secondary == Some(peer)))
+    {
+        return;
+    }
+    let id = egui::Id::unique(("details-modal", m.scope, peer));
+    let size = ctx.content_rect().size();
+    let result = egui::Modal::new(id)
+        .frame(
+            Frame::new()
+                .fill(p.surface)
+                .corner_radius(p.round)
+                .inner_margin(14),
+        )
+        .show(ctx, |ui| {
+            ui.set_width((size.x - 64.).clamp(210., 340.));
+            ui.set_max_height((size.y - 64.).clamp(140., 680.));
+            panel(ui, m, p, peer)
+        });
+    if result.inner || result.should_close() {
+        ctx.memory_mut(|mem| mem.request_focus(opener));
+        ctx.request_repaint();
+    } else {
+        m.details = Some((peer, opener));
+    }
+}
+
+#[cfg(test)]
+mod tests;

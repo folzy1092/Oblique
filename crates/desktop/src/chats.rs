@@ -1,3 +1,5 @@
+mod details;
+
 use crate::chat_keys;
 use crate::model::{DialogPage, Model};
 use crate::profile::Settings;
@@ -527,54 +529,6 @@ fn scrolling_to_the_list_tail_queues_one_page_and_waits_for_retry_on_error() {
     assert_eq!(model.page(), DialogPage::Retry);
 }
 
-fn details(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
-    let mut close = false;
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), 42.),
-        Layout::right_to_left(Align::Center),
-        |ui| {
-            close = icon(ui, Glyph::Close, "Закрыть сведения", false, p).clicked();
-        },
-    );
-    if let Some(d) = m.dialog(peer) {
-        ui.vertical_centered(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(98.), Sense::hover());
-            avatar(ui, r.center(), 46., d.peer, &d.title, p);
-            ui.add_space(8.);
-            ui.label(RichText::new(&d.title).size(18.).strong());
-            ui.label(
-                RichText::new(if d.archived {
-                    "В архиве"
-                } else if d.pinned {
-                    "Закреплён"
-                } else {
-                    "Чат"
-                })
-                .color(p.muted),
-            );
-        });
-        ui.add_space(16.);
-        Frame::new()
-            .fill(p.high)
-            .inner_margin(16)
-            .corner_radius(p.round)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label("Непрочитанные");
-                ui.strong(d.unread.to_string());
-                ui.separator();
-                ui.label("Загружено сообщений");
-                ui.strong(
-                    m.timelines
-                        .get(&peer)
-                        .map_or(0, |t| t.rows.len())
-                        .to_string(),
-                );
-            });
-    }
-    close
-}
-
 fn message_clock(
     seconds: i32,
     edited: bool,
@@ -832,6 +786,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
 }
 
 struct ChatAppearance<'a> {
+    dock_details: bool,
     palette: Palette,
     wallpaper: &'a mut oblique_wallpaper::Wallpaper,
 }
@@ -874,28 +829,27 @@ fn pane(
                                 m.primary = m.secondary.take();
                             }
                         }
-                        if ui
-                            .add_sized(
-                                [
-                                    ui.available_width()
-                                        - if wide && !secondary { 133. } else { 48. },
-                                    33.,
-                                ],
-                                egui::Label::new(RichText::new(&title).size(16.).strong())
-                                    .truncate()
-                                    .sense(Sense::click()),
-                            )
-                            .clicked()
-                        {
-                            s.profile = !s.profile;
-                            route = Some(Route::Save);
-                        }
+                        let title_button = ui.add_sized(
+                            [
+                                ui.available_width() - if wide && !secondary { 133. } else { 48. },
+                                33.,
+                            ],
+                            egui::Label::new(RichText::new(&title).size(16.).strong())
+                                .truncate()
+                                .sense(Sense::click()),
+                        );
+                        let mut opener = title_button.clicked().then_some(title_button.id);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if wide && !secondary {
-                                if icon(ui, Glyph::Info, "Сведения", s.profile, p).clicked()
-                                {
-                                    s.profile = !s.profile;
-                                    route = Some(Route::Save);
+                                let info = icon(
+                                    ui,
+                                    Glyph::Info,
+                                    "Сведения",
+                                    s.profile && style.dock_details,
+                                    p,
+                                );
+                                if info.clicked() {
+                                    opener = Some(info.id);
                                 }
                                 if icon(
                                     ui,
@@ -919,6 +873,14 @@ fn pane(
                                 chat_keys::show_search(ui.ctx(), m.scope, peer, !visible);
                             }
                         });
+                        if let Some(opener) = opener {
+                            if style.dock_details {
+                                s.profile = !s.profile;
+                                route = Some(Route::Save);
+                            } else {
+                                m.details = Some((peer, opener));
+                            }
+                        }
                     });
                 });
             if chat_keys::search_open(ui.ctx(), m.scope, peer)
@@ -1074,10 +1036,6 @@ pub fn render(
     wallpaper: &mut oblique_wallpaper::Wallpaper,
 ) -> Option<Route> {
     crate::attachment::status(ui, m);
-    let mut style = ChatAppearance {
-        palette: p,
-        wallpaper,
-    };
     let w = ui.available_width();
     let compact = w < 790.;
     let keys = chat_keys::handle(ui.ctx(), m, compact);
@@ -1162,6 +1120,11 @@ pub fn render(
     };
     let split = ui.available_width() >= 720.;
     keys.focus_panes(ui.ctx(), m, split);
+    let mut style = ChatAppearance {
+        palette: p,
+        wallpaper,
+        dock_details: ui.available_width() >= 710. && !(split && m.secondary.is_some()),
+    };
     if let Some(other) = m.secondary.filter(|_| split) {
         let width = ui.available_width();
         Panel::right("second")
@@ -1172,18 +1135,20 @@ pub fn render(
             .show(ui, |ui| {
                 route = pane(ui, m, other, true, &mut style, s, true).or(route.take());
             });
-    } else if s.profile && ui.available_width() >= 710. {
+    } else if s.profile && style.dock_details {
         Panel::right("profile")
             .resizable(false)
             .show_separator_line(false)
             .exact_size((w * 0.19).clamp(244., 360.))
             .frame(Frame::new().fill(p.surface).inner_margin(14))
             .show(ui, |ui| {
-                if details(ui, m, p, peer) {
+                if details::panel(ui, m, p, peer) {
                     s.profile = false;
                     route = Some(Route::Save);
                 }
             });
     }
-    pane(ui, m, peer, false, &mut style, s, split).or(route.take())
+    let route = pane(ui, m, peer, false, &mut style, s, split).or(route);
+    details::modal(ui.ctx(), m, p, split);
+    route
 }
