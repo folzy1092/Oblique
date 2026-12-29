@@ -379,6 +379,18 @@ def policy(key, mapped, visibility):
         return "skip", "MIG-06 · installer, migration or runtime state", EXCEPTION
     if mapped:
         reason = "MIG-06 · typed data only, no action or UI activation"
+        if key in {
+            "maw_glass", "md3", "maw_base_md3", "maw_accent_color", "maw_rail_compact",
+            "maw_quick_bar_enabled", "maw_quick_bar_show_names", "maw_hide_chatlist_avatars",
+            "maw_avatar_shape", "maw_avatar_rotate", "maw_glass_radius", "maw_glass_bubble_opacity",
+            "maw_glass_opacity", "maw_opt_static_md3e", "maw_anim_hover", "md3_rounded_selection",
+            "maw_studio_bg_style", "maw_studio_bg_fps", "maw_studio_bg_res", "time_with_seconds",
+        }:
+            reason = "MIG-06 · affects local appearance, device parity pending"
+        elif key in {"maw_rail_items", "maw_rail_bottom_items", "maw_rail_nav_pos", "maw_rail_show_theme"}:
+            reason = "MIG-06 · compatible shortcuts only, core actions remain accessible"
+        elif key == "exd_paste_guard":
+            reason = "MIG-06 · imported choice controls local warnings and confirmation"
         if key in ORPHANS or key in REDIRECTS or key in ("wide_posts_group", "maw_live_wallpaper"):
             reason = "MIG-06 · inert only, " + visibility
         return "map", reason, IN_PROGRESS
@@ -451,6 +463,8 @@ def custom_rows(source, rust_rules):
         ]
         if status == EXCEPTION:
             parity[8:11] = ["no activation or effect", reason, EXCEPTION]
+        elif key == "exd_paste_guard":
+            reason = "MIG-06 · imported choice controls local warnings and confirmation"
         elif key in ORPHANS or key in REDIRECTS or key in ("wide_posts_group", "maw_live_wallpaper"):
             parity[8:11] = ["confirm true backing field", visibility, BLOCKED]
         elif status == BLOCKED:

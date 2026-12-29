@@ -47,3 +47,14 @@ def progress(features, project):
     record("RPC.api.channels.getMessages RPC.api.messages.getMessages RPC.api.messages.editMessage "
            "RPC.api.messages.deleteMessages RPC.api.messages.toggleDialogPin RPC.api.folders.editPeerFolders",
            "crates/telegram/src/actions.rs", "synthetic action checks, no live acceptance")
+    record("CFG.md3", "crates/desktop/src/wizard.rs", "local style resolution")
+    record("CFG.maw_rail_items CFG.maw_rail_bottom_items CFG.maw_rail_nav_pos CFG.maw_rail_show_theme",
+           "crates/desktop/src/navigation.rs", "ordered compatible shortcuts, app defaults and native undo")
+    record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",
+           "bounded explicit UTF-8 document download, no CDN or resume")
+    record("RPC.api.auth.logOut", "crates/telegram/src/account.rs", "explicit logout, live verification pending")
+    record("RPC.api.account.getPassword RPC.api.auth.checkPassword", "crates/telegram/src/wire.rs",
+           "delegated sign-in flow, no live account verification")
+    record("MOD.maw_presets_store", "crates/migration/src/lib.rs", "local explicit-only import and reviewed undo")
+    record("CFG.exd_paste_guard MOD.exd_safety", "crates/desktop/src/paste_guard.rs",
+           "1648 Qt comparisons, scoped confirmation and volatile drafts, link warnings pending")
