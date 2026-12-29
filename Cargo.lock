@@ -212,6 +212,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
+ "getrandom",
  "rustix",
  "serde",
  "serde_json",

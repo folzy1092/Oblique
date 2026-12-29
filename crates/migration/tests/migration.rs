@@ -528,3 +528,50 @@ fn truncated_and_mutated_export_never_panics_or_writes() {
     }
     assert_eq!(files(&lab.root).len(), 1);
 }
+
+#[test]
+fn guarded_settings_export_is_atomic_and_never_replaces_a_file() {
+    use oblique_migration::export_settings_to;
+    let lab = Lab::new();
+    let source = lab.preset(json!({"maw_glass":false,"ghost_typing":true,"unknown":"private"}));
+    let plan = preview_preset(&source).unwrap();
+    let profile = plan.profile();
+    let target = lab.path("Oblique.obliquepreset");
+    export_settings_to(profile, &target).unwrap();
+    let before = files(&lab.root);
+    assert_eq!(
+        export_settings_to(profile, &target),
+        Err(Error::ExportExists)
+    );
+    assert_eq!(
+        export_settings_to(profile, &source),
+        Err(Error::UnsupportedSource)
+    );
+    assert_eq!(
+        export_settings_to(profile, &lab.path("tdata/never.obliquepreset")),
+        Err(Error::UnsafePath)
+    );
+    assert_eq!(
+        export_settings_to(profile, &lab.path("safe/../other.obliquepreset")),
+        Err(Error::UnsafePath)
+    );
+    assert_eq!(files(&lab.root), before);
+    let exported = fs::read_to_string(&target).unwrap();
+    assert!(
+        !exported.contains("ghost")
+            && !exported.contains("private")
+            && !exported.contains("ignored")
+    );
+    let imported = preview_preset(&target).unwrap();
+    assert_eq!(imported.profile().style(), profile.style());
+    assert_eq!(imported.summary().skipped, 0);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&lab.root, lab.path("redirect")).unwrap();
+        assert_eq!(
+            export_settings_to(profile, &lab.path("redirect/blocked.obliquepreset")),
+            Err(Error::UnsafePath)
+        );
+        assert!(!lab.path("blocked.obliquepreset").exists());
+    }
+}

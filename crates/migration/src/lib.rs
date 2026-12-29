@@ -5,6 +5,7 @@
 //! destination. A separate opt-in feature exercises ordered **synthetic** slots.
 #![forbid(unsafe_code)]
 
+mod export;
 #[cfg(feature = "fixtures")]
 mod fixtures;
 mod journal;
@@ -21,6 +22,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+pub use export::export_settings_to;
 #[cfg(feature = "fixtures")]
 pub use fixtures::{FixtureView, preview_fixture, write_fixture};
 pub use journal::{reopen, rollback};
@@ -238,6 +240,8 @@ pub enum Error {
     InvalidSetting,
     #[error("No compatible settings were found. The original is unchanged.")]
     NoSettings,
+    #[error("Choose a new file name. An existing export will never be overwritten.")]
+    ExportExists,
     #[error("The settings checksum is incorrect.")]
     Checksum,
     #[error("The source changed after preview. Review a new preview.")]

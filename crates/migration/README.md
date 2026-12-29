@@ -27,6 +27,10 @@ All source paths below are relative to Telegram/SourceFiles in that revision.
   `oblique-preferences-v1`. The SHA-256 covers canonical JSON of the explicit
   settings object. This detects accidental corruption, and conveys no trust.
   Export omits accounts, source path, report and named presets.
+  Use `export_settings_to` for exclusive creation. The selected file must
+  be new and outside tdata. Linux and macOS publish by exclusive rename.
+  Windows requires a filesystem supporting hard links. An interrupted
+  Windows export may need to be repeated using a new name.
 * `src/rules.rs` defines 222 typed preferences. The rules are derived from
   MawGram's defaults, preset schema and actual UI consumers, with stricter
   navigation and color validation. Values remain inert until an Oblique

@@ -16,6 +16,7 @@ fixtures = []
 [dependencies]
 cap-fs-ext = "4"
 cap-std = "4"
+getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
