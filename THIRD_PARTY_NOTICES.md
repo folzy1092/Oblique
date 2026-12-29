@@ -4,11 +4,12 @@ Oblique is an independent unofficial Telegram client, licensed GPL-3.0-or-later.
 The Telegram Desktop Authors (2014–2026), MawGram, exDesktop, exteraGram and
 AyuGram contributors retain the rights to their respective work. We use
 [MawGram 0.7.0](https://github.com/folzy1092/MawGram/tree/005e8da85278b1840fb67e38e31a21a6d253cd76)
-as a behavioural and settings compatibility reference. LEGAL and
-docs/LICENSE.MawGram preserve its upstream notices verbatim. The upstream
-OpenSSL exception concerns the covered upstream code only. No Telegram
-logo, upstream application credentials, Python SDK or compiled MawGram
-client is included. See docs/mawgram.gitlinks for the reference tree's
+as a behavioural and settings compatibility reference. `LEGAL` and
+`LICENSE.MawGram` preserve its upstream notices verbatim. The source tree
+keeps `LICENSE.MawGram` in `docs/`. Packaged builds put it beside this file.
+The upstream OpenSSL exception concerns the covered upstream code only.
+No Telegram logo, upstream application credentials, Python SDK or compiled
+MawGram client is included. See docs/mawgram.gitlinks for the reference tree's
 submodules. Those gitlinks are inventory data, not linked libraries.
 
 The HSL palette in crates/desktop/src/theme.rs adapts the tonal roles from
@@ -68,10 +69,10 @@ The Oblique authors adapted the following files on 2026-12-29.
 The implementation of the OpenGL renderer, full-screen triangle, composite
 shader, cache, worker, tests and egui layout is new Oblique code. The original
 file has no separate file-level copyright header. The upstream
-[LEGAL](../../LEGAL) and [LICENSE](../../docs/LICENSE.MawGram) apply to the
-covered upstream work. The upstream OpenSSL linking exception is limited
-to the portions it covers. No such exception is added to Oblique's own code.
-Retain these notices and the [GNU GPL](../../LICENSE). When distributing a
+[LEGAL](LEGAL) and `LICENSE.MawGram` apply to the covered upstream work.
+The upstream OpenSSL linking exception is limited to the portions it covers.
+No such exception is added to Oblique's own code.
+Retain these notices and the [GNU GPL](LICENSE). When distributing a
 binary, provide its complete corresponding source including the shaders and
 build scripts under the applicable GPL terms. There is no warranty.
 
@@ -92,3 +93,18 @@ distributed packages, including for transitive dependencies.
 
 The native application uses the OpenGL implementation supplied by the OS
 or installed driver. This crate does not ship a graphics driver or Qt.
+
+# macOS package authors
+
+The `package.authors` fields in the published `Cargo.toml` files credit
+Mads Marquart for [block2 0.6.2](https://crates.io/api/v1/crates/block2/0.6.2/download),
+[objc2 0.6.5](https://crates.io/api/v1/crates/objc2/0.6.5/download) and
+[objc2-encode 4.1.0](https://crates.io/api/v1/crates/objc2-encode/4.1.0/download).
+[dispatch2 0.3.1](https://crates.io/api/v1/crates/dispatch2/0.3.1/download)
+credits Mads Marquart and Mary.
+[dispatch 0.2.0](https://crates.io/api/v1/crates/dispatch/0.2.0/download)
+credits Steven Sheldon.
+
+The Apple SDK redistribution terms and the copyright notice for `dispatch`
+0.2.0 still need confirmation. See `DEPENDENCY_NOTICES.txt` in the package
+for the upstream evidence and archive checksums.
