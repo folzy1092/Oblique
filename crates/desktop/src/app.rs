@@ -1631,13 +1631,60 @@ mod tests {
     }
     #[test]
     fn seven_slot_ui_preview_cancel_commit_restart_and_rollback() {
+        const CASE: &str = "app::tests::seven_slot_ui_preview_cancel_commit_restart_and_rollback";
+        const CHILD: &str = "OBLIQUE_TEST_WIZARD_STAGE";
+        if let Ok(phase) = std::env::var(CHILD) {
+            // The parent starts the same test executable with a fresh process
+            // and the synthetic folder as its only working directory.
+            let root = std::env::current_dir().unwrap();
+            assert_eq!(root.file_name().unwrap(), "lab");
+            assert!(root.join("synthetic/oblique-synthetic-v1.json").is_file());
+            let mut lab = Lab::new(root, false);
+            assert!(lab.app.client.is_none() && lab.app.local.is_none());
+            match phase.as_str() {
+                "committed" => {
+                    lab.click("Перенести из MawGram");
+                    lab.click("Продолжить");
+                    assert_eq!(lab.app.settings.slots, [1, 4, 2, 7, 6, 5, 3]);
+                    assert_eq!(lab.app.settings.active, 7);
+                    assert_eq!(lab.app.settings.wallpaper.style(), 3);
+                    assert_eq!(lab.app.model.primary, Some(tg::PeerId(601)));
+                    assert_eq!(lab.app.model.drafts[&601], "Synthetic draft 6");
+                    assert!(lab.app.model.pending.is_empty());
+                }
+                "cancelled" | "undone" => {
+                    assert!(lab.app.wizard.current.is_none());
+                    assert_eq!(lab.app.settings.active, 1);
+                    assert_eq!(lab.app.settings.slots, [1]);
+                    assert!(lab.app.model.drafts.is_empty());
+                    assert!(lab.app.model.primary.is_none());
+                }
+                _ => panic!("unknown synthetic checkpoint"),
+            }
+            assert!(lab.app.client.is_none() && lab.app.local.is_none());
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let root = crate::lab_dir(&tmp).unwrap().join("lab");
+        let cold = |phase: &str| {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(&root)
+                .env(CHILD, phase)
+                .args(["--exact", CASE, "--test-threads=1"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "cold phase {phase} failed");
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        };
         let mut lab = Lab::new(root.clone(), false);
         lab.click("Перенести из MawGram");
         lab.click("Тестовый профиль • 7 аккаунтов");
         lab.click("Отменить");
         assert!(!root.join("import").exists());
+        let source = root.join("synthetic/oblique-synthetic-v1.json");
+        let original = std::fs::read(&source).unwrap();
+        cold("cancelled");
         lab.click("Тестовый профиль • 7 аккаунтов");
         lab.click("Перенести настройки");
         let profile = lab.app.wizard.current.as_ref().unwrap();
@@ -1646,6 +1693,8 @@ mod tests {
         assert_eq!(lab.app.settings.active, 7);
         assert!(lab.app.client.is_none());
         drop(lab);
+        cold("committed");
+        assert_eq!(std::fs::read(&source).unwrap(), original);
         let mut lab = Lab::new(root.clone(), false);
         assert_eq!(lab.app.wizard.current.as_ref().unwrap().active(), Some(6));
         lab.click("Перенести из MawGram");
@@ -1686,6 +1735,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        drop(lab);
+        cold("undone");
+        assert_eq!(std::fs::read(&source).unwrap(), original);
     }
     #[test]
     fn native_components_virtualize_a_large_timeline_and_preserve_split_drafts() {
