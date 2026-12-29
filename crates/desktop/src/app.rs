@@ -1322,7 +1322,13 @@ impl eframe::App for App {
             if ctx.input(|i| i.key_pressed(Key::F5)) {
                 self.settings.theme.night = Some(true);
             }
-            if ctx.input(|i| !i.modifiers.any() && i.key_pressed(Key::F6)) {
+            if ctx.input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(event, egui::Event::Key {
+                        key: Key::F6, pressed: true, modifiers, ..
+                    } if modifiers.is_none())
+                })
+            }) {
                 self.settings.theme.night = Some(false);
             }
             if ctx.input(|i| i.key_pressed(Key::F8)) {
@@ -1343,10 +1349,13 @@ impl eframe::App for App {
             self.page,
             Page::Settings | Page::About | Page::Accounts | Page::Player | Page::SignOut
         ) && self.model.change.is_none()
-            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && self.job.is_none()
             && !self.wizard.busy()
             && !self.updates.busy()
+            && !egui::Popup::is_any_open(&ctx)
+            && ctx.memory(|mem| mem.top_modal_layer().is_none())
+            // A single press must not also close a chat after back() changes pages.
+            && ctx.input_mut(|i| i.focused && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.back();
         }
@@ -1586,6 +1595,40 @@ mod tests {
             m.commands.as_slice(),
             [Command::Dialogs { archived: false }]
         ));
+    }
+
+    #[test]
+    fn chat_keys_do_not_leak_across_back_or_lock() {
+        use egui::{Key, Modifiers};
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("lab"), false);
+        crate::model::fixture::load(&mut lab.app.model, 3, 10);
+        let key = |key, modifiers| {
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .into()
+        };
+        lab.app.go(Page::Settings);
+        lab.draw(vec![]);
+        lab.draw(key(Key::Escape, Modifiers::NONE));
+        assert_eq!(lab.app.page, Page::Chats);
+        assert_eq!(lab.app.model.primary, Some(tg::PeerId(1)));
+        let before = lab.app.settings.theme.night;
+        lab.draw(key(Key::F6, Modifiers::COMMAND));
+        assert_eq!(lab.app.settings.theme.night, before);
+        let id = crate::chat_keys::composer_id(lab.app.model.scope, tg::PeerId(1));
+        assert!(lab.ctx.memory(|mem| mem.has_focus(id)));
+        forget_inputs(&lab.ctx);
+        lab.app.go(Page::Unlock);
+        lab.draw(key(Key::PageDown, Modifiers::COMMAND));
+        assert_eq!(lab.app.page, Page::Unlock);
+        assert_eq!(lab.app.model.primary, Some(tg::PeerId(1)));
     }
 
     #[test]

@@ -286,171 +286,181 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let mut picked = None;
     let n = m.filtered.len();
     let salt = ("dialogs", m.scope, m.archived);
-    let mut area = ScrollArea::vertical()
-        .id_salt(salt)
-        .auto_shrink([false, false]);
+    let mut dialogs_scroll_area = ScrollArea::vertical();
     if let Some(row) = reveal {
         let top = row as f32 * (height + ui.spacing().item_spacing.y);
         let bottom = top + height;
         let offset = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(salt))
             .map_or(0., |state| state.clamped_offset().y);
         let visible = ui.available_height().max(height);
-        area = area.vertical_scroll_offset(offset.clamp(bottom - visible, top));
+        dialogs_scroll_area =
+            dialogs_scroll_area.vertical_scroll_offset(offset.clamp(bottom - visible, top));
     }
-    area.show_rows(
-        ui,
-        height,
-        n + usize::from(m.page() != DialogPage::End),
-        |ui, range| {
-            m.prefetch_dialogs(range.end);
-            for row in range {
-                if row == n {
-                    if m.page() == DialogPage::Loading {
-                        ui.spinner();
-                    } else {
-                        let label = if m.page() == DialogPage::Retry {
-                            "Повторить загрузку"
+    dialogs_scroll_area
+        .id_salt(salt)
+        .auto_shrink([false, false])
+        .show_rows(
+            ui,
+            height,
+            n + usize::from(m.page() != DialogPage::End),
+            |ui, range| {
+                m.prefetch_dialogs(range.end);
+                for row in range {
+                    if row == n {
+                        if m.page() == DialogPage::Loading {
+                            ui.spinner();
                         } else {
-                            "Ещё диалоги"
-                        };
-                        if p.action(ui, label, false).clicked() {
-                            m.request_dialogs();
+                            let label = if m.page() == DialogPage::Retry {
+                                "Повторить загрузку"
+                            } else {
+                                "Ещё диалоги"
+                            };
+                            if p.action(ui, label, false).clicked() {
+                                m.request_dialogs();
+                            }
                         }
+                        continue;
                     }
-                    continue;
-                }
-                let d = &m.dialogs[m.filtered[row]];
-                let selected = Some(d.peer) == m.primary || Some(d.peer) == m.secondary;
-                let (_, r) = ui.allocate_space(vec2(ui.available_width(), height));
-                let response = ui.interact(r, chat_keys::row_id(m.scope, d.peer), Sense::click());
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::Role::Button, true, selected, d.title.as_str())
-                });
-                if response.clicked() {
-                    picked = Some((d.peer, response.clicked_by(egui::PointerButton::Primary)));
-                }
-                response.context_menu(|ui| {
-                    if ui
-                        .button(if d.pinned {
-                            "Открепить"
-                        } else {
-                            "Закрепить"
-                        })
-                        .clicked()
-                    {
-                        m.commands.push(Command::PinDialog {
-                            peer: d.peer,
-                            pinned: !d.pinned,
-                        });
-                        ui.close();
+                    let d = &m.dialogs[m.filtered[row]];
+                    let selected = Some(d.peer) == m.primary || Some(d.peer) == m.secondary;
+                    let (_, r) = ui.allocate_space(vec2(ui.available_width(), height));
+                    let response =
+                        ui.interact(r, chat_keys::row_id(m.scope, d.peer), Sense::click());
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            true,
+                            selected,
+                            d.title.as_str(),
+                        )
+                    });
+                    if response.clicked() {
+                        picked = Some((d.peer, response.clicked_by(egui::PointerButton::Primary)));
                     }
-                    if ui
-                        .button(if d.archived {
-                            "Вернуть из архива"
-                        } else {
-                            "В архив"
-                        })
-                        .clicked()
-                    {
-                        m.commands.push(Command::Archive {
-                            peer: d.peer,
-                            archived: !d.archived,
-                        });
-                        ui.close();
+                    response.context_menu(|ui| {
+                        if ui
+                            .button(if d.pinned {
+                                "Открепить"
+                            } else {
+                                "Закрепить"
+                            })
+                            .clicked()
+                        {
+                            m.commands.push(Command::PinDialog {
+                                peer: d.peer,
+                                pinned: !d.pinned,
+                            });
+                            ui.close();
+                        }
+                        if ui
+                            .button(if d.archived {
+                                "Вернуть из архива"
+                            } else {
+                                "В архив"
+                            })
+                            .clicked()
+                        {
+                            m.commands.push(Command::Archive {
+                                peer: d.peer,
+                                archived: !d.archived,
+                            });
+                            ui.close();
+                        }
+                        let alongside = ui.button("Открыть рядом");
+                        if alongside.clicked() {
+                            m.split_pick = true;
+                            picked =
+                                Some((d.peer, alongside.clicked_by(egui::PointerButton::Primary)));
+                            ui.close();
+                        }
+                    });
+                    if selected || response.hovered() || response.has_focus() {
+                        ui.painter().rect_filled(
+                            r,
+                            if s.theme.rounded_selection {
+                                p.round
+                            } else {
+                                0
+                            },
+                            if selected { p.selected } else { p.panel },
+                        );
                     }
-                    if ui.button("Открыть рядом").clicked() {
-                        m.split_pick = true;
-                        picked = Some((d.peer, true));
-                        ui.close();
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(
+                            r,
+                            if s.theme.rounded_selection {
+                                p.round
+                            } else {
+                                0
+                            },
+                            Stroke::new(2., p.primary),
+                            egui::StrokeKind::Inside,
+                        );
                     }
-                });
-                if selected || response.hovered() || response.has_focus() {
-                    ui.painter().rect_filled(
-                        r,
-                        if s.theme.rounded_selection {
-                            p.round
-                        } else {
-                            0
-                        },
-                        if selected { p.selected } else { p.panel },
-                    );
-                }
-                if response.has_focus() {
-                    ui.painter().rect_stroke(
-                        r,
-                        if s.theme.rounded_selection {
-                            p.round
-                        } else {
-                            0
-                        },
-                        Stroke::new(2., p.primary),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                let radius = height * 0.36;
-                let center = pos2(r.left() + radius + 9., r.center().y);
-                let x = if s.theme.hide_avatars {
-                    r.left() + 11.
-                } else {
-                    avatar(ui, center, radius, d.peer, &d.title, p);
-                    center.x + radius + 11.
-                };
-                let mut right = r.right() - 10.;
-                if d.unread > 0 {
-                    let label = if d.unread >= 1000 {
-                        "999+".into()
+                    let radius = height * 0.36;
+                    let center = pos2(r.left() + radius + 9., r.center().y);
+                    let x = if s.theme.hide_avatars {
+                        r.left() + 11.
                     } else {
-                        d.unread.to_string()
+                        avatar(ui, center, radius, d.peer, &d.title, p);
+                        center.x + radius + 11.
                     };
-                    let width = 14. + label.len() as f32 * 7.5;
-                    let badge = Rect::from_center_size(
-                        pos2(right - width * 0.5, center.y + 10.),
-                        vec2(width, 22.),
+                    let mut right = r.right() - 10.;
+                    if d.unread > 0 {
+                        let label = if d.unread >= 1000 {
+                            "999+".into()
+                        } else {
+                            d.unread.to_string()
+                        };
+                        let width = 14. + label.len() as f32 * 7.5;
+                        let badge = Rect::from_center_size(
+                            pos2(right - width * 0.5, center.y + 10.),
+                            vec2(width, 22.),
+                        );
+                        ui.painter().rect_filled(badge, 11, p.primary);
+                        ui.painter().text(
+                            badge.center(),
+                            Align2::CENTER_CENTER,
+                            label,
+                            FontId::proportional(12.),
+                            p.on_primary,
+                        );
+                        right -= width + 6.;
+                    }
+                    if d.pinned {
+                        ui.painter().circle_filled(
+                            pos2(r.right() - 19., center.y - 11.),
+                            3.,
+                            p.primary,
+                        );
+                    }
+                    let painter = ui.painter_at(Rect::from_min_max(
+                        pos2(x, r.top()),
+                        pos2(right, r.bottom()),
+                    ));
+                    painter.text(
+                        pos2(x, center.y - 10.),
+                        Align2::LEFT_CENTER,
+                        d.title.chars().take(80).collect::<String>(),
+                        FontId::proportional(16.),
+                        p.text,
                     );
-                    ui.painter().rect_filled(badge, 11, p.primary);
-                    ui.painter().text(
-                        badge.center(),
-                        Align2::CENTER_CENTER,
-                        label,
-                        FontId::proportional(12.),
-                        p.on_primary,
+                    let draft = m.drafts.get(&d.peer.0).filter(|d| !d.is_empty());
+                    let preview = if let Some(text) = draft {
+                        format!("Черновик  {}", text.chars().take(85).collect::<String>())
+                    } else {
+                        d.preview.chars().take(85).collect()
+                    };
+                    painter.text(
+                        pos2(x, center.y + 12.),
+                        Align2::LEFT_CENTER,
+                        preview.replace(['\n', '\r'], " "),
+                        FontId::proportional(14.),
+                        if draft.is_some() { p.primary } else { p.muted },
                     );
-                    right -= width + 6.;
                 }
-                if d.pinned {
-                    ui.painter().circle_filled(
-                        pos2(r.right() - 19., center.y - 11.),
-                        3.,
-                        p.primary,
-                    );
-                }
-                let painter = ui.painter_at(Rect::from_min_max(
-                    pos2(x, r.top()),
-                    pos2(right, r.bottom()),
-                ));
-                painter.text(
-                    pos2(x, center.y - 10.),
-                    Align2::LEFT_CENTER,
-                    d.title.chars().take(80).collect::<String>(),
-                    FontId::proportional(16.),
-                    p.text,
-                );
-                let draft = m.drafts.get(&d.peer.0).filter(|d| !d.is_empty());
-                let preview = if let Some(text) = draft {
-                    format!("Черновик  {}", text.chars().take(85).collect::<String>())
-                } else {
-                    d.preview.chars().take(85).collect()
-                };
-                painter.text(
-                    pos2(x, center.y + 12.),
-                    Align2::LEFT_CENTER,
-                    preview.replace(['\n', '\r'], " "),
-                    FontId::proportional(14.),
-                    if draft.is_some() { p.primary } else { p.muted },
-                );
-            }
-        },
-    );
+            },
+        );
     if let Some((peer, pointer)) = picked {
         if pointer {
             m.open(peer);
@@ -632,7 +642,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
             before: t.rows.first().map(|m| m.id),
         });
     }
-    if !t.finding && !t.results.is_empty() {
+    if chat_keys::search_open(ui.ctx(), m.scope, peer) && !t.finding && !t.results.is_empty() {
         Frame::new()
             .fill(p.panel)
             .corner_radius(12)
@@ -1151,7 +1161,7 @@ pub fn render(
         return route;
     };
     let split = ui.available_width() >= 720.;
-    keys.focus_composer(ui.ctx(), m, split);
+    keys.focus_panes(ui.ctx(), m, split);
     if let Some(other) = m.secondary.filter(|_| split) {
         let width = ui.available_width();
         Panel::right("second")

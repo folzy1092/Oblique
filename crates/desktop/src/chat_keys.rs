@@ -49,6 +49,7 @@ enum Action {
     Search,
     List,
     Composer,
+    PickSecond,
     Dismiss,
     Previous,
     Next,
@@ -67,6 +68,7 @@ fn binding(key: Key, mods: Modifiers, repeat: bool) -> Option<Action> {
         Key::F if mods.matches_exact(command) => Action::Search,
         Key::F if mods.matches_exact(command | Modifiers::SHIFT) => Action::List,
         Key::F6 if mods.matches_exact(command) => Action::Composer,
+        Key::F6 if mods.matches_exact(command | Modifiers::SHIFT) => Action::PickSecond,
         Key::Escape if mods.is_none() => Action::Dismiss,
         Key::PageUp if mods.matches_exact(command) => Action::Previous,
         Key::PageDown if mods.matches_exact(command) => Action::Next,
@@ -167,16 +169,18 @@ pub fn open_passive(m: &mut Model, peer: PeerId) {
 #[derive(Default)]
 pub struct Navigation {
     pub reveal: Option<usize>,
-    cycle: bool,
+    pane_action: Option<Action>,
 }
 
 impl Navigation {
     // The split threshold depends on the actual width of the resizable list.
-    pub fn focus_composer(&self, ctx: &Context, m: &Model, split: bool) {
-        if self.cycle
-            && m.drafts_ready
-            && let Some(primary) = m.primary
-        {
+    pub fn focus_panes(&self, ctx: &Context, m: &mut Model, split: bool) {
+        let Some(primary) = m.primary else { return };
+        if split && self.pane_action == Some(Action::PickSecond) {
+            m.split_pick = !m.split_pick;
+            ctx.memory_mut(|mem| mem.request_focus(row_id(m.scope, primary)));
+            ctx.request_repaint();
+        } else if self.pane_action == Some(Action::Composer) && m.drafts_ready {
             ctx.memory_mut(|mem| {
                 let first = composer_id(m.scope, primary);
                 if let Some(other) = m.secondary.filter(|_| split && mem.has_focus(first)) {
@@ -221,7 +225,7 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
                 ctx.memory_mut(|mem| mem.request_focus(list));
             }
         }
-        Action::Composer => nav.cycle = true,
+        Action::Composer | Action::PickSecond => nav.pane_action = Some(action),
         Action::Dismiss => {
             if focused(list) {
                 ctx.memory_mut(|mem| mem.surrender_focus(list));
@@ -284,4 +288,225 @@ fn jump(m: &mut Model, action: Action, active: Option<PeerId>) -> Option<usize> 
     m.split_pick = secondary;
     open_passive(m, peer);
     Some(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{chats, model::fixture, profile::Settings};
+    use oblique_telegram::{AccountId, Command};
+
+    const CTRL: Modifiers = Modifiers::CTRL.plus(Modifiers::COMMAND);
+    const CMD: Modifiers = Modifiers::MAC_CMD.plus(Modifiers::COMMAND);
+
+    fn key(key: Key, modifiers: Modifiers) -> Vec<Event> {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .into()
+    }
+
+    fn model() -> Model {
+        let mut m = Model::new(Scope {
+            account: AccountId(3),
+            generation: 4,
+        });
+        fixture::load(&mut m, 100, 20);
+        m.timelines.get_mut(&PeerId(1)).unwrap().passive = true;
+        m
+    }
+
+    fn draw(ctx: &Context, m: &mut Model, events: Vec<Event>) {
+        let input = egui::RawInput {
+            focused: true,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440., 840.),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut settings = Settings::default();
+        let mut wallpaper = Default::default();
+        ctx.run_ui(input, |ui| {
+            let palette = settings.theme.palette(false);
+            chats::render(ui, m, &mut settings, palette, &mut wallpaper);
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn exact_bindings_leave_text_shortcuts_and_mutations_alone() {
+        for command in [CTRL, CMD] {
+            assert_eq!(binding(Key::F, command, false), Some(Action::Search));
+            assert_eq!(
+                binding(Key::F, command | Modifiers::SHIFT, false),
+                Some(Action::List)
+            );
+            assert_eq!(binding(Key::PageDown, command, true), Some(Action::Next));
+            assert_eq!(
+                binding(Key::Home, command | Modifiers::ALT, false),
+                Some(Action::First)
+            );
+            assert_eq!(binding(Key::F, command | Modifiers::ALT, false), None);
+            assert_eq!(
+                binding(Key::PageUp, command | Modifiers::SHIFT, false),
+                None
+            );
+            for key in [
+                Key::Enter,
+                Key::Space,
+                Key::Tab,
+                Key::L,
+                Key::R,
+                Key::Delete,
+                Key::Backspace,
+            ] {
+                assert_eq!(binding(key, command, false), None);
+                assert_eq!(binding(key, Modifiers::NONE, false), None);
+            }
+        }
+        assert_eq!(binding(Key::F, CMD | Modifiers::CTRL, false), None);
+        assert_eq!(binding(Key::Escape, Modifiers::NONE, true), None);
+        assert_eq!(binding(Key::Escape, Modifiers::SHIFT, false), None);
+    }
+
+    #[test]
+    fn filtered_navigation_reveals_the_target_and_preserves_passive_history() {
+        let ctx = Context::default();
+        let mut m = model();
+        m.filter = "Группа".into();
+        m.refilter();
+        let first = m.dialogs[m.filtered[0]].peer;
+        let last = m.dialogs[*m.filtered.last().unwrap()].peer;
+        draw(&ctx, &mut m, vec![]);
+        draw(&ctx, &mut m, key(Key::End, CMD | Modifiers::ALT));
+        assert_eq!(m.primary, Some(last));
+        assert!(ctx.memory(|mem| mem.has_focus(row_id(m.scope, last))));
+        assert!(ctx.read_response(row_id(m.scope, last)).is_some());
+        assert!(matches!(m.commands.as_slice(), [Command::History { peer, .. }] if *peer == last));
+        m.commands.clear();
+        fixture::populate(&mut m, last, 15);
+        draw(&ctx, &mut m, key(Key::ArrowDown, Modifiers::ALT));
+        assert_eq!(m.primary, Some(last));
+        assert!(m.timelines[&last].passive && m.commands.is_empty());
+        draw(&ctx, &mut m, key(Key::Home, CTRL | Modifiers::ALT));
+        assert_eq!(m.primary, Some(first));
+        m.filter = "нет результата".into();
+        m.refilter();
+        m.commands.clear();
+        draw(&ctx, &mut m, key(Key::PageDown, CTRL));
+        assert!(m.commands.is_empty());
+        assert_eq!(m.primary, Some(first));
+    }
+
+    #[test]
+    fn split_fields_receive_search_focus_and_escape_one_layer_at_a_time() {
+        let ctx = Context::default();
+        let mut m = model();
+        let one = PeerId(1);
+        let two = PeerId(2);
+        m.drafts.insert(1, "👋 123".into());
+        draw(&ctx, &mut m, key(Key::F6, CTRL | Modifiers::SHIFT));
+        assert!(m.split_pick);
+        draw(&ctx, &mut m, key(Key::PageDown, CTRL));
+        assert_eq!((m.primary, m.secondary), (Some(one), Some(two)));
+        assert!(m.timelines[&two].passive);
+        fixture::populate(&mut m, two, 15);
+        m.commands.clear();
+        draw(&ctx, &mut m, key(Key::F6, CTRL));
+        assert!(ctx.memory(|mem| mem.has_focus(composer_id(m.scope, one))));
+        draw(&ctx, &mut m, key(Key::F6, CTRL));
+        assert!(ctx.memory(|mem| mem.has_focus(composer_id(m.scope, two))));
+        draw(&ctx, &mut m, key(Key::ArrowDown, Modifiers::ALT));
+        draw(&ctx, &mut m, key(Key::PageUp, CTRL));
+        assert_eq!((m.primary, m.secondary), (Some(one), Some(two)));
+        draw(&ctx, &mut m, key(Key::F, CMD));
+        assert!(ctx.memory(|mem| mem.has_focus(search_id(m.scope, two))));
+        assert!(!search_open(&ctx, m.scope, one));
+        draw(&ctx, &mut m, key(Key::Escape, Modifiers::NONE));
+        assert!(!search_open(&ctx, m.scope, two));
+        assert!(ctx.memory(|mem| mem.has_focus(composer_id(m.scope, two))));
+        draw(&ctx, &mut m, key(Key::Escape, Modifiers::NONE));
+        assert!(ctx.memory(|mem| mem.focused().is_none()));
+        assert_eq!(m.secondary, Some(two));
+        draw(&ctx, &mut m, key(Key::Escape, Modifiers::NONE));
+        assert_eq!((m.primary, m.secondary), (Some(one), None));
+        draw(&ctx, &mut m, key(Key::F, CMD | Modifiers::SHIFT));
+        assert!(ctx.memory(|mem| mem.has_focus(list_id(m.scope))));
+        assert!(m.commands.is_empty());
+        assert_eq!(m.drafts[&1], "👋 123");
+    }
+
+    #[test]
+    fn filter_focus_with_no_selection_and_disabled_drafts_stay_scoped() {
+        let ctx = Context::default();
+        let mut m = model();
+        let peer = m.primary.take().unwrap();
+        draw(&ctx, &mut m, key(Key::F, CTRL));
+        assert!(ctx.memory(|mem| mem.has_focus(list_id(m.scope))));
+        draw(&ctx, &mut m, key(Key::Escape, Modifiers::NONE));
+        draw(&ctx, &mut m, key(Key::PageDown, CTRL));
+        assert_eq!(m.primary, Some(peer));
+        m.drafts_ready = false;
+        draw(&ctx, &mut m, key(Key::F6, CMD));
+        assert!(!ctx.memory(|mem| mem.has_focus(composer_id(m.scope, peer))));
+        draw(&ctx, &mut m, key(Key::F, CMD));
+        assert!(search_open(&ctx, m.scope, peer));
+        m.scope.generation += 1;
+        assert!(!search_open(&ctx, m.scope, peer));
+        m.auth = Auth::Offline;
+        draw(&ctx, &mut m, key(Key::PageDown, CTRL));
+        assert_eq!(m.primary, Some(peer));
+        assert!(m.commands.is_empty());
+    }
+
+    #[test]
+    fn never_route_through_an_ime_popup_modal_or_inactive_window() {
+        let ctx = Context::default();
+        let mut m = model();
+        let list = list_id(m.scope);
+        draw(&ctx, &mut m, key(Key::F, CTRL | Modifiers::SHIFT));
+        draw(
+            &ctx,
+            &mut m,
+            vec![Event::Ime(ImeEvent::Preedit {
+                text: "あ".into(),
+                active_range_chars: None,
+            })],
+        );
+        draw(&ctx, &mut m, key(Key::F, CTRL));
+        draw(&ctx, &mut m, key(Key::Escape, Modifiers::NONE));
+        assert!(ctx.memory(|mem| mem.has_focus(list)));
+        let mut commit = key(Key::F6, CTRL);
+        commit.push(Event::Ime(ImeEvent::Commit("あ".into())));
+        draw(&ctx, &mut m, commit);
+        assert!(ctx.memory(|mem| mem.has_focus(list)));
+        assert_eq!(m.filter, "あ");
+        let row = &m.timelines[&PeerId(1)].rows[1];
+        m.change = crate::actions::Change::new(m.scope, row, false);
+        draw(&ctx, &mut m, key(Key::F, CTRL));
+        assert!(ctx.memory(|mem| mem.has_focus(list)));
+        m.change = None;
+        let popup = Id::unique("test-popup");
+        egui::Popup::open_id(&ctx, popup);
+        draw(&ctx, &mut m, key(Key::F, CTRL));
+        assert!(!search_open(&ctx, m.scope, PeerId(1)));
+        egui::Popup::close_id(&ctx, popup);
+        ctx.run_ui(
+            egui::RawInput {
+                focused: false,
+                events: key(Key::F, CTRL),
+                ..Default::default()
+            },
+            |_| assert!(take(&ctx, &m).is_none()),
+        )
+        .drop_without_applying_deltas();
+        assert!(m.commands.is_empty());
+    }
 }
