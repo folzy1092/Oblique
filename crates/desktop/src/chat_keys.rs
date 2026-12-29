@@ -1,5 +1,5 @@
 //! In-window chat navigation. Only the authorized chat page calls this module.
-//! No global hooks, raw key logging, or message actions.
+//! No global hooks or raw key logging. Submission requires a visible, focused composer.
 use crate::model::Model;
 use eframe::egui::{self, Context, Event, Id, ImeEvent, Key, Modifiers};
 use oblique_telegram::{Auth, PeerId, Scope};
@@ -49,6 +49,7 @@ enum Action {
     Search,
     List,
     Composer,
+    Submit(PeerId),
     PickSecond,
     Dismiss,
     Previous,
@@ -134,7 +135,27 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
             return None;
         }
         let (i, key, mods, repeat) = pressed?;
-        Some((i, binding(key, mods, repeat)?))
+        // Keep Enter in the editor. Even a command chord is a send request
+        // only in the exact composer which received it. Re-check visibility
+        // after the resizable list has determined this frame's split geometry.
+        if key == Key::Enter
+            && (mods == Modifiers::CTRL.plus(Modifiers::COMMAND)
+                || mods == Modifiers::MAC_CMD.plus(Modifiers::COMMAND))
+        {
+            let peer = [m.primary, m.secondary]
+                .into_iter()
+                .flatten()
+                .find(|&peer| focus == Some(composer_id(m.scope, peer)))?;
+            return Some((
+                i,
+                if repeat {
+                    None
+                } else {
+                    Some(Action::Submit(peer))
+                },
+            ));
+        }
+        Some((i, Some(binding(key, mods, repeat)?)))
     });
     if owner != before {
         ctx.data_mut(|data| match owner {
@@ -145,6 +166,11 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
         });
     }
     let (i, action) = pressed?;
+    let Some(action) = action else {
+        // Suppress the repeated chord instead of inserting a newline.
+        ctx.input_mut(|input| input.events.remove(i));
+        return None;
+    };
     // In particular, Option+Up/Down moves by paragraph on macOS. Do not
     // consume these keys in any text editor, including the list filter.
     if matches!(
@@ -177,7 +203,17 @@ impl Navigation {
     // The split threshold depends on the actual width of the resizable list.
     pub fn focus_panes(&self, ctx: &Context, m: &mut Model, split: bool) {
         let Some(primary) = m.primary else { return };
-        if split && self.pane_action == Some(Action::PickSecond) {
+        if let Some(Action::Submit(peer)) = self.pane_action {
+            if (peer == primary || (split && Some(peer) == m.secondary))
+                && !m.split_pick
+                && !search_open(ctx, m.scope, peer)
+                && m.timelines.contains_key(&peer)
+                && m.dialog(peer).is_some()
+                && ctx.memory(|mem| mem.has_focus(composer_id(m.scope, peer)))
+            {
+                m.request_send(peer);
+            }
+        } else if split && self.pane_action == Some(Action::PickSecond) {
             m.split_pick = !m.split_pick;
             ctx.memory_mut(|mem| mem.request_focus(row_id(m.scope, primary)));
             ctx.request_repaint();
@@ -240,7 +276,7 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
                 ctx.memory_mut(|mem| mem.request_focus(list));
             }
         }
-        Action::Composer | Action::PickSecond => nav.pane_action = Some(action),
+        Action::Composer | Action::PickSecond | Action::Submit(_) => nav.pane_action = Some(action),
         Action::Dismiss => {
             if focused(list) {
                 ctx.memory_mut(|mem| mem.surrender_focus(list));
@@ -353,6 +389,65 @@ mod tests {
             chats::render(ui, m, &mut settings, palette, &mut wallpaper);
         })
         .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn command_enter_uses_only_the_visible_focused_composer_and_preserves_other_drafts() {
+        for command in [CTRL, CMD] {
+            let ctx = Context::default();
+            let mut m = model();
+            let other = PeerId(2);
+            m.split_pick = true;
+            m.open(other);
+            fixture::populate(&mut m, other, 15);
+            m.timelines.get_mut(&other).unwrap().passive = true;
+            m.commands.clear();
+            m.drafts.insert(1, "Первый".into());
+            m.drafts.insert(2, "Второй".into());
+            draw(&ctx, &mut m, key(Key::Enter, command));
+            assert!(m.commands.is_empty());
+            draw(&ctx, &mut m, key(Key::F6, command));
+            draw(&ctx, &mut m, key(Key::F6, command));
+            assert!(ctx.memory(|mem| mem.has_focus(composer_id(m.scope, other))));
+            draw(&ctx, &mut m, key(Key::Enter, command));
+            draw(&ctx, &mut m, key(Key::Enter, command));
+            assert!(
+                matches!(m.commands.as_slice(), [Command::Send {peer, text, ..}] if *peer == other && text == "Второй")
+            );
+            assert_eq!(m.drafts[&1], "Первый");
+            assert_eq!(m.drafts[&2], "Второй");
+        }
+    }
+
+    #[test]
+    fn compose_shortcut_never_sends_an_ime_candidate_or_skips_confirmation() {
+        let mut m = model();
+        let ctx = Context::default();
+        let first = PeerId(1);
+        m.drafts.insert(1, "Черновик".into());
+        draw(&ctx, &mut m, key(Key::F6, CMD));
+        draw(
+            &ctx,
+            &mut m,
+            vec![Event::Ime(ImeEvent::Preedit {
+                text: "あ".into(),
+                active_range_chars: None,
+            })],
+        );
+        draw(&ctx, &mut m, key(Key::Enter, CMD));
+        let mut input = key(Key::Enter, CMD);
+        input.push(Event::Ime(ImeEvent::Commit("あ".into())));
+        draw(&ctx, &mut m, input);
+        draw(&ctx, &mut m, key(Key::Enter, Modifiers::NONE));
+        assert!(
+            m.commands
+                .iter()
+                .all(|cmd| !matches!(cmd, Command::Send { .. }))
+        );
+        m.commands.clear();
+        m.update_composer(&ctx, first, "пароль: А3бв".into());
+        draw(&ctx, &mut m, key(Key::Enter, CMD));
+        assert!(m.commands.is_empty() && m.guard.pending.is_some());
     }
 
     #[test]
