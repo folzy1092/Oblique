@@ -35,3 +35,23 @@ The host was also compiling and running screen captures on another display.
 
 Both earlier preflights and the failed scroll trial were retained locally.
 These values include the driver. No performance gain can be inferred.
+
+## On-demand UI timing
+
+In Settings, open About and expand «Диагностика интерфейса». Start measurement,
+exercise the client, return to the panel, and stop it to preview the report.
+The session is off by default and discarded on lock or account activation.
+Only the 1,024 most recent CPU-side UI preparation intervals are kept.
+The measured interval starts before polling the model and ends in the
+eframe output hook. The nearest-rank quantiles in microseconds exclude
+GPU submission, presentation, vsync and input-to-display latency.
+Timing uses a monotonic clock. Counts of received events, 64-event batches
+and peak commands per frame cover the entire selected interval. Reaching
+the batch limit does not prove there was a backlog.
+
+The local report schema contains one lab flag and ten integer counters.
+The displayed JSON is the entire payload. Saving a new `.obliquediag` file
+requires a separate file choice and is disabled in the synthetic UI. No
+message text, chat names, usernames, process IDs, account identifiers,
+paths, API data or event bodies are collected. Nothing is sent externally.
+Use the external paired measurement method above for device comparisons.

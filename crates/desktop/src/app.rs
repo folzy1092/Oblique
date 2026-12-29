@@ -58,6 +58,7 @@ enum Completion {
     Connected(Telegram),
     Disconnected(u64),
     Plugins(Box<crate::plugins::Pane>),
+    Report(bool),
     Locked,
 }
 
@@ -67,6 +68,7 @@ pub struct App {
     settings: Settings,
     wizard: Wizard,
     plugins: crate::plugins::Pane,
+    diagnostics: crate::metrics::Diagnostics,
     updates: crate::updates::Updates,
     wallpaper: oblique_wallpaper::Wallpaper,
     local: Option<Local>,
@@ -134,6 +136,7 @@ impl App {
             settings,
             wizard,
             plugins: Default::default(),
+            diagnostics: Default::default(),
             updates: Default::default(),
             wallpaper: Default::default(),
             model,
@@ -239,6 +242,7 @@ impl App {
         true
     }
     fn activate(&mut self, slot: u64) {
+        self.diagnostics = Default::default();
         self.settings.active = slot;
         self.model = Model::new(Scope {
             account: AccountId(slot),
@@ -394,6 +398,7 @@ impl App {
         });
     }
     fn lock_saved(&mut self, ctx: &egui::Context) {
+        self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
         self.model = Model::new(Scope {
@@ -568,7 +573,8 @@ impl App {
                             self.plugins = *pane;
                         }
                     }
-                    Ok(Completion::Locked) => (),
+                    Ok(Completion::Report(true)) => self.diagnostics.saved(),
+                    Ok(Completion::Report(false) | Completion::Locked) => (),
                     Err(e) => self.model.fail(e),
                 }
             }
@@ -624,6 +630,7 @@ impl App {
                         break;
                     }
                 };
+                self.diagnostics.received(event_number == 63);
                 if let tg::Event::Auth(auth) = &event {
                     if self.model.auth == Auth::Authorized && *auth != Auth::Authorized {
                         self.player = Default::default();
@@ -692,6 +699,28 @@ impl App {
         );
         ui.label("github.com/folzy1092/Oblique");
         ui.label("Лицензия и уведомления включены в исходный код и сборку.");
+        if !self.updates.busy()
+            && let Some(report) = ui
+                .collapsing("Диагностика интерфейса", |ui| {
+                    self.diagnostics.ui(ui, self.startup.lab)
+                })
+                .body_returned
+                .flatten()
+        {
+            self.run(ui.ctx(), move || {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Сохранить локальный отчёт")
+                    .add_filter("Измерения Oblique", &["obliquediag"])
+                    .set_file_name("ui.obliquediag")
+                    .save_file()
+                else {
+                    return Ok(Completion::Report(false));
+                };
+                report.save_to(&path).map_err(crate::errors::migration)?;
+                Ok(Completion::Report(true))
+            });
+            return;
+        }
         if !self.startup.lab {
             self.updates.ui(ui, self.startup.root.join("updates"));
             if self.updates.busy() {
@@ -1210,6 +1239,7 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.diagnostics.begin_frame();
         self.poll(ctx);
         if ctx.input(|i| i.viewport().close_requested())
             && !self.joining
@@ -1400,6 +1430,7 @@ impl eframe::App for App {
                         });
                 });
         }
+        self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);
         }
@@ -1413,6 +1444,10 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
+    fn output_hook(&mut self, _: &egui::Context, _: &mut egui::FullOutput) {
+        self.diagnostics.end_frame();
+    }
+
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.wallpaper.on_exit(gl);
         self.player = Default::default();

@@ -6,6 +6,7 @@
 //! destination. A separate opt-in feature exercises ordered **synthetic** slots.
 #![forbid(unsafe_code)]
 
+mod diagnostics;
 mod export;
 #[cfg(feature = "fixtures")]
 mod fixtures;
@@ -24,6 +25,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+pub use diagnostics::FrameReport;
 pub use export::{export_settings_if, export_settings_to};
 #[cfg(feature = "fixtures")]
 pub use fixtures::{FixtureView, preview_fixture, write_fixture};

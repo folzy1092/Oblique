@@ -9,6 +9,7 @@ mod avatar;
 mod chats;
 mod errors;
 mod heights;
+mod metrics;
 mod model;
 mod plugins;
 mod profile;
