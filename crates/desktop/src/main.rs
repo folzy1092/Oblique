@@ -14,6 +14,7 @@ mod errors;
 mod heights;
 mod metrics;
 mod model;
+mod navigation;
 mod plugins;
 mod profile;
 mod setup;

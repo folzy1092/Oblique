@@ -74,6 +74,7 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         spin: profile.bool("maw_avatar_rotate").unwrap_or(false),
         seconds: profile.bool("time_with_seconds").unwrap_or(true),
         hide_avatars: profile.bool("maw_hide_chatlist_avatars").unwrap_or(false),
+        navigation: crate::navigation::Navigation::from_legacy(profile),
         compact_rail: profile.bool("maw_rail_compact").unwrap_or(false),
         quick_names: profile.bool("maw_quick_bar_show_names").unwrap_or(true),
         rounded_selection: profile.bool("md3_rounded_selection").unwrap_or(true),
@@ -272,12 +273,14 @@ impl Wizard {
                 quick: active.quick,
                 ..Default::default()
             };
-            preview.apply_change(
-                self.current.as_ref(),
-                Some(plan.profile()),
-                false,
-                plan.sparse_overrides(),
-            );
+            // Preview never needs an undo checkpoint or a digest of all presets.
+            if self.current.as_ref() != Some(plan.profile()) {
+                if let Some(patch) = plan.sparse_overrides() {
+                    preview.overlay(patch);
+                } else {
+                    preview.restore_import(Some(plan.profile()));
+                }
+            }
             Self::summary(ui, plan.summary(), preview.theme.mode, p);
             ui.label("Профиль сохранит проверенные значения. В этой версии применяется часть настроек оформления.");
             let base = mig::Preferences::default();

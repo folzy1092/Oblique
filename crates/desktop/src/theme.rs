@@ -40,6 +40,7 @@ pub struct Theme {
     pub seconds: bool,
     pub quick_names: bool,
     pub compact_rail: bool,
+    pub navigation: crate::navigation::Navigation,
     pub rounded_selection: bool,
 }
 impl Default for Theme {
@@ -58,6 +59,7 @@ impl Default for Theme {
             seconds: false,
             quick_names: true,
             compact_rail: false,
+            navigation: Default::default(),
             rounded_selection: true,
         }
     }

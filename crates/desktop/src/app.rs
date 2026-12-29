@@ -844,6 +844,7 @@ impl App {
         dirty |= ui
             .checkbox(&mut self.settings.profile, "Сведения о чате справа")
             .changed();
+        dirty |= self.settings.theme.navigation.edit(ui);
         dirty |= self.wallpaper.settings_ui(
             ui,
             &mut self.settings.wallpaper,

@@ -18,6 +18,7 @@ pub enum Route {
 }
 #[derive(Clone, Copy)]
 enum Glyph {
+    Night,
     Player,
     Chats,
     Archive,
@@ -103,6 +104,18 @@ fn icon(ui: &mut Ui, glyph: Glyph, title: &str, selected: bool, p: Palette) -> e
         )
     };
     match glyph {
+        Glyph::Night => {
+            paint.circle_stroke(c, 9.5, stroke);
+            paint.add(egui::Shape::line(
+                (0..=20)
+                    .map(|i| {
+                        let a = std::f32::consts::PI * i as f32 / 20.;
+                        c + vec2(5.5 * a.sin(), 9.5 * a.cos())
+                    })
+                    .collect(),
+                stroke,
+            ));
+        }
         Glyph::Player => {
             line(-4., -6., 8., -9.);
             line(-4., -6., -4., 7.);
@@ -208,7 +221,9 @@ fn avatar(ui: &Ui, c: Pos2, r: f32, id: PeerId, title: &str, p: Palette) {
     );
 }
 
-fn rail(ui: &mut Ui, m: &mut Model, p: Palette, slot: u64) -> Option<Route> {
+fn rail(ui: &mut Ui, m: &mut Model, p: Palette, s: &mut Settings) -> Option<Route> {
+    use crate::navigation::Item;
+    let slot = s.active;
     let mut route = None;
     ui.vertical_centered(|ui| {
         ui.add_space(8.);
@@ -221,21 +236,38 @@ fn rail(ui: &mut Ui, m: &mut Model, p: Palette, slot: u64) -> Option<Route> {
                 .background_color(p.secondary),
         );
         ui.add_space(5.);
-        for (kind, label, archived) in [
-            (Glyph::Chats, "Чаты", false),
-            (Glyph::Archive, "Архив", true),
-        ] {
-            if icon(ui, kind, label, m.archived == archived, p).clicked() {
-                m.select_folder(archived);
+        let (top, bottom) = s.theme.navigation.visible();
+        let mut item = |ui: &mut Ui, action: Item| {
+            let (glyph, selected) = match action {
+                Item::Chats => (Glyph::Chats, !m.archived),
+                Item::Archive => (Glyph::Archive, m.archived),
+                Item::Search => (Glyph::Search, false),
+                Item::Night => (Glyph::Night, p.dark),
+                Item::Settings => (Glyph::Settings, false),
+                Item::Player => (Glyph::Player, false),
+            };
+            if icon(ui, glyph, action.title(), selected, p).clicked() {
+                match action {
+                    Item::Chats | Item::Archive => m.select_folder(action == Item::Archive),
+                    Item::Settings => route = Some(Route::Settings),
+                    Item::Player => route = Some(Route::Player),
+                    Item::Night => {
+                        s.theme.night = Some(!p.dark);
+                        route = Some(Route::Save);
+                    }
+                    Item::Search => {
+                        ui.memory_mut(|mem| mem.request_focus(chat_keys::list_id(m.scope)))
+                    }
+                }
             }
-        }
-        if icon(ui, Glyph::Player, "Локальный плеер", false, p).clicked() {
-            route = Some(Route::Player);
+        };
+        for action in top.into_iter().flatten() {
+            item(ui, action);
         }
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(8.);
-            if icon(ui, Glyph::Settings, "Настройки", false, p).clicked() {
-                route = Some(Route::Settings);
+            for action in bottom.into_iter().rev().flatten() {
+                item(ui, action);
             }
         });
     });
@@ -1092,7 +1124,7 @@ pub fn render(
             .exact_size(if s.theme.compact_rail { 48. } else { 62. })
             .frame(Frame::new().fill(p.low).inner_margin(5))
             .show(ui, |ui| {
-                route = rail(ui, m, p, s.active);
+                route = rail(ui, m, p, s);
             });
         if compact {
             egui::CentralPanel::default()

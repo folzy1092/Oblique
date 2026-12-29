@@ -130,6 +130,7 @@ impl Settings {
         t.hide_avatars = flag("maw_hide_chatlist_avatars", t.hide_avatars);
         t.seconds = flag("time_with_seconds", t.seconds);
         t.quick_names = flag("maw_quick_bar_show_names", t.quick_names);
+        t.navigation.read(set, true);
         t.compact_rail = flag("maw_rail_compact", t.compact_rail);
         t.rounded_selection = flag("md3_rounded_selection", t.rounded_selection);
         self.quick = flag("maw_quick_bar_enabled", self.quick);
