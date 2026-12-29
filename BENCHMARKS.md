@@ -55,3 +55,24 @@ requires a separate file choice and is disabled in the synthetic UI. No
 message text, chat names, usernames, process IDs, account identifiers,
 paths, API data or event bodies are collected. Nothing is sent externally.
 Use the external paired measurement method above for device comparisons.
+
+## Repeated dialog switches and search
+
+Use a new private output directory for each test. On the disposable test
+host, follow [the Xvfb setup](docs/PERF_HARNESS.md) with the isolated Rust
+lab executable. The first command exercises 20 switches and 2 search cycles.
+The second runs for at least 30 minutes with 1,000 alternating selections,
+100 search open and dismiss cycles and process tree samples every 10 switches.
+
+```sh
+python3 -B qa/perf/soak.py target/debug/oblique private/short --preflight
+python3 -B qa/perf/soak.py target/debug/oblique private/soak
+```
+
+The driver compares the two rendered heading regions and checks the state of
+the search button on a private virtual display. It saves numerical results
+only. Observed click times include the driver and screen readback. The
+startup sequence includes an extra settle interval. Exclude it from launch
+comparisons. This is a diagnostic of a single synthetic client with forced
+test teardown. It does not cover the full PERF-07 scenarios or prove a
+performance gain on Windows or Apple Silicon.

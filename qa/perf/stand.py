@@ -151,7 +151,7 @@ class Window:
             sleep(0.005)
         raise TimeoutError("No matching rendered frame")
 
-    def launch(self):
+    def launch(self, settle=False):
         self.row["phase"] = "map"
         limit = monotonic() + 15
         while True:
@@ -187,6 +187,9 @@ class Window:
 
         self.await_frame(populated)
         self.row["metrics"]["content_ms"] = 1000 * (monotonic() - self.start)
+        if settle:
+            # The first populated frame can precede final font and panel layout.
+            sleep(1)
         original = self.digest(HEADING)
         self.row["phase"] = "open_second_chat"
         changed = self.open_chat(ROW_TWO, original)
