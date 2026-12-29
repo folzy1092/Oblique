@@ -1,0 +1,58 @@
+name: Checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install desktop development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libwayland-dev libxkbcommon-dev libasound2-dev
+      - name: Check formatting and package invariants
+        run: |
+          rustc -vV
+          cargo fmt --all -- --check
+          python3 qa/status.py
+          python3 qa/packaging_tests.py
+      - name: Lint production and feature combinations
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Test default and lab builds
+        run: |
+          cargo test --workspace --locked
+          cargo test --workspace --locked --all-features
+
+  supply-chain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check RustSec, licenses and package sources for all desktop targets
+        run: |
+          archive=cargo-deny-0.22.3-x86_64-unknown-linux-musl
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$archive.tar.gz" \
+            -o "$RUNNER_TEMP/deny.tar.gz"
+          digest=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+          printf '%s  %s\n' "$digest" "$RUNNER_TEMP/deny.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP" "$archive/cargo-deny"
+          PATH="$RUNNER_TEMP/$archive:$PATH" cargo deny --locked --config packaging/deny.toml \
+            check advisories licenses sources
