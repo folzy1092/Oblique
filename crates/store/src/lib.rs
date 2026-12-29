@@ -78,7 +78,18 @@ pub fn private_directory(root: &Path) -> Result<(), Error> {
 }
 
 fn directory(root: &Path, create: bool) -> Result<Dir, Error> {
-    let unavailable = |_: std::io::Error| Error::Unavailable;
+    checked_directory(root, create).map_err(|_| Error::Unavailable)
+}
+
+/// Synthetic capture preflight. Expose a fixed stage and optional OS code
+/// only, never the input path, a formatted I/O error, or a descriptor.
+#[cfg(feature = "lab")]
+pub fn lab_private_directory(root: &Path) -> Result<(), (&'static str, Option<i32>)> {
+    checked_directory(root, true).map(drop)
+}
+
+fn checked_directory(root: &Path, create: bool) -> Result<Dir, (&'static str, Option<i32>)> {
+    let failed = |stage| move |e: std::io::Error| (stage, e.raw_os_error());
     // Validate the entire path before opening its root (including any Windows
     // network prefix) or creating directories along an invalid path.
     if root.file_name().is_none()
@@ -97,13 +108,13 @@ fn directory(root: &Path, create: bool) -> Result<Dir, Error> {
             _ => false,
         })
     {
-        return Err(Error::Unavailable);
+        return Err(("path policy", None));
     }
-    let anchor = root.ancestors().last().ok_or(Error::Unavailable)?;
+    let anchor = root.ancestors().last().ok_or(("missing root", None))?;
     #[cfg(windows)]
-    oblique_windows_shell::require_local_drive(anchor).map_err(unavailable)?;
+    oblique_windows_shell::require_local_drive(anchor).map_err(failed("local drive"))?;
     let mut dir =
-        Dir::open_ambient_dir(anchor, cap_std::ambient_authority()).map_err(unavailable)?;
+        Dir::open_ambient_dir(anchor, cap_std::ambient_authority()).map_err(failed("open root"))?;
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
@@ -117,33 +128,40 @@ fn directory(root: &Path, create: bool) -> Result<Dir, Error> {
             if create
                 && matches!(dir.symlink_metadata(name), Err(ref e) if e.kind()==std::io::ErrorKind::NotFound)
             {
-                dir.create_dir_with(name, &builder).map_err(unavailable)?;
+                dir.create_dir_with(name, &builder)
+                    .map_err(failed("create component"))?;
             }
-            let meta = dir.symlink_metadata(name).map_err(unavailable)?;
+            let meta = dir
+                .symlink_metadata(name)
+                .map_err(failed("inspect component"))?;
             if !meta.is_dir() || meta.is_symlink() {
-                return Err(Error::Unavailable);
+                return Err(("directory type", None));
             }
             #[cfg(windows)]
             {
                 use cap_std::fs::MetadataExt;
                 if meta.file_attributes() & 0x400 != 0 {
-                    return Err(Error::Unavailable);
+                    return Err(("component reparse point", None));
                 }
             }
-            dir = dir.open_dir_nofollow(name).map_err(unavailable)?;
-            let opened = dir.dir_metadata().map_err(unavailable)?;
+            dir = dir
+                .open_dir_nofollow(name)
+                .map_err(failed("open component without following links"))?;
+            let opened = dir
+                .dir_metadata()
+                .map_err(failed("inspect opened component"))?;
             #[cfg(windows)]
             {
                 use cap_std::fs::MetadataExt;
                 if opened.file_attributes() & 0x400 != 0 {
-                    return Err(Error::Unavailable);
+                    return Err(("opened reparse point", None));
                 }
             }
             #[cfg(unix)]
             {
                 use cap_std::fs::MetadataExt;
                 if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
-                    return Err(Error::Unavailable);
+                    return Err(("opened object changed", None));
                 }
             }
         }
@@ -151,13 +169,15 @@ fn directory(root: &Path, create: bool) -> Result<Dir, Error> {
     #[cfg(unix)]
     {
         use cap_std::fs::MetadataExt;
-        let meta = dir.dir_metadata().map_err(unavailable)?;
+        let meta = dir.dir_metadata().map_err(failed("inspect directory"))?;
         if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
-            return Err(Error::Unavailable);
+            return Err(("owner or mode", None));
         }
     }
-    #[cfg(windows)]
-    oblique_windows_shell::require_private(&dir).map_err(unavailable)?;
+    #[cfg(all(windows, feature = "lab"))]
+    oblique_windows_shell::lab_require_private(&dir)?;
+    #[cfg(all(windows, not(feature = "lab")))]
+    oblique_windows_shell::require_private(&dir).map_err(failed("private ACL"))?;
     Ok(dir)
 }
 fn derive(passphrase: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, Error> {
@@ -509,6 +529,23 @@ mod tests {
         #[cfg(not(unix))]
         let temp = tempfile::tempdir();
         temp.unwrap()
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn lab_preflight_reports_only_the_failed_check() {
+        let temp = fixture();
+        let invalid = temp.path().join("synthetic-canary").join("tdata");
+        assert_eq!(lab_private_directory(&invalid), Err(("path policy", None)));
+        assert_eq!(private_directory(&invalid), Err(Error::Unavailable));
+        assert!(!temp.path().join("synthetic-canary").exists());
+        let regular = temp.path().join("synthetic-canary");
+        fs::write(&regular, []).unwrap();
+        assert_eq!(
+            lab_private_directory(&regular),
+            Err(("directory type", None))
+        );
+        assert_eq!(private_directory(&regular), Err(Error::Unavailable));
     }
 
     #[test]

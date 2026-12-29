@@ -5,6 +5,8 @@
 
 mod permissions;
 mod publication;
+#[cfg(feature = "lab")]
+pub use permissions::check_private as lab_require_private;
 pub use permissions::{require_local_drive, require_private};
 pub use publication::publish_stage;
 

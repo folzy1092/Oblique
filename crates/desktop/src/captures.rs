@@ -507,17 +507,24 @@ fn error(message: &'static str) -> eframe::Error {
     eframe::Error::AppCreation(message.into())
 }
 
-pub(crate) fn run() -> eframe::Result {
-    let args = std::env::args_os()
-        .skip(2)
-        .map(|arg| {
-            arg.into_string()
-                .map_err(|_| error("Invalid capture argument"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let case = Case::parse(&args.iter().map(String::as_str).collect::<Vec<_>>()).map_err(error)?;
+struct CaptureDirectories {
+    profile: tempfile::TempDir,
+    evidence: tempfile::TempDir,
+    root: PathBuf,
+    output: PathBuf,
+}
+
+fn prepare_directories() -> eframe::Result<CaptureDirectories> {
     let temp = |prefix| {
-        tempfile::Builder::new()
+        let mut builder = tempfile::Builder::new();
+        // tempfile directories otherwise inherit the process umask. In
+        // particular a normal 022 umask makes the evidence directory 0755.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        builder
             .prefix(prefix)
             .tempdir()
             .map_err(|_| error("Cannot isolate capture"))
@@ -528,10 +535,37 @@ pub(crate) fn run() -> eframe::Result {
         .map_err(|_| error("Invalid fixture directory"))?
         .join("lab");
     let output = crate::lab_dir(&evidence).map_err(|_| error("Invalid evidence directory"))?;
-    for dir in [&root, &output] {
-        oblique_store::private_directory(dir)
-            .map_err(|_| error("Cannot protect temporary directory"))?;
+    for (role, dir) in [("fixture", &root), ("evidence", &output)] {
+        oblique_store::lab_private_directory(dir).map_err(|(stage, code)| {
+            // No paths, tokens, ACEs or other environment values in logs.
+            eframe::Error::AppCreation(
+                format!("Capture {role} failed at {stage} (OS code {code:?})").into(),
+            )
+        })?;
     }
+    Ok(CaptureDirectories {
+        profile,
+        evidence,
+        root,
+        output,
+    })
+}
+
+pub(crate) fn run() -> eframe::Result {
+    let args = std::env::args_os()
+        .skip(2)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| error("Invalid capture argument"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let case = Case::parse(&args.iter().map(String::as_str).collect::<Vec<_>>()).map_err(error)?;
+    let CaptureDirectories {
+        profile,
+        evidence,
+        root,
+        output,
+    } = prepare_directories()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("io.github.folzy1092.Oblique.LabCapture")
@@ -592,6 +626,23 @@ mod tests {
     use super::*;
     use eframe::App as _;
     use egui::{Color32, ColorImage};
+
+    #[test]
+    fn both_capture_directories_are_private_before_graphics() {
+        let dirs = prepare_directories().unwrap();
+        assert!(dirs.root.is_dir() && dirs.output.is_dir());
+        assert_ne!(dirs.root.parent(), Some(dirs.output.as_path()));
+        oblique_store::private_directory(&dirs.root).unwrap();
+        oblique_store::private_directory(&dirs.output).unwrap();
+        #[cfg(unix)]
+        for path in [dirs.profile.path(), dirs.evidence.path()] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        dirs.profile.close().unwrap();
+        dirs.evidence.close().unwrap();
+        assert!(!dirs.root.exists() && !dirs.output.exists());
+    }
 
     #[test]
     fn only_named_fixture_cases() {

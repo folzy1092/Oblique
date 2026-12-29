@@ -12,6 +12,10 @@ use windows_sys::Win32::{
 // Use Windows' SDDL parser to build self-relative descriptors in memory.
 // S-1-5-424242 is the synthetic user for every case. No account lookup.
 fn accepts(sddl: &str) -> bool {
+    verify_descriptor(sddl).is_ok()
+}
+
+fn verify_descriptor(sddl: &str) -> Result<(), &'static str> {
     let mut user = SID {
         Revision: 1,
         SubAuthorityCount: 1,
@@ -74,6 +78,22 @@ fn rejects_missing_or_wrong_owner_and_missing_or_ineffective_dacl() {
     ] {
         assert!(!accepts(descriptor), "{descriptor}");
     }
+}
+
+#[test]
+fn distinguish_owner_rights_from_owner_mismatch_without_identifiers() {
+    assert_eq!(
+        verify_descriptor("O:S-1-5-424242D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"),
+        Err("unexpected grant principal")
+    );
+    assert_eq!(
+        verify_descriptor("O:BAD:P(A;;FA;;;S-1-5-424242)"),
+        Err("owner differs from process user")
+    );
+    assert_eq!(
+        verify_descriptor("O:S-1-5-424242D:P(A;OICIIO;FA;;;S-1-5-424242)"),
+        Err("no user read grant")
+    );
 }
 
 #[test]

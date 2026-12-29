@@ -47,7 +47,11 @@ jobs:
           else
             rustc -vV | grep -Fx "host: x86_64-pc-windows-msvc"
           fi
+          python qa/capture_native_tests.py
           cargo build -p oblique --features lab --locked
+      - name: Check both Windows capture directories before isolating the child environment
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p oblique --features lab app::captures::tests::both_capture_directories_are_private_before_graphics -- --exact
       - name: Check the seven-slot wizard and four styles in light and dark modes
         shell: python
         run: |
@@ -57,14 +61,15 @@ jobs:
           import re
           import subprocess
           import sys
-          import tempfile
+          sys.path.insert(0, str(Path.cwd() / "qa"))
+          from capture_native import capture_root
 
           exe = "oblique.exe" if os.name == "nt" else "oblique"
           result = subprocess.check_output([sys.executable, "qa/capture_native.py", Path("target/debug") / exe])
           data = json.loads(result)
           if data["count"] != 29 or not re.fullmatch("oblique-review-[a-zA-Z0-9_-]+", data["directory"]):
               raise ValueError("Invalid evidence summary")
-          root = Path(tempfile.gettempdir()).resolve() / data["directory"]
+          root = capture_root().resolve() / data["directory"]
           if root.is_symlink() or not (root / "index.json").is_file():
               raise ValueError("Missing evidence")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as dest:

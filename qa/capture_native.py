@@ -6,7 +6,7 @@ import hashlib
 import itertools
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import platform
 import re
 import struct
@@ -101,6 +101,36 @@ def verify(folder, summary, args, binary_hash, target):
     require(names == {p.name for p in folder.iterdir()}, "Unexpected evidence files")
 
 
+def windows_temp(env):
+    # GetTempPath for a non-system process considers TMP before TEMP.
+    # Python considers TMPDIR first, then TEMP, then TMP. Keep the native
+    # spelling, including DOS short names, when launching the Windows child.
+    root = env.get("TMP") or env.get("TEMP")
+    path = PureWindowsPath(root or "")
+    require(path.is_absolute() and re.fullmatch("[a-zA-Z]:", path.drive)
+            and ".." not in path.parts, "Expected a local Windows temp directory")
+    return root
+
+
+def capture_root():
+    return Path(windows_temp(os.environ) if os.name == "nt" else tempfile.gettempdir())
+
+
+def child_environment(sandbox, windows_root=None):
+    # Keep OS and isolated display plumbing. Avoid forwarding CI tokens and session data.
+    inherited = ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG", "LC_ALL",
+                 "DISPLAY", "XAUTHORITY", "LIBGL_ALWAYS_SOFTWARE", "LP_NUM_THREADS")
+    env = {key: os.environ[key] for key in inherited if key in os.environ}
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_RUNTIME_DIR",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"):
+        env[key] = sandbox
+    # CPython 3.13 creates Windows 0700 directories with an OWNER RIGHTS
+    # grant. Let Rust create its two checked children under the OS root.
+    for key in ("TMP", "TEMP", "TMPDIR"):
+        env[key] = str(windows_root) if windows_root is not None else sandbox
+    return env
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -113,26 +143,13 @@ def main():
         parser.error("Use Windows x64 or macOS arm64 for target captures")
     binary = opt.binary.resolve(strict=True)
     binary_hash = sha256(binary)
-    review = Path(tempfile.mkdtemp(prefix="oblique-review-")).resolve()
+    host_temp = capture_root()
+    review = Path(tempfile.mkdtemp(prefix="oblique-review-", dir=host_temp)).resolve()
     index = {"target": target or "host-smoke", "binary_sha256": binary_hash, "runs": []}
     for args in cases(opt.layout, opt.matrix):
         with tempfile.TemporaryDirectory(dir=review) as sandbox:
-            # Keep OS and isolated display plumbing. Avoid forwarding CI tokens and session data.
-            inherited = ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG", "LC_ALL",
-                         "DISPLAY", "XAUTHORITY", "LIBGL_ALWAYS_SOFTWARE", "LP_NUM_THREADS")
-            env = {key: os.environ[key] for key in inherited if key in os.environ}
-            for key in ("TMP", "TEMP", "TMPDIR", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
-                        "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"):
-                env[key] = sandbox
-            # On Windows inherit the runner's OS temp root directly, as in
-            # the vault tests. Python 3.13 creates 0700 directories with an
-            # OWNER RIGHTS ACE instead of an explicit user SID. Rust creates
-            # fresh, randomly named children and validates each opened DACL.
-            output_root = Path(sandbox)
-            if os.name == "nt":
-                output_root = review.parent
-                for key in ("TEMP", "TMP", "TMPDIR"):
-                    env[key] = str(output_root)
+            env = child_environment(sandbox, host_temp if os.name == "nt" else None)
+            output_root = review.parent if os.name == "nt" else Path(sandbox)
             result = subprocess.run([binary, "--lab-capture", *args], env=env, cwd=sandbox,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     check=True, timeout=150)

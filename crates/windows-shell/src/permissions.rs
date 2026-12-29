@@ -79,7 +79,12 @@ struct UserBuffer {
 /// Any failed query, unverifiable owner or unsupported permission returns
 /// PermissionDenied without disclosing the path, SID or security descriptor.
 pub fn require_private(file: &impl AsHandle) -> io::Result<()> {
-    let denied = io::ErrorKind::PermissionDenied;
+    check_private(file).map_err(|_| io::ErrorKind::PermissionDenied.into())
+}
+
+/// The lab can report a fixed check name and OS error code only. Production
+/// callers receive PermissionDenied for every failure of these same checks.
+pub fn check_private(file: &impl AsHandle) -> Result<(), (&'static str, Option<i32>)> {
     let handle = file.as_handle();
     let mut flags = 0;
     // SAFETY: borrow a live handle, requesting only the volume flags.
@@ -95,14 +100,23 @@ pub fn require_private(file: &impl AsHandle) -> io::Result<()> {
             0,
         )
     };
-    if ok == 0 || flags & FILE_PERSISTENT_ACLS == 0 {
-        return Err(denied.into());
+    if ok == 0 {
+        return Err((
+            "volume information",
+            io::Error::last_os_error().raw_os_error(),
+        ));
+    }
+    if flags & FILE_PERSISTENT_ACLS == 0 {
+        return Err(("persistent ACLs unavailable", None));
     }
 
     let mut token = null_mut();
     // SAFETY: the current process pseudo-handle is valid for this call.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(denied.into());
+        return Err((
+            "open process token",
+            io::Error::last_os_error().raw_os_error(),
+        ));
     }
     // SAFETY: OpenProcessToken transferred one CloseHandle-owned token.
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
@@ -123,7 +137,7 @@ pub fn require_private(file: &impl AsHandle) -> io::Result<()> {
         )
     };
     if ok == 0 || user.token.User.Sid.is_null() {
-        return Err(denied.into());
+        return Err(("token user", io::Error::last_os_error().raw_os_error()));
     }
 
     let (mut owner, mut dacl, mut sd) = (null_mut(), null_mut(), null_mut());
@@ -141,26 +155,26 @@ pub fn require_private(file: &impl AsHandle) -> io::Result<()> {
         )
     };
     if status != ERROR_SUCCESS || sd.is_null() {
-        return Err(denied.into());
+        return Err(("security descriptor", Some(status as i32)));
     }
     let _descriptor = Descriptor(sd);
     // SAFETY: the descriptor and TokenUser buffer outlive the check.
-    if unsafe { check(user.token.User.Sid, owner, dacl) } {
-        Ok(())
-    } else {
-        Err(denied.into())
-    }
+    unsafe { check(user.token.User.Sid, owner, dacl) }.map_err(|stage| (stage, None))
 }
 
 // SAFETY: user is a valid SID. Non-null owner and dacl must come from a
 // live Windows security descriptor. An absent or null DACL grants all.
-unsafe fn check(user: PSID, owner: PSID, dacl: *const ACL) -> bool {
+unsafe fn check(user: PSID, owner: PSID, dacl: *const ACL) -> Result<(), &'static str> {
     if owner.is_null() || dacl.is_null() {
-        return false;
+        return Err("missing owner or DACL");
     }
     // SAFETY: the SIDs and the ACL belong to the caller's live buffers.
-    if unsafe { IsValidSid(owner) == 0 || EqualSid(user, owner) == 0 || IsValidAcl(dacl) == 0 } {
-        return false;
+    if unsafe { IsValidSid(owner) == 0 || IsValidAcl(dacl) == 0 } {
+        return Err("invalid owner or DACL");
+    }
+    // SAFETY: both SIDs are valid and their buffers remain live.
+    if unsafe { EqualSid(user, owner) == 0 } {
+        return Err("owner differs from process user");
     }
     let mut user_grant = false;
     // SAFETY: the validated ACL contains its header and all indexed entries.
@@ -169,7 +183,7 @@ unsafe fn check(user: PSID, owner: PSID, dacl: *const ACL) -> bool {
         let mut ace = null_mut();
         // SAFETY: the output points into the validated ACL on success.
         if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
-            return false;
+            return Err("unreadable ACE");
         }
         // SAFETY: GetAce returns a DWORD-aligned ACE with a common header.
         let header = unsafe { *ace.cast::<ACE_HEADER>() };
@@ -177,12 +191,12 @@ unsafe fn check(user: PSID, owner: PSID, dacl: *const ACL) -> bool {
             ACCESS_DENIED_ACE_TYPE => continue,
             ACCESS_ALLOWED_ACE_TYPE => (),
             // Never ignore a grant with an unfamiliar layout or condition.
-            _ => return false,
+            _ => return Err("unsupported ACE type"),
         }
         const PREFIX: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
         let bytes = usize::from(header.AceSize);
         if bytes < PREFIX + size_of::<SID>() {
-            return false;
+            return Err("truncated ACE");
         }
         // SAFETY: a basic allow ACE has a fixed prefix and the SID starts at
         // SidStart. Bound the variable tail before passing it to SID APIs.
@@ -196,12 +210,12 @@ unsafe fn check(user: PSID, owner: PSID, dacl: *const ACL) -> bool {
             )
         };
         if bytes != PREFIX + offset_of!(SID, SubAuthority) + parts * size_of::<u32>() {
-            return false;
+            return Err("unexpected ACE length");
         }
         // SAFETY: the SID fits the ACE. Check validity before comparison.
         unsafe {
             if IsValidSid(sid) == 0 {
-                return false;
+                return Err("invalid grant SID");
             }
             if EqualSid(sid, user) != 0 {
                 // FILE_READ_DATA is also FILE_LIST_DIRECTORY.
@@ -211,11 +225,11 @@ unsafe fn check(user: PSID, owner: PSID, dacl: *const ACL) -> bool {
                 && IsWellKnownSid(sid, WinBuiltinAdministratorsSid) == 0
             {
                 // Includes inherited and inherit-only grants to other principals.
-                return false;
+                return Err("unexpected grant principal");
             }
         }
     }
-    user_grant
+    user_grant.then_some(()).ok_or("no user read grant")
 }
 
 #[cfg(test)]
