@@ -793,6 +793,20 @@ fn pane(
                                 .max_height(126.)
                                 .show(ui, |ui| ui.add(edit))
                                 .inner;
+                            if let Some(index) = m
+                                .timelines
+                                .get_mut(&peer)
+                                .and_then(|t| t.restore_cursor.take())
+                                && let Some(mut state) = TextEdit::load_state(ui.ctx(), response.id)
+                            {
+                                let cursor =
+                                    egui::text::CCursor::new(index.min(draft.chars().count()));
+                                state
+                                    .cursor
+                                    .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+                                state.store(ui.ctx(), response.id);
+                                ui.ctx().request_repaint();
+                            }
                             if response.changed() {
                                 m.draft_changed = true;
                                 let id = ui.scope_id().with(("typing", m.scope, peer));

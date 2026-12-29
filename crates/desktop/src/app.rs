@@ -237,16 +237,29 @@ impl App {
                 .insert(self.settings.active, std::mem::take(&mut self.model.drafts));
         }
         self.activate(slot);
-        crate::model::fixture::load(&mut self.model, 10_000, 100_000);
-        if let Some(drafts) = self.lab_drafts.remove(&slot) {
-            self.model.drafts = drafts;
-        } else if let Some(v) = self
+        let view = self
             .wizard
             .current
             .as_ref()
-            .and_then(|p| p.fixture_view((slot - 1) as u8))
-        {
-            self.model.drafts.insert(1, v.draft.clone());
+            .and_then(|p| p.fixture_view((slot - 1) as u8));
+        let peer = tg::PeerId(view.map_or(1, |v| i64::from(v.dialog)));
+        crate::model::fixture::load_at(&mut self.model, 10_000, 100_000, peer);
+        let restored = self.lab_drafts.remove(&slot);
+        if let Some(v) = view {
+            if let Some(t) = self.model.timelines.get_mut(&peer) {
+                t.anchor = Some((tg::MessageId(v.anchor as i32), 0.));
+                t.restore = true;
+                if restored.is_none() {
+                    t.restore_cursor = Some(usize::from(v.cursor));
+                }
+            }
+            self.model.drafts.insert(peer.0, v.draft.clone());
+            if v.offline {
+                self.model.notice=Some("Стенд • для этого аккаунта смоделирована ошибка подключения. Черновик доступен.".into());
+            }
+        }
+        if let Some(drafts) = restored {
+            self.model.drafts = drafts;
         }
         self.go(Page::Chats);
     }
@@ -1496,7 +1509,25 @@ mod tests {
         lab.click("Перенести из MawGram");
         lab.click("Продолжить");
         assert_eq!(lab.app.settings.active, 7);
-        assert_eq!(lab.app.model.drafts.get(&1).unwrap(), "Synthetic draft 6");
+        assert_eq!(lab.app.model.drafts.get(&601).unwrap(), "Synthetic draft 6");
+        assert_eq!(lab.app.model.primary, Some(tg::PeerId(601)));
+        assert_eq!(lab.app.settings.slots, [1, 4, 2, 7, 6, 5, 3]);
+        for slot in [1, 4, 2, 6, 5, 3, 7] {
+            lab.app.go(Page::Accounts);
+            lab.click(&format!("Аккаунт №{slot}"));
+            let peer = tg::PeerId((slot - 1) * 100 + 1);
+            assert_eq!(lab.app.model.primary, Some(peer));
+            assert_eq!(
+                lab.app.model.drafts[&peer.0],
+                format!("Synthetic draft {}", slot - 1)
+            );
+            assert_eq!(lab.app.model.scope.account.0, slot as u64);
+            assert!(lab.app.model.pending.is_empty() && lab.app.client.is_none());
+            assert_eq!(lab.app.model.notice.is_some(), slot == 4);
+            let t = &lab.app.model.timelines[&peer];
+            assert_eq!(t.rows.len(), 100_000);
+            assert!(t.anchor.is_some());
+        }
         lab.app.go(Page::Wizard);
         lab.click("Откатить перенос");
         lab.click("Подтвердить откат");

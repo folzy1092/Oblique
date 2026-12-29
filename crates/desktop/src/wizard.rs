@@ -160,6 +160,9 @@ impl Wizard {
                         });
                     });
                 }
+                if s.accounts == 0 {
+                    ui.label("Число аккаунтов неизвестно. Файлы авторизации не открывались.");
+                }
                 #[cfg(feature = "lab")]
                 if s.accounts > 0 {
                     ui.separator();
@@ -224,6 +227,37 @@ impl Wizard {
         }
         if let Some(profile) = &self.current {
             Self::summary(ui, profile.summary(), imported(profile).mode, p);
+            #[cfg(feature = "lab")]
+            if lab && !self.confirm_undo {
+                ui.collapsing("Проверка по аккаунтам", |ui| {
+                    for slot in profile.slots() {
+                        if let Some(view) = profile.fixture_view(*slot) {
+                            ui.strong(format!(
+                                "Аккаунт №{}{}",
+                                slot + 1,
+                                if profile.active() == Some(*slot) {
+                                    " · активный"
+                                } else {
+                                    ""
+                                }
+                            ));
+                            ui.label(format!(
+                                "Диалог {} · сообщение {} · курсор {} · позиция {} мс",
+                                view.dialog, view.anchor, view.cursor, view.position_ms
+                            ));
+                            if view.pending {
+                                ui.weak("Старая отправка не поставлена в очередь.");
+                            }
+                            if view.offline {
+                                ui.weak("Смоделирован сбой связи.");
+                            }
+                            if view.muted {
+                                ui.weak("Уведомления отключены в исходном примере.");
+                            }
+                        }
+                    }
+                });
+            }
             if self.confirm_undo {
                 ui.label("Вернуть предыдущий набор настроек Oblique? Подключённые сеансы останутся на месте.");
                 if p.action(ui, "Подтвердить откат", true).clicked() {

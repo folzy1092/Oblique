@@ -18,6 +18,7 @@ pub struct Timeline {
     pub loading: bool,
     pub end: bool,
     pub last_read: i32,
+    pub restore_cursor: Option<usize>,
     pub results: Vec<Message>,
     pub query: String,
     pub finding: bool,
@@ -385,7 +386,11 @@ impl Model {
 #[cfg(any(test, feature = "lab"))]
 pub mod fixture {
     use super::*;
+    #[cfg(test)]
     pub fn load(model: &mut Model, dialogs: usize, messages: usize) {
+        load_at(model, dialogs, messages, PeerId(1));
+    }
+    pub fn load_at(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId) {
         let scope = model.scope;
         let names = [
             "Студия",
@@ -429,9 +434,13 @@ pub mod fixture {
         model.drafts_ready = true;
         model.ingest(scope, Event::Dialogs(items));
         model.more = false;
-        model.open(PeerId(1));
+        if model.dialog(peer).is_some_and(|d| d.archived) {
+            model.archived = true;
+            model.refilter();
+        }
+        model.open(peer);
         model.commands.clear();
-        populate(model, PeerId(1), messages);
+        populate(model, peer, messages);
     }
     pub fn populate(model: &mut Model, peer: PeerId, n: usize) {
         let words = [
