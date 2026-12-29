@@ -1,0 +1,17 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-or-later"
+authors = ["@matveykurtov", "@cocainemodel"]
+repository = "https://github.com/folzy1092/Oblique"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "debuginfo"

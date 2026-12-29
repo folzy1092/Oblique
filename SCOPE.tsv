@@ -1,0 +1,115 @@
+ID	Gate	Scope	Area	Status	Stand	CI	Device
+BOOT-01	G0	Перед началом зафиксировать `git fetch` исходного репозитория, текущий HEAD, дерево, submodule SHA, релизы, реальные…	docs/	НЕ НАЧАТО	—	—	—
+BOOT-02	G0	Создать отдельный Git-репозиторий под утвержденным названием в аккаунте владельца, не GitHub Fork, новый `Cargo` workspace.…	docs/	НЕ НАЧАТО	—	—	—
+BOOT-03	G0	Авторы нового Rust-порта и maintainers, указанные владельцем: @matveykurtov и @cocainemodel. Указать именно эти handles в…	docs/	НЕ НАЧАТО	—	—	—
+BOOT-04	G0	Прочитать исходные документы полностью: `AGENTS.md`, `README.md`, `README.en.md`, `LICENSE`, `LEGAL`, `.gitmodules`,…	docs/	НЕ НАЧАТО	—	—	—
+BOOT-05	G0	Требуемые платформы: Windows x64 первоочередной (владелец пользуется Windows, 180 Гц, обычно 1920×1080); macOS Apple Silicon…	docs/	НЕ НАЧАТО	—	—	—
+BOOT-06	G0	API — только собственные credentials нового проекта в защищенной конфигурации, полученные владельцем через официальный…	docs/	НЕ НАЧАТО	—	—	—
+ORCH-01	G0	На первом этапе все агенты независимо читают исходник и фиксируют области, затем оркестратор выдает каждому отдельный…	PLAN.md	НЕ НАЧАТО	—	—	—
+ORCH-02	G0	До реализации `PLAN.md` с постоянными ID, зависимостями, файлом/тестом, риском, проверяемым результатом. `PARITY_MATRIX.tsv`…	PLAN.md	НЕ НАЧАТО	—	—	—
+ORCH-03	G0	Независимый ревьюер сначала подтверждает baseline и критерий, затем воспроизводит результат на чужом диффе, смотрит…	PLAN.md	НЕ НАЧАТО	—	—	—
+ORCH-04	G0	Каждые 30 минут или на границе этапа: сверка всех ID, процент проверено относительно всей матрицы, список реально готовых…	PLAN.md	НЕ НАЧАТО	—	—	—
+ORCH-05	G0	Все тесты — на synthetic fixture, локальном mock/test transport, временных профилях. Не трогать личную машину/папку tdata…	PLAN.md	НЕ НАЧАТО	—	—	—
+ORCH-06	G0	Один логический коммит на этап. Перед merge `git fetch`, сверить общий diff, тесты и artifact attrs. Никаких force push,…	PLAN.md	НЕ НАЧАТО	—	—	—
+ORCH-07	G0	Разделить P0 взлом/перехват сессии, необратимая потеря данных, исполнение недоверенного кода, отправка без полномочий,…	PLAN.md	НЕ НАЧАТО	—	—	—
+ARCH-01	G1	технология, а не лозунг. Не переводить весь C++ синтаксически строка в строку. Определить domain model, ownership и…	DECISIONS.md	НЕ НАЧАТО	—	—	—
+ARCH-02	G1	выбор MTProto engine. Рассмотреть и сравнительно доказать три варианта	DECISIONS.md	НЕ НАЧАТО	—	—	—
+ARCH-03	G1	выбор UI. Первичный shortlist: native GPU GPUI (Zed source), Slint winit/renderer, iced architecture, либо прямой winit +…	DECISIONS.md	НЕ НАЧАТО	—	—	—
+ARCH-04	G1	workspace. Предложенная структура, уточнить в ADR, имена crates под итоговый бренд	DECISIONS.md	НЕ НАЧАТО	—	—	—
+ARCH-05	G1	Network and storage operations transactional and idempotent where required. Pending outbox persisted before send; deduplicate…	DECISIONS.md	НЕ НАЧАТО	—	—	—
+ARCH-06	G1	Storage design explicitly encrypted/authenticated sensitive state, OS-protected secret handling, per-profile directories and…	DECISIONS.md	НЕ НАЧАТО	—	—	—
+ARCH-07	G1	Runtime observability: bounded internal diagnostics, compressed aggregate counters/traces without personal content; local…	DECISIONS.md	НЕ НАЧАТО	—	—	—
+ARCH-08	G1	Establish reproducible build with pinned Rust toolchain compatible with selected backend (`rust-toolchain.toml`), Cargo.lock,…	DECISIONS.md	НЕ НАЧАТО	—	—	—
+ARCH-09	G1	Compatibility inventory: all standard Telegram types and schema layer, update types, old configuration maps, per-account…	DECISIONS.md	НЕ НАЧАТО	—	—	—
+ARCH-10	G1	All decisions (backend, renderer, database/cache, plugin boundary, media FFI, updater, identity) have measurements and…	DECISIONS.md	НЕ НАЧАТО	—	—	—
+NET-01	G2	Собственный app identity, login phone/QR, code/password 2FA, restore/revoke, несколько аккаунтов с явным переключением	crates/telegram	НЕ НАЧАТО	—	—	—
+NET-02	G2	Реальная сессия, DC/transport/reconnect, прокси, IPv4/IPv6, offline/online, TLS там где нужен	crates/telegram	НЕ НАЧАТО	—	—	—
+NET-03	G2	TL schema/version, peers, channel/account-scoped identities, initial state/updates	crates/telegram	НЕ НАЧАТО	—	—	—
+NET-04	G2	Исходящие send/edit/delete/reply/forward, pending/ack/retry/abort, scheduled messages	crates/telegram	НЕ НАЧАТО	—	—	—
+NET-05	G2	History/pagination, unread/read, pinned, folders, archive, mentions, thread/topic	crates/telegram	НЕ НАЧАТО	—	—	—
+NET-06	G2	File references, uploads/downloads, resumable transfer, CDN integrity checks/cache	crates/telegram	НЕ НАЧАТО	—	—	—
+NET-07	G2	Photos/albums/files/voice/round video, stickers/animated emoji/GIF, stories	crates/telegram	НЕ НАЧАТО	—	—	—
+NET-08	G2	1:1 calls, video calls, screen sharing/group calls как поддержано в исходном desktop	crates/telegram	НЕ НАЧАТО	—	—	—
+NET-09	G2	Communities/channels/groups, topics, admin duties, bots/Mini Apps, paid/premium official UI	crates/telegram	НЕ НАЧАТО	—	—	—
+NET-10	G2	Interoperability with official client and source client	crates/telegram	НЕ НАЧАТО	—	—	—
+MIG-01	G4	Register every supported legacy source (portable or installed per OS), exact source version and folder layout. Explicit…	crates/migration	НЕ НАЧАТО	—	—	—
+MIG-02	G4	Dry-run read-only: count accounts/data classes/bytes, compatibility/errors/skips, estimated free space, optional caches; no…	crates/migration	НЕ НАЧАТО	—	—	—
+MIG-03	G4	Transactional staging isolated profile; encrypted sensitive state and restricted ACL. Atomic write/commit, fsync where…	crates/migration	НЕ НАЧАТО	—	—	—
+MIG-04	G4	Security wizard for encrypted local lock. Preserve original protection semantics: distinguish app lock, Telegram 2FA, wallet…	crates/migration	НЕ НАЧАТО	—	—	—
+MIG-05	G4	Preserve 1, 2 and max supported account count (discover actual), active index, connection error on only one account, separate…	crates/migration	НЕ НАЧАТО	—	—	—
+MIG-06	G4	Config migration mapping for every supported key with old/new type, enum/default, allowed values and scope, transform…	crates/migration	НЕ НАЧАТО	—	—	—
+MIG-07	G4	Local data and cache tests synthetic 10k chats/100k messages, thousands of media/emoji thumbs, large theme assets, drafts and…	crates/migration	НЕ НАЧАТО	—	—	—
+MIG-08	G4	Plugins in legacy profile as disabled data, quarantine and explicit user approval after validation. `tdata/plugins` and…	crates/migration	НЕ НАЧАТО	—	—	—
+MIG-09	G4	Export/import explicit settings-only portable path (no tokens, private messages, credentials, wallet secrets, proxy…	crates/migration	НЕ НАЧАТО	—	—	—
+MIG-10	G4	Build fixtures with actual old source readers/writers on dedicated temporary profiles; compare with new importer;…	crates/migration	НЕ НАЧАТО	—	—	—
+MIG-11	G4	UX visible: original app intact; first-run buttons «Перенести из MawGram» / «Начать с нуля», explicit source picker, what…	crates/migration	НЕ НАЧАТО	—	—	—
+MIG-12	G4	Migration ship gate: no data-loss/P0, verified local-only auth behavior with selected supported format, cold restart and…	crates/migration	НЕ НАЧАТО	—	—	—
+UI-01	G3	Реальный MawGram на эталонном SHA — источник правды. До проектирования запустить исходный приложение на изолированном…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-02	G3	Четыре действительных режима. `Telegram/SourceFiles/extera/maw_glass.*`, `exd_md3.*`, `extera_config.cpp`,…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-03	G3	App shell: native window drag+resize, maximize/restore, tray, alt-tab, notifications, titlebar buttons, dock/taskbar badge,…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-04	G3	Left navigation `maw_side_rail`, `maw_quick_chats_bar`, `extera_navigation`, `window_filters_menu`, `window_main_menu`:…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-05	G3	Chat list virtualized, stable viewport anchor, caching bounded, real update diffs. Папки, counters, mute badges,…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-06	G3	Central message timeline: incoming/outgoing/system, date separators, unread boundary, threads,…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-07	G3	Composer: ввод, multiline, autoheight/caret, drag/drop, emoji/sticker/GIF picker, attachments, sending/cancel, voice/round…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-08	G3	Context menus, layers, profile panel, `info/*`, `settings/*`, `extera_menu`: menu ordering and icons, pinned actions,…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-09	G3	Split-View: verify actual integration from current source, not infer path from README (commit title explicitly mentions…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-10	G3	Effects and animations from real source `maw_motion.h`, `maw_glass.cpp`, `lib_ui/ui/effects/animation_value.cpp`…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-11	G3	Wallpapers and atmosphere: `maw_studio_bg.*` six shaders (ribbons, silk threads, liquid titanium, glass/caustics, velvet…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-12	G3	Music island `maw_music_island.*`, full player `extera_full_player.*`: actual audio/media playback, album art,…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-13	G3	`maw_litegram`, `maw_margygram`, `maw_onboarding`, `maw_presets_store`, `extera_app_icon`, `maw_optimization`…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-14	G3	Whole settings inventory from `settings/sections/settings_extera.cpp/.h` (General, Appearance, Chats, Plugins, PluginsEngine,…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-15	G3	Parity fixture matrix: all 4 styles × light/dark × 4 accents (muted, saturated, warm, cool) × narrow/normal/wide/1360-ish…	crates/desktop	НЕ НАЧАТО	—	—	—
+UI-16	G3	No decorative work on demo alone. Use actual Rust UI components and real domain data (synthetic only for fixtures). Build…	crates/desktop	НЕ НАЧАТО	—	—	—
+F-01	G3	Account/user, profile, dialogs, Saved Messages, search, folder, archive, contacts, privacy and verified settings	PARITY_MATRIX.tsv	НЕ НАЧАТО	—	—	—
+F-02	G3	Group/channel/forum/topic, admins/member rights and moderation, link invites, polls, reactions, notifications/stories, Mini…	PARITY_MATRIX.tsv	НЕ НАЧАТО	—	—	—
+F-03	G3	`extera_menu` quick menus, context actions, `exd_message_shot` for permitted ordinary media/chats, `exd_flood`, `exd_radar`,…	PARITY_MATRIX.tsv	НЕ НАЧАТО	—	—	—
+F-04	G3	`extera_round_video`, PDF viewer, media playback, downloads/attachments, voice/call/video/streaming, translation/localization	PARITY_MATRIX.tsv	НЕ НАЧАТО	—	—	—
+F-05	G3	Cross-account explicit send, profile switching, selected account preview, streamer mask (no hidden global hook),…	PARITY_MATRIX.tsv	НЕ НАЧАТО	—	—	—
+F-06	G3	`maw_studio_bg`, `maw_video_bg`, `maw_live_wallpapers`, styling, music island/player, animations and onboarding	PARITY_MATRIX.tsv	НЕ НАЧАТО	—	—	—
+F-07	G3	`extera_plugins`, `extera_plugins_ui`, `exd_plugin_guard`, `exd_plugin_porter`, `exd_plugin_webview`, `extera_views`,…	PARITY_MATRIX.tsv	НЕ НАЧАТО	—	—	—
+F-08	G3	`extera_ws_proxy`, `extera_mtproxy`, user-configured supported proxies, settings/presets sync	PARITY_MATRIX.tsv	НЕ НАЧАТО	—	—	—
+F-09	G3	`extera_update`, `exd_update_box`, `extera_changelog`, portable and installed packages	PARITY_MATRIX.tsv	НЕ НАЧАТО	—	—	—
+F-10	G3	Supporter arrows and badges, existing opt-in branch 266d21cb, about and credits	PARITY_MATRIX.tsv	НЕ НАЧАТО	—	—	—
+F-11	G3	`extera_ai_chat`, `maw_margygram`, supporter gift integrations, external endpoints/AI/cloud settings sync	PARITY_MATRIX.tsv	НЕ НАЧАТО	—	—	—
+F-12	G3	Localization (all actually supported languages), keyboard/a11y, OS file association and native window, lightweight resource…	PARITY_MATRIX.tsv	НЕ НАЧАТО	—	—	—
+SEC-01	G5	User privacy and Telegram API ToS are product rules. Official API terms require own app identity, no impersonation, consent…	SECURITY_REGISTER.md	НЕ НАЧАТО	—	—	—
+SEC-02	G5	`maw_api_credentials` original helper and any old embedded credentials, bot keys, gift issuer tokens belong to their original…	SECURITY_REGISTER.md	НЕ НАЧАТО	—	—	—
+SEC-03	G5	Threat model: malicious message/media, crafted TL/JSON/archive/plugin, attachment filename, HTML/links, phishing QR,…	SECURITY_REGISTER.md	НЕ НАЧАТО	—	—	—
+SEC-04	G5	Auth and account isolation P0: tokens/secrets only inside protected auth backend, not…	SECURITY_REGISTER.md	НЕ НАЧАТО	—	—	—
+SEC-05	G5	Every privileged action from UI/IPC/plugins/settings/import/URL gets an explicit authorization check at operation boundary,…	SECURITY_REGISTER.md	НЕ НАЧАТО	—	—	—
+SEC-06	G5	Plugin system is not the same as a Rust function registry. Existing Python `extera/python` and SDK compatibility (current SDK…	SECURITY_REGISTER.md	НЕ НАЧАТО	—	—	—
+SEC-07	G5	AI and third-party integrations: never send Telegram-obtained platform data, attachments, history, codes, account metadata…	SECURITY_REGISTER.md	НЕ НАЧАТО	—	—	—
+SEC-08	G5	Supply-chain: `cargo audit`, `cargo deny` or equivalent advisories/license/source; pin dependency versions via…	SECURITY_REGISTER.md	НЕ НАЧАТО	—	—	—
+SEC-09	G5	Update feed: new repo/keys/namespace, exact app+platform/arch+channel+version/SHA, signed metadata using a proven scheme,…	SECURITY_REGISTER.md	НЕ НАЧАТО	—	—	—
+SEC-10	G5	Payments/wallet/Deep? Oblique uses Telegram official paid capabilities where counterpart supported, not Sonar's payment…	SECURITY_REGISTER.md	НЕ НАЧАТО	—	—	—
+SEC-11	G5	Backup/import: user-local, explicitly chosen, no automatic upload of entire tdata to cloud/helper/LLM. Encrypted staging…	SECURITY_REGISTER.md	НЕ НАЧАТО	—	—	—
+SEC-12	G5	Independent threat review by R7 plus another boundary owner, reproduce before/after on safe local fixture, write proof but…	SECURITY_REGISTER.md	НЕ НАЧАТО	—	—	—
+SEC-13	G5	Privacy and compliance release gate accompanied by exact versions, permissions/terms/license, artifact signing, review…	SECURITY_REGISTER.md	НЕ НАЧАТО	—	—	—
+PERF-00	G5	зафиксировать парный baseline. Release исходного C++/Qt exact SHA+submodule manifests и Release Oblique SHA+Cargo.lock,…	BENCHMARKS.md	НЕ НАЧАТО	—	—	—
+PERF-01	G5	контроль эксперимента. Cold/warm раздельно, не менее 20 повторов launch/open и ≥5 парных 60-секундных ABBA traces…	BENCHMARKS.md	НЕ НАЧАТО	—	—	—
+PERF-02	G5	старт и input. Cold start time until first visible AND first interactive, warm start, first dialog, switch chats, typing…	BENCHMARKS.md	НЕ НАЧАТО	—	—	—
+PERF-03	G5	scrolling and massive history. Same rendered content and viewport, wheel/touchpad smooth scroll, fling, page up/down,…	BENCHMARKS.md	НЕ НАЧАТО	—	—	—
+PERF-04	G5	GPU and visual effects. All four styles each dark/light, 6 procedural GPU wallpaper presets and actual old animated…	BENCHMARKS.md	НЕ НАЧАТО	—	—	—
+PERF-05	G5	idle and memory. 10-minute steady after stabilization visible/static, minimized, tray, offline/online, plugin…	BENCHMARKS.md	НЕ НАЧАТО	—	—	—
+PERF-06	G5	media pipeline. Identical local legal/synthetic files 1080p/4K, preview thumbnail, file transfers replay, animated…	BENCHMARKS.md	НЕ НАЧАТО	—	—	—
+PERF-07	G5	long-run. 30 min smoke and 8h soak where available, 1000 chat switches, 100 overlays, resize/maximize/restore/tray,…	BENCHMARKS.md	НЕ НАЧАТО	—	—	—
+PERF-08	G5	packaging comparison. Rust workspace native primary UI, no Qt runtime/exe dependency unless a documented optional noncore…	BENCHMARKS.md	НЕ НАЧАТО	—	—	—
+PERF-09	G5	acceptance table. Each scenario `old SHA+quality	BENCHMARKS.md	НЕ НАЧАТО	—	—	—
+REL-01	G6	Cargo workspace with pinned dependencies and toolchain/reproducibility; `cargo fmt --all -- --check`, `cargo clippy…	qa/	НЕ НАЧАТО	—	—	—
+REL-02	G6	Windows primary: fresh per-user installer and portable package, correct app ID/uninstaller, start menu and tray, native…	qa/	НЕ НАЧАТО	—	—	—
+REL-03	G6	macOS Intel/Apple Silicon with native runner, universal or two exact artifacts after benchmark/compatibility; app bundle…	qa/	НЕ НАЧАТО	—	—	—
+REL-04	G6	Linux x86_64 supported distributions from baseline, clean packages on Arch plus other selected distro, X11 and Wayland native…	qa/	НЕ НАЧАТО	—	—	—
+REL-05	G6	Installer/updater security SEC-09, signed sources and exact platform/arch/version metadata; new package namespace, no old…	qa/	НЕ НАЧАТО	—	—	—
+REL-06	G6	CI matrix: fmt/clippy/tests/security scan on PR, native Windows/mac/Linux test builds; run screenshot/bench on appropriate…	qa/	НЕ НАЧАТО	—	—	—
+REL-07	G6	Differential end-to-end harness: original old builds isolated, new matching fixtures. Replay same sequence for browser? no,…	qa/	НЕ НАЧАТО	—	—	—
+REL-08	G6	Before declaring drop-in replacement, satisfy ARCH-selected backend, complete core and custom compliant feature inventory,…	qa/	НЕ НАЧАТО	—	—	—
+REL-09	G6	No production deployment/public release, public repo visibility, updates, rename old repo, upstream PRs, external…	qa/	НЕ НАЧАТО	—	—	—
+REL-10	G6	Documentation: README in RU/EN with honest feature parity matrix, licensing, official unofficial status, prerequisites,…	qa/	НЕ НАЧАТО	—	—	—
+G0	G0	Baseline + scope	PLAN.md	НЕ НАЧАТО	—	—	—
+G1	G1	Architecture spike	PLAN.md	НЕ НАЧАТО	—	—	—
+G2	G2	First vertical slice	PLAN.md	НЕ НАЧАТО	—	—	—
+G3	G3	Native feature waves	PLAN.md	НЕ НАЧАТО	—	—	—
+G4	G4	Safe migration	PLAN.md	НЕ НАЧАТО	—	—	—
+G5	G5	Security + perf	PLAN.md	НЕ НАЧАТО	—	—	—
+G6	G6	Integrated release candidate	PLAN.md	НЕ НАЧАТО	—	—	—
+G7	G7	Owner acceptance	PLAN.md	НЕ НАЧАТО	—	—	—
