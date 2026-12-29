@@ -6,7 +6,6 @@ use std::{
 
 #[cfg(not(windows))]
 use cap_std::fs::Dir;
-#[cfg(not(windows))]
 use std::ffi::OsStr;
 
 use crate::{Error, Profile, paths};
@@ -76,17 +75,22 @@ pub(crate) fn publish_bytes_if(
                 return Err(Error::Checksum);
             }
             guard()?;
+            if !paths::same_stage(&dir, OsStr::new(&temp), &file)? {
+                return Err(Error::SourceChanged);
+            }
             oblique_windows_shell::publish_stage(&file, name)
         };
         #[cfg(not(windows))]
         let publication = {
-            drop(file);
             let staged = paths::read_file(&dir, OsStr::new(&temp), bytes.len() as u64, true)?;
             if staged.data.as_slice() != bytes {
                 return Err(Error::Checksum);
             }
             drop(staged);
             guard()?;
+            if !paths::same_stage(&dir, OsStr::new(&temp), &file)? {
+                return Err(Error::SourceChanged);
+            }
             publish(&dir, &temp, name)
         };
         publication.map_err(|e| match e.kind() {
@@ -95,7 +99,9 @@ pub(crate) fn publish_bytes_if(
         })
     })();
     if result.is_err() {
-        let _ = dir.remove_file(&temp);
+        if paths::same_stage(&dir, OsStr::new(&temp), &file).unwrap_or(false) {
+            let _ = dir.remove_file(&temp);
+        }
         return result;
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -119,6 +125,35 @@ fn publish(dir: &Dir, source: &str, target: &OsStr) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::{cell::Cell, fs};
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_and_publish_never_take_the_place_of_another_file() {
+        for permitted in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let calls = Cell::new(0);
+            let out = root.join("saved.test");
+            let result = publish_bytes_if(&out, "test", b"expected", || {
+                calls.set(calls.get() + 1);
+                if calls.get() != 3 {
+                    return true;
+                }
+                let stage = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+                fs::rename(&stage, root.join("moved")).unwrap();
+                fs::write(&stage, b"replaced").unwrap();
+                permitted
+            });
+            assert!(result.is_err());
+            assert!(!out.exists());
+            let remaining = fs::read_dir(&root)
+                .unwrap()
+                .map(|p| p.unwrap().path())
+                .find(|path| path.extension().is_some_and(|e| e == "part"))
+                .unwrap();
+            assert_eq!(fs::read(remaining).unwrap(), b"replaced");
+        }
+    }
 
     #[test]
     fn export_cancel_during_publication_keeps_the_directory_clean() {

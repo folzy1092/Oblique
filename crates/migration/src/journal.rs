@@ -9,13 +9,14 @@ use std::{
     fs::File,
     io::Write,
     path::Path,
+    sync::atomic::AtomicBool,
 };
 
 use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{AuthStatus, Error, Profile, paths};
+use crate::{AuthStatus, Error, Profile, Selection, check_cancel, paths};
 
 pub(crate) const MAX_ENTRY: u64 = 1024 * 1024;
 pub(crate) const OVERHEAD: u64 = 64 * 1024;
@@ -138,7 +139,11 @@ impl Journal {
         }
         let record: Record =
             serde_json::from_slice(&file.data).map_err(|_| Error::CorruptJournal)?;
-        if record.version != VERSION
+        // Version 1 always writes compact JSON in declaration/key order. Serde
+        // otherwise folds duplicate map keys (including escaped spellings) and
+        // accepts missing Option fields as null, even with deny_unknown_fields.
+        if serde_json::to_vec(&record).map_err(|_| Error::CorruptJournal)? != *file.data
+            || record.version != VERSION
             || record.revision != revision
             || record
                 .undo
@@ -167,8 +172,10 @@ impl Journal {
     fn append(
         &self,
         record: &Record,
+        cancel: &AtomicBool,
         before_publish: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
+        check_cancel(cancel)?;
         if self.next > MAX_REVISIONS {
             return Err(Error::StorageLimit);
         }
@@ -178,24 +185,27 @@ impl Journal {
         }
         paths::ensure_space(&self.dir, bytes.len() as u64 + OVERHEAD)?;
         let name = payload(self.next);
-        let mut file = paths::create_new(&self.dir, &name)?;
         let mut stage = Stage {
+            file: paths::create_new(&self.dir, &name)?,
             dir: &self.dir,
             name: &name,
             published: false,
         };
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
+        stage.file.write_all(&bytes)?;
+        stage.file.sync_all()?;
         paths::sync_dir(&self.dir)?;
-        let check = paths::read_file(&self.dir, OsStr::new(&name), MAX_ENTRY, true)?;
-        if *check.data != bytes {
-            return Err(Error::CorruptJournal);
-        }
         let digest = Sha256::digest(&bytes);
         let marker = format!("commit-{:08}-{digest:x}", self.next);
-        // Last source and cancellation checks, adjacent to the only publication.
+        // The final source check can take time. Verify the selected entry
+        // still names our original, intact stage after that check returns.
         before_publish()?;
+        let check = paths::read_file(&self.dir, OsStr::new(&name), MAX_ENTRY, true)
+            .map_err(|_| Error::CorruptJournal)?;
+        let original = cap_std::fs::Metadata::from_file(&stage.file)?;
+        if check.id != paths::identity(&original) || *check.data != bytes {
+            return Err(Error::CorruptJournal);
+        }
+        check_cancel(cancel)?;
         let commit = match paths::create_new(&self.dir, &marker) {
             Err(Error::CheckAfterRestart) => {
                 stage.published = true;
@@ -211,6 +221,7 @@ impl Journal {
 }
 
 struct Stage<'a> {
+    file: File,
     dir: &'a Dir,
     name: &'a str,
     published: bool,
@@ -218,7 +229,9 @@ struct Stage<'a> {
 
 impl Drop for Stage<'_> {
     fn drop(&mut self) {
-        if !self.published {
+        if !self.published
+            && paths::same_stage(self.dir, OsStr::new(self.name), &self.file).unwrap_or(false)
+        {
             // Only our exclusively created staging file. A crash or denied
             // removal leaves an uncommitted record which readers ignore.
             let _ = self.dir.remove_file(self.name);
@@ -226,9 +239,15 @@ impl Drop for Stage<'_> {
     }
 }
 
+fn same_slots(a: &Profile, b: &Profile) -> bool {
+    a.slots().len() == b.slots().len() && a.slots().iter().all(|id| b.slots().contains(id))
+}
+
 pub(crate) fn commit(
     destination: &Path,
     profile: &Profile,
+    selection: &Selection,
+    cancel: &AtomicBool,
     before_publish: impl FnOnce() -> Result<(), Error>,
 ) -> Result<Profile, Error> {
     profile.validate()?;
@@ -243,15 +262,17 @@ pub(crate) fn commit(
                 before_publish()?;
                 return Ok(previous.clone());
             }
-            if previous.slots().len() != profile.slots().len()
-                || !previous
-                    .slots()
-                    .iter()
-                    .all(|id| profile.slots().contains(id))
-            {
+            if !same_slots(previous, profile) {
                 return Err(Error::ProfileConflict);
             }
         }
+    }
+    // An idempotent retry above is safe even when its original baseline has
+    // been superseded by that very commit. Never overwrite a different choice.
+    if let Selection::Reviewed(expected) = selection
+        && expected.as_deref() != latest.as_ref().and_then(|r| r.profile.as_ref())
+    {
+        return Err(Error::ProfileConflict);
     }
     let record = Record {
         version: VERSION,
@@ -260,7 +281,7 @@ pub(crate) fn commit(
         undo: latest.and_then(|r| r.profile.map(|_| r.revision)),
         profile: Some(profile.clone()),
     };
-    journal.append(&record, before_publish)?;
+    journal.append(&record, cancel, before_publish)?;
     Ok(profile.clone())
 }
 
@@ -276,18 +297,40 @@ pub fn reopen(destination: &Path) -> Result<Option<Profile>, Error> {
 /// Append the preceding accepted preferences as a new revision. The last
 /// rollback returns None. Repetition after that is a read-only no-op.
 pub fn rollback(destination: &Path) -> Result<Option<Profile>, Error> {
-    let Some(journal) = Journal::open(destination, Access::Undo)? else {
-        return Ok(None);
-    };
-    let Some(current) = journal.latest()? else {
-        return Ok(None);
-    };
-    if current.profile.is_none() {
-        return Ok(None);
+    rollback_inner(destination, None, &AtomicBool::new(false))
+}
+
+/// Undo only the exact profile the user reviewed. The comparison and
+/// publication occur under one exclusive journal lock.
+pub fn rollback_if(
+    destination: &Path,
+    expected: &Profile,
+    cancel: &AtomicBool,
+) -> Result<Option<Profile>, Error> {
+    check_cancel(cancel)?;
+    rollback_inner(destination, Some(expected), cancel)
+}
+
+fn rollback_inner(
+    destination: &Path,
+    expected: Option<&Profile>,
+    cancel: &AtomicBool,
+) -> Result<Option<Profile>, Error> {
+    let journal = Journal::open(destination, Access::Undo)?;
+    let current = journal.as_ref().map(Journal::latest).transpose()?.flatten();
+    if expected.is_some() && current.as_ref().and_then(|r| r.profile.as_ref()) != expected {
+        return Err(Error::ProfileConflict);
     }
+    let (Some(journal), Some(current)) = (journal, current) else {
+        return Ok(None);
+    };
+    let Some(selected) = &current.profile else {
+        return Ok(None);
+    };
     let (profile, undo) = if let Some(id) = current.undo {
         let previous = journal.read(id)?;
-        if previous.auth != current.auth {
+        let restored = previous.profile.as_ref().ok_or(Error::CorruptJournal)?;
+        if previous.auth != current.auth || !same_slots(selected, restored) {
             return Err(Error::CorruptJournal);
         }
         (previous.profile, previous.undo)
@@ -301,7 +344,7 @@ pub fn rollback(destination: &Path) -> Result<Option<Profile>, Error> {
         undo,
         profile,
     };
-    journal.append(&record, || Ok(()))?;
+    journal.append(&record, cancel, || Ok(()))?;
     Ok(record.profile)
 }
 
@@ -310,6 +353,20 @@ mod tests {
     use super::*;
     use crate::preview_preset;
     use std::{fs, process::Command};
+
+    fn commit(
+        destination: &Path,
+        profile: &Profile,
+        before_publish: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<Profile, Error> {
+        super::commit(
+            destination,
+            profile,
+            &Selection::Unspecified,
+            &AtomicBool::new(false),
+            before_publish,
+        )
+    }
 
     fn temporary_root(dir: &tempfile::TempDir) -> std::path::PathBuf {
         #[cfg(windows)]
@@ -348,6 +405,73 @@ mod tests {
             assert_eq!(commit(&dst, &after, || Err(error)), Err(error));
             assert_eq!(reopen(&dst).unwrap().as_ref(), Some(&before));
             assert!(!dst.join("record-00000002.json").exists());
+        }
+    }
+
+    // Simulate a checksum-valid but noncanonical local record. The journal
+    // digest is a damage detector and cannot authorize arbitrary JSON.
+    fn rewrite_record(dst: &Path, revision: u32, edit: impl FnOnce(&str) -> String) {
+        let path = dst.join(payload(revision));
+        let original = fs::read_to_string(&path).unwrap();
+        let modified = edit(&original);
+        assert_ne!(modified, original);
+        let marker = |raw: &str| format!("commit-{revision:08}-{:x}", Sha256::digest(raw));
+        fs::write(path, &modified).unwrap();
+        fs::rename(dst.join(marker(&original)), dst.join(marker(&modified))).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_records_are_rejected_before_reopen_rollback_or_append() {
+        for (before, after) in [
+            (
+                r#""maw_glass":true"#,
+                r#""maw_glass":false,"maw_glass":true"#,
+            ),
+            (
+                r#""maw_glass":true"#,
+                r#""maw_glass":false,"maw_\u0067lass":true"#,
+            ),
+            (r#""undo":null,"#, ""),
+            (r#""active":null,"#, ""),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = temporary_root(&dir);
+            let dst = root.join("dest");
+            let initial = trial(&root, true);
+            commit(&dst, &initial, || Ok(())).unwrap();
+            rewrite_record(&dst, 1, |s| s.replace(before, after));
+            assert_eq!(reopen(&dst), Err(Error::CorruptJournal));
+            assert_eq!(rollback(&dst), Err(Error::CorruptJournal));
+            assert_eq!(
+                commit(&dst, &initial, || Ok(())),
+                Err(Error::CorruptJournal)
+            );
+            assert!(!dst.join(payload(2)).exists());
+        }
+    }
+
+    #[test]
+    fn changed_stage_is_neither_published_nor_removed_on_cancel() {
+        for cancel in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = temporary_root(&dir);
+            let dst = root.join("dest");
+            let before = trial(&root, true);
+            let after = trial(&root, false);
+            commit(&dst, &before, || Ok(())).unwrap();
+            let stage = dst.join(payload(2));
+            let result = commit(&dst, &after, || {
+                fs::rename(&stage, root.join("moved")).unwrap();
+                fs::write(&stage, b"unrelated").unwrap();
+                if cancel {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(stage).unwrap(), b"unrelated");
+            assert_eq!(reopen(&dst).unwrap(), Some(before));
         }
     }
 

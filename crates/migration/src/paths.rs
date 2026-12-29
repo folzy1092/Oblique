@@ -257,6 +257,13 @@ fn open_file(dir: &Dir, name: &OsStr, private_file: bool) -> Result<(File, Metad
     Ok((file.into_std(), meta))
 }
 
+/// Match a checked single-link directory entry to a still-open stage. Keeping
+/// the creating handle live prevents an unlinked object's ID from being reused.
+pub(crate) fn same_stage(dir: &Dir, name: &OsStr, stage: &File) -> Result<bool, Error> {
+    let (_, current) = open_file(dir, name, true)?;
+    Ok(identity(&current) == identity(&Metadata::from_file(stage)?))
+}
+
 fn lock_error(error: TryLockError) -> Error {
     match error {
         TryLockError::WouldBlock => Error::Busy,

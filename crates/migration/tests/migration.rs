@@ -171,6 +171,16 @@ fn dry_run_redacts_and_ignores_unselected_files() {
     let plan = preview_mawgram(&source, MawGramVersion::V0_7_0).unwrap();
     assert_eq!(plan.summary().accepted, 4);
     assert_eq!(plan.summary().skipped, 7);
+    assert_eq!(
+        plan.summary().skipped_by_class,
+        Some(oblique_migration::Skipped {
+            plugins: 2,
+            connections: 2,
+            local: 1,
+            restricted: 1,
+            other: 1,
+        })
+    );
     assert_eq!(plan.summary().presets, 1);
     assert_eq!(
         plan.profile().presets()[0].integer("maw_anim_fps"),
@@ -185,6 +195,7 @@ fn dry_run_redacts_and_ignores_unselected_files() {
     );
     assert!(!dst.exists());
     let profile = plan.commit(&dst, &GO).unwrap();
+    assert_eq!(reopen(&dst).unwrap().unwrap().summary(), plan.summary());
     let outputs = format!(
         "{plan:?}{profile:?}{}",
         String::from_utf8(profile.export_settings().unwrap()).unwrap()
@@ -618,5 +629,129 @@ fn guarded_settings_export_is_atomic_and_never_replaces_a_file() {
             Err(Error::UnsafePath)
         );
         assert!(!lab.path("blocked.obliquepreset").exists());
+    }
+}
+
+#[test]
+fn reviewed_preset_keeps_omitted_settings_and_saved_sets_across_restarts() {
+    let lab = Lab::new();
+    let source =
+        lab.legacy(r#"{"maw_glass":false,"maw_glass_radius":9,"time_with_seconds":false}"#);
+    fs::write(
+        source.join("exd_presets.json"),
+        r#"{"anonymous":{"maw_anim_fps":120}}"#,
+    )
+    .unwrap();
+    let dst = lab.path("oblique");
+    let initial = preview_mawgram(&source, MawGramVersion::V0_7_0)
+        .unwrap()
+        .review_against(None)
+        .unwrap()
+        .commit(&dst, &GO)
+        .unwrap();
+    let preset = lab.preset(json!({"maw_glass_radius":18}));
+    let plan = preview_preset(&preset)
+        .unwrap()
+        .review_against(Some(&initial))
+        .unwrap();
+    assert_eq!(plan.summary().accepted, 1);
+    assert_eq!(plan.summary().retained, 3);
+    assert_eq!(plan.summary().presets, 1);
+    assert_eq!(plan.profile().integer("maw_glass_radius"), Some(18));
+    assert!(
+        plan.profile()
+            .preferences()
+            .contains_explicit("maw_glass_radius")
+    );
+    assert_eq!(plan.profile().bool("time_with_seconds"), Some(false));
+    assert_eq!(plan.profile().style(), Style::Md3e);
+    assert_eq!(
+        plan.profile().presets()[0].integer("maw_anim_fps"),
+        Some(120)
+    );
+    let applied = plan.commit(&dst, &GO).unwrap();
+    let committed = files(&dst);
+    assert_eq!(plan.commit(&dst, &GO).unwrap(), applied);
+    let again = preview_preset(&preset)
+        .unwrap()
+        .review_against(Some(&applied))
+        .unwrap();
+    assert_eq!(again.commit(&dst, &GO).unwrap(), applied);
+    assert_eq!(reopen(&dst).unwrap(), Some(applied.clone()));
+    assert_eq!(files(&dst), committed);
+    assert_eq!(
+        oblique_migration::rollback_if(&dst, &applied, &GO).unwrap(),
+        Some(initial)
+    );
+}
+
+#[test]
+fn reviewed_destination_rejects_stale_import_or_rollback_and_honors_cancel() {
+    use oblique_migration::rollback_if;
+    let lab = Lab::new();
+    let dst = lab.path("oblique");
+    let incoming = lab.preset(json!({"maw_glass_radius":19}));
+    let first = preview_preset(&incoming)
+        .unwrap()
+        .review_against(None)
+        .unwrap();
+    let source = lab.legacy(r#"{"maw_glass":false}"#);
+    let initial = preview_mawgram(&source, MawGramVersion::V0_7_0)
+        .unwrap()
+        .commit(&dst, &GO)
+        .unwrap();
+    assert_eq!(first.commit(&dst, &GO), Err(Error::ProfileConflict));
+    let stale = preview_preset(&incoming)
+        .unwrap()
+        .review_against(Some(&initial))
+        .unwrap();
+    let changed = lab.legacy(r#"{"maw_glass":true}"#);
+    let current = preview_mawgram(&changed, MawGramVersion::V0_7_0)
+        .unwrap()
+        .commit(&dst, &GO)
+        .unwrap();
+    let before = files(&dst);
+    assert_eq!(stale.commit(&dst, &GO), Err(Error::ProfileConflict));
+    assert_eq!(
+        rollback_if(&dst, &initial, &GO),
+        Err(Error::ProfileConflict)
+    );
+    assert_eq!(
+        rollback_if(&dst, &current, &AtomicBool::new(true)),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(files(&dst), before);
+    assert_eq!(
+        rollback_if(&dst, &current, &GO).unwrap(),
+        Some(initial.clone())
+    );
+    assert_eq!(
+        rollback_if(&dst, &current, &GO),
+        Err(Error::ProfileConflict)
+    );
+    assert_eq!(reopen(&dst).unwrap(), Some(initial));
+}
+
+#[test]
+fn journal_hard_links_never_authorize_a_read_or_rollback() {
+    let lab = Lab::new();
+    let source = lab.preset(json!({"md3":true}));
+    let plan = preview_preset(&source).unwrap();
+    for (index, prefix) in ["record-", "commit-", "oblique-migration-v1.lock"]
+        .iter()
+        .enumerate()
+    {
+        let dst = lab.path(&format!("dest-{index}"));
+        plan.commit(&dst, &GO).unwrap();
+        let entry = files(&dst)
+            .into_iter()
+            .find(|(k, _)| k.starts_with(prefix))
+            .unwrap();
+        fs::hard_link(dst.join(entry.0), lab.path(&format!("linked-{index}"))).unwrap();
+        let before = files(&dst);
+        assert!(reopen(&dst).is_err());
+        assert!(rollback(&dst).is_err());
+        assert!(plan.commit(&dst, &GO).is_err());
+        assert_eq!(files(&dst), before);
     }
 }

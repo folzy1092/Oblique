@@ -31,8 +31,8 @@ pub use diagnostics::FrameReport;
 pub use export::{export_settings_if, export_settings_to};
 #[cfg(feature = "fixtures")]
 pub use fixtures::{FixtureView, preview_fixture, write_fixture};
-pub use journal::{reopen, rollback};
-pub use settings::{Preferences, Style};
+pub use journal::{reopen, rollback, rollback_if};
+pub use settings::{Preferences, Skipped, Style};
 pub use source::{MawGramVersion, preview_mawgram, preview_preset};
 
 /// No variant here grants access to a Telegram session.
@@ -55,12 +55,22 @@ pub struct Summary {
     pub accepted: usize,
     /// Unknown, nonportable or deliberately excluded values. No raw names.
     pub skipped: usize,
+    /// Earlier v1 journals recorded only the total. Never infer a breakdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_by_class: Option<Skipped>,
+    /// Explicit settings kept from the previous selection, outside `accepted`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retained: usize,
     /// Numeric limits or rail items adjusted to the supported consumer.
     pub adjusted: usize,
     pub presets: usize,
     pub source_bytes: u64,
     /// Conservative estimate for the next journal entry, including metadata.
     pub required_bytes: u64,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// A verified portable preference set, never a Telegram identity or session.
@@ -129,8 +139,13 @@ impl Profile {
         if s.accounts != self.slots().len()
             || s.presets != self.presets.len()
             || s.presets > source::MAX_PRESETS
-            || s.accepted
-                != self.preferences.len() + self.presets.iter().map(Preferences::len).sum::<usize>()
+            || s.accepted.checked_add(s.retained)
+                != Some(
+                    self.preferences.len()
+                        + self.presets.iter().map(Preferences::len).sum::<usize>(),
+                )
+            || s.skipped_by_class
+                .is_some_and(|c| c.total() != s.skipped as u64)
             || s.accepted == 0
             || s.adjusted > s.accepted
             || s.skipped > source::MAX_FIELDS * (source::MAX_PRESETS + 1)
@@ -173,11 +188,18 @@ impl fmt::Debug for Profile {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum Selection {
+    Unspecified,
+    Reviewed(Option<Box<Profile>>),
+}
+
 /// User-reviewed snapshot. The source path and digest are intentionally private
 /// and never persisted in the journal, exported or exposed through Debug.
 pub struct Plan {
     source: source::Source,
     snapshot: source::Snapshot,
+    selection: Selection,
     profile: Profile,
 }
 
@@ -197,6 +219,39 @@ impl Plan {
         &self.profile
     }
 
+    /// Bind this preview to the current destination. A MawGram preset applies
+    /// only its explicit overrides, just like ApplySafe at 005e8da8. A complete
+    /// Oblique export replaces the main set. Neither file replaces the saved
+    /// presets. A directory import with only saved sets keeps the main set.
+    pub fn review_against(mut self, current: Option<&Profile>) -> Result<Self, Error> {
+        if !matches!(self.selection, Selection::Unspecified) {
+            return Err(Error::ProfileConflict);
+        }
+        if let Some(previous) = current {
+            previous.validate()?;
+            if previous.summary.auth != self.summary().auth {
+                return Err(Error::ProfileConflict);
+            }
+            let profile = &mut self.profile;
+            if self.source.applies_explicit_only() || profile.preferences.len() == 0 {
+                let incoming = profile.preferences.len();
+                profile.preferences.retain_missing(&previous.preferences);
+                profile.summary.retained += profile.preferences.len() - incoming;
+            }
+            if self.source.is_preset() {
+                profile.presets.clone_from(&previous.presets);
+                profile.summary.presets = profile.presets.len();
+                profile.summary.retained +=
+                    profile.presets.iter().map(Preferences::len).sum::<usize>();
+            }
+            profile.summary.required_bytes = 0;
+            profile.summary.required_bytes = journal::estimate(profile)?;
+            profile.validate()?;
+        }
+        self.selection = Selection::Reviewed(current.cloned().map(Box::new));
+        Ok(self)
+    }
+
     /// Call on an I/O worker only after the user confirms the preview.
     /// Cancellation is honored until publication of the durable commit marker.
     /// An identical retry returns the same profile without adding history.
@@ -205,7 +260,7 @@ impl Plan {
         let locked = self.source.verify(&self.snapshot)?;
         self.source.check_destination(destination)?;
         check_cancel(cancel)?;
-        let result = journal::commit(destination, &self.profile, || {
+        let result = journal::commit(destination, &self.profile, &self.selection, cancel, || {
             check_cancel(cancel)?;
             self.source.verify(&self.snapshot)?;
             check_cancel(cancel)

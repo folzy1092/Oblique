@@ -22,6 +22,7 @@ fn main() {
         assert_eq!(plan.summary().auth, AuthStatus::Unsupported);
         assert_eq!(plan.summary().accounts, 0);
         assert!(plan.summary().skipped > 0);
+        assert!(plan.summary().skipped_by_class.unwrap().other > 0);
         let p = plan.profile();
         assert_eq!(p.style(), style);
         assert_eq!(p.accent(), [0x99, 0x66, 0x33]);
@@ -39,6 +40,22 @@ fn main() {
         let dest = Path::new("/tmp").join(format!("oblique-{index}"));
         plan.commit(&dest, &AtomicBool::new(false)).unwrap();
         assert!(reopen(&dest).unwrap().as_ref() == Some(p));
+        // MawGram's exported preset omits preferences outside AllowedRules.
+        // ApplySafe leaves those overrides and the saved collection alone.
+        assert!(
+            !shared
+                .profile()
+                .preferences()
+                .contains_explicit("cat_notify")
+        );
+        let overlay = shared.review_against(Some(p)).unwrap();
+        assert!(overlay.summary().retained > 0);
+        assert_eq!(overlay.profile().bool("cat_notify"), Some(true));
+        assert_eq!(overlay.profile().integer("exd_shot_theme"), Some(2));
+        assert_eq!(overlay.profile().presets().len(), 1);
+        overlay.commit(&dest, &AtomicBool::new(false)).unwrap();
+        assert!(reopen(&dest).unwrap().as_ref() == Some(overlay.profile()));
+        assert!(rollback(&dest).unwrap().as_ref() == Some(p));
         assert!(rollback(&dest).unwrap().is_none());
         assert!(reopen(&dest).unwrap().is_none());
         let after = (fs::read(&config).unwrap(), fs::read(&preset).unwrap());

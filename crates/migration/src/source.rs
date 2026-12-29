@@ -107,6 +107,20 @@ pub(crate) struct Snapshot {
 }
 
 impl Source {
+    pub(crate) fn is_preset(&self) -> bool {
+        matches!(self.kind, Kind::Preset { .. })
+    }
+
+    pub(crate) fn applies_explicit_only(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::Preset {
+                portable: false,
+                ..
+            }
+        )
+    }
+
     #[cfg(feature = "fixtures")]
     pub(crate) fn fixture(dir: PathBuf) -> Result<Plan, Error> {
         Self {
@@ -214,7 +228,9 @@ impl Source {
                 active: None,
                 auth: AuthStatus::Unsupported,
                 accepted: counts.accepted,
-                skipped: counts.skipped,
+                skipped: counts.skipped.total() as usize,
+                skipped_by_class: (counts.skipped.total() != 0).then_some(counts.skipped),
+                retained: 0,
                 adjusted: counts.adjusted,
                 presets: collection.len(),
                 source_bytes: inputs.iter().map(|f| f.data.len() as u64).sum(),
@@ -235,6 +251,7 @@ impl Source {
         profile.validate()?;
         Ok(Plan {
             source: self,
+            selection: crate::Selection::Unspecified,
             snapshot,
             profile,
         })
@@ -341,7 +358,7 @@ fn parse_preset(
     if portable {
         let digest = take(&mut root, "sha256")?;
         if !root.is_empty()
-            || counts.skipped != 0
+            || counts.skipped.total() != 0
             || counts.adjusted != 0
             || serde_json::from_str::<&str>(digest.get()).ok() != Some(&prefs.digest()?)
         {

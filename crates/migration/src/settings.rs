@@ -85,10 +85,78 @@ pub(crate) fn parse_rgb(text: &str) -> Option<[u8; 3]> {
 #[serde(transparent)]
 pub struct Preferences(BTreeMap<String, Value>);
 
+/// Aggregate diagnostics only. Classification never inspects the skipped value
+/// and does not preserve the input key, its spelling, or a path.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Skipped {
+    pub plugins: u32,
+    pub connections: u32,
+    pub local: u32,
+    pub restricted: u32,
+    pub other: u32,
+}
+
+impl Skipped {
+    fn record(&mut self, key: &str) {
+        let bucket = if key.starts_with("plugins_") || key.starts_with("guard_") {
+            &mut self.plugins
+        } else if ["ws_proxy", "mtproxy_", "ai_chat_", "port_llm_", "exd_sync_"]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+        {
+            &mut self.connections
+        } else if matches!(
+            key,
+            "maw_video_bg_path"
+                | "maw_wallpapers_library"
+                | "maw_wallpapers_active_id"
+                | "maw_chat_wallpapers"
+                | "maw_quick_bar_peers"
+                | "maw_keep_unread_peers"
+                | "keep_locally_peers"
+                | "notify_sound"
+                | "ringtone_sound"
+        ) {
+            &mut self.local
+        } else if key.starts_with("ayu_")
+            || key.starts_with("ghost_")
+            || matches!(
+                key,
+                "local_premium"
+                    | "local_premium_emoji"
+                    | "premium_no_ads"
+                    | "poll_results_before_voting"
+                    | "deleted_mark"
+                    | "translucent_deleted"
+                    | "exd_save_ttl"
+            )
+        {
+            &mut self.restricted
+        } else {
+            &mut self.other
+        };
+        *bucket += 1;
+    }
+
+    pub(crate) fn total(self) -> u64 {
+        [
+            self.plugins,
+            self.connections,
+            self.local,
+            self.restricted,
+            self.other,
+        ]
+        .into_iter()
+        .map(u64::from)
+        .sum()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Counts {
     pub(crate) accepted: usize,
-    pub(crate) skipped: usize,
+    pub(crate) skipped: Skipped,
     pub(crate) adjusted: usize,
 }
 
@@ -102,7 +170,7 @@ impl Preferences {
             // Never deserialize the value of a skipped field, even if it is a
             // secret, an unknown object, a file path or opaque plugin state.
             let Some((known, spec)) = rule(&key) else {
-                counts.skipped += 1;
+                counts.skipped.record(&key);
                 continue;
             };
             if raw.get().len() > 1024 {
@@ -131,6 +199,12 @@ impl Preferences {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn retain_missing(&mut self, existing: &Self) {
+        for (key, value) in &existing.0 {
+            self.0.entry(key.clone()).or_insert_with(|| value.clone());
+        }
     }
 
     pub(crate) fn len(&self) -> usize {

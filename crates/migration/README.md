@@ -36,9 +36,10 @@ All source paths below are relative to Telegram/SourceFiles in that revision.
   navigation and color validation. Values remain inert until an Oblique
   consumer implements them. A successful import does not guarantee a UI
   control exists. Use `Preferences::differences` before confirmation.
-  Unknown and excluded values are left in the source. The only retained
-  metadata for these fields is an aggregate skip count. The reader skips
-  their JSON values without materializing them as settings. The bounded
+  Unknown and excluded values are left in the source. New reports retain
+  counts only, grouped by plugin, connection, local, restricted and other
+  fields. Earlier journals still show their aggregate count. The reader
+  skips their JSON values without materializing them as settings. The bounded
   source buffer is wiped after use. There is no general string setting.
 * `storage/storage_domain.cpp` lines 616–703 encrypt the roster and active
   slot. `main/main_domain.h` allows at most 100 slots, numbered 0–99.
@@ -64,7 +65,21 @@ traversal, special files and multiply linked inputs. Windows checks the
 drive type before opening a root. It checks inherited permissions and owner
 on private handles. Native DACL and power-loss durability checks remain open.
 
+The wizard calls `Plan::review_against` before showing the diff. A MawGram
+preset applies only explicit keys as in `maw_presets_store.cpp::ApplySafe`.
+A complete Oblique export replaces the main settings. Both keep the existing
+saved sets. A directory import uses the sparse MawGram defaults and replaces
+the saved collection. If only the collection has compatible values, existing
+main overrides survive. The report separates incoming and retained settings.
+The journal lock guards the reviewed selection during commit and `rollback_if`.
+A stale selection requires a fresh review. An identical retry adds no history.
+
 The append-only journal stages one complete verified record and fsyncs it.
+The creating handle stays open while the stage identity and bytes are checked.
+Cleanup skips a replaced entry. Reopen requires the exact compact v1 encoding
+so duplicate settings and omitted fields fail even with a matching checksum.
+Checksums detect damage. They cannot protect against a malicious local owner
+who can rewrite the directory or race filesystem operations.
 An exclusively created zero-length marker carrying the sanitized record's
 checksum is the publication boundary. Prior records remain unchanged. Cancel
 before publication drops only the staging file. A crashed writer may leave

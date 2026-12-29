@@ -99,6 +99,23 @@ impl Wizard {
         });
     }
 
+    fn preview(
+        &mut self,
+        ctx: &egui::Context,
+        read: impl FnOnce(&AtomicBool) -> Result<Option<Plan>, mig::Error> + Send + 'static,
+    ) {
+        let current = self.current.clone();
+        self.run(ctx, move |cancel| {
+            let Some(plan) = read(&cancel)? else {
+                return Ok(Step::Source);
+            };
+            if cancel.load(Ordering::Acquire) {
+                return Err(mig::Error::Cancelled);
+            }
+            plan.review_against(current.as_ref()).map(Step::Preview)
+        });
+    }
+
     pub fn poll(&mut self) -> Option<Action> {
         let response = match self.rx.as_ref()?.try_recv() {
             Ok(result) => result,
@@ -112,10 +129,12 @@ impl Wizard {
             }
             Ok(Step::Finished(profile)) => {
                 self.status = Some(
-                    if profile.is_some() {
-                        "Сохранённые настройки проверены. Проверьте оформление."
+                    if profile.is_none() {
+                        "Перенос отменён. Настройки MawGram остались на месте."
+                    } else if self.confirm_undo {
+                        "Восстановлен предыдущий набор настроек Oblique."
                     } else {
-                        "Импорт отменён. Настройки MawGram остались на месте."
+                        "Настройки сохранены. Проверьте оформление."
                     }
                     .into(),
                 );
@@ -126,6 +145,10 @@ impl Wizard {
             }
             Ok(Step::Saved) => self.status = Some("Файл настроек сохранён.".into()),
             Ok(_) => (),
+            Err(mig::Error::ProfileConflict) => {
+                self.confirm_undo = false;
+                self.status = Some("Профиль изменился или несовместим. Перезапустите Oblique и проверьте набор перед повторной попыткой.".into());
+            }
             Err(error) => self.status = Some(crate::errors::migration(error)),
         }
         None
@@ -140,10 +163,10 @@ impl Wizard {
                 ui.set_width(ui.available_width());
                 for (label, value) in [
                     ("Оформление", style.name().to_owned()),
-                    ("Сохранить в профиле", s.accepted.to_string()),
-                    ("Пропустить", s.skipped.to_string()),
-                    ("Скорректировать", s.adjusted.to_string()),
-                    ("Наборы настроек", s.presets.to_string()),
+                    ("Принято из источника", s.accepted.to_string()),
+                    ("Пропущено", s.skipped.to_string()),
+                    ("Скорректировано", s.adjusted.to_string()),
+                    ("Наборов в профиле", s.presets.to_string()),
                     ("Прочитано", format!("{} Б", s.source_bytes)),
                     ("Требуется места", format!("{} Б", s.required_bytes)),
                 ] {
@@ -153,6 +176,38 @@ impl Wizard {
                             ui.strong(value);
                         });
                     });
+                }
+                if s.retained > 0 {
+                    ui.label(format!("Сохранено из предыдущего набора — {}.", s.retained));
+                }
+                if let Some(skipped) = s.skipped_by_class {
+                    ui.collapsing("Какие настройки пропущены", |ui| {
+                        for (count, label) in [
+                            (
+                                skipped.plugins,
+                                "Плагины и разрешения. Проверьте их отдельно",
+                            ),
+                            (
+                                skipped.connections,
+                                "Прокси, ИИ и синхронизация. Настройте подключения вручную",
+                            ),
+                            (
+                                skipped.local,
+                                "Локальные файлы и списки чатов. Оставлены в MawGram",
+                            ),
+                            (
+                                skipped.restricted,
+                                "Исключённые функции и их прежние варианты",
+                            ),
+                            (skipped.other, "Прочие неподдерживаемые параметры"),
+                        ] {
+                            if count > 0 {
+                                ui.label(format!("{count} · {label}"));
+                            }
+                        }
+                    });
+                } else if s.skipped > 0 {
+                    ui.weak("В этом отчёте есть только общее число пропусков.");
                 }
                 if s.accounts == 0 {
                     ui.label("Число аккаунтов неизвестно. Файлы авторизации не открывались.");
@@ -180,13 +235,20 @@ impl Wizard {
         ui.heading("Перенести из MawGram");
         ui.label(RichText::new("Только локальные настройки и пресеты версии 0.7.0. Исходные файлы останутся без изменений.").color(p.muted));
         ui.add_space(4.);
-        ui.label(RichText::new("Сеансы входа, порядок аккаунтов, черновики, медиа и ключи не переносятся. Для каждого аккаунта потребуется отдельный вход в Telegram.").color(p.danger));
+        ui.label(RichText::new("Для каждого аккаунта потребуется новый вход в Telegram. Старый сеанс останется в MawGram.").color(p.danger));
+        ui.collapsing("Что останется в MawGram", |ui| {
+            ui.label("Аккаунты и их порядок, локальные черновики, медиа и загрузки не копируются. Сохраните исходную папку.");
+            ui.label("Плагины и их разрешения не переносятся. Пароли, ключи и данные кошелька не нужны для этого шага.");
+            ui.label("Блокировка приложения и облачный пароль Telegram действуют отдельно. Для возврата закройте Oblique и откройте MawGram.");
+        });
         if let Some(info) = &self.status {
             ui.label(RichText::new(info).color(p.primary));
         }
         if self.busy() {
             ui.spinner();
-            if p.action(ui, "Отменить операцию", false).clicked() {
+            if self.cancel.load(Ordering::Acquire) {
+                ui.label("Проверяем, можно ли ещё отменить операцию…");
+            } else if p.action(ui, "Отменить операцию", false).clicked() {
                 self.cancel.store(true, Ordering::Release);
             }
             return None;
@@ -255,8 +317,9 @@ impl Wizard {
             if self.confirm_undo {
                 ui.label("Вернуть предыдущий набор настроек Oblique? Подключённые сеансы останутся на месте.");
                 if p.action(ui, "Подтвердить откат", true).clicked() {
-                    self.run(&ctx, move |_| {
-                        mig::rollback(&destination).map(Step::Finished)
+                    let expected = profile.clone();
+                    self.run(&ctx, move |cancel| {
+                        mig::rollback_if(&destination, &expected, &cancel).map(Step::Finished)
                     });
                 } else if p.action(ui, "Оставить как есть", false).clicked() {
                     self.confirm_undo = false;
@@ -282,7 +345,7 @@ impl Wizard {
                     if cancel.load(Ordering::Acquire) {
                         return Err(mig::Error::Cancelled);
                     }
-                    mig::export_settings_to(&profile, &path)?;
+                    mig::export_settings_if(&profile, &path, || !cancel.load(Ordering::Acquire))?;
                     Ok(Step::Saved)
                 });
             }
@@ -294,40 +357,50 @@ impl Wizard {
                 .clicked()
         {
             let path = destination.parent()?.join("synthetic");
-            self.run(&ctx, move |_| {
+            self.preview(&ctx, move |cancel| {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(mig::Error::Cancelled);
+                }
                 if !path.exists() {
                     mig::write_fixture(&path, &[0, 3, 1, 6, 5, 4, 2], 6)?;
                 }
-                mig::preview_fixture(&path).map(Step::Preview)
+                mig::preview_fixture(&path).map(Some)
             });
         }
         if !lab {
             ui.checkbox(
                 &mut self.confirmed_closed,
-                "MawGram 0.7.0 закрыт, исходная папка выбрана мной",
+                "Я проверил версию MawGram 0.7.0 и закрыл приложение",
             );
             ui.add_enabled_ui(self.confirmed_closed, |ui| {
                 if p.action(ui, "Выбрать папку tdata", true).clicked() {
-                    self.run(&ctx, move |_| {
+                    self.confirmed_closed = false;
+                    self.preview(&ctx, move |cancel| {
                         let Some(path) = rfd::FileDialog::new()
                             .set_title("MawGram 0.7.0 • tdata")
                             .pick_folder()
                         else {
-                            return Ok(Step::Source);
+                            return Ok(None);
                         };
-                        mig::preview_mawgram(&path, MawGramVersion::V0_7_0).map(Step::Preview)
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(mig::Error::Cancelled);
+                        }
+                        mig::preview_mawgram(&path, MawGramVersion::V0_7_0).map(Some)
                     });
                 }
             });
             if p.action(ui, "Открыть файл пресета", false).clicked() {
-                self.run(&ctx, move |_| {
+                self.preview(&ctx, move |cancel| {
                     let Some(path) = rfd::FileDialog::new()
                         .add_filter("MawGram", &["mawpreset", "obliquepreset"])
                         .pick_file()
                     else {
-                        return Ok(Step::Source);
+                        return Ok(None);
                     };
-                    mig::preview_preset(&path).map(Step::Preview)
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(mig::Error::Cancelled);
+                    }
+                    mig::preview_preset(&path).map(Some)
                 });
             }
         }
