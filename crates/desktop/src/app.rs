@@ -1228,15 +1228,22 @@ impl App {
                 let ctx = ui.ctx().clone();
                 self.run(ui.ctx(), move || {
                     let destination = root.join("import");
-                    let open = || Local::unlock(&root, pass, create, initial, ctx);
+                    let open = |settings| Local::unlock(&root, pass, create, settings, ctx);
                     let result = if let Some(selected) = expected {
-                        oblique_migration::with_selection(&destination, selected.as_ref(), open)
-                            .map_err(crate::errors::migration)?
+                        oblique_migration::with_selection_history(
+                            &destination,
+                            selected.as_ref(),
+                            |history| {
+                                initial.prepare_first_undo(history)?;
+                                Ok(open(initial))
+                            },
+                        )
+                        .map_err(crate::errors::migration)?
                     } else if create {
-                        oblique_migration::with_fresh_vault(&destination, open)
+                        oblique_migration::with_fresh_vault(&destination, || open(initial))
                             .map_err(crate::errors::migration)?
                     } else {
-                        open()
+                        open(initial)
                     };
                     let (local, prefs) = result.map_err(crate::errors::storage)?;
                     Ok(Completion::Unlocked(local, prefs))
@@ -1812,6 +1819,102 @@ mod tests {
         assert_eq!(serde_json::to_vec(&restored).unwrap(), prior);
         local.finish();
         assert_eq!(fs::read(source.join("exd_presets.json")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn saved_preset_undo_survives_cold_first_run_and_new_vault_creation() {
+        use oblique_migration::{MawGramVersion, preview_mawgram, reopen};
+        use std::{fs, sync::atomic::AtomicBool};
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::lab_dir(&temp).unwrap();
+        let root = base.join("profile");
+        oblique_store::private_directory(&root).unwrap();
+        let source = base.join("tdata");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("extera.json"), "{}").unwrap();
+        fs::write(source.join("exd_presets.json"),
+            r##"{"a":{"exd_paste_guard":false,"maw_accent_color":"#012345"},"b":{"exd_paste_guard":true}}"##,
+        ).unwrap();
+        let dest = root.join("import");
+        let initial = preview_mawgram(&source, MawGramVersion::V0_7_0)
+            .unwrap()
+            .review_against(None)
+            .unwrap()
+            .commit(&dest, &AtomicBool::new(false))
+            .unwrap();
+        let new_app = || {
+            let mut app = Lab::new(root.clone(), false);
+            app.app.startup.lab = false;
+            app.viewport.y = 1300.;
+            app
+        };
+        let mut first = new_app();
+        first.click("Открыть отчёт о переносе");
+        for choice in ["Посмотреть набор №1", "Посмотреть набор №2"]
+        {
+            first.click(choice);
+            first.click("Применить набор");
+        }
+        assert!(first.app.settings.paste_guard);
+        assert_eq!(first.app.settings.theme.accent, [1, 35, 69]);
+        drop(first);
+
+        // Reopen before creating a vault. Only the last record is in memory.
+        let mut cold = new_app();
+        assert_eq!(cold.app.settings.import_undo.len(), 1);
+        cold.click("Открыть отчёт о переносе");
+        cold.click("Откатить перенос");
+        cold.click("Подтвердить откат");
+        assert!(!cold.app.settings.paste_guard);
+        assert!(!cold.app.wizard.mismatch(&cold.app.settings));
+        assert_eq!(
+            reopen(&dest).unwrap().unwrap().summary().loaded_preset(),
+            Some(0)
+        );
+        cold.click("Продолжить");
+        cold.click("Семь");
+        cold.click("Последний");
+        let pass = "disposable test material";
+        cold.app.entry.push_str(pass);
+        cold.app.repeat.push_str(pass);
+        cold.click("Создать локальный профиль");
+        let start = Instant::now();
+        while cold.app.job.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(20));
+            cold.app.poll(&cold.ctx);
+        }
+        assert_eq!(cold.app.page, Page::Login);
+        assert!(!cold.app.wizard.mismatch(&cold.app.settings));
+        assert_eq!(cold.app.settings.import_undo.len(), 2);
+        assert_eq!(cold.app.settings.active, 7);
+        cold.app.local.take().unwrap().finish();
+        drop(cold);
+
+        let mut unlocked = new_app();
+        let (local, settings) = Local::unlock(
+            &root,
+            Zeroizing::new(pass.into()),
+            false,
+            Settings::default(),
+            unlocked.ctx.clone(),
+        )
+        .unwrap();
+        unlocked.app.local = Some(local);
+        unlocked.app.settings = settings;
+        assert!(!unlocked.app.settings.paste_guard);
+        assert_eq!(unlocked.app.settings.theme.accent, [1, 35, 69]);
+        unlocked.app.go(Page::Wizard);
+        unlocked.click("Откатить перенос");
+        unlocked.click("Подтвердить откат");
+        assert_eq!(reopen(&dest).unwrap(), Some(initial));
+        assert!(unlocked.app.settings.paste_guard);
+        assert!(unlocked.app.settings.theme == Settings::default().theme);
+        assert!(!unlocked.app.wizard.mismatch(&unlocked.app.settings));
+        assert_eq!(unlocked.app.settings.active, 7);
+        assert!(unlocked.app.client.is_none() && unlocked.app.model.commands.is_empty());
+        unlocked.app.local.take().unwrap().finish();
     }
 
     #[test]

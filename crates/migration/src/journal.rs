@@ -169,6 +169,15 @@ impl Journal {
             .transpose()
     }
 
+    fn previous(&self, id: u32, selected: &Profile) -> Result<Record, Error> {
+        let previous = self.read(id)?;
+        let restored = previous.profile.as_ref().ok_or(Error::CorruptJournal)?;
+        if previous.auth != selected.summary.auth || !same_slots(selected, restored) {
+            return Err(Error::CorruptJournal);
+        }
+        Ok(previous)
+    }
+
     fn append(
         &self,
         record: &Record,
@@ -302,14 +311,34 @@ pub fn with_selection<T>(
     expected: Option<&Profile>,
     start: impl FnOnce() -> T,
 ) -> Result<T, Error> {
+    with_selection_history(destination, expected, |_| Ok(start()))
+}
+
+/// First vault creation only. Walk the selected branch newest first, without
+/// retaining a collection of full profiles. Each undo link strictly decreases
+/// and there can be at most MAX_REVISIONS records. No scan on ordinary reopen.
+pub fn with_selection_history<T>(
+    destination: &Path,
+    expected: Option<&Profile>,
+    start: impl FnOnce(&mut dyn Iterator<Item = Result<Profile, Error>>) -> Result<T, Error>,
+) -> Result<T, Error> {
     let journal = Journal::open(destination, Access::Commit)?.ok_or(Error::Io)?;
-    let current = journal.latest()?;
+    let mut current = journal.latest()?;
     if current.as_ref().and_then(|entry| entry.profile.as_ref()) != expected {
         return Err(Error::ProfileConflict);
     }
-    let result = start();
-    drop(journal);
-    Ok(result)
+    let mut history = std::iter::from_fn(|| {
+        let record = current.take()?;
+        let profile = record.profile?;
+        if let Some(id) = record.undo {
+            match journal.previous(id, &profile) {
+                Ok(previous) => current = Some(previous),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        Some(Ok(profile))
+    });
+    start(&mut history)
 }
 
 /// Serialize an explicit start with defaults against first-run import jobs.
@@ -368,11 +397,7 @@ fn rollback_inner(
         return Ok(None);
     };
     let (profile, undo) = if let Some(id) = current.undo {
-        let previous = journal.read(id)?;
-        let restored = previous.profile.as_ref().ok_or(Error::CorruptJournal)?;
-        if previous.auth != current.auth || !same_slots(selected, restored) {
-            return Err(Error::CorruptJournal);
-        }
+        let previous = journal.previous(id, selected)?;
         (previous.profile, previous.undo)
     } else {
         (None, None)
@@ -458,6 +483,67 @@ mod tests {
         let marker = |raw: &str| format!("commit-{revision:08}-{:x}", Sha256::digest(raw));
         fs::write(path, &modified).unwrap();
         fs::rename(dst.join(marker(&original)), dst.join(marker(&modified))).unwrap();
+    }
+
+    #[test]
+    fn first_vault_history_streams_the_revision_limit_and_refuses_corrupt_ancestry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = temporary_root(&dir);
+        let dst = root.join("dest");
+        let on = trial(&root, true);
+        let off = trial(&root, false);
+        let sample = |revision: u32| {
+            if revision.is_multiple_of(2) {
+                &on
+            } else {
+                &off
+            }
+        };
+        let journal = Journal::open(&dst, Access::Commit).unwrap().unwrap();
+        // Generate immutable test records directly, avoiding quadratic scans
+        // and thousands of durable sync operations just to set up the test.
+        for revision in 1..=MAX_REVISIONS {
+            let record = Record {
+                revision,
+                version: VERSION,
+                auth: AuthStatus::Unsupported,
+                profile: Some(sample(revision).clone()),
+                undo: (revision > 1).then_some(revision - 1),
+            };
+            let bytes = serde_json::to_vec(&record).unwrap();
+            paths::create_new(&journal.dir, &payload(revision))
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
+            let marker = format!("commit-{revision:08}-{:x}", Sha256::digest(&bytes));
+            paths::create_new(&journal.dir, &marker).unwrap();
+        }
+        drop(journal);
+        let selected = Some(sample(MAX_REVISIONS));
+        let start = std::time::Instant::now();
+        with_selection_history(&dst, selected, |history| {
+            for revision in (1..=MAX_REVISIONS).rev() {
+                assert_eq!(&history.next().unwrap()?, sample(revision));
+            }
+            assert!(history.next().is_none());
+            Ok(())
+        })
+        .unwrap();
+        eprintln!(
+            "Streamed {MAX_REVISIONS} small first-run records in {:?}",
+            start.elapsed()
+        );
+        // Ordinary reopen still needs only the latest profile. A new vault
+        // cannot silently authorize a damaged historical checkpoint.
+        fs::write(dst.join(payload(1)), b"damaged").unwrap();
+        assert_eq!(reopen(&dst).unwrap().as_ref(), selected);
+        let result = with_selection_history(&dst, selected, |history| {
+            for profile in history {
+                profile?;
+            }
+            panic!("published despite damaged ancestry");
+        });
+        assert_eq!(result, Err::<(), _>(Error::CorruptJournal));
     }
 
     #[test]

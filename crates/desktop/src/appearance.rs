@@ -22,6 +22,44 @@ pub struct Checkpoint {
 }
 
 impl Settings {
+    fn checkpoint(&self, before: Option<[u8; 32]>, after: [u8; 32]) -> Checkpoint {
+        Checkpoint {
+            before,
+            after,
+            theme: self.theme,
+            wallpaper: self.wallpaper,
+            quick: self.quick,
+            paste_guard: self.paste_guard,
+        }
+    }
+
+    /// Before the first vault exists the reviewed journal is the only durable
+    /// history. Reduce each snapshot to its effective appearance on the worker
+    /// that creates the vault. Never reconstruct an existing vault this way.
+    pub fn prepare_first_undo(
+        &mut self,
+        history: &mut dyn Iterator<Item = Result<Profile, oblique_migration::Error>>,
+    ) -> Result<(), oblique_migration::Error> {
+        let mut undo = Vec::new();
+        let mut next = None;
+        let mut prior = Settings::default();
+        for profile in history {
+            let profile = profile?;
+            let id = profile.selection_digest()?;
+            if let Some(after) = next {
+                prior.restore_import(Some(&profile));
+                undo.push(prior.checkpoint(Some(id), after));
+            }
+            next = Some(id);
+        }
+        if let Some(after) = next {
+            undo.push(Settings::default().checkpoint(None, after));
+        }
+        undo.reverse();
+        self.import_undo = undo;
+        Ok(())
+    }
+
     pub fn applied_selection(&self) -> Option<[u8; 32]> {
         self.import_undo.last().map(|step| step.after)
     }
@@ -76,20 +114,19 @@ impl Settings {
             }
             // Before vault creation the journal is the sole source of truth.
             self.import_undo.clear();
+            if let Some(after) = after {
+                // A cold restart knew only the latest selection. Keep the
+                // restored one paired until the first vault worker replays it.
+                self.import_undo
+                    .push(Settings::default().checkpoint(None, after));
+            }
         } else if let Some(after) = after {
             // An unapplied publication can sit between two matching changes.
             // Preserve the older encrypted checkpoints until their own undo.
             if self.import_undo.len() == 1024 {
                 self.import_undo.remove(0);
             }
-            self.import_undo.push(Checkpoint {
-                before,
-                after,
-                theme: self.theme,
-                wallpaper: self.wallpaper,
-                quick: self.quick,
-                paste_guard: self.paste_guard,
-            });
+            self.import_undo.push(self.checkpoint(before, after));
         }
         self.preview_change(current, sparse, unlocked);
         true

@@ -31,7 +31,10 @@ pub use diagnostics::FrameReport;
 pub use export::{export_settings_if, export_settings_to};
 #[cfg(feature = "fixtures")]
 pub use fixtures::{FixtureView, preview_fixture, write_fixture};
-pub use journal::{reopen, rollback, rollback_if, rollback_when, with_fresh_vault, with_selection};
+pub use journal::{
+    reopen, rollback, rollback_if, rollback_when, with_fresh_vault, with_selection,
+    with_selection_history,
+};
 pub use settings::{Preferences, Skipped, Style};
 pub use source::{MawGramVersion, preview_mawgram, preview_preset};
 

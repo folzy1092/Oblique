@@ -206,6 +206,17 @@ presets. This preserves the native background and other unspecified choices
 when the app exits after approval but before the first vault is created.
 Existing encrypted preferences remain authoritative after unlocking.
 
+Cold startup opens only the latest committed profile. On **Создать локальный
+профиль** after a reviewed import, the vault worker follows the selected
+undo links under the same lock. It reduces each record to an appearance
+checkpoint and its selection digests before encrypting the initial
+preferences. It keeps at most two history records in the iterator and up
+to 1,024 compact checkpoints. The worst case is one pass over 1,024 records
+of up to 1 MiB each. A corrupt ancestor stops creation. Abandoned branches
+are ignored. This replay never runs when opening an existing vault or
+starting fresh. A restart between selecting a preset and creating a vault
+therefore preserves the ability to undo that load separately.
+
 After a settings import, Continue opens the local vault form on first run.
 The user may choose 1–100 new empty slots and a starting slot. Seven is an
 explicit convenience choice. This cannot discover or connect MawGram identities.
