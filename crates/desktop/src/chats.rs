@@ -627,7 +627,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
         t.loading = true;
         m.commands.push(Command::History {
             peer,
-            before: t.rows.first().map(|m| m.id),
+            before: t.rows.front().map(|m| m.id),
         });
     }
     if chat_keys::search_open(ui.ctx(), m.scope, peer) && !t.finding && !t.results.is_empty() {

@@ -473,7 +473,7 @@ impl App {
                 } => {
                     let id = self.model.timelines[&peer]
                         .rows
-                        .last()
+                        .back()
                         .map_or(1, |m| m.id.0 + 1);
                     self.model.ingest(
                         scope,

@@ -1,0 +1,95 @@
+//! A worker batch can contain 10,000 unordered, repeated message IDs.
+use super::{MessageId, Model, PeerId, Timeline};
+
+impl Timeline {
+    fn remove_rows(&mut self, mut ids: &[MessageId]) {
+        // Restrict the merge to the affected ID interval. The common single
+        // deletion needs no full scan, even if the row isn't loaded.
+        let (Some(first), Some(last)) = (ids.first(), ids.last()) else {
+            return;
+        };
+        let start = self.rows.partition_point(|row| row.id.0 < first.0);
+        let end = self.rows.partition_point(|row| row.id.0 <= last.0);
+        let mut keep = start;
+        for i in start..end {
+            let id = self.rows[i].id;
+            while ids.first().is_some_and(|v| v.0 < id.0) {
+                ids = &ids[1..];
+            }
+            if ids.first() != Some(&id) {
+                if keep != i {
+                    self.rows.swap(keep, i);
+                }
+                keep += 1;
+            }
+        }
+        if keep < end {
+            // All removed rows are now together. Shift the shorter side once.
+            self.rows.drain(keep..end);
+            self.heights.invalidate();
+            self.restore = true;
+        }
+    }
+}
+
+impl Model {
+    pub(super) fn deleted(&mut self, peer: Option<PeerId>, mut ids: Vec<MessageId>) {
+        if ids.is_empty() {
+            return;
+        }
+        ids.sort_unstable_by_key(|id| id.0);
+        ids.dedup();
+        // Peerless deletes apply only to the account-wide non-channel ID space.
+        let applies = |id: PeerId| peer.map_or(id.0 > -1_000_000_000_000, |p| p == id);
+        let deleted = |id: &MessageId| ids.binary_search_by_key(&id.0, |i| i.0).is_ok();
+        if self
+            .change
+            .as_ref()
+            .is_some_and(|v| applies(v.peer) && deleted(&v.id))
+        {
+            self.change = None;
+        }
+        for (&id, timeline) in &mut self.timelines {
+            if applies(id) {
+                timeline.remove_rows(&ids);
+                timeline.results.retain(|m| !deleted(&m.id));
+                if self.replies.get(&id).is_some_and(deleted) {
+                    self.replies.remove(&id);
+                }
+            }
+        }
+
+        // Clearing previews can only remove filter hits. Check the title of
+        // each affected hit, without lowercasing unrelated titles or previews.
+        let query = self.filter.trim();
+        if let Some(peer) = peer {
+            if let Some(&i) = self.indices.get(&peer)
+                && deleted(&self.dialogs[i].top_message)
+            {
+                let d = &mut self.dialogs[i];
+                d.preview.clear();
+                if !query.is_empty()
+                    && let Ok(at) = self.filtered.binary_search(&i)
+                    && !d.title.to_lowercase().contains(&query.to_lowercase())
+                {
+                    self.filtered.remove(at);
+                }
+            }
+        } else {
+            for d in &mut self.dialogs {
+                if applies(d.peer) && deleted(&d.top_message) {
+                    d.preview.clear();
+                }
+            }
+            if !query.is_empty() {
+                let query = query.to_lowercase();
+                self.filtered.retain(|&i| {
+                    let d = &self.dialogs[i];
+                    !applies(d.peer)
+                        || !deleted(&d.top_message)
+                        || d.title.to_lowercase().contains(&query)
+                });
+            }
+        }
+    }
+}

@@ -1,7 +1,11 @@
 //! Presentation state belongs to exactly one generation of one local account.
 use crate::profile::Drafts;
 use oblique_telegram::{Auth, Command, Dialog, Event, Message, MessageId, PeerId, QrImage, Scope};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+mod deleted;
+#[cfg(test)]
+mod scaling;
 
 pub struct Sending {
     request: u64,
@@ -24,7 +28,7 @@ pub struct Pending {
 
 #[derive(Default)]
 pub struct Timeline {
-    pub rows: Vec<Message>,
+    pub rows: VecDeque<Message>,
     pub heights: crate::heights::Heights,
     pub anchor: Option<(MessageId, f32)>,
     pub restore: bool,
@@ -38,6 +42,15 @@ pub struct Timeline {
 }
 
 impl Timeline {
+    // Both older pages and live messages grow this queue. Avoid doubling
+    // a large history for one new row, while keeping growth amortized.
+    fn reserve_rows(&mut self, additional: usize) {
+        let len = self.rows.len();
+        if self.rows.capacity() - len < additional {
+            self.rows.reserve_exact(additional.max(len / 8).max(4));
+        }
+    }
+
     pub fn page(&mut self, peer: PeerId, mut incoming: Vec<Message>) {
         incoming.retain(|row| row.peer == peer);
         if incoming.is_empty() {
@@ -48,12 +61,14 @@ impl Timeline {
             incoming.dedup_by_key(|m| m.id);
         }
         if self.rows.is_empty() {
-            self.rows = incoming;
+            self.rows = incoming.into();
             return;
         }
         if incoming.last().is_some_and(|m| m.id.0 < self.rows[0].id.0) {
-            incoming.append(&mut self.rows);
-            self.rows = incoming;
+            self.reserve_rows(incoming.len());
+            for row in incoming.into_iter().rev() {
+                self.rows.push_front(row);
+            }
             self.heights.invalidate();
             self.restore = true;
         } else {
@@ -63,13 +78,17 @@ impl Timeline {
         }
     }
     pub fn upsert(&mut self, m: Message) {
+        if self.rows.back().is_none_or(|last| last.id.0 < m.id.0) {
+            self.reserve_rows(1);
+            self.rows.push_back(m);
+            return;
+        }
         match self.rows.binary_search_by_key(&m.id.0, |row| row.id.0) {
             Ok(index) => self.rows[index] = m,
             Err(index) => {
-                if index < self.rows.len() {
-                    self.heights.invalidate();
-                    self.restore = true;
-                }
+                self.heights.invalidate();
+                self.restore = true;
+                self.reserve_rows(1);
                 self.rows.insert(index, m);
             }
         }
@@ -403,13 +422,15 @@ impl Model {
             let start = t.rows.partition_point(|m| m.id.0 <= previous);
             let end = t.rows.partition_point(|m| m.id.0 <= through.0);
             let unread = dialog.unread as usize;
-            let later = t.rows[end..]
-                .iter()
+            let later = t
+                .rows
+                .range(end..)
                 .filter(|m| !m.outgoing)
                 .take(unread)
                 .count();
-            let read = t.rows[start..end]
-                .iter()
+            let read = t
+                .rows
+                .range(start..end)
                 .filter(|m| !m.outgoing)
                 .take(unread - later)
                 .count();
@@ -651,37 +672,7 @@ impl Model {
                     t.upsert(m);
                 }
             }
-            Event::Deleted { peer, ids } => {
-                if self.change.as_ref().is_some_and(|v| {
-                    peer.map_or(v.peer.0 > -1_000_000_000_000, |p| p == v.peer)
-                        && ids.contains(&v.id)
-                }) {
-                    self.change = None;
-                }
-                for (id, t) in &mut self.timelines {
-                    if peer.map_or(id.0 > -1_000_000_000_000, |peer| peer == *id) {
-                        let before = t.rows.len();
-                        t.rows.retain(|m| !ids.contains(&m.id));
-                        if before != t.rows.len() {
-                            t.heights.invalidate();
-                            t.restore = true;
-                        }
-                        t.results.retain(|m| !ids.contains(&m.id));
-                        if self.replies.get(id).is_some_and(|v| ids.contains(v)) {
-                            self.replies.remove(id);
-                        }
-                    }
-                }
-                // Peerless deletes apply only to the account-wide non-channel ID space.
-                for d in &mut self.dialogs {
-                    if peer.map_or(d.peer.0 > -1_000_000_000_000, |peer| peer == d.peer)
-                        && ids.contains(&d.top_message)
-                    {
-                        d.preview.clear();
-                    }
-                }
-                self.refilter();
-            }
+            Event::Deleted { peer, ids } => self.deleted(peer, ids),
             Event::Pending {
                 request,
                 peer,
