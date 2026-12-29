@@ -13,6 +13,26 @@ impl Heights {
     pub fn invalidate(&mut self) {
         *self = Self::default();
     }
+    // A stored scroll offset may be hundreds of pixels into a tall message.
+    // Rebase surviving measurements so the first frame after reopening
+    // resolves that offset to the same row, even before text layout runs.
+    pub fn discard_prefix(&mut self, rows: usize) {
+        if rows == 0 {
+            return;
+        }
+        let old = std::mem::take(self);
+        if rows >= old.count {
+            return;
+        }
+        self.width = old.width;
+        self.count = old.count - rows;
+        drop(old.correction);
+        for (row, extra) in old.measured {
+            if let Some(index) = row.checked_sub(rows) {
+                self.measure(index, BASE + extra);
+            }
+        }
+    }
     pub fn prepare(&mut self, width: f32, n: usize) {
         let width = width.round() as u32;
         if self.width != width || n < self.count {

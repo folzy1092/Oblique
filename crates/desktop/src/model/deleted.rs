@@ -26,6 +26,7 @@ impl Timeline {
         if keep < end {
             // All removed rows are now together. Shift the shorter side once.
             self.drain_rows(keep..end);
+            self.heights.invalidate();
         }
     }
 }

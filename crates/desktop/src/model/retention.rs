@@ -26,22 +26,14 @@ impl Timeline {
         if self.rows.capacity() >= 1024 && len <= self.rows.capacity() / 2 {
             self.rows.shrink_to(len + len / 8);
         }
-        self.heights.invalidate();
         self.restore = true;
     }
 
-    fn trim_prefix(&mut self, unread_after: Option<MessageId>) {
+    fn trim_prefix(&mut self, unread_after: Option<MessageId>, reply: Option<MessageId>) {
         let mut count = self.rows.len().saturating_sub(KEEP_ROWS);
         if let Some((id, _)) = self.anchor {
             let index = self.rows.partition_point(|m| m.id.0 < id.0);
             count = count.min(index.saturating_sub(1));
-        }
-        // Jump is available only for results already loaded in the history.
-        // A sparse search hit outside the window must not pin unrelated rows.
-        for hit in &self.results {
-            if let Ok(index) = self.rows.binary_search_by_key(&hit.id.0, |m| m.id.0) {
-                count = count.min(index.saturating_sub(1));
-            }
         }
         // Partial read acknowledgements can only subtract incoming rows
         // still known to the model. Keep the unread boundary intact.
@@ -52,7 +44,18 @@ impl Timeline {
         if count == 0 {
             return;
         }
+        // Preserve the reply context and loaded search jump targets. A
+        // sparse search hit outside the window must not pin unrelated rows.
+        for id in reply.into_iter().chain(self.results.iter().map(|m| m.id)) {
+            if let Ok(index) = self.rows.binary_search_by_key(&id.0, |m| m.id.0) {
+                count = count.min(index.saturating_sub(1));
+                if count == 0 {
+                    return;
+                }
+            }
+        }
         self.drain_rows(0..count);
+        self.heights.discard_prefix(count);
         self.trimmed = true;
         self.end = false;
     }
@@ -88,11 +91,13 @@ impl Model {
         // Pending page requests have no independent response ID. Keep their
         // timeline until completion, even during rapid navigation. A pending
         // read also needs the original interval to compute the unread count.
+        // An unanswered reply can release rows before its target but must
+        // retain the target until sending, cancellation or deletion.
         while self.timeline_order.len() > MAX_TIMELINES {
             let Some(index) = self
                 .timeline_order
                 .iter()
-                .position(|&id| self.idle_timeline(id))
+                .position(|&id| self.idle_timeline(id) && !self.replies.contains_key(&id))
             else {
                 break;
             };
@@ -126,7 +131,7 @@ impl Model {
                     .map(|d| d.read_inbox_max_id);
                 let t = self.timelines.get_mut(&peer).unwrap();
                 let before = t.history_bytes();
-                t.trim_prefix(unread_after);
+                t.trim_prefix(unread_after, self.replies.get(&peer).copied());
                 bytes -= before - t.history_bytes();
             }
         }

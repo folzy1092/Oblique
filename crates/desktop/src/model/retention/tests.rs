@@ -66,31 +66,34 @@ fn closing_a_large_chat_keeps_its_anchor_markers_search_and_original_paging_orde
     let mut m = model();
     load(&mut m, peer, 1024, 16 * 1024);
     let t = m.timelines.get_mut(&peer).unwrap();
-    t.anchor = Some((MessageId(950), 8.5));
+    t.anchor = Some((MessageId(950), 160.5));
     t.end = true;
     t.query = "Я".into();
     t.results.push(row(peer, 980, 10));
     t.heights.prepare(450., t.rows.len());
     t.heights.measure(10, 107.);
+    t.heights.measure(949, 327.);
     m.drafts.insert(peer.0, "draft".into());
-    m.replies.insert(peer, MessageId(21));
+    m.replies.insert(peer, MessageId(967));
     m.capture_view();
     assert!(m.timelines[&peer].history_bytes() > INACTIVE_BYTES);
 
     // Closing the only pane can otherwise leave the entire cache idle.
     m.primary = None;
     m.capture_view();
-    let t = &m.timelines[&peer];
+    let t = m.timelines.get_mut(&peer).unwrap();
+    t.heights.prepare(450., t.rows.len());
     check_bytes(t);
     assert!(t.history_bytes() < INACTIVE_BYTES / 8);
-    assert_eq!(t.anchor, Some((MessageId(950), 8.5)));
-    assert_eq!(t.heights.top(2), 0.);
+    assert_eq!(t.anchor, Some((MessageId(950), 160.5)));
+    assert_eq!(t.heights.top(2), 375.);
+    assert_eq!(t.heights.row(t.heights.top(1) + 160.5), 1);
     assert!(t.restore && !t.end);
     assert!(t.rows.iter().map(|r| r.id.0).eq(949..=1024));
     assert_eq!(t.query, "Я");
     assert_eq!(t.results[0].id, MessageId(980));
     assert_eq!(m.composer(peer), "draft");
-    assert_eq!(m.replies[&peer], MessageId(21));
+    assert_eq!(m.replies[&peer], MessageId(967));
     let mut edit = row(peer, 93, 20);
     edit.edited = true;
     m.ingest(m.scope, Event::Message(edit.clone()));
@@ -113,7 +116,9 @@ fn prefix_retains_jump_targets_and_does_not_fill_gaps_with_search_hits() {
     t.page(peer, (100..=500).map(|id| row(peer, id, 20)).collect());
     t.anchor = Some((MessageId(475), 0.));
     t.results = [20, 312, 227].map(|id| row(peer, id, 20)).into();
-    t.trim_prefix(None);
+    t.trim_prefix(None, Some(MessageId(128)));
+    assert!(t.rows.iter().map(|r| r.id.0).eq(127..=500));
+    t.trim_prefix(None, None);
     assert!(t.rows.iter().map(|r| r.id.0).eq(226..=500));
     assert_eq!(t.results.len(), 3);
     check_bytes(&t);
@@ -185,7 +190,8 @@ fn count_limit_uses_recency_and_protects_outstanding_search_and_history() {
     m.replies.insert(old, MessageId(1));
     m.open(PeerId(13));
     assert_eq!(m.timelines.len(), MAX_TIMELINES);
-    assert!(!m.timelines.contains_key(&old));
+    assert!(!m.timelines.contains_key(&PeerId(5)));
+    assert_eq!(m.timelines[&old].rows[0].id, MessageId(1));
     assert!(m.timelines[&PeerId(1)].finding && m.timelines[&PeerId(2)].loading);
     assert_eq!(m.composer(old), "keep");
     assert_eq!(m.replies[&old], MessageId(1));
@@ -197,6 +203,9 @@ fn count_limit_uses_recency_and_protects_outstanding_search_and_history() {
         },
     );
     assert!(!m.replies.contains_key(&old));
+    m.open(PeerId(5));
+    assert!(!m.timelines.contains_key(&old));
+    assert_eq!(m.composer(old), "keep");
     m.commands.clear();
     m.open(old);
     assert!(
