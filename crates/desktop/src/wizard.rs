@@ -452,7 +452,22 @@ impl Wizard {
             ui.heading("Проверка набора MawGram");
             ui.weak("Набор уже сохранён в Oblique. Исходная папка не нужна. Сеансы Telegram останутся без изменений.");
         } else {
-            ui.heading("Перенести из MawGram");
+            let mut back = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("Перенести из MawGram");
+                if self.plan.is_none()
+                    && self.picker.is_none()
+                    && !self.busy()
+                    && !self.confirm_undo
+                {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        back = ui.button("Назад").clicked();
+                    });
+                }
+            });
+            if back {
+                return Some(Action::Return { proceed: false });
+            }
             ui.label(RichText::new("Только локальные настройки и пресеты версии 0.7.0. Исходные файлы останутся без изменений.").color(p.muted));
             ui.add_space(4.);
             ui.label(RichText::new("Для каждого аккаунта потребуется новый вход в Telegram. Старый сеанс останется в MawGram.").color(p.danger));
@@ -732,9 +747,6 @@ impl Wizard {
                 }));
                 return None;
             }
-        }
-        if ui.button("Назад").clicked() {
-            return Some(Action::Return { proceed: false });
         }
         None
     }
