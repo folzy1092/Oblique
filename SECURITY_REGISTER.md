@@ -26,3 +26,10 @@
 * Logout removes the session and outbox. An encrypted owner association stays
   with the local slot to prevent another identity from using its drafts. Use
   another slot for a different account. Device testing remains open.
+
+If a slot already contains a session or drafts and has no verified owner
+record, opening a fresh identity fails. A failed save during lock or close
+hides conversations, releases the active transport and preserves unsaved
+drafts in process memory pending a retry. Closing without saving requires a
+separate warning and confirmation. The data is not durably saved until the
+write succeeds. Use the OS lock for system-wide protection.

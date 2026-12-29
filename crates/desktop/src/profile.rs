@@ -42,9 +42,18 @@ impl Vault for Lease {
         account: AccountId,
         record: tg::Record,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
-        self.store
-            .read(self.record(account, record)?)
-            .map_err(vault_error)
+        let key = self.record(account, record)?;
+        let value = self.store.read(key).map_err(vault_error)?;
+        if record == tg::Record::Owner && value.is_none() {
+            for data in [Record::Session(account.0), Record::Drafts(account.0)] {
+                if self.store.read(data).map_err(vault_error)?.is_some() {
+                    // A missing binding on a populated slot must never let a
+                    // fresh login claim an earlier identity's conversations.
+                    return Err(VaultError::Corrupt);
+                }
+            }
+        }
+        Ok(value)
     }
     fn commit(
         &self,
@@ -323,6 +332,20 @@ mod tests {
             lease.erase(AccountId(1), tg::Record::Session),
             Err(VaultError::Locked)
         );
+        assert!(
+            lease
+                .load(AccountId(2), tg::Record::Owner)
+                .unwrap()
+                .is_none()
+        );
+        for data in [Record::Drafts(2), Record::Session(2)] {
+            local.store.write(data, b"synthetic").unwrap();
+            assert!(matches!(
+                lease.load(AccountId(2), tg::Record::Owner),
+                Err(VaultError::Corrupt)
+            ));
+            local.store.remove(data).unwrap();
+        }
         assert!(local.store.lease(2).is_err());
         drop(lease);
         assert!(local.store.lease(2).is_ok());

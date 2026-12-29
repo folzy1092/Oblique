@@ -23,6 +23,7 @@ enum Page {
     Chats,
     Settings,
     Player,
+    SignOut,
     Accounts,
     About,
 }
@@ -72,6 +73,8 @@ pub struct App {
     save_at: Option<Instant>,
     save_error: bool,
     pending: Option<AfterSave>,
+    shield: Option<AfterSave>,
+    confirm_exit: bool,
     read_error: bool,
     joining: bool,
     logo: egui::TextureHandle,
@@ -133,6 +136,8 @@ impl App {
             save_at: None,
             save_error: false,
             pending: None,
+            shield: None,
+            confirm_exit: false,
             read_error: false,
             joining: false,
             logo,
@@ -276,8 +281,11 @@ impl App {
     }
     fn complete(&mut self, ctx: &egui::Context, action: AfterSave) {
         if self.save_error || (self.read_error && matches!(action, AfterSave::Switch(_))) {
+            self.protect_on_error(ctx, action);
             return;
         }
+        self.shield = None;
+        self.confirm_exit = false;
         forget_inputs(ctx);
         self.player = Default::default();
         let slot = match action {
@@ -299,9 +307,53 @@ impl App {
             self.activate(slot);
         }
     }
+    fn protect_on_error(&mut self, ctx: &egui::Context, action: AfterSave) {
+        if !self.save_error || self.local.is_none() || matches!(action, AfterSave::Switch(_)) {
+            return;
+        }
+        self.shield = Some(action);
+        self.entry.zeroize();
+        self.repeat.zeroize();
+        self.model.qr = None;
+        self.model.commands.clear();
+        self.player = Default::default();
+        forget_inputs(ctx);
+        if let Some(connection) = self.client.take() {
+            thread::spawn(move || {
+                let _ = connection.shutdown();
+            });
+        }
+        ctx.request_repaint();
+    }
     fn lock(&mut self, ctx: &egui::Context) {
         self.defer(AfterSave::Lock);
+        self.protect_on_error(ctx, AfterSave::Lock);
         ctx.request_repaint();
+    }
+    fn shield_ui(&mut self, ui: &mut Ui, action: AfterSave) {
+        egui::CentralPanel::default().show(ui,|ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height()*0.32).max(12.));
+                ui.set_max_width(386.);
+                ui.heading("Данные скрыты");
+                ui.label("Запись на диск прервалась. Освободите место и повторите сохранение, чтобы завершить блокировку или выход.");
+                if ui.button("Повторить сохранение").clicked(){
+                    self.save_error=false;
+                    self.confirm_exit=false;
+                    self.defer(action);
+                }
+                if self.confirm_exit {
+                    ui.colored_label(Color32::from_rgb(229,90,90), "Несохранённые изменения и черновики будут потеряны.");
+                    if ui.button("Подтверждаю выход без сохранения").clicked(){
+                        self.joining=true;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button("Отмена").clicked() {self.confirm_exit=false;}
+                } else if action==AfterSave::Close && ui.button("Закрыть без сохранения…").clicked(){
+                    self.confirm_exit=true;
+                }
+            });
+        });
     }
     fn lock_saved(&mut self, ctx: &egui::Context) {
         let client = self.client.take();
@@ -705,6 +757,14 @@ impl App {
         if self.local.is_some() && p.action(ui, "Заблокировать", false).clicked() {
             self.lock(ui.ctx());
         }
+        if self.client.is_some() && self.model.auth == Auth::Authorized {
+            if p.action(ui, "Отключиться от сети", false).clicked() {
+                self.submit(Command::Disconnect);
+                self.back();
+            } else if p.action(ui, "Завершить этот сеанс…", false).clicked() {
+                self.go(Page::SignOut);
+            }
+        }
     }
     fn login(&mut self, ui: &mut Ui, p: Palette) {
         ui.heading(format!("Аккаунт №{}", self.settings.active));
@@ -952,6 +1012,22 @@ impl App {
             Page::Login => self.login(ui, p),
             Page::Settings => self.settings(ui, p),
             Page::About => self.about(ui, p),
+            Page::SignOut => {
+                ui.heading(format!("Завершить сеанс №{}?", self.settings.active));
+                ui.label("Для этого аккаунта в Oblique потребуется новый вход в Telegram. Локальные черновики сохранятся. Другие сеансы остаются открыты.");
+                if p.action(ui, "Отмена", true).clicked() {
+                    self.back();
+                }
+                if self.model.auth == Auth::Authorized && self.client.is_some() {
+                    if !self.model.pending.is_empty() || !self.model.send_requested.is_empty() {
+                        ui.label("Сначала проверьте неподтверждённые сообщения.");
+                    } else if p.action(ui, "Завершить этот сеанс", false).clicked()
+                    {
+                        self.submit(Command::Logout);
+                        self.back();
+                    }
+                }
+            }
             Page::Player => {
                 if ui.button("Назад").clicked() {
                     self.back();
@@ -977,6 +1053,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.wizard.busy() {
                 self.defer(AfterSave::Close);
+                self.protect_on_error(ctx, AfterSave::Close);
             }
         }
     }
@@ -986,6 +1063,18 @@ impl eframe::App for App {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.centered_and_justified(|ui| ui.label("Сохранение…"));
             });
+            return;
+        }
+        if let Some(action) = self.shield {
+            self.shield_ui(ui, action);
+            return;
+        }
+        if self.local.is_some()
+            && self.job.is_none()
+            && !self.wizard.busy()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L))
+        {
+            self.lock(&ctx);
             return;
         }
         #[cfg(feature = "lab")]
@@ -1029,7 +1118,9 @@ impl eframe::App for App {
                     self.model.primary = None;
                     self.model.split_pick = false;
                 }
-                Page::Settings | Page::About | Page::Accounts | Page::Player => self.back(),
+                Page::Settings | Page::About | Page::Accounts | Page::Player | Page::SignOut => {
+                    self.back()
+                }
                 _ => (),
             }
         }
@@ -1289,6 +1380,16 @@ mod tests {
         }
         assert_eq!(lab.app.settings.active, 1);
         assert_eq!(lab.app.model.drafts[&7], "synthetic");
+        lab.app.lock(&lab.ctx);
+        assert_eq!(lab.app.shield, Some(AfterSave::Lock));
+        let out = lab.draw(vec![]);
+        assert!(
+            out.shapes.iter().all(
+                |s| !matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("synthetic"))
+            )
+        );
+        assert_eq!(lab.app.model.drafts[&7], "synthetic");
+        lab.app.shield = None;
         lab.app.save_error = false;
         lab.app.defer(AfterSave::Switch(2));
         while lab.app.pending.is_some() || !lab.app.model.drafts_ready {
