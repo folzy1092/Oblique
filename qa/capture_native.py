@@ -101,36 +101,6 @@ def verify(folder, summary, args, binary_hash, target):
     require(names == {p.name for p in folder.iterdir()}, "Unexpected evidence files")
 
 
-def private_windows_sandbox(sandbox):
-    """Set inheritance only on this newly created, empty test directory.
-
-    Python 3.13's Windows 0700 includes OWNER RIGHTS rather than an explicit
-    user SID. Oblique requires the latter on all profile objects.
-    """
-    script = r"""
-    $ErrorActionPreference = "Stop"
-    $dir = Get-Item -LiteralPath $env:OBLIQUE_NEW_SANDBOX
-    if (!$dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-        (Get-ChildItem -LiteralPath $dir.FullName -Force)) { throw "Invalid test directory" }
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = [Security.AccessControl.DirectorySecurity]::new()
-    $acl.SetAccessRuleProtection($true, $false)
-    $acl.SetOwner($user)
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-        $user, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"))
-    Set-Acl -LiteralPath $dir.FullName -AclObject $acl
-    $actual = Get-Acl -LiteralPath $dir.FullName
-    if (!$actual.AreAccessRulesProtected -or
-        !$actual.GetOwner([Security.Principal.SecurityIdentifier]).Equals($user)) {
-        throw "Test ACL not applied"
-    }
-    """
-    system = Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0"
-    subprocess.run([system / "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                    script], check=True, env=dict(os.environ, OBLIQUE_NEW_SANDBOX=sandbox),
-                   timeout=30, stdout=subprocess.DEVNULL)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -147,8 +117,6 @@ def main():
     index = {"target": target or "host-smoke", "binary_sha256": binary_hash, "runs": []}
     for args in cases(opt.layout, opt.matrix):
         with tempfile.TemporaryDirectory(dir=review) as sandbox:
-            if os.name == "nt":
-                private_windows_sandbox(sandbox)
             # Keep OS and isolated display plumbing. Avoid forwarding CI tokens and session data.
             inherited = ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG", "LC_ALL",
                          "DISPLAY", "XAUTHORITY", "LIBGL_ALWAYS_SOFTWARE", "LP_NUM_THREADS")
@@ -156,13 +124,22 @@ def main():
             for key in ("TMP", "TEMP", "TMPDIR", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
                         "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"):
                 env[key] = sandbox
+            # On Windows inherit the runner's OS temp root directly, as in
+            # the vault tests. Python 3.13 creates 0700 directories with an
+            # OWNER RIGHTS ACE instead of an explicit user SID. Rust creates
+            # fresh, randomly named children and validates each opened DACL.
+            output_root = Path(sandbox)
+            if os.name == "nt":
+                output_root = review.parent
+                for key in ("TEMP", "TMP", "TMPDIR"):
+                    env[key] = str(output_root)
             result = subprocess.run([binary, "--lab-capture", *args], env=env, cwd=sandbox,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     check=True, timeout=150)
             summary = json.loads(result.stdout)
             name = summary["directory"]
             require(re.fullmatch("oblique-frames-[a-zA-Z0-9]+", name), "Invalid output path")
-            folder = Path(sandbox) / name
+            folder = output_root / name
             require(folder.is_dir() and not folder.is_symlink() and folder.resolve() == folder,
                     "Unsafe evidence directory")
             verify(folder, summary, args, binary_hash, target)
