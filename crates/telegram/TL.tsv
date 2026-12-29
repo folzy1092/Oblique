@@ -467,7 +467,7 @@ layer	kind	symbol	id	consumer
 233	rpc	channels.getInactiveChannels	11e831ee	binding only
 233	rpc	channels.getLeftChannels	8341ecc0	binding only
 233	rpc	channels.getMessageAuthor	ece2a0e6	binding only
-233	rpc	channels.getMessages	ad8c9a23	binding only
+233	rpc	channels.getMessages	ad8c9a23	actions.rs
 233	rpc	channels.getParticipant	a0ab6cc6	binding only
 233	rpc	channels.getParticipants	77ced9d0	binding only
 233	rpc	channels.getSendAs	e785a43f	binding only
@@ -689,7 +689,7 @@ layer	kind	symbol	id	consumer
 233	type	fileHash	f39b035c	binding only
 233	type	folder	ff544e65	binding only
 233	type	folderPeer	e9baa668	binding only
-233	rpc	folders.editPeerFolders	6847d0ab	binding only
+233	rpc	folders.editPeerFolders	6847d0ab	actions.rs
 233	type	forumTopic	fcdad815	binding only
 233	type	forumTopicDeleted	23f109b	binding only
 233	type	foundStory	e87acbc0	binding only
@@ -1288,7 +1288,7 @@ layer	kind	symbol	id	consumer
 233	rpc	messages.deleteExportedChatInvite	d464a42b	binding only
 233	rpc	messages.deleteFactCheck	d1da940c	binding only
 233	rpc	messages.deleteHistory	b08f922a	binding only
-233	rpc	messages.deleteMessages	e58e95d2	binding only
+233	rpc	messages.deleteMessages	e58e95d2	actions.rs
 233	rpc	messages.deleteParticipantReaction	e3b7f82c	binding only
 233	rpc	messages.deleteParticipantReactions	a0b80cf8	binding only
 233	rpc	messages.deletePhoneCallHistory	f9cbe409	binding only
@@ -1319,7 +1319,7 @@ layer	kind	symbol	id	consumer
 233	rpc	messages.editForumTopic	cecc1134	binding only
 233	rpc	messages.editInlineBotMessage	a423bb51	binding only
 233	rpc	messages.editInlineBotMessageWidgetData	6396ce2b	binding only
-233	rpc	messages.editMessage	b106e66c	binding only
+233	rpc	messages.editMessage	b106e66c	actions.rs
 233	rpc	messages.editMessageWidgetData	f624bc1e	binding only
 233	rpc	messages.editQuickReplyShortcut	5c003cef	binding only
 233	rpc	messages.editWidgetData	eac343c0	binding only
@@ -1396,7 +1396,7 @@ layer	kind	symbol	id	consumer
 233	rpc	messages.getMessageEditData	fda68d36	binding only
 233	rpc	messages.getMessageReactionsList	461b3f48	binding only
 233	rpc	messages.getMessageReadParticipants	31c1c44f	binding only
-233	rpc	messages.getMessages	63c66506	binding only
+233	rpc	messages.getMessages	63c66506	actions.rs
 233	rpc	messages.getMessagesReactions	8bba90e6	binding only
 233	rpc	messages.getMessagesViews	5784d3e1	binding only
 233	rpc	messages.getMyStickers	d0b5e1fc	binding only
@@ -1575,7 +1575,7 @@ layer	kind	symbol	id	consumer
 233	rpc	messages.summarizeText	abbbd346	binding only
 233	rpc	messages.toggleBotInAttachMenu	69f59d69	binding only
 233	rpc	messages.toggleDialogFilterTags	fd2dda49	binding only
-233	rpc	messages.toggleDialogPin	a731e257	binding only
+233	rpc	messages.toggleDialogPin	a731e257	actions.rs
 233	rpc	messages.toggleNoForwards	b2081a35	binding only
 233	rpc	messages.togglePaidReactionPrivacy	435885b5	binding only
 233	rpc	messages.togglePeerTranslations	e47cb579	binding only
@@ -2350,7 +2350,7 @@ layer	kind	symbol	id	consumer
 233	update	updateDialogFilter	26ffde7d	binding only
 233	update	updateDialogFilterOrder	a5d72105	binding only
 233	update	updateDialogFilters	3504914f	binding only
-233	update	updateDialogPinned	6e6fe51c	binding only
+233	update	updateDialogPinned	6e6fe51c	account.rs
 233	update	updateDialogUnreadMark	b658f23e	binding only
 233	update	updateDraftMessage	edfc111e	binding only
 233	update	updateEditChannelMessage	1b3f4df7	account.rs
@@ -2363,7 +2363,7 @@ layer	kind	symbol	id	consumer
 233	update	updateEncryption	b4a2e88d	binding only
 233	update	updateEphemeralBotCallbackQuery	7c1079d6	binding only
 233	update	updateFavedStickers	e511996d	binding only
-233	update	updateFolderPeers	19360dc0	binding only
+233	update	updateFolderPeers	19360dc0	account.rs
 233	update	updateGeoLiveViewed	871fb939	binding only
 233	update	updateGroupCall	9d2216e0	binding only
 233	update	updateGroupCallChainBlocks	a477288f	binding only

@@ -293,6 +293,34 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette) {
                         picked = Some(d.peer);
                     }
                     response.context_menu(|ui| {
+                        if ui
+                            .button(if d.pinned {
+                                "Открепить"
+                            } else {
+                                "Закрепить"
+                            })
+                            .clicked()
+                        {
+                            m.commands.push(Command::PinDialog {
+                                peer: d.peer,
+                                pinned: !d.pinned,
+                            });
+                            ui.close();
+                        }
+                        if ui
+                            .button(if d.archived {
+                                "Вернуть из архива"
+                            } else {
+                                "В архив"
+                            })
+                            .clicked()
+                        {
+                            m.commands.push(Command::Archive {
+                                peer: d.peer,
+                                archived: !d.archived,
+                            });
+                            ui.close();
+                        }
                         if ui.button("Открыть рядом").clicked() {
                             m.split_pick = true;
                             picked = Some(d.peer);
@@ -545,6 +573,17 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
             response.context_menu(|ui| {
                 if ui.button("Ответить").clicked() {
                     reply = Some(message.id);
+                    ui.close();
+                }
+                if message.outgoing && ui.button("Изменить…").clicked() {
+                    m.change = crate::actions::Change::new(m.scope, message, false);
+                    ui.close();
+                }
+                if message.outgoing
+                    && message.peer.0 > -1_000_000_000_000
+                    && ui.button("Удалить у меня…").clicked()
+                {
+                    m.change = crate::actions::Change::new(m.scope, message, true);
                     ui.close();
                 }
                 if ui.button("Копировать").clicked() {

@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod account;
+mod actions;
 mod auth;
 mod chats;
 mod outbox;
@@ -120,6 +121,28 @@ pub enum Command {
         text: String,
         reply_to: Option<MessageId>,
     },
+    /// Edit one own plain-text message. Capture the original at edit start.
+    Edit {
+        peer: PeerId,
+        id: MessageId,
+        expected: String,
+        text: String,
+    },
+    /// Confirm in the native UI first. Removes one own text message from
+    /// this user's cloud history only. No channel, Saved Messages or revoke.
+    DeleteForMe {
+        peer: PeerId,
+        id: MessageId,
+        expected: String,
+    },
+    PinDialog {
+        peer: PeerId,
+        pinned: bool,
+    },
+    Archive {
+        peer: PeerId,
+        archived: bool,
+    },
     Retry(i64),
     /// Drops a pending local retry. Cannot unsend a message already accepted.
     Abort(i64),
@@ -146,6 +169,14 @@ pub enum Event {
     Auth(Auth),
     Qr(QrImage),
     Dialogs(Vec<Dialog>),
+    DialogPinned {
+        peer: PeerId,
+        pinned: bool,
+    },
+    Archived {
+        peer: PeerId,
+        archived: bool,
+    },
     History {
         peer: PeerId,
         messages: Vec<Message>,
@@ -155,6 +186,7 @@ pub enum Event {
         messages: Vec<Message>,
     },
     Message(Message),
+    /// Evict deleted rows and rows made ineligible for display by an edit.
     /// A missing peer denotes account-global non-channel message IDs.
     Deleted {
         peer: Option<PeerId>,
@@ -254,13 +286,15 @@ pub enum Failure {
     Identity,
     #[error("The server denied this action")]
     Denied,
-    #[error("This login method or server response is unsupported")]
+    #[error("This action or server response is unsupported")]
     Unsupported,
     #[error("The conversation is unavailable. Refresh the chat list")]
     UnknownPeer,
+    #[error("This message changed or is unavailable. Refresh the conversation")]
+    Changed,
     #[error("The response could not be verified")]
     Protocol,
-    #[error("Delivery could not be confirmed. Check the conversation")]
+    #[error("The action could not be confirmed. Check the conversation")]
     Unconfirmed,
     #[error("Resolve pending messages before signing out")]
     Pending,
@@ -422,6 +456,10 @@ impl Command {
             Self::Send { text, reply_to, .. } => {
                 valid_text(text) && reply_to.is_none_or(|id| id.0 > 0)
             }
+            Self::Edit {
+                id, expected, text, ..
+            } => id.0 > 0 && valid_text(expected) && valid_text(text) && text != expected,
+            Self::DeleteForMe { id, expected, .. } => id.0 > 0 && valid_text(expected),
             Self::History { before, .. } => before.is_none_or(|id| id.0 > 0),
             Self::Read { through, .. } => through.0 > 0,
             Self::Retry(id) | Self::Abort(id) => *id != 0,
@@ -439,7 +477,14 @@ impl Drop for Command {
             | Self::SubmitCode(value)
             | Self::SubmitPassword(value)
             | Self::Search { query: value, .. }
+            | Self::DeleteForMe {
+                expected: value, ..
+            }
             | Self::Send { text: value, .. } => value.zeroize(),
+            Self::Edit { expected, text, .. } => {
+                expected.zeroize();
+                text.zeroize();
+            }
             _ => {}
         }
     }

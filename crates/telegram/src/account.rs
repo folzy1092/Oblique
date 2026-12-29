@@ -9,6 +9,7 @@ use grammers_session::updates::{MessageBoxes, PrematureEndReason, UpdateAndPeers
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
+use crate::actions::{self, Targets};
 use crate::auth::{self, PhoneChallenge, Step};
 use crate::chats::{self, Cursor};
 use crate::outbox::Outbox;
@@ -37,6 +38,7 @@ struct Connected<'a> {
     outbox: Outbox,
     boxes: MessageBoxes,
     cursor: Cursor,
+    targets: Targets,
     last_sync: Instant,
     dirty: bool,
     next_difference: Instant,
@@ -240,6 +242,7 @@ impl<'a> Connected<'a> {
             outbox,
             boxes: MessageBoxes::new(),
             cursor: Cursor::default(),
+            targets: Targets::default(),
             last_sync: Instant::now(),
             dirty: false,
             next_difference: Instant::now(),
@@ -265,6 +268,9 @@ impl<'a> Connected<'a> {
     }
 
     async fn transition(&mut self, state: Auth) -> Result<(), Failure> {
+        if state != Auth::Authorized {
+            self.targets = Targets::default();
+        }
         if state != Auth::Code {
             self.challenge = None;
         }
@@ -324,6 +330,7 @@ impl<'a> Connected<'a> {
         match input {
             Input::Command(cmd) => self.command(cmd).await,
             Input::Update(update) if self.auth == Auth::Authorized => {
+                chats::check_socket_update(&update)?;
                 if let Ok(batch) = self.boxes.process_updates(*update) {
                     self.batch(batch).await?;
                 }
@@ -395,15 +402,21 @@ impl<'a> Connected<'a> {
             }
             Command::History { peer, before } => Event::History {
                 peer,
-                messages: chats::history(&self.wire, peer, before, None).await?,
+                messages: chats::history(&self.wire, &mut self.targets, peer, before, None).await?,
             },
             Command::Search {
                 peer,
                 ref mut query,
             } => Event::Search {
                 peer,
-                messages: chats::history(&self.wire, peer, None, Some(std::mem::take(query)))
-                    .await?,
+                messages: chats::history(
+                    &self.wire,
+                    &mut self.targets,
+                    peer,
+                    None,
+                    Some(std::mem::take(query)),
+                )
+                .await?,
             },
             Command::Send {
                 peer,
@@ -417,6 +430,33 @@ impl<'a> Connected<'a> {
                 return self.send(id).await;
             }
             Command::Retry(id) => return self.send(id).await,
+            Command::Edit {
+                peer,
+                id,
+                ref expected,
+                ref text,
+            } => Event::Message(
+                self.targets
+                    .edit(&self.wire, peer, id, expected, text)
+                    .await?,
+            ),
+            Command::DeleteForMe {
+                peer,
+                id,
+                ref expected,
+            } => {
+                self.targets
+                    .delete_for_me(&self.wire, peer, id, expected)
+                    .await?;
+                Event::Deleted {
+                    peer: Some(peer),
+                    ids: vec![id],
+                }
+            }
+            Command::PinDialog { peer, pinned } => actions::pin(&self.wire, peer, pinned).await?,
+            Command::Archive { peer, archived } => {
+                actions::archive(&self.wire, peer, archived).await?
+            }
             Command::Abort(id) => {
                 self.outbox.finish(id)?.ok_or(Failure::State)?;
                 Event::Aborted(id)
@@ -438,7 +478,10 @@ impl<'a> Connected<'a> {
         if id.0 <= 0 {
             return Err(Failure::Protocol);
         }
-        if let Some(peer) = self.outbox.finish(random_id)? {
+        if let Some(intent) = self.outbox.finish(random_id)? {
+            let peer = intent.peer;
+            self.targets.remember((peer, id), &intent.text);
+            drop(intent);
             self.account
                 .emit(Event::Sent {
                     peer,
@@ -471,13 +514,34 @@ impl<'a> Connected<'a> {
             return Err(Failure::Protocol);
         }
         chats::cache(&self.wire, &users, &chats).await?;
+        let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
         for (update, _) in updates {
             use e::Update::*;
+            let editing = matches!(update, EditMessage(_) | EditChannelMessage(_));
             let raw = match update {
                 NewMessage(u) => u.message,
                 NewChannelMessage(u) => u.message,
                 EditMessage(u) => u.message,
                 EditChannelMessage(u) => u.message,
+                DialogPinned(u) => {
+                    if let e::DialogPeer::Peer(dialog) = u.peer {
+                        self.account
+                            .emit(Event::DialogPinned {
+                                peer: chats::peer_id(&dialog.peer)?,
+                                pinned: u.pinned,
+                            })
+                            .await?;
+                    }
+                    continue;
+                }
+                FolderPeers(u) => {
+                    for (peer, archived) in actions::folder_changes(u)? {
+                        self.account
+                            .emit(Event::Archived { peer, archived })
+                            .await?;
+                    }
+                    continue;
+                }
                 DeleteMessages(u) => {
                     self.deleted(None, u.messages).await?;
                     continue;
@@ -495,7 +559,14 @@ impl<'a> Connected<'a> {
                 }
                 _ => continue,
             };
-            if let Some(message) = chats::project(raw)? {
+            self.targets.observe(&raw, owner)?;
+            if editing && !matches!(&raw, e::Message::Message(m) if chats::visible(m)) {
+                // Revoke a previously visible projection without retaining
+                // restricted content or sending a deletion to Telegram.
+                let (peer, id) = chats::row_key(&raw);
+                self.deleted(peer.map(chats::peer_id).transpose()?, vec![id])
+                    .await?;
+            } else if let Some(message) = chats::project(raw)? {
                 self.account.emit(Event::Message(message)).await?;
             }
         }
@@ -503,10 +574,16 @@ impl<'a> Connected<'a> {
         Ok(())
     }
 
-    async fn deleted(&self, peer: Option<PeerId>, messages: Vec<i32>) -> Result<(), Failure> {
+    async fn deleted(&mut self, peer: Option<PeerId>, messages: Vec<i32>) -> Result<(), Failure> {
+        // Grammers uses an empty delete update to account for the pts of a
+        // read receipt or an AffectedMessages result. It removes no rows.
+        if messages.is_empty() {
+            return Ok(());
+        }
         if messages.len() > 10_000 || messages.iter().any(|id| *id <= 0) {
             return Err(Failure::Protocol);
         }
+        self.targets.deleted(peer, &messages);
         self.account
             .emit(Event::Deleted {
                 peer,
@@ -539,6 +616,13 @@ impl<'a> Connected<'a> {
         self.outbox.check_wait()?;
         let batch = if let Some(request) = self.boxes.get_difference() {
             let response = self.wire.invoke(&request).await?;
+            match &response {
+                e::updates::Difference::Difference(d) => {
+                    chats::check_update_peers(&d.other_updates)?
+                }
+                e::updates::Difference::Slice(d) => chats::check_update_peers(&d.other_updates)?,
+                _ => (),
+            }
             self.boxes.apply_difference(response)
         } else if let Some(mut request) = self.boxes.get_channel_difference() {
             let e::InputChannel::Channel(channel) = &request.channel else {
@@ -554,7 +638,25 @@ impl<'a> Connected<'a> {
             request.channel = reference.into();
             request.limit = 100;
             match self.wire.invoke(&request).await {
-                Ok(response) => self.boxes.apply_channel_difference(response),
+                Ok(response) => {
+                    match &response {
+                        e::updates::ChannelDifference::Difference(d) => {
+                            chats::check_update_peers(&d.other_updates)?;
+                        }
+                        e::updates::ChannelDifference::TooLong(d) => {
+                            let e::Dialog::Dialog(dialog) = &d.dialog else {
+                                return Err(Failure::Protocol);
+                            };
+                            if dialog.pts.is_none_or(|pts| pts <= 0)
+                                || Some(chats::peer_id(&dialog.peer)?.0) != id.bot_api_dialog_id()
+                            {
+                                return Err(Failure::Protocol);
+                            }
+                        }
+                        _ => (),
+                    }
+                    self.boxes.apply_channel_difference(response)
+                }
                 Err(RpcFailure::Other(Failure::Denied)) => {
                     self.boxes
                         .end_channel_difference(PrematureEndReason::Banned);

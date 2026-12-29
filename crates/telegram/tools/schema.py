@@ -16,10 +16,15 @@ ROUTES = {
         auth.logOut updates.getDifference updates.getChannelDifference
         updateNewMessage updateNewChannelMessage updateEditMessage updateEditChannelMessage
         updateDeleteMessages updateDeleteChannelMessages updateMessageID
+        updateDialogPinned updateFolderPeers
     """,
     "chats.rs": """
         messages.getDialogs messages.getHistory messages.search messages.setTyping
         messages.readHistory channels.readHistory messages.sendMessage
+    """,
+    "actions.rs": """
+        messages.getMessages channels.getMessages messages.editMessage messages.deleteMessages
+        messages.toggleDialogPin folders.editPeerFolders
     """,
 }
 

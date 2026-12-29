@@ -423,6 +423,53 @@ impl App {
                         },
                     );
                 }
+                Command::Edit {
+                    peer,
+                    id,
+                    ref expected,
+                    ref text,
+                } => {
+                    if let Some(mut row) = self
+                        .model
+                        .timelines
+                        .get(&peer)
+                        .and_then(|t| {
+                            t.rows
+                                .iter()
+                                .find(|v| v.id == id && v.outgoing && v.text == *expected)
+                        })
+                        .cloned()
+                    {
+                        row.text = text.clone();
+                        row.edited = true;
+                        self.model.ingest(scope, tg::Event::Message(row));
+                    }
+                }
+                Command::DeleteForMe {
+                    peer,
+                    id,
+                    ref expected,
+                } => {
+                    if self.model.timelines.get(&peer).is_some_and(|t| {
+                        t.rows
+                            .iter()
+                            .any(|v| v.id == id && v.outgoing && v.text == *expected)
+                    }) {
+                        self.model.ingest(
+                            scope,
+                            tg::Event::Deleted {
+                                peer: Some(peer),
+                                ids: vec![id],
+                            },
+                        );
+                    }
+                }
+                Command::Archive { peer, archived } => self
+                    .model
+                    .ingest(scope, tg::Event::Archived { peer, archived }),
+                Command::PinDialog { peer, pinned } => self
+                    .model
+                    .ingest(scope, tg::Event::DialogPinned { peer, pinned }),
                 Command::Search { peer, ref query } => {
                     let query = query.to_lowercase();
                     let messages = self.model.timelines[&peer]
@@ -1108,7 +1155,8 @@ impl eframe::App for App {
             .theme
             .palette(ctx.system_theme().is_none_or(|t| t == egui::Theme::Dark));
         p.apply(ui);
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        if self.model.change.is_none()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && self.job.is_none()
             && !self.wizard.busy()
         {
@@ -1175,6 +1223,7 @@ impl eframe::App for App {
         }
         if self.page == Page::Chats && self.model.auth == Auth::Authorized {
             let action = chats::render(ui, &mut self.model, &mut self.settings, p);
+            crate::actions::confirm(&ctx, &mut self.model);
             match action {
                 Some(chats::Route::Player) => self.go(Page::Player),
                 Some(chats::Route::Accounts) => self.go(Page::Accounts),

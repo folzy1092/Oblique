@@ -1,0 +1,349 @@
+//! Explicit native actions. A displayed row is only a candidate. Telegram's
+//! non-channel message lookup and deletion take account-global IDs without a
+//! peer, so every destructive request needs a fresh binding to this dialog.
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
+
+use grammers_client::tl::{enums as e, functions as f, types as t};
+use grammers_session::Session;
+use grammers_session::types::{ChannelKind, PeerInfo, PeerKind, PeerRef};
+use zeroize::Zeroize;
+
+use crate::chats::{peer_id, project, resolve, visible};
+use crate::wire::Wire;
+use crate::{Event, Failure, Message, MessageId, PeerId, valid_text};
+
+type Key = (PeerId, MessageId);
+
+// Two generations of metadata only. Re-opening a conversation refreshes old
+// targets. A local hash rejects stale UI submissions before network access.
+// It is never persisted and never authorizes a change on its own.
+const WINDOW: usize = 2048;
+#[derive(Default)]
+pub(crate) struct Targets {
+    current: HashMap<Key, u64>,
+    previous: HashMap<Key, u64>,
+    hasher: RandomState,
+}
+
+fn own_message(m: &t::Message, owner: i64) -> bool {
+    let author = match &m.from_id {
+        Some(e::Peer::User(user)) => user.user_id == owner,
+        None => matches!(m.peer_id, e::Peer::User(_)),
+        _ => false,
+    };
+    author && m.out && !m.post
+}
+
+fn own_plain(m: &t::Message, owner: i64) -> bool {
+    own_message(m, owner)
+        && !m.legacy
+        && !m.pinned
+        && !m.paid_suggested_post_stars
+        && !m.paid_suggested_post_ton
+        && m.media.is_none()
+        && m.grouped_id.is_none()
+        && m.fwd_from.is_none()
+        && m.via_bot_id.is_none()
+        && m.via_business_bot_id.is_none()
+        && m.guestchat_via_from.is_none()
+        && m.post_author.is_none()
+        && m.reply_markup.is_none()
+        && m.entities.as_ref().is_none_or(Vec::is_empty)
+        && m.rich_message.is_none()
+        && m.saved_peer_id.is_none()
+        && m.quick_reply_shortcut_id.is_none()
+        && m.paid_message_stars.is_none()
+        && m.suggested_post.is_none()
+        && m.schedule_repeat_period.is_none()
+        && m.id > 0
+        && m.date >= 0
+        && visible(m)
+        && valid_text(&m.message)
+}
+
+impl Targets {
+    fn forget(&mut self, key: Key) {
+        self.current.remove(&key);
+        self.previous.remove(&key);
+    }
+
+    pub(crate) fn deleted(&mut self, peer: Option<PeerId>, ids: &[i32]) {
+        if let Some(peer) = peer {
+            for &id in ids {
+                self.forget((peer, MessageId(id)));
+            }
+            return;
+        }
+        let ids: HashSet<_> = ids.iter().copied().collect();
+        let keep = |&(candidate, id): &Key, _: &mut u64| {
+            candidate.0 < -1_000_000_000_000 || !ids.contains(&id.0)
+        };
+        self.current.retain(keep);
+        self.previous.retain(keep);
+    }
+
+    pub(crate) fn remember(&mut self, key: Key, text: &str) {
+        self.forget(key);
+        if self.current.len() >= WINDOW {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.current.insert(key, self.hasher.hash_one(text));
+    }
+
+    pub(crate) fn observe(&mut self, raw: &e::Message, owner: i64) -> Result<(), Failure> {
+        if let e::Message::Message(m) = raw {
+            let key = (peer_id(&m.peer_id)?, MessageId(m.id));
+            if own_plain(m, owner) {
+                self.remember(key, &m.message);
+            } else {
+                self.forget(key);
+            }
+        }
+        Ok(())
+    }
+
+    // Consume the observed revision before awaiting. An ambiguous RPC failure
+    // requires a refresh. Neither queued duplicates nor reconnect replay it.
+    async fn preflight(
+        &mut self,
+        wire: &Wire,
+        key: Key,
+        expected: &str,
+        deleting: bool,
+    ) -> Result<(PeerRef, i64), Failure> {
+        let (peer, id) = key;
+        let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
+        let reference = resolve(wire, peer).await?;
+        let channel = reference.id.kind() == PeerKind::Channel;
+        if deleting && (channel || peer.0 == owner) {
+            return Err(Failure::Unsupported);
+        }
+        if channel
+            && !matches!(
+                wire.session.peer(reference.id).await?,
+                Some(PeerInfo::Channel {
+                    kind: Some(ChannelKind::Megagroup | ChannelKind::Gigagroup),
+                    ..
+                })
+            )
+        {
+            return Err(Failure::Unsupported);
+        }
+        if self.current.get(&key).or_else(|| self.previous.get(&key))
+            != Some(&self.hasher.hash_one(expected))
+        {
+            return Err(Failure::Changed);
+        }
+        self.forget(key);
+        let ids = vec![t::InputMessageId { id: id.0 }.into()];
+        let response = if channel {
+            wire.invoke(&f::channels::GetMessages {
+                channel: reference.into(),
+                id: ids,
+            })
+            .await?
+        } else {
+            wire.invoke(&f::messages::GetMessages { id: ids }).await?
+        };
+        let rows = match response {
+            e::messages::Messages::Messages(batch) => batch.messages,
+            e::messages::Messages::Slice(batch) => batch.messages,
+            e::messages::Messages::ChannelMessages(batch) if channel => batch.messages,
+            _ => return Err(Failure::Changed),
+        };
+        let [e::Message::Message(row)] = rows.as_slice() else {
+            return Err(Failure::Changed);
+        };
+        if row.id != id.0
+            || peer_id(&row.peer_id)? != peer
+            || !own_plain(row, owner)
+            || row.message != expected
+        {
+            return Err(Failure::Changed);
+        }
+        // Permit biased worker shutdown between the read and the sole write.
+        tokio::task::yield_now().await;
+        Ok((reference, owner))
+    }
+
+    pub(crate) async fn edit(
+        &mut self,
+        wire: &Wire,
+        peer: PeerId,
+        id: MessageId,
+        expected: &str,
+        text: &str,
+    ) -> Result<Message, Failure> {
+        let (reference, owner) = self.preflight(wire, (peer, id), expected, false).await?;
+        let request = EditRequest(f::messages::EditMessage {
+            no_webpage: true,
+            invert_media: false,
+            peer: reference.into(),
+            id: id.0,
+            message: Some(text.to_owned()),
+            media: None,
+            reply_markup: None,
+            entities: None,
+            schedule_date: None,
+            schedule_repeat_period: None,
+            quick_reply_shortcut_id: None,
+            rich_message: None,
+        });
+        let response = wire.invoke(&request.0).await?;
+        let channel = reference.id.kind() == PeerKind::Channel;
+        let mut confirmed = None;
+        for update in updates(response)? {
+            let raw = match update {
+                e::Update::EditMessage(u) if !channel => u.message,
+                e::Update::EditChannelMessage(u) if channel => u.message,
+                _ => continue,
+            };
+            let e::Message::Message(m) = &raw else {
+                continue;
+            };
+            if m.id != id.0 || peer_id(&m.peer_id)? != peer {
+                continue;
+            }
+            if confirmed.is_some() || !own_message(m, owner) || m.message != text {
+                return Err(Failure::Unconfirmed);
+            }
+            confirmed = Some(raw);
+        }
+        let raw = confirmed.ok_or(Failure::Unconfirmed)?;
+        self.observe(&raw, owner)?;
+        project(raw)?.ok_or(Failure::Unconfirmed)
+    }
+
+    pub(crate) async fn delete_for_me(
+        &mut self,
+        wire: &Wire,
+        peer: PeerId,
+        id: MessageId,
+        expected: &str,
+    ) -> Result<(), Failure> {
+        self.preflight(wire, (peer, id), expected, true).await?;
+        let e::messages::AffectedMessages::Messages(ack) = wire
+            .invoke(&f::messages::DeleteMessages {
+                revoke: false,
+                id: vec![id.0],
+            })
+            .await?;
+        if ack.pts <= 0 || ack.pts_count != 1 {
+            return Err(Failure::Unconfirmed);
+        }
+        Ok(())
+    }
+}
+
+struct EditRequest(f::messages::EditMessage);
+
+impl Drop for EditRequest {
+    fn drop(&mut self) {
+        self.0.message.zeroize();
+    }
+}
+
+fn updates(response: e::Updates) -> Result<Vec<e::Update>, Failure> {
+    let updates = match response {
+        e::Updates::UpdateShort(short) => vec![short.update],
+        e::Updates::Updates(batch) => batch.updates,
+        e::Updates::Combined(batch) => batch.updates,
+        _ => return Err(Failure::Unconfirmed),
+    };
+    if updates.len() > 1000 {
+        return Err(Failure::Protocol);
+    }
+    Ok(updates)
+}
+
+pub(crate) async fn pin(wire: &Wire, peer: PeerId, pinned: bool) -> Result<Event, Failure> {
+    let reference = resolve(wire, peer).await?;
+    if matches!(
+        wire.session.peer(reference.id).await?,
+        Some(PeerInfo::Channel {
+            kind: Some(ChannelKind::Community),
+            ..
+        })
+    ) {
+        return Err(Failure::Unsupported);
+    }
+    if !wire
+        .invoke(&f::messages::ToggleDialogPin {
+            pinned,
+            peer: t::InputDialogPeer {
+                peer: reference.into(),
+            }
+            .into(),
+        })
+        .await?
+    {
+        return Err(Failure::Denied);
+    }
+    Ok(Event::DialogPinned { peer, pinned })
+}
+
+pub(crate) fn folder_changes(change: t::UpdateFolderPeers) -> Result<Vec<(PeerId, bool)>, Failure> {
+    if change.folder_peers.len() > 1000 {
+        return Err(Failure::Protocol);
+    }
+    change
+        .folder_peers
+        .into_iter()
+        .map(|e::FolderPeer::Peer(p)| match p.folder_id {
+            0 | 1 => Ok((peer_id(&p.peer)?, p.folder_id == 1)),
+            _ => Err(Failure::Protocol),
+        })
+        .collect()
+}
+
+pub(crate) async fn archive(wire: &Wire, peer: PeerId, archived: bool) -> Result<Event, Failure> {
+    let reference = resolve(wire, peer).await?;
+    let response = wire
+        .invoke(&f::folders::EditPeerFolders {
+            folder_peers: vec![
+                t::InputFolderPeer {
+                    peer: reference.into(),
+                    folder_id: i32::from(archived),
+                }
+                .into(),
+            ],
+        })
+        .await?;
+    let mut confirmed = false;
+    for update in updates(response)? {
+        if let e::Update::FolderPeers(change) = update {
+            for (id, state) in folder_changes(change)? {
+                if id == peer {
+                    if confirmed || state != archived {
+                        return Err(Failure::Unconfirmed);
+                    }
+                    confirmed = true;
+                }
+            }
+        }
+    }
+    if confirmed {
+        Ok(Event::Archived { peer, archived })
+    } else {
+        Err(Failure::Unconfirmed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_metadata_has_a_fixed_bound_and_purges_old_rows() {
+        let mut targets = Targets::default();
+        for id in 1..=(WINDOW * 3 + 1) as i32 {
+            targets.remember((PeerId(6), MessageId(id)), "test");
+            assert!(targets.current.len() + targets.previous.len() <= 2 * WINDOW);
+        }
+        assert!(!targets.current.contains_key(&(PeerId(6), MessageId(1))));
+        assert!(!targets.previous.contains_key(&(PeerId(6), MessageId(1))));
+        assert_eq!(targets.current.len(), 1);
+        assert_eq!(targets.previous.len(), WINDOW);
+    }
+}

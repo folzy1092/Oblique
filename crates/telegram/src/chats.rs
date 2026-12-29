@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use grammers_client::tl::{self, enums as e, functions as f, types as t};
 use grammers_session::Session;
 use grammers_session::types::{PeerId as Id, PeerInfo, PeerKind, PeerRef};
-use grammers_session::updates::MessageBoxes;
+use grammers_session::updates::{MessageBoxes, UpdatesLike};
 
+use crate::actions::Targets;
 use crate::outbox::Intent;
 use crate::session::{channel_id, chat_id};
 use crate::wire::Wire;
@@ -29,6 +30,57 @@ pub(crate) fn peer_id(peer: &e::Peer) -> Result<PeerId, Failure> {
     id.and_then(Id::bot_api_dialog_id)
         .map(PeerId)
         .ok_or(Failure::Protocol)
+}
+
+pub(crate) fn row_key(raw: &e::Message) -> (Option<&e::Peer>, i32) {
+    match raw {
+        e::Message::Message(m) => (Some(&m.peer_id), m.id),
+        e::Message::Service(m) => (Some(&m.peer_id), m.id),
+        e::Message::Empty(m) => (m.peer_id.as_ref(), m.id),
+    }
+}
+
+// Grammers 0.12's message box assumes these TL variants have matching
+// scopes. Validate before dispatch to its accounting code. A missing peer
+// can identify a non-channel row only.
+pub(crate) fn check_update_peers(updates: &[e::Update]) -> Result<(), Failure> {
+    if updates.len() > 10_000 {
+        return Err(Failure::Protocol);
+    }
+    for update in updates {
+        let (peer, channel) = match update {
+            e::Update::NewMessage(u) => (row_key(&u.message).0, false),
+            e::Update::EditMessage(u) => (row_key(&u.message).0, false),
+            e::Update::NewChannelMessage(u) => (row_key(&u.message).0, true),
+            e::Update::EditChannelMessage(u) => (row_key(&u.message).0, true),
+            e::Update::ReadHistoryInbox(u) => (Some(&u.peer), false),
+            e::Update::ReadHistoryOutbox(u) => (Some(&u.peer), false),
+            e::Update::PinnedMessages(u) => (Some(&u.peer), false),
+            _ => continue,
+        };
+        if matches!(peer, Some(e::Peer::Channel(_))) != channel {
+            return Err(Failure::Protocol);
+        }
+        if let Some(peer) = peer {
+            peer_id(peer)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_socket_update(update: &UpdatesLike) -> Result<(), Failure> {
+    let updates = match update {
+        UpdatesLike::Updates(batch) => batch,
+        UpdatesLike::InvitedUsers(batch) => &batch.updates,
+        UpdatesLike::ChatInviteJoinResult(batch) => &batch.updates,
+        _ => return Ok(()),
+    };
+    match updates {
+        e::Updates::UpdateShort(u) => check_update_peers(std::slice::from_ref(&u.update)),
+        e::Updates::Updates(batch) => check_update_peers(&batch.updates),
+        e::Updates::Combined(batch) => check_update_peers(&batch.updates),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) async fn resolve(wire: &Wire, peer: PeerId) -> Result<PeerRef, Failure> {
@@ -89,7 +141,7 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, String> {
 
 /// The text-only projection must never leak restricted, expiring or paid
 /// content to a view which cannot enforce the corresponding restrictions.
-fn visible(message: &t::Message) -> bool {
+pub(crate) fn visible(message: &t::Message) -> bool {
     if message.noforwards
         || message.ttl_period.is_some()
         || message.restriction_reason.is_some()
@@ -215,10 +267,12 @@ pub(crate) async fn dialogs(
 
 pub(crate) async fn history(
     wire: &Wire,
+    targets: &mut Targets,
     peer: PeerId,
     before: Option<MessageId>,
     query: Option<String>,
 ) -> Result<Vec<Message>, Failure> {
+    let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
     let input = resolve(wire, peer).await?;
     let offset_id = before.map_or(0, |id| id.0);
     let response = if let Some(query) = query {
@@ -265,10 +319,13 @@ pub(crate) async fn history(
     cache(wire, &users, &chats).await?;
     let mut result = Vec::with_capacity(messages.len());
     for raw in messages {
+        if let e::Message::Message(m) = &raw
+            && peer_id(&m.peer_id)? != peer
+        {
+            return Err(Failure::Protocol);
+        }
+        targets.observe(&raw, owner)?;
         if let Some(message) = project(raw)? {
-            if message.peer != peer {
-                return Err(Failure::Protocol);
-            }
             result.push(message);
         }
     }

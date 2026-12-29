@@ -695,3 +695,5 @@ fn slot_cannot_show_drafts_to_a_different_owner_after_logout() {
     assert_eq!(new_client.bind_owner(9), Err(Failure::Identity));
     new_client.bind_owner(4).unwrap();
 }
+
+mod mutations;

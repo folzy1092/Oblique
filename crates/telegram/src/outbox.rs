@@ -176,7 +176,7 @@ impl Outbox {
 
     /// Duplicate or unrelated acknowledgements are harmless. Commit removal
     /// before the UI marks a message sent (or a local retry aborted).
-    pub(crate) fn finish(&mut self, id: i64) -> Result<Option<PeerId>, Failure> {
+    pub(crate) fn finish(&mut self, id: i64) -> Result<Option<Intent>, Failure> {
         let Some(index) = self
             .data
             .pending
@@ -190,6 +190,6 @@ impl Outbox {
             self.data.pending.insert(index, item);
             return Err(err);
         }
-        Ok(Some(item.peer))
+        Ok(Some(item))
     }
 }

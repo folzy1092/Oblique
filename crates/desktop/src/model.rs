@@ -64,6 +64,7 @@ impl Timeline {
 
 pub struct Model {
     pub scope: Scope,
+    pub change: Option<crate::actions::Change>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
     pub dialogs: Vec<Dialog>,
@@ -92,6 +93,7 @@ impl Model {
     pub fn new(scope: Scope) -> Self {
         Self {
             scope,
+            change: None,
             auth: Auth::Offline,
             qr: None,
             dialogs: vec![],
@@ -134,6 +136,13 @@ impl Model {
                 })
                 .map(|(i, _)| i),
         );
+    }
+    fn reorder(&mut self) {
+        self.dialogs.sort_by_key(|row| !row.pinned);
+        for (i, dialog) in self.dialogs.iter().enumerate() {
+            self.indices.insert(dialog.peer, i);
+        }
+        self.refilter();
     }
     pub fn open(&mut self, peer: PeerId) {
         if !self.indices.contains_key(&peer) {
@@ -210,6 +219,7 @@ impl Model {
                     self.loading = true;
                     self.commands.push(Command::Dialogs);
                 } else {
+                    self.change = None;
                     self.dialogs.clear();
                     self.filtered.clear();
                     self.indices.clear();
@@ -254,6 +264,21 @@ impl Model {
                     t.finding = false;
                 }
             }
+            Event::DialogPinned { peer, pinned } => {
+                if let Some(&i) = self.indices.get(&peer) {
+                    self.dialogs[i].pinned = pinned;
+                    self.reorder();
+                }
+            }
+            Event::Archived { peer, archived } => {
+                if let Some(&i) = self.indices.get(&peer)
+                    && self.dialogs[i].archived != archived
+                {
+                    self.dialogs[i].archived = archived;
+                    self.dialogs[i].pinned = false;
+                    self.reorder();
+                }
+            }
             Event::Message(m) => {
                 if let Some(&index) = self.indices.get(&m.peer) {
                     self.dialogs[index].preview = m.text.clone();
@@ -273,10 +298,17 @@ impl Model {
                     }
                 }
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
+                    t.results.retain(|r| r.id != m.id);
                     t.upsert(m);
                 }
             }
             Event::Deleted { peer, ids } => {
+                if self.change.as_ref().is_some_and(|v| {
+                    peer.map_or(v.peer.0 > -1_000_000_000_000, |p| p == v.peer)
+                        && ids.contains(&v.id)
+                }) {
+                    self.change = None;
+                }
                 for (id, t) in &mut self.timelines {
                     if peer.map_or(id.0 > -1_000_000_000_000, |peer| peer == *id) {
                         let before = t.rows.len();
@@ -442,6 +474,37 @@ mod tests {
         });
         fixture::load(&mut m, 10, 100);
         m
+    }
+    #[test]
+    fn pin_and_archive_apply_only_confirmed_matching_events() {
+        let mut m = setup();
+        let peer = PeerId(4);
+        m.ingest(
+            Scope {
+                account: AccountId(2),
+                ..m.scope
+            },
+            Event::Archived {
+                peer,
+                archived: true,
+            },
+        );
+        assert!(!m.dialog(peer).unwrap().archived);
+        m.ingest(m.scope, Event::DialogPinned { peer, pinned: true });
+        assert!(m.dialog(peer).unwrap().pinned);
+        assert_eq!(m.dialogs[1].peer, peer);
+        m.ingest(
+            m.scope,
+            Event::Archived {
+                peer,
+                archived: true,
+            },
+        );
+        assert!(!m.dialog(peer).unwrap().pinned);
+        assert!(!m.filtered.contains(&m.indices[&peer]));
+        m.archived = true;
+        m.refilter();
+        assert_eq!(m.filtered, vec![m.indices[&peer]]);
     }
     #[test]
     fn duplicate_switch_and_out_of_order() {
