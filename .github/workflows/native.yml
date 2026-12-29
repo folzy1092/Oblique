@@ -3,6 +3,13 @@ name: Native development packages
 on:
   workflow_dispatch:
     inputs:
+      apple_runner:
+        type: choice
+        description: Apple Silicon runner image
+        default: macos-15
+        options:
+          - macos-15
+          - macos-26
       platform:
         type: choice
         description: Build on a native runner
@@ -27,7 +34,7 @@ jobs:
             inputs.platform == 'macos-arm64' && '["macos-arm64"]' ||
             '["windows-x64","macos-arm64"]'
           ) }}
-    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-2022' || 'macos-15' }}
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-2022' || (inputs.apple_runner == 'macos-26' && 'macos-26' || 'macos-15') }}
     defaults:
       run:
         shell: bash

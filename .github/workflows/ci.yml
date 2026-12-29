@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   check:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,7 +28,9 @@ jobs:
           test "$(uname -m)" = arm64
           cargo fmt --all -- --check
           python3 qa/status.py
-          python3 qa/packaging_tests.py
+          python3 -B qa/packaging_tests.py
+          python3 -B qa/capture_native_tests.py
+          python3 -B -m unittest discover -s qa/perf -p native_tests.py
       - name: Lint production and feature combinations
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
