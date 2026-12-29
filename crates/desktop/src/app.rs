@@ -104,7 +104,7 @@ impl App {
         let mut settings = Settings::default();
         match oblique_migration::reopen(&startup.root.join("import")) {
             Ok(profile) => {
-                settings.restore_import(profile.as_ref());
+                settings.apply_change(None, profile.as_ref(), false, None, false);
                 #[cfg(feature = "lab")]
                 if startup.lab
                     && let Some(p) = &profile
@@ -113,7 +113,7 @@ impl App {
                     settings.slots = p.slots().iter().map(|v| u64::from(*v) + 1).collect();
                     settings.active = u64::from(active) + 1;
                 }
-                wizard.current = profile;
+                wizard.select(profile);
             }
             Err(e) => model.fail(crate::errors::migration(e)),
         }
@@ -704,14 +704,19 @@ impl App {
         }) = self.wizard.poll()
         {
             let profile = self.wizard.current.as_ref();
-            self.settings
-                .apply_change(previous.as_deref(), profile, undo, patch.as_ref());
+            let restored = self.settings.apply_change(
+                previous.as_deref(),
+                profile,
+                undo,
+                patch.as_ref(),
+                self.local.is_some(),
+            );
             #[cfg(feature = "lab")]
             if self.startup.lab {
                 self.lab_drafts.clear();
                 self.settings.slots = profile
                     .map(|p| p.slots().iter().map(|&n| u64::from(n) + 1).collect())
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| vec![1]);
                 self.settings.active = profile
                     .and_then(|p| p.active())
                     .map_or(1, |n| u64::from(n) + 1);
@@ -720,7 +725,13 @@ impl App {
                     generation: self.model.scope.generation + 1,
                 });
             }
-            self.dirty(ctx);
+            if !restored {
+                self.wizard.report_only_notice();
+            } else if self.local.is_some() {
+                self.save();
+            } else {
+                self.dirty(ctx);
+            }
         }
     }
     fn about(&mut self, ui: &mut Ui, p: Palette) {
@@ -1011,6 +1022,13 @@ impl App {
     fn login(&mut self, ui: &mut Ui, p: Palette) {
         ui.heading(format!("Аккаунт №{}", self.settings.active));
         if self.model.auth == Auth::Offline {
+            if self.local.is_some() && self.wizard.mismatch(&self.settings) {
+                ui.colored_label(p.danger, "Перенос не согласован с профилем. До подключения проверьте настройки и предупреждения перед отправкой.");
+                if p.action(ui, "Проверить перенос", false).clicked() {
+                    self.go(Page::Wizard);
+                    return;
+                }
+            }
             ui.label("Нужна отдельная авторизация Telegram. Существующий сеанс MawGram останется доступным.");
             if self.client.is_none() {
                 if p.action(ui, "Подключиться к Telegram", true).clicked() {
@@ -1174,10 +1192,22 @@ impl App {
                         .fail("Состав профиля изменился. Откройте мастер заново.");
                     return;
                 }
+                let expected =
+                    (create && self.setup.is_some()).then(|| self.wizard.current.clone());
                 let ctx = ui.ctx().clone();
                 self.run(ui.ctx(), move || {
-                    let (local, prefs) = Local::unlock(&root, pass, create, initial, ctx)
-                        .map_err(crate::errors::storage)?;
+                    let destination = root.join("import");
+                    let open = || Local::unlock(&root, pass, create, initial, ctx);
+                    let result = if let Some(selected) = expected {
+                        oblique_migration::with_selection(&destination, selected.as_ref(), open)
+                            .map_err(crate::errors::migration)?
+                    } else if create {
+                        oblique_migration::with_fresh_vault(&destination, open)
+                            .map_err(crate::errors::migration)?
+                    } else {
+                        open()
+                    };
+                    let (local, prefs) = result.map_err(crate::errors::storage)?;
                     Ok(Completion::Unlocked(local, prefs))
                 });
             }
@@ -1242,7 +1272,12 @@ impl App {
                 if self.wizard.current.is_some() {
                     ui.label("Настройки уже перенесены. Откройте мастер, чтобы продолжить или откатить перенос. При выборе нового профиля сохранённый отчёт останется доступен.");
                 }
-                if p.action(ui, "Перенести из MawGram", true).clicked() {
+                let label = if self.wizard.current.is_some() {
+                    "Открыть отчёт о переносе"
+                } else {
+                    "Перенести из MawGram"
+                };
+                if p.action(ui, label, true).clicked() {
                     self.go(Page::Wizard);
                 }
                 if p.action(ui, "Начать с нуля", false).clicked() {
@@ -1262,13 +1297,20 @@ impl App {
             }
             Page::Unlock => self.unlock(ui, p),
             Page::Wizard => {
-                if let Some(wizard::Action::Return { proceed }) = self.wizard.render(
+                let action = self.wizard.render(
                     ui,
                     p,
                     self.startup.root.join("import"),
                     self.startup.lab,
                     &self.settings,
-                ) {
+                    !self.pass_exists && !self.startup.lab,
+                );
+                if let Some(wizard::Action::FinishUndo(selected)) = action
+                    && self.local.is_some()
+                    && self.settings.finish_undo(selected)
+                {
+                    self.save();
+                } else if let Some(wizard::Action::Return { proceed }) = action {
                     if !proceed {
                         self.back();
                         return;
@@ -1628,6 +1670,366 @@ mod tests {
         }
     }
     #[test]
+    fn stale_first_run_cannot_create_a_vault_from_rolled_back_settings() {
+        use std::sync::atomic::AtomicBool;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::lab_dir(&temp).unwrap();
+        let root = base.join("profile");
+        oblique_store::private_directory(&root).unwrap();
+        let source = base.join("sample.mawpreset");
+        let bytes = br#"{"format":"mawgram-preset-v1","settings":{"exd_paste_guard":false}}"#;
+        std::fs::write(&source, bytes).unwrap();
+        let dest = root.join("import");
+        let reviewed = oblique_migration::preview_preset(&source)
+            .unwrap()
+            .review_against(None)
+            .unwrap()
+            .commit(&dest, &AtomicBool::new(false))
+            .unwrap();
+        let mut first = Lab::new(root.clone(), false);
+        first.app.startup.lab = false;
+        first.click("Открыть отчёт о переносе");
+        first.click("Продолжить");
+        first.click("Семь");
+        first.click("Последний");
+        assert_eq!(first.app.page, Page::Unlock);
+        assert!(!first.app.settings.paste_guard);
+
+        // Another first-run window publishes its undo after this form opens.
+        assert!(
+            oblique_migration::rollback_if(&dest, &reviewed, &AtomicBool::new(false))
+                .unwrap()
+                .is_none()
+        );
+        first.app.entry.push_str("disposable test material");
+        first.app.repeat.push_str("disposable test material");
+        first.click("Создать локальный профиль");
+        let start = Instant::now();
+        while first.app.job.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(20));
+            first.app.poll(&first.ctx);
+        }
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        assert!(oblique_migration::reopen(&dest).unwrap().is_none());
+        assert!(first.app.client.is_none() && first.app.model.commands.is_empty());
+        assert!(!root.join("profile.redb").exists());
+        assert!(first.app.local.is_none());
+    }
+
+    #[test]
+    fn interrupted_journal_publication_does_not_discard_existing_vault_choices_on_undo() {
+        use std::sync::atomic::AtomicBool;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::lab_dir(&temp).unwrap();
+        let root = base.join("profile");
+        let source = base.join("sample.mawpreset");
+        let bytes = br#"{"format":"mawgram-preset-v1","settings":{"exd_paste_guard":true}}"#;
+        std::fs::write(&source, bytes).unwrap();
+        let pass = "disposable test material";
+        let mut initial = Settings {
+            slots: vec![1, 7],
+            active: 7,
+            quick: false,
+            paste_guard: false,
+            ..Default::default()
+        };
+        initial.theme.night = Some(true);
+        initial.theme.accent = [11, 22, 33];
+        let (local, _) = Local::unlock(
+            &root,
+            Zeroizing::new(pass.into()),
+            true,
+            initial.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        local.finish();
+        let dest = root.join("import");
+        let published = oblique_migration::preview_preset(&source)
+            .unwrap()
+            .review_against(None)
+            .unwrap()
+            .commit(&dest, &AtomicBool::new(false))
+            .unwrap();
+
+        // Reconstruct the on-disk boundary after the journal commit but before
+        // the UI consumes the worker reply or saves the encrypted checkpoint.
+        let mut resumed = Lab::new(root.clone(), false);
+        resumed.app.startup.lab = false;
+        resumed.app.entry.push_str(pass);
+        resumed.click("Разблокировать");
+        let start = Instant::now();
+        while resumed.app.job.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(20));
+            resumed.app.poll(&resumed.ctx);
+        }
+        assert_eq!(resumed.app.page, Page::Login);
+        assert!(resumed.app.local.is_some());
+        assert!(resumed.app.client.is_none() && resumed.app.model.commands.is_empty());
+        assert_eq!(resumed.app.wizard.current.as_ref(), Some(&published));
+        assert_eq!(published.bool("exd_paste_guard"), Some(true));
+        resumed.click("Проверить перенос");
+        resumed.click("Откатить перенос");
+        resumed.click("Подтвердить откат");
+        assert!(oblique_migration::reopen(&dest).unwrap().is_none());
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        assert!(resumed.app.save());
+        resumed.app.local.take().unwrap().finish();
+        let (local, restored) = Local::unlock(
+            &root,
+            Zeroizing::new(pass.into()),
+            false,
+            Settings::default(),
+            Default::default(),
+        )
+        .unwrap();
+        local.finish();
+        assert_eq!(restored.slots, initial.slots);
+        assert_eq!(restored.active, initial.active);
+        assert_eq!(
+            (
+                restored.theme.accent,
+                restored.theme.night,
+                restored.quick,
+                restored.paste_guard
+            ),
+            (
+                initial.theme.accent,
+                initial.theme.night,
+                initial.quick,
+                initial.paste_guard
+            ),
+        );
+    }
+
+    #[test]
+    fn approved_first_run_preset_chain_matches_restart_before_creating_vault() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::lab_dir(&temp).unwrap();
+        let root = base.join("profile");
+        let source = base.join("sample.mawpreset");
+        let mut first = Lab::new(root.clone(), false);
+        first.app.startup.lab = false;
+        first.click("Перенести из MawGram");
+        for flags in [
+            r#"{"md3":false,"maw_glass":true,"maw_opt_static_md3e":true}"#,
+            r#"{"maw_glass":false,"maw_opt_static_md3e":false}"#,
+        ] {
+            let bytes = format!(r#"{{"format":"mawgram-preset-v1","settings":{flags}}}"#);
+            std::fs::write(&source, &bytes).unwrap();
+            first.app.wizard.stage_test_preset(&source);
+            first.click("Перенести настройки");
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), bytes);
+            assert!(first.app.wizard.current.is_some());
+        }
+        let live = first.app.settings.theme;
+        assert!(first.app.client.is_none() && first.app.model.commands.is_empty());
+        drop(first);
+        assert!(!root.join("profile.redb").exists());
+        let reopened = Lab::new(root, false);
+        let cold = reopened.app.settings.theme;
+        assert_eq!((live.mode, live.motion), (cold.mode, cold.motion));
+        assert_eq!((cold.mode, cold.motion), (Mode::Classic, true));
+    }
+
+    #[test]
+    fn interrupted_second_import_preserves_prior_checkpoint_and_seven_vault_slots() {
+        use oblique_store::Record;
+        use std::sync::atomic::AtomicBool;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::lab_dir(&temp).unwrap();
+        let root = base.join("profile");
+        let source = base.join("sample.mawpreset");
+        let dest = root.join("import");
+        let pass = "disposable test material";
+        let mut initial = Settings {
+            slots: vec![1, 4, 2, 7, 6, 5, 3],
+            active: 7,
+            quick: false,
+            compact: true,
+            profile: false,
+            use_ipv6: true,
+            ..Default::default()
+        };
+        initial.theme.night = Some(true);
+        initial.theme.accent = [1, 2, 3];
+        let (local, _) = Local::unlock(
+            &root,
+            Zeroizing::new(pass.into()),
+            true,
+            initial.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        let mut records = Vec::new();
+        for slot in 1..=7 {
+            for (name, record) in [
+                ("owner", Record::Owner(slot)),
+                ("session", Record::Session(slot)),
+                ("outbox", Record::Outbox(slot)),
+                ("draft", Record::Drafts(slot)),
+            ] {
+                // Opaque generated sentinels. No session parser or connection.
+                let data = format!(r#"{{"42":"synthetic-{name}-{slot}"}}"#).into_bytes();
+                local.store.write(record, &data).unwrap();
+                records.push((record, data));
+            }
+        }
+        local.finish();
+        let unlock = || {
+            let mut app = Lab::new(root.clone(), false);
+            app.app.startup.lab = false;
+            app.app.entry.push_str(pass);
+            app.click("Разблокировать");
+            let start = Instant::now();
+            while app.app.job.is_some() || !app.app.model.drafts_ready {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                thread::sleep(Duration::from_millis(20));
+                app.app.poll(&app.ctx);
+            }
+            assert_eq!(app.app.page, Page::Login);
+            assert!(app.app.client.is_none() && app.app.model.commands.is_empty());
+            app
+        };
+        let mut first = unlock();
+        let bytes =
+            br##"{"format":"mawgram-preset-v1","settings":{"maw_accent_color":"#113355"}}"##;
+        std::fs::write(&source, bytes).unwrap();
+        first.app.go(Page::Wizard);
+        first.app.wizard.stage_test_preset(&source);
+        first.click("Перенести настройки");
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        let accepted = first.app.wizard.current.clone().unwrap();
+        assert_eq!(first.app.settings.theme.accent, [17, 51, 85]);
+        assert_eq!(first.app.settings.import_undo.len(), 1);
+        let previous = serde_json::to_vec(&first.app.settings).unwrap();
+        assert!(first.app.save());
+        first.app.local.take().unwrap().finish();
+        drop(first);
+
+        // A second publication completes before the UI can save the vault.
+        let bytes = br#"{"format":"mawgram-preset-v1","settings":{"exd_paste_guard":false}}"#;
+        std::fs::write(&source, bytes).unwrap();
+        let published = oblique_migration::preview_preset(&source)
+            .unwrap()
+            .review_against(Some(&accepted))
+            .unwrap()
+            .commit(&dest, &AtomicBool::new(false))
+            .unwrap();
+        let mut resumed = unlock();
+        assert_eq!(resumed.app.wizard.current.as_ref(), Some(&published));
+        assert_eq!(serde_json::to_vec(&resumed.app.settings).unwrap(), previous);
+        resumed.click("Проверить перенос");
+        resumed.click("Откатить перенос");
+        resumed.click("Подтвердить откат");
+        assert_eq!(resumed.app.wizard.current.as_ref(), Some(&accepted));
+        assert_eq!(serde_json::to_vec(&resumed.app.settings).unwrap(), previous);
+        resumed.click("Откатить перенос");
+        resumed.click("Подтвердить откат");
+        assert!(oblique_migration::reopen(&dest).unwrap().is_none());
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        assert!(resumed.app.save());
+        resumed.app.local.take().unwrap().finish();
+        let (local, restored) = Local::unlock(
+            &root,
+            Zeroizing::new(pass.into()),
+            false,
+            Settings::default(),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&restored).unwrap(),
+            serde_json::to_vec(&initial).unwrap()
+        );
+        for (record, bytes) in records {
+            assert_eq!(local.store.read(record).unwrap().unwrap().as_slice(), bytes);
+        }
+        local.finish();
+    }
+
+    #[test]
+    fn interrupted_undo_cannot_silently_leave_send_warnings_disabled() {
+        use std::sync::atomic::AtomicBool;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::lab_dir(&temp).unwrap();
+        let root = base.join("profile");
+        oblique_store::private_directory(&root).unwrap();
+        let source = base.join("sample.mawpreset");
+        let bytes = br#"{"format":"mawgram-preset-v1","settings":{"exd_paste_guard":false}}"#;
+        std::fs::write(&source, bytes).unwrap();
+        let dest = root.join("import");
+        let plan = oblique_migration::preview_preset(&source)
+            .unwrap()
+            .review_against(None)
+            .unwrap();
+        let current = plan.commit(&dest, &AtomicBool::new(false)).unwrap();
+        let mut initial = Settings::default();
+        assert!(initial.paste_guard);
+        let original = serde_json::to_vec(&initial).unwrap();
+        assert!(initial.apply_change(None, Some(&current), false, plan.sparse_overrides(), true));
+        assert!(!initial.paste_guard);
+        assert_eq!(initial.import_undo.len(), 1);
+        let pass = "disposable test material";
+        let (local, _) = Local::unlock(
+            &root,
+            Zeroizing::new(pass.into()),
+            true,
+            initial,
+            Default::default(),
+        )
+        .unwrap();
+        local.finish();
+
+        // Stop after publishing the undo but before persisting it to the vault.
+        assert!(
+            oblique_migration::rollback_if(&dest, &current, &AtomicBool::new(false))
+                .unwrap()
+                .is_none()
+        );
+        let mut resumed = Lab::new(root.clone(), false);
+        resumed.app.startup.lab = false;
+        resumed.app.entry.push_str(pass);
+        resumed.click("Разблокировать");
+        let start = Instant::now();
+        while resumed.app.job.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(20));
+            resumed.app.poll(&resumed.ctx);
+        }
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        assert_eq!(resumed.app.page, Page::Login);
+        assert!(resumed.app.client.is_none() && resumed.app.model.commands.is_empty());
+        assert!(resumed.app.wizard.current.is_none());
+        assert!(!resumed.app.settings.paste_guard);
+        resumed.click("Проверить перенос");
+        assert_eq!(resumed.app.page, Page::Wizard);
+        resumed.click("Завершить прерванный откат");
+        assert!(resumed.app.settings.paste_guard);
+        assert!(resumed.app.settings.import_undo.is_empty());
+        assert!(oblique_migration::reopen(&dest).unwrap().is_none());
+        assert!(resumed.app.client.is_none() && resumed.app.model.commands.is_empty());
+        // Finish must persist the restored choices without another UI edit.
+        resumed.app.local.take().unwrap().finish();
+        let (local, restored) = Local::unlock(
+            &root,
+            Zeroizing::new(pass.into()),
+            false,
+            Settings::default(),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), original);
+        local.finish();
+    }
+
+    #[test]
     fn new_vault_from_reviewed_preferences_prepares_only_empty_slots() {
         use oblique_store::Record;
         use std::sync::atomic::AtomicBool;
@@ -1685,7 +2087,7 @@ mod tests {
             local.finish();
         };
         let mut lab = new_app();
-        lab.click("Перенести из MawGram");
+        lab.click("Открыть отчёт о переносе");
         lab.click("Продолжить");
         lab.click("Семь");
         lab.click("Последний");
@@ -1696,7 +2098,7 @@ mod tests {
         assert!(!root.join("profile.redb").exists());
         lab.click("Назад");
         assert_eq!(lab.app.page, Page::Welcome);
-        lab.click("Перенести из MawGram");
+        lab.click("Открыть отчёт о переносе");
         lab.click("Продолжить");
         lab.click("Семь");
         lab.click("Последний");
@@ -1883,7 +2285,7 @@ mod tests {
             assert!(lab.app.client.is_none() && lab.app.local.is_none());
             match phase.as_str() {
                 "committed" => {
-                    lab.click("Перенести из MawGram");
+                    lab.click("Открыть отчёт о переносе");
                     lab.click("Продолжить");
                     assert_eq!(lab.app.settings.slots, [1, 4, 2, 7, 6, 5, 3]);
                     assert_eq!(lab.app.settings.active, 7);
@@ -1937,7 +2339,7 @@ mod tests {
         assert_eq!(std::fs::read(&source).unwrap(), original);
         let mut lab = Lab::new(root.clone(), false);
         assert_eq!(lab.app.wizard.current.as_ref().unwrap().active(), Some(6));
-        lab.click("Перенести из MawGram");
+        lab.click("Открыть отчёт о переносе");
         lab.click("Продолжить");
         assert_eq!(lab.app.settings.active, 7);
         assert_eq!(lab.app.model.drafts.get(&601).unwrap(), "Synthetic draft 6");

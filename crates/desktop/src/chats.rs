@@ -234,7 +234,8 @@ fn rail(ui: &mut Ui, m: &mut Model, p: Palette, s: &mut Settings) -> Option<Rout
         }
         ui.label(
             RichText::new(format!("№{slot}"))
-                .small()
+                .size(if slot < 100 { 15.0 } else { 13.0 })
+                .strong()
                 .background_color(p.secondary),
         );
         ui.add_space(5.);
@@ -1194,7 +1195,12 @@ pub fn render(
                     ui.horizontal(|ui| {
                         for d in m.dialogs.iter().filter(|d| !d.archived).take(10) {
                             let title = if s.theme.quick_names {
-                                d.title.chars().take(18).collect::<String>()
+                                let short = text_prefix(&d.title, 36);
+                                if short.len() < d.title.len() {
+                                    format!("{short}…")
+                                } else {
+                                    short.to_owned()
+                                }
                             } else {
                                 d.title
                                     .split_whitespace()
@@ -1202,13 +1208,15 @@ pub fn render(
                                     .take(2)
                                     .collect()
                             };
-                            let response = ui.add(Button::new(title).corner_radius(15).fill(
-                                if Some(d.peer) == m.primary {
-                                    p.selected
-                                } else {
-                                    p.panel
-                                },
-                            ));
+                            let response = ui
+                                .add(Button::new(title).corner_radius(15).fill(
+                                    if Some(d.peer) == m.primary {
+                                        p.selected
+                                    } else {
+                                        p.panel
+                                    },
+                                ))
+                                .on_hover_text(&d.title);
                             if response.clicked() {
                                 pick = Some((
                                     d.peer,

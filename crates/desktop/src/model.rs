@@ -898,6 +898,13 @@ pub mod fixture {
             .collect();
         model.ingest(model.scope, Event::History { peer, messages });
         if let Some(t) = model.timelines.get_mut(&peer) {
+            if let Some(last) = t.rows.back()
+                && let Some(&index) = model.indices.get(&peer)
+            {
+                let dialog = &mut model.dialogs[index];
+                dialog.preview.clone_from(&last.text);
+                dialog.top_message = last.id;
+            }
             t.end = true;
         }
     }

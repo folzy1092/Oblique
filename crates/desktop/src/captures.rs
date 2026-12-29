@@ -39,7 +39,7 @@ const WIZARD: &[(&str, Page, Next)] = &[
     ),
     ("report", Page::Wizard, Click("Продолжить")),
     ("imported", Page::Chats, Reopen),
-    ("reopened", Page::Welcome, Click(OPEN)),
+    ("reopened", Page::Welcome, Click("Открыть отчёт о переносе")),
     ("saved-report", Page::Wizard, Click("Откатить перенос")),
     ("rollback", Page::Wizard, Click("Подтвердить откат")),
     ("rolled-back", Page::Wizard, Click("Назад")),
@@ -345,7 +345,7 @@ impl Runner {
                         .map(|a| a.0)
                         != Some(tg::MessageId(6010))
                     || !matches!(app.model.drafts.get(&601), Some(s) if s == "Synthetic draft 6")))
-            || (name == "fresh"
+            || (matches!(name, "rolled-back" | "fresh-choice" | "fresh")
                 && (app.settings.slots != [1]
                     || app.settings.active != 1
                     || !app.model.drafts.is_empty()))

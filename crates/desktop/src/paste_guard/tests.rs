@@ -278,7 +278,7 @@ fn import_presets_undo_and_older_preferences_preserve_the_reviewed_choice() {
     old.as_object_mut().unwrap().remove("paste_guard");
     let mut settings: Settings = serde_json::from_value(old).unwrap();
     assert!(settings.paste_guard);
-    settings.apply_change(None, Some(&current), false, Some(&patch));
+    settings.apply_change(None, Some(&current), false, Some(&patch), true);
     assert!(!settings.paste_guard);
     settings.overlay(&oblique_migration::Preferences::default());
     assert!(!settings.paste_guard);
@@ -286,9 +286,9 @@ fn import_presets_undo_and_older_preferences_preserve_the_reviewed_choice() {
         serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
     assert!(!restored.paste_guard);
     let previous = rollback(&dest).unwrap();
-    restored.apply_change(Some(&current), previous.as_ref(), true, None);
+    restored.apply_change(Some(&current), previous.as_ref(), true, None, true);
     assert!(restored.paste_guard);
-    restored.apply_change(None, Some(&current), false, None);
+    restored.apply_change(None, Some(&current), false, None, true);
     assert!(!restored.paste_guard);
 }
 

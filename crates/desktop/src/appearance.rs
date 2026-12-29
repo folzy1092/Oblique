@@ -22,42 +22,63 @@ pub struct Checkpoint {
 }
 
 impl Settings {
+    pub fn applied_selection(&self) -> Option<[u8; 32]> {
+        self.import_undo.last().map(|step| step.after)
+    }
+
+    pub fn can_finish_undo(&self, selected: Option<[u8; 32]>) -> bool {
+        self.import_undo
+            .last()
+            .is_some_and(|step| step.before == selected && Some(step.after) != selected)
+    }
+
+    pub fn finish_undo(&mut self, selected: Option<[u8; 32]>) -> bool {
+        if self.can_finish_undo(selected)
+            && let Some(step) = self.import_undo.pop()
+        {
+            self.theme = step.theme;
+            self.wallpaper = step.wallpaper;
+            self.quick = step.quick;
+            self.paste_guard = step.paste_guard;
+            return true;
+        }
+        false
+    }
+
+    /// An existing encrypted vault is authoritative. An interruption can leave
+    /// its last applied selection behind the separately published journal.
+    /// Never synthesize a previous appearance from defaults for such a vault.
     pub fn apply_change(
         &mut self,
         previous: Option<&Profile>,
         current: Option<&Profile>,
         undo: bool,
         sparse: Option<&Preferences>,
-    ) {
-        if previous == current {
-            return;
-        }
+        unlocked: bool,
+    ) -> bool {
         let id = |p: &Profile| p.selection_digest().ok();
-        let before = previous.and_then(id);
+        let mut before = previous.and_then(id);
         let after = current.and_then(id);
-        if undo {
-            if self
-                .import_undo
-                .last()
-                .is_some_and(|step| Some(step.after) == before && step.before == after)
-                && let Some(step) = self.import_undo.pop()
-            {
-                self.theme = step.theme;
-                self.wallpaper = step.wallpaper;
-                self.quick = step.quick;
-                self.paste_guard = step.paste_guard;
-                return;
+        if previous == current {
+            if !unlocked || undo || self.applied_selection() == after {
+                return true;
             }
-            // Old clients did not record the native appearance before import.
+            // Explicit retry after a missed publication. Remember the real
+            // baseline once, even though the journal doesn't need a new entry.
+            before = self.applied_selection();
+        }
+        if undo {
+            if self.applied_selection() == before && self.finish_undo(after) {
+                return true;
+            }
+            if unlocked {
+                return false;
+            }
+            // Before vault creation the journal is the sole source of truth.
             self.import_undo.clear();
         } else if let Some(after) = after {
-            if self
-                .import_undo
-                .last()
-                .is_some_and(|step| Some(step.after) != before)
-            {
-                self.import_undo.clear();
-            }
+            // An unapplied publication can sit between two matching changes.
+            // Preserve the older encrypted checkpoints until their own undo.
             if self.import_undo.len() == 1024 {
                 self.import_undo.remove(0);
             }
@@ -70,7 +91,19 @@ impl Settings {
                 paste_guard: self.paste_guard,
             });
         }
-        if let Some(patch) = sparse {
+        self.preview_change(current, sparse, unlocked);
+        true
+    }
+
+    pub fn preview_change(
+        &mut self,
+        current: Option<&Profile>,
+        sparse: Option<&Preferences>,
+        unlocked: bool,
+    ) {
+        // Sparse changes can depend on each other. Before first unlock replay
+        // the merged set, which is exactly what survives a process restart.
+        if unlocked && let Some(patch) = sparse {
             self.overlay(patch);
         } else {
             self.restore_import(current);
@@ -177,6 +210,86 @@ mod tests {
     use std::{fs, sync::atomic::AtomicBool};
 
     #[test]
+    fn new_import_after_a_missed_publication_keeps_the_older_undo_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&temp).unwrap();
+        let dest = root.join("selection");
+        let input = root.join("sample.mawpreset");
+        let commit = |previous: Option<&Profile>, flags: &str| {
+            fs::write(
+                &input,
+                format!(r#"{{"format":"mawgram-preset-v1","settings":{flags}}}"#),
+            )
+            .unwrap();
+            let plan = preview_preset(&input)
+                .unwrap()
+                .review_against(previous)
+                .unwrap();
+            let profile = plan.commit(&dest, &AtomicBool::new(false)).unwrap();
+            (profile, plan.sparse_overrides().cloned())
+        };
+        let mut settings = Settings::default();
+        settings.theme.night = Some(true);
+        let original = serde_json::to_vec(&settings).unwrap();
+        let (first, patch) = commit(None, r#"{"exd_paste_guard":false}"#);
+        assert!(settings.apply_change(None, Some(&first), false, patch.as_ref(), true));
+        assert!(!settings.paste_guard);
+        let (missed, _) = commit(Some(&first), r#"{"maw_avatar_shape":2}"#);
+        // A different preset is approved before the interrupted import is resolved.
+        let (third, patch) = commit(Some(&missed), r#"{"maw_glass_radius":19}"#);
+        assert!(settings.apply_change(Some(&missed), Some(&third), false, patch.as_ref(), true));
+        for current in [&third, &missed, &first] {
+            let previous = rollback(&dest).unwrap();
+            settings.apply_change(Some(current), previous.as_ref(), true, None, true);
+        }
+        assert!(reopen(&dest).unwrap().is_none());
+        assert!(
+            settings.paste_guard,
+            "earlier native send warnings were lost"
+        );
+        assert_eq!(serde_json::to_vec(&settings).unwrap(), original);
+    }
+
+    #[test]
+    fn first_run_replays_dependent_sparse_flags_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&temp).unwrap();
+        let dest = root.join("selection");
+        let input = root.join("sample.mawpreset");
+        let mut in_memory = Settings::default();
+        let mut previous = None;
+        for flags in [
+            r#"{"md3":false,"maw_glass":true,"maw_opt_static_md3e":true}"#,
+            r#"{"maw_glass":false,"maw_opt_static_md3e":false}"#,
+        ] {
+            fs::write(
+                &input,
+                format!(r#"{{"format":"mawgram-preset-v1","settings":{flags}}}"#),
+            )
+            .unwrap();
+            let plan = preview_preset(&input)
+                .unwrap()
+                .review_against(previous.as_ref())
+                .unwrap();
+            let current = plan.commit(&dest, &AtomicBool::new(false)).unwrap();
+            in_memory.apply_change(
+                previous.as_ref(),
+                Some(&current),
+                false,
+                plan.sparse_overrides(),
+                false,
+            );
+            previous = Some(current);
+        }
+        let mut after_restart = Settings::default();
+        after_restart.restore_import(reopen(&dest).unwrap().as_ref());
+        assert_eq!(
+            (in_memory.theme.mode, in_memory.theme.motion),
+            (after_restart.theme.mode, after_restart.theme.motion),
+        );
+    }
+
+    #[test]
     fn restore_native_choices_across_sparse_preset_restart_retry_and_undo() {
         let temp = tempfile::tempdir().unwrap();
         let root = crate::lab_dir(&temp).unwrap();
@@ -200,7 +313,13 @@ mod tests {
             .unwrap();
         let sparse = plan.sparse_overrides().cloned().unwrap();
         let current = plan.commit(&dest, &AtomicBool::new(false)).unwrap();
-        settings.apply_change(None, Some(&current), false, Some(&sparse));
+        let mut retry = settings.clone();
+        assert!(retry.apply_change(Some(&current), Some(&current), false, Some(&sparse), true));
+        assert_eq!(retry.theme.accent, [191, 115, 52]);
+        assert_eq!(retry.import_undo.len(), 1);
+        assert!(retry.apply_change(Some(&current), None, true, None, true));
+        assert_eq!(serde_json::to_vec(&retry).unwrap(), original);
+        settings.apply_change(None, Some(&current), false, Some(&sparse), true);
         assert_eq!(settings.theme.accent, [191, 115, 52]);
         assert_eq!(settings.theme.mode, Mode::Classic);
         assert_eq!(settings.theme.shape, 6);
@@ -212,11 +331,11 @@ mod tests {
         let mut restored: Settings =
             serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         let selected = reopen(&dest).unwrap().unwrap();
-        restored.apply_change(Some(&current), Some(&selected), false, Some(&sparse));
+        restored.apply_change(Some(&current), Some(&selected), false, Some(&sparse), true);
         assert_eq!(restored.theme.shape, 7);
         assert_eq!(restored.import_undo.len(), 1);
         let previous = rollback(&dest).unwrap();
-        restored.apply_change(Some(&selected), previous.as_ref(), true, None);
+        restored.apply_change(Some(&selected), previous.as_ref(), true, None, true);
         assert_eq!(serde_json::to_vec(&restored).unwrap(), original);
     }
 }

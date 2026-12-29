@@ -23,6 +23,8 @@ enum Step {
 pub struct Wizard {
     plan: Option<Plan>,
     pub current: Option<Profile>,
+    selected: Option<[u8; 32]>,
+    valid_selection: bool,
     rx: Option<Receiver<Response>>,
     cancel: Arc<AtomicBool>,
     status: Option<String>,
@@ -31,6 +33,7 @@ pub struct Wizard {
 }
 
 pub enum Action {
+    FinishUndo(Option<[u8; 32]>),
     Return {
         proceed: bool,
     },
@@ -82,7 +85,41 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
     }
 }
 
+// A stale first-run window must not change the settings selected for a
+// profile that another instance just created. Never follow the vault path.
+fn check_first_run(destination: &std::path::Path, first: bool) -> Result<(), mig::Error> {
+    if !first {
+        return Ok(());
+    }
+    let root = destination.parent().ok_or(mig::Error::UnsafePath)?;
+    match root.join("profile.redb").symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(mig::Error::ProfileConflict),
+    }
+}
+
 impl Wizard {
+    pub fn select(&mut self, profile: Option<Profile>) -> Option<Profile> {
+        self.selected = profile.as_ref().and_then(|p| p.selection_digest().ok());
+        self.valid_selection = profile.is_none() || self.selected.is_some();
+        std::mem::replace(&mut self.current, profile)
+    }
+    pub fn mismatch(&self, active: &crate::profile::Settings) -> bool {
+        !self.valid_selection || active.applied_selection() != self.selected
+    }
+    pub fn report_only_notice(&mut self) {
+        self.status = Some("Отчёт о переносе откачен. Текущие настройки сохранены, так как для этого переноса нет подходящей резервной копии.".into());
+    }
+    #[cfg(all(test, feature = "lab"))]
+    pub(crate) fn stage_test_preset(&mut self, source: &std::path::Path) {
+        self.plan = Some(
+            mig::preview_preset(source)
+                .unwrap()
+                .review_against(self.current.as_ref())
+                .unwrap(),
+        );
+    }
+
     pub fn busy(&self) -> bool {
         self.rx.is_some()
     }
@@ -145,7 +182,7 @@ impl Wizard {
                     }
                     .into(),
                 );
-                let previous = std::mem::replace(&mut self.current, profile).map(Box::new);
+                let previous = self.select(profile).map(Box::new);
                 let undo = self.confirm_undo;
                 self.plan = None;
                 self.confirm_undo = false;
@@ -243,6 +280,7 @@ impl Wizard {
         destination: PathBuf,
         lab: bool,
         active: &crate::profile::Settings,
+        first: bool,
     ) -> Option<Action> {
         let ctx = ui.ctx().clone();
         ui.heading("Перенести из MawGram");
@@ -266,6 +304,30 @@ impl Wizard {
             }
             return None;
         }
+        let unlocked = !lab && !first;
+        let mismatch = unlocked && self.mismatch(active);
+        if mismatch {
+            ui.colored_label(
+                p.danger,
+                "Отчёт о переносе расходится с сохранёнными настройками.",
+            );
+            if self.valid_selection
+                && active.can_finish_undo(self.selected)
+                && self.plan.is_none()
+                && !self.confirm_undo
+            {
+                ui.label("Можно восстановить оформление и проверку перед отправкой по резервной копии в этом профиле.");
+                if p.action(ui, "Завершить прерванный откат", true).clicked()
+                {
+                    self.status = None;
+                    return Some(Action::FinishUndo(self.selected));
+                }
+            } else if self.valid_selection {
+                ui.label("Проверьте и повторите импорт, чтобы применить его.");
+            } else {
+                ui.label("Не удалось прочитать журнал. Текущие настройки профиля сохранены.");
+            }
+        }
         if let Some(plan) = &self.plan {
             let mut preview = crate::profile::Settings {
                 theme: active.theme,
@@ -275,12 +337,8 @@ impl Wizard {
                 ..Default::default()
             };
             // Preview never needs an undo checkpoint or a digest of all presets.
-            if self.current.as_ref() != Some(plan.profile()) {
-                if let Some(patch) = plan.sparse_overrides() {
-                    preview.overlay(patch);
-                } else {
-                    preview.restore_import(Some(plan.profile()));
-                }
+            if mismatch || self.current.as_ref() != Some(plan.profile()) {
+                preview.preview_change(Some(plan.profile()), plan.sparse_overrides(), unlocked);
             }
             Self::summary(ui, plan.summary(), preview.theme.mode, p);
             ui.label("Профиль сохранит проверенные значения. Клиент применит часть настроек оформления и защиты сообщений.");
@@ -339,8 +397,10 @@ impl Wizard {
                 let plan = self.plan.take()?;
                 self.run(&ctx, move |cancel| {
                     let patch = plan.sparse_overrides().cloned();
-                    plan.commit(&destination, &cancel)
-                        .map(|v| Step::Finished(Some(v), patch))
+                    plan.commit_when(&destination, &cancel, || {
+                        check_first_run(&destination, first)
+                    })
+                    .map(|v| Step::Finished(Some(v), patch))
                 });
             } else if p.action(ui, "Отменить", false).clicked() {
                 self.plan = None;
@@ -381,12 +441,20 @@ impl Wizard {
                 });
             }
             if self.confirm_undo {
-                ui.label("Вернуть предыдущий набор настроек Oblique? Подключённые сеансы останутся на месте.");
+                if mismatch {
+                    ui.label(
+                        "Отменить эту запись в отчёте? Настройки и сеансы останутся без изменений.",
+                    );
+                } else {
+                    ui.label("Вернуть предыдущий набор настроек Oblique? Подключённые сеансы останутся на месте.");
+                }
                 if p.action(ui, "Подтвердить откат", true).clicked() {
                     let expected = profile.clone();
                     self.run(&ctx, move |cancel| {
-                        mig::rollback_if(&destination, &expected, &cancel)
-                            .map(|v| Step::Finished(v, None))
+                        mig::rollback_when(&destination, &expected, &cancel, || {
+                            check_first_run(&destination, first)
+                        })
+                        .map(|v| Step::Finished(v, None))
                     });
                 } else if p.action(ui, "Оставить как есть", false).clicked() {
                     self.confirm_undo = false;
@@ -420,6 +488,7 @@ impl Wizard {
         ui.add_space(6.);
         #[cfg(feature = "lab")]
         if lab
+            && self.current.is_none()
             && p.action(ui, "Тестовый профиль • 7 аккаунтов", true)
                 .clicked()
         {

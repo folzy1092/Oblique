@@ -138,9 +138,9 @@ fn scoped_and_peerless_deletes_preserve_channels_and_title_matches() {
     m.dialogs[i].peer = channel;
     m.indices.insert(channel, i);
     for peer in [two, channel] {
-        m.dialogs[m.indices[&peer]].preview = "Студия".into();
         m.open(peer);
         fixture::populate(&mut m, peer, 100);
+        m.dialogs[m.indices[&peer]].preview = "Студия".into();
     }
     for (&peer, t) in &mut m.timelines {
         t.results = t.rows.iter().rev().take(3).cloned().collect();
