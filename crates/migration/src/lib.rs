@@ -79,6 +79,10 @@ fn is_zero(n: &usize) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     summary: Summary,
+    // Old journals materialized a complete MawGram defaults layer. A chain
+    // consisting only of overlays must use the original Oblique defaults.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    native_base: bool,
     preferences: Preferences,
     presets: Vec<Preferences>,
     #[cfg(feature = "fixtures")]
@@ -97,6 +101,12 @@ impl Profile {
         let mut digest = Sha256::new();
         serde_json::to_writer(&mut digest, self).map_err(|_| Error::Malformed)?;
         Ok(digest.finalize().into())
+    }
+
+    /// Whether to replay the explicit set over Oblique defaults when no
+    /// encrypted local preferences exist yet.
+    pub fn uses_native_defaults(&self) -> bool {
+        self.native_base
     }
 
     pub fn summary(&self) -> &Summary {
@@ -250,6 +260,7 @@ impl Plan {
             }
             let profile = &mut self.profile;
             if self.source.applies_explicit_only() || profile.preferences.len() == 0 {
+                profile.native_base = previous.native_base;
                 let incoming = profile.preferences.len();
                 profile.preferences.retain_missing(&previous.preferences);
                 profile.summary.retained += profile.preferences.len() - incoming;

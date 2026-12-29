@@ -656,6 +656,8 @@ fn reviewed_preset_keeps_omitted_settings_and_saved_sets_across_restarts() {
         .unwrap();
     assert_eq!(plan.summary().accepted, 1);
     assert_eq!(plan.summary().retained, 3);
+    assert!(!initial.uses_native_defaults());
+    assert!(!plan.profile().uses_native_defaults());
     assert_eq!(plan.summary().presets, 1);
     assert_eq!(plan.profile().integer("maw_glass_radius"), Some(18));
     assert!(
@@ -754,4 +756,41 @@ fn journal_hard_links_never_authorize_a_read_or_rollback() {
         assert!(plan.commit(&dst, &GO).is_err());
         assert_eq!(files(&dst), before);
     }
+}
+
+#[test]
+fn overlay_chain_retains_explicit_keys_without_adding_legacy_defaults_to_a_new_vault() {
+    let lab = Lab::new();
+    let dst = lab.path("reviewed");
+    let first = preview_preset(&lab.preset(json!({"maw_glass_radius":12})))
+        .unwrap()
+        .review_against(None)
+        .unwrap()
+        .commit(&dst, &GO)
+        .unwrap();
+    assert!(first.uses_native_defaults());
+    let second = preview_preset(&lab.preset(json!({"maw_accent_color":"#A9B012"})))
+        .unwrap()
+        .review_against(Some(&first))
+        .unwrap()
+        .commit(&dst, &GO)
+        .unwrap();
+    let reopened = reopen(&dst).unwrap().unwrap();
+    assert_eq!(reopened, second);
+    assert!(reopened.uses_native_defaults());
+    assert!(reopened.preferences().contains_explicit("maw_glass_radius"));
+    assert!(!reopened.preferences().contains_explicit("maw_glass"));
+    let source = lab.legacy(r#"{"maw_avatar_shape":2}"#);
+    let full = preview_mawgram(&source, MawGramVersion::V0_7_0)
+        .unwrap()
+        .review_against(Some(&second))
+        .unwrap()
+        .commit(&dst, &GO)
+        .unwrap();
+    assert!(!full.uses_native_defaults());
+    let back = oblique_migration::rollback_if(&dst, &full, &GO)
+        .unwrap()
+        .unwrap();
+    assert_eq!(back, second);
+    assert!(reopen(&dst).unwrap().unwrap().uses_native_defaults());
 }

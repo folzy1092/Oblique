@@ -173,3 +173,19 @@ legacy cache compatibility, archive encryption, concurrent-writer or
 power-loss safety, lazy migration, network retries, GUI restart, sign-in
 or real message delivery. No production reader gained access to history,
 drafts, media, session data or any profile paths.
+
+### First run with an empty vault
+
+Before confirming, expand the comparison to inspect the effective appearance
+and the compatible keys that differ from the previous set or from the MawGram
+0.7.0 defaults. The journal records which defaults apply to a chain of sparse
+presets. This preserves the native background and other unspecified choices
+when the app exits after approval but before the first vault is created.
+Existing encrypted preferences remain authoritative after unlocking.
+
+After a settings import, Continue opens the local vault form on first run.
+The user may choose 1–100 new empty slots and a starting slot. Seven is an
+explicit convenience choice. This cannot discover or connect MawGram identities.
+The selection stays in memory until the user creates the new vault, with no
+Telegram request. Back discards the selection and returns to the report.
+Undo affects the preferences. It cannot remove or transfer a Telegram login.

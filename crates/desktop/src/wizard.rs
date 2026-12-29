@@ -31,7 +31,9 @@ pub struct Wizard {
 }
 
 pub enum Action {
-    Return,
+    Return {
+        proceed: bool,
+    },
     Changed {
         previous: Option<Box<Profile>>,
         undo: bool,
@@ -239,6 +241,7 @@ impl Wizard {
         p: Palette,
         destination: PathBuf,
         lab: bool,
+        active: &crate::profile::Settings,
     ) -> Option<Action> {
         let ctx = ui.ctx().clone();
         ui.heading("Перенести из MawGram");
@@ -263,22 +266,59 @@ impl Wizard {
             return None;
         }
         if let Some(plan) = &self.plan {
-            Self::summary(ui, plan.summary(), imported(plan.profile()).mode, p);
+            let mut preview = crate::profile::Settings {
+                theme: active.theme,
+                wallpaper: active.wallpaper,
+                quick: active.quick,
+                ..Default::default()
+            };
+            preview.apply_change(
+                self.current.as_ref(),
+                Some(plan.profile()),
+                false,
+                plan.sparse_overrides(),
+            );
+            Self::summary(ui, plan.summary(), preview.theme.mode, p);
             ui.label("Профиль сохранит проверенные значения. В этой версии применяется часть настроек оформления.");
-            if let Some(current) = &self.current {
-                let differences = current
-                    .preferences()
-                    .differences(plan.profile().preferences())
-                    .collect::<Vec<_>>();
-                ui.collapsing(
-                    format!("Изменения в основном наборе ({})", differences.len()),
-                    |ui| {
-                        for key in differences {
-                            ui.monospace(key);
-                        }
-                    },
-                );
-            }
+            let base = mig::Preferences::default();
+            let prior = self
+                .current
+                .as_ref()
+                .map(Profile::preferences)
+                .unwrap_or(&base);
+            ui.collapsing("Сравнить перед переносом", |ui| {
+                let rgb = |c: [u8; 3]| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+                ui.label(format!(
+                    "Стиль  {} → {}",
+                    active.theme.mode.name(),
+                    preview.theme.mode.name()
+                ));
+                ui.label(format!(
+                    "Акцент  {} → {}",
+                    rgb(active.theme.accent),
+                    rgb(preview.theme.accent)
+                ));
+                ui.label(format!(
+                    "Форма аватара  {} → {}",
+                    active.theme.shape, preview.theme.shape
+                ));
+                if plan.sparse_overrides().is_some() {
+                    ui.label("В основном наборе изменятся только явно заданные параметры.");
+                }
+                if self.current.is_none() {
+                    ui.weak("Ниже указаны отличия файла от стандартных значений MawGram 0.7.0.");
+                } else {
+                    ui.weak("Ниже указаны отличия от предыдущего импортированного набора.");
+                }
+                let mut changed = false;
+                for key in prior.differences(plan.profile().preferences()) {
+                    changed = true;
+                    ui.monospace(key);
+                }
+                if !changed {
+                    ui.label("Отличий в основном наборе нет.");
+                }
+            });
             if p.action(ui, "Перенести настройки", true).clicked() {
                 let plan = self.plan.take()?;
                 self.run(&ctx, move |cancel| {
@@ -292,7 +332,7 @@ impl Wizard {
             return None;
         }
         if let Some(profile) = &self.current {
-            Self::summary(ui, profile.summary(), imported(profile).mode, p);
+            Self::summary(ui, profile.summary(), active.theme.mode, p);
             #[cfg(feature = "lab")]
             if lab && !self.confirm_undo {
                 ui.collapsing("Проверка по аккаунтам", |ui| {
@@ -338,7 +378,7 @@ impl Wizard {
                 return None;
             }
             if p.action(ui, "Продолжить", true).clicked() {
-                return Some(Action::Return);
+                return Some(Action::Return { proceed: true });
             }
             if p.action(ui, "Откатить перенос", false).clicked() {
                 self.confirm_undo = true;
@@ -416,7 +456,7 @@ impl Wizard {
             }
         }
         if ui.button("Назад").clicked() {
-            return Some(Action::Return);
+            return Some(Action::Return { proceed: false });
         }
         None
     }

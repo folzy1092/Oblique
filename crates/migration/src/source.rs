@@ -236,6 +236,7 @@ impl Source {
                 source_bytes: inputs.iter().map(|f| f.data.len() as u64).sum(),
                 required_bytes: 0,
             },
+            native_base: self.applies_explicit_only() || preferences.len() == 0,
             preferences,
             presets: collection,
             #[cfg(feature = "fixtures")]
@@ -250,8 +251,7 @@ impl Source {
         profile.summary.required_bytes = journal::estimate(&profile)?;
         profile.validate()?;
         Ok(Plan {
-            sparse: (self.applies_explicit_only() || profile.preferences.len() == 0)
-                .then(|| profile.preferences.clone()),
+            sparse: profile.native_base.then(|| profile.preferences.clone()),
             source: self,
             selection: crate::Selection::Unspecified,
             snapshot,

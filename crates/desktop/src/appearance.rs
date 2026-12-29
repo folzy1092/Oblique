@@ -69,13 +69,22 @@ impl Settings {
         if let Some(patch) = sparse {
             self.overlay(patch);
         } else {
-            self.theme = current.map(wizard::imported).unwrap_or_default();
-            self.wallpaper = current
-                .map(|p| wizard::wallpaper(p.preferences()))
-                .unwrap_or_default();
-            self.quick = current
-                .and_then(|p| p.bool("maw_quick_bar_enabled"))
-                .unwrap_or(true);
+            self.restore_import(current);
+        }
+    }
+
+    pub fn restore_import(&mut self, current: Option<&Profile>) {
+        self.theme = Theme::default();
+        self.wallpaper = Default::default();
+        self.quick = true;
+        if let Some(profile) = current {
+            if profile.uses_native_defaults() {
+                self.overlay(profile.preferences());
+            } else {
+                self.theme = wizard::imported(profile);
+                self.wallpaper = wizard::wallpaper(profile.preferences());
+                self.quick = profile.bool("maw_quick_bar_enabled").unwrap_or(true);
+            }
         }
     }
 

@@ -104,11 +104,7 @@ impl App {
         let mut settings = Settings::default();
         match oblique_migration::reopen(&startup.root.join("import")) {
             Ok(profile) => {
-                if let Some(p) = &profile {
-                    settings.theme = wizard::imported(p);
-                    settings.wallpaper = wizard::wallpaper(p.preferences());
-                    settings.quick = p.bool("maw_quick_bar_enabled").unwrap_or(false);
-                }
+                settings.restore_import(profile.as_ref());
                 #[cfg(feature = "lab")]
                 if startup.lab
                     && let Some(p) = &profile
@@ -1251,10 +1247,17 @@ impl App {
             }
             Page::Unlock => self.unlock(ui, p),
             Page::Wizard => {
-                if let Some(wizard::Action::Return) =
-                    self.wizard
-                        .render(ui, p, self.startup.root.join("import"), self.startup.lab)
-                {
+                if let Some(wizard::Action::Return { proceed }) = self.wizard.render(
+                    ui,
+                    p,
+                    self.startup.root.join("import"),
+                    self.startup.lab,
+                    &self.settings,
+                ) {
+                    if !proceed {
+                        self.back();
+                        return;
+                    }
                     #[cfg(feature = "lab")]
                     if self.startup.lab && self.wizard.current.is_some() {
                         self.lab_select(self.settings.active);
@@ -1647,6 +1650,11 @@ mod tests {
             assert_eq!(lab.app.settings.slots, [1, 2, 3, 4, 5, 6, 7]);
             assert_eq!(lab.app.settings.active, 7);
             assert_eq!(lab.app.settings.theme.accent, [48, 81, 124]);
+            assert_eq!(lab.app.settings.theme.mode, Mode::Expressive);
+            assert_eq!(
+                lab.app.settings.theme.opacity,
+                Settings::default().theme.opacity
+            );
             assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
             let local = lab.app.local.take().unwrap();
             for slot in 1..=7 {
@@ -1671,6 +1679,9 @@ mod tests {
         assert!(lab.app.setup.is_none());
         assert_eq!(lab.app.settings.slots, [1]);
         assert!(!root.join("profile.redb").exists());
+        lab.click("Назад");
+        assert_eq!(lab.app.page, Page::Welcome);
+        lab.click("Перенести из MawGram");
         lab.click("Продолжить");
         lab.click("Семь");
         lab.click("Последний");
