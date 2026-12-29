@@ -1,0 +1,240 @@
+use super::*;
+use oblique_telegram::{AccountId, Auth, Command, Dialog, Event, Scope};
+
+fn model() -> Model {
+    let mut m = Model::new(Scope {
+        account: AccountId(1),
+        generation: 3,
+    });
+    m.auth = Auth::Authorized;
+    m.drafts_ready = true;
+    let dialogs = (1..=15)
+        .map(|id| Dialog {
+            group: None,
+            peer: PeerId(id),
+            title: format!("Chat {id}"),
+            preview: String::new(),
+            top_message: MessageId(1024),
+            read_inbox_max_id: MessageId(0),
+            unread: 0,
+            archived: false,
+            pinned: false,
+        })
+        .collect();
+    m.ingest(
+        m.scope,
+        Event::Dialogs {
+            archived: false,
+            dialogs,
+            more: false,
+        },
+    );
+    m
+}
+
+fn row(peer: PeerId, id: i32, bytes: usize) -> Message {
+    let mut text = String::with_capacity(bytes);
+    text.push_str("Я🌕");
+    Message {
+        peer,
+        id: MessageId(id),
+        text,
+        outgoing: false,
+        edited: false,
+        date: id,
+        document: None,
+    }
+}
+
+fn load(m: &mut Model, peer: PeerId, count: i32, bytes: usize) {
+    m.open(peer);
+    m.commands.clear();
+    let messages = (1..=count).map(|id| row(peer, id, bytes)).collect();
+    m.ingest(m.scope, Event::History { peer, messages });
+}
+
+fn check_bytes(t: &Timeline) {
+    assert_eq!(
+        t.text_bytes,
+        t.rows.iter().map(|m| m.text.capacity()).sum::<usize>()
+    );
+}
+
+#[test]
+fn closing_a_large_chat_keeps_its_anchor_markers_search_and_original_paging_order() {
+    let peer = PeerId(1);
+    let mut m = model();
+    load(&mut m, peer, 1024, 16 * 1024);
+    let t = m.timelines.get_mut(&peer).unwrap();
+    t.anchor = Some((MessageId(950), 8.5));
+    t.end = true;
+    t.query = "Я".into();
+    t.results.push(row(peer, 980, 10));
+    t.heights.prepare(450., t.rows.len());
+    t.heights.measure(10, 107.);
+    m.drafts.insert(peer.0, "draft".into());
+    m.replies.insert(peer, MessageId(21));
+    m.capture_view();
+    assert!(m.timelines[&peer].history_bytes() > INACTIVE_BYTES);
+
+    // Closing the only pane can otherwise leave the entire cache idle.
+    m.primary = None;
+    m.capture_view();
+    let t = &m.timelines[&peer];
+    check_bytes(t);
+    assert!(t.history_bytes() < INACTIVE_BYTES / 8);
+    assert_eq!(t.anchor, Some((MessageId(950), 8.5)));
+    assert_eq!(t.heights.top(2), 0.);
+    assert!(t.restore && !t.end);
+    assert!(t.rows.iter().map(|r| r.id.0).eq(949..=1024));
+    assert_eq!(t.query, "Я");
+    assert_eq!(t.results[0].id, MessageId(980));
+    assert_eq!(m.composer(peer), "draft");
+    assert_eq!(m.replies[&peer], MessageId(21));
+    let mut edit = row(peer, 93, 20);
+    edit.edited = true;
+    m.ingest(m.scope, Event::Message(edit.clone()));
+    m.open(peer);
+    assert!(m.commands.is_empty());
+    assert_eq!(m.timelines[&peer].rows[0].id, MessageId(949));
+    let mut messages: Vec<_> = (1..=948).map(|id| row(peer, id, 16)).collect();
+    messages[92] = edit;
+    m.ingest(m.scope, Event::History { peer, messages });
+    let t = &m.timelines[&peer];
+    check_bytes(t);
+    assert!(t.rows.iter().map(|r| r.id.0).eq(1..=1024));
+    assert!(t.rows[92].edited);
+}
+
+#[test]
+fn prefix_retains_jump_targets_and_does_not_fill_gaps_with_search_hits() {
+    let peer = PeerId(1);
+    let mut t = Timeline::default();
+    t.page(peer, (100..=500).map(|id| row(peer, id, 20)).collect());
+    t.anchor = Some((MessageId(475), 0.));
+    t.results = [20, 312, 227].map(|id| row(peer, id, 20)).into();
+    t.trim_prefix(None);
+    assert!(t.rows.iter().map(|r| r.id.0).eq(226..=500));
+    assert_eq!(t.results.len(), 3);
+    check_bytes(&t);
+}
+
+#[test]
+fn pending_reads_sends_and_both_panes_survive_pressure() {
+    let mut m = model();
+    let [a, b, c] = [1, 2, 3].map(PeerId);
+    load(&mut m, a, 500, 20);
+    let d = &mut m.dialogs[m.indices[&a]];
+    d.unread = 500;
+    d.top_message = MessageId(500);
+    m.request_read(a, MessageId(200), false);
+    m.drafts.insert(a.0, "draft".into());
+    m.request_send(a);
+    load(&mut m, b, 200, 32);
+    m.split_pick = true;
+    load(&mut m, c, 250, 32);
+    m.trim_histories(0);
+    assert_eq!(m.timelines[&a].rows.len(), 500);
+    m.ingest(
+        m.scope,
+        Event::Read {
+            peer: a,
+            request: 1,
+            through: MessageId(200),
+        },
+    );
+    assert_eq!(m.dialog(a).unwrap().unread, 300);
+    m.trim_histories(0);
+    assert_eq!(m.timelines[&a].rows.len(), 500);
+    m.ingest(
+        m.scope,
+        Event::Pending {
+            peer: a,
+            request: Some(2),
+            random_id: 77,
+            text: "draft".into(),
+        },
+    );
+    m.trim_histories(0);
+    assert_eq!(m.timelines[&a].rows[0].id, MessageId(200));
+    m.ingest(
+        m.scope,
+        Event::Sent {
+            peer: a,
+            random_id: 77,
+            id: MessageId(501),
+        },
+    );
+    assert_eq!(m.timelines[&a].rows.back().unwrap().text, "draft");
+    assert_eq!(m.timelines[&b].rows.len(), 200);
+    assert_eq!(m.timelines[&c].rows.len(), 250);
+}
+
+#[test]
+fn count_limit_uses_recency_and_protects_outstanding_search_and_history() {
+    let mut m = model();
+    for id in 1..=12 {
+        load(&mut m, PeerId(id), 2, 12);
+    }
+    m.timelines.get_mut(&PeerId(1)).unwrap().finding = true;
+    m.timelines.get_mut(&PeerId(2)).unwrap().loading = true;
+    m.open(PeerId(3));
+    m.open(PeerId(12));
+    let old = PeerId(4);
+    m.drafts.insert(old.0, "keep".into());
+    m.replies.insert(old, MessageId(1));
+    m.open(PeerId(13));
+    assert_eq!(m.timelines.len(), MAX_TIMELINES);
+    assert!(!m.timelines.contains_key(&old));
+    assert!(m.timelines[&PeerId(1)].finding && m.timelines[&PeerId(2)].loading);
+    assert_eq!(m.composer(old), "keep");
+    assert_eq!(m.replies[&old], MessageId(1));
+    m.ingest(
+        m.scope,
+        Event::Deleted {
+            peer: None,
+            ids: vec![MessageId(1)],
+        },
+    );
+    assert!(!m.replies.contains_key(&old));
+    m.commands.clear();
+    m.open(old);
+    assert!(
+        matches!(m.commands.as_slice(), [Command::History { peer, before: None }] if *peer == old)
+    );
+}
+
+#[test]
+fn row_allocation_accounting_survives_overlaps_deletions_and_disconnect() {
+    let mut m = model();
+    let peer = PeerId(1);
+    load(&mut m, peer, 8192, 22);
+    let t = m.timelines.get_mut(&peer).unwrap();
+    t.page(
+        peer,
+        vec![row(peer, 24, 500), row(peer, 21, 128), row(peer, 24, 4)],
+    );
+    t.upsert(row(peer, 4, 512));
+    t.upsert(row(peer, 8194, 1024));
+    t.upsert(row(peer, 8193, 4096));
+    check_bytes(t);
+    let capacity = t.rows.capacity();
+    let ids = (101..=8194).map(MessageId).collect();
+    m.ingest(
+        m.scope,
+        Event::Deleted {
+            peer: Some(peer),
+            ids,
+        },
+    );
+    let t = &m.timelines[&peer];
+    check_bytes(t);
+    assert_eq!(t.rows.len(), 100);
+    assert!(t.rows.capacity() < capacity);
+    m.ingest(m.scope, Event::Auth(Auth::Offline));
+    assert_eq!(m.dialogs.capacity(), 0);
+    assert_eq!(m.filtered.capacity(), 0);
+    assert_eq!(m.indices.capacity(), 0);
+    assert_eq!(m.timelines.capacity(), 0);
+    assert_eq!(m.timeline_order.capacity(), 0);
+}

@@ -1,0 +1,134 @@
+//! Inactive chats share a soft budget for message slots and text buffers.
+//! Only an older prefix can be fetched again with History { before }. Keep
+//! the anchor, the preceding row used for markers, and every newer message.
+use super::{Message, MessageId, Model, PeerId, Timeline};
+use std::ops::Range;
+
+#[cfg(test)]
+mod tests;
+
+const MAX_TIMELINES: usize = 12;
+const INACTIVE_BYTES: usize = 16 * 1024 * 1024;
+const KEEP_ROWS: usize = 50;
+
+impl Timeline {
+    fn history_bytes(&self) -> usize {
+        self.rows.capacity() * size_of::<Message>() + self.text_bytes
+    }
+
+    pub(super) fn drain_rows(&mut self, range: Range<usize>) {
+        for row in self.rows.drain(range) {
+            self.text_bytes -= row.text.capacity();
+        }
+        // A bulk delete can leave an empty multi-megabyte queue. Leave
+        // growth space and avoid reallocating on individual deletions.
+        let len = self.rows.len();
+        if self.rows.capacity() >= 1024 && len <= self.rows.capacity() / 2 {
+            self.rows.shrink_to(len + len / 8);
+        }
+        self.heights.invalidate();
+        self.restore = true;
+    }
+
+    fn trim_prefix(&mut self, unread_after: Option<MessageId>) {
+        let mut count = self.rows.len().saturating_sub(KEEP_ROWS);
+        if let Some((id, _)) = self.anchor {
+            let index = self.rows.partition_point(|m| m.id.0 < id.0);
+            count = count.min(index.saturating_sub(1));
+        }
+        // Jump is available only for results already loaded in the history.
+        // A sparse search hit outside the window must not pin unrelated rows.
+        for hit in &self.results {
+            if let Ok(index) = self.rows.binary_search_by_key(&hit.id.0, |m| m.id.0) {
+                count = count.min(index.saturating_sub(1));
+            }
+        }
+        // Partial read acknowledgements can only subtract incoming rows
+        // still known to the model. Keep the unread boundary intact.
+        if let Some(id) = unread_after {
+            let index = self.rows.partition_point(|m| m.id.0 <= id.0);
+            count = count.min(index.saturating_sub(1));
+        }
+        if count == 0 {
+            return;
+        }
+        self.drain_rows(0..count);
+        self.trimmed = true;
+        self.end = false;
+    }
+
+    pub(super) fn live(&mut self, message: Message) {
+        // An edit outside the cached window must not replace the pagination
+        // cursor. The next explicit history page supplies its current revision.
+        if self.trimmed && self.rows.front().is_some_and(|m| message.id.0 < m.id.0) {
+            return;
+        }
+        self.upsert(message);
+    }
+}
+
+impl Model {
+    fn idle_timeline(&self, peer: PeerId) -> bool {
+        self.primary != Some(peer)
+            && self.secondary != Some(peer)
+            && self
+                .timelines
+                .get(&peer)
+                .is_some_and(|t| !t.loading && !t.finding)
+            && self.reads.get(&peer).is_none_or(|r| r.failed)
+            && !self.send_requested.contains_key(&peer)
+    }
+
+    pub(crate) fn trim_timelines(&mut self) {
+        if self.timelines.len()
+            <= usize::from(self.primary.is_some()) + usize::from(self.secondary.is_some())
+        {
+            return;
+        }
+        // Pending page requests have no independent response ID. Keep their
+        // timeline until completion, even during rapid navigation. A pending
+        // read also needs the original interval to compute the unread count.
+        while self.timeline_order.len() > MAX_TIMELINES {
+            let Some(index) = self
+                .timeline_order
+                .iter()
+                .position(|&id| self.idle_timeline(id))
+            else {
+                break;
+            };
+            let peer = self.timeline_order.remove(index).unwrap();
+            self.timelines.remove(&peer);
+        }
+
+        // A lab fixture has no server backing for the messages it generated.
+        #[cfg(feature = "lab")]
+        if self.offline_fixture {
+            return;
+        }
+        self.trim_histories(INACTIVE_BYTES);
+    }
+
+    fn trim_histories(&mut self, budget: usize) {
+        let mut bytes: usize = self
+            .timelines
+            .iter()
+            .filter(|&(&peer, _)| self.primary != Some(peer) && self.secondary != Some(peer))
+            .map(|(_, t)| t.history_bytes())
+            .sum();
+        for &peer in &self.timeline_order {
+            if bytes <= budget {
+                break;
+            }
+            if self.idle_timeline(peer) {
+                let unread_after = self
+                    .dialog(peer)
+                    .filter(|d| d.unread > 0)
+                    .map(|d| d.read_inbox_max_id);
+                let t = self.timelines.get_mut(&peer).unwrap();
+                let before = t.history_bytes();
+                t.trim_prefix(unread_after);
+                bytes -= before - t.history_bytes();
+            }
+        }
+    }
+}

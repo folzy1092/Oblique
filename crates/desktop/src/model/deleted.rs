@@ -25,9 +25,7 @@ impl Timeline {
         }
         if keep < end {
             // All removed rows are now together. Shift the shorter side once.
-            self.rows.drain(keep..end);
-            self.heights.invalidate();
-            self.restore = true;
+            self.drain_rows(keep..end);
         }
     }
 }
@@ -53,10 +51,16 @@ impl Model {
             if applies(id) {
                 timeline.remove_rows(&ids);
                 timeline.results.retain(|m| !deleted(&m.id));
-                if self.replies.get(&id).is_some_and(deleted) {
-                    self.replies.remove(&id);
-                }
             }
+        }
+        // Reply targets outlive the cached history, just like drafts.
+        if let Some(peer) = peer {
+            if self.replies.get(&peer).is_some_and(deleted) {
+                self.replies.remove(&peer);
+            }
+        } else {
+            self.replies
+                .retain(|&id, target| !applies(id) || !deleted(target));
         }
 
         // Clearing previews can only remove filter hits. Check the title of

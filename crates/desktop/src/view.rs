@@ -163,6 +163,13 @@ impl Model {
             }
         }
         if (primary, secondary) != (self.resume.view.primary, self.resume.view.secondary) {
+            // Pane-close buttons and Escape can hide a history without
+            // opening another one. Scrolling alone never walks the cache.
+            if primary.map(|p| p.peer) != self.resume.view.primary.map(|p| p.peer)
+                || secondary.map(|p| p.peer) != self.resume.view.secondary.map(|p| p.peer)
+            {
+                self.trim_timelines();
+            }
             self.resume.view.primary = primary;
             self.resume.view.secondary = secondary;
             self.draft_changed = true;

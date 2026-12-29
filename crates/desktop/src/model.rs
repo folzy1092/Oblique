@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use zeroize::Zeroize;
 
 mod deleted;
+mod retention;
 #[cfg(test)]
 mod scaling;
 
@@ -42,6 +43,9 @@ pub struct Pending {
 #[derive(Default)]
 pub struct Timeline {
     pub rows: VecDeque<Message>,
+    // Sum of retained String capacities, maintained at the row mutation sites.
+    text_bytes: usize,
+    trimmed: bool,
     pub heights: crate::heights::Heights,
     pub anchor: Option<(MessageId, f32)>,
     pub restore: bool,
@@ -74,12 +78,14 @@ impl Timeline {
             incoming.dedup_by_key(|m| m.id);
         }
         if self.rows.is_empty() {
+            self.text_bytes = incoming.iter().map(|m| m.text.capacity()).sum();
             self.rows = incoming.into();
             return;
         }
         if incoming.last().is_some_and(|m| m.id.0 < self.rows[0].id.0) {
             self.reserve_rows(incoming.len());
             for row in incoming.into_iter().rev() {
+                self.text_bytes += row.text.capacity();
                 self.rows.push_front(row);
             }
             self.heights.invalidate();
@@ -91,13 +97,17 @@ impl Timeline {
         }
     }
     pub fn upsert(&mut self, m: Message) {
+        self.text_bytes += m.text.capacity();
         if self.rows.back().is_none_or(|last| last.id.0 < m.id.0) {
             self.reserve_rows(1);
             self.rows.push_back(m);
             return;
         }
         match self.rows.binary_search_by_key(&m.id.0, |row| row.id.0) {
-            Ok(index) => self.rows[index] = m,
+            Ok(index) => {
+                self.text_bytes -= self.rows[index].text.capacity();
+                self.rows[index] = m;
+            }
             Err(index) => {
                 self.heights.invalidate();
                 self.restore = true;
@@ -137,6 +147,7 @@ pub struct Model {
     pub archived: bool,
     pub filtered: Vec<usize>,
     pub timelines: HashMap<PeerId, Timeline>,
+    timeline_order: VecDeque<PeerId>,
     pub primary: Option<PeerId>,
     pub secondary: Option<PeerId>,
     pub split_pick: bool,
@@ -175,6 +186,7 @@ impl Model {
             archived: false,
             filtered: vec![],
             timelines: HashMap::new(),
+            timeline_order: VecDeque::new(),
             primary: None,
             secondary: None,
             split_pick: false,
@@ -223,6 +235,7 @@ impl Model {
         self.primary = None;
         self.secondary = None;
         self.split_pick = false;
+        self.trim_timelines();
         if self.page() == DialogPage::Initial {
             self.request_dialogs();
         }
@@ -334,17 +347,9 @@ impl Model {
             self.commands.push(Command::History { peer, before: None });
             t.loading = true;
         }
-        if self.timelines.len() > 12 {
-            let keep = [self.primary, self.secondary];
-            if let Some(old) = self
-                .timelines
-                .keys()
-                .find(|key| !keep.contains(&Some(**key)))
-                .copied()
-            {
-                self.timelines.remove(&old);
-            }
-        }
+        self.timeline_order.retain(|&id| id != peer);
+        self.timeline_order.push_back(peer);
+        self.trim_timelines();
     }
     pub fn fail(&mut self, message: impl Into<String>) {
         for page in &mut self.pages {
@@ -581,20 +586,23 @@ impl Model {
                     self.change = None;
                     self.details = None;
                     self.guard = Default::default();
-                    self.dialogs.clear();
+                    // The account list can have 100,000 entries. Do not leave
+                    // its empty buffers allocated on the login screen.
+                    self.dialogs = Vec::new();
                     self.filter.zeroize();
                     self.filter_lower.zeroize();
-                    self.filtered.clear();
-                    self.indices.clear();
-                    self.timelines.clear();
-                    self.pending.clear();
+                    self.filtered = Vec::new();
+                    self.indices = HashMap::new();
+                    self.timelines = HashMap::new();
+                    self.timeline_order = VecDeque::new();
+                    self.pending = Vec::new();
                     self.primary = None;
                     self.secondary = None;
                     self.split_pick = false;
-                    self.send_requested.clear();
-                    self.reads.clear();
-                    self.replies.clear();
-                    self.commands.clear();
+                    self.send_requested = HashMap::new();
+                    self.reads = HashMap::new();
+                    self.replies = HashMap::new();
+                    self.commands = Vec::new();
                 }
             }
             Event::Qr(image) => {
@@ -728,6 +736,9 @@ impl Model {
                 if let Some(t) = self.timelines.get_mut(&peer) {
                     t.loading = false;
                     t.end = messages.is_empty();
+                    if t.end {
+                        t.trimmed = false;
+                    }
                     t.page(peer, messages);
                 }
             }
@@ -761,7 +772,7 @@ impl Model {
                 self.update_preview(&m);
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
                     t.results.retain(|r| r.id != m.id);
-                    t.upsert(m);
+                    t.live(m);
                 }
             }
             Event::Deleted { peer, ids } => self.deleted(peer, ids),
@@ -801,13 +812,14 @@ impl Model {
                         && let Some(t) = self.timelines.get_mut(&peer)
                         && t.rows.binary_search_by_key(&id.0, |m| m.id.0).is_err()
                     {
-                        t.upsert(message);
+                        t.live(message);
                     }
                 }
             }
             Event::Aborted(id) => self.pending.retain(|p| p.id != id),
         }
         self.restore_view();
+        self.trim_timelines();
         crate::attachment::revoke_if_stale(self);
     }
 }
