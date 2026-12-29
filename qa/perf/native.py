@@ -64,6 +64,13 @@ def temp_parent():
     return Path(path)
 
 
+def requested_driver():
+    # Match the Windows capture step without accepting arbitrary Mesa overrides.
+    if os.name == "nt" and os.environ.get("GALLIUM_DRIVER") == "llvmpipe":
+        return "llvmpipe"
+    return None
+
+
 def environment(home):
     env = {key: str(home) for key in (
         "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR",
@@ -73,6 +80,8 @@ def environment(home):
         if not root:
             raise ValueError("Windows system directory unavailable")
         env["SYSTEMROOT"] = env["WINDIR"] = root
+        if driver := requested_driver():
+            env["GALLIUM_DRIVER"] = driver
     return env
 
 
@@ -195,6 +204,8 @@ def run(backend, sha, suite, trial):
     name = "oblique.exe" if backend.target == WINDOWS else "oblique"
     binary = ROOT / "target" / backend.target / "release" / name
     info = identify(binary, backend.target)
+    if driver := requested_driver():
+        info["requested_driver"] = driver
     with (ROOT / "Cargo.lock").open("rb") as lock:
         info["lock_sha256"] = hashlib.file_digest(lock, "sha256").hexdigest()
     private = ROOT / "private"
@@ -228,6 +239,8 @@ def run(backend, sha, suite, trial):
     report = summarize(rows, seconds, status)
     save(out / "summary.json", report)
     preview = {key: report[key] for key in ("outcome", "verdict", "cpu_one_core_pct")}
+    if driver:
+        preview["requested_driver"] = driver
     for key, data in report["metrics"].items():
         if key.endswith("_bytes") and key.startswith("tree_"):
             for stat in ("mean", "peak"):

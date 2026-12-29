@@ -41,19 +41,17 @@ jobs:
           python-version: '3.13.17'
       - name: Build the isolated lab executable
         run: |
-          if [[ "$RUNNER_OS" == "macOS" ]]; then
-            test "$(uname -m)" = arm64
-            rustc -vV | grep -Fx "host: aarch64-apple-darwin"
-          else
-            rustc -vV | grep -Fx "host: x86_64-pc-windows-msvc"
-          fi
-          python qa/capture_native_tests.py
-          python -B -X dev -W error -m unittest discover -s qa/perf -p native_tests.py
-          triple=$(rustc -vV | sed -n 's/^host: //p')
-          case "$triple" in
-            x86_64-pc-windows-msvc|aarch64-apple-darwin) ;;
+          case "$RUNNER_OS" in
+            macOS)
+              test "$(uname -m)" = arm64
+              triple=aarch64-apple-darwin ;;
+            Windows) triple=x86_64-pc-windows-msvc ;;
             *) exit 1 ;;
           esac
+          # Keep CRLF from native Windows tools out of the target and GITHUB_ENV.
+          rustc -vV | tr -d '\r' | grep -Fx "host: $triple"
+          python qa/capture_native_tests.py
+          python -B -X dev -W error -m unittest discover -s qa/perf -p native_tests.py
           echo "LAB_TRIPLE=$triple" >> "$GITHUB_ENV"
           cargo build -p oblique --features lab --locked --release --target "$triple"
       - name: Check both Windows capture directories before isolating the child environment

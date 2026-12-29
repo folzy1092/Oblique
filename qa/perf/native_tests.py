@@ -218,6 +218,31 @@ class Runner(unittest.TestCase):
                 with patch.dict(os.environ, {"TMP": bad}, clear=True), self.assertRaises(ValueError):
                     temp_parent()
 
+    def test_only_windows_can_request_the_fixed_ci_software_renderer(self):
+        for system, driver, expected in (("nt", "llvmpipe", "llvmpipe"),
+                                         ("nt", "other", None), ("posix", "llvmpipe", None)):
+            ambient = {"SYSTEMROOT": r"C:\Windows", "GALLIUM_DRIVER": driver,
+                       "GITHUB_TOKEN": "private-test", "MESA_LOADER_DRIVER_OVERRIDE": "other"}
+            with self.subTest(system=system, driver=driver), patch.object(os, "name", system), \
+                    patch.dict(os.environ, ambient, clear=True):
+                child = native.environment("isolated")
+                self.assertEqual(child.get("GALLIUM_DRIVER"), expected)
+                self.assertNotIn("GITHUB_TOKEN", child)
+                self.assertNotIn("MESA_LOADER_DRIVER_OVERRIDE", child)
+
+    def test_software_renderer_request_is_visible_in_the_run_and_ci_log(self):
+        self.backend.target = WINDOWS
+        self.image(WINDOWS)
+        with patch.object(native, "requested_driver", return_value="llvmpipe"):
+            self.assertEqual(self.run_trial(), 0)
+        run = json.loads((self.folder / "run.json").read_bytes())
+        preview = json.loads(self.output.getvalue().splitlines()[-1])
+        self.assertEqual(run["requested_driver"], "llvmpipe")
+        self.assertEqual(preview["requested_driver"], "llvmpipe")
+        self.assertFalse(run["physical_device_verified"])
+        self.assertFalse(run["workload_verified"])
+        self.assertEqual(preview["verdict"], "inconclusive")
+
     def test_isolated_lab_launch_and_redacted_report(self):
         binary = self.image()
         with patch.dict(os.environ, {"TOKEN": "private-test", "HOME": "original"}):
