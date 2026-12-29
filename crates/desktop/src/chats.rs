@@ -1,4 +1,5 @@
 mod details;
+mod markers;
 
 use crate::chat_keys;
 use crate::model::{DialogPage, Model};
@@ -607,6 +608,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
         });
         return;
     }
+    let dialog = m.dialog(peer);
+    let can_copy = markers::may_copy(peer, dialog.and_then(|d| d.group.as_deref()));
+    let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
@@ -699,6 +703,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
         };
         #[cfg(not(feature = "lab"))]
         let zone = jiff::tz::TimeZone::system();
+        let markers = markers::Markers {
+            complete: t.end,
+            read,
+            zone: &zone,
+            palette: p,
+        };
         for index in start..n {
             let top = t.heights.top(index);
             if top > viewport.max.y + 40. {
@@ -730,7 +740,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                 (galley.size().x + space).min(bubble_width),
                 (galley.size().y + 18.).max(38.),
             );
-            if t.heights.measure(index, size.y + 10.) {
+            let before = index.checked_sub(1).and_then(|i| t.rows.get(i));
+            let header = markers.show(ui, base + vec2(0., top), message, before);
+            if t.heights.measure(index, header + size.y + 10.) {
                 ui.ctx().request_repaint();
             }
             let x = if message.outgoing {
@@ -738,7 +750,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
             } else {
                 base.x + 7.
             };
-            let bubble = Rect::from_min_size(pos2(x, base.y + top + 5.), size);
+            let bubble = Rect::from_min_size(pos2(x, base.y + top + header + 5.), size);
             if !bubble.intersects(ui.clip_rect()) {
                 continue;
             }
@@ -792,7 +804,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                     m.change = crate::actions::Change::new(m.scope, message, true);
                     ui.close();
                 }
-                if !message.text.is_empty() && ui.button("Копировать").clicked() {
+                if can_copy && !message.text.is_empty() && ui.button("Копировать").clicked()
+                {
                     ui.ctx().copy_text(message.text.clone());
                     ui.close();
                 }
