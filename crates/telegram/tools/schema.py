@@ -18,6 +18,10 @@ ROUTES = {
         updateDeleteMessages updateDeleteChannelMessages updateMessageID
         updateDialogPinned updateFolderPeers
     """,
+    "calls.rs": """
+        updatePhoneCall phoneCallRequested phoneCallWaiting phoneCallAccepted
+        phoneCall phoneCallDiscarded phoneCallEmpty
+    """,
     "chats.rs": """
         messages.getDialogs messages.getHistory messages.search messages.setTyping
         messages.readHistory channels.readHistory messages.sendMessage

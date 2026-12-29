@@ -24,6 +24,7 @@ MawGram commit 005e8da85278b1840fb67e38e31a21a6d253cd76 was inspected read-only.
 | api/api_editing.cpp, data/data_histories.cpp | actions.rs checks one outgoing plain-text message before an edit or a confirmed deletion from the user's own history. |
 | window/window_peer_menu.cpp, apiwrap.cpp | actions.rs sets a single dialog's pin or archive state. account.rs also handles individual changes from other sessions. |
 | api/api_updates.cpp | account.rs uses Grammers MessageBoxes with account and channel difference requests. Peers and checkpoints stay in the encrypted session record. |
+| calls/calls_instance.cpp and calls/calls_call.cpp | calls.rs tracks when incoming one-to-one requests appear and close. |
 | mtproto/scheme/api.tl | [TL.tsv](TL.tsv) records 1,563 other types, 176 Update constructors and 867 RPC names. Names and constructor IDs match the pinned Grammers schema at layer 233. Binding-only entries have no explicit application consumer. A consumer label identifies source wiring only. |
 
 Reproduce the comparison using Python 3.10 or newer and local checkouts of the two sources.
@@ -59,6 +60,14 @@ The native timeline offers a save action for an ordinary text document in a dire
 The current connection tracks up to 2,048 opaque observed document revisions. One bounded queued command checks the active owner, the selected revision, `users.getFullUser` protections on both sides and a fresh peer-bound `messages.getMessages` result. It requests one `upload.getFile` block using the fresh reference and repeats the privacy and message checks before returning bytes. Export RPC replies must round-trip through the pinned TL schema with no lost flags. Forwarded, paid, restricted, expiring, deleted or changed files, special media, redirects and stale selections fail closed. The complete operation has a 15-second transport deadline. No implicit replay, external URLs, CDN redirect, DC migration or authorization transfer is supported.
 
 The desktop checks the active account generation and displayed revision on completion. The text-only export worker enforces a new local destination, checks the staged file, and checks continued consent before publication. Cancellation or an authorization change cannot undo a completed publication. Telegram offers no transaction tying the final server check to a later filesystem write. A simultaneous remote change remains possible. Live interoperability, platform picker behavior, concurrent message fairness, resumable transfers, file hashes, CDN integrity, other media and uploads remain open. Offline fixtures in `src/account/tests/documents.rs` and `../migration/src/attachment.rs` exercise scripted TL exchanges and synthetic local files only.
+
+## NET-08 · Incoming call notices only
+
+A fresh `updatePhoneCall` request addressed to the verified owner can show one anonymous voice or video notice in Chats. The UI explains that calls are unavailable. It receives only a video flag and expiry deadlines. It shows no caller identity, controls, sound or system notification. A matching accepted, established, discarded or empty update removes the notice without claiming how the call ended. A waiting update alone cannot open it. An unrelated call cannot displace a visible notice. Account or generation changes and loss of authorization clear the view.
+
+The display cap is 30 seconds from the request timestamp, checked against the local clock. Future and stale requests are ignored. A clock mismatch can suppress a valid notice. Duplicate suppression covers at most 64 call IDs in memory per authorized connection. New notices stop at that bound until a 30-second quiet interval. The list is discarded at the next observation after that interval or at connection teardown. A fresh request replayed after reconnection may appear again. There is no persisted call history.
+
+The worker sends no call RPCs and ignores signaling payloads. Starting, answering, rejecting, transferring or joining calls, media negotiation, device permissions, audio, video, group calls and screen sharing remain unsupported. `src/account/tests/calls.rs` and `../desktop/src/chats/calls.rs` exercise synthetic updates and the native view. Real delivery and media require separate, explicitly authorized tests.
 
 ## Boundaries and remaining gates
 

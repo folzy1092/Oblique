@@ -6,9 +6,11 @@
 mod account;
 mod actions;
 mod auth;
+mod calls;
 mod chats;
 mod documents;
 mod groups;
+pub use calls::IncomingCall;
 pub use documents::Document;
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 mod outbox;
@@ -181,6 +183,8 @@ pub enum Auth {
 pub enum Event {
     Auth(Auth),
     Qr(QrImage),
+    /// Replace the transient notice. None clears it without implying a call outcome.
+    IncomingCall(Option<IncomingCall>),
     /// The folder and completion flag belong to the request, including empty pages.
     Dialogs {
         archived: bool,

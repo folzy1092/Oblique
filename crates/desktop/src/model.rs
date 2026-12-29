@@ -129,6 +129,7 @@ pub struct Model {
     pub save_document: Option<crate::attachment::Save>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
+    pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
     pub filter: String,
@@ -166,6 +167,7 @@ impl Model {
             save_document: None,
             auth: Auth::Offline,
             qr: None,
+            incoming_call: None,
             dialogs: vec![],
             indices: HashMap::new(),
             filter: String::new(),
@@ -565,6 +567,7 @@ impl Model {
         match event {
             Event::Auth(auth) => {
                 if auth != Auth::Authorized {
+                    self.incoming_call = None;
                     self.suspend_view();
                 }
                 self.auth = auth;
@@ -595,8 +598,15 @@ impl Model {
                 }
             }
             Event::Qr(image) => {
+                self.incoming_call = None;
                 self.auth = Auth::Qr;
                 self.qr = Some(image);
+            }
+            Event::IncomingCall(hint) => {
+                if self.auth == Auth::Authorized {
+                    self.incoming_call = hint.filter(|h| !h.remaining().is_zero());
+                }
+                return;
             }
             Event::Failed(err) => self.fail_action(crate::errors::network(err)),
             Event::DialogsFailed { archived, error } => {

@@ -1866,18 +1866,18 @@ layer	kind	symbol	id	consumer
 233	rpc	phone.toggleGroupCallRecord	f128c708	binding only
 233	rpc	phone.toggleGroupCallSettings	974392f2	binding only
 233	rpc	phone.toggleGroupCallStartSubscription	219c34e6	binding only
-233	type	phoneCall	30535af5	binding only
-233	type	phoneCallAccepted	3660c311	binding only
+233	type	phoneCall	30535af5	calls.rs
+233	type	phoneCallAccepted	3660c311	calls.rs
 233	type	phoneCallDiscardReasonBusy	faf7e8c9	binding only
 233	type	phoneCallDiscardReasonDisconnect	e095c1a0	binding only
 233	type	phoneCallDiscardReasonHangup	57adc690	binding only
 233	type	phoneCallDiscardReasonMigrateConferenceCall	9fbbf1f7	binding only
 233	type	phoneCallDiscardReasonMissed	85e42301	binding only
-233	type	phoneCallDiscarded	50ca4de1	binding only
-233	type	phoneCallEmpty	5366c915	binding only
+233	type	phoneCallDiscarded	50ca4de1	calls.rs
+233	type	phoneCallEmpty	5366c915	calls.rs
 233	type	phoneCallProtocol	fc878fc8	binding only
-233	type	phoneCallRequested	14b0ed0c	binding only
-233	type	phoneCallWaiting	c5226f17	binding only
+233	type	phoneCallRequested	14b0ed0c	calls.rs
+233	type	phoneCallWaiting	c5226f17	calls.rs
 233	type	phoneConnection	9cc123c7	binding only
 233	type	phoneConnectionWebrtc	635fe375	binding only
 233	type	photo	fb197a65	binding only
@@ -2404,7 +2404,7 @@ layer	kind	symbol	id	consumer
 233	update	updatePeerSettings	6a7e7366	binding only
 233	update	updatePeerWallpaper	ae3f101d	binding only
 233	update	updatePendingJoinRequests	7063c3db	binding only
-233	update	updatePhoneCall	ab0f6b1e	binding only
+233	update	updatePhoneCall	ab0f6b1e	calls.rs
 233	update	updatePhoneCallSignalingData	2661bf09	binding only
 233	update	updatePinnedChannelMessages	5bb98608	binding only
 233	update	updatePinnedDialogs	fa0f3ca2	binding only

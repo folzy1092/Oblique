@@ -1,3 +1,4 @@
+mod calls;
 mod details;
 mod markers;
 
@@ -1192,6 +1193,7 @@ pub fn render(
     if m.primary.is_none() || !s.paste_guard {
         m.guard.pending = None;
     }
+    calls::notice(ui, m, p);
     crate::attachment::status(ui, m);
     let w = ui.available_width();
     let compact = w < 790.;

@@ -39,6 +39,7 @@ struct Connected<'a> {
     boxes: MessageBoxes,
     cursors: [Cursor; 2],
     groups: crate::groups::Loaded,
+    calls: crate::calls::Monitor,
     targets: Targets,
     last_sync: Instant,
     dirty: bool,
@@ -248,6 +249,7 @@ impl<'a> Connected<'a> {
             boxes: MessageBoxes::new(),
             cursors: Default::default(),
             groups: Default::default(),
+            calls: Default::default(),
             targets: Targets::default(),
             last_sync: Instant::now(),
             dirty: false,
@@ -278,6 +280,7 @@ impl<'a> Connected<'a> {
             self.targets = Targets::default();
             self.cursors = Default::default();
             self.groups = Default::default();
+            self.calls = Default::default();
         }
         if state != Auth::Code {
             self.challenge = None;
@@ -566,13 +569,16 @@ impl<'a> Connected<'a> {
         Ok(())
     }
 
-    async fn batch(&mut self, batch: UpdateAndPeers) -> Result<(), Failure> {
+    async fn batch(&mut self, mut batch: UpdateAndPeers) -> Result<(), Failure> {
         let (updates, users, chats) = &batch;
         if updates.len() > 10_000 {
             return Err(Failure::Protocol);
         }
         chats::cache(&self.wire, users, chats).await?;
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+        if let Some(event) = self.calls.changes(&mut batch, owner) {
+            self.account.emit(event).await?;
+        }
         if let Some(event) = self.groups.changes(&batch, owner) {
             self.account.emit(event).await?;
         }
