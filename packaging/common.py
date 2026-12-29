@@ -38,7 +38,7 @@ def check_executable(binary):
         for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME",
                     "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "TEMP", "TMP", "TMPDIR"):
             env[key] = home
-        for flag in ("--lab", "--lab-wizard"):
+        for flag in ("--lab", "--lab-wizard", "--lab-capture"):
             proc = subprocess.run([binary, flag], cwd=home, env=env, timeout=15,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             require(proc.returncode == 2, f"Distribution did not reject {flag}")

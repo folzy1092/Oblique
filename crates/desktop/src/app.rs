@@ -14,6 +14,10 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(feature = "lab")]
+#[path = "captures.rs"]
+pub(crate) mod captures;
+
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum Page {
     Welcome,

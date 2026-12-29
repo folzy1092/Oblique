@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(feature = "lab")),
+    windows_subsystem = "windows"
+)]
 mod actions;
 mod app;
 mod avatar;
@@ -111,6 +114,10 @@ fn icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(feature = "lab")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--lab-capture")) {
+        return app::captures::run();
+    }
     let startup = match Startup::prepare() {
         Ok(startup) => startup,
         Err(e) => {

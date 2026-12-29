@@ -1,0 +1,77 @@
+name: Native synthetic UI
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        type: choice
+        description: Capture only the synthetic Oblique window
+        default: all
+        options:
+          - all
+          - windows-x64
+          - macos-arm64
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    if: github.repository == 'folzy1092/Oblique' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: >-
+          ${{ fromJSON(
+            inputs.platform == 'windows-x64' && '["windows-x64"]' ||
+            inputs.platform == 'macos-arm64' && '["macos-arm64"]' ||
+            '["windows-x64","macos-arm64"]'
+          ) }}
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-2022' || 'macos-15' }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.17'
+      - name: Build the isolated lab executable
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            test "$(uname -m)" = arm64
+            rustc -vV | grep -Fx "host: aarch64-apple-darwin"
+          else
+            rustc -vV | grep -Fx "host: x86_64-pc-windows-msvc"
+          fi
+          cargo build -p oblique --features lab --locked
+      - name: Check the seven-slot wizard and four styles in light and dark modes
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          import tempfile
+
+          exe = "oblique.exe" if os.name == "nt" else "oblique"
+          result = subprocess.check_output([sys.executable, "qa/capture_native.py", Path("target/debug") / exe])
+          data = json.loads(result)
+          if data["count"] != 29 or not re.fullmatch("oblique-review-[a-zA-Z0-9_-]+", data["directory"]):
+              raise ValueError("Invalid evidence summary")
+          root = Path(tempfile.gettempdir()).resolve() / data["directory"]
+          if root.is_symlink() or not (root / "index.json").is_file():
+              raise ValueError("Missing evidence")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as dest:
+              print(f"FRAMES={root}", file=dest)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Synthetic-UI-${{ matrix.platform }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ env.FRAMES }}
+          if-no-files-found: error
+          retention-days: 3

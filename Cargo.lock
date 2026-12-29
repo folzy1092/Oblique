@@ -3440,9 +3440,11 @@ dependencies = [
  "oblique-telegram",
  "oblique-update",
  "oblique-windows-shell",
+ "png",
  "rfd",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "zeroize",
 ]
