@@ -19,6 +19,12 @@ The user interface and settings rules were written for Oblique. Their
 reference is the MawGram snapshot above, including extera_config.cpp and
 maw_presets_store.cpp. They do not include the original executable.
 
+The local secret classifier in `crates/desktop/src/paste_guard/detect.rs`
+adapts [MawGram's LooksLikeSecret](https://github.com/folzy1092/MawGram/blob/005e8da85278b1840fb67e38e31a21a6d253cd76/Telegram/SourceFiles/extera/exd_safety.cpp)
+to bounded Rust string and [regex](https://github.com/rust-lang/regex) 1.13.2
+checks. Credit to the MawGram contributors and The Telegram Desktop Authors
+under GPL-3.0-or-later. The Rust regex library uses MIT OR Apache-2.0.
+
 The radial meshes in `crates/desktop/src/avatar.rs` adapt the nine shapes
 and eight-second rotation of MawGram contributors'
 [AvatarShapePath](https://github.com/folzy1092/MawGram/blob/005e8da85278b1840fb67e38e31a21a6d253cd76/Telegram/SourceFiles/extera/maw_glass.cpp#L725).

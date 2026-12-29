@@ -107,6 +107,7 @@ pub struct Model {
     pub secondary: Option<PeerId>,
     pub split_pick: bool,
     pub drafts: Drafts,
+    pub guard: crate::paste_guard::Guard,
     pub resume: crate::view::Resume,
     pub drafts_ready: bool,
     pub draft_changed: bool,
@@ -142,6 +143,7 @@ impl Model {
             secondary: None,
             split_pick: false,
             drafts: Drafts::default(),
+            guard: Default::default(),
             resume: Default::default(),
             drafts_ready: false,
             draft_changed: false,
@@ -303,19 +305,29 @@ impl Model {
     pub fn request_send(&mut self, peer: PeerId) {
         if self.auth != Auth::Authorized
             || !self.drafts_ready
+            || self.change.is_some()
+            || self.guard.pending.is_some()
             || self.send_requested.contains_key(&peer)
             || (self.primary != Some(peer) && self.secondary != Some(peer))
+            || self.composer(peer).trim().is_empty()
         {
             return;
         }
-        let Some(text) = self
-            .drafts
-            .get(&peer.0)
-            .filter(|t| !t.trim().is_empty())
-            .cloned()
-        else {
-            return;
-        };
+        if self.needs_warning(peer) {
+            self.guard.pending = Some(crate::paste_guard::Prompt::new(self, peer));
+        } else {
+            self.enqueue_send(peer);
+        }
+    }
+    pub fn confirm_send(&mut self) {
+        if let Some(prompt) = self.guard.pending.take()
+            && prompt.current(self)
+        {
+            self.enqueue_send(prompt.peer);
+        }
+    }
+    fn enqueue_send(&mut self, peer: PeerId) {
+        let text = self.composer(peer).to_owned();
         self.next_request += 1;
         let request = self.next_request;
         let reply_to = self.replies.get(&peer).copied();
@@ -460,13 +472,17 @@ impl Model {
             if submitted.request != request || submitted.text != text {
                 return;
             }
-            if self.drafts.get(&peer.0) == Some(&text) {
+            let current = self.composer(peer) == text;
+            if current || self.drafts.get(&peer.0) == Some(&text) {
                 self.drafts.remove(&peer.0);
                 self.resume.view.set_cursor(peer, None);
+                self.draft_changed = true;
+            }
+            if current {
+                self.guard.forget(peer);
                 if self.replies.get(&peer).copied() == submitted.reply {
                     self.replies.remove(&peer);
                 }
-                self.draft_changed = true;
             }
             self.send_requested.remove(&peer);
         }
@@ -502,6 +518,7 @@ impl Model {
                     self.pages = Default::default();
                     self.change = None;
                     self.details = None;
+                    self.guard = Default::default();
                     self.dialogs.clear();
                     self.filtered.clear();
                     self.indices.clear();

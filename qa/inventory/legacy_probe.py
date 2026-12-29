@@ -119,21 +119,21 @@ def writer_code(snapshot):
     return body
 
 
-def importer(project, root):
+def rust_probe(project, root, package, crate, source, binary):
     cargo = Path.home() / ".cargo" / "bin" / "cargo"
     rustc = cargo.with_name("rustc")
     output = run([
         cargo, "build", "--locked", "--offline", "--message-format=json-render-diagnostics",
-        "--package", "oblique-migration", "--lib",
+        "--package", package, "--lib",
     ], cwd=project, stdout=subprocess.PIPE, text=True)
     artifacts = [(msg["target"]["name"], Path(name)) for raw in output.stdout.splitlines()
                  for msg in [json.loads(raw)] if msg["reason"] == "compiler-artifact"
                  for name in msg["filenames"]]
-    library = next(p for k, p in artifacts if k == "oblique_migration" and p.suffix == ".rlib")
+    library = next(p for k, p in artifacts if k == crate and p.suffix == ".rlib")
     paths = sorted({p.parent for _, p in artifacts if p.suffix in (".so", ".rlib", ".rmeta")})
-    run([rustc, "--edition=2024", HERE / "import_qt.rs",
+    run([rustc, "--edition=2024", source,
          *[f"-Ldependency={p}" for p in paths],
-         "--extern", f"oblique_migration={library}", "-o", root / "import"], cwd=project)
+         "--extern", f"{crate}={library}", "-o", root / binary], cwd=project)
 
 
 def qt_test(snapshot, root, headers, project):
@@ -142,7 +142,7 @@ def qt_test(snapshot, root, headers, project):
     with tempfile.TemporaryDirectory(prefix="qt-output-") as output:
         wrote = sandbox(root, "writer", "--bind", output, "/out")
         require(wrote.returncode == 0, "Qt writer did not complete")
-        importer(project, root)
+        rust_probe(project, root, "oblique-migration", "oblique_migration", HERE / "import_qt.rs", "import")
         imported = sandbox(root, "import", "--ro-bind", output, "/qt")
         if imported.returncode:
             # Only assertion line locations are needed to reproduce this.
@@ -153,9 +153,67 @@ def qt_test(snapshot, root, headers, project):
         print(imported.stdout.decode().strip())
 
 
+def paste_test(snapshot, root, headers, project):
+    # Both classifiers see exactly the same generated lines. Compare one bit
+    # per input without printing any clipboard content or test values.
+    safety = snapshot.code["extera/exd_safety.cpp"]
+    body = fragment(safety, "[[nodiscard]] QRegularExpression Re(", "[[nodiscard]] QString Normalized(")
+    body += fragment(safety, "bool LooksLikeSecret(", "QString LinkWarning(")
+    (root / "guard.cpp").write_text("""
+#include <QtCore/QtCore>
+#include <cstdio>
+#include <vector>
+static QString operator""_q(const char16_t *s, size_t n) {
+    return QString::fromUtf16(s, qsizetype(n));
+}
+""" + body + """
+int main() {
+    QFile file("cases");
+    if (!file.open(QIODevice::ReadOnly)) return 1;
+    while (!file.atEnd()) {
+        const auto line = QByteArray::fromHex(file.readLine().trimmed());
+        std::putchar(LooksLikeSecret(QString::fromUtf8(line)) ? '1' : '0');
+    }
+}
+""", encoding="utf-8")
+    compile_cpp(root, "guard.cpp", "guard-qt", qt_flags(headers, False))
+    shutil.copyfile(project / "crates/desktop/src/paste_guard/detect.rs", root / "detect.rs")
+    (root / "guard.rs").write_text("""
+mod detect;
+fn main() {
+    for text in std::fs::read_to_string("cases").unwrap().lines() {
+        let bytes: Vec<_> = (0..text.len()).step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i+2],16).unwrap()).collect();
+        print!("{}", u8::from(detect::looks_like_secret(std::str::from_utf8(&bytes).unwrap())));
+    }
+}
+""", encoding="utf-8")
+    rust_probe(project, root, "regex", "regex", root / "guard.rs", "guard-rust")
+    cases = ["", "Какой пароль нужен?", "Где найти пароль?", "pin=123.", "example pin=123.",
+             "abcde", "password is obvious", "слово\nпароль: Аа00", "фраза восстановления one two three",
+             "-----BEGIN PRIVATE KEY-----", "Совсем обычное предложение.", "текст " * 682]
+    cases += [f"{key}{sep}{value}" for key in
+              ("token", "ПАРОЛЬ", "Код доступа", "pin", "bot-token", "access_key", "seed", "bearer", "pass")
+              for sep in (" ", " от сайта ", " is ", ": ", "=", " - ", "\n", " for app ")
+              for value in ("111", "1111", "0000.", "Тест", "абвг", "Test", "one two three", "'Ab12'")]
+    cases += [f"note {prefix}{'a' * n}" for n in range(1, 66) for prefix in
+              ("sk-proj-", "sk-", "000000:AA", "000000:", "github_pat_", "whsec_", "glagent-",
+               "dckr_pat_", "shpat_", "xoxb-", "xapp-0-", "SG.", "dop_v1_", "AIza", "0x", "sbp_")]
+    cases += [prefix + value for prefix in ("", "https://example.invalid/", "@", "www.example.invalid/", "+")
+              for value in ("Abcde12", "Abcde123", "a123456789012345678B", "x12345678901234567890123")]
+    (root / "cases").write_text("".join(s.encode().hex() + "\n" for s in cases), encoding="ascii")
+    old, new = (sandbox(root, exe) for exe in ("guard-qt", "guard-rust"))
+    for process in (old, new):
+        require(process.returncode == 0 and len(process.stdout) == len(cases)
+                and set(process.stdout) == set(b"01"), "Guard probe failed or produced invalid output")
+    errors = [i for i, pair in enumerate(zip(old.stdout, new.stdout)) if pair[0] != pair[1]]
+    require(not errors, f"Guard classifications differed at {errors[:10]}")
+    print(f"Qt and Rust agreed on {len(cases)} synthetic messages")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["arrows", "plugins", "qt"])
+    parser.add_argument("mode", choices=["arrows", "plugins", "qt", "paste"])
     parser.add_argument("repo", type=Path)
     parser.add_argument("--qt-include", type=Path, help="Qt 6 include tree matching the installed runtime")
     parser.add_argument("--project", type=Path, default=ROOT)
@@ -166,6 +224,8 @@ def main():
         root = Path(directory)
         if args.mode == "arrows":
             branch_test(snapshot, root, args.qt_include)
+        elif args.mode == "paste":
+            paste_test(snapshot, root, args.qt_include, args.project.resolve(strict=True))
         elif args.mode == "plugins":
             plugin_test(snapshot, root)
         else:

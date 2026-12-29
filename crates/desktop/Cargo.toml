@@ -12,6 +12,7 @@ oblique-supporters = { path = "../supporters", optional = true, features = ["lab
 oblique-wallpaper = { path = "../wallpaper" }
 oblique-plugins = { path = "../plugins" }
 jiff = "=0.2.46"
+regex = "=1.13.2"
 eframe = { version = "=0.38.1", default-features = false, features = ["accesskit","default_fonts","system_fonts","glow","x11","wayland","clipboard"] }
 rfd = "0.18"
 directories = "6"

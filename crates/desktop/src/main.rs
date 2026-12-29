@@ -15,6 +15,7 @@ mod heights;
 mod metrics;
 mod model;
 mod navigation;
+mod paste_guard;
 mod plugins;
 mod profile;
 mod setup;

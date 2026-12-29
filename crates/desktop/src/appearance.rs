@@ -17,6 +17,8 @@ pub struct Checkpoint {
     theme: Theme,
     wallpaper: oblique_wallpaper::Settings,
     quick: bool,
+    #[serde(default = "crate::paste_guard::default_enabled")]
+    paste_guard: bool,
 }
 
 impl Settings {
@@ -43,6 +45,7 @@ impl Settings {
                 self.theme = step.theme;
                 self.wallpaper = step.wallpaper;
                 self.quick = step.quick;
+                self.paste_guard = step.paste_guard;
                 return;
             }
             // Old clients did not record the native appearance before import.
@@ -64,6 +67,7 @@ impl Settings {
                 theme: self.theme,
                 wallpaper: self.wallpaper,
                 quick: self.quick,
+                paste_guard: self.paste_guard,
             });
         }
         if let Some(patch) = sparse {
@@ -77,6 +81,7 @@ impl Settings {
         self.theme = Theme::default();
         self.wallpaper = Default::default();
         self.quick = true;
+        self.paste_guard = crate::paste_guard::imported(current);
         if let Some(profile) = current {
             if profile.uses_native_defaults() {
                 self.overlay(profile.preferences());
@@ -134,6 +139,7 @@ impl Settings {
         t.compact_rail = flag("maw_rail_compact", t.compact_rail);
         t.rounded_selection = flag("md3_rounded_selection", t.rounded_selection);
         self.quick = flag("maw_quick_bar_enabled", self.quick);
+        self.paste_guard = flag("exd_paste_guard", self.paste_guard);
         let old = self.wallpaper;
         let wp = wizard::wallpaper(set);
         self.wallpaper = oblique_wallpaper::Settings::from_legacy(

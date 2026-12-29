@@ -11,6 +11,8 @@ pub struct Change {
     pub id: MessageId,
     expected: String,
     replacement: Option<String>,
+    sensitive: bool,
+    confirmed: bool,
 }
 
 impl Change {
@@ -24,6 +26,8 @@ impl Change {
             id: row.id,
             expected: row.text.clone(),
             replacement: (!delete).then(|| row.text.clone()),
+            sensitive: false,
+            confirmed: false,
         })
     }
 
@@ -53,7 +57,10 @@ impl Change {
             Some(text)
                 if !text.trim().is_empty()
                     && text != &expected
-                    && text.encode_utf16().count() <= 4096 =>
+                    && text.encode_utf16().count() <= 4096
+                    && (!model.guard.enabled
+                        || self.confirmed
+                        || !(self.sensitive || crate::paste_guard::looks_like_secret(text))) =>
             {
                 Some(Command::Edit {
                     peer,
@@ -94,13 +101,28 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model) {
             ui.label(format!("Аккаунт №{} · {}",change.scope.account.0,chat.title.chars().take(60).collect::<String>()));
         }
         let valid=if let Some(value)=&mut change.replacement {
-            egui::ScrollArea::vertical().max_height(200.).show(ui,|ui|{
-                ui.add(TextEdit::multiline(value).desired_width(f32::INFINITY)
-                    .desired_rows(3).char_limit(4096).id(dialog.with("edit")));
-            });
+            let edit = egui::ScrollArea::vertical().max_height(200.).show(ui,|ui|{
+                TextEdit::multiline(value).desired_width(f32::INFINITY)
+                    .desired_rows(3).char_limit(4096).id(dialog.with("edit")).show(ui)
+            }).inner;
+            let mut state = edit.state;
+            let was_sensitive = change.sensitive;
+            if edit.response.changed() {
+                change.confirmed = false;
+                change.sensitive = value != &change.expected && !value.is_empty()
+                    && (change.sensitive || crate::paste_guard::sensitive_edit(ctx, value));
+            }
+            if was_sensitive || change.sensitive {
+                state.clear_undoer();
+            }
+            if change.sensitive && m.guard.enabled {
+                ui.label("Сообщение может содержать пароль или ключ. Все участники чата увидят изменения.");
+                ui.checkbox(&mut change.confirmed, "Я проверил чат и хочу сохранить изменения");
+            }
             let n=value.encode_utf16().count();
             ui.weak(format!("{n} / 4096"));
             value!=&change.expected && !value.trim().is_empty() && n<=4096
+                && (!m.guard.enabled || !change.sensitive || change.confirmed)
         }else{
             ui.label(change.expected.chars().take(128).collect::<String>());
             ui.label("Это сообщение исчезнет из вашей истории на всех устройствах. У собеседника оно останется. Отменить удаление нельзя.");

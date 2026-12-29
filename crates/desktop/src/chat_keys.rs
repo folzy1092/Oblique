@@ -84,6 +84,7 @@ fn binding(key: Key, mods: Modifiers, repeat: bool) -> Option<Action> {
 fn take(ctx: &Context, m: &Model) -> Option<Action> {
     if m.auth != Auth::Authorized
         || m.change.is_some()
+        || m.guard.pending.is_some()
         || ctx.memory(|mem| mem.top_modal_layer().is_some())
         || egui::Popup::is_any_open(ctx)
     {

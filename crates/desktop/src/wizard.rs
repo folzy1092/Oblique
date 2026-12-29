@@ -271,6 +271,7 @@ impl Wizard {
                 theme: active.theme,
                 wallpaper: active.wallpaper,
                 quick: active.quick,
+                paste_guard: active.paste_guard,
                 ..Default::default()
             };
             // Preview never needs an undo checkpoint or a digest of all presets.
@@ -282,7 +283,13 @@ impl Wizard {
                 }
             }
             Self::summary(ui, plan.summary(), preview.theme.mode, p);
-            ui.label("Профиль сохранит проверенные значения. В этой версии применяется часть настроек оформления.");
+            ui.label("Профиль сохранит проверенные значения. Клиент применит часть настроек оформления и защиты сообщений.");
+            if active.paste_guard && !preview.paste_guard {
+                ui.colored_label(
+                    p.danger,
+                    "После переноса предупреждения перед отправкой паролей и ключей отключатся.",
+                );
+            }
             let base = mig::Preferences::default();
             let prior = self
                 .current
@@ -304,6 +311,12 @@ impl Wizard {
                 ui.label(format!(
                     "Форма аватара  {} → {}",
                     active.theme.shape, preview.theme.shape
+                ));
+                let state = |on| if on { "вкл." } else { "выкл." };
+                ui.label(format!(
+                    "Проверка перед отправкой  {} → {}",
+                    state(active.paste_guard),
+                    state(preview.paste_guard)
                 ));
                 if plan.sparse_overrides().is_some() {
                     ui.label("В основном наборе изменятся только явно заданные параметры.");

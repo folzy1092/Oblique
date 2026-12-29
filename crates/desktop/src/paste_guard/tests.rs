@@ -1,0 +1,502 @@
+use super::*;
+use crate::{chats, model::fixture, profile::Settings};
+use eframe::egui::{Event as Input, Modifiers};
+use oblique_telegram::{AccountId, Command, Event};
+
+const A: PeerId = PeerId(1);
+const B: PeerId = PeerId(2);
+
+fn model() -> Model {
+    let mut m = Model::new(Scope {
+        account: AccountId(8),
+        generation: 3,
+    });
+    fixture::load(&mut m, 4, 16);
+    m.split_pick = true;
+    m.open(B);
+    fixture::populate(&mut m, B, 16);
+    m.commands.clear();
+    m
+}
+
+#[test]
+fn signature_families_accept_synthetic_boundary_lengths() {
+    // Construct repeated characters, never use live credential material.
+    for (length, prefixes) in [
+        (
+            4,
+            "sk-proj- sk-ant- sk-admin- sk-or-v1- sk-svcacct- sk-live- sk-test-",
+        ),
+        (
+            10,
+            "sk_live_ sk_test_ pk_live_ rk_test_ xoxa- xoxb- xapp-0-",
+        ),
+        (
+            16,
+            "sk- whsec_ AQ. GOCSPX- glpat- gldt- glrt- glptt- glcbt- glsoat- glft- glimt- glagent- gsk_ fw_ dckr_pat_ sb_secret_",
+        ),
+        (
+            20,
+            "AIza ya29. ghp_ gho_ ghu_ ghs_ ghr_ github_pat_ ATBB ATATT3 hf_ r8_ xai- pplx- nvapi- npm_ pypi- sbp_ nfp_ hrku- vercel_ lin_api_ figd_ shpat_ shpca_ shppa_ shpss_ hooks.slack.com/services/ discord.com/api/webhooks/0/ discordapp.com/api/webhooks/0/ sntrys_ sntryu_ glsa_ glc_ y0_ AQVN",
+        ),
+        (30, "secret_ ntn_ 000000:AA"),
+        (32, "SK AC key- dop_v1_ doo_v1_ dor_v1_"),
+        (33, "000000000000:"),
+        (64, "0x"),
+    ] {
+        for prefix in prefixes.split_ascii_whitespace() {
+            let input = format!("example {prefix}{}", "a".repeat(length));
+            assert!(looks_like_secret(&input), "missed prefix {prefix}");
+        }
+    }
+    for prefix in ["AKIA", "ASIA", "AGPA", "AIDA", "AROA", "NRAK-"] {
+        let n = if prefix == "NRAK-" { 20 } else { 16 };
+        assert!(looks_like_secret(&format!(
+            "note {prefix}{}",
+            "Z".repeat(n)
+        )));
+    }
+    for (i, value) in [
+        format!("{}-us1", "a".repeat(32)),
+        format!("PMAK-{}-{}", "a".repeat(24), "f".repeat(34)),
+        format!("SG.{0}.{0}", "a".repeat(16)),
+        format!("M{}.{}.{}", "a".repeat(23), "a".repeat(6), "a".repeat(27)),
+        format!("t1.{0}.{0}", "a".repeat(20)),
+        format!("eyJ{0}.{0}.{0}", "a".repeat(10)),
+        "f".repeat(64),
+        "-----BEGIN PRIVATE KEY-----".into(),
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----".into(),
+        "test@example.invalid:aaaa".into(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(looks_like_secret(&format!("note {value}")), "case {i}");
+    }
+    for scheme in [
+        "postgres",
+        "postgresql",
+        "mysql",
+        "mariadb",
+        "mongodb",
+        "mongodb+srv",
+        "redis",
+        "rediss",
+        "amqp",
+        "amqps",
+        "mssql",
+        "sqlserver",
+        "ftp",
+        "sftp",
+        "ssh",
+        "smtp",
+    ] {
+        assert!(looks_like_secret(&format!(
+            "{}://a:b@example.invalid",
+            scheme.to_uppercase()
+        )));
+    }
+}
+
+#[test]
+fn guard_matches_russian_and_english_keywords_and_excludes_ordinary_links() {
+    for (i, text) in [
+        "ПАРОЛЬ от сервера Demo1",
+        "мой пин-код = １２３４",
+        "ключ это Пример",
+        "Код доступа: 0000",
+        "пароль: обычный\nпароль: А3бв",
+        "Сид-фраза example one two",
+        "Recovery phrase: one two three",
+        "Bearer aaaaaaaaaaaaaaaa",
+        "API_KEY for app Test",
+        "passcode: '0000'.",
+        "password is Test1",
+        "secret: 1тест",
+        "TEST_ACCESS_TOKEN='ABCd'",
+        "  LongWord1 ",
+        "строка!1",
+        "note a123456789012345678B",
+        "note x12345678901234567890123",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(looks_like_secret(text), "missed case {i}");
+    }
+    for (i, text) in [
+        "",
+        "Test1",
+        "Где найти пароль?",
+        "секрет: справка",
+        "PIN 1234",
+        "example pin=123.",
+        "password is obvious",
+        "Ключ от машины на столе",
+        "this is a perfectly ordinary draft",
+        "test@example.invalid",
+        "redis://example.invalid/cache",
+        "https://example.invalid/a123456789012345678B",
+        "www.example.invalid/a123456789012345678B",
+        "example.invalid/a123456789012345678B",
+        "@Example1",
+        "#Example1",
+        "/Example1",
+        "+Example1",
+        "1234567890",
+        "ABCDEF0123456789ABCDEF01",
+        "note 12345:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "note ghp_aaaaaaaaaaaaaaaaaaa",
+        "note fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(!looks_like_secret(text), "false positive {i}");
+    }
+}
+
+#[test]
+fn approval_is_single_use_and_bound_to_revision_reply_chat_and_scope() {
+    let ctx = Context::default();
+    let mut m = model();
+    m.drafts.insert(A.0, "ordinary draft".to_owned());
+    m.update_composer(&ctx, B, "Пин-код: 0000".to_owned());
+    assert!(m.guard.transient(B));
+    m.request_send(B);
+    m.request_send(A);
+    assert!(m.commands.is_empty() && m.send_requested.is_empty());
+    m.replies.insert(B, MessageId(2));
+    m.confirm_send();
+    assert!(m.commands.is_empty());
+    m.request_send(B);
+    m.scope.generation += 1;
+    m.confirm_send();
+    assert!(m.commands.is_empty());
+    m.request_send(B);
+    m.scope.account = AccountId(9);
+    m.confirm_send();
+    assert!(m.commands.is_empty());
+    m.request_send(B);
+    m.secondary = None;
+    m.confirm_send();
+    assert!(m.commands.is_empty());
+    m.secondary = Some(B);
+    m.request_send(B);
+    m.update_composer(&ctx, B, "Пин-код: 1111".to_owned());
+    m.confirm_send();
+    assert!(m.commands.is_empty());
+
+    m.request_send(B);
+    m.confirm_send();
+    m.confirm_send();
+    m.request_send(B);
+    assert!(matches!(m.commands.as_slice(),
+        [Command::Send {request:1, peer:B, reply_to:Some(MessageId(2)),text}] if text=="Пин-код: 1111"));
+    m.commands.clear();
+    m.ingest(
+        m.scope,
+        Event::SendFailed {
+            peer: B,
+            request: 1,
+            error: oblique_telegram::Failure::Denied,
+        },
+    );
+    m.request_send(B);
+    assert!(m.commands.is_empty() && m.guard.pending.is_some());
+    m.confirm_send();
+    assert!(matches!(
+        m.commands.as_slice(),
+        [Command::Send {
+            request: 2,
+            peer: B,
+            ..
+        }]
+    ));
+    m.ingest(
+        m.scope,
+        Event::Pending {
+            request: Some(2),
+            peer: B,
+            random_id: 44,
+            text: "Пин-код: 1111".into(),
+        },
+    );
+    assert!(!m.guard.transient(B));
+    assert!(!m.replies.contains_key(&B));
+    assert_eq!(m.composer(A), "ordinary draft");
+    assert!(m.composer(B).is_empty());
+}
+
+#[test]
+fn volatile_text_never_enters_draft_or_resume_when_warnings_are_off() {
+    let ctx = Context::default();
+    let mut m = model();
+    m.guard.enabled = false;
+    m.drafts.insert(A.0, "safe".to_owned());
+    m.resume.view.set_cursor(A, Some(2));
+    m.update_composer(&ctx, A, "pin=0000".to_owned());
+    m.update_composer(&ctx, A, "in=000".to_owned());
+    assert!(m.guard.transient(A));
+    assert_eq!(m.drafts[&A.0], "safe");
+    assert_eq!(m.resume.view.cursor(A), Some(2));
+    assert!(!m.draft_changed);
+    m.request_send(A);
+    assert!(m.guard.pending.is_none());
+    assert!(matches!(
+        m.commands.as_slice(),
+        [Command::Send { peer: A, .. }]
+    ));
+    m.ingest(m.scope, Event::Auth(Auth::Offline));
+    assert!(m.guard.pending.is_none() && m.guard.volatile.is_empty());
+    assert_eq!(m.resume.drafts(&m.drafts)[&A.0], "safe");
+    m.ingest(m.scope, Event::Auth(Auth::Authorized));
+    assert_eq!(m.composer(A), "safe");
+}
+
+#[test]
+fn import_presets_undo_and_older_preferences_preserve_the_reviewed_choice() {
+    use oblique_migration::{preview_preset, rollback};
+    use std::{fs, sync::atomic::AtomicBool};
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::lab_dir(&temp).unwrap();
+    let input = root.join("safety.mawpreset");
+    let dest = root.join("selection");
+    fs::write(
+        &input,
+        br#"{"format":"mawgram-preset-v1","settings":{"exd_paste_guard":false}}"#,
+    )
+    .unwrap();
+    let plan = preview_preset(&input)
+        .unwrap()
+        .review_against(None)
+        .unwrap();
+    let patch = plan.sparse_overrides().cloned().unwrap();
+    let current = plan.commit(&dest, &AtomicBool::new(false)).unwrap();
+    assert!(!imported(Some(&current)));
+    let mut old = serde_json::to_value(Settings::default()).unwrap();
+    old.as_object_mut().unwrap().remove("paste_guard");
+    let mut settings: Settings = serde_json::from_value(old).unwrap();
+    assert!(settings.paste_guard);
+    settings.apply_change(None, Some(&current), false, Some(&patch));
+    assert!(!settings.paste_guard);
+    settings.overlay(&oblique_migration::Preferences::default());
+    assert!(!settings.paste_guard);
+    let mut restored: Settings =
+        serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+    assert!(!restored.paste_guard);
+    let previous = rollback(&dest).unwrap();
+    restored.apply_change(Some(&current), previous.as_ref(), true, None);
+    assert!(restored.paste_guard);
+    restored.apply_change(None, Some(&current), false, None);
+    assert!(!restored.paste_guard);
+}
+
+fn draw(ctx: &Context, m: &mut Model, events: Vec<Input>, label: &str) -> Option<egui::Pos2> {
+    let mut settings = Settings {
+        active: m.scope.account.0,
+        ..Settings::default()
+    };
+    let mut wallpaper = Default::default();
+    let input = egui::RawInput {
+        focused: true,
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440., 840.),
+        )),
+        events,
+        ..Default::default()
+    };
+    let output = ctx.run_ui(input, |ui| {
+        let p = settings.theme.palette(false);
+        chats::render(ui, m, &mut settings, p, &mut wallpaper);
+        crate::actions::confirm(ctx, m);
+    });
+    let hit = output.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+        _ => None,
+    });
+    output.drop_without_applying_deltas();
+    hit
+}
+
+fn click(ctx: &Context, m: &mut Model, label: &str) {
+    draw(ctx, m, vec![], "");
+    let pos = draw(ctx, m, vec![], label).expect("visible button");
+    let button = |pressed| Input::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    draw(ctx, m, vec![Input::PointerMoved(pos), button(true)], "");
+    draw(ctx, m, vec![button(false)], "");
+}
+
+#[test]
+fn real_split_composer_handles_paste_cancel_confirm_and_restore() {
+    let ctx = Context::default();
+    let mut m = model();
+    m.drafts.insert(A.0, "first pane".into());
+    m.drafts.insert(B.0, "safe 🌕 ".into());
+    draw(&ctx, &mut m, vec![], "");
+    let id = chat_keys::composer_id(m.scope, B);
+    ctx.memory_mut(|mem| mem.request_focus(id));
+    draw(&ctx, &mut m, vec![], "");
+    let index = m.resume.view.cursor(B);
+    m.commands.clear();
+    m.draft_changed = false;
+    draw(&ctx, &mut m, vec![Input::Paste("TestWord1".into())], "");
+    assert!(m.guard.transient(B) && !m.guard.transient(A));
+    assert!(m.composer(B).contains("TestWord1"));
+    assert!(!looks_like_secret(m.composer(B)));
+    assert_eq!(m.resume.view.cursor(B), index);
+    assert!(!m.draft_changed && m.resume.view.valid(&m.drafts));
+    assert!(m.drafts[&B.0] == "safe 🌕 ");
+    assert!(m.commands.iter().all(|c| matches!(c, Command::Typing(B))));
+    assert!(
+        !egui::TextEdit::load_state(&ctx, id)
+            .unwrap()
+            .undoer()
+            .has_undo(&Default::default())
+    );
+    m.commands.clear();
+    click(&ctx, &mut m, "Вернуть черновик");
+    assert!(!m.guard.transient(B) && m.composer(B) == "safe 🌕 ");
+    ctx.memory_mut(|mem| mem.request_focus(id));
+    draw(&ctx, &mut m, vec![Input::Text("pin=0000".into())], "");
+    assert!(m.guard.transient(B));
+    m.commands.clear();
+    m.request_send(B);
+    click(&ctx, &mut m, "Отмена");
+    assert!(m.guard.pending.is_none() && m.guard.transient(B));
+    assert!(m.commands.is_empty() && m.send_requested.is_empty());
+    m.request_send(B);
+    click(&ctx, &mut m, "Всё равно отправить");
+    assert!(m.guard.pending.is_none() && m.send_requested.contains_key(&B));
+    assert!(
+        matches!(m.commands.as_slice(), [Command::Send {peer:B, text, ..}] if text.contains("pin=0000"))
+    );
+    assert!(m.composer(A) == "first pane" && m.drafts[&B.0] == "safe 🌕 ");
+}
+
+#[test]
+fn oversized_pastes_and_pending_focus_loss_fail_closed() {
+    let ctx = Context::default();
+    let mut m = model();
+    draw(&ctx, &mut m, vec![], "");
+    let id = chat_keys::composer_id(m.scope, A);
+    ctx.memory_mut(|mem| mem.request_focus(id));
+    draw(
+        &ctx,
+        &mut m,
+        vec![Input::Paste(format!("{}pin=0000", "a ".repeat(2048)))],
+        "",
+    );
+    assert!(m.guard.transient(A) && !m.drafts.contains_key(&A.0));
+    assert_eq!(m.composer(A).chars().count(), 4096);
+    m.commands.clear();
+    m.request_send(A);
+    assert!(m.guard.pending.is_some());
+    let mut settings = Settings::default();
+    let mut wallpaper = Default::default();
+    ctx.run_ui(
+        egui::RawInput {
+            focused: false,
+            ..Default::default()
+        },
+        |ui| {
+            let p = settings.theme.palette(false);
+            chats::render(ui, &mut m, &mut settings, p, &mut wallpaper);
+        },
+    )
+    .drop_without_applying_deltas();
+    assert!(m.guard.pending.is_none() && m.commands.is_empty());
+    m.update_composer(&ctx, A, String::new());
+    m.update_composer(&ctx, A, "ordinary".into());
+    assert!(!m.guard.transient(A));
+    assert_eq!(m.drafts[&A.0], "ordinary");
+}
+
+#[test]
+fn encrypted_reopen_keeps_only_the_safe_draft_and_cursor_before_confirmation() {
+    use crate::profile::{Local, Reply};
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::lab_dir(&temp).unwrap().join("synthetic");
+    let ctx = Context::default();
+    let mut m = model();
+    let slot = m.scope.account.0;
+    let open = |create| {
+        Local::unlock(
+            &root,
+            Zeroizing::new("only-a-local-fixture".into()),
+            create,
+            Settings {
+                active: slot,
+                slots: vec![slot],
+                ..Default::default()
+            },
+            ctx.clone(),
+        )
+        .unwrap()
+    };
+    let (local, mut settings) = open(true);
+    m.drafts.insert(A.0, "safe 🌕".into());
+    m.resume.view.set_cursor(A, Some(5));
+    m.update_composer(&ctx, A, "pin=0000".into());
+    m.update_composer(&ctx, B, "secret: Test".into());
+    m.request_send(A);
+    assert!(m.guard.pending.is_some() && m.commands.is_empty());
+    m.capture_view();
+    settings.paste_guard = false;
+    local.settings(&settings).unwrap();
+    local
+        .drafts(slot, m.resume.drafts(&m.drafts), &m.resume.view)
+        .unwrap();
+    local.finish();
+    let (local, restored) = open(false);
+    assert!(!restored.paste_guard);
+    local.read(m.scope).unwrap();
+    let Ok(Reply::Drafts(scope, drafts, view)) = local
+        .replies
+        .recv_timeout(std::time::Duration::from_secs(5))
+    else {
+        panic!("could not reopen the synthetic draft record");
+    };
+    assert_eq!(scope, m.scope);
+    assert_eq!(drafts.len(), 1);
+    assert!(drafts.get(&A.0).is_some_and(|s| s == "safe 🌕"));
+    assert!(view.valid(&drafts));
+    assert_eq!(view.cursor(A), Some(5));
+    assert_eq!(view.cursor(B), None);
+    local.finish();
+}
+
+#[test]
+fn message_edit_requires_fresh_review_after_every_change() {
+    let ctx = Context::default();
+    let mut m = model();
+    let row = &m.timelines[&A].rows[1];
+    let editor = egui::Id::unique(("change", m.scope, A, row.id)).with("edit");
+    m.change = crate::actions::Change::new(m.scope, row, false);
+    draw(&ctx, &mut m, vec![], "");
+    draw(&ctx, &mut m, vec![], "");
+    m.commands.clear();
+    let ack = "Я проверил чат и хочу сохранить изменения";
+    let save = "Сохранить изменения";
+    ctx.memory_mut(|mem| mem.request_focus(editor));
+    draw(&ctx, &mut m, vec![Input::Paste(" pin=0000".into())], "");
+    click(&ctx, &mut m, save);
+    assert!(m.change.is_some() && m.commands.is_empty());
+    click(&ctx, &mut m, ack);
+    ctx.memory_mut(|mem| mem.request_focus(editor));
+    draw(&ctx, &mut m, vec![Input::Text("1".into())], "");
+    click(&ctx, &mut m, save);
+    assert!(m.change.is_some() && m.commands.is_empty());
+    click(&ctx, &mut m, ack);
+    click(&ctx, &mut m, save);
+    assert!(m.change.is_none());
+    assert!(
+        matches!(m.commands.as_slice(),[Command::Edit {peer:A, text, ..}] if text.contains("pin=00001"))
+    );
+}

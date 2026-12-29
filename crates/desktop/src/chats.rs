@@ -480,7 +480,9 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         p.text,
                     );
                     let draft = m.drafts.get(&d.peer.0).filter(|d| !d.is_empty());
-                    let preview = if let Some(text) = draft {
+                    let preview = if m.guard.transient(d.peer) {
+                        "Черновик только в памяти".to_owned()
+                    } else if let Some(text) = draft {
                         format!("Черновик  {}", text.chars().take(85).collect::<String>())
                     } else {
                         d.preview.chars().take(85).collect()
@@ -974,16 +976,16 @@ fn pane(
                 });
             }
             ui.add_enabled_ui(m.drafts_ready, |ui| {
+                crate::paste_guard::warning(ui, m, peer, p);
                 ui.horizontal(|ui| {
                     let width = ui.available_width() - 55.;
-                    let mut empty = String::new();
-                    let draft = m.drafts.get_mut(&peer.0).unwrap_or(&mut empty);
                     Frame::new()
                         .fill(p.panel)
                         .corner_radius(p.round)
                         .inner_margin(12)
                         .show(ui, |ui| {
-                            let edit = TextEdit::multiline(draft)
+                            let mut draft = std::borrow::Cow::Borrowed(m.composer(peer));
+                            let edit = TextEdit::multiline(&mut draft)
                                 .id(chat_keys::composer_id(m.scope, peer))
                                 .event_filter(chat_keys::EDIT_KEYS)
                                 .desired_rows(1)
@@ -1000,14 +1002,23 @@ fn pane(
                                 .inner;
                             let response = output.response;
                             let mut state = output.state;
+                            let was_transient = m.guard.transient(peer);
+                            if response.changed() && m.drafts_ready {
+                                m.update_composer(ui.ctx(), peer, draft.into_owned());
+                            }
+                            let transient = m.guard.transient(peer);
+                            if was_transient || transient {
+                                state.clear_undoer();
+                            }
                             if let Some(t) = m.timelines.get_mut(&peer) {
                                 if response.clicked() || response.changed() {
                                     t.passive = false;
                                     t.restore_cursor = None;
                                 }
                                 if let Some(index) = t.restore_cursor.take() {
-                                    let cursor =
-                                        egui::text::CCursor::new(index.min(draft.chars().count()));
+                                    let cursor = egui::text::CCursor::new(
+                                        index.min(m.composer(peer).chars().count()),
+                                    );
                                     state.cursor.set_char_range(Some(
                                         egui::text::CCursorRange::one(cursor),
                                     ));
@@ -1015,16 +1026,18 @@ fn pane(
                                     ui.ctx().request_repaint();
                                 }
                             }
-                            if m.drafts_ready && (response.has_focus() || response.changed()) {
+                            if !transient
+                                && m.drafts_ready
+                                && (response.has_focus() || response.changed())
+                            {
                                 let index = state
                                     .cursor
                                     .char_range()
-                                    .filter(|_| !draft.is_empty())
+                                    .filter(|_| !m.composer(peer).is_empty())
                                     .map(|range| range.primary.index.0);
                                 m.draft_changed |= m.resume.view.set_cursor(peer, index);
                             }
                             if response.changed() {
-                                m.draft_changed = true;
                                 let id = ui.scope_id().with(("typing", m.scope, peer));
                                 let now = ui.input(|i| i.time);
                                 if ui.data(|d| d.get_temp::<f64>(id).is_none_or(|t| now - t > 4.)) {
@@ -1033,11 +1046,6 @@ fn pane(
                                 }
                             }
                         });
-                    if !empty.is_empty() {
-                        m.drafts.insert(peer.0, empty);
-                    } else if m.drafts.get(&peer.0).is_some_and(String::is_empty) {
-                        m.drafts.remove(&peer.0);
-                    }
                     if icon(ui, Glyph::Send, "Отправить", false, p).clicked() {
                         m.request_send(peer);
                     }
@@ -1067,6 +1075,10 @@ pub fn render(
     p: Palette,
     wallpaper: &mut oblique_wallpaper::Wallpaper,
 ) -> Option<Route> {
+    m.guard.enabled = s.paste_guard;
+    if m.primary.is_none() || !s.paste_guard {
+        m.guard.pending = None;
+    }
     crate::attachment::status(ui, m);
     let w = ui.available_width();
     let compact = w < 790.;
@@ -1182,5 +1194,6 @@ pub fn render(
     }
     let route = pane(ui, m, peer, false, &mut style, s, split).or(route);
     details::modal(ui.ctx(), m, p, split);
+    crate::paste_guard::confirm(ui.ctx(), m, split, p);
     route
 }

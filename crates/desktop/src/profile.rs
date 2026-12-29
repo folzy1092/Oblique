@@ -109,6 +109,8 @@ pub struct Settings {
     pub active: u64,
     pub compact: bool,
     pub quick: bool,
+    #[serde(default = "crate::paste_guard::default_enabled")]
+    pub paste_guard: bool,
     pub profile: bool,
     pub use_ipv6: bool,
     pub proxy: Option<std::net::SocketAddr>,
@@ -123,6 +125,7 @@ impl Default for Settings {
             active: 1,
             compact: false,
             quick: true,
+            paste_guard: crate::paste_guard::default_enabled(),
             profile: true,
             use_ipv6: false,
             proxy: None,

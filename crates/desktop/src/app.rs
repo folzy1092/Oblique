@@ -184,6 +184,9 @@ impl App {
         if page != Page::Login {
             self.model.qr = None;
         }
+        if page != Page::Chats {
+            self.model.guard.pending = None;
+        }
         if page != Page::Settings {
             self.plugins = Default::default();
         }
@@ -915,13 +918,24 @@ impl App {
                 .checkbox(&mut self.settings.theme.motion, "Анимация при наведении")
                 .changed();
         });
+        ui.strong("Безопасность сообщений");
+        dirty |= ui
+            .checkbox(
+                &mut self.settings.paste_guard,
+                "Спрашивать перед отправкой паролей и ключей",
+            )
+            .changed();
+        ui.weak("Проверка проходит на этом устройстве. Возможные секреты не сохраняются в черновиках даже при отключённых предупреждениях.");
         if let Some(import) = &self.wizard.current
             && !import.presets().is_empty()
         {
             ui.collapsing("Наборы MawGram", |ui| {
                 for (index, set) in import.presets().iter().enumerate() {
                     let theme = wizard::from_preferences(set);
-                    let title = format!("Набор {} · {}", index + 1, theme.mode.name());
+                    let mut title = format!("Набор {} · {}", index + 1, theme.mode.name());
+                    if self.settings.paste_guard && set.bool("exd_paste_guard") == Some(false) {
+                        title.push_str(" · отключит предупреждения о секретах");
+                    }
                     if ui.button(title).clicked() {
                         self.settings.overlay(set);
                         dirty = true;

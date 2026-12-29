@@ -155,11 +155,12 @@ Split-View доступен из меню собеседника и быстры
 python3 -B -m unittest discover -s qa/inventory
 python3 -B qa/inventory/generate.py /path/to/MawGram --check
 python3 -B qa/inventory/legacy_probe.py qt /path/to/MawGram
+python3 -B qa/inventory/legacy_probe.py paste /path/to/MawGram
 python3 -B qa/inventory/legacy_probe.py arrows /path/to/MawGram
 python3 -B qa/inventory/legacy_probe.py plugins /path/to/MawGram
 ```
 
-Последние три команды предназначены для Linux с bubblewrap, C++20, Qt 6 development
+Последние четыре команды предназначены для Linux с bubblewrap, C++20, Qt 6 development
 и Python development. Нужен заранее заполненный кэш Cargo для автономной сборки.
 Все исполняемые пробы запускаются без сети, с временным домашним каталогом.
 Пробы не принимают путь к профилю. При отсутствии изоляции проверки завершаются
@@ -171,6 +172,11 @@ python3 -B qa/inventory/legacy_probe.py plugins /path/to/MawGram
   переносимый пресеты прошли старую запись и чтение и Rust-проверку. Отдельный
   процесс прочёл неизменяемый источник, выполнил commit, reopen и rollback и
   сравнил исходные байты. Это частичная проверка MIG-10 без Qt-профиля авторизации.
+* Сравнение `LooksLikeSecret` из закреплённого `extera/exd_safety.cpp` с
+  [классификатором Rust](crates/desktop/src/paste_guard/detect.rs) дало одинаковый
+  результат на 1 648 синтетических сообщениях. В обеих реализациях возможны
+  ложные срабатывания и пропуски. Проба не проверяет системный буфер обмена,
+  предупреждения о ссылках или нативную отрисовку.
 * Исходный тест ветки со служебным сетевым объектом прошёл разбор данных,
   жизненный цикл запроса и восемь случаев векторной отрисовки.
 * **Сбой** на CPython 3.12. Неизменённый тест main получил UNKNOWN_SOURCE и
