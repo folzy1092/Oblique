@@ -16,6 +16,7 @@ mod metrics;
 mod model;
 mod plugins;
 mod profile;
+mod setup;
 mod theme;
 mod updates;
 mod view;

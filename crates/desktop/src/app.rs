@@ -67,6 +67,7 @@ pub struct App {
     page: Page,
     settings: Settings,
     wizard: Wizard,
+    setup: Option<crate::setup::Setup>,
     plugins: crate::plugins::Pane,
     diagnostics: crate::metrics::Diagnostics,
     updates: crate::updates::Updates,
@@ -135,6 +136,7 @@ impl App {
             startup,
             settings,
             wizard,
+            setup: None,
             plugins: Default::default(),
             diagnostics: Default::default(),
             updates: Default::default(),
@@ -188,6 +190,9 @@ impl App {
         }
         if page != Page::Settings {
             self.plugins = Default::default();
+        }
+        if page != Page::Unlock {
+            self.setup = None;
         }
         self.page = page;
     }
@@ -1094,6 +1099,9 @@ impl App {
         } else {
             "Открыть Oblique"
         });
+        if create && let Some(setup) = self.setup.as_mut() {
+            setup.show(ui);
+        }
         ui.label(
             "Локальная парольная фраза защищает данные на этом устройстве. Никому её не сообщайте.",
         );
@@ -1140,7 +1148,21 @@ impl App {
                 let pass = std::mem::take(&mut self.entry);
                 self.repeat.zeroize();
                 let root = self.startup.root.clone();
-                let initial = self.settings.clone();
+                let mut initial = if create && self.setup.is_none() {
+                    Settings::default()
+                } else {
+                    self.settings.clone()
+                };
+                if let Some(setup) = self.setup
+                    && (!create
+                        || self.local.is_some()
+                        || self.startup.lab
+                        || !setup.initialize(&mut initial))
+                {
+                    self.model
+                        .fail("Состав профиля изменился. Откройте мастер заново.");
+                    return;
+                }
                 let ctx = ui.ctx().clone();
                 self.run(ui.ctx(), move || {
                     let (local, prefs) = Local::unlock(&root, pass, create, initial, ctx)
@@ -1150,7 +1172,11 @@ impl App {
             }
         }
         if create && ui.button("Назад").clicked() {
-            self.go(Page::Welcome);
+            self.go(if self.setup.is_some() {
+                Page::Wizard
+            } else {
+                Page::Welcome
+            });
         }
     }
     fn accounts(&mut self, ui: &mut Ui, p: Palette) {
@@ -1202,6 +1228,9 @@ impl App {
                     );
                 });
                 ui.add_space(15.);
+                if self.wizard.current.is_some() {
+                    ui.label("Настройки уже перенесены. Откройте мастер, чтобы продолжить или откатить перенос. При выборе нового профиля сохранённый отчёт останется доступен.");
+                }
                 if p.action(ui, "Перенести из MawGram", true).clicked() {
                     self.go(Page::Wizard);
                 }
@@ -1231,7 +1260,16 @@ impl App {
                         self.lab_select(self.settings.active);
                         return;
                     }
-                    self.back();
+                    if !self.startup.lab
+                        && !self.pass_exists
+                        && self.local.is_none()
+                        && self.wizard.current.is_some()
+                    {
+                        self.setup = Some(Default::default());
+                        self.go(Page::Unlock);
+                    } else {
+                        self.back();
+                    }
                 }
             }
             Page::Accounts => self.accounts(ui, p),
@@ -1435,6 +1473,7 @@ impl eframe::App for App {
                     });
                     let target = match self.page {
                         Page::Welcome => 424.,
+                        Page::Unlock if self.setup.is_some() => 575.,
                         Page::Unlock | Page::Login => 385.,
                         Page::About => 370.,
                         _ => 740.,
@@ -1570,6 +1609,87 @@ mod tests {
             self.draw(vec![]);
         }
     }
+    #[test]
+    fn new_vault_from_reviewed_preferences_prepares_only_empty_slots() {
+        use oblique_store::Record;
+        use std::sync::atomic::AtomicBool;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = crate::lab_dir(&tmp).unwrap();
+        let root = base.join("profile");
+        oblique_store::private_directory(&root).unwrap();
+        let src = base.join("sample.mawpreset");
+        let bytes =
+            br##"{"format":"mawgram-preset-v1","settings":{"maw_accent_color":"#30517C"}}"##;
+        std::fs::write(&src, bytes).unwrap();
+        let import = root.join("import");
+        let current = oblique_migration::preview_preset(&src)
+            .unwrap()
+            .review_against(None)
+            .unwrap()
+            .commit(&import, &AtomicBool::new(false))
+            .unwrap();
+        // Only generated settings and a new disposable vault. No network command.
+        let new_app = || {
+            let mut lab = Lab::new(root.clone(), false);
+            lab.app.startup.lab = false;
+            lab
+        };
+        let wait_local = |lab: &mut Lab| {
+            let start = Instant::now();
+            while lab.app.job.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                thread::sleep(Duration::from_millis(20));
+                lab.app.poll(&lab.ctx);
+            }
+            assert!(lab.app.local.is_some());
+            assert_eq!(lab.app.model.auth, Auth::Offline);
+            assert_eq!(lab.app.page, Page::Login);
+            assert_eq!(lab.app.settings.slots, [1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(lab.app.settings.active, 7);
+            assert_eq!(lab.app.settings.theme.accent, [48, 81, 124]);
+            assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
+            let local = lab.app.local.take().unwrap();
+            for slot in 1..=7 {
+                for key in [
+                    Record::Session(slot),
+                    Record::Owner(slot),
+                    Record::Outbox(slot),
+                    Record::Drafts(slot),
+                ] {
+                    assert!(local.store.read(key).unwrap().is_none());
+                }
+            }
+            local.finish();
+        };
+        let mut lab = new_app();
+        lab.click("Перенести из MawGram");
+        lab.click("Продолжить");
+        lab.click("Семь");
+        lab.click("Последний");
+        lab.click("Назад");
+        assert_eq!(lab.app.page, Page::Wizard);
+        assert!(lab.app.setup.is_none());
+        assert_eq!(lab.app.settings.slots, [1]);
+        assert!(!root.join("profile.redb").exists());
+        lab.click("Продолжить");
+        lab.click("Семь");
+        lab.click("Последний");
+        let phrase = "disposable test material";
+        lab.app.entry.push_str(phrase);
+        lab.app.repeat.push_str(phrase);
+        lab.click("Создать локальный профиль");
+        wait_local(&mut lab);
+        drop(lab);
+        let mut reopened = new_app();
+        assert_eq!(reopened.app.page, Page::Unlock);
+        assert!(reopened.app.setup.is_none());
+        reopened.app.entry.push_str(phrase);
+        reopened.click("Разблокировать");
+        wait_local(&mut reopened);
+        assert!(oblique_migration::reopen(&import).unwrap().as_ref() == Some(&current));
+        assert_eq!(std::fs::read(&src).unwrap(), bytes);
+    }
+
     #[test]
     fn lost_worker_drops_authorized_state_without_replaying_commands() {
         let tmp = tempfile::tempdir().unwrap();
