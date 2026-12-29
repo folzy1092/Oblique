@@ -93,3 +93,68 @@ envelope. They do not demonstrate interoperability with a running Qt reader
 or writer, a personal profile or live authentication. Fault tests inject
 disk/permission errors and terminate a process on either side of publication.
 They do not exhaust a real drive or simulate physical power failure.
+
+### MIG-07 scale and recovery lab
+
+Run the two scale tests on a disposable local filesystem with room for two
+48 MiB archives plus filesystem overhead. There is no source path argument.
+
+```sh
+cargo test --locked -p oblique-migration --features fixtures --lib fixtures::scale -- --nocapture --test-threads=1
+```
+
+The [lab](src/fixtures/scale.rs) compiles only for tests with `fixtures`.
+It creates its own temporary directories and uses the migration crate's
+private file opens, shared read locks, identity checks, exclusive creation,
+sync operations and real preference journal. Only the lab associates a
+separate archive with a journal profile by hashing its serialization. The
+two test profiles have different active slots and distinct hashes. This
+scheme cannot version unrelated cache changes to an identical profile.
+
+The [generator](src/fixtures/scale/pages.rs) produces local chat and message
+IDs, draft text and cursors, inert pending rows, packed 32×32 RGB PPM
+thumbnails and one 1024×1024 RGB PPM wallpaper in 16 bands per slot.
+Each source also has one unsupported extension per slot, counted and left
+out of staging. Only the generated page list is eligible. Each pass reads
+one page at a time, checks SHA-256 against the deterministic recipe and
+counts records from verified bytes. The limits are 256 KiB per page,
+384 pages and 48 MiB per archive, with a 90 s budget checked between
+pages per scan. The budget cannot interrupt a blocked system call.
+
+| Slot | Chats | Messages | Media thumbs | Emoji thumbs | Drafts | Pending | Themes |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 4,100 | 41,000 | 1,025 | 1,025 | 111 | 58 | 1 |
+| 0 | 2,300 | 23,000 | 575 | 575 | 63 | 33 | 1 |
+| 3 | 1,200 | 12,000 | 300 | 300 | 33 | 16 | 1 |
+| 4 | 1,000 | 10,000 | 250 | 250 | 28 | 15 | 1 |
+| 10 | 800 | 8,000 | 200 | 200 | 22 | 12 | 1 |
+| 7 | 599 | 5,990 | 150 | 150 | 17 | 8 | 1 |
+| 1 | 1 | 10 | 1 | 1 | 1 | 0 | 1 |
+| **All** | **10,000** | **100,000** | **2,501** | **2,501** | **275** | **142** | **7** |
+
+The test first accepts a smaller profile. Cancellation after 140 staged
+pages and a same-size bit flip in staging each preserve that selection.
+The retry verifies staging and checks the source again before committing.
+Repeating the journal commit leaves a single undo step. Fresh reader
+processes check the previous selection, the full selection, rollback to
+the previous selection and rollback to empty. Each reader regenerates
+the expected hashes without opening the source and compares its own
+counts with the preview. A separate test replaces an input with an
+identical copy under a new file identity and exceeds the page size limit.
+Both fail before publication.
+
+The local Linux x86-64 debug run with Rust 1.101.0 verified 41,570,086
+bytes across 280 files, with 197,440 bytes in the largest page and seven
+skips. Slot 10 was active and slot 3 remained offline.
+In one shared-host run the successful copy including both verification
+passes took 7.22 s, and the full large-profile scenario took 19.81 s.
+Sampling the serial scale test process's Linux `VmHWM` every 20 ms
+observed 3,428 KiB, excluding child processes and filesystem cache.
+
+The Windows x64 test target passed `cargo check`. Runtime checks on
+Windows x64 and Apple Silicon M5 remain open. These observations cover
+generated data and fresh reader processes only. They do not establish
+legacy cache compatibility, archive encryption, concurrent-writer or
+power-loss safety, lazy migration, network retries, GUI restart, sign-in
+or real message delivery. No production reader gained access to history,
+drafts, media, session data or any profile paths.

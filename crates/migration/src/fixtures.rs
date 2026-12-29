@@ -172,3 +172,6 @@ pub fn write_fixture(directory: &Path, slots: &[u8], active: u8) -> Result<(), E
 pub fn preview_fixture(directory: &Path) -> Result<Plan, Error> {
     Source::fixture(paths::checked_path(directory, false)?)
 }
+
+#[cfg(test)]
+mod scale;
