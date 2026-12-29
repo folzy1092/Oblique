@@ -9,6 +9,13 @@ from capture_native import child_environment, windows_temp
 
 
 class CaptureIsolation(unittest.TestCase):
+    def test_only_fixed_software_renderer_for_disposable_windows_capture(self):
+        with patch.dict(os.environ, {"GALLIUM_DRIVER": "llvmpipe"}, clear=True):
+            self.assertEqual(child_environment("sandbox", "root")["GALLIUM_DRIVER"], "llvmpipe")
+            self.assertNotIn("GALLIUM_DRIVER", child_environment("sandbox"))
+        with patch.dict(os.environ, {"GALLIUM_DRIVER": "unknown"}, clear=True):
+            self.assertNotIn("GALLIUM_DRIVER", child_environment("sandbox", "root"))
+
     def test_windows_prefers_the_unexpanded_native_tmp(self):
         native = r"C:\Users\SYNTH~1\AppData\Local\Temp"
         ambient = {"TMP": native, "TEMP": r"D:\Other", "TMPDIR": r"E:\Other",

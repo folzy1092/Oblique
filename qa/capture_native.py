@@ -121,6 +121,8 @@ def child_environment(sandbox, windows_root=None):
     inherited = ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG", "LC_ALL",
                  "DISPLAY", "XAUTHORITY", "LIBGL_ALWAYS_SOFTWARE", "LP_NUM_THREADS")
     env = {key: os.environ[key] for key in inherited if key in os.environ}
+    if windows_root is not None and os.environ.get("GALLIUM_DRIVER") == "llvmpipe":
+        env["GALLIUM_DRIVER"] = "llvmpipe"
     for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_RUNTIME_DIR",
                 "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"):
         env[key] = sandbox
@@ -146,6 +148,8 @@ def main():
     host_temp = capture_root()
     review = Path(tempfile.mkdtemp(prefix="oblique-review-", dir=host_temp)).resolve()
     index = {"target": target or "host-smoke", "binary_sha256": binary_hash, "runs": []}
+    if os.name == "nt" and os.environ.get("GALLIUM_DRIVER") == "llvmpipe":
+        index["requested_driver"] = "llvmpipe"
     for args in cases(opt.layout, opt.matrix):
         with tempfile.TemporaryDirectory(dir=review) as sandbox:
             env = child_environment(sandbox, host_temp if os.name == "nt" else None)

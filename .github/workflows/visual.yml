@@ -52,6 +52,23 @@ jobs:
       - name: Check both Windows capture directories before isolating the child environment
         if: runner.os == 'Windows'
         run: cargo test --locked -p oblique --features lab app::captures::tests::both_capture_directories_are_private_before_graphics -- --exact
+      - name: Supply software OpenGL only beside the disposable Windows lab executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'mesa-26.3.3.7z'
+          $digest = '13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c'
+          Invoke-WebRequest -Uri 'https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z' -OutFile $archive
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $digest) { throw 'Mesa digest mismatch' }
+          $dest = (Resolve-Path 'target/debug').Path
+          $files = @('opengl32.dll', 'libgallium_wgl.dll')
+          foreach ($file in $files) {
+            $out = Join-Path $dest $file
+            if (Test-Path $out) { throw 'Unexpected existing OpenGL library' }
+            & 7z e $archive "-o$dest" "x64/$file"
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path $out -PathType Leaf)) { throw 'Missing Mesa component' }
+          }
+          'GALLIUM_DRIVER=llvmpipe' >> $env:GITHUB_ENV
       - name: Check the seven-slot wizard and four styles in light and dark modes
         # Use the same runner shell and native process token as the
         # directory preflight. Rust still validates owner and grants.
