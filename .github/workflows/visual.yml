@@ -84,7 +84,8 @@ jobs:
           from capture_native import capture_root
 
           exe = "oblique.exe" if os.name == "nt" else "oblique"
-          result = subprocess.check_output([sys.executable, "qa/capture_native.py", Path("target/debug") / exe])
+          result = subprocess.check_output([sys.executable, "qa/capture_native.py", Path("target/debug") / exe,
+                                            "--layout", "scaled"])
           data = json.loads(result)
           if data["count"] != 29 or not re.fullmatch("oblique-review-[a-zA-Z0-9_-]+", data["directory"]):
               raise ValueError("Invalid evidence summary")

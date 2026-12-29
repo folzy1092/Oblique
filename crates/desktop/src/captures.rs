@@ -51,6 +51,7 @@ const WIZARD: &[(&str, Page, Next)] = &[
 struct Case {
     wizard: bool,
     points: [u32; 2],
+    zoom: f32,
     accent: [u8; 3],
     accounts: u64,
     split: bool,
@@ -70,7 +71,7 @@ impl Case {
         }
         let points = match arg(1, "normal") {
             "narrow" => [490, 700],
-            "small" => [1280, 720],
+            "small" | "scaled" => [1280, 720],
             "normal" => [1340, 820],
             "large" => [1440, 900],
             "wide" => [1920, 1080],
@@ -104,6 +105,11 @@ impl Case {
         Ok(Self {
             wizard,
             points,
+            zoom: if arg(1, "normal") == "scaled" {
+                0.75
+            } else {
+                1.0
+            },
             accent,
             accounts,
             split,
@@ -254,6 +260,10 @@ fn encode(image: &egui::ColorImage, points: [u32; 2], scale: f32) -> Check<Vec<u
         || w.checked_mul(h) != Some(image.pixels().len())
         || image.pixels().is_empty()
     {
+        eprintln!(
+            "Capture mismatch. Received {w}x{h} px, requested {}x{} pt at {scale}",
+            points[0], points[1]
+        );
         return Err("Viewport size mismatch. Check display size and scale");
     }
     let first = image.pixels()[0].to_array();
@@ -569,7 +579,7 @@ pub(crate) fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("io.github.folzy1092.Oblique.LabCapture")
-            .with_inner_size(case.points.map(|v| v as f32))
+            .with_inner_size(case.points.map(|v| v as f32 * case.zoom))
             .with_icon(crate::icon()),
         ..Default::default()
     };
@@ -578,6 +588,7 @@ pub(crate) fn run() -> eframe::Result {
         "Oblique · Синтетические снимки",
         options,
         Box::new(move |cc| {
+            cc.egui_ctx.set_zoom_factor(case.zoom);
             let app = case.start(root, &cc.egui_ctx);
             Ok(Box::new(Runner {
                 app,
@@ -663,6 +674,8 @@ mod tests {
         assert_eq!(case.accounts, 1);
         assert_eq!(case.points, [1340, 1240]);
         assert!(Case::parse(&["wizard"]).unwrap().wizard);
+        let scaled = Case::parse(&["wizard", "scaled"]).unwrap();
+        assert_eq!(scaled.points.map(|v| v as f32 * scaled.zoom), [960., 540.]);
     }
 
     #[test]

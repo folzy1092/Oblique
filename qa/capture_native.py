@@ -16,6 +16,7 @@ import tempfile
 LAYOUTS = {
     "narrow": [490, 700],
     "small": [1280, 720],
+    "scaled": [1280, 720],
     "normal": [1340, 820],
     "large": [1440, 900],
     "wide": [1920, 1080],
@@ -68,6 +69,7 @@ def verify(folder, summary, args, binary_hash, target):
     require(len(frames) == summary["count"] == expected, "Incomplete capture")
     case = data["case"]
     require(case["wizard"] == wizard and case["points"] == LAYOUTS[args[1]], "Wrong case")
+    require(case.get("zoom", 1) == (0.75 if args[1] == "scaled" else 1), "Wrong test zoom")
     if not wizard:
         require(case["accent"] == ACCENTS[args[2]] and case["accounts"] == (7 if args[3] == "seven" else 1)
                 and case["split"] == (args[4] == "split") and case["state"] == args[5],
