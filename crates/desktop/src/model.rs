@@ -241,7 +241,7 @@ impl Model {
                 self.auth = Auth::Qr;
                 self.qr = Some(image);
             }
-            Event::Failed(err) => self.fail(err.to_string()),
+            Event::Failed(err) => self.fail(crate::errors::network(err)),
             _ if self.auth != Auth::Authorized => (),
             Event::Dialogs(dialogs) => {
                 self.loading = false;

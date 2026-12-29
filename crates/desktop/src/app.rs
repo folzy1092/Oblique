@@ -108,7 +108,7 @@ impl App {
                 }
                 wizard.current = profile;
             }
-            Err(e) => model.fail(e.to_string()),
+            Err(e) => model.fail(crate::errors::migration(e)),
         }
         let icon = crate::icon();
         let logo = ctx.load_texture(
@@ -315,7 +315,7 @@ impl App {
         if let Some(old) = self.client.take() {
             self.go(Page::Accounts);
             self.run(ctx, move || {
-                old.shutdown().map_err(|e| e.to_string())?;
+                old.shutdown().map_err(crate::errors::network)?;
                 Ok(Completion::Disconnected(slot))
             });
         } else {
@@ -404,10 +404,11 @@ impl App {
             socks5: self.settings.proxy,
         };
         let wake = ctx.clone();
-        self.run(ctx,move|| profile::connect(scope,store,network,wake).map(Completion::Connected).map_err(|err|match err {
-            tg::Failure::Credentials=>"Для входа нужны собственные API ID и API hash Oblique в системном хранилище. Подключение не начато.".into(),
-            _=>err.to_string(),
-        }));
+        self.run(ctx, move || {
+            profile::connect(scope, store, network, wake)
+                .map(Completion::Connected)
+                .map_err(crate::errors::network)
+        });
     }
     fn submit(&mut self, command: Command) {
         #[cfg(feature = "lab")]
@@ -509,7 +510,7 @@ impl App {
             .ok_or(tg::Failure::Offline)
             .and_then(|c| c.submit(self.model.scope, command));
         if let Err(e) = result {
-            self.model.fail(e.to_string());
+            self.model.fail(crate::errors::network(e));
         }
     }
 
@@ -584,7 +585,7 @@ impl App {
                     Ok(Some(e)) => e,
                     Ok(None) => break,
                     Err(e) => {
-                        self.model.fail(e.to_string());
+                        self.model.fail(crate::errors::network(e));
                         self.client = None;
                         break;
                     }
@@ -1020,7 +1021,7 @@ impl App {
                 let ctx = ui.ctx().clone();
                 self.run(ui.ctx(), move || {
                     let (local, prefs) = Local::unlock(&root, pass, create, initial, ctx)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(crate::errors::storage)?;
                     Ok(Completion::Unlocked(local, prefs))
                 });
             }

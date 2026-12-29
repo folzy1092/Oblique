@@ -4,6 +4,7 @@ mod actions;
 mod app;
 mod avatar;
 mod chats;
+mod errors;
 mod heights;
 mod model;
 mod profile;

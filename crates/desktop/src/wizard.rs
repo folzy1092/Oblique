@@ -116,26 +116,7 @@ impl Wizard {
             }
             Ok(Step::Saved) => self.status = Some("Файл настроек сохранён.".into()),
             Ok(_) => (),
-            Err(error) => {
-                self.status = Some(match error {
-                    mig::Error::Cancelled => "Перенос отменён до записи.".into(),
-                    mig::Error::Missing => {
-                        "Нужен каталог tdata с extera.json или экспортированный пресет.".into()
-                    }
-                    mig::Error::SourceChanged => {
-                        "Файлы изменились. Откройте их заново и ещё раз проверьте список.".into()
-                    }
-                    mig::Error::Busy => {
-                        "Файл занят. Полностью закройте MawGram и повторите попытку.".into()
-                    }
-                    mig::Error::UnsafePath => {
-                        "Нужна отдельная папка без ссылок и точек повторной обработки.".into()
-                    }
-                    mig::Error::NoSettings => "Совместимые настройки не найдены.".into(),
-                    mig::Error::NoSpace => "Недостаточно места для безопасной записи.".into(),
-                    _ => error.to_string(),
-                })
-            }
+            Err(error) => self.status = Some(crate::errors::migration(error)),
         }
         None
     }

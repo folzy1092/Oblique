@@ -1,0 +1,85 @@
+//! Only translate closed errors. Never forward paths, credentials or RPC payloads.
+use oblique_telegram::{Failure, VaultError};
+
+pub fn network(error: Failure) -> String {
+    use Failure::*;
+    match error {
+        Stale => "Аккаунт или экран изменился. Повторите действие в нужном чате.",
+        Busy => "Очередь запросов заполнена. Подождите немного.",
+        Stopped => "Сетевое соединение остановлено.",
+        Vault(VaultError::Locked) => "Сначала разблокируйте профиль.",
+        Vault(VaultError::Corrupt) => "Не удалось проверить данные профиля.",
+        Vault(VaultError::Unavailable) => "Хранилище профиля недоступно.",
+        Credentials => "Для входа нужны собственные API ID и API hash Oblique в системном хранилище. Проверьте их.",
+        Input => "Проверьте введённые данные.",
+        State => "Сейчас это действие недоступно.",
+        Offline => "Проверьте сеть и подключитесь заново.",
+        Proxy => "Не удалось подключиться к прокси.",
+        Timeout => "Время ожидания истекло. Проверьте результат перед повторной попыткой.",
+        FloodWait(seconds) => return format!("Telegram просит подождать {seconds} с. Повторите попытку позже."),
+        InvalidCode => "Неверный код входа.",
+        Expired => "Срок действия кода истёк. Запросите новый код.",
+        InvalidPassword => "Неверный облачный пароль Telegram.",
+        Revoked => "Сеанс Telegram завершён. Войдите снова.",
+        Identity => "Этот профиль привязан к другому аккаунту.",
+        Denied => "Telegram отклонил действие.",
+        Unsupported => "Клиент пока не поддерживает эту операцию или ответ Telegram.",
+        UnknownPeer => "Чат недоступен. Обновите список чатов.",
+        Changed => "Сообщение изменилось или недоступно. Обновите чат.",
+        Protocol => "Не удалось проверить ответ Telegram.",
+        Unconfirmed => "Подтверждение не получено. Проверьте результат в чате.",
+        Pending => "Перед выходом проверьте сообщения, ожидающие отправки.",
+        Server => "Telegram не смог выполнить запрос.",
+    }.into()
+}
+
+pub fn storage(error: oblique_store::Error) -> String {
+    use oblique_store::Error::*;
+    match error {
+        Unavailable => "Профиль занят или недоступен. Проверьте права на личную папку.",
+        Corrupt => "Профиль повреждён или его версия не поддерживается. Сохраните исходные файлы.",
+        Locked => "Неверная локальная фраза или данные профиля изменены.",
+        Invalid => "Проверьте размер записи и номер аккаунта.",
+        Credentials => "Параметры API Oblique недоступны в системном хранилище.",
+    }
+    .into()
+}
+
+pub fn migration(error: oblique_migration::Error) -> String {
+    use oblique_migration::Error::*;
+    match error {
+        UnsupportedSource => "Выберите поддерживаемую папку MawGram или файл настроек.",
+        UnsupportedSchema => "Поддерживаются настройки MawGram 0.7.0 и пресеты версии 1.",
+        UnsafePath => "Выберите отдельную локальную папку без ссылок и точек повторной обработки.",
+        Missing => "Папка или файл не найден. Выберите папку tdata с extera.json или экспортированный пресет.",
+        Permission => "Проверьте доступ к исходным файлам и права на личную папку Oblique.",
+        Busy => "Файл занят. Полностью закройте MawGram и повторите попытку.",
+        TooLarge => "Файл превышает допустимый размер или слишком сложен для импорта.",
+        Malformed => "Файл настроек повреждён. Сохраните оригинал и экспортируйте пресет заново.",
+        InvalidSetting => "Один из параметров имеет неверный тип или значение.",
+        NoSettings => "Совместимые настройки не найдены.",
+        ExportExists => "Выберите новое имя. Существующий файл сохранён.",
+        Checksum => "Контрольная сумма файла настроек не совпадает.",
+        SourceChanged => "Исходные файлы изменились. Откройте их заново и проверьте список.",
+        InvalidRoster => "В списке аккаунтов есть пропуски, повторы или недопустимые номера.",
+        ProfileConflict => "Папка назначения принадлежит другому профилю.",
+        NoSpace => "Недостаточно места для безопасной записи.",
+        Cancelled => "Перенос отменён до записи.",
+        CorruptJournal => "Журнал восстановления повреждён или несовместим. Сохраните его для проверки.",
+        StorageLimit => "Журнал переноса заполнен. Выберите новую личную папку.",
+        CheckAfterRestart => "Запись могла завершиться. Перезапустите Oblique и проверьте результат перед повторной попыткой.",
+        Io => "Не удалось выполнить файловую операцию. Проверьте расположение и права доступа.",
+    }.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn uncertain_results_require_verification_before_retry() {
+        assert!(network(Failure::Timeout).contains("Проверьте результат"));
+        assert!(network(Failure::FloodWait(317)).contains("317 с"));
+        assert!(migration(oblique_migration::Error::CheckAfterRestart).contains("Перезапустите"));
+        assert!(storage(oblique_store::Error::Locked).contains("локальная"));
+    }
+}
