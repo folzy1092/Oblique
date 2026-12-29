@@ -30,11 +30,15 @@ SUITES = {"smoke": (5, 5), "idle": (30, 60), "steady": (30, 600),
           "interaction": (30, 60)}
 
 
+class PreflightError(ValueError):
+    """Fixed CLI diagnostics only. Never include paths or underlying errors."""
+
+
 def identify(binary, target):
     """Catch an accidental production, wrong-architecture or foreign build."""
     if (not binary.is_file() or binary.resolve() != binary or binary.is_symlink()
             or not os.access(binary, os.X_OK)):
-        raise ValueError("Missing lab executable")
+        raise PreflightError("Missing or unsafe native release executable.")
     with binary.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
         if target == MAC:
             magic, arch, _, kind = struct.unpack_from("<4I", image)
@@ -47,9 +51,11 @@ def identify(binary, target):
                       and struct.unpack_from("<H", image, pe + 22)[0] & 0x2002 == 2)
         else:
             raise ValueError("Unsupported target")
-        markers = (b"--lab", "Oblique · Синтетический стенд".encode())
-        if not native or any(image.find(marker) < 0 for marker in markers):
-            raise ValueError("Missing native lab markers")
+        if not native:
+            raise PreflightError("Unexpected native executable format or architecture.")
+        # Optimized argument comparisons need not retain the literal flag.
+        if image.find(b"oblique-qa-v1 --lab") < 0:
+            raise PreflightError("Missing lab marker. Rebuild with --features lab.")
         return {"artifact_sha256": hashlib.sha256(image).hexdigest(), "artifact_bytes": len(image)}
 
 
@@ -208,11 +214,19 @@ def run(backend, sha, suite, trial):
     warmup, seconds = SUITES[suite]
     name = "oblique.exe" if backend.target == WINDOWS else "oblique"
     binary = ROOT / "target" / backend.target / "release" / name
-    info = identify(binary, backend.target)
+    try:
+        info = identify(binary, backend.target)
+    except PreflightError:
+        raise
+    except (OSError, ValueError, struct.error):
+        raise PreflightError("Cannot read the native release executable or its header.") from None
     if driver := requested_driver():
         info["requested_driver"] = driver
-    with (ROOT / "Cargo.lock").open("rb") as lock:
-        info["lock_sha256"] = hashlib.file_digest(lock, "sha256").hexdigest()
+    try:
+        with (ROOT / "Cargo.lock").open("rb") as lock:
+            info["lock_sha256"] = hashlib.file_digest(lock, "sha256").hexdigest()
+    except OSError:
+        raise PreflightError("Cannot read Cargo.lock.") from None
     private = ROOT / "private"
     private.mkdir(mode=0o700, exist_ok=True)
     if private.resolve() != private or private.is_symlink():
@@ -278,10 +292,12 @@ def main():
         parser.error("Native counters unavailable. Requires macOS arm64 or Windows x64 Python.")
     try:
         return run(backend, args.sha, args.suite, args.trial)
+    except PreflightError as error:
+        parser.error(str(error))
     except FileExistsError:
         parser.error("Results already exist. Use a new trial number.")
     except (OSError, ValueError, struct.error):
-        parser.error("Check the native release lab build, lockfile and private output directory.")
+        parser.error("Cannot write results. Check the private output directory.")
 
 
 if __name__ == "__main__":

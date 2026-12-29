@@ -165,16 +165,19 @@ class Runner(unittest.TestCase):
         binary.parent.mkdir(parents=True, exist_ok=True)
         data = bytearray(256)
         if target == MAC:
-            struct.pack_into("<4I", data, 0, 0xFEEDFACF, 0x0100000C, 0, 2)
+            # Thin arm64 Mach-O, CPU_SUBTYPE_ARM64_ALL, MH_EXECUTE.
+            data[:16] = bytes.fromhex("cffaedfe 0c000001 00000000 02000000")
         else:
             data[:2] = b"MZ"
             struct.pack_into("<I", data, 60, 80)
             data[80:86] = b"PE\0\0\x64\x86"
             data[102] = 2
             data[104:106] = b"\x0b\x02"
-        data += b"--lab"
         if lab:
-            data += "Oblique · Синтетический стенд".encode()
+            data += b"oblique-qa-v1 --lab"
+        else:
+            # Incidental CLI strings or a translated title cannot identify the lab.
+            data += "--lab-capture Oblique · Синтетический стенд".encode()
         binary.write_bytes(data)
         binary.chmod(0o700)
         return binary
@@ -199,6 +202,41 @@ class Runner(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_trial()
         self.spawn.assert_not_called()
+
+    def test_rejects_non_arm64_or_non_executable_macho_with_marker(self):
+        for offset, value in ((4, 0x01000007), (12, 6)):  # CPU_TYPE_X86_64, MH_DYLIB
+            binary = self.image()
+            with binary.open("r+b") as stream:
+                stream.seek(offset)
+                stream.write(struct.pack("<I", value))
+            with self.assertRaisesRegex(native.PreflightError, "format or architecture"):
+                self.run_trial()
+        self.spawn.assert_not_called()
+
+    def test_cli_identifies_preflight_failures_without_disclosing_paths_or_errors(self):
+        args = ["native.py", "--suite", "smoke", "--sha", "a" * 40, "--trial", "1"]
+
+        def check(message):
+            err = StringIO()
+            with patch.object(sys, "argv", args), patch.object(native, "counters", return_value=self.backend), \
+                    contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+                native.main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn(message, err.getvalue())
+            self.assertNotIn(str(self.root), err.getvalue())
+            self.assertNotIn("private-test", err.getvalue())
+            self.spawn.assert_not_called()
+
+        check("Missing or unsafe native release executable")
+        self.image().write_bytes(b"bad")
+        check("executable or its header")
+        self.image(lab=False)
+        check("Missing lab marker")
+        self.image()
+        with patch.object(native.hashlib, "file_digest", side_effect=OSError("private-test")):
+            check("Cannot read Cargo.lock")
+        with patch.object(native, "save", side_effect=OSError("private-test")):
+            check("private output directory")
 
     def test_cli_forbids_other_commands_and_redacts_bad_arguments(self):
         args = ["native.py", "--suite", "smoke", "--sha", "a" * 40, "--trial", "1"]
@@ -229,6 +267,14 @@ class Runner(unittest.TestCase):
                 self.assertEqual(child.get("GALLIUM_DRIVER"), expected)
                 self.assertNotIn("GITHUB_TOKEN", child)
                 self.assertNotIn("MESA_LOADER_DRIVER_OVERRIDE", child)
+
+    def test_mac_child_receives_only_isolated_paths(self):
+        ambient = {"GITHUB_ACTIONS": "true", "GALLIUM_DRIVER": "llvmpipe",
+                   "DYLD_INSERT_LIBRARIES": "private-test", "HOME": "private-test"}
+        with patch.object(os, "name", "posix"), patch.dict(os.environ, ambient, clear=True):
+            self.assertEqual(native.environment("sandbox"), {key: "sandbox" for key in (
+                "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR",
+                "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")})
 
     def test_windows_hosted_mesa_keeps_native_temp_separate_from_the_sandbox(self):
         ambient = {"SYSTEMROOT": r"C:\Windows", "GALLIUM_DRIVER": "llvmpipe",
