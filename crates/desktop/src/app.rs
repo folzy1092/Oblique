@@ -662,15 +662,15 @@ impl App {
                 ctx.request_repaint_after(deadline - now);
             }
         }
-        if let Some(wizard::Action::Changed) = self.wizard.poll() {
+        if let Some(wizard::Action::Changed {
+            previous,
+            undo,
+            patch,
+        }) = self.wizard.poll()
+        {
             let profile = self.wizard.current.as_ref();
-            self.settings.theme = profile.map(wizard::imported).unwrap_or_default();
-            self.settings.wallpaper = profile
-                .map(|p| wizard::wallpaper(p.preferences()))
-                .unwrap_or_default();
-            self.settings.quick = profile
-                .and_then(|p| p.bool("maw_quick_bar_enabled"))
-                .unwrap_or(true);
+            self.settings
+                .apply_change(previous.as_deref(), profile, undo, patch.as_ref());
             #[cfg(feature = "lab")]
             if self.startup.lab {
                 self.lab_drafts.clear();
@@ -890,9 +890,7 @@ impl App {
                     let theme = wizard::from_preferences(set);
                     let title = format!("Набор {} · {}", index + 1, theme.mode.name());
                     if ui.button(title).clicked() {
-                        self.settings.theme = theme;
-                        self.settings.wallpaper = wizard::wallpaper(set);
-                        self.settings.quick = set.bool("maw_quick_bar_enabled").unwrap_or(false);
+                        self.settings.overlay(set);
                         dirty = true;
                     }
                 }

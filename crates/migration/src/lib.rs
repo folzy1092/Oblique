@@ -90,6 +90,15 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Local correlation for an encrypted UI undo record. Only validated
+    /// non-secret import fields enter this digest. Never an authentication ID.
+    pub fn selection_digest(&self) -> Result<[u8; 32], Error> {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, self).map_err(|_| Error::Malformed)?;
+        Ok(digest.finalize().into())
+    }
+
     pub fn summary(&self) -> &Summary {
         &self.summary
     }
@@ -198,6 +207,7 @@ pub(crate) enum Selection {
 /// and never persisted in the journal, exported or exposed through Debug.
 pub struct Plan {
     source: source::Source,
+    sparse: Option<Preferences>,
     snapshot: source::Snapshot,
     selection: Selection,
     profile: Profile,
@@ -212,6 +222,12 @@ impl fmt::Debug for Plan {
 }
 
 impl Plan {
+    /// The keys supplied by the selected file before any journal merge.
+    /// None is a replacement. An empty set preserves all native choices.
+    pub fn sparse_overrides(&self) -> Option<&Preferences> {
+        self.sparse.as_ref()
+    }
+
     pub fn summary(&self) -> &Summary {
         self.profile.summary()
     }

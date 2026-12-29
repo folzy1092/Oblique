@@ -250,6 +250,8 @@ impl Source {
         profile.summary.required_bytes = journal::estimate(&profile)?;
         profile.validate()?;
         Ok(Plan {
+            sparse: (self.applies_explicit_only() || profile.preferences.len() == 0)
+                .then(|| profile.preferences.clone()),
             source: self,
             selection: crate::Selection::Unspecified,
             snapshot,

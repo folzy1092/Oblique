@@ -121,6 +121,7 @@ impl Plan {
         Ok(Self {
             profile,
             source: self.source.clone(),
+            sparse: self.sparse.clone(),
             selection: self.selection.clone(),
             snapshot: self.snapshot.clone(),
         })

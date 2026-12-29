@@ -5,6 +5,7 @@
 )]
 mod actions;
 mod app;
+mod appearance;
 mod attachment;
 mod avatar;
 mod chats;

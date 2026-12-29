@@ -101,6 +101,8 @@ pub fn connect(
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub theme: Theme,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import_undo: Vec<crate::appearance::Checkpoint>,
     #[serde(default)]
     pub wallpaper: oblique_wallpaper::Settings,
     pub slots: Vec<u64>,
@@ -115,6 +117,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: Theme::default(),
+            import_undo: Vec::new(),
             wallpaper: Default::default(),
             slots: vec![1],
             active: 1,
@@ -131,7 +134,8 @@ impl Settings {
         (1..=100).find(|slot| !self.slots.contains(slot))
     }
     fn valid(&self) -> bool {
-        self.slots.len() <= 100
+        self.import_undo.len() <= 1024
+            && self.slots.len() <= 100
             && self.slots.contains(&self.active)
             && self.slots.iter().all(|s| (1..=100).contains(s))
             && self.slots.iter().collect::<HashSet<_>>().len() == self.slots.len()

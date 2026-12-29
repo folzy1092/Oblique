@@ -16,7 +16,7 @@ type Response = Result<Step, mig::Error>;
 enum Step {
     Source,
     Preview(Plan),
-    Finished(Option<Profile>),
+    Finished(Option<Profile>, Option<mig::Preferences>),
     Saved,
 }
 #[derive(Default)]
@@ -32,7 +32,11 @@ pub struct Wizard {
 
 pub enum Action {
     Return,
-    Changed,
+    Changed {
+        previous: Option<Box<Profile>>,
+        undo: bool,
+        patch: Option<mig::Preferences>,
+    },
 }
 
 pub fn wallpaper(profile: &mig::Preferences) -> oblique_wallpaper::Settings {
@@ -127,7 +131,7 @@ impl Wizard {
             Ok(Step::Preview(plan)) if !self.cancel.load(Ordering::Acquire) => {
                 self.plan = Some(plan)
             }
-            Ok(Step::Finished(profile)) => {
+            Ok(Step::Finished(profile, patch)) => {
                 self.status = Some(
                     if profile.is_none() {
                         "Перенос отменён. Настройки MawGram остались на месте."
@@ -138,10 +142,15 @@ impl Wizard {
                     }
                     .into(),
                 );
-                self.current = profile;
+                let previous = std::mem::replace(&mut self.current, profile).map(Box::new);
+                let undo = self.confirm_undo;
                 self.plan = None;
                 self.confirm_undo = false;
-                return Some(Action::Changed);
+                return Some(Action::Changed {
+                    previous,
+                    undo,
+                    patch,
+                });
             }
             Ok(Step::Saved) => self.status = Some("Файл настроек сохранён.".into()),
             Ok(_) => (),
@@ -273,8 +282,9 @@ impl Wizard {
             if p.action(ui, "Перенести настройки", true).clicked() {
                 let plan = self.plan.take()?;
                 self.run(&ctx, move |cancel| {
+                    let patch = plan.sparse_overrides().cloned();
                     plan.commit(&destination, &cancel)
-                        .map(|v| Step::Finished(Some(v)))
+                        .map(|v| Step::Finished(Some(v), patch))
                 });
             } else if p.action(ui, "Отменить", false).clicked() {
                 self.plan = None;
@@ -319,7 +329,8 @@ impl Wizard {
                 if p.action(ui, "Подтвердить откат", true).clicked() {
                     let expected = profile.clone();
                     self.run(&ctx, move |cancel| {
-                        mig::rollback_if(&destination, &expected, &cancel).map(Step::Finished)
+                        mig::rollback_if(&destination, &expected, &cancel)
+                            .map(|v| Step::Finished(v, None))
                     });
                 } else if p.action(ui, "Оставить как есть", false).clicked() {
                     self.confirm_undo = false;

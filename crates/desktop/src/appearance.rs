@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Overlay sparse MawGram presets on the actual active appearance. Keep the
+//! previous native choices with the encrypted preferences, never the export.
+use crate::{
+    profile::Settings,
+    theme::{Mode, Theme},
+    wizard,
+};
+use oblique_migration::{Preferences, Profile};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checkpoint {
+    before: Option<[u8; 32]>,
+    after: [u8; 32],
+    theme: Theme,
+    wallpaper: oblique_wallpaper::Settings,
+    quick: bool,
+}
+
+impl Settings {
+    pub fn apply_change(
+        &mut self,
+        previous: Option<&Profile>,
+        current: Option<&Profile>,
+        undo: bool,
+        sparse: Option<&Preferences>,
+    ) {
+        if previous == current {
+            return;
+        }
+        let id = |p: &Profile| p.selection_digest().ok();
+        let before = previous.and_then(id);
+        let after = current.and_then(id);
+        if undo {
+            if self
+                .import_undo
+                .last()
+                .is_some_and(|step| Some(step.after) == before && step.before == after)
+                && let Some(step) = self.import_undo.pop()
+            {
+                self.theme = step.theme;
+                self.wallpaper = step.wallpaper;
+                self.quick = step.quick;
+                return;
+            }
+            // Old clients did not record the native appearance before import.
+            self.import_undo.clear();
+        } else if let Some(after) = after {
+            if self
+                .import_undo
+                .last()
+                .is_some_and(|step| Some(step.after) != before)
+            {
+                self.import_undo.clear();
+            }
+            if self.import_undo.len() == 1024 {
+                self.import_undo.remove(0);
+            }
+            self.import_undo.push(Checkpoint {
+                before,
+                after,
+                theme: self.theme,
+                wallpaper: self.wallpaper,
+                quick: self.quick,
+            });
+        }
+        if let Some(patch) = sparse {
+            self.overlay(patch);
+        } else {
+            self.theme = current.map(wizard::imported).unwrap_or_default();
+            self.wallpaper = current
+                .map(|p| wizard::wallpaper(p.preferences()))
+                .unwrap_or_default();
+            self.quick = current
+                .and_then(|p| p.bool("maw_quick_bar_enabled"))
+                .unwrap_or(true);
+        }
+    }
+
+    pub fn overlay(&mut self, set: &Preferences) {
+        let has = |key| set.contains_explicit(key);
+        let flag = |key, prior| {
+            if has(key) {
+                set.bool(key).unwrap_or(prior)
+            } else {
+                prior
+            }
+        };
+        let t = &mut self.theme;
+        let next = wizard::from_preferences(set);
+        let glass = flag("maw_glass", t.mode == Mode::Glass);
+        let md3 = flag("md3", t.mode != Mode::Classic);
+        let base = flag("maw_base_md3", t.mode == Mode::Base);
+        t.mode = if glass {
+            Mode::Glass
+        } else if !md3 {
+            Mode::Classic
+        } else if base {
+            Mode::Base
+        } else {
+            Mode::Expressive
+        };
+        if has("maw_accent_color") {
+            t.accent = next.accent;
+        }
+        if has("maw_glass_bubble_opacity") {
+            t.opacity = next.opacity;
+        }
+        if has("maw_glass_radius") {
+            t.radius = next.radius;
+        }
+        if has("maw_glass_opacity") {
+            t.panel_opacity = next.panel_opacity;
+        }
+        if has("maw_avatar_shape") {
+            t.shape = next.shape;
+        }
+        t.spin = flag("maw_avatar_rotate", t.spin);
+        t.hide_avatars = flag("maw_hide_chatlist_avatars", t.hide_avatars);
+        t.seconds = flag("time_with_seconds", t.seconds);
+        t.quick_names = flag("maw_quick_bar_show_names", t.quick_names);
+        t.compact_rail = flag("maw_rail_compact", t.compact_rail);
+        t.rounded_selection = flag("md3_rounded_selection", t.rounded_selection);
+        self.quick = flag("maw_quick_bar_enabled", self.quick);
+        let old = self.wallpaper;
+        let wp = wizard::wallpaper(set);
+        self.wallpaper = oblique_wallpaper::Settings::from_legacy(
+            if has("maw_studio_bg_style") {
+                wp.style()
+            } else {
+                old.style()
+            }
+            .into(),
+            if has("maw_studio_bg_fps") {
+                wp.fps()
+            } else {
+                old.fps()
+            }
+            .into(),
+            if has("maw_studio_bg_res") {
+                wp.resolution()
+            } else {
+                old.resolution()
+            }
+            .into(),
+        );
+        let still = flag("maw_opt_static_md3e", old.still());
+        self.wallpaper.set_still(still);
+        if has("maw_anim_hover") || has("maw_opt_static_md3e") {
+            t.motion = flag("maw_anim_hover", t.motion) && !still;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oblique_migration::{preview_preset, reopen, rollback};
+    use std::{fs, sync::atomic::AtomicBool};
+
+    #[test]
+    fn restore_native_choices_across_sparse_preset_restart_retry_and_undo() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&temp).unwrap();
+        let dest = root.join("selection");
+        let input = root.join("colors.mawpreset");
+        fs::write(
+            &input,
+            br##"{"format":"mawgram-preset-v1","settings":{"maw_accent_color":"#BF7334"}}"##,
+        )
+        .unwrap();
+        let mut settings = Settings::default();
+        settings.theme.mode = Mode::Classic;
+        settings.theme.night = Some(true);
+        settings.theme.opacity = 77;
+        settings.theme.shape = 6;
+        settings.wallpaper = oblique_wallpaper::Settings::from_legacy(5, 24, 720);
+        let original = serde_json::to_vec(&settings).unwrap();
+        let plan = preview_preset(&input)
+            .unwrap()
+            .review_against(None)
+            .unwrap();
+        let sparse = plan.sparse_overrides().cloned().unwrap();
+        let current = plan.commit(&dest, &AtomicBool::new(false)).unwrap();
+        settings.apply_change(None, Some(&current), false, Some(&sparse));
+        assert_eq!(settings.theme.accent, [191, 115, 52]);
+        assert_eq!(settings.theme.mode, Mode::Classic);
+        assert_eq!(settings.theme.shape, 6);
+        assert_eq!(settings.theme.opacity, 77);
+        assert!(settings.quick);
+        assert_eq!(settings.theme.night, Some(true));
+        assert_eq!(settings.wallpaper.style(), 5);
+        settings.theme.shape = 7;
+        let mut restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        let selected = reopen(&dest).unwrap().unwrap();
+        restored.apply_change(Some(&current), Some(&selected), false, Some(&sparse));
+        assert_eq!(restored.theme.shape, 7);
+        assert_eq!(restored.import_undo.len(), 1);
+        let previous = rollback(&dest).unwrap();
+        restored.apply_change(Some(&selected), previous.as_ref(), true, None);
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), original);
+    }
+}
