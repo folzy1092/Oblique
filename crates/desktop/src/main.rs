@@ -8,6 +8,7 @@ mod app;
 mod appearance;
 mod attachment;
 mod avatar;
+mod chat_keys;
 mod chats;
 mod errors;
 mod heights;

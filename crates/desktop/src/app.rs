@@ -1291,7 +1291,7 @@ impl eframe::App for App {
             if ctx.input(|i| i.key_pressed(Key::F5)) {
                 self.settings.theme.night = Some(true);
             }
-            if ctx.input(|i| i.key_pressed(Key::F6)) {
+            if ctx.input(|i| !i.modifiers.any() && i.key_pressed(Key::F6)) {
                 self.settings.theme.night = Some(false);
             }
             if ctx.input(|i| i.key_pressed(Key::F8)) {
@@ -1308,23 +1308,16 @@ impl eframe::App for App {
             .theme
             .palette(ctx.system_theme().is_none_or(|t| t == egui::Theme::Dark));
         p.apply(ui);
-        if self.model.change.is_none()
+        if matches!(
+            self.page,
+            Page::Settings | Page::About | Page::Accounts | Page::Player | Page::SignOut
+        ) && self.model.change.is_none()
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && self.job.is_none()
             && !self.wizard.busy()
             && !self.updates.busy()
         {
-            match self.page {
-                Page::Chats if self.model.secondary.is_some() => self.model.secondary = None,
-                Page::Chats => {
-                    self.model.primary = None;
-                    self.model.split_pick = false;
-                }
-                Page::Settings | Page::About | Page::Accounts | Page::Player | Page::SignOut => {
-                    self.back()
-                }
-                _ => (),
-            }
+            self.back();
         }
         if self.startup.lab {
             egui::Panel::top("lab")
