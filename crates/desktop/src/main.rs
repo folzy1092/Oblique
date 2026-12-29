@@ -14,6 +14,7 @@ mod plugins;
 mod profile;
 mod theme;
 mod updates;
+mod view;
 mod wizard;
 
 use eframe::egui;

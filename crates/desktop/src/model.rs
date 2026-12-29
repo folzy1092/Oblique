@@ -18,6 +18,7 @@ pub struct Timeline {
     pub loading: bool,
     pub end: bool,
     pub last_read: i32,
+    pub passive: bool,
     pub restore_cursor: Option<usize>,
     pub results: Vec<Message>,
     pub query: String,
@@ -92,6 +93,7 @@ pub struct Model {
     pub secondary: Option<PeerId>,
     pub split_pick: bool,
     pub drafts: Drafts,
+    pub resume: crate::view::Resume,
     pub drafts_ready: bool,
     pub draft_changed: bool,
     pub replies: HashMap<PeerId, MessageId>,
@@ -122,6 +124,7 @@ impl Model {
             secondary: None,
             split_pick: false,
             drafts: Drafts::default(),
+            resume: Default::default(),
             drafts_ready: false,
             draft_changed: false,
             replies: HashMap::new(),
@@ -150,6 +153,7 @@ impl Model {
         }
     }
     pub fn select_folder(&mut self, archived: bool) {
+        self.resume.cancel();
         self.archived = archived;
         self.refilter();
         self.primary = None;
@@ -228,6 +232,7 @@ impl Model {
         if !self.indices.contains_key(&peer) {
             return;
         }
+        self.resume.cancel();
         if self.split_pick && self.primary.is_some() && self.primary != Some(peer) {
             self.secondary = Some(peer);
         } else {
@@ -237,7 +242,11 @@ impl Model {
             self.primary = Some(peer);
         }
         self.split_pick = false;
-        let t = self.timelines.entry(peer).or_default();
+        let t = self.timelines.entry(peer).or_insert_with(|| Timeline {
+            restore_cursor: self.resume.view.cursor(peer),
+            ..Default::default()
+        });
+        t.passive = false;
         if t.rows.is_empty() && !t.loading {
             self.commands.push(Command::History { peer, before: None });
             t.loading = true;
@@ -300,6 +309,9 @@ impl Model {
         }
         match event {
             Event::Auth(auth) => {
+                if auth != Auth::Authorized {
+                    self.suspend_view();
+                }
                 self.auth = auth;
                 self.qr = None;
                 if auth == Auth::Authorized {
@@ -430,6 +442,7 @@ impl Model {
                     && self.drafts.get(&peer.0) == Some(&text)
                 {
                     self.drafts.remove(&peer.0);
+                    self.resume.view.set_cursor(peer, None);
                     self.replies.remove(&peer);
                     self.draft_changed = true;
                 }
@@ -468,6 +481,7 @@ impl Model {
             }
             Event::Aborted(id) => self.pending.retain(|p| p.id != id),
         }
+        self.restore_view();
     }
 }
 

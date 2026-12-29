@@ -1,4 +1,5 @@
 use crate::theme::Theme;
+use crate::view::View;
 use oblique_store::{Error, Record, Store, api_identity};
 use oblique_telegram::{
     self as tg, AccountId, Credentials, Network, Scope, Telegram, Vault, VaultError,
@@ -139,18 +140,44 @@ impl Settings {
 
 pub type Drafts = HashMap<i64, String>;
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftRecord<D, V> {
+    version: u8,
+    slot: u64,
+    drafts: D,
+    view: V,
+}
+
+fn decode_drafts(slot: u64, bytes: &[u8]) -> Result<(Drafts, View), Error> {
+    let (drafts, view) = match serde_json::from_slice::<DraftRecord<Drafts, View>>(bytes) {
+        Ok(record) if record.version == 1 && record.slot == slot => (record.drafts, record.view),
+        Ok(_) => return Err(Error::Corrupt),
+        // Old records contain only numeric peer keys. A malformed or newer
+        // envelope cannot be mistaken for this map and silently rewritten.
+        Err(_) => (
+            serde_json::from_slice::<Drafts>(bytes).map_err(|_| Error::Corrupt)?,
+            View::default(),
+        ),
+    };
+    if drafts.len() > 4096 || drafts.values().any(|s| s.len() > 16384) || !view.valid(&drafts) {
+        return Err(Error::Corrupt);
+    }
+    Ok((drafts, view))
+}
+
 /// A bounded, ordered writer separates keystrokes and UI actions from fsync.
 /// Every command already has its slot, independent of later account switches.
 enum Request {
     Save(Record, Zeroizing<Vec<u8>>),
-    Read(u64),
+    Read(Scope),
     Barrier,
 }
 pub enum Reply {
-    Drafts(u64, Drafts),
+    Drafts(Scope, Drafts, View),
     Saved,
-    ReadError(u64),
-    Error,
+    ReadError(Scope),
+    Error(Record),
 }
 pub struct Local {
     pub store: Arc<Store>,
@@ -192,20 +219,15 @@ impl Local {
                         if data.write(record, &bytes).is_ok() {
                             continue;
                         }
-                        Reply::Error
+                        Reply::Error(record)
                     }
-                    Request::Read(slot) => match data.read(Record::Drafts(slot)) {
-                        Ok(None) => Reply::Drafts(slot, Drafts::new()),
-                        Ok(Some(bytes)) => match serde_json::from_slice::<Drafts>(&bytes) {
-                            Ok(drafts)
-                                if drafts.len() <= 4096
-                                    && drafts.values().all(|s| s.len() <= 16384) =>
-                            {
-                                Reply::Drafts(slot, drafts)
-                            }
-                            _ => Reply::ReadError(slot),
+                    Request::Read(scope) => match data.read(Record::Drafts(scope.account.0)) {
+                        Ok(None) => Reply::Drafts(scope, Drafts::new(), View::default()),
+                        Ok(Some(bytes)) => match decode_drafts(scope.account.0, &bytes) {
+                            Ok((drafts, view)) => Reply::Drafts(scope, drafts, view),
+                            Err(_) => Reply::ReadError(scope),
                         },
-                        Err(_) => Reply::ReadError(slot),
+                        Err(_) => Reply::ReadError(scope),
                     },
                     Request::Barrier => Reply::Saved,
                 };
@@ -241,18 +263,27 @@ impl Local {
         }
         self.save(Record::Preferences, settings)
     }
-    pub fn drafts(&self, slot: u64, drafts: &Drafts) -> Result<(), Error> {
+    pub fn drafts(&self, slot: u64, drafts: &Drafts, view: &View) -> Result<(), Error> {
         let nonempty: HashMap<_, _> = drafts.iter().filter(|(_, v)| !v.is_empty()).collect();
         if !(1..=100).contains(&slot)
+            || !view.valid(drafts)
             || nonempty.len() > 4096
             || nonempty.values().any(|v| v.len() > 16384)
         {
             return Err(Error::Invalid);
         }
-        self.save(Record::Drafts(slot), &nonempty)
+        self.save(
+            Record::Drafts(slot),
+            &DraftRecord {
+                version: 1,
+                slot,
+                drafts: nonempty,
+                view,
+            },
+        )
     }
-    pub fn read(&self, slot: u64) -> Result<(), Error> {
-        self.push(Request::Read(slot))
+    pub fn read(&self, scope: Scope) -> Result<(), Error> {
+        self.push(Request::Read(scope))
     }
     pub fn flush(&self) -> Result<(), Error> {
         self.push(Request::Barrier)
@@ -305,7 +336,29 @@ mod tests {
         );
     }
     #[test]
+    fn legacy_drafts_upgrade_and_invalid_view_records_fail_closed() {
+        let (drafts, view) = decode_drafts(4, r#"{"-555":"Я🌕"}"#.as_bytes()).unwrap();
+        assert_eq!(drafts[&-555], "Я🌕");
+        assert!(view.cursor(tg::PeerId(-555)).is_none());
+        let valid = r#"{"version":1,"slot":4,"drafts":{"-555":"Я🌕"},"view":{"primary":{"peer":-555,"anchor":[9,0.75]},"secondary":null,"cursors":{"-555":2}}}"#;
+        assert!(decode_drafts(4, valid.as_bytes()).is_ok());
+        assert!(decode_drafts(3, valid.as_bytes()).is_err());
+        for corrupt in [
+            valid.replace("version\":1", "version\":2"),
+            valid.replace("-555\":2", "-555\":3"),
+            valid.replace("[9,0.75]", "[9,-1]"),
+            valid.replace("[9,0.75]", "[0,0]"),
+            valid.replace("null", r#"{"peer":-555,"anchor":null}"#),
+            valid.replace("null", r#"{"peer":9,"anchor":null,"text":"forbidden"}"#),
+        ] {
+            assert!(decode_drafts(4, corrupt.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn lease_rejects_another_slot_and_drafts_survive_a_switch() {
+        use crate::model::{Model, fixture};
+        use tg::{Auth, Event, MessageId, PeerId};
         let dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         let root = dir.path().canonicalize().unwrap().join("profile");
@@ -352,23 +405,72 @@ mod tests {
         assert!(local.store.lease(2).is_err());
         drop(lease);
         assert!(local.store.lease(2).is_ok());
-        local.read(8).unwrap();
+        let scope = |slot| Scope {
+            account: AccountId(slot),
+            generation: slot + 1,
+        };
+        local.read(scope(8)).unwrap();
         for i in 1..=7 {
             let mut values: Drafts = (1..=5000).map(|n| (n, String::new())).collect();
-            values.insert(123, format!("fixture {i}"));
-            local.drafts(i, &values).unwrap();
+            values.insert(123, format!("🌕 fixture {i}"));
+            let mut model = Model::new(scope(i));
+            fixture::load_at(&mut model, 123, 50, PeerId(123));
+            model.split_pick = true;
+            model.open(PeerId(i as i64));
+            model.timelines.get_mut(&PeerId(123)).unwrap().anchor =
+                Some((MessageId(i as i32), 3.5));
+            model.resume.view.set_cursor(PeerId(123), Some(i as usize));
+            model.capture_view();
+            local.drafts(i, &values, &model.resume.view).unwrap();
         }
         local.finish();
         let (local, settings) = open(false);
         assert_eq!(settings.active, 5);
         for i in (1..=7).rev() {
-            local.read(i).unwrap();
-            let Reply::Drafts(s, d) = local.replies.recv().unwrap() else {
+            local.read(scope(i)).unwrap();
+            let Reply::Drafts(s, d, view) = local.replies.recv().unwrap() else {
                 panic!()
             };
-            assert_eq!(s, i);
+            assert_eq!(s, scope(i));
             assert_eq!(d.len(), 1);
-            assert_eq!(d[&123], format!("fixture {i}"));
+            let mut restored = Model::new(s);
+            restored.stage_view(s, d, view);
+            assert!(restored.drafts.is_empty());
+            assert!(restored.primary.is_none());
+            restored.ingest(s, Event::Auth(Auth::Authorized));
+            assert!(restored.primary.is_none());
+            assert_eq!(restored.drafts[&123], format!("🌕 fixture {i}"));
+            restored.commands.clear();
+            let mut source = Model::new(s);
+            fixture::load_at(&mut source, 123, 0, PeerId(123));
+            restored.indices = source.indices;
+            restored.dialogs = source.dialogs;
+            restored.restore_view();
+            assert_eq!(restored.primary, Some(PeerId(123)));
+            assert_eq!(restored.secondary, Some(PeerId(i as i64)));
+            assert_eq!(
+                restored.timelines[&PeerId(123)].restore_cursor,
+                Some(i as usize)
+            );
+            assert_eq!(
+                restored.timelines[&PeerId(123)].anchor,
+                Some((MessageId(i as i32), 3.5))
+            );
+            assert!(restored.timelines.values().all(|t| t.passive));
+            assert_eq!(restored.commands.len(), 2);
+            assert!(
+                restored
+                    .commands
+                    .iter()
+                    .all(|c| matches!(c, tg::Command::History { .. }))
+            );
+            restored.ingest(s, Event::Auth(Auth::Offline));
+            assert!(restored.drafts.is_empty() && restored.timelines.is_empty());
+            assert!(restored.primary.is_none() && restored.secondary.is_none());
+            assert_eq!(
+                restored.resume.drafts(&restored.drafts)[&123],
+                format!("🌕 fixture {i}")
+            );
         }
         local.finish();
     }

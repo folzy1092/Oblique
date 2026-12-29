@@ -529,6 +529,20 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
+    // Merely opening an authorized session, restoring its layout, or
+    // focusing the window is not an interaction with either conversation.
+    if t.passive
+        && ui.rect_contains_pointer(ui.max_rect())
+        && ui.input(|i| {
+            i.focused
+                && (i.pointer.any_pressed()
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::MouseWheel { .. })))
+        })
+    {
+        t.passive = false;
+    }
     if t.loading {
         ui.spinner();
     }
@@ -574,7 +588,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
         .id_salt(("history", m.scope, peer))
         .stick_to_bottom(true)
         .auto_shrink([false, false]);
-    if std::mem::take(&mut t.restore)
+    if !t.loading
+        && !t.rows.is_empty()
+        && std::mem::take(&mut t.restore)
         && let Some((anchor, offset)) = t.anchor
         && let Ok(index) = t.rows.binary_search_by_key(&anchor.0, |row| row.id.0)
     {
@@ -586,10 +602,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
         let n = t.rows.len();
         let base = ui.max_rect().min;
         let start = t.heights.row(viewport.min.y);
-        t.anchor = t
-            .rows
-            .get(start)
-            .map(|row| (row.id, viewport.min.y - t.heights.top(start)));
+        if !t.restore {
+            t.anchor = t
+                .rows
+                .get(start)
+                .map(|row| (row.id, (viewport.min.y - t.heights.top(start)).max(0.)));
+        }
         for index in start..n {
             let top = t.heights.top(index);
             if top > viewport.max.y + 40. {
@@ -693,6 +711,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
         m.replies.insert(peer, id);
     }
     if let Some(id) = last
+        && !t.passive
         && id.0 > t.last_read
         && ui.ctx().input(|i| i.focused)
     {
@@ -876,25 +895,36 @@ fn pane(
                                 .desired_width(width - 24.)
                                 .char_limit(4096)
                                 .frame(Frame::NONE);
-                            let response = ScrollArea::vertical()
-                                .id_salt(("text", peer))
+                            let output = ScrollArea::vertical()
+                                .id_salt(("text", m.scope, peer))
                                 .min_scrolled_height(28.)
                                 .max_height(126.)
-                                .show(ui, |ui| ui.add(edit))
+                                .show(ui, |ui| edit.show(ui))
                                 .inner;
-                            if let Some(index) = m
-                                .timelines
-                                .get_mut(&peer)
-                                .and_then(|t| t.restore_cursor.take())
-                                && let Some(mut state) = TextEdit::load_state(ui.ctx(), response.id)
-                            {
-                                let cursor =
-                                    egui::text::CCursor::new(index.min(draft.chars().count()));
-                                state
+                            let response = output.response;
+                            let mut state = output.state;
+                            if let Some(t) = m.timelines.get_mut(&peer) {
+                                if response.clicked() || response.changed() {
+                                    t.passive = false;
+                                    t.restore_cursor = None;
+                                }
+                                if let Some(index) = t.restore_cursor.take() {
+                                    let cursor =
+                                        egui::text::CCursor::new(index.min(draft.chars().count()));
+                                    state.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::one(cursor),
+                                    ));
+                                    state.clone().store(ui.ctx(), response.id);
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                            if m.drafts_ready && (response.has_focus() || response.changed()) {
+                                let index = state
                                     .cursor
-                                    .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
-                                state.store(ui.ctx(), response.id);
-                                ui.ctx().request_repaint();
+                                    .char_range()
+                                    .filter(|_| !draft.is_empty())
+                                    .map(|range| range.primary.index.0);
+                                m.draft_changed |= m.resume.view.set_cursor(peer, index);
                             }
                             if response.changed() {
                                 m.draft_changed = true;

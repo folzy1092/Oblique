@@ -213,9 +213,17 @@ impl App {
         let Some(local) = &self.local else {
             return true;
         };
+        self.model.capture_view();
         let write = local.settings(&self.settings).and_then(|_| {
             if self.model.draft_changed && self.model.drafts_ready {
-                local.drafts(self.settings.active, &self.model.drafts)
+                if self.settings.active != self.model.scope.account.0 {
+                    return Err(oblique_store::Error::Invalid);
+                }
+                local.drafts(
+                    self.settings.active,
+                    self.model.resume.drafts(&self.model.drafts),
+                    &self.model.resume.view,
+                )
             } else {
                 Ok(())
             }
@@ -236,10 +244,12 @@ impl App {
             account: AccountId(slot),
             generation: self.model.scope.generation + 1,
         });
-        if let Some(local) = &self.local
-            && (local.read(slot).is_err() || local.settings(&self.settings).is_err())
-        {
-            self.model.fail("Не удалось открыть данные аккаунта.");
+        if let Some(local) = &self.local {
+            self.read_error = local.read(self.model.scope).is_err();
+            self.save_error = local.settings(&self.settings).is_err();
+            if self.read_error || self.save_error {
+                self.model.fail("Не удалось открыть данные аккаунта.");
+            }
         }
         self.go(Page::Login);
     }
@@ -567,18 +577,23 @@ impl App {
         if let Some(local) = &self.local {
             while let Ok(reply) = local.replies.try_recv() {
                 match reply {
-                    Reply::Drafts(slot, drafts) if slot == self.settings.active => {
-                        self.model.drafts = drafts;
-                        self.model.drafts_ready = true;
+                    Reply::Drafts(scope, drafts, view) if scope == self.model.scope => {
+                        self.read_error = false;
+                        self.model.stage_view(scope, drafts, view);
                     }
-                    Reply::ReadError(slot) if slot == self.settings.active => {
+                    Reply::ReadError(scope) if scope == self.model.scope => {
                         self.read_error = true;
                         self.model
                             .fail("Не удалось прочитать черновики. Изменения заблокированы.");
                     }
-                    Reply::Error => {
+                    Reply::Error(record) => {
                         self.save_error = true;
-                        self.model.draft_changed = true;
+                        // A failed preference write must not create an empty
+                        // draft record in an unbound, never-authorized slot.
+                        if matches!(record, oblique_store::Record::Drafts(slot) if slot == self.settings.active)
+                        {
+                            self.model.draft_changed = true;
+                        }
                         self.model.fail(
                             "Ошибка записи или чтения. Проверьте диск. Данные не подтверждены.",
                         );
@@ -1310,7 +1325,7 @@ impl eframe::App for App {
                             self.model.notice = None;
                             if self.read_error {
                                 if let Some(local) = &self.local {
-                                    self.read_error = local.read(self.settings.active).is_err();
+                                    self.read_error = local.read(self.model.scope).is_err();
                                 }
                             } else if self.save_error {
                                 self.save_error = false;
@@ -1387,6 +1402,9 @@ impl eframe::App for App {
         }
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);
+        }
+        if self.local.is_some() {
+            self.model.capture_view();
         }
         if !self.save_error && self.model.draft_changed && self.save_at.is_none() {
             self.dirty(&ctx);
