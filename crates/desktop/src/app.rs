@@ -935,6 +935,20 @@ impl App {
                 "Показывать секунды в сообщениях",
             )
             .changed();
+        ui.collapsing("Ввод и правки", |ui| {
+            dirty |= ui
+                .checkbox(
+                    &mut self.settings.theme.chars_counter,
+                    "Счётчик символов при вводе",
+                )
+                .changed();
+            dirty |= ui
+                .checkbox(
+                    &mut self.settings.theme.edited_icon,
+                    "Значок вместо подписи «изм.»",
+                )
+                .changed();
+        });
         ui.collapsing("Панели и анимация", |ui| {
             dirty |= ui
                 .checkbox(
@@ -1563,7 +1577,7 @@ impl eframe::App for App {
                 p,
                 &mut self.wallpaper,
             );
-            crate::actions::confirm(&ctx, &mut self.model);
+            crate::actions::confirm(&ctx, &mut self.model, p);
             match action {
                 Some(chats::Route::Player) => self.go(Page::Player),
                 Some(chats::Route::Accounts) => self.go(Page::Accounts),
@@ -1869,6 +1883,16 @@ mod tests {
         let mut cold = new_app();
         assert_eq!(cold.app.settings.import_undo.len(), 1);
         cold.click("Открыть отчёт о переносе");
+        cold.click("Откатить перенос");
+        let warning = cold.draw(vec![]);
+        assert!(warning.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+            if t.galley.text().contains("После отката предупреждения перед отправкой паролей и ключей отключатся"))));
+        cold.click("Оставить как есть");
+        assert!(cold.app.settings.paste_guard);
+        assert_eq!(
+            reopen(&dest).unwrap().unwrap().summary().loaded_preset(),
+            Some(1)
+        );
         cold.click("Откатить перенос");
         cold.click("Подтвердить откат");
         assert!(!cold.app.settings.paste_guard);

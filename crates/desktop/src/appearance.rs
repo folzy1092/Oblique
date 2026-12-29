@@ -64,6 +64,12 @@ impl Settings {
         self.import_undo.last().map(|step| step.after)
     }
 
+    pub fn undo_effects(&self) -> Option<(Mode, bool)> {
+        self.import_undo
+            .last()
+            .map(|step| (step.theme.mode, step.paste_guard))
+    }
+
     pub fn can_finish_undo(&self, selected: Option<[u8; 32]>) -> bool {
         self.import_undo
             .last()
@@ -204,6 +210,8 @@ impl Settings {
         t.spin = flag("maw_avatar_rotate", t.spin);
         t.hide_avatars = flag("maw_hide_chatlist_avatars", t.hide_avatars);
         t.seconds = flag("time_with_seconds", t.seconds);
+        t.chars_counter = flag("chars_counter", t.chars_counter);
+        t.edited_icon = flag("edited_icon", t.edited_icon);
         t.quick_names = flag("maw_quick_bar_show_names", t.quick_names);
         t.navigation.read(set, true);
         t.compact_rail = flag("maw_rail_compact", t.compact_rail);
@@ -245,6 +253,66 @@ mod tests {
     use super::*;
     use oblique_migration::{preview_preset, reopen, rollback};
     use std::{fs, sync::atomic::AtomicBool};
+
+    #[test]
+    fn sparse_composer_choices_and_undo_warning_follow_the_encrypted_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&temp).unwrap();
+        let dest = root.join("selection");
+        let input = root.join("sample.mawpreset");
+        let mut settings = Settings {
+            paste_guard: false,
+            ..Default::default()
+        };
+        settings.theme.mode = Mode::Classic;
+        settings.theme.chars_counter = true;
+        settings.theme.edited_icon = false;
+        let original = serde_json::to_vec(&settings).unwrap();
+        assert!(settings.undo_effects().is_none());
+        let mut previous = None;
+        for (flags, expected) in [
+            (
+                r#"{"chars_counter":false,"exd_paste_guard":true}"#,
+                (false, false),
+            ),
+            (r#"{"edited_icon":true}"#, (false, true)),
+        ] {
+            fs::write(
+                &input,
+                format!(r#"{{"format":"mawgram-preset-v1","settings":{flags}}}"#),
+            )
+            .unwrap();
+            let plan = preview_preset(&input)
+                .unwrap()
+                .review_against(previous.as_ref())
+                .unwrap();
+            let current = plan.commit(&dest, &AtomicBool::new(false)).unwrap();
+            assert!(settings.apply_change(
+                previous.as_ref(),
+                Some(&current),
+                false,
+                plan.sparse_overrides(),
+                true
+            ));
+            assert_eq!(
+                (settings.theme.chars_counter, settings.theme.edited_icon),
+                expected
+            );
+            assert!(settings.paste_guard);
+            previous = Some(current);
+        }
+        let mut settings: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        let mut current = reopen(&dest).unwrap();
+        for guard in [true, false] {
+            assert_eq!(settings.undo_effects(), Some((Mode::Classic, guard)));
+            let prior = rollback(&dest).unwrap();
+            assert!(settings.apply_change(current.as_ref(), prior.as_ref(), true, None, true));
+            assert_eq!(settings.paste_guard, guard);
+            current = prior;
+        }
+        assert_eq!(serde_json::to_vec(&settings).unwrap(), original);
+    }
 
     #[test]
     fn new_import_after_a_missed_publication_keeps_the_older_undo_checkpoint() {

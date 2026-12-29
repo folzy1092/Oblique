@@ -310,7 +310,7 @@ fn draw(ctx: &Context, m: &mut Model, events: Vec<Input>, label: &str) -> Option
     let output = ctx.run_ui(input, |ui| {
         let p = settings.theme.palette(false);
         chats::render(ui, m, &mut settings, p, &mut wallpaper);
-        crate::actions::confirm(ctx, m);
+        crate::actions::confirm(ctx, m, p);
     });
     let hit = output.shapes.iter().find_map(|s| match &s.shape {
         egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),

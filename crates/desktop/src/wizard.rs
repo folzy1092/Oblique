@@ -51,6 +51,26 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
         "Форма аватара  {} → {}",
         active.theme.shape, preview.theme.shape
     ));
+    for (label, current, projected) in [
+        (
+            "Счётчик символов",
+            active.theme.chars_counter,
+            preview.theme.chars_counter,
+        ),
+        (
+            "Значок правки",
+            active.theme.edited_icon,
+            preview.theme.edited_icon,
+        ),
+    ] {
+        if current != projected {
+            ui.label(format!(
+                "{label}  {} → {}",
+                state(current),
+                state(projected)
+            ));
+        }
+    }
     ui.label(format!(
         "Проверка перед отправкой  {} → {}",
         state(active.paste_guard),
@@ -75,7 +95,39 @@ fn saved_values(ui: &mut egui::Ui, set: &mig::Preferences) {
     }
 }
 
+struct UndoReview {
+    plan: mig::UndoPlan,
+    target: Option<[u8; 32]>,
+    first_appearance: (Mode, bool),
+}
+impl UndoReview {
+    fn read(destination: &std::path::Path, current: &Profile) -> Result<Box<Self>, mig::Error> {
+        let plan = mig::preview_undo(destination, current)?;
+        let target = plan.previous().map(Profile::selection_digest).transpose()?;
+        // The cold wizard has no vault. Its only durable source for the
+        // previous guard and theme is the exact preceding journal record.
+        let mut settings = Settings::default();
+        settings.restore_import(plan.previous());
+        Ok(Box::new(Self {
+            plan,
+            target,
+            first_appearance: (settings.theme.mode, settings.paste_guard),
+        }))
+    }
+    fn effects(&self, active: &Settings, unlocked: bool, mismatch: bool) -> Option<(Mode, bool)> {
+        if !unlocked {
+            Some(self.first_appearance)
+        } else if !mismatch && active.can_finish_undo(self.target) {
+            active.undo_effects()
+        } else {
+            None
+        }
+    }
+}
+
 enum Step {
+    UndoReview(Box<UndoReview>),
+    Undone(Option<Profile>),
     Source,
     Preview(Plan),
     Finished(Option<Profile>, Option<mig::Preferences>),
@@ -96,7 +148,7 @@ pub struct Wizard {
     rx: Option<Receiver<Response>>,
     cancel: Arc<AtomicBool>,
     status: Option<String>,
-    confirm_undo: bool,
+    undo: Option<Box<UndoReview>>,
     confirmed_closed: bool,
 }
 
@@ -144,6 +196,8 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         shape: profile.integer("maw_avatar_shape").unwrap_or(1) as u8,
         spin: profile.bool("maw_avatar_rotate").unwrap_or(false),
         seconds: profile.bool("time_with_seconds").unwrap_or(true),
+        chars_counter: profile.bool("chars_counter").unwrap_or(true),
+        edited_icon: profile.bool("edited_icon").unwrap_or(true),
         hide_avatars: profile.bool("maw_hide_chatlist_avatars").unwrap_or(false),
         navigation: crate::navigation::Navigation::from_legacy(profile),
         compact_rail: profile.bool("maw_rail_compact").unwrap_or(false),
@@ -196,7 +250,7 @@ impl Wizard {
         }
         self.picker = None;
         self.plan = None;
-        self.confirm_undo = false;
+        self.undo = None;
         self.confirmed_closed = false;
         self.status = None;
         true
@@ -305,7 +359,15 @@ impl Wizard {
             Err(mpsc::TryRecvError::Disconnected) => Err(mig::Error::Io),
         };
         self.rx = None;
+        let undo = matches!(response, Ok(Step::Undone(_)));
+        let response = match response {
+            Ok(Step::Undone(profile)) => Ok(Step::Finished(profile, None)),
+            other => other,
+        };
         match response {
+            Ok(Step::UndoReview(review)) if !self.cancel.load(Ordering::Acquire) => {
+                self.undo = Some(review);
+            }
             Ok(Step::Preview(plan)) if !self.cancel.load(Ordering::Acquire) => {
                 self.plan = Some(plan)
             }
@@ -313,7 +375,7 @@ impl Wizard {
                 self.status = Some(
                     if profile.is_none() {
                         "Перенос отменён. Настройки MawGram остались на месте."
-                    } else if self.confirm_undo {
+                    } else if undo {
                         "Восстановлен предыдущий набор настроек Oblique."
                     } else if profile
                         .as_ref()
@@ -326,9 +388,8 @@ impl Wizard {
                     .into(),
                 );
                 let previous = self.select(profile).map(Box::new);
-                let undo = self.confirm_undo;
                 self.plan = None;
-                self.confirm_undo = false;
+                self.undo = None;
                 return Some(Action::Changed {
                     previous,
                     undo,
@@ -338,7 +399,7 @@ impl Wizard {
             Ok(Step::Saved) => self.status = Some("Файл настроек сохранён.".into()),
             Ok(_) => (),
             Err(mig::Error::ProfileConflict) => {
-                self.confirm_undo = false;
+                self.undo = None;
                 self.status = Some("Профиль изменился или несовместим. Перезапустите Oblique и проверьте набор перед повторной попыткой.".into());
             }
             Err(error) => self.status = Some(crate::errors::migration(error)),
@@ -434,6 +495,27 @@ impl Wizard {
             });
     }
 
+    fn undo_effects(
+        ui: &mut egui::Ui,
+        active: &Settings,
+        p: Palette,
+        effects: Option<(Mode, bool)>,
+    ) {
+        if let Some((mode, warnings)) = effects {
+            ui.label(format!(
+                "После отката — {}, проверка перед отправкой {}",
+                mode.name(),
+                state(warnings)
+            ));
+            if active.paste_guard && !warnings {
+                ui.colored_label(
+                    p.danger,
+                    "После отката предупреждения перед отправкой паролей и ключей отключатся.",
+                );
+            }
+        }
+    }
+
     pub fn render(
         &mut self,
         ui: &mut egui::Ui,
@@ -452,21 +534,22 @@ impl Wizard {
             ui.heading("Проверка набора MawGram");
             ui.weak("Набор уже сохранён в Oblique. Исходная папка не нужна. Сеансы Telegram останутся без изменений.");
         } else {
-            let mut back = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("Перенести из MawGram");
-                if self.plan.is_none()
-                    && self.picker.is_none()
-                    && !self.busy()
-                    && !self.confirm_undo
-                {
+            let title = "Перенести из MawGram";
+            if self.plan.is_none() && self.picker.is_none() && !self.busy() && self.undo.is_none() {
+                let mut back = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading(title);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         back = ui.button("Назад").clicked();
                     });
+                });
+                if back {
+                    return Some(Action::Return { proceed: false });
                 }
-            });
-            if back {
-                return Some(Action::Return { proceed: false });
+            } else {
+                // Avoid reserving a button-height row when the preview has
+                // its own cancellation action at the bottom of the card.
+                ui.heading(title);
             }
             ui.label(RichText::new("Только локальные настройки и пресеты версии 0.7.0. Исходные файлы останутся без изменений.").color(p.muted));
             ui.add_space(4.);
@@ -508,9 +591,10 @@ impl Wizard {
             if self.valid_selection
                 && active.can_finish_undo(self.selected)
                 && self.plan.is_none()
-                && !self.confirm_undo
+                && self.undo.is_none()
             {
                 ui.label("Можно восстановить оформление и проверку перед отправкой по резервной копии в этом профиле.");
+                Self::undo_effects(ui, active, p, active.undo_effects());
                 if p.action(ui, "Завершить прерванный откат", true).clicked()
                 {
                     self.status = None;
@@ -599,7 +683,7 @@ impl Wizard {
         if let Some(profile) = &self.current {
             Self::summary(ui, profile.summary(), active.theme.mode, p);
             #[cfg(feature = "lab")]
-            if lab && !self.confirm_undo {
+            if lab && self.undo.is_none() {
                 ui.collapsing("Проверка по аккаунтам", |ui| {
                     for slot in profile.slots() {
                         if let Some(view) = profile.fixture_view(*slot) {
@@ -629,24 +713,33 @@ impl Wizard {
                     }
                 });
             }
-            if self.confirm_undo {
-                if mismatch {
+            if let Some(review) = &self.undo {
+                let effects = review.effects(active, unlocked, mismatch);
+                if effects.is_none() {
                     ui.label(
                         "Отменить эту запись в отчёте? Настройки и сеансы останутся без изменений.",
                     );
                 } else {
                     ui.label("Вернуть предыдущий набор настроек Oblique? Подключённые сеансы останутся на месте.");
+                    if !lab {
+                        if unlocked {
+                            ui.label("Обои, тема, быстрые чаты и предупреждения вернутся к сохранённому состоянию.");
+                        }
+                        Self::undo_effects(ui, active, p, effects);
+                    }
                 }
                 if p.action(ui, "Подтвердить откат", true).clicked() {
-                    let expected = profile.clone();
+                    let review = self.undo.take()?;
                     self.run(&ctx, move |cancel| {
-                        mig::rollback_when(&destination, &expected, &cancel, || {
-                            check_first_run(&destination, first)
-                        })
-                        .map(|v| Step::Finished(v, None))
+                        review
+                            .plan
+                            .commit_when(&destination, &cancel, || {
+                                check_first_run(&destination, first)
+                            })
+                            .map(Step::Undone)
                     });
                 } else if p.action(ui, "Оставить как есть", false).clicked() {
-                    self.confirm_undo = false;
+                    self.undo = None;
                 }
                 return None;
             }
@@ -685,7 +778,14 @@ impl Wizard {
                 return Some(Action::Return { proceed: true });
             }
             if p.action(ui, "Откатить перенос", false).clicked() {
-                self.confirm_undo = true;
+                let expected = profile.clone();
+                self.run(&ctx, move |cancel| {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(mig::Error::Cancelled);
+                    }
+                    UndoReview::read(&destination, &expected).map(Step::UndoReview)
+                });
+                return None;
             }
             if !lab && p.action(ui, "Экспортировать настройки", false).clicked()
             {
@@ -780,11 +880,16 @@ mod tests {
         assert!(wizard.picker.is_none());
         wizard.plan = Some(mig::preview_preset(&source).unwrap());
         wizard.confirmed_closed = true;
-        wizard.confirm_undo = true;
+        let dest = crate::lab_dir(&tmp).unwrap().join("review");
+        let stored = mig::preview_preset(&source)
+            .unwrap()
+            .commit(&dest, &AtomicBool::new(false))
+            .unwrap();
+        wizard.undo = Some(UndoReview::read(&dest, &stored).unwrap());
         assert!(wizard.leave());
         assert_eq!(wizard.current.as_ref(), Some(&profile));
         assert!(wizard.valid_selection && wizard.selected.is_some());
         assert!(wizard.plan.is_none() && wizard.status.is_none());
-        assert!(!wizard.confirmed_closed && !wizard.confirm_undo);
+        assert!(!wizard.confirmed_closed && wizard.undo.is_none());
     }
 }

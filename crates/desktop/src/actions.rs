@@ -1,6 +1,6 @@
 //! A message mutation targets one visible revision. The connection performs
 //! a second check against Telegram before attempting the write.
-use crate::model::Model;
+use crate::{chats::indicators, model::Model, theme::Palette};
 use eframe::egui::{self, Button, TextEdit};
 use oblique_telegram::{Auth, Command, Message, MessageId, PeerId, Scope};
 use zeroize::Zeroize;
@@ -83,7 +83,7 @@ impl Change {
             Some(text)
                 if !text.trim().is_empty()
                     && text != &expected
-                    && text.encode_utf16().count() <= 4096
+                    && indicators::excess(text) == 0
                     && (!model.guard.enabled
                         || self.confirmed
                         || !(self.sensitive || crate::paste_guard::looks_like_secret(text))) =>
@@ -109,7 +109,7 @@ impl Drop for Change {
     }
 }
 
-pub fn confirm(ctx: &egui::Context, m: &mut Model) {
+pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
     let Some(mut change) = m.change.take() else {
         return;
     };
@@ -143,7 +143,7 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model) {
         let valid=if let Some(value)=&mut change.replacement {
             let edit = egui::ScrollArea::vertical().max_height(200.).show(ui,|ui|{
                 TextEdit::multiline(value).desired_width(f32::INFINITY)
-                    .desired_rows(3).char_limit(4096).id(editor).show(ui)
+                    .desired_rows(3).char_limit(indicators::TEXT_LIMIT).id(editor).show(ui)
             }).inner;
             let mut state = edit.state;
             let was_sensitive = change.sensitive;
@@ -159,9 +159,11 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model) {
                 ui.label("Сообщение может содержать пароль или ключ. Все участники чата увидят изменения.");
                 ui.checkbox(&mut change.confirmed, "Я проверил чат и хочу сохранить изменения");
             }
-            let n=value.encode_utf16().count();
-            ui.weak(format!("{n} / 4096"));
-            value!=&change.expected && !value.trim().is_empty() && n<=4096
+            let excess = indicators::excess(value);
+            if let Some((label, color)) = indicators::count_label(ui, editor, value, excess, p) {
+                ui.colored_label(color, label);
+            }
+            value!=&change.expected && !value.trim().is_empty() && excess == 0
                 && (!m.guard.enabled || !change.sensitive || change.confirmed)
         }else{
             ui.label("Это сообщение исчезнет из вашей истории на всех устройствах. У собеседника оно останется. Отменить удаление нельзя.");
@@ -186,6 +188,56 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model) {
 mod tests {
     use super::*;
     use oblique_telegram::{AccountId, Event, GroupDetails, GroupInfo, GroupKind};
+
+    #[test]
+    fn edit_counter_respects_preference_but_keeps_overflow_warning() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut m = Model::new(Scope {
+            account: AccountId(1),
+            generation: 1,
+        });
+        crate::model::fixture::load(&mut m, 1, 2);
+        let peer = PeerId(1);
+        let row = m.timelines[&peer].rows[1].clone();
+        let editor = egui::Id::unique(("change", m.scope, peer, row.id)).with("edit");
+        m.change = Change::new(m.scope, &row, Operation::Edit);
+        let mut p = crate::theme::Theme::default().palette(false);
+        ctx.run_ui(Default::default(), |_| confirm(&ctx, &mut m, p))
+            .drop_without_applying_deltas();
+        for (value, enabled, expected) in [
+            ("👋a".into(), true, Some("Количество символов — 2")),
+            ("👋a".into(), false, None),
+            (String::new(), true, None),
+            (
+                "👋".repeat(2049),
+                false,
+                Some("Превышение лимита в единицах UTF-16 — 2"),
+            ),
+        ] {
+            m.change.as_mut().unwrap().replacement = Some(value);
+            p.chars_counter = enabled;
+            let out = ctx.run_ui(Default::default(), |_| confirm(&ctx, &mut m, p));
+            let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            let node = &nodes
+                .iter()
+                .find(|(key, _)| *key == editor.accesskit_id())
+                .unwrap()
+                .1;
+            assert_eq!(node.description(), expected);
+            out.drop_without_applying_deltas();
+        }
+        assert!(
+            m.change
+                .as_mut()
+                .unwrap()
+                .replacement
+                .as_ref()
+                .is_some_and(|v| indicators::excess(v) == 2)
+        );
+        assert!(m.change.take().unwrap().command(&m).is_none());
+        assert!(m.commands.is_empty());
+    }
 
     #[test]
     fn protection_revokes_the_prefilled_editor_and_replacement_starts_empty() {
@@ -228,7 +280,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |_| confirm(&ctx, m),
+                |_| confirm(&ctx, m, crate::theme::Theme::default().palette(false)),
             );
             assert!(!output.platform_output.commands.iter().any(|cmd| matches!(
                 cmd,

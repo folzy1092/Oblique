@@ -27,6 +27,8 @@ def progress(features, project):
            CFG.maw_rail_compact CFG.maw_hide_chatlist_avatars CFG.time_with_seconds
            CFG.md3_rounded_selection CFG.maw_opt_static_md3e CFG.maw_anim_hover""",
            "crates/desktop/src/wizard.rs", "preferences to UI, no paired native comparison")
+    record("CFG.chars_counter CFG.edited_icon", "crates/desktop/src/chats.rs",
+           "composer and edit markers, sparse settings restore, device parity pending")
     record("MOD.exd_md3 MOD.maw_glass PAGE.Appearance", "crates/desktop/src/theme.rs",
            "4 modes, synthetic light and dark frames")
     record("UI.split-third UI.split-quick MOD.maw_quick_chats_bar MOD.maw_side_rail",

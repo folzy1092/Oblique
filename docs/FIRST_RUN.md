@@ -38,7 +38,8 @@
    так как откат отменит и эти изменения. Закройте Oblique, запустите снова
    и разблокируйте той же фразой. Проверьте номер 7 и **baseMD3**.
 5. В «Настройках» выберите «Перенос из MawGram» → «Откатить перенос» →
-   «Подтвердить откат». Дождитесь сообщения «Перенос отменён».
+   проверьте будущий стиль и предупреждения → «Подтвердить откат».
+   Дождитесь сообщения «Перенос отменён».
    Перезапустите и разблокируйте Oblique. Проверьте активный номер 7,
    в «Аккаунтах» снова проверьте места №1–7 и нажмите «Назад».
    В «Настройках» ожидается **MD3E**. Убедитесь, что файл пресета не изменился.
@@ -76,7 +77,7 @@ Gatekeeper may reject this ad-hoc build. The platform paths are listed above.
    because rollback also undoes manual appearance changes. Close, reopen
    and unlock with the same passphrase. Verify slot 7 and **baseMD3**.
 5. In **Настройки**, choose **Перенос из MawGram** → **Откатить перенос** →
-   **Подтвердить откат**. Wait for **Перенос отменён**. Close, reopen and
+   review the restored style and warning setting → **Подтвердить откат**. Wait for **Перенос отменён**. Close, reopen and
    unlock. Verify slot 7 is active. Open **Аккаунты**, check slots 1–7 again
    and choose **Назад**. Verify **MD3E** in **Настройки**. The preset must
    remain unchanged.

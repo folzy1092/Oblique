@@ -1,5 +1,6 @@
 mod calls;
 mod details;
+pub(crate) mod indicators;
 mod markers;
 
 use crate::actions::{Change, Operation};
@@ -650,7 +651,7 @@ fn message_clock(
         return "отправлено".into();
     };
     let local = zone.to_datetime(date);
-    let prefix = if edited { "изм. " } else { "" };
+    let prefix = if edited { indicators::EDITED } else { "" };
     if show_seconds {
         format!(
             "{prefix}{:02}:{:02}:{:02}",
@@ -892,6 +893,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                     galley.text(),
                 )
             });
+            if message.edited {
+                ui.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_description("Сообщение изменено");
+                });
+            }
             if let Some(file) = &message.document
                 && response.clicked()
             {
@@ -949,11 +955,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
             }
             ui.painter_at(bubble)
                 .galley(bubble.min + vec2(13., 9.), galley, p.text);
-            ui.painter().galley(
-                pos2(bubble.right() - stamp.size().x - 11., bubble.bottom() - 23.),
-                stamp,
-                p.muted,
-            );
+            indicators::paint_stamp(ui, bubble, stamp, p);
         }
         ui.set_height(t.heights.top(n));
     });
@@ -1139,10 +1141,11 @@ fn pane(
                 }
                 ui.horizontal(|ui| {
                     let width = ui.available_width() - 55.;
-                    Frame::new()
+                    let padding = indicators::composer_padding(p);
+                    let composer = Frame::new()
                         .fill(p.panel)
                         .corner_radius(p.round)
-                        .inner_margin(12)
+                        .inner_margin(padding)
                         .show(ui, |ui| {
                             let mut draft = std::borrow::Cow::Borrowed(m.composer(peer));
                             let edit = TextEdit::multiline(&mut draft)
@@ -1151,8 +1154,8 @@ fn pane(
                                 .desired_rows(1)
                                 .font(egui::FontId::proportional(16.))
                                 .hint_text("Сообщение…")
-                                .desired_width(width - 24.)
-                                .char_limit(4096)
+                                .desired_width(width - padding.sum().x)
+                                .char_limit(indicators::TEXT_LIMIT)
                                 .frame(Frame::NONE);
                             let output = ScrollArea::vertical()
                                 .id_salt(("text", m.scope, peer))
@@ -1206,6 +1209,13 @@ fn pane(
                                 }
                             }
                         });
+                    indicators::paint_count(
+                        ui,
+                        composer.response.rect,
+                        chat_keys::composer_id(m.scope, peer),
+                        m.composer(peer),
+                        p,
+                    );
                     if icon(ui, Glyph::Send, "Отправить", false, p).clicked() {
                         m.request_send(peer);
                     }
