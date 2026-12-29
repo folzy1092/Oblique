@@ -271,12 +271,14 @@ fn lock_error(error: TryLockError) -> Error {
     }
 }
 
+pub(crate) const JOURNAL_LOCK: &str = "oblique-migration-v1.lock";
+
 pub(crate) fn journal_lock(
     dir: &Dir,
     create: bool,
     exclusive: bool,
 ) -> Result<Option<File>, Error> {
-    let name = "oblique-migration-v1.lock";
+    let name = JOURNAL_LOCK;
     let lock = match open_file(dir, OsStr::new(name), true) {
         Ok((file, meta)) if meta.len() == 0 => file,
         Ok(_) => return Err(Error::ProfileConflict),

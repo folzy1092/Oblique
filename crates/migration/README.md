@@ -74,6 +74,14 @@ main overrides survive. The report separates incoming and retained settings.
 The journal lock guards the reviewed selection during commit and `rollback_if`.
 A stale selection requires a fresh review. An identical retry adds no history.
 
+The rollback dialog uses a read-only `preview_undo`. The preview binds the
+current and preceding revisions under a shared lock. Before confirming, check
+which style and send warnings will be restored. A profile without a matching
+vault checkpoint offers to undo the report entry only. A new profile uses the
+predecessor stored on disk even after the wizard has been restarted. The
+worker revalidates both records and marker identities under the publication
+lock. A newer revision, even with identical preferences, needs a new preview.
+
 ### Applying one imported preset
 
 After importing a compatible collection, open the report or choose **Наборы

@@ -35,7 +35,7 @@ pub(crate) fn estimate(profile: &Profile) -> Result<u64, Error> {
     Ok(len + OVERHEAD)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     version: u8,
@@ -43,6 +43,32 @@ struct Record {
     auth: AuthStatus,
     undo: Option<u32>,
     profile: Option<Profile>,
+}
+
+// File identities belong to a review, never to the portable journal format.
+#[derive(Eq, PartialEq)]
+struct Revision {
+    record: Record,
+    payload: paths::Identity,
+    marker: paths::Identity,
+}
+
+/// The selected revision and its exact rollback target, captured together.
+/// No lock or open file is held while the user reviews the change.
+#[derive(Eq, PartialEq)]
+pub struct UndoPlan {
+    directory: paths::Identity,
+    lock: paths::Identity,
+    selected: Revision,
+    previous: Option<Revision>,
+}
+
+impl std::fmt::Debug for UndoPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UndoPlan")
+            .field("previous", &self.previous())
+            .finish_non_exhaustive()
+    }
 }
 
 enum Access {
@@ -95,7 +121,7 @@ impl Journal {
         for item in dir.entries()? {
             let name = item?.file_name();
             let name = name.to_str().ok_or(Error::ProfileConflict)?;
-            if name == "oblique-migration-v1.lock" {
+            if name == paths::JOURNAL_LOCK {
                 continue;
             }
             if let Some(n) = name
@@ -127,10 +153,10 @@ impl Journal {
         }))
     }
 
-    fn read(&self, revision: u32) -> Result<Record, Error> {
+    fn read(&self, revision: u32) -> Result<Revision, Error> {
         let expected = self.published.get(&revision).ok_or(Error::CorruptJournal)?;
         let marker = format!("commit-{revision:08}-{expected}");
-        paths::read_file(&self.dir, OsStr::new(&marker), 0, true)
+        let marker = paths::read_file(&self.dir, OsStr::new(&marker), 0, true)
             .map_err(|_| Error::CorruptJournal)?;
         let file = paths::read_file(&self.dir, OsStr::new(&payload(revision)), MAX_ENTRY, true)
             .map_err(|_| Error::CorruptJournal)?;
@@ -159,27 +185,71 @@ impl Journal {
         } else if record.undo.is_some() {
             return Err(Error::CorruptJournal);
         }
-        Ok(record)
+        Ok(Revision {
+            record,
+            payload: file.id,
+            marker: marker.id,
+        })
     }
 
-    fn latest(&self) -> Result<Option<Record>, Error> {
+    fn latest(&self) -> Result<Option<Revision>, Error> {
         self.published
             .last_key_value()
             .map(|(&revision, _)| self.read(revision))
             .transpose()
     }
 
-    fn previous(&self, id: u32, selected: &Profile) -> Result<Record, Error> {
+    fn previous(&self, id: u32, selected: &Profile) -> Result<Revision, Error> {
         let previous = self.read(id)?;
-        let restored = previous.profile.as_ref().ok_or(Error::CorruptJournal)?;
-        if previous.auth != selected.summary.auth || !same_slots(selected, restored) {
+        let record = &previous.record;
+        let restored = record.profile.as_ref().ok_or(Error::CorruptJournal)?;
+        if record.auth != selected.summary.auth || !same_slots(selected, restored) {
             return Err(Error::CorruptJournal);
         }
         Ok(previous)
     }
 
+    fn undo_plan(&self, expected: Option<&Profile>) -> Result<Option<UndoPlan>, Error> {
+        let current = self.latest()?;
+        if expected.is_some()
+            && current.as_ref().and_then(|r| r.record.profile.as_ref()) != expected
+        {
+            return Err(Error::ProfileConflict);
+        }
+        let Some(selected) = current else {
+            return Ok(None);
+        };
+        let Some(profile) = &selected.record.profile else {
+            return Ok(None);
+        };
+        let previous = selected
+            .record
+            .undo
+            .map(|id| self.previous(id, profile))
+            .transpose()?;
+        Ok(Some(UndoPlan {
+            directory: paths::identity(&self.dir.dir_metadata()?),
+            lock: paths::identity(&cap_std::fs::Metadata::from_file(&self.lock)?),
+            selected,
+            previous,
+        }))
+    }
+
+    // Reopen by name after the final callback. The original directory and lock
+    // handles can both stay valid after a rename. Keep the exclusive lock held.
+    fn check_binding(&self, destination: &Path) -> Result<(), Error> {
+        let current = paths::private_dir(destination, false)?;
+        if paths::identity(&current.dir_metadata()?) != paths::identity(&self.dir.dir_metadata()?)
+            || !paths::same_stage(&current, OsStr::new(paths::JOURNAL_LOCK), &self.lock)?
+        {
+            return Err(Error::ProfileConflict);
+        }
+        Ok(())
+    }
+
     fn append(
         &self,
+        destination: &Path,
         record: &Record,
         cancel: &AtomicBool,
         before_publish: impl FnOnce() -> Result<(), Error>,
@@ -214,6 +284,7 @@ impl Journal {
         if check.id != paths::identity(&original) || *check.data != bytes {
             return Err(Error::CorruptJournal);
         }
+        self.check_binding(destination)?;
         check_cancel(cancel)?;
         let commit = match paths::create_new(&self.dir, &marker) {
             Err(Error::CheckAfterRestart) => {
@@ -261,7 +332,7 @@ pub(crate) fn commit(
 ) -> Result<Profile, Error> {
     profile.validate()?;
     let journal = Journal::open(destination, Access::Commit)?.ok_or(Error::Io)?;
-    let latest = journal.latest()?;
+    let latest = journal.latest()?.map(|r| r.record);
     if let Some(record) = &latest {
         if record.auth != profile.summary.auth {
             return Err(Error::ProfileConflict);
@@ -269,6 +340,7 @@ pub(crate) fn commit(
         if let Some(previous) = &record.profile {
             if previous == profile {
                 before_publish()?;
+                journal.check_binding(destination)?;
                 return Ok(previous.clone());
             }
             if !same_slots(previous, profile) {
@@ -290,7 +362,7 @@ pub(crate) fn commit(
         undo: latest.and_then(|r| r.profile.map(|_| r.revision)),
         profile: Some(profile.clone()),
     };
-    journal.append(&record, cancel, before_publish)?;
+    journal.append(destination, &record, cancel, before_publish)?;
     Ok(profile.clone())
 }
 
@@ -300,7 +372,7 @@ pub fn reopen(destination: &Path) -> Result<Option<Profile>, Error> {
     let Some(journal) = Journal::open(destination, Access::Read)? else {
         return Ok(None);
     };
-    Ok(journal.latest()?.and_then(|r| r.profile))
+    Ok(journal.latest()?.and_then(|r| r.record.profile))
 }
 
 /// Keep the selected non-secret snapshot stable until a separate vault has
@@ -323,7 +395,7 @@ pub fn with_selection_history<T>(
     start: impl FnOnce(&mut dyn Iterator<Item = Result<Profile, Error>>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let journal = Journal::open(destination, Access::Commit)?.ok_or(Error::Io)?;
-    let mut current = journal.latest()?;
+    let mut current = journal.latest()?.map(|r| r.record);
     if current.as_ref().and_then(|entry| entry.profile.as_ref()) != expected {
         return Err(Error::ProfileConflict);
     }
@@ -332,7 +404,7 @@ pub fn with_selection_history<T>(
         let profile = record.profile?;
         if let Some(id) = record.undo {
             match journal.previous(id, &profile) {
-                Ok(previous) => current = Some(previous),
+                Ok(previous) => current = Some(previous.record),
                 Err(error) => return Some(Err(error)),
             }
         }
@@ -352,10 +424,43 @@ pub fn with_fresh_vault<T>(destination: &Path, start: impl FnOnce() -> T) -> Res
     Ok(result)
 }
 
+/// Read the selected revision and its predecessor under a shared lock.
+/// A missing or different selection is a conflict. Nothing is created.
+pub fn preview_undo(destination: &Path, expected: &Profile) -> Result<UndoPlan, Error> {
+    Journal::open(destination, Access::Read)?
+        .ok_or(Error::ProfileConflict)?
+        .undo_plan(Some(expected))?
+        .ok_or(Error::ProfileConflict)
+}
+
+impl UndoPlan {
+    /// None means that rollback will clear the last selection.
+    pub fn previous(&self) -> Option<&Profile> {
+        self.previous.as_ref()?.record.profile.as_ref()
+    }
+
+    /// Revalidate both revisions under the exclusive publication lock.
+    /// Selecting the same settings again does not authorize a new revision.
+    pub fn commit_when(
+        self,
+        destination: &Path,
+        cancel: &AtomicBool,
+        check: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<Option<Profile>, Error> {
+        rollback_inner(
+            destination,
+            self.selected.record.profile.as_ref(),
+            Some(&self),
+            cancel,
+            check,
+        )
+    }
+}
+
 /// Append the preceding accepted preferences as a new revision. The last
 /// rollback returns None. Repetition after that is a read-only no-op.
 pub fn rollback(destination: &Path) -> Result<Option<Profile>, Error> {
-    rollback_inner(destination, None, &AtomicBool::new(false), || Ok(()))
+    rollback_inner(destination, None, None, &AtomicBool::new(false), || Ok(()))
 }
 
 /// Undo only the exact profile the user reviewed. The comparison and
@@ -375,41 +480,47 @@ pub fn rollback_when(
     cancel: &AtomicBool,
     check: impl FnOnce() -> Result<(), Error>,
 ) -> Result<Option<Profile>, Error> {
-    check_cancel(cancel)?;
-    rollback_inner(destination, Some(expected), cancel, check)
+    rollback_inner(destination, Some(expected), None, cancel, check)
 }
 
 fn rollback_inner(
     destination: &Path,
     expected: Option<&Profile>,
+    reviewed: Option<&UndoPlan>,
     cancel: &AtomicBool,
     check: impl FnOnce() -> Result<(), Error>,
 ) -> Result<Option<Profile>, Error> {
-    let journal = Journal::open(destination, Access::Undo)?;
-    let current = journal.as_ref().map(Journal::latest).transpose()?.flatten();
-    if expected.is_some() && current.as_ref().and_then(|r| r.profile.as_ref()) != expected {
+    check_cancel(cancel)?;
+    let Some(journal) = Journal::open(destination, Access::Undo)? else {
+        return if expected.is_some() {
+            Err(Error::ProfileConflict)
+        } else {
+            Ok(None)
+        };
+    };
+    let Some(plan) = journal.undo_plan(expected)? else {
+        return Ok(None);
+    };
+    if reviewed.is_some_and(|approved| *approved != plan) {
         return Err(Error::ProfileConflict);
     }
-    let (Some(journal), Some(current)) = (journal, current) else {
-        return Ok(None);
-    };
-    let Some(selected) = &current.profile else {
-        return Ok(None);
-    };
-    let (profile, undo) = if let Some(id) = current.undo {
-        let previous = journal.previous(id, selected)?;
-        (previous.profile, previous.undo)
-    } else {
-        (None, None)
-    };
+    let previous = plan.previous.map(|r| r.record);
     let record = Record {
         version: VERSION,
         revision: journal.next,
-        auth: current.auth,
-        undo,
-        profile,
+        auth: plan.selected.record.auth,
+        undo: previous.as_ref().and_then(|r| r.undo),
+        profile: previous.and_then(|r| r.profile),
     };
-    journal.append(&record, cancel, check)?;
+    journal.append(destination, &record, cancel, || {
+        check()?;
+        // The final check may take time. Refuse a replacement even if the
+        // new file contains precisely the same validated preferences.
+        if reviewed.is_some() && journal.undo_plan(expected)?.as_ref() != reviewed {
+            return Err(Error::ProfileConflict);
+        }
+        Ok(())
+    })?;
     Ok(record.profile)
 }
 
@@ -449,6 +560,189 @@ mod tests {
         )
         .unwrap();
         preview_preset(&preset).unwrap().profile
+    }
+
+    #[test]
+    fn undo_preview_is_read_only_and_commit_checks_cancellation_and_first_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = temporary_root(&dir);
+        let dst = root.join("dest");
+        let first = trial(&root, true);
+        let second = trial(&root, false);
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            preview_undo(&dst, &first).unwrap_err(),
+            Error::ProfileConflict
+        );
+        assert!(!dst.exists());
+        commit(&dst, &first, || Ok(())).unwrap();
+        assert!(preview_undo(&dst, &first).unwrap().previous().is_none());
+        commit(&dst, &second, || Ok(())).unwrap();
+        assert_eq!(
+            preview_undo(&dst, &first).unwrap_err(),
+            Error::ProfileConflict
+        );
+        let plan = preview_undo(&dst, &second).unwrap();
+        assert_eq!(plan.previous(), Some(&first));
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 5);
+        assert_eq!(
+            plan.commit_when(&dst, &AtomicBool::new(true), || panic!("cancelled")),
+            Err(Error::Cancelled)
+        );
+        let plan = preview_undo(&dst, &second).unwrap();
+        assert_eq!(
+            plan.commit_when(&dst, &cancel, || Err(Error::ProfileConflict)),
+            Err(Error::ProfileConflict)
+        );
+        assert!(!dst.join(payload(3)).exists());
+        assert_eq!(reopen(&dst).unwrap().as_ref(), Some(&second));
+        let plan = preview_undo(&dst, &second).unwrap();
+        let restored = plan
+            .commit_when(&dst, &cancel, || {
+                assert_eq!(preview_undo(&dst, &second).unwrap_err(), Error::Busy);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(restored.as_ref(), Some(&first));
+        let last = preview_undo(&dst, &first).unwrap();
+        assert!(last.previous().is_none());
+        assert_eq!(last.commit_when(&dst, &cancel, || Ok(())), Ok(None));
+        assert!(reopen(&dst).unwrap().is_none());
+    }
+
+    #[test]
+    fn undo_review_rejects_aba_even_when_both_profiles_match_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = temporary_root(&dir);
+        let dst = root.join("dest");
+        let a = trial(&root, true);
+        let b = trial(&root, false);
+        commit(&dst, &a, || Ok(())).unwrap();
+        commit(&dst, &b, || Ok(())).unwrap();
+        let stale = preview_undo(&dst, &b).unwrap();
+        assert_eq!(stale.previous(), Some(&a));
+        commit(&dst, &a, || Ok(())).unwrap();
+        assert_eq!(rollback(&dst).unwrap().as_ref(), Some(&b));
+        assert_eq!(preview_undo(&dst, &b).unwrap().previous(), Some(&a));
+        assert_eq!(
+            stale.commit_when(&dst, &AtomicBool::new(false), || panic!("stale review")),
+            Err(Error::ProfileConflict)
+        );
+        assert!(!dst.join(payload(5)).exists());
+        assert_eq!(reopen(&dst).unwrap(), Some(b));
+    }
+
+    #[test]
+    fn undo_rejects_changed_predecessor_with_unchanged_revision_and_file_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = temporary_root(&dir);
+        let dst = root.join("dest");
+        let first = trial(&root, true);
+        let second = trial(&root, false);
+        commit(&dst, &first, || Ok(())).unwrap();
+        commit(&dst, &second, || Ok(())).unwrap();
+        let plan = preview_undo(&dst, &second).unwrap();
+        // Rewrite the same file and rename its existing marker. There is
+        // still a valid pair of records with the original revision numbers.
+        rewrite_record(&dst, 1, |original| {
+            let mut record: Record = serde_json::from_str(original).unwrap();
+            record.profile = Some(second.clone());
+            serde_json::to_string(&record).unwrap()
+        });
+        assert_eq!(
+            preview_undo(&dst, &second).unwrap().previous(),
+            Some(&second)
+        );
+        assert_eq!(
+            plan.commit_when(&dst, &AtomicBool::new(false), || panic!(
+                "changed predecessor"
+            )),
+            Err(Error::ProfileConflict)
+        );
+        assert!(!dst.join(payload(3)).exists());
+    }
+
+    #[test]
+    fn undo_rechecks_identity_of_both_records_and_markers_before_publication() {
+        for revision in [1, 2] {
+            for marker in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = temporary_root(&dir);
+                let dst = root.join("dest");
+                let first = trial(&root, true);
+                let second = trial(&root, false);
+                commit(&dst, &first, || Ok(())).unwrap();
+                commit(&dst, &second, || Ok(())).unwrap();
+                let plan = preview_undo(&dst, &second).unwrap();
+                let name = if marker {
+                    let bytes = fs::read(dst.join(payload(revision))).unwrap();
+                    format!("commit-{revision:08}-{:x}", Sha256::digest(bytes))
+                } else {
+                    payload(revision)
+                };
+                let replace = || {
+                    let bytes = fs::read(dst.join(&name))?;
+                    fs::rename(dst.join(&name), root.join("original"))?;
+                    let directory = paths::private_dir(&dst, false)?;
+                    paths::create_new(&directory, &name)?.write_all(&bytes)?;
+                    Ok(())
+                };
+                let cancel = AtomicBool::new(false);
+                let result = if marker {
+                    plan.commit_when(&dst, &cancel, replace)
+                } else {
+                    replace().unwrap();
+                    plan.commit_when(&dst, &cancel, || panic!("replaced file"))
+                };
+                assert_eq!(result, Err(Error::ProfileConflict));
+                assert!(!dst.join(payload(3)).exists());
+                assert_eq!(reopen(&dst).unwrap(), Some(second));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn final_check_rejects_replaced_directory_or_lock_on_import_retry_and_undo() {
+        for directory in [false, true] {
+            for operation in ["import", "retry", "undo"] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = temporary_root(&dir);
+                let dst = root.join("dest");
+                let moved = root.join("moved");
+                let first = trial(&root, true);
+                let second = trial(&root, false);
+                commit(&dst, &first, || Ok(())).unwrap();
+                commit(&dst, &second, || Ok(())).unwrap();
+                let replace = || {
+                    if directory {
+                        fs::rename(&dst, &moved)?;
+                        paths::private_dir(&dst, true)?;
+                    } else {
+                        fs::rename(dst.join(paths::JOURNAL_LOCK), &moved)?;
+                        let current = paths::private_dir(&dst, false)?;
+                        paths::create_new(&current, paths::JOURNAL_LOCK)?;
+                    }
+                    Ok(())
+                };
+                let result = match operation {
+                    "import" => commit(&dst, &first, replace).map(Some),
+                    "retry" => commit(&dst, &second, replace).map(Some),
+                    _ => preview_undo(&dst, &second).unwrap().commit_when(
+                        &dst,
+                        &AtomicBool::new(false),
+                        replace,
+                    ),
+                };
+                assert_eq!(result, Err(Error::ProfileConflict), "{operation}");
+                let original = if directory { &moved } else { &dst };
+                assert!(!original.join(payload(3)).exists());
+                assert_eq!(reopen(original).unwrap(), Some(second));
+                if directory {
+                    assert_eq!(reopen(&dst).unwrap(), None);
+                }
+            }
+        }
     }
 
     #[test]

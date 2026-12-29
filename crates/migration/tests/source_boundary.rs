@@ -247,6 +247,33 @@ fn seven_synthetic_views_follow_slot_ids_across_reorder_and_undo() {
     assert_eq!((snapshot(&a), snapshot(&b)), before);
 }
 
+#[test]
+fn collection_added_during_setup_check_invalidates_review() {
+    let (_dir, root) = temporary_root();
+    let source = root.join("tdata");
+    let dst = root.join("destination");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("extera.json"), br#"{"md3":true}"#).unwrap();
+    let plan = preview_mawgram(&source, VERSION)
+        .unwrap()
+        .review_against(None)
+        .unwrap();
+    assert_eq!(plan.summary().presets, 0);
+
+    // The missing optional file has no handle to lock on any platform.
+    let result = plan.commit_when(&dst, &RUN, || {
+        fs::write(
+            source.join("exd_presets.json"),
+            br#"{"one":{"maw_glass":true}}"#,
+        )?;
+        Ok(())
+    });
+    assert_eq!(result, Err(Error::SourceChanged));
+    assert_eq!(reopen(&dst).unwrap(), None);
+    let fresh = preview_mawgram(&source, VERSION).unwrap();
+    assert_eq!(fresh.summary().presets, 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn collection_replaced_during_setup_check_invalidates_review() {
