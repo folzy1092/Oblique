@@ -13,13 +13,16 @@
 ## Проверка установщика без входа
 
 После [проверки архива](docs/PACKAGING.md#check-a-download-before-opening-it)
-запустите Oblique в отдельной тестовой учётной записи ОС. Выберите
-«Начать с нуля», придумайте локальную фразу из 12 или более символов и
-нажмите «Создать локальный профиль». До подключения к Telegram доступны
-«Настройки», «Аккаунты», «Локальный плеер» и «Заблокировать». Чаты
-откроются только после авторизации. Для проверки переноса с нуля используйте
-[тестовый пресет и сценарий отката](docs/FIRST_RUN.md). Он не требует
-MawGram, данных Telegram или ключей API.
+выберите один из двух сценариев. Для каждого используйте новую тестовую
+учётную запись ОС. Если профиль уже создан, Oblique откроет экран разблокировки.
+
+* **Новый профиль.** Выберите «Начать с нуля», дважды введите локальную фразу
+  длиной от 12 символов и нажмите «Создать локальный профиль». Без подключения
+  доступны «Настройки», «Аккаунты», «Локальный плеер» и «Заблокировать».
+  Для доступа к чатам нужна авторизация.
+* **Перенос и откат.** Начните с «Перенести из MawGram» по
+  [инструкции с тестовым пресетом](docs/FIRST_RUN.md). Для проверки семи
+  пустых мест не нужны MawGram, данные Telegram или ключи API.
 
 ## Стенд из исходного кода
 
@@ -109,12 +112,16 @@ and maintainers are **@matveykurtov and @cocainemodel**. The UI currently uses
 Russian. Use only synthetic profiles in an isolated OS account.
 
 For a [verified development package](docs/PACKAGING.md#check-a-download-before-opening-it),
-open Oblique with no arguments in a disposable OS account. Choose **Начать с нуля**
-(start fresh), enter a new local passphrase of at least 12 characters twice
-and select **Создать локальный профиль**. Settings, empty account slots,
-the local player and locking work offline. Chat access requires authorization.
-The [installer checklist](docs/FIRST_RUN.md#english) covers preset import,
-restart and rollback without a Telegram account, project credentials or MawGram.
+open Oblique without arguments. Use a new disposable OS account for each
+of the following tests. An existing profile opens the unlock screen.
+
+* **New profile.** Choose **Начать с нуля**, enter a new local passphrase of
+  at least 12 characters twice and select **Создать локальный профиль**.
+  Settings, empty account slots, the local player and locking work offline.
+  Chat access requires authorization.
+* **Import and rollback.** Start with **Перенести из MawGram** and follow
+  the [installer checklist](docs/FIRST_RUN.md#english) to check seven empty
+  slots without a Telegram account, project credentials or MawGram.
 
 For the separate lab, install Git, rustup and the [native build tools](docs/PACKAGING.md). Run
 `cargo run --locked -p oblique --features lab -- --lab-wizard` from a clean
