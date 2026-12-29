@@ -36,7 +36,7 @@ fn model(split: bool) -> Model {
     .map(|(peer, title, info)| Dialog {
         peer,
         title: title.into(),
-        group: Some(Box::new(info)),
+        group: Some(info.into()),
         preview: String::new(),
         top_message: MessageId(0),
         read_inbox_max_id: MessageId(0),
@@ -145,6 +145,7 @@ fn docked_panel_renders_only_returned_rights_in_each_style() {
             "Управление темами",
             "Закрепление сообщений",
             "Ограничения по умолчанию",
+            "Бессрочно",
             "Опросы",
         ] {
             assert!(
@@ -159,17 +160,19 @@ fn docked_panel_renders_only_returned_rights_in_each_style() {
     }
     let mut member = forum();
     member.role = Some(GroupRole::Member);
+    member.defaults.as_mut().unwrap().until_date = i32::MAX;
     member.admin = Box::new([]);
     member.personal = Some(Limits {
         actions: Box::new([GroupAction::SendPlain]),
         until_date: 1_900_000_000,
     });
-    m.dialogs[0].group = Some(Box::new(GroupInfo::Active(member)));
+    m.dialogs[0].group = Some(GroupInfo::Active(member).into());
     let ctx = Context::default();
     let output = draw(&ctx, &mut m, &mut s, size, vec![]);
     assert!(position(&output, "Ваши ограничения").is_some());
     assert!(position(&output, "Текстовые сообщения").is_some());
     assert!(position(&output, "До 17.03.2030, 17:46 UTC").is_some());
+    assert!(position(&output, "Бессрочно").is_some());
     assert!(position(&output, "Права администратора").is_none());
 }
 
@@ -255,4 +258,116 @@ fn going_offline_drops_details_with_the_rest_of_the_dialog() {
     assert!(m.details.is_some() && m.dialog(FIRST).is_some());
     m.ingest(m.scope, Network::Auth(Auth::Offline));
     assert!(m.details.is_none() && m.dialog(FIRST).is_none());
+}
+
+#[test]
+fn revocation_evicts_only_this_scopes_preview_and_timeline_and_preserves_drafts() {
+    let mut m = model(true);
+    m.dialogs[0].preview = "Local preview".into();
+    m.filter = "preview".into();
+    m.refilter();
+    let message = oblique_telegram::Message {
+        peer: FIRST,
+        id: MessageId(9),
+        text: "Local preview".into(),
+        outgoing: false,
+        date: 1234,
+        edited: false,
+        document: None,
+    };
+    m.ingest(m.scope, Network::Message(message.clone()));
+    m.drafts.insert(FIRST.0, "my draft".into());
+    m.replies.insert(FIRST, MessageId(9));
+    m.guard.pending = Some(crate::paste_guard::Prompt::new(&m, FIRST));
+    let revoke = || Network::Groups(vec![(FIRST, GroupInfo::Unavailable.into())]);
+    m.ingest(
+        Scope {
+            account: AccountId(2),
+            ..m.scope
+        },
+        revoke(),
+    );
+    assert_eq!(m.filtered.len(), 1);
+    assert!(m.timelines.contains_key(&FIRST) && m.guard.pending.is_some());
+    m.ingest(m.scope, revoke());
+    assert!(m.guard.pending.is_none());
+    // Revalidation in the confirmation path also rejects a stale prompt.
+    m.guard.pending = Some(crate::paste_guard::Prompt::new(&m, FIRST));
+    m.confirm_send();
+    assert!(m.commands.is_empty());
+    assert!(m.filtered.is_empty() && m.dialogs[0].preview.is_empty());
+    assert!(matches!(
+        m.dialogs[0].group.as_deref(),
+        Some(GroupInfo::Unavailable)
+    ));
+    assert!(m.timelines[&FIRST].rows.is_empty() && !m.replies.contains_key(&FIRST));
+    m.ingest(
+        m.scope,
+        Network::History {
+            peer: FIRST,
+            messages: vec![message.clone()],
+        },
+    );
+    m.ingest(m.scope, Network::Message(message));
+    m.open(FIRST);
+    m.request_send(FIRST);
+    assert!(m.timelines[&FIRST].rows.is_empty());
+    m.capture_view();
+    assert!(m.resume.view.valid(&m.drafts));
+    assert!(m.timelines.contains_key(&SECOND));
+    assert_eq!(m.drafts[&FIRST.0], "my draft");
+    assert!(m.commands.is_empty());
+}
+
+#[test]
+fn compact_permissions_scroll_and_backdrop_dismissal_does_not_activate_history() {
+    let ctx = Context::default();
+    let mut s = Settings::default();
+    let mut m = model(false);
+    let size = vec2(420., 480.);
+    m.details = Some((FIRST, egui::Id::unique("opener")));
+    draw(&ctx, &mut m, &mut s, size, vec![]);
+    draw(&ctx, &mut m, &mut s, size, vec![]);
+    let mut output = draw(&ctx, &mut m, &mut s, size, vec![]);
+    assert!(position(&output, "Загружено сообщений").is_none());
+    for _ in 0..6 {
+        output = draw(
+            &ctx,
+            &mut m,
+            &mut s,
+            size,
+            vec![
+                Event::PointerMoved(egui::pos2(210., 260.)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -350.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert!(position(&output, "Загружено сообщений").is_some());
+    let pos = egui::pos2(6., 240.);
+    for pressed in [true, false] {
+        draw(
+            &ctx,
+            &mut m,
+            &mut s,
+            size,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert!(m.details.is_none());
+    assert_eq!(m.primary, Some(FIRST));
+    assert!(m.timelines[&FIRST].passive);
 }

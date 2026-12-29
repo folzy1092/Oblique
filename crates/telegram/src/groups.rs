@@ -1,7 +1,9 @@
-//! Presentation-only group data from messages.getDialogs. These flags describe
-//! that response, never authority for a later action. No access hashes, invite
+//! Group details from dialogs and accepted updates. These snapshots never
+//! authorize a later action. No access hashes, invite
 //! links, restriction text, member identities or raw TL objects cross into UI.
+mod updates;
 use grammers_client::tl::enums as e;
+pub(crate) use updates::Loaded;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum GroupInfo {
@@ -66,6 +68,7 @@ pub enum GroupAction {
     ManageRanks,
     ManageLinkedPeers,
     ManageWelcomeMessages,
+    ViewMessages,
     SendMessages,
     SendMedia,
     SendStickers,
@@ -121,6 +124,7 @@ fn limits(rights: &e::ChatBannedRights) -> Option<Limits> {
     use GroupAction::*;
     let e::ChatBannedRights::Rights(r) = rights;
     let actions = actions([
+        (r.view_messages, ViewMessages),
         (r.send_messages, SendMessages),
         (r.send_plain, SendPlain),
         (r.send_media, SendMedia),
@@ -151,6 +155,18 @@ fn limits(rights: &e::ChatBannedRights) -> Option<Limits> {
 }
 
 impl GroupInfo {
+    // Duplicate objects for one peer in a single reply cannot establish
+    // conflicting privileges. An explicit denial takes precedence.
+    pub(crate) fn reconcile(&mut self, next: Self) {
+        if *self != next {
+            *self = if matches!(self, Self::Unavailable) || matches!(next, Self::Unavailable) {
+                Self::Unavailable
+            } else {
+                Self::Partial
+            };
+        }
+    }
+
     pub fn hide_preview(&self) -> bool {
         !matches!(self, Self::Active(details) if !details.protected)
     }
@@ -179,7 +195,10 @@ impl GroupInfo {
                 )
             }
             e::Chat::Channel(c) => {
-                if c.restricted || c.restriction_reason.is_some() {
+                if c.restricted
+                    || c.restriction_reason.is_some()
+                    || matches!(&c.banned_rights, Some(e::ChatBannedRights::Rights(r)) if r.view_messages)
+                {
                     return Self::Unavailable;
                 }
                 // A min object is not a statement about the current user's role.
@@ -224,15 +243,12 @@ impl GroupInfo {
                     &c.default_banned_rights,
                 )
             }
-            e::Chat::Empty(_)
-            | e::Chat::Forbidden(_)
+            e::Chat::Empty(_) => return Self::Partial,
+            e::Chat::Forbidden(_)
             | e::Chat::ChannelForbidden(_)
             | e::Chat::CommunityForbidden(_) => return Self::Unavailable,
         };
         for e::ChatBannedRights::Rights(r) in [personal, defaults].into_iter().flatten() {
-            if r.view_messages {
-                return Self::Unavailable;
-            }
             if r.until_date < 0 {
                 return Self::Partial;
             }

@@ -63,6 +63,7 @@ impl Prompt {
             && m.change.is_none()
             && m.drafts_ready
             && m.dialog(self.peer).is_some()
+            && !m.group_unavailable(self.peer)
             && (m.primary == Some(self.peer) || m.secondary == Some(self.peer))
             && !m.send_requested.contains_key(&self.peer)
     }

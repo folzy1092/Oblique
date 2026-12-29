@@ -1,0 +1,105 @@
+//! Share immutable snapshots with the active view. An update for an unrelated
+//! peer must not expose its metadata or produce a separate UI notification.
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use grammers_client::tl::enums as e;
+use grammers_session::types::PeerInfo;
+use grammers_session::updates::UpdateAndPeers;
+
+use super::GroupInfo;
+use crate::session::{channel_id, chat_id};
+use crate::{Dialog, Event, PeerId};
+
+#[derive(Default)]
+pub(crate) struct Loaded(HashMap<PeerId, Arc<GroupInfo>>);
+
+fn changed_peer(update: &e::Update, owner: i64) -> Option<PeerId> {
+    use e::Update::*;
+    let id = match update {
+        Chat(u) => chat_id(u.chat_id),
+        Channel(u) => channel_id(u.channel_id),
+        ChatDefaultBannedRights(u) => return crate::chats::peer_id(&u.peer).ok(),
+        ChatParticipantAdmin(u) if u.user_id == owner => chat_id(u.chat_id),
+        ChatParticipantDelete(u) if u.user_id == owner => chat_id(u.chat_id),
+        ChatParticipantAdd(u) if u.user_id == owner => chat_id(u.chat_id),
+        ChatParticipant(u) if u.user_id == owner => chat_id(u.chat_id),
+        ChannelParticipant(u) if u.user_id == owner => channel_id(u.channel_id),
+        _ => return None,
+    }?;
+    id.bot_api_dialog_id().map(PeerId)
+}
+
+impl Loaded {
+    pub(crate) fn watch(&mut self, page: &[Dialog]) -> Option<Event> {
+        // Match the desktop's first occurrence rule for overlapping pages,
+        // except a fresh denial must immediately hide earlier grants.
+        let mut changes = Vec::new();
+        for d in page {
+            if let Some(group) = &d.group {
+                let current = self.0.entry(d.peer).or_insert_with(|| group.clone());
+                if matches!(group.as_ref(), GroupInfo::Unavailable) && current != group {
+                    *current = group.clone();
+                    changes.push((d.peer, group.clone()));
+                }
+            }
+        }
+        (!changes.is_empty()).then_some(Event::Groups(changes))
+    }
+
+    pub(crate) fn changes(&mut self, batch: &UpdateAndPeers, owner: i64) -> Option<Event> {
+        if self.0.is_empty() {
+            return None;
+        }
+        // Grammers can return chat objects even for skipped duplicate updates.
+        // Only an accepted change referring to this peer can replace its role.
+        let mut pending: HashMap<_, Option<GroupInfo>> = batch
+            .0
+            .iter()
+            .filter_map(|(u, _)| changed_peer(u, owner))
+            .filter(|peer| self.0.contains_key(peer))
+            .map(|peer| (peer, None))
+            .collect();
+        if pending.is_empty() {
+            return None;
+        }
+        for chat in &batch.2 {
+            let Some(peer) = PeerInfo::from(chat).id().bot_api_dialog_id().map(PeerId) else {
+                continue;
+            };
+            let Some(record) = pending.get_mut(&peer) else {
+                continue;
+            };
+            // Incidental min objects cannot replace a full peer. Explicit
+            // membership changes without a full replacement are handled below.
+            let next = GroupInfo::project(chat);
+            if matches!(&next, GroupInfo::Partial)
+                && (matches!(chat, e::Chat::Channel(c) if c.min && !c.noforwards)
+                    || matches!(chat, e::Chat::Community(c) if c.min))
+            {
+                continue;
+            }
+            if let Some(current) = record {
+                current.reconcile(next);
+            } else {
+                *record = Some(next);
+            }
+        }
+        let mut changes = Vec::new();
+        for (peer, record) in pending {
+            let next = record.unwrap_or(GroupInfo::Partial);
+            let Some(previous) = self.0.get_mut(&peer) else {
+                continue;
+            };
+            if **previous == next
+                || (matches!(next, GroupInfo::Partial)
+                    && !matches!(previous.as_ref(), GroupInfo::Active(_)))
+            {
+                continue;
+            }
+            *previous = Arc::new(next);
+            changes.push((peer, previous.clone()));
+        }
+        (!changes.is_empty()).then_some(Event::Groups(changes))
+    }
+}

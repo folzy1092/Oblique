@@ -28,6 +28,7 @@ fn action_label(action: GroupAction) -> &'static str {
         ManageRanks => "Управление званиями",
         ManageLinkedPeers => "Управление связанными чатами",
         ManageWelcomeMessages => "Управление приветствиями",
+        ViewMessages => "Просмотр сообщений",
         SendMessages => "Отправка сообщений",
         SendMedia => "Отправка медиа",
         SendStickers => "Стикеры",
@@ -87,13 +88,16 @@ fn card(ui: &mut Ui, p: Palette, contents: impl FnOnce(&mut Ui)) {
     ui.add_space(8.);
 }
 
-fn actions(ui: &mut Ui, p: Palette, heading: &str, items: &[GroupAction], until: i32) {
+fn actions(ui: &mut Ui, p: Palette, heading: &str, items: &[GroupAction], until: Option<i32>) {
     if items.is_empty() {
         return;
     }
     card(ui, p, |ui| {
         ui.strong(heading);
-        if until > 0
+        // Match ChannelData::IsRestrictedForever. INT_MAX is a sentinel.
+        if matches!(until, Some(0 | i32::MAX)) {
+            ui.colored_label(p.muted, "Бессрочно");
+        } else if let Some(until) = until
             && let Ok(date) = jiff::Timestamp::from_second(i64::from(until))
         {
             ui.colored_label(
@@ -121,7 +125,7 @@ fn permissions(ui: &mut Ui, p: Palette, info: &GroupDetails) {
             ui.strong(role);
         });
     }
-    actions(ui, p, "Права администратора", &info.admin, 0);
+    actions(ui, p, "Права администратора", &info.admin, None);
     for (title, limits) in [
         ("Ваши ограничения", &info.personal),
         ("Ограничения по умолчанию", &info.defaults),
@@ -131,7 +135,7 @@ fn permissions(ui: &mut Ui, p: Palette, info: &GroupDetails) {
             until_date,
         }) = limits
         {
-            actions(ui, p, title, items, *until_date);
+            actions(ui, p, title, items, Some(*until_date));
         }
     }
 }
@@ -194,7 +198,7 @@ pub(super) fn panel(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
                 }
                 if group.is_some() {
                     ui.label(
-                        RichText::new("По данным при загрузке списка чатов")
+                        RichText::new("По последним данным Telegram")
                             .small()
                             .color(p.muted),
                     );
@@ -228,6 +232,7 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
     };
     if m.auth != Auth::Authorized
         || m.change.is_some()
+        || m.guard.pending.is_some()
         || !(m.primary == Some(peer) || (split && m.secondary == Some(peer)))
     {
         return;

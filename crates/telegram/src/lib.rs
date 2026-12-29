@@ -187,6 +187,8 @@ pub enum Event {
         dialogs: Vec<Dialog>,
         more: bool,
     },
+    /// Membership and permissions for dialogs already loaded by this generation.
+    Groups(Vec<(PeerId, Arc<GroupInfo>)>),
     DialogsFailed {
         archived: bool,
         error: Failure,
@@ -281,7 +283,7 @@ impl QrImage {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Dialog {
-    pub group: Option<Box<GroupInfo>>,
+    pub group: Option<Arc<GroupInfo>>,
     pub peer: PeerId,
     pub title: String,
     pub preview: String,

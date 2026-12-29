@@ -38,6 +38,7 @@ struct Connected<'a> {
     outbox: Outbox,
     boxes: MessageBoxes,
     cursors: [Cursor; 2],
+    groups: crate::groups::Loaded,
     targets: Targets,
     last_sync: Instant,
     dirty: bool,
@@ -246,6 +247,7 @@ impl<'a> Connected<'a> {
             outbox,
             boxes: MessageBoxes::new(),
             cursors: Default::default(),
+            groups: Default::default(),
             targets: Targets::default(),
             last_sync: Instant::now(),
             dirty: false,
@@ -275,6 +277,7 @@ impl<'a> Connected<'a> {
         if state != Auth::Authorized {
             self.targets = Targets::default();
             self.cursors = Default::default();
+            self.groups = Default::default();
         }
         if state != Auth::Code {
             self.challenge = None;
@@ -406,6 +409,9 @@ impl<'a> Connected<'a> {
                     self.flush().await?;
                 }
                 self.cursors[index] = next;
+                if let Some(event) = self.groups.watch(&dialogs) {
+                    self.account.emit(event).await?;
+                }
                 Event::Dialogs {
                     archived,
                     dialogs,
@@ -546,13 +552,17 @@ impl<'a> Connected<'a> {
         Ok(())
     }
 
-    async fn batch(&mut self, (updates, users, chats): UpdateAndPeers) -> Result<(), Failure> {
+    async fn batch(&mut self, batch: UpdateAndPeers) -> Result<(), Failure> {
+        let (updates, users, chats) = &batch;
         if updates.len() > 10_000 {
             return Err(Failure::Protocol);
         }
-        chats::cache(&self.wire, &users, &chats).await?;
+        chats::cache(&self.wire, users, chats).await?;
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
-        for (update, _) in updates {
+        if let Some(event) = self.groups.changes(&batch, owner) {
+            self.account.emit(event).await?;
+        }
+        for (update, _) in batch.0 {
             use e::Update::*;
             let editing = matches!(update, EditMessage(_) | EditChannelMessage(_));
             let raw = match update {

@@ -601,6 +601,12 @@ fn local_message_clock_tracks_offset_edit_marker_and_seconds() {
 }
 
 fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
+    if m.group_unavailable(peer) {
+        ui.centered_and_justified(|ui| {
+            ui.colored_label(p.danger, "Доступ к сообщениям ограничен");
+        });
+        return;
+    }
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
@@ -837,6 +843,7 @@ fn pane(
     let p = style.palette;
     let mut route = None;
     let title = m.dialog(peer).map(|d| d.title.clone()).unwrap_or_default();
+    let unavailable = m.group_unavailable(peer);
     Panel::top(("heading", peer))
         .resizable(false)
         .show_separator_line(false)
@@ -901,6 +908,9 @@ fn pane(
                                     }
                                 }
                             }
+                            if unavailable {
+                                return;
+                            }
                             let visible = chat_keys::search_open(ui.ctx(), m.scope, peer);
                             if icon(ui, Glyph::Search, "Поиск сообщений", visible, p).clicked()
                             {
@@ -917,7 +927,8 @@ fn pane(
                         }
                     });
                 });
-            if chat_keys::search_open(ui.ctx(), m.scope, peer)
+            if !unavailable
+                && chat_keys::search_open(ui.ctx(), m.scope, peer)
                 && let Some(t) = m.timelines.get_mut(&peer)
             {
                 ui.horizontal(|ui| {
@@ -959,7 +970,7 @@ fn pane(
                         ))
                         .color(p.muted),
                     );
-                    if ui.small_button("Повторить").clicked() {
+                    if !unavailable && ui.small_button("Повторить").clicked() {
                         m.commands.push(Command::Retry(item.id));
                     }
                     if ui.small_button("Отменить повтор").clicked() {
@@ -977,6 +988,10 @@ fn pane(
             }
             ui.add_enabled_ui(m.drafts_ready, |ui| {
                 crate::paste_guard::warning(ui, m, peer, p);
+                if unavailable {
+                    // A local warning can still discard a transient edit.
+                    ui.disable();
+                }
                 ui.horizontal(|ui| {
                     let width = ui.available_width() - 55.;
                     Frame::new()

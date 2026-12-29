@@ -1,6 +1,7 @@
 //! TL projections for native presentation. No message bodies are written into
 //! the session cache. Counts, names and peer references come from Telegram.
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use grammers_client::tl::{self, enums as e, functions as f, types as t};
 use grammers_session::Session;
@@ -115,7 +116,7 @@ pub(crate) async fn cache(
 
 struct Identity {
     title: String,
-    group: Option<Box<GroupInfo>>,
+    group: Option<Arc<GroupInfo>>,
 }
 
 fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> {
@@ -145,7 +146,16 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
         let Some(id) = PeerInfo::from(&chat).id().bot_api_dialog_id() else {
             continue;
         };
-        let group = Some(Box::new(GroupInfo::project(&chat)));
+        let info = GroupInfo::project(&chat);
+        if let Some(Identity {
+            group: Some(previous),
+            ..
+        }) = result.get_mut(&PeerId(id))
+        {
+            Arc::make_mut(previous).reconcile(info);
+            continue;
+        }
+        let group = Some(Arc::new(info));
         let label = match chat {
             e::Chat::Empty(_) => continue,
             e::Chat::Chat(c) => c.title,

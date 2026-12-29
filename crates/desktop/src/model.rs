@@ -180,6 +180,12 @@ impl Model {
     pub fn dialog(&self, peer: PeerId) -> Option<&Dialog> {
         self.indices.get(&peer).map(|&i| &self.dialogs[i])
     }
+    pub fn group_unavailable(&self, peer: PeerId) -> bool {
+        matches!(
+            self.dialog(peer).and_then(|d| d.group.as_deref()),
+            Some(oblique_telegram::GroupInfo::Unavailable)
+        )
+    }
     pub fn page(&self) -> DialogPage {
         self.pages[usize::from(self.archived)]
     }
@@ -283,12 +289,13 @@ impl Model {
             self.primary = Some(peer);
         }
         self.split_pick = false;
+        let unavailable = self.group_unavailable(peer);
         let t = self.timelines.entry(peer).or_insert_with(|| Timeline {
             restore_cursor: self.resume.view.cursor(peer),
             ..Default::default()
         });
         t.passive = false;
-        if t.rows.is_empty() && !t.loading {
+        if !unavailable && t.rows.is_empty() && !t.loading {
             self.commands.push(Command::History { peer, before: None });
             t.loading = true;
         }
@@ -323,6 +330,7 @@ impl Model {
     }
     pub fn request_send(&mut self, peer: PeerId) {
         if self.auth != Auth::Authorized
+            || self.group_unavailable(peer)
             || !self.drafts_ready
             || self.change.is_some()
             || self.guard.pending.is_some()
@@ -632,6 +640,47 @@ impl Model {
                 dialogs,
                 more,
             } => self.append_dialogs(archived, dialogs, more),
+            Event::Groups(changes) => {
+                let mut refilter = false;
+                for (peer, info) in changes {
+                    let Some(&index) = self.indices.get(&peer) else {
+                        continue;
+                    };
+                    let dialog = &mut self.dialogs[index];
+                    if dialog.group.is_none() {
+                        continue;
+                    }
+                    if info.hide_preview() && !dialog.preview.is_empty() {
+                        dialog.preview.clear();
+                        refilter = true;
+                    }
+                    if matches!(*info, oblique_telegram::GroupInfo::Unavailable) {
+                        // A forbidden peer revokes the local history and any
+                        // attachment selection. Keep the user's own draft.
+                        if let Some(timeline) = self.timelines.get_mut(&peer) {
+                            // Keep the pane identity valid in a split layout.
+                            *timeline = Timeline {
+                                passive: true,
+                                ..Default::default()
+                            };
+                        }
+                        self.replies.remove(&peer);
+                        if self.guard.pending.as_ref().is_some_and(|q| q.peer == peer) {
+                            self.guard.pending = None;
+                        }
+                        if self.change.as_ref().is_some_and(|c| c.peer == peer) {
+                            self.change = None;
+                        }
+                    }
+                    dialog.group = Some(info);
+                }
+                if refilter && !self.filter.is_empty() {
+                    self.refilter();
+                }
+            }
+            Event::History { peer, .. } | Event::Search { peer, .. }
+                if self.group_unavailable(peer) => {}
+            Event::Message(ref message) if self.group_unavailable(message.peer) => (),
             Event::History { peer, messages } => {
                 if let Some(t) = self.timelines.get_mut(&peer) {
                     t.loading = false;
@@ -705,7 +754,8 @@ impl Model {
                     if self.dialog(peer).is_some_and(|d| d.top_message.0 < id.0) {
                         self.update_preview(&message);
                     }
-                    if let Some(t) = self.timelines.get_mut(&peer)
+                    if !self.group_unavailable(peer)
+                        && let Some(t) = self.timelines.get_mut(&peer)
                         && t.rows.binary_search_by_key(&id.0, |m| m.id.0).is_err()
                     {
                         t.upsert(message);

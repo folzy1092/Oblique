@@ -258,3 +258,118 @@ fn unavailable_or_incomplete_peers_have_no_role_or_permissions() {
         GroupInfo::Partial
     ));
 }
+
+#[tokio::test]
+async fn updates_refresh_only_loaded_groups_and_never_promote_from_min_objects() {
+    let mut page = slice(1..=1);
+    let mut initial = channel(71);
+    initial.admin_rights = Some(admin());
+    page.chats.push(initial.clone().into());
+    let e::Dialog::Dialog(dialog) = &mut page.dialogs[0] else {
+        unreachable!()
+    };
+    dialog.peer = t::PeerChannel { channel_id: 71 }.into();
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![(
+            f::messages::GetDialogs::CONSTRUCTOR_ID,
+            Ok(e::messages::Dialogs::Slice(page).to_bytes()),
+        )]),
+    )
+    .await;
+    c.command(Command::Dialogs { archived: false })
+        .await
+        .unwrap();
+    let Event::Dialogs { dialogs, .. } = events.try_recv().unwrap() else {
+        panic!()
+    };
+    let peer = dialogs[0].peer;
+    let next = |events: &mut mpsc::Receiver<Event>| {
+        let Event::Groups(mut changes) = events.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(changes.len(), 1);
+        let (target, info) = changes.pop().unwrap();
+        assert_eq!(target, peer);
+        info
+    };
+    let incoming = |seq, channel_id, chats| {
+        let raw = e::Updates::Updates(t::Updates {
+            updates: vec![t::UpdateChannel { channel_id }.into()],
+            chats,
+            users: vec![],
+            date: 10 + seq,
+            seq,
+        });
+        Input::Update(Box::new(UpdatesLike::from_bytes(&raw.to_bytes()).unwrap()))
+    };
+    let mut partial = initial.clone();
+    partial.creator = true;
+    partial.min = true;
+    // An unrelated peer's change cannot replace an existing record.
+    c.process(incoming(
+        4,
+        72,
+        vec![channel(71).into(), channel(72).into()],
+    ))
+    .await
+    .unwrap();
+    c.process(incoming(
+        5,
+        71,
+        vec![initial.clone().into(), partial.clone().into()],
+    ))
+    .await
+    .unwrap();
+    assert!(events.try_recv().is_err());
+    // An explicit change with no usable replacement invalidates stale rights.
+    c.process(incoming(6, 71, vec![partial.into()]))
+        .await
+        .unwrap();
+    assert!(matches!(*next(&mut events), GroupInfo::Partial));
+    initial.admin_rights = None;
+    c.process(incoming(7, 71, vec![initial.clone().into()]))
+        .await
+        .unwrap();
+    assert!(
+        matches!(next(&mut events).as_ref(), GroupInfo::Active(g) if g.role == Some(GroupRole::Member) && g.admin.is_empty())
+    );
+    initial.admin_rights = Some(admin());
+    c.process(incoming(8, 71, vec![initial.clone().into()]))
+        .await
+        .unwrap();
+    assert!(
+        matches!(next(&mut events).as_ref(), GroupInfo::Active(g) if g.role == Some(GroupRole::Admin) && g.admin.contains(&GroupAction::ManageTopics))
+    );
+    let denied = t::ChannelForbidden {
+        id: 71,
+        access_hash: 0,
+        title: "Local".into(),
+        broadcast: false,
+        megagroup: true,
+        monoforum: false,
+        until_date: None,
+    };
+    // Ambiguous batches must not reinstate privileges after a denial.
+    c.process(incoming(9, 71, vec![denied.into(), initial.clone().into()]))
+        .await
+        .unwrap();
+    assert!(matches!(*next(&mut events), GroupInfo::Unavailable));
+    // The duplicate carries a full admin record even though its update is skipped.
+    c.process(incoming(8, 71, vec![initial.clone().into()]))
+        .await
+        .unwrap();
+    assert!(events.try_recv().is_err());
+    c.transition(Auth::Login).await.unwrap();
+    c.transition(Auth::Authorized).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Auth(Auth::Login))));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::Auth(Auth::Authorized))
+    ));
+    c.process(incoming(10, 71, vec![initial.into()]))
+        .await
+        .unwrap();
+    assert!(events.try_recv().is_err());
+}
