@@ -196,7 +196,13 @@ impl Journal {
         let marker = format!("commit-{:08}-{digest:x}", self.next);
         // Last source and cancellation checks, adjacent to the only publication.
         before_publish()?;
-        let commit = paths::create_new(&self.dir, &marker)?;
+        let commit = match paths::create_new(&self.dir, &marker) {
+            Err(Error::CheckAfterRestart) => {
+                stage.published = true;
+                return Err(Error::CheckAfterRestart);
+            }
+            result => result?,
+        };
         stage.published = true;
         // A failure from this point cannot be reported as a clean cancellation.
         commit.sync_all().map_err(|_| Error::CheckAfterRestart)?;

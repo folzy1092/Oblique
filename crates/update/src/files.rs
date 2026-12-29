@@ -125,6 +125,8 @@ pub(super) fn private_dir(path: &Path) -> Result<Dir, Error> {
     }
     let dir = directory(path)?;
     private(&dir.dir_metadata()?)?;
+    #[cfg(windows)]
+    oblique_windows_shell::require_private(&dir).map_err(|_| Error::UnsafePath)?;
     Ok(dir)
 }
 
@@ -150,6 +152,8 @@ fn open(dir: &Dir, name: &OsStr, writable: bool) -> Result<File, Error> {
     }
     if writable {
         private(&after)?;
+        #[cfg(windows)]
+        oblique_windows_shell::require_private(&file).map_err(|_| Error::UnsafePath)?;
     }
     Ok(file.into_std())
 }
@@ -172,7 +176,18 @@ pub(super) fn create(dir: &Dir, name: &str) -> Result<File, Error> {
         .follow(FollowSymlinks::No);
     #[cfg(unix)]
     options.mode(0o600);
-    Ok(dir.open_with(name, &options)?.into_std())
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.access_mode(0xc001_0000);
+    }
+    let file = dir.open_with(name, &options)?.into_std();
+    #[cfg(windows)]
+    if oblique_windows_shell::require_private(&file).is_err() {
+        oblique_windows_shell::discard_empty_stage(file).map_err(|_| Error::State)?;
+        return Err(Error::UnsafePath);
+    }
+    Ok(file)
 }
 
 pub(super) fn read_small(file: File, max: u64) -> Result<Vec<u8>, Error> {

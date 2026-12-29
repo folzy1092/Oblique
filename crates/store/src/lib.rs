@@ -150,6 +150,8 @@ fn directory(root: &Path, create: bool) -> Result<Dir, Error> {
             return Err(Error::Unavailable);
         }
     }
+    #[cfg(windows)]
+    oblique_windows_shell::require_private(&dir).map_err(unavailable)?;
     Ok(dir)
 }
 fn derive(passphrase: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, Error> {
@@ -272,6 +274,8 @@ impl Store {
         passphrase: &[u8],
         create: bool,
     ) -> Result<Self, Error> {
+        #[cfg(windows)]
+        oblique_windows_shell::require_private(&file).map_err(|_| Error::Unavailable)?;
         let meta = file.metadata().map_err(|_| Error::Unavailable)?;
         if !meta.is_file() || (!create && meta.len() == 0) {
             return Err(Error::Corrupt);

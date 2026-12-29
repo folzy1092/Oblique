@@ -47,6 +47,8 @@ fn scratch(dir: &Dir) -> Result<File, Error> {
         .map_err(|_| Error::Unavailable)?;
     #[cfg(unix)]
     dir.remove_file(&name).map_err(|_| Error::Unavailable)?;
+    #[cfg(windows)]
+    oblique_windows_shell::require_private(&file).map_err(|_| Error::Unavailable)?;
     Ok(file.into_std())
 }
 

@@ -155,6 +155,8 @@ pub(crate) fn private_dir(path: &Path, create: bool) -> Result<Dir, Error> {
     }
     let dir = child(&parent, name)?;
     private(&dir.dir_metadata()?)?;
+    #[cfg(windows)]
+    oblique_windows_shell::require_private(&dir).map_err(|_| Error::Permission)?;
     Ok(dir)
 }
 
@@ -169,8 +171,7 @@ fn private(meta: &Metadata) -> Result<(), Error> {
 
 #[cfg(not(unix))]
 fn private(_: &Metadata) -> Result<(), Error> {
-    // Non-sensitive preferences only. Windows inherits the per-user app
-    // directory ACL. Verifying DACL policy is a separate native release gate.
+    // Windows checks the owner and DACL on the open handle instead.
     Ok(())
 }
 
@@ -208,7 +209,21 @@ pub(crate) fn create_new(dir: &Dir, name: &str) -> Result<File, Error> {
         .follow(FollowSymlinks::No);
     #[cfg(unix)]
     options.mode(0o600);
-    Ok(dir.open_with(name, &options)?.into_std())
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        // GENERIC_READ | GENERIC_WRITE | DELETE. A rejected stage can be
+        // discarded without a second pathname lookup.
+        options.access_mode(0xc001_0000);
+        oblique_windows_shell::require_private(dir).map_err(|_| Error::Permission)?;
+    }
+    let file = dir.open_with(name, &options)?.into_std();
+    #[cfg(windows)]
+    if oblique_windows_shell::require_private(&file).is_err() {
+        oblique_windows_shell::discard_empty_stage(file).map_err(|_| Error::CheckAfterRestart)?;
+        return Err(Error::Permission);
+    }
+    Ok(file)
 }
 
 /// Only ordinary, single-link local files are opened. O_NONBLOCK avoids a
@@ -234,6 +249,8 @@ fn open_file(dir: &Dir, name: &OsStr, private_file: bool) -> Result<(File, Metad
     }
     if private_file {
         private(&meta)?;
+        #[cfg(windows)]
+        oblique_windows_shell::require_private(&file).map_err(|_| Error::Permission)?;
     }
     Ok((file.into_std(), meta))
 }
