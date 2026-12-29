@@ -48,10 +48,17 @@ jobs:
             rustc -vV | grep -Fx "host: x86_64-pc-windows-msvc"
           fi
           python qa/capture_native_tests.py
-          cargo build -p oblique --features lab --locked
+          python -B -X dev -W error -m unittest discover -s qa/perf -p native_tests.py
+          triple=$(rustc -vV | sed -n 's/^host: //p')
+          case "$triple" in
+            x86_64-pc-windows-msvc|aarch64-apple-darwin) ;;
+            *) exit 1 ;;
+          esac
+          echo "LAB_TRIPLE=$triple" >> "$GITHUB_ENV"
+          cargo build -p oblique --features lab --locked --release --target "$triple"
       - name: Check both Windows capture directories before isolating the child environment
         if: runner.os == 'Windows'
-        run: cargo test --locked -p oblique --features lab app::captures::tests::both_capture_directories_are_private_before_graphics -- --exact
+        run: cargo test --locked -p oblique --features lab --release --target "$LAB_TRIPLE" app::captures::tests::both_capture_directories_are_private_before_graphics -- --exact
       - name: Supply software OpenGL only beside the disposable Windows lab executable
         if: runner.os == 'Windows'
         shell: pwsh
@@ -60,7 +67,7 @@ jobs:
           $digest = '13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c'
           Invoke-WebRequest -Uri 'https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z' -OutFile $archive
           if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $digest) { throw 'Mesa digest mismatch' }
-          $dest = (Resolve-Path 'target/debug').Path
+          $dest = (Resolve-Path "target/$env:LAB_TRIPLE/release").Path
           $files = @('opengl32.dll', 'libgallium_wgl.dll')
           foreach ($file in $files) {
             $out = Join-Path $dest $file
@@ -84,7 +91,7 @@ jobs:
           from capture_native import capture_root
 
           exe = "oblique.exe" if os.name == "nt" else "oblique"
-          result = subprocess.check_output([sys.executable, "qa/capture_native.py", Path("target/debug") / exe,
+          result = subprocess.check_output([sys.executable, "qa/capture_native.py", Path("target") / os.environ["LAB_TRIPLE"] / "release" / exe,
                                             "--layout", "scaled"])
           data = json.loads(result)
           if data["count"] != 29 or not re.fullmatch("oblique-review-[a-zA-Z0-9_-]+", data["directory"]):
@@ -101,3 +108,5 @@ jobs:
           path: ${{ env.FRAMES }}
           if-no-files-found: error
           retention-days: 3
+      - name: Sample the isolated idle process tree on the hosted runner
+        run: python -B qa/perf/native.py --sha "$GITHUB_SHA" --suite idle --trial 1
