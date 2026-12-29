@@ -28,6 +28,12 @@ mod wizard;
 use eframe::egui;
 use std::path::PathBuf;
 
+// An explicit lab-only marker for the native measurement harness. A release
+// compiler can inline short argument comparisons and omit string constants.
+#[cfg(feature = "lab")]
+#[used]
+static LAB_BUILD: &[u8] = b"oblique-qa-v1 --lab";
+
 const ID: &str = "io.github.folzy1092.Oblique";
 
 struct Startup {
@@ -55,6 +61,8 @@ fn lab_dir(temp: &tempfile::TempDir) -> std::io::Result<PathBuf> {
 
 impl Startup {
     fn prepare() -> Result<Self, &'static str> {
+        #[cfg(feature = "lab")]
+        std::hint::black_box(LAB_BUILD);
         #[cfg(windows)]
         oblique_windows_shell::set_identity().map_err(
             |_| "Не удалось задать идентификатор Oblique в Windows. Проверьте установку приложения.",
