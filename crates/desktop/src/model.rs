@@ -65,6 +65,8 @@ impl Timeline {
 
 pub struct Model {
     pub scope: Scope,
+    #[cfg(feature = "lab")]
+    pub offline_fixture: bool,
     pub change: Option<crate::actions::Change>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
@@ -94,6 +96,8 @@ impl Model {
     pub fn new(scope: Scope) -> Self {
         Self {
             scope,
+            #[cfg(feature = "lab")]
+            offline_fixture: false,
             change: None,
             auth: Auth::Offline,
             qr: None,
@@ -391,6 +395,10 @@ pub mod fixture {
         load_at(model, dialogs, messages, PeerId(1));
     }
     pub fn load_at(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId) {
+        #[cfg(feature = "lab")]
+        {
+            model.offline_fixture = true;
+        }
         let scope = model.scope;
         let names = [
             "Студия",

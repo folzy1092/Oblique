@@ -742,6 +742,39 @@ impl App {
         dirty |= ui
             .checkbox(&mut self.settings.profile, "Сведения о чате справа")
             .changed();
+        ui.collapsing("Аватары", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (kind, name) in crate::avatar::LABELS.into_iter().enumerate() {
+                    let (rect, response) =
+                        ui.allocate_exact_size(Vec2::splat(39.), egui::Sense::click());
+                    let selected = kind == usize::from(self.settings.theme.shape);
+                    crate::avatar::draw(
+                        ui,
+                        rect.center(),
+                        15.,
+                        kind as u8,
+                        selected && p.spin,
+                        if selected { p.primary } else { p.muted },
+                    );
+                    response
+                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+                    if response.on_hover_text(name).clicked() {
+                        self.settings.theme.shape = kind as u8;
+                        dirty = true;
+                    }
+                }
+            });
+            ui.label(crate::avatar::LABELS[usize::from(self.settings.theme.shape.min(8))]);
+            dirty |= ui
+                .checkbox(&mut self.settings.theme.spin, "Вращать форму аватара")
+                .changed();
+        });
+        dirty |= ui
+            .checkbox(
+                &mut self.settings.theme.seconds,
+                "Показывать секунды в сообщениях",
+            )
+            .changed();
         ui.collapsing("Панели и анимация", |ui| {
             dirty |= ui
                 .checkbox(
@@ -1524,9 +1557,15 @@ mod tests {
             assert_eq!(lab.app.model.scope.account.0, slot as u64);
             assert!(lab.app.model.pending.is_empty() && lab.app.client.is_none());
             assert_eq!(lab.app.model.notice.is_some(), slot == 4);
+            for _ in 0..3 {
+                lab.draw(vec![]);
+            }
             let t = &lab.app.model.timelines[&peer];
             assert_eq!(t.rows.len(), 100_000);
-            assert!(t.anchor.is_some());
+            assert_eq!(
+                t.anchor.unwrap().0,
+                tg::MessageId(((slot - 1) * 1000 + 10) as i32)
+            );
         }
         lab.app.go(Page::Wizard);
         lab.click("Откатить перенос");

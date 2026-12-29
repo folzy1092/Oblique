@@ -54,6 +54,9 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         panel_opacity: profile.integer("maw_glass_opacity").unwrap_or(42) as u8,
         motion: profile.bool("maw_anim_hover").unwrap_or(true)
             && !profile.bool("maw_opt_static_md3e").unwrap_or(false),
+        shape: profile.integer("maw_avatar_shape").unwrap_or(1) as u8,
+        spin: profile.bool("maw_avatar_rotate").unwrap_or(false),
+        seconds: profile.bool("time_with_seconds").unwrap_or(true),
         hide_avatars: profile.bool("maw_hide_chatlist_avatars").unwrap_or(false),
         compact_rail: profile.bool("maw_rail_compact").unwrap_or(false),
         quick_names: profile.bool("maw_quick_bar_show_names").unwrap_or(true),

@@ -158,7 +158,7 @@ fn icon(ui: &mut Ui, glyph: Glyph, title: &str, selected: bool, p: Palette) -> e
     response.on_hover_text(title)
 }
 
-fn avatar(ui: &Ui, c: Pos2, r: f32, id: PeerId, title: &str) {
+fn avatar(ui: &Ui, c: Pos2, r: f32, id: PeerId, title: &str, p: Palette) {
     const COLORS: [[u8; 3]; 8] = [
         [154, 96, 134],
         [65, 126, 186],
@@ -170,8 +170,14 @@ fn avatar(ui: &Ui, c: Pos2, r: f32, id: PeerId, title: &str) {
         [176, 83, 120],
     ];
     let [red, green, blue] = COLORS[id.0.unsigned_abs() as usize % COLORS.len()];
-    ui.painter()
-        .circle_filled(c, r, Color32::from_rgb(red, green, blue));
+    crate::avatar::draw(
+        ui,
+        c,
+        r,
+        p.shape,
+        p.spin,
+        Color32::from_rgb(red, green, blue),
+    );
     let initials: String = title
         .split_whitespace()
         .filter_map(|s| s.chars().next())
@@ -343,7 +349,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette) {
                     let x = if s.theme.hide_avatars {
                         r.left() + 11.
                     } else {
-                        avatar(ui, center, radius, d.peer, &d.title);
+                        avatar(ui, center, radius, d.peer, &d.title, p);
                         center.x + radius + 11.
                     };
                     let mut right = r.right() - 10.;
@@ -419,7 +425,7 @@ fn details(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
     if let Some(d) = m.dialog(peer) {
         ui.vertical_centered(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(98.), Sense::hover());
-            avatar(ui, r.center(), 46., d.peer, &d.title);
+            avatar(ui, r.center(), 46., d.peer, &d.title, p);
             ui.add_space(8.);
             ui.label(RichText::new(&d.title).size(18.).strong());
             ui.label(
@@ -508,7 +514,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
         && let Some((anchor, offset)) = t.anchor
         && let Ok(index) = t.rows.binary_search_by_key(&anchor.0, |row| row.id.0)
     {
-        area = area.vertical_scroll_offset(t.heights.top(index) + offset);
+        area = area
+            .stick_to_bottom(false)
+            .vertical_scroll_offset(t.heights.top(index) + offset);
     }
     area.show_viewport(ui, |ui, viewport| {
         let n = t.rows.len();
@@ -524,12 +532,23 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                 break;
             }
             let message = &t.rows[index];
-            let suffix = if message.date > 0 {
+            let suffix = if let Some(date) =
+                chrono::DateTime::from_timestamp(i64::from(message.date), 0)
+                    .filter(|_| message.date > 0)
+            {
+                #[cfg(feature = "lab")]
+                let clock = if m.offline_fixture {
+                    date.naive_utc()
+                } else {
+                    date.with_timezone(&chrono::Local).naive_local()
+                };
+                #[cfg(not(feature = "lab"))]
+                let clock = date.with_timezone(&chrono::Local).naive_local();
+                let pattern = if p.seconds { "%H:%M:%S" } else { "%H:%M" };
                 format!(
-                    "{}{:02}:{:02}",
+                    "{}{}",
                     if message.edited { "изм. " } else { "" },
-                    (message.date / 3600) % 24,
-                    (message.date / 60) % 60
+                    clock.format(pattern)
                 )
             } else {
                 "отправлено".into()
