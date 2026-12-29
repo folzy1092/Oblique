@@ -13,19 +13,19 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install desktop development libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libwayland-dev libxkbcommon-dev libasound2-dev
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
       - name: Check formatting and package invariants
         run: |
           rustc -vV
+          test "$(uname -m)" = arm64
           cargo fmt --all -- --check
           python3 qa/status.py
           python3 qa/packaging_tests.py

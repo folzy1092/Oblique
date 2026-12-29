@@ -14,7 +14,6 @@ sys.dont_write_bytecode = True
 
 from common import ROOT, digest, output, require, run, write_json
 from identity import APP_ID, Build, REPOSITORY, TARGETS
-import linux
 import macos
 import notices
 import windows
@@ -32,7 +31,8 @@ def identify(requested):
     rust = dict(line.split(": ", 1) for line in output("rustc", "-vV").splitlines() if ": " in line)
     toolchain = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))
     require(rust["release"] == toolchain["toolchain"]["channel"], "Unexpected Rust toolchain")
-    native, = [key for key in TARGETS if TARGETS[key] == rust["host"]]
+    native = next((key for key in TARGETS if TARGETS[key] == rust["host"]), None)
+    require(native is not None, "Native packages require Windows x64 or Apple Silicon macOS")
     require(not requested or native == requested, "Wrong platform for this runner")
     machine = platform.machine().lower().replace("amd64", "x86_64").replace("arm64", "aarch64")
     require(rust["host"].startswith(machine + "-"), "Cross-compilation is not supported")
@@ -71,9 +71,8 @@ def check_architecture(path, build):
         if build.platform == "windows-x64":
             binary.seek(int.from_bytes(header[60:64], "little"))
             require(header[:2] == b"MZ" and binary.read(6) == b"PE\0\0\x64\x86", "Expected x64 PE")
-        elif build.platform == "linux-x64":
-            require(header[:6] == b"\x7fELF\x02\x01" and header[18:20] == b"\x3e\0", "Expected x64 ELF")
-        # macOS additionally validates lipo output and linked system libraries.
+        else:
+            require(header[:8] == bytes.fromhex("cffaedfe0c000001"), "Expected thin arm64 Mach-O")
 
 
 def file_record(path):
@@ -107,7 +106,7 @@ def package(build, work, out):
     notices.generate(docs, build, metadata, compiled)
     write_json(docs / "BUILD.json", info)
     shutil.copyfile(docs / "SBOM.cdx.json", out / f"{build.prefix}-sbom.cdx.json")
-    target = {"windows-x64": windows, "macos-arm64": macos, "macos-intel": macos, "linux-x64": linux}
+    target = {"windows-x64": windows, "macos-arm64": macos}
     info["native"] = target[build.platform].package(build, binary, docs, work, out)
     info["files"] = [file_record(p) for p in sorted(out.iterdir())]
     write_json(out / f"{build.prefix}-manifest.json", info)

@@ -13,14 +13,13 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging"))
 from build import check_architecture, checksums
 from common import ROOT, digest
-from identity import APP_ID, Build, ico, pixel, png
-import linux
+from identity import APP_ID, TARGETS, Build, ico, pixel, png
 import macos
 import notices
 import windows
 
 COMMIT = "18" * 20
-EXAMPLE = Build("0.1.0-alpha.1", "linux-x64", COMMIT, 1790000000)
+EXAMPLE = Build("0.1.0-alpha.1", "windows-x64", COMMIT, 1790000000)
 
 
 class PackageRules(unittest.TestCase):
@@ -31,7 +30,7 @@ class PackageRules(unittest.TestCase):
         with self.assertRaises(ValueError):
             Build(EXAMPLE.version, "unsupported", COMMIT, 0)
         with self.assertRaises(ValueError):
-            Build(EXAMPLE.version, "linux-x64", "main", 0)
+            Build(EXAMPLE.version, "windows-x64", "main", 0)
         self.assertIn(COMMIT[:12], EXAMPLE.prefix)
         self.assertTrue(EXAMPLE.prefix.endswith("dev-unsigned"))
 
@@ -41,7 +40,6 @@ class PackageRules(unittest.TestCase):
         versions = [Build(v, "windows-x64", COMMIT, 0).msi_version for v in releases]
         numbers = [tuple(map(int, v.split("."))) for v in versions]
         self.assertEqual(sorted(set(numbers)), numbers)
-        self.assertIn("~alpha.1+git", EXAMPLE.deb_version)
 
     def test_windows_installer_is_scoped(self):
         xml = (ROOT / "packaging/oblique.wxs").read_text(encoding="utf-8")
@@ -66,7 +64,7 @@ class PackageRules(unittest.TestCase):
         self.assertIn(r"\{x\}", windows.license_rtf("{x}"))
 
     def test_macos_identity(self):
-        for platform in ("macos-arm64", "macos-intel"):
+        for platform in ("macos-arm64",):
             build = Build(EXAMPLE.version, platform, COMMIT, EXAMPLE.epoch)
             info = macos.info(build)
             self.assertEqual(info["CFBundleIdentifier"], APP_ID)
@@ -78,7 +76,14 @@ class PackageRules(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "binary"
             path.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\0")
-            check_architecture(path, EXAMPLE)
+            mac = Build(EXAMPLE.version, "macos-arm64", COMMIT, 0)
+            with self.assertRaises(RuntimeError):
+                check_architecture(path, mac)
+            path.write_bytes(bytes.fromhex("cffaedfe07000001") + bytes(56))
+            with self.assertRaises(RuntimeError):
+                check_architecture(path, mac)
+            path.write_bytes(bytes.fromhex("cffaedfe0c000001") + bytes(56))
+            check_architecture(path, mac)
             win = Build(EXAMPLE.version, "windows-x64", COMMIT, 0)
             with self.assertRaises(RuntimeError):
                 check_architecture(path, win)
@@ -101,21 +106,18 @@ class PackageRules(unittest.TestCase):
             self.assertEqual(data[offset:offset+size], png(w or 256))
             self.assertEqual(struct.unpack_from(">II", data, offset + 16), (w or 256, h or 256))
 
-    def test_relocatable_tar_and_hashes(self):
+    def test_shipping_targets(self):
+        self.assertEqual(set(TARGETS), {"windows-x64", "macos-arm64"})
+        for platform in ("linux-x64", "macos-intel"):
+            with self.assertRaises(ValueError):
+                Build(EXAMPLE.version, platform, COMMIT, 0)
+            self.assertNotIn(platform, (ROOT / ".github/workflows/native.yml").read_text())
+
+    def test_checksums(self):
         with tempfile.TemporaryDirectory() as root:
-            folder = Path(root)
-            usr = folder / "usr"
-            (usr / "bin").mkdir(parents=True)
-            (usr / "bin/oblique").write_bytes(b"package fixture")
-            (usr / "bin/oblique").chmod(0o755)
-            out = folder / "out"
-            out.mkdir()
-            archive = out / "oblique.tar.gz"
-            linux.tarball(usr, archive, EXAMPLE.epoch)
-            with tarfile.open(archive) as data:
-                self.assertEqual(data.getnames(), ["Oblique", "Oblique/bin", "Oblique/bin/oblique"])
-                self.assertTrue(all(m.uid == m.gid == 0 for m in data))
-                self.assertEqual(data.extractfile("Oblique/bin/oblique").read(), b"package fixture")
+            out = Path(root)
+            archive = out / "fixture.msi"
+            archive.write_bytes(b"offline fixture")
             checksums(out)
             self.assertEqual((out / "SHA256SUMS.txt").read_text(),
                              f"{digest(archive)}  {archive.name}\n")

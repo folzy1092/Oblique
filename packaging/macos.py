@@ -31,7 +31,8 @@ def info(build):
 
 
 def package(build, binary, docs, work, out):
-    arch = "arm64" if build.platform == "macos-arm64" else "x86_64"
+    require(build.platform == "macos-arm64", "Apple Silicon only")
+    arch = "arm64"
     require(output("lipo", "-archs", binary) == arch, "Wrong Mach-O architecture")
     libraries = [line.strip().split(" (")[0] for line in output("otool", "-L", binary).splitlines()[1:]]
     require(all(lib.startswith(("/System/Library/", "/usr/lib/")) for lib in libraries),

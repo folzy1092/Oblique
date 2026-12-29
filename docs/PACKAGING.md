@@ -14,14 +14,12 @@ of the desktop binary with the lab feature disabled. Use a native host for each 
 | Target | Build command | Tools and output |
 |---|---|---|
 | Windows x64 | `python packaging/build.py --platform windows-x64` | MSVC, Windows SDK x64 resource compiler, WiX 3.14.1. Per-user MSI and portable ZIP |
-| Intel Mac | `python3 packaging/build.py --platform macos-intel` | Xcode and system tools. App ZIP and DMG |
 | Apple Silicon | `python3 packaging/build.py --platform macos-arm64` | Xcode and system tools. App ZIP and DMG |
-| Linux x86_64 | `python3 packaging/build.py --platform linux-x64` | Debian tools, X11/Wayland and GL. DEB and tar.gz |
 
-On Ubuntu 24.04 use the development packages in
-[the native workflow](../.github/workflows/native.yml). The selected runners
-are test environments. Supported OS versions and physical device behaviour
-are still under evaluation.
+The [native workflow](../.github/workflows/native.yml) selects Windows x64
+and Apple Silicon. The Mac artifact is a thin arm64 build for devices such as
+the M5. The build checks Mach-O headers, the native Rust host and lipo output.
+These runners are test environments. Physical device behaviour needs verification.
 
 Each directory under `dist/` contains packages, a Git source archive with
 build scripts, CycloneDX 1.6 SBOM, JSON build manifest and `SHA256SUMS.txt`.
@@ -48,7 +46,7 @@ MSI, DMG or native toolchain output.
 
 Run `python3 qa/packaging_tests.py` for offline cases. Run
 `cargo deny --locked --config packaging/deny.toml check advisories licenses sources`
-with cargo-deny 0.22.3 for the four desktop targets. The Actions check pins
+with cargo-deny 0.22.3 for both desktop targets. The Actions check pins
 the scanner archive by SHA-256. The RustSec database is refreshed on each run.
 The Linux integration lockfile
 `8544e641c4a2e613f41e66245ad0f8766e1fe2aca204e3d64b4899a68dd78afc`
@@ -66,13 +64,6 @@ earlier 4.4.0 dependency triggered RUSTSEC-2026-0724. Recheck every lock change.
   The bundle declares camera and microphone purpose strings. Device access,
   calls and screen recording still require separate implementation, user consent
   and testing.
-* Linux checks ELF architecture, imported symbols, desktop entry, DEB metadata
-  and extracted program bytes. The tar archive unpacks under `Oblique/`.
-  An XDG desktop portal and Secret Service are needed for file dialogs and
-  credentials. A working graphics driver is required. The Xvfb check launches
-  the extracted binary on an isolated home and requests window closure.
-  It provides no hardware, Wayland, Arch Linux or performance guarantee.
-
 Uninstall only Oblique through the applicable package manager or remove
 its standalone application files. Keep profiles and migration sources.
 No association, sign-out, profile import, service or automatic updater is
@@ -96,13 +87,11 @@ and checks each supplemental text before using it. These files are local.
 Packaging does not fetch legal documents from moving branch heads.
 
 A stand containing the desktop workspace and `oblique-media` resolved 520
-distinct registry archives across the four target metadata graphs. They include
+distinct registry archives across the initial four metadata graphs (including two historical targets). They include
 dev and build dependencies. The actual binary-specific SBOM selects compiled
 packages only. All 520 archive checksums and indexed revisions matched.
 All targets passed the same source, license and RustSec checks with the media
-dependencies added. The desktop audio backend loads ALSA on Linux, WASAPI
-on Windows and CoreAudio on macOS. The DEB declares ALSA when the backend
-appears in the SBOM. Symphonia and its MPL-2.0 decoders are used unmodified.
+dependencies added. The desktop audio backend loads WASAPI on Windows and CoreAudio on macOS. Symphonia and its MPL-2.0 decoders are used unmodified.
 Download links and SHA-256 for their exact sources accompany the program.
 
 Two macOS questions remain open for distribution review.

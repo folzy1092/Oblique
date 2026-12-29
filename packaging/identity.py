@@ -10,9 +10,7 @@ APP_ID = "io.github.folzy1092.Oblique"
 REPOSITORY = "https://github.com/folzy1092/Oblique"
 TARGETS = {
     "windows-x64": "x86_64-pc-windows-msvc",
-    "macos-intel": "x86_64-apple-darwin",
     "macos-arm64": "aarch64-apple-darwin",
-    "linux-x64": "x86_64-unknown-linux-gnu",
 }
 
 
@@ -54,10 +52,6 @@ class Build:
         stage = self.version.split("-")[1].split(".")[0]
         build = patch * 1000 + {"alpha": 0, "beta": 300, "rc": 600}[stage] + self.revision
         return f"{major}.{minor}.{build}"
-
-    @property
-    def deb_version(self):
-        return f"{self.version.replace('-', '~')}+git{self.epoch}.{self.commit[:12]}-1"
 
 
 def pixel(x, y):

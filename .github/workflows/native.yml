@@ -10,9 +10,7 @@ on:
         options:
           - all
           - windows-x64
-          - macos-intel
           - macos-arm64
-          - linux-x64
 
 permissions:
   contents: read
@@ -26,15 +24,10 @@ jobs:
         platform: >-
           ${{ fromJSON(
             inputs.platform == 'windows-x64' && '["windows-x64"]' ||
-            inputs.platform == 'macos-intel' && '["macos-intel"]' ||
             inputs.platform == 'macos-arm64' && '["macos-arm64"]' ||
-            inputs.platform == 'linux-x64' && '["linux-x64"]' ||
-            '["windows-x64","macos-intel","macos-arm64","linux-x64"]'
+            '["windows-x64","macos-arm64"]'
           ) }}
-    runs-on: >-
-      ${{ matrix.platform == 'windows-x64' && 'windows-2022' ||
-          matrix.platform == 'macos-intel' && 'macos-15-intel' ||
-          matrix.platform == 'macos-arm64' && 'macos-15' || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-2022' || 'macos-15' }}
     defaults:
       run:
         shell: bash
@@ -46,16 +39,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13.17'
-      - name: Install Linux build and smoke test tools
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libwayland-dev libxkbcommon-dev \
-            libasound2-dev dpkg-dev desktop-file-utils xvfb xauth libgl1-mesa-dri \
-            libxkbcommon-x11-0 libegl1 openbox xdotool wmctrl imagemagick
       - name: Check native toolchain and packaging rules
         run: |
           rustc -vV
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            test "$(uname -m)" = arm64
+            rustc -vV | grep -Fx "host: aarch64-apple-darwin"
+          fi
           cargo fmt --all -- --check
           python qa/packaging_tests.py
       - name: Test optimized workspace including isolated lab fixtures
@@ -66,9 +56,6 @@ jobs:
       - name: Test per-user MSI installation and removal on the disposable runner
         if: runner.os == 'Windows'
         run: python qa/packaging_msi.py
-      - name: Exercise extracted Linux window under Xvfb
-        if: runner.os == 'Linux'
-        run: xvfb-run -a -s '-screen 0 1440x900x24' python qa/packaging_x11.py
       - name: Retain unsigned dev files for three days
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
