@@ -377,7 +377,12 @@ impl Runner {
                             Event::PointerMoved(pos),
                         ];
                     }
-                    Reopen => self.app = self.case.start(self.app.startup.root.clone(), ctx),
+                    Reopen => {
+                        // This synthetic restart retains the same host GL context.
+                        let mut fresh = self.case.start(self.app.startup.root.clone(), ctx);
+                        std::mem::swap(&mut fresh.wallpaper, &mut self.app.wallpaper);
+                        self.app = fresh;
+                    }
                     Done => return Ok(true),
                 }
             } else if self.frames.len() == 8 {
@@ -474,6 +479,10 @@ impl eframe::App for Runner {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.app.ui(ui, frame);
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.app.on_exit(gl);
     }
 
     fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {

@@ -8,6 +8,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+oblique-wallpaper = { path = "../wallpaper" }
 oblique-plugins = { path = "../plugins" }
 chrono = { version = "=0.4.46", default-features = false, features = ["clock"] }
 eframe = { version = "=0.38.1", default-features = false, features = ["accesskit","default_fonts","system_fonts","glow","x11","wayland","clipboard"] }

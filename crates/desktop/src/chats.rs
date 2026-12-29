@@ -637,15 +637,21 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
     }
 }
 
+struct ChatAppearance<'a> {
+    palette: Palette,
+    wallpaper: &'a mut oblique_wallpaper::Wallpaper,
+}
+
 fn pane(
     ui: &mut Ui,
     m: &mut Model,
     peer: PeerId,
     secondary: bool,
-    p: Palette,
+    style: &mut ChatAppearance<'_>,
     s: &mut Settings,
     wide: bool,
 ) -> Option<Route> {
+    let p = style.palette;
     let mut route = None;
     let title = m.dialog(peer).map(|d| d.title.clone()).unwrap_or_default();
     Panel::top(("heading", peer))
@@ -849,11 +855,31 @@ fn pane(
         });
     egui::CentralPanel::default()
         .frame(Frame::new().fill(p.surface).inner_margin(6))
-        .show(ui, |ui| history(ui, m, peer, p));
+        .show(ui, |ui| {
+            style.wallpaper.paint(
+                ui,
+                ui.max_rect(),
+                &s.wallpaper,
+                s.theme.accent,
+                p.dark,
+                p.motion,
+            );
+            history(ui, m, peer, p);
+        });
     route
 }
 
-pub fn render(ui: &mut Ui, m: &mut Model, s: &mut Settings, p: Palette) -> Option<Route> {
+pub fn render(
+    ui: &mut Ui,
+    m: &mut Model,
+    s: &mut Settings,
+    p: Palette,
+    wallpaper: &mut oblique_wallpaper::Wallpaper,
+) -> Option<Route> {
+    let mut style = ChatAppearance {
+        palette: p,
+        wallpaper,
+    };
     let w = ui.available_width();
     let compact = w < 790.;
     let mut route = None;
@@ -939,7 +965,7 @@ pub fn render(ui: &mut Ui, m: &mut Model, s: &mut Settings, p: Palette) -> Optio
             .size_range(330.0..=(width - 330.))
             .frame(Frame::new().fill(p.surface))
             .show(ui, |ui| {
-                route = pane(ui, m, other, true, p, s, true).or(route.take());
+                route = pane(ui, m, other, true, &mut style, s, true).or(route.take());
             });
     } else if s.profile && ui.available_width() >= 710. {
         Panel::right("profile")
@@ -954,5 +980,5 @@ pub fn render(ui: &mut Ui, m: &mut Model, s: &mut Settings, p: Palette) -> Optio
                 }
             });
     }
-    pane(ui, m, peer, false, p, s, split).or(route.take())
+    pane(ui, m, peer, false, &mut style, s, split).or(route.take())
 }

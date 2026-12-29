@@ -3440,6 +3440,7 @@ dependencies = [
  "oblique-store",
  "oblique-telegram",
  "oblique-update",
+ "oblique-wallpaper",
  "oblique-windows-shell",
  "png",
  "rfd",
@@ -3551,6 +3552,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.27",
+]
+
+[[package]]
+name = "oblique-wallpaper"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "egui",
+ "egui_glow",
+ "glutin",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

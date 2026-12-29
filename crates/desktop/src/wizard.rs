@@ -35,6 +35,16 @@ pub enum Action {
     Changed,
 }
 
+pub fn wallpaper(profile: &mig::Preferences) -> oblique_wallpaper::Settings {
+    let mut settings = oblique_wallpaper::Settings::from_legacy(
+        profile.integer("maw_studio_bg_style").unwrap_or(-1).into(),
+        profile.integer("maw_studio_bg_fps").unwrap_or(30).into(),
+        profile.integer("maw_studio_bg_res").unwrap_or(1024).into(),
+    );
+    settings.set_still(profile.bool("maw_opt_static_md3e").unwrap_or(false));
+    settings
+}
+
 pub fn imported(profile: &Profile) -> Theme {
     from_preferences(profile.preferences())
 }

@@ -68,6 +68,7 @@ pub struct App {
     wizard: Wizard,
     plugins: crate::plugins::Pane,
     updates: crate::updates::Updates,
+    wallpaper: oblique_wallpaper::Wallpaper,
     local: Option<Local>,
     model: Model,
     client: Option<Telegram>,
@@ -102,6 +103,7 @@ impl App {
             Ok(profile) => {
                 if let Some(p) = &profile {
                     settings.theme = wizard::imported(p);
+                    settings.wallpaper = wizard::wallpaper(p.preferences());
                     settings.quick = p.bool("maw_quick_bar_enabled").unwrap_or(false);
                 }
                 #[cfg(feature = "lab")]
@@ -133,6 +135,7 @@ impl App {
             wizard,
             plugins: Default::default(),
             updates: Default::default(),
+            wallpaper: Default::default(),
             model,
             local: None,
             client: None,
@@ -637,6 +640,9 @@ impl App {
         if let Some(wizard::Action::Changed) = self.wizard.poll() {
             let profile = self.wizard.current.as_ref();
             self.settings.theme = profile.map(wizard::imported).unwrap_or_default();
+            self.settings.wallpaper = profile
+                .map(|p| wizard::wallpaper(p.preferences()))
+                .unwrap_or_default();
             self.settings.quick = profile
                 .and_then(|p| p.bool("maw_quick_bar_enabled"))
                 .unwrap_or(true);
@@ -759,6 +765,13 @@ impl App {
         dirty |= ui
             .checkbox(&mut self.settings.profile, "Сведения о чате справа")
             .changed();
+        dirty |= self.wallpaper.settings_ui(
+            ui,
+            &mut self.settings.wallpaper,
+            self.settings.theme.accent,
+            p.dark,
+            p.motion,
+        );
         ui.collapsing("Аватары", |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (kind, name) in crate::avatar::LABELS.into_iter().enumerate() {
@@ -827,6 +840,7 @@ impl App {
                     let title = format!("Набор {} · {}", index + 1, theme.mode.name());
                     if ui.button(title).clicked() {
                         self.settings.theme = theme;
+                        self.settings.wallpaper = wizard::wallpaper(set);
                         self.settings.quick = set.bool("maw_quick_bar_enabled").unwrap_or(false);
                         dirty = true;
                     }
@@ -1312,7 +1326,13 @@ impl eframe::App for App {
                 });
         }
         if self.page == Page::Chats && self.model.auth == Auth::Authorized {
-            let action = chats::render(ui, &mut self.model, &mut self.settings, p);
+            let action = chats::render(
+                ui,
+                &mut self.model,
+                &mut self.settings,
+                p,
+                &mut self.wallpaper,
+            );
             crate::actions::confirm(&ctx, &mut self.model);
             match action {
                 Some(chats::Route::Player) => self.go(Page::Player),
@@ -1371,7 +1391,8 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.wallpaper.on_exit(gl);
         self.player = Default::default();
         if let Some(c) = self.client.take() {
             let _ = c.shutdown();

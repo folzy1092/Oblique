@@ -100,6 +100,8 @@ pub fn connect(
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub theme: Theme,
+    #[serde(default)]
+    pub wallpaper: oblique_wallpaper::Settings,
     pub slots: Vec<u64>,
     pub active: u64,
     pub compact: bool,
@@ -112,6 +114,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: Theme::default(),
+            wallpaper: Default::default(),
             slots: vec![1],
             active: 1,
             compact: false,
