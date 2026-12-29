@@ -695,20 +695,6 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
-    // Merely opening an authorized session, restoring its layout, or
-    // focusing the window is not an interaction with either conversation.
-    if t.passive
-        && ui.rect_contains_pointer(ui.max_rect())
-        && ui.input(|i| {
-            i.focused
-                && (i.pointer.any_pressed()
-                    || i.events
-                        .iter()
-                        .any(|e| matches!(e, egui::Event::MouseWheel { .. })))
-        })
-    {
-        t.passive = false;
-    }
     if t.loading {
         ui.spinner();
     }
@@ -720,6 +706,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
             before: t.rows.front().map(|m| m.id),
         });
     }
+    let highlight = egui::Id::unique(("found-row", m.scope, peer));
+    let mut jump = None;
     if chat_keys::search_open(ui.ctx(), m.scope, peer) && !t.finding && !t.results.is_empty() {
         Frame::new()
             .fill(p.panel)
@@ -737,12 +725,62 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                     .max_height(124.)
                     .show(ui, |ui| {
                         for row in &t.results {
-                            // Selectable labels also publish PRIMARY on X11/Wayland.
-                            ui.add(egui::Label::new(&row.text).selectable(can_copy));
+                            let available = row.peer == peer
+                                && row.id.0 > 0
+                                && !t.loading
+                                && t.rows
+                                    .binary_search_by_key(&row.id.0, |msg| msg.id.0)
+                                    .is_ok_and(|idx| t.rows[idx].peer == peer);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(available, Button::new("Перейти").small())
+                                    .on_disabled_hover_text(
+                                        "Сначала загрузите историю этого периода",
+                                    )
+                                    .clicked()
+                                {
+                                    jump = Some(row.id);
+                                }
+                                // Selectable labels also publish PRIMARY on X11/Wayland.
+                                ui.add(egui::Label::new(&row.text).wrap().selectable(can_copy));
+                            });
                         }
                     });
             });
     }
+    // Merely opening an authorized session, restoring its layout, or
+    // focusing the window is not an interaction with either conversation.
+    if t.passive
+        && ui.rect_contains_pointer(ui.available_rect_before_wrap())
+        && ui.input(|i| {
+            i.focused
+                && (i.pointer.any_pressed()
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::MouseWheel { .. })))
+        })
+    {
+        t.passive = false;
+    }
+    // Search navigation is local and passive. Never insert sparse server
+    // results into the continuous history or acknowledge unseen messages.
+    let now = ui.input(|i| i.time);
+    if let Some(id) = jump {
+        t.passive = true;
+        t.anchor = Some((id, 0.));
+        t.restore = true;
+        chat_keys::show_search(ui.ctx(), m.scope, peer, false);
+        ui.data_mut(|d| d.insert_temp(highlight, (id.0, now + 2.0)));
+        ui.ctx().request_repaint();
+    }
+    let highlighted = ui
+        .data(|d| d.get_temp::<(i32, f64)>(highlight))
+        .filter(|(_, end)| *end > now)
+        .map(|(id, end)| {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64((end - now).min(2.0)));
+            id
+        });
     if t.rows.is_empty() && !t.loading {
         ui.label(RichText::new("Нет доступных текстовых сообщений").color(p.muted));
     }
@@ -901,6 +939,14 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                 p.bubble,
                 if message.outgoing { p.selected } else { p.high },
             );
+            if highlighted == Some(message.id.0) {
+                ui.painter().rect_stroke(
+                    bubble,
+                    p.bubble,
+                    Stroke::new(2., p.primary),
+                    egui::StrokeKind::Inside,
+                );
+            }
             ui.painter_at(bubble)
                 .galley(bubble.min + vec2(13., 9.), galley, p.text);
             ui.painter().galley(

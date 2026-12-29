@@ -499,3 +499,64 @@ fn search_selection_can_only_reach_the_clipboards_while_copy_is_allowed() {
         }
     }
 }
+
+#[test]
+fn jump_to_search_result_is_passive_scoped_and_keeps_history_contiguous() {
+    let mut m = model(false);
+    let rows: Vec<_> = (1..=2000)
+        .map(|n| oblique_telegram::Message {
+            peer: FIRST,
+            id: MessageId(n),
+            text: format!("Строка {n}"),
+            outgoing: false,
+            date: 1_750_000_000 + n,
+            edited: false,
+            document: None,
+        })
+        .collect();
+    let found = rows[149].clone();
+    let mut earlier = rows[0].clone();
+    earlier.id = MessageId(9999);
+    earlier.text = "Вне загруженного диапазона".into();
+    m.ingest(
+        m.scope,
+        Network::History {
+            peer: FIRST,
+            messages: rows,
+        },
+    );
+    let ctx = Context::default();
+    let mut settings = Settings::default();
+    crate::chat_keys::show_search(&ctx, m.scope, FIRST, true);
+    let mut frame =
+        |model: &mut Model, events| draw(&ctx, model, &mut settings, vec2(620., 720.), events);
+    for (row, active) in [(earlier, false), (found, true)] {
+        m.ingest(
+            m.scope,
+            Network::Search {
+                peer: FIRST,
+                messages: vec![row],
+            },
+        );
+        frame(&mut m, vec![]);
+        let output = frame(&mut m, vec![]);
+        let pos = position(&output, "Перейти").unwrap();
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut m, vec![Event::PointerMoved(pos), button(true)]);
+        frame(&mut m, vec![button(false)]);
+        let output = frame(&mut m, vec![]);
+        assert_eq!(crate::chat_keys::search_open(&ctx, m.scope, FIRST), !active);
+        let timeline = &m.timelines[&FIRST];
+        assert!(timeline.passive);
+        assert_eq!(timeline.rows.len(), 2000);
+        if active {
+            assert!(position(&output, "Строка 150").is_some());
+            assert_eq!(timeline.anchor.map(|a| a.0), Some(MessageId(150)));
+        }
+    }
+}
