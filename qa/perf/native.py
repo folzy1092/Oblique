@@ -82,6 +82,11 @@ def environment(home):
         env["SYSTEMROOT"] = env["WINDIR"] = root
         if driver := requested_driver():
             env["GALLIUM_DRIVER"] = driver
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                # Same native temp parent as the successful capture child.
+                # The Rust lab creates and checks its own disposable profile.
+                for key in ("TMP", "TEMP", "TMPDIR"):
+                    env[key] = str(temp_parent())
     return env
 
 
@@ -224,6 +229,7 @@ def run(backend, sha, suite, trial):
         physical_device_verified=False, workload_verified=False, **info))
     rows = []
     status = "complete"
+    proc = None
     with (out / "samples.jsonl").open("x", encoding="utf-8") as log:
         try:
             with lab(binary) as proc:
@@ -237,8 +243,12 @@ def run(backend, sha, suite, trial):
         except (OSError, ValueError, subprocess.SubprocessError):
             status = "failed"
     report = summarize(rows, seconds, status)
+    if status == "early_exit" and proc is not None and type(proc.returncode) is int:
+        report["exit_code"] = proc.returncode
     save(out / "summary.json", report)
     preview = {key: report[key] for key in ("outcome", "verdict", "cpu_one_core_pct")}
+    if "exit_code" in report:
+        preview["exit_code"] = report["exit_code"]
     if driver:
         preview["requested_driver"] = driver
     for key, data in report["metrics"].items():
