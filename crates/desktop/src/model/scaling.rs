@@ -111,7 +111,7 @@ fn overlapping_pages_and_live_rows_keep_the_anchor_and_read_interval() {
     t.heights.measure(1, 180.);
     t.page(peer, vec![row(2), message(PeerId(2), 4), row(1)]);
     assert!(t.restore);
-    assert_eq!(t.heights.top(2), 0.);
+    assert_eq!(t.heights.top(4) - t.heights.top(3), 180.);
     t.restore = false;
     t.upsert(row(9));
     assert!(!t.restore);

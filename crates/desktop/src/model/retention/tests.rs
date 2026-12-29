@@ -103,10 +103,79 @@ fn closing_a_large_chat_keeps_its_anchor_markers_search_and_original_paging_orde
     let mut messages: Vec<_> = (1..=948).map(|id| row(peer, id, 16)).collect();
     messages[92] = edit;
     m.ingest(m.scope, Event::History { peer, messages });
-    let t = &m.timelines[&peer];
+    let t = m.timelines.get_mut(&peer).unwrap();
+    t.heights.prepare(450., t.rows.len());
+    assert_eq!(t.heights.row(t.heights.top(949) + 160.5), 949);
     check_bytes(t);
     assert!(t.rows.iter().map(|r| r.id.0).eq(1..=1024));
     assert!(t.rows[92].edited);
+}
+
+#[test]
+fn early_edits_and_deleted_boundary_cannot_redirect_the_history_cursor() {
+    let peer = PeerId(1);
+    let mut m = model();
+    m.open(peer);
+    m.ingest(m.scope, Event::Message(row(peer, 20, 64)));
+    m.ingest(m.scope, Event::Message(row(peer, 151, 64)));
+    assert_eq!(m.timelines[&peer].before, None);
+    m.ingest(
+        m.scope,
+        Event::History {
+            peer,
+            messages: (101..=150).map(|id| row(peer, id, 20)).collect(),
+        },
+    );
+    let t = &m.timelines[&peer];
+    assert!(t.rows.iter().map(|m| m.id.0).eq(101..=151));
+    check_bytes(t);
+    m.ingest(
+        m.scope,
+        Event::Deleted {
+            peer: Some(peer),
+            ids: vec![MessageId(101)],
+        },
+    );
+    let t = &m.timelines[&peer];
+    assert_eq!(t.rows[0].id, MessageId(102));
+    assert_eq!(t.before, Some(MessageId(101)));
+    check_bytes(t);
+}
+
+#[test]
+fn old_live_updates_cannot_skip_an_unloaded_page_before_the_first_trim() {
+    let peer = PeerId(1);
+    let mut m = model();
+    m.open(peer);
+    m.ingest(
+        m.scope,
+        Event::History {
+            peer,
+            messages: (101..=150).map(|id| row(peer, id, 20)).collect(),
+        },
+    );
+    let mut edit = row(peer, 20, 64);
+    edit.edited = true;
+    m.ingest(m.scope, Event::Message(edit));
+    m.ingest(m.scope, Event::Message(row(peer, 19, 64)));
+    let mut loaded = row(peer, 101, 64);
+    loaded.edited = true;
+    m.ingest(m.scope, Event::Message(loaded));
+    let t = &m.timelines[&peer];
+    assert!(!t.end && t.rows[0].edited);
+    assert!(t.rows.iter().map(|m| m.id.0).eq(101..=150));
+    check_bytes(t);
+
+    m.ingest(
+        m.scope,
+        Event::History {
+            peer,
+            messages: (51..=100).map(|id| row(peer, id, 20)).collect(),
+        },
+    );
+    let t = &m.timelines[&peer];
+    assert!(t.rows.iter().map(|m| m.id.0).eq(51..=150));
+    check_bytes(t);
 }
 
 #[test]

@@ -56,14 +56,13 @@ impl Timeline {
         }
         self.drain_rows(0..count);
         self.heights.discard_prefix(count);
-        self.trimmed = true;
+        self.before = self.rows.front().map(|m| m.id);
         self.end = false;
     }
 
     pub(super) fn live(&mut self, message: Message) {
-        // An edit outside the cached window must not replace the pagination
-        // cursor. The next explicit history page supplies its current revision.
-        if self.trimmed && self.rows.front().is_some_and(|m| message.id.0 < m.id.0) {
+        // Only a history page can extend the confirmed prefix.
+        if !self.end && self.before.is_some_and(|id| message.id.0 < id.0) {
             return;
         }
         self.upsert(message);

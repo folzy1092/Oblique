@@ -43,9 +43,10 @@ pub struct Pending {
 #[derive(Default)]
 pub struct Timeline {
     pub rows: VecDeque<Message>,
+    // Only confirmed history pages advance the cursor. Live edits can arrive first.
+    pub before: Option<MessageId>,
     // Sum of retained String capacities, maintained at the row mutation sites.
     text_bytes: usize,
-    trimmed: bool,
     pub heights: crate::heights::Heights,
     pub anchor: Option<(MessageId, f32)>,
     pub restore: bool,
@@ -77,18 +78,34 @@ impl Timeline {
             incoming.sort_by_key(|m| m.id.0);
             incoming.dedup_by_key(|m| m.id);
         }
+        let oldest = incoming[0].id;
+        if self.before.is_none() {
+            // A stale live edit can arrive before the initial page. Remove
+            // isolated older rows until their contiguous page is fetched.
+            let prefix = self.rows.partition_point(|m| m.id.0 < oldest.0);
+            if prefix > 0 {
+                self.drain_rows(0..prefix);
+                self.heights.discard_prefix(prefix);
+            }
+        }
+        if self.before.is_none_or(|id| oldest.0 < id.0) {
+            self.before = Some(oldest);
+        }
         if self.rows.is_empty() {
             self.text_bytes = incoming.iter().map(|m| m.text.capacity()).sum();
             self.rows = incoming.into();
             return;
         }
         if incoming.last().is_some_and(|m| m.id.0 < self.rows[0].id.0) {
+            let anchor = self
+                .anchor
+                .and_then(|(id, _)| self.rows.binary_search_by_key(&id.0, |m| m.id.0).ok());
+            self.heights.prepend(incoming.len(), anchor);
             self.reserve_rows(incoming.len());
             for row in incoming.into_iter().rev() {
                 self.text_bytes += row.text.capacity();
                 self.rows.push_front(row);
             }
-            self.heights.invalidate();
             self.restore = true;
         } else {
             for item in incoming {
@@ -344,6 +361,7 @@ impl Model {
         });
         t.passive = false;
         if !unavailable && t.rows.is_empty() && !t.loading {
+            t.before = None;
             self.commands.push(Command::History { peer, before: None });
             t.loading = true;
         }
@@ -736,9 +754,6 @@ impl Model {
                 if let Some(t) = self.timelines.get_mut(&peer) {
                     t.loading = false;
                     t.end = messages.is_empty();
-                    if t.end {
-                        t.trimmed = false;
-                    }
                     t.page(peer, messages);
                 }
             }

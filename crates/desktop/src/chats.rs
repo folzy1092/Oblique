@@ -703,7 +703,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
         t.loading = true;
         m.commands.push(Command::History {
             peer,
-            before: t.rows.front().map(|m| m.id),
+            before: t.before,
         });
     }
     let highlight = egui::Id::unique(("found-row", m.scope, peer));
