@@ -3,7 +3,20 @@ use crate::profile::Drafts;
 use oblique_telegram::{Auth, Command, Dialog, Event, Message, MessageId, PeerId, QrImage, Scope};
 use std::collections::HashMap;
 
+pub struct Sending {
+    request: u64,
+    text: String,
+    reply: Option<MessageId>,
+}
+
+struct Reading {
+    request: u64,
+    through: MessageId,
+    failed: bool,
+}
+
 pub struct Pending {
+    request: Option<u64>,
     pub peer: PeerId,
     pub id: i64,
     pub text: String,
@@ -17,7 +30,6 @@ pub struct Timeline {
     pub restore: bool,
     pub loading: bool,
     pub end: bool,
-    pub last_read: i32,
     pub passive: bool,
     pub restore_cursor: Option<usize>,
     pub results: Vec<Message>,
@@ -103,7 +115,9 @@ pub struct Model {
     pub error: bool,
     pub pages: [DialogPage; 2],
     pub commands: Vec<Command>,
-    pub send_requested: HashMap<PeerId, String>,
+    pub send_requested: HashMap<PeerId, Sending>,
+    reads: HashMap<PeerId, Reading>,
+    next_request: u64,
 }
 
 impl Model {
@@ -136,6 +150,8 @@ impl Model {
             pages: Default::default(),
             commands: vec![],
             send_requested: HashMap::new(),
+            reads: HashMap::new(),
+            next_request: 0,
         }
     }
     pub fn dialog(&self, peer: PeerId) -> Option<&Dialog> {
@@ -277,7 +293,6 @@ impl Model {
         self.save_document = None;
         self.error = true;
         self.notice = Some(message.into());
-        self.send_requested.clear();
         for t in self.timelines.values_mut() {
             t.loading = false;
             t.finding = false;
@@ -299,13 +314,167 @@ impl Model {
         else {
             return;
         };
-        self.send_requested.insert(peer, text.clone());
+        self.next_request += 1;
+        let request = self.next_request;
+        let reply_to = self.replies.get(&peer).copied();
+        self.send_requested.insert(
+            peer,
+            Sending {
+                request,
+                text: text.clone(),
+                reply: reply_to,
+            },
+        );
         self.commands.push(Command::Send {
+            request,
             peer,
             text,
-            reply_to: self.replies.get(&peer).copied(),
+            reply_to,
         });
     }
+    pub fn read_failed(&self, peer: PeerId) -> bool {
+        self.reads.get(&peer).is_some_and(|r| r.failed)
+    }
+
+    // Only the focused view calls this, with its last visible incoming row.
+    // A failure blocks automatic retries, even as the scroll position changes.
+    pub fn request_read(&mut self, peer: PeerId, through: MessageId, retry: bool) {
+        if self.auth != Auth::Authorized
+            || (self.primary != Some(peer) && self.secondary != Some(peer))
+            || self.timelines.get(&peer).is_none_or(|t| t.passive)
+            || self
+                .dialog(peer)
+                .is_none_or(|d| through.0 <= d.read_inbox_max_id.0)
+            || self.reads.get(&peer).is_some_and(|r| !r.failed || !retry)
+        {
+            return;
+        }
+        self.next_request += 1;
+        let request = self.next_request;
+        self.reads.insert(
+            peer,
+            Reading {
+                request,
+                through,
+                failed: false,
+            },
+        );
+        self.commands.push(Command::Read {
+            peer,
+            request,
+            through,
+        });
+    }
+
+    fn inbox(&mut self, peer: PeerId, through: MessageId, unread: Option<u32>) {
+        let Some(&index) = self.indices.get(&peer) else {
+            return;
+        };
+        let dialog = &mut self.dialogs[index];
+        let previous = dialog.read_inbox_max_id.0;
+        if through.0 < previous {
+            return;
+        }
+        dialog.read_inbox_max_id = through;
+        if let Some(count) = unread {
+            dialog.unread = count;
+        } else if through.0 >= dialog.top_message.0 {
+            dialog.unread = 0;
+        } else if dialog.unread != 0
+            && let Some(t) = self.timelines.get(&peer)
+        {
+            // ReadHistory returns no count. A partial acknowledgement only
+            // accounts for known incoming rows. Never subtract a difference
+            // of message IDs, which have gaps and may include other chats.
+            let start = t.rows.partition_point(|m| m.id.0 <= previous);
+            let end = t.rows.partition_point(|m| m.id.0 <= through.0);
+            let unread = dialog.unread as usize;
+            let later = t.rows[end..]
+                .iter()
+                .filter(|m| !m.outgoing)
+                .take(unread)
+                .count();
+            let read = t.rows[start..end]
+                .iter()
+                .filter(|m| !m.outgoing)
+                .take(unread - later)
+                .count();
+            dialog.unread -= read as u32;
+        }
+        if self
+            .reads
+            .get(&peer)
+            .is_some_and(|r| r.through.0 <= through.0)
+        {
+            self.reads.remove(&peer);
+        }
+    }
+
+    fn update_preview(&mut self, m: &Message) {
+        if let Some(&index) = self.indices.get(&m.peer)
+            && m.id.0 >= self.dialogs[index].top_message.0
+        {
+            let dialog = &mut self.dialogs[index];
+            if !m.outgoing
+                && !m.edited
+                && m.id.0 > dialog.top_message.0
+                && m.id.0 > dialog.read_inbox_max_id.0
+            {
+                dialog.unread = dialog.unread.saturating_add(1);
+            }
+            dialog.top_message = m.id;
+            dialog.preview = m.text.chars().take(256).collect();
+            if !self.filter.is_empty() {
+                let q = self.filter.trim().to_lowercase();
+                let d = &self.dialogs[index];
+                let matches = d.archived == self.archived
+                    && (d.title.to_lowercase().contains(&q)
+                        || d.preview.to_lowercase().contains(&q));
+                match (matches, self.filtered.binary_search(&index)) {
+                    (true, Err(at)) => self.filtered.insert(at, index),
+                    (false, Ok(at)) => {
+                        self.filtered.remove(at);
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+
+    fn staged(&mut self, peer: PeerId, request: Option<u64>, random_id: i64, text: String) {
+        if self.pending.iter().any(|p| p.id == random_id) {
+            return;
+        }
+        if let Some(request) = request {
+            let Some(submitted) = self.send_requested.get(&peer) else {
+                return;
+            };
+            if submitted.request != request || submitted.text != text {
+                return;
+            }
+            if self.drafts.get(&peer.0) == Some(&text) {
+                self.drafts.remove(&peer.0);
+                self.resume.view.set_cursor(peer, None);
+                if self.replies.get(&peer).copied() == submitted.reply {
+                    self.replies.remove(&peer);
+                }
+                self.draft_changed = true;
+            }
+            self.send_requested.remove(&peer);
+        }
+        self.pending.push(Pending {
+            request,
+            peer,
+            id: random_id,
+            text,
+        });
+    }
+
+    fn network_error(&mut self, error: oblique_telegram::Failure) {
+        self.error = true;
+        self.notice = Some(crate::errors::network(error));
+    }
+
     pub fn ingest(&mut self, scope: Scope, event: Event) {
         if self.scope != scope {
             return;
@@ -332,6 +501,7 @@ impl Model {
                     self.primary = None;
                     self.secondary = None;
                     self.send_requested.clear();
+                    self.reads.clear();
                     self.replies.clear();
                     self.commands.clear();
                 }
@@ -346,10 +516,70 @@ impl Model {
                 if *page == DialogPage::Loading {
                     *page = DialogPage::Retry;
                 }
-                self.error = true;
-                self.notice = Some(crate::errors::network(error));
+                self.network_error(error);
+            }
+            // A fatal failure may follow the worker's offline transition.
+            Event::SendFailed { error, .. } | Event::ReadFailed { error, .. }
+                if self.auth == Auth::Offline =>
+            {
+                self.network_error(error)
             }
             _ if self.auth != Auth::Authorized => (),
+            Event::Read {
+                peer,
+                request,
+                through,
+            } => {
+                if self
+                    .reads
+                    .get(&peer)
+                    .is_some_and(|r| !r.failed && r.request == request && r.through == through)
+                {
+                    self.inbox(peer, through, None);
+                }
+            }
+            Event::Inbox {
+                peer,
+                through,
+                unread,
+            } => self.inbox(peer, through, Some(unread)),
+            Event::ReadFailed {
+                peer,
+                request,
+                through,
+                error,
+            } => {
+                if let Some(r) = self.reads.get_mut(&peer)
+                    && !r.failed
+                    && r.request == request
+                    && r.through == through
+                {
+                    r.failed = true;
+                    self.network_error(error);
+                }
+            }
+            Event::SendFailed {
+                peer,
+                request,
+                error,
+            } => {
+                // Before staging, keep the draft available for an explicit
+                // send. After staging, retry only the durable random_id.
+                if self
+                    .send_requested
+                    .get(&peer)
+                    .is_some_and(|s| s.request == request)
+                {
+                    self.send_requested.remove(&peer);
+                    self.network_error(error);
+                } else if self
+                    .pending
+                    .iter()
+                    .any(|p| p.peer == peer && p.request == Some(request))
+                {
+                    self.network_error(error);
+                }
+            }
             Event::Dialogs {
                 archived,
                 dialogs,
@@ -389,23 +619,7 @@ impl Model {
                 bytes,
             } => crate::attachment::received(self, document, ticket, bytes),
             Event::Message(m) => {
-                if let Some(&index) = self.indices.get(&m.peer) {
-                    self.dialogs[index].preview = m.text.clone();
-                    if !self.filter.is_empty() {
-                        let q = self.filter.trim().to_lowercase();
-                        let d = &self.dialogs[index];
-                        let matches = d.archived == self.archived
-                            && (d.title.to_lowercase().contains(&q)
-                                || d.preview.to_lowercase().contains(&q));
-                        match (matches, self.filtered.binary_search(&index)) {
-                            (true, Err(at)) => self.filtered.insert(at, index),
-                            (false, Ok(at)) => {
-                                self.filtered.remove(at);
-                            }
-                            _ => (),
-                        }
-                    }
-                }
+                self.update_preview(&m);
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
                     t.results.retain(|r| r.id != m.id);
                     t.upsert(m);
@@ -432,35 +646,23 @@ impl Model {
                         }
                     }
                 }
-                // A dialog projection has no message id. Invalidate ambiguous previews.
+                // Peerless deletes apply only to the account-wide non-channel ID space.
                 for d in &mut self.dialogs {
-                    if peer.map_or(d.peer.0 > -1_000_000_000_000, |peer| peer == d.peer) {
+                    if peer.map_or(d.peer.0 > -1_000_000_000_000, |peer| peer == d.peer)
+                        && ids.contains(&d.top_message)
+                    {
                         d.preview.clear();
                     }
                 }
                 self.refilter();
             }
             Event::Pending {
+                request,
                 peer,
                 random_id,
                 text,
             } => {
-                if let Some(submitted) = self.send_requested.remove(&peer)
-                    && submitted == text
-                    && self.drafts.get(&peer.0) == Some(&text)
-                {
-                    self.drafts.remove(&peer.0);
-                    self.resume.view.set_cursor(peer, None);
-                    self.replies.remove(&peer);
-                    self.draft_changed = true;
-                }
-                if !self.pending.iter().any(|p| p.id == random_id) {
-                    self.pending.push(Pending {
-                        peer,
-                        id: random_id,
-                        text,
-                    });
-                }
+                self.staged(peer, request, random_id, text);
             }
             Event::Sent {
                 peer,
@@ -473,18 +675,23 @@ impl Model {
                     .position(|p| p.id == random_id && p.peer == peer)
                 {
                     let sent = self.pending.remove(idx);
+                    let message = Message {
+                        document: None,
+                        peer,
+                        id,
+                        text: sent.text,
+                        outgoing: true,
+                        date: 0,
+                        edited: false,
+                    };
+                    // A live projection at the same ID may already include an edit.
+                    if self.dialog(peer).is_some_and(|d| d.top_message.0 < id.0) {
+                        self.update_preview(&message);
+                    }
                     if let Some(t) = self.timelines.get_mut(&peer)
                         && t.rows.binary_search_by_key(&id.0, |m| m.id.0).is_err()
                     {
-                        t.upsert(Message {
-                            document: None,
-                            peer,
-                            id,
-                            text: sent.text,
-                            outgoing: true,
-                            date: 0,
-                            edited: false,
-                        });
+                        t.upsert(message);
                     }
                 }
             }
@@ -541,6 +748,8 @@ pub mod fixture {
                     format!("Группа №{}", i + 1)
                 },
                 preview: texts[i % texts.len()].into(),
+                top_message: MessageId(messages as i32),
+                read_inbox_max_id: MessageId(0),
                 unread: if i % 3 == 2 { (i % 10 + 1) as u32 } else { 0 },
                 pinned: i == 0,
                 archived: i % 17 == 16,
@@ -620,6 +829,8 @@ mod tests {
                     peer: PeerId(id),
                     title: format!("Dialog {id}"),
                     preview: String::new(),
+                    top_message: MessageId(0),
+                    read_inbox_max_id: MessageId(0),
                     unread: 0,
                     pinned: id == 2,
                     archived,
@@ -787,7 +998,7 @@ mod tests {
             },
         );
         assert_eq!(m.timelines[&peer].rows.len(), 99);
-        assert!(m.dialog(peer).unwrap().preview.is_empty());
+        assert!(!m.dialog(peer).unwrap().preview.is_empty());
     }
     #[test]
     fn pending_never_clears_next_draft_and_no_double_send() {
@@ -801,6 +1012,7 @@ mod tests {
         m.ingest(
             m.scope,
             Event::Pending {
+                request: Some(1),
                 peer,
                 random_id: 1,
                 text: "first".into(),
@@ -819,6 +1031,197 @@ mod tests {
         }
         assert_eq!(m.timelines[&peer].rows.len(), 101);
     }
+    #[test]
+    fn unrelated_failure_cannot_release_a_send_guard() {
+        let mut m = setup();
+        let peer = PeerId(1);
+        m.drafts.insert(1, "first".into());
+        m.request_send(peer);
+        m.ingest(m.scope, Event::Failed(oblique_telegram::Failure::Denied));
+        m.request_send(peer);
+        assert_eq!(m.commands.len(), 1);
+    }
+    #[test]
+    fn split_send_failures_and_duplicate_staging_are_bound_to_one_attempt() {
+        use oblique_telegram::Failure;
+        let mut m = setup();
+        let a = PeerId(1);
+        let b = PeerId(2);
+        m.split_pick = true;
+        m.open(b);
+        m.commands.clear();
+        for peer in [a, b] {
+            m.drafts.insert(peer.0, "same".into());
+            m.request_send(peer);
+        }
+        let first = m.commands[0].failure_scope();
+        let other = m.commands[1].failure_scope();
+        let pending = |request, random_id| Event::Pending {
+            peer: a,
+            request,
+            random_id,
+            text: "same".into(),
+        };
+        let stale = Scope {
+            generation: 7,
+            ..m.scope
+        };
+        m.ingest(stale, first.failed(Failure::Busy));
+        m.ingest(m.scope, other.failed(Failure::Denied));
+        assert_eq!(m.send_requested.len(), 1);
+        assert!(m.send_requested.contains_key(&a));
+        assert_eq!(m.drafts[&2], "same");
+        // A restored durable entry with the same text has no permission to consume a draft.
+        m.ingest(m.scope, pending(None, 8));
+        m.ingest(m.scope, pending(Some(2), 9));
+        m.ingest(stale, pending(Some(1), 9));
+        m.request_send(a);
+        assert_eq!(m.commands.len(), 2);
+        assert_eq!(m.drafts[&1], "same");
+        m.replies.insert(a, MessageId(5));
+        m.ingest(m.scope, pending(Some(1), 9));
+        assert!(!m.drafts.contains_key(&1));
+        assert_eq!(m.replies[&a], MessageId(5));
+        assert_eq!(m.pending.len(), 2);
+        m.drafts.insert(1, "same".into());
+        m.request_send(a);
+        m.request_send(b);
+        m.ingest(m.scope, first.failed(Failure::Timeout));
+        m.ingest(m.scope, other.failed(Failure::Busy));
+        m.ingest(m.scope, pending(Some(1), 9));
+        m.ingest(
+            m.scope,
+            Event::Sent {
+                peer: a,
+                random_id: 9,
+                id: MessageId(101),
+            },
+        );
+        m.ingest(m.scope, pending(Some(1), 9));
+        m.request_send(a);
+        m.request_send(b);
+        assert_eq!(m.commands.len(), 4);
+        assert_eq!(m.drafts.len(), 2);
+        assert_eq!(m.pending.len(), 1);
+        assert_eq!(m.pending[0].id, 8);
+        assert_eq!(m.dialog(a).unwrap().top_message, MessageId(101));
+        let rejected = m.commands[2].failure_scope();
+        m.ingest(m.scope, rejected.failed(Failure::Busy));
+        assert_eq!(m.send_requested.len(), 1);
+        assert!(m.send_requested.contains_key(&b));
+        assert_eq!(m.drafts[&1], "same");
+    }
+
+    #[test]
+    fn read_requires_confirmation_and_explicit_retry_and_never_regresses() {
+        use oblique_telegram::Failure;
+        let mut m = setup();
+        let peer = PeerId(1);
+        let incoming = |through, unread| Event::Inbox {
+            peer,
+            through: MessageId(through),
+            unread,
+        };
+        let ack = |request, through| Event::Read {
+            peer,
+            request,
+            through: MessageId(through),
+        };
+        m.ingest(m.scope, incoming(95, 3));
+        m.request_read(peer, MessageId(95), false);
+        m.request_read(PeerId(2), MessageId(99), false);
+        assert!(m.commands.is_empty());
+        m.request_read(peer, MessageId(99), false);
+        let failed = m.commands[0].failure_scope();
+        m.request_read(peer, MessageId(100), false);
+        m.ingest(m.scope, failed.failed(Failure::Busy));
+        for _ in 0..20 {
+            m.request_read(peer, MessageId(99), false);
+            m.request_read(peer, MessageId(100), false);
+        }
+        assert!(m.read_failed(peer));
+        assert_eq!(m.commands.len(), 1);
+        assert_eq!(m.dialog(peer).unwrap().unread, 3);
+        m.request_read(peer, MessageId(99), true);
+        m.request_read(peer, MessageId(99), true);
+        assert_eq!(m.commands.len(), 2);
+        m.ingest(m.scope, failed.failed(Failure::Denied));
+        m.ingest(m.scope, ack(1, 99));
+        m.ingest(m.scope, ack(2, 100));
+        m.ingest(
+            Scope {
+                generation: 7,
+                ..m.scope
+            },
+            ack(2, 99),
+        );
+        assert!(!m.read_failed(peer));
+        assert_eq!(m.dialog(peer).unwrap().read_inbox_max_id, MessageId(95));
+        m.ingest(m.scope, ack(2, 99));
+        m.ingest(m.scope, ack(2, 99));
+        m.ingest(m.scope, incoming(97, 99));
+        assert_eq!(m.dialog(peer).unwrap().unread, 1);
+        assert_eq!(m.dialog(peer).unwrap().read_inbox_max_id, MessageId(99));
+        m.request_read(peer, MessageId(100), false);
+        m.ingest(m.scope, ack(3, 100));
+        assert_eq!(m.dialog(peer).unwrap().unread, 0);
+        m.request_read(peer, MessageId(100), false);
+        assert_eq!(m.commands.len(), 3);
+        m.ingest(m.scope, Event::Auth(Auth::Offline));
+        m.request_read(peer, MessageId(101), true);
+        m.ingest(m.scope, incoming(101, 1));
+        assert!(m.commands.is_empty() && m.dialogs.is_empty());
+    }
+
+    #[test]
+    fn latest_preview_and_unread_count_survive_edits_and_unrelated_deletions() {
+        let mut m = setup();
+        let peer = PeerId(1);
+        let other = PeerId(2);
+        let mut old = m.timelines[&peer].rows[0].clone();
+        old.edited = true;
+        old.text = "old edit".into();
+        let mut new = old.clone();
+        new.edited = false;
+        new.id = MessageId(101);
+        new.text = "new preview".into();
+        m.filter = "new preview".into();
+        m.refilter();
+        for row in [new.clone(), new, old] {
+            m.ingest(m.scope, Event::Message(row));
+        }
+        assert_eq!(m.dialog(peer).unwrap().unread, 1);
+        assert_eq!(m.dialog(peer).unwrap().preview, "new preview");
+        assert_eq!(m.filtered, [m.indices[&peer]]);
+        m.request_read(peer, MessageId(101), false);
+        m.ingest(
+            m.scope,
+            Event::Inbox {
+                peer,
+                through: MessageId(102),
+                unread: 4,
+            },
+        );
+        m.ingest(
+            m.scope,
+            m.commands[0]
+                .failure_scope()
+                .failed(oblique_telegram::Failure::Denied),
+        );
+        assert!(!m.read_failed(peer));
+        assert_eq!(m.dialog(peer).unwrap().unread, 4);
+        m.ingest(
+            m.scope,
+            Event::Deleted {
+                peer: None,
+                ids: vec![MessageId(101)],
+            },
+        );
+        assert!(m.dialog(peer).unwrap().preview.is_empty());
+        assert!(!m.dialog(other).unwrap().preview.is_empty());
+        assert!(m.filtered.is_empty());
+    }
+
     #[test]
     fn large_fixture() {
         let mut m = setup();

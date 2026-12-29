@@ -29,8 +29,9 @@ impl Drop for Intent {
 }
 
 impl Intent {
-    pub(crate) fn pending(&self) -> Event {
+    pub(crate) fn pending(&self, request: Option<u64>) -> Event {
         Event::Pending {
+            request,
             peer: self.peer,
             random_id: self.random_id,
             text: self.text.clone(),

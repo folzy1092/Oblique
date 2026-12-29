@@ -203,6 +203,8 @@ mod tests {
             peer,
             title: format!("test {id}"),
             preview: "not a draft".to_owned(),
+            top_message: MessageId(100),
+            read_inbox_max_id: MessageId(0),
             unread: 22,
             archived: false,
             pinned: false,
@@ -295,6 +297,12 @@ mod tests {
                 },
             );
             output.textures_delta.clear();
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Повторить отметку о прочтении" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
         };
         draw(&mut m, vec![]);
         for peer in [PeerId(1), PeerId(2)] {
@@ -323,6 +331,46 @@ mod tests {
             m.commands.as_slice(),
             [Command::Read {
                 peer: PeerId(1),
+                ..
+            }]
+        ));
+        assert!(m.timelines[&PeerId(2)].passive);
+        assert_eq!(m.dialog(PeerId(1)).unwrap().read_inbox_max_id, MessageId(0));
+        let command = m.commands.pop().unwrap();
+        m.ingest(
+            m.scope,
+            command
+                .failure_scope()
+                .failed(oblique_telegram::Failure::Denied),
+        );
+        for _ in 0..8 {
+            draw(&mut m, vec![]);
+        }
+        assert!(m.commands.is_empty());
+        assert!(m.read_failed(PeerId(1)));
+        assert!(m.timelines[&PeerId(2)].passive);
+        m.request_read(PeerId(2), MessageId(21), true);
+        assert!(m.commands.is_empty());
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        let retry = draw(&mut m, vec![click(pos, false)]).expect("retry control");
+        draw(
+            &mut m,
+            vec![egui::Event::PointerMoved(retry), click(retry, true)],
+        );
+        draw(&mut m, vec![click(retry, false)]);
+        for _ in 0..3 {
+            draw(&mut m, vec![]);
+        }
+        assert!(matches!(
+            m.commands.as_slice(),
+            [Command::Read {
+                peer: PeerId(1),
+                request: 2,
                 ..
             }]
         ));

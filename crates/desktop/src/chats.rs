@@ -603,6 +603,7 @@ fn local_message_clock_tracks_offset_edit_marker_and_seconds() {
 }
 
 fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
+    let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
@@ -811,12 +812,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
         m.replies.insert(peer, id);
     }
     if let Some(id) = last
-        && !t.passive
-        && id.0 > t.last_read
         && ui.ctx().input(|i| i.focused)
     {
-        m.commands.push(Command::Read { peer, through: id });
-        t.last_read = id.0;
+        m.request_read(peer, id, retry);
     }
     if let Some(file) = save {
         crate::attachment::choose(m, file);

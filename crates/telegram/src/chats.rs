@@ -254,6 +254,9 @@ pub(crate) async fn dialogs(
         if dialog.folder_id.is_some_and(|id| id != folder) {
             continue;
         }
+        if dialog.top_message < 0 || dialog.read_inbox_max_id < 0 {
+            return Err(Failure::Protocol);
+        }
         let peer = peer_id(&dialog.peer)?;
         let (date, preview) = latest
             .remove(&(peer, dialog.top_message))
@@ -273,6 +276,8 @@ pub(crate) async fn dialogs(
             peer,
             title,
             preview,
+            top_message: MessageId(dialog.top_message),
+            read_inbox_max_id: MessageId(dialog.read_inbox_max_id),
             unread: u32::try_from(dialog.unread_count).map_err(|_| Failure::Protocol)?,
             pinned: dialog.pinned,
             archived,
@@ -383,11 +388,16 @@ pub(crate) async fn read(wire: &Wire, peer: PeerId, through: MessageId) -> Resul
             return Err(Failure::Denied);
         }
     } else {
-        wire.invoke(&f::messages::ReadHistory {
-            peer: reference.into(),
-            max_id: through.0,
-        })
-        .await?;
+        let e::messages::AffectedMessages::Messages(ack) = wire
+            .invoke(&f::messages::ReadHistory {
+                peer: reference.into(),
+                max_id: through.0,
+            })
+            .await?;
+        // An already-read row can legitimately advance the update counter by zero.
+        if ack.pts <= 0 || ack.pts_count < 0 || ack.pts_count > ack.pts {
+            return Err(Failure::Unconfirmed);
+        }
     }
     Ok(())
 }

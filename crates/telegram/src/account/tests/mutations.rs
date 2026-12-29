@@ -780,3 +780,173 @@ async fn channel_edits_cannot_invalidate_account_global_rows() {
         matches!(events.try_recv(), Ok(Event::Deleted { peer: Some(CHANNEL), ids }) if ids == [ID])
     );
 }
+
+#[tokio::test]
+async fn only_successful_receipts_confirm_the_requested_peer_and_visible_id() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let (rpc, calls) = trace(vec![
+        (
+            f::messages::ReadHistory::CONSTRUCTOR_ID,
+            Err(RpcFailure::Other(Failure::Denied)),
+        ),
+        (f::messages::ReadHistory::CONSTRUCTOR_ID, Ok(affected(-1))),
+        (f::messages::ReadHistory::CONSTRUCTOR_ID, Ok(affected(0))),
+        (
+            f::channels::ReadHistory::CONSTRUCTOR_ID,
+            Ok(false.to_bytes()),
+        ),
+        (
+            f::channels::ReadHistory::CONSTRUCTOR_ID,
+            Ok(true.to_bytes()),
+        ),
+    ]);
+    let mut c = authorized_fixture(&a, rpc).await;
+    channel(&c, ChannelKind::Megagroup).await;
+    let read = |peer, request| Command::Read {
+        peer,
+        request,
+        through: ID,
+    };
+    assert_eq!(c.command(read(PEER, 1)).await, Err(Failure::Denied));
+    assert_eq!(c.command(read(PEER, 2)).await, Err(Failure::Unconfirmed));
+    assert!(events.try_recv().is_err());
+    c.command(read(PEER, 3)).await.unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::Read {
+            peer: PEER,
+            through: ID,
+            request: 3
+        })
+    ));
+    assert_eq!(c.command(read(CHANNEL, 4)).await, Err(Failure::Denied));
+    assert!(events.try_recv().is_err());
+    c.command(read(CHANNEL, 5)).await.unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::Read {
+            peer: CHANNEL,
+            through: ID,
+            request: 5
+        })
+    ));
+    c.transition(Auth::Login).await.unwrap();
+    assert_eq!(c.command(read(PEER, 6)).await, Err(Failure::State));
+    let calls = calls.borrow();
+    assert_eq!(calls.len(), 5);
+    for call in &calls[..3] {
+        let raw = f::messages::ReadHistory::from_boxed_bytes(call).unwrap();
+        assert!(matches!(raw.peer, e::InputPeer::User(u) if u.user_id == PEER.0));
+        assert_eq!(raw.max_id, ID.0);
+    }
+    for call in &calls[3..] {
+        let raw = f::channels::ReadHistory::from_boxed_bytes(call).unwrap();
+        assert!(matches!(raw.channel, e::InputChannel::Channel(ch) if ch.channel_id == 99));
+        assert_eq!(raw.max_id, ID.0);
+    }
+}
+
+#[tokio::test]
+async fn inbox_updates_preserve_counts_and_ignore_outbox_and_thread_receipts() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let read = |pts, top_msg_id, still_unread_count| {
+        incoming(
+            t::UpdateReadHistoryInbox {
+                folder_id: None,
+                peer: peer(),
+                top_msg_id,
+                max_id: ID.0,
+                still_unread_count,
+                pts,
+                pts_count: 1,
+            }
+            .into(),
+        )
+    };
+    c.process(read(11, None, 7)).await.unwrap();
+    c.process(read(11, None, 7)).await.unwrap();
+    c.process(read(12, Some(2), 2)).await.unwrap();
+    c.process(incoming(
+        t::UpdateReadHistoryOutbox {
+            peer: peer(),
+            max_id: 50,
+            pts: 13,
+            pts_count: 1,
+        }
+        .into(),
+    ))
+    .await
+    .unwrap();
+    c.boxes.try_set_channel_state(99, 20);
+    c.process(incoming(
+        t::UpdateReadChannelInbox {
+            folder_id: None,
+            channel_id: 99,
+            max_id: 7,
+            still_unread_count: 4,
+            pts: 20,
+        }
+        .into(),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::Inbox {
+            peer: PEER,
+            through: ID,
+            unread: 7
+        })
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::Inbox {
+            peer: CHANNEL,
+            through: MessageId(7),
+            unread: 4
+        })
+    ));
+    assert_eq!(c.process(read(14, None, -1)).await, Err(Failure::Protocol));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn offline_queue_rejections_keep_read_and_send_requests_separate() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let (tx, commands) = mpsc::channel(2);
+    tx.try_send(Command::Read {
+        peer: PEER,
+        request: 8,
+        through: ID,
+    })
+    .unwrap();
+    tx.try_send(Command::Send {
+        peer: CHANNEL,
+        request: 9,
+        text: "fixture".into(),
+        reply_to: None,
+    })
+    .unwrap();
+    drop(tx);
+    a.run(commands).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Auth(Auth::Offline))));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::ReadFailed {
+            peer: PEER,
+            request: 8,
+            through: ID,
+            error: Failure::Offline
+        })
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::SendFailed {
+            peer: CHANNEL,
+            request: 9,
+            error: Failure::Offline
+        })
+    ));
+    assert!(events.try_recv().is_err());
+}

@@ -328,6 +328,8 @@ async fn qr_authorization_to_dialog_history_and_restart() {
     assert!(list[0].archived);
     assert_eq!(list[0].peer, PeerId(6));
     assert_eq!(list[0].unread, 1);
+    assert_eq!(list[0].top_message, MessageId(43));
+    assert_eq!(list[0].read_inbox_max_id, MessageId(42));
     c.command(Command::History {
         peer: list[0].peer,
         before: None,
@@ -421,6 +423,7 @@ async fn failed_send_restart_and_retry_reuse_the_durable_intent() {
     };
     let mut c = authorized_fixture(&account, transport(true)).await;
     let send = || Command::Send {
+        request: 1,
         peer: PeerId(6),
         text: "fixture".into(),
         reply_to: Some(MessageId(1)),
@@ -434,7 +437,12 @@ async fn failed_send_restart_and_retry_reuse_the_durable_intent() {
     assert!(c.outbox.pending().is_empty());
     vault.reject.store(false, Ordering::Relaxed);
     assert_eq!(c.command(send()).await, Err(Failure::Timeout));
-    let Event::Pending { random_id, .. } = events.try_recv().unwrap() else {
+    let Event::Pending {
+        random_id,
+        request: Some(1),
+        ..
+    } = events.try_recv().unwrap()
+    else {
         panic!()
     };
     drop(c);
@@ -563,6 +571,7 @@ fn offline_worker_rejects_stale_dispatch_and_cancels_with_backpressure() {
         worker.submit(
             scope,
             Command::Read {
+                request: 2,
                 peer: PeerId(6),
                 through: MessageId(0)
             }
@@ -573,6 +582,7 @@ fn offline_worker_rejects_stale_dispatch_and_cancels_with_backpressure() {
         worker.submit(
             scope,
             Command::Send {
+                request: 1,
                 peer: PeerId(6),
                 text: "🙂".repeat(2049),
                 reply_to: None

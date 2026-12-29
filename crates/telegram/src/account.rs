@@ -129,9 +129,9 @@ impl Account {
                     _ = wait_until(reconnect) => Ok(Input::Command(Command::Connect)),
                 },
             };
-            let folder = match &input {
-                Ok(Input::Command(Command::Dialogs { archived })) => Some(*archived),
-                _ => None,
+            let scope = match &input {
+                Ok(Input::Command(command)) => command.failure_scope(),
+                _ => crate::FailureScope::General,
             };
             let background = matches!(input, Ok(Input::Deadline | Input::Update(_)));
             let result = match input {
@@ -222,14 +222,7 @@ impl Account {
                 } else if !transient {
                     attempts = 0;
                 }
-                self.emit(match folder {
-                    Some(archived) => Event::DialogsFailed {
-                        archived,
-                        error: failure,
-                    },
-                    None => Event::Failed(failure),
-                })
-                .await?;
+                self.emit(scope.failed(failure)).await?;
             }
         }
     }
@@ -313,7 +306,7 @@ impl<'a> Connected<'a> {
         self.wire.session.checkpoint(self.account.vault.as_ref())?;
         self.transition(Auth::Authorized).await?;
         for item in self.outbox.pending() {
-            self.account.emit(item.pending()).await?;
+            self.account.emit(item.pending(None)).await?;
         }
         Ok(())
     }
@@ -447,13 +440,18 @@ impl<'a> Connected<'a> {
                     .await?
             }
             Command::Send {
+                request,
                 peer,
                 ref mut text,
                 reply_to,
             } => {
                 chats::resolve(&self.wire, peer).await?;
                 let id = self.outbox.stage(peer, std::mem::take(text), reply_to)?;
-                let pending = self.outbox.lookup(id).ok_or(Failure::State)?.pending();
+                let pending = self
+                    .outbox
+                    .lookup(id)
+                    .ok_or(Failure::State)?
+                    .pending(Some(request));
                 self.account.emit(pending).await?;
                 return self.send(id).await;
             }
@@ -489,7 +487,18 @@ impl<'a> Connected<'a> {
                 self.outbox.finish(id)?.ok_or(Failure::State)?;
                 Event::Aborted(id)
             }
-            Command::Read { peer, through } => return chats::read(&self.wire, peer, through).await,
+            Command::Read {
+                peer,
+                request,
+                through,
+            } => {
+                chats::read(&self.wire, peer, through).await?;
+                Event::Read {
+                    peer,
+                    request,
+                    through,
+                }
+            }
             Command::Typing(peer) => return chats::typing(&self.wire, peer).await,
             _ => return Err(Failure::State),
         };
@@ -551,6 +560,22 @@ impl<'a> Connected<'a> {
                 NewChannelMessage(u) => u.message,
                 EditMessage(u) => u.message,
                 EditChannelMessage(u) => u.message,
+                ReadHistoryInbox(u) => {
+                    // A thread-local receipt must never clear a whole dialog.
+                    if u.top_msg_id.is_none() {
+                        self.inbox(chats::peer_id(&u.peer)?, u.max_id, u.still_unread_count)
+                            .await?;
+                    }
+                    continue;
+                }
+                ReadChannelInbox(u) => {
+                    let peer = channel_id(u.channel_id)
+                        .and_then(Id::bot_api_dialog_id)
+                        .ok_or(Failure::Protocol)?;
+                    self.inbox(PeerId(peer), u.max_id, u.still_unread_count)
+                        .await?;
+                    continue;
+                }
                 DialogPinned(u) => {
                     if let e::DialogPeer::Peer(dialog) = u.peer {
                         self.account
@@ -607,6 +632,19 @@ impl<'a> Connected<'a> {
         }
         self.dirty = true;
         Ok(())
+    }
+
+    async fn inbox(&self, peer: PeerId, max_id: i32, unread: i32) -> Result<(), Failure> {
+        if max_id < 0 {
+            return Err(Failure::Protocol);
+        }
+        self.account
+            .emit(Event::Inbox {
+                peer,
+                through: MessageId(max_id),
+                unread: u32::try_from(unread).map_err(|_| Failure::Protocol)?,
+            })
+            .await
     }
 
     async fn deleted(&mut self, peer: Option<PeerId>, messages: Vec<i32>) -> Result<(), Failure> {

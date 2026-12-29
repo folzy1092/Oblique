@@ -449,7 +449,24 @@ impl App {
                 Command::History { peer, .. } => {
                     crate::model::fixture::populate(&mut self.model, peer, 35)
                 }
-                Command::Send { peer, ref text, .. } => {
+                Command::Read {
+                    peer,
+                    request,
+                    through,
+                } => self.model.ingest(
+                    scope,
+                    tg::Event::Read {
+                        peer,
+                        request,
+                        through,
+                    },
+                ),
+                Command::Send {
+                    peer,
+                    request,
+                    ref text,
+                    ..
+                } => {
                     let id = self.model.timelines[&peer]
                         .rows
                         .last()
@@ -457,6 +474,7 @@ impl App {
                     self.model.ingest(
                         scope,
                         tg::Event::Pending {
+                            request: Some(request),
                             peer,
                             random_id: i64::from(id),
                             text: text.clone(),
@@ -535,14 +553,28 @@ impl App {
             }
             return;
         }
+        let scope = command.failure_scope();
         let result = self
             .client
             .as_ref()
             .ok_or(tg::Failure::Offline)
             .and_then(|c| c.submit(self.model.scope, command));
         if let Err(e) = result {
-            self.model.fail(crate::errors::network(e));
+            self.model.ingest(self.model.scope, scope.failed(e));
         }
+    }
+
+    fn worker_lost(&mut self, ctx: &egui::Context, error: tg::Failure) {
+        // No more completions can arrive. Apply the offline transition before
+        // exposing reconnect so cached rows, requests and consent are revoked.
+        self.client = None;
+        self.player = Default::default();
+        self.entry.zeroize();
+        forget_inputs(ctx);
+        self.model
+            .ingest(self.model.scope, tg::Event::Auth(Auth::Offline));
+        self.page = Page::Login;
+        self.model.fail(crate::errors::network(error));
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -628,8 +660,7 @@ impl App {
                     Ok(Some(e)) => e,
                     Ok(None) => break,
                     Err(e) => {
-                        self.model.fail(crate::errors::network(e));
-                        self.client = None;
+                        self.worker_lost(ctx, e);
                         break;
                     }
                 };
@@ -1530,6 +1561,33 @@ mod tests {
             self.draw(vec![]);
         }
     }
+    #[test]
+    fn lost_worker_drops_authorized_state_without_replaying_commands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&tmp).unwrap().join("worker"), false);
+        let peer = tg::PeerId(1);
+        let m = &mut lab.app.model;
+        crate::model::fixture::load(m, 2, 5);
+        m.drafts.insert(1, "draft".into());
+        m.request_send(peer);
+        m.request_read(peer, tg::MessageId(5), false);
+        assert_eq!(m.commands.len(), 2);
+        lab.app.entry.push_str("temporary");
+        lab.app.worker_lost(&lab.ctx, tg::Failure::Stopped);
+        assert_eq!(lab.app.page, Page::Login);
+        assert!(lab.app.entry.is_empty() && lab.app.client.is_none());
+        let m = &mut lab.app.model;
+        assert_eq!(m.auth, Auth::Offline);
+        assert!(m.commands.is_empty() && m.send_requested.is_empty());
+        assert!(m.dialogs.is_empty() && m.timelines.is_empty() && m.drafts.is_empty());
+        m.ingest(m.scope, tg::Event::Auth(Auth::Authorized));
+        assert_eq!(m.drafts[&1], "draft");
+        assert!(matches!(
+            m.commands.as_slice(),
+            [Command::Dialogs { archived: false }]
+        ));
+    }
+
     #[test]
     fn cleared_secret_does_not_remain_in_undo() {
         let ctx = egui::Context::default();

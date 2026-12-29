@@ -126,6 +126,7 @@ pub enum Command {
         ticket: std::sync::Weak<()>,
     },
     Send {
+        request: u64,
         peer: PeerId,
         text: String,
         reply_to: Option<MessageId>,
@@ -156,6 +157,7 @@ pub enum Command {
     /// Drops a pending local retry. Cannot unsend a message already accepted.
     Abort(i64),
     Read {
+        request: u64,
         peer: PeerId,
         through: MessageId,
     },
@@ -215,10 +217,34 @@ pub enum Event {
         peer: Option<PeerId>,
         ids: Vec<MessageId>,
     },
+    /// A durable intent. Restored entries have no current composer request.
     Pending {
+        request: Option<u64>,
         peer: PeerId,
         random_id: i64,
         text: String,
+    },
+    SendFailed {
+        peer: PeerId,
+        request: u64,
+        error: Failure,
+    },
+    Read {
+        peer: PeerId,
+        request: u64,
+        through: MessageId,
+    },
+    ReadFailed {
+        peer: PeerId,
+        request: u64,
+        through: MessageId,
+        error: Failure,
+    },
+    /// Authoritative inbox update, including reads on another device.
+    Inbox {
+        peer: PeerId,
+        through: MessageId,
+        unread: u32,
     },
     Sent {
         peer: PeerId,
@@ -256,6 +282,8 @@ pub struct Dialog {
     pub peer: PeerId,
     pub title: String,
     pub preview: String,
+    pub top_message: MessageId,
+    pub read_inbox_max_id: MessageId,
     pub unread: u32,
     pub pinned: bool,
     pub archived: bool,
@@ -467,7 +495,50 @@ fn valid_text(text: &str) -> bool {
     text.len() <= 16_384 && !text.trim().is_empty() && text.encode_utf16().count() <= 4096
 }
 
+/// Capture only routing metadata before handing off a command. Queue rejection
+/// and asynchronous RPC failure must identify the very same UI request.
+#[derive(Clone, Copy)]
+pub enum FailureScope {
+    General,
+    Dialogs(bool),
+    Send(PeerId, u64),
+    Read(PeerId, u64, MessageId),
+}
+
+impl FailureScope {
+    pub fn failed(self, error: Failure) -> Event {
+        match self {
+            Self::General => Event::Failed(error),
+            Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
+            Self::Send(peer, request) => Event::SendFailed {
+                peer,
+                request,
+                error,
+            },
+            Self::Read(peer, request, through) => Event::ReadFailed {
+                peer,
+                request,
+                through,
+                error,
+            },
+        }
+    }
+}
+
 impl Command {
+    pub fn failure_scope(&self) -> FailureScope {
+        match *self {
+            Self::Dialogs { archived } => FailureScope::Dialogs(archived),
+            Self::Send { peer, request, .. } => FailureScope::Send(peer, request),
+            Self::Read {
+                peer,
+                request,
+                through,
+            } => FailureScope::Read(peer, request, through),
+            _ => FailureScope::General,
+        }
+    }
+
     fn validate(&self) -> Result<(), Failure> {
         let valid = match self {
             Self::RequestCode(phone) => {
