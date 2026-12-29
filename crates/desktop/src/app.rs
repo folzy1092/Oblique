@@ -772,6 +772,10 @@ impl App {
             p.dark,
             p.motion,
         );
+        #[cfg(feature = "lab")]
+        if self.startup.lab {
+            oblique_supporters::preview(ui, p.primary);
+        }
         ui.collapsing("Аватары", |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (kind, name) in crate::avatar::LABELS.into_iter().enumerate() {

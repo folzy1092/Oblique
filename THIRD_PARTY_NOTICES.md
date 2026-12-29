@@ -25,6 +25,15 @@ and eight-second rotation of MawGram contributors'
 GPL-3.0-or-later. The Rust implementation caches unit paths, samples arcs
 and Bézier curves, draws a coverage fringe, and pauses on focus loss.
 
+The parser and lab preview in `crates/supporters` implement the compact
+format and UI behaviour documented by MawGram contributors in the separate
+[supporter arrows branch](https://github.com/folzy1092/MawGram/blob/266d21cb19a2b61c7c6d47a53562ecb2e5007723/docs/EXTERNAL_SUPPORTER_BADGES.md)
+at `266d21cb19a2b61c7c6d47a53562ecb2e5007723` (GPL-3.0-or-later).
+Credit to AyuGram and exteraGram contributors for the convention. The Rust
+code and open diagonal arrow are original. No third-party image, list,
+endpoint or issuer key is included. The crate uses the existing egui,
+serde and serde_json dependencies listed below.
+
 # Studio wallpaper notices
 
 ## Adapted source

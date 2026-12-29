@@ -3438,6 +3438,7 @@ dependencies = [
  "oblique-migration",
  "oblique-plugins",
  "oblique-store",
+ "oblique-supporters",
  "oblique-telegram",
  "oblique-update",
  "oblique-wallpaper",
@@ -3517,6 +3518,15 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.27",
  "zeroize",
+]
+
+[[package]]
+name = "oblique-supporters"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "egui",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
