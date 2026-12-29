@@ -2,6 +2,7 @@
 use crate::profile::Drafts;
 use oblique_telegram::{Auth, Command, Dialog, Event, Message, MessageId, PeerId, QrImage, Scope};
 use std::collections::{HashMap, VecDeque};
+use zeroize::Zeroize;
 
 mod deleted;
 #[cfg(test)]
@@ -578,12 +579,15 @@ impl Model {
                     self.details = None;
                     self.guard = Default::default();
                     self.dialogs.clear();
+                    self.filter.zeroize();
+                    self.filter_lower.zeroize();
                     self.filtered.clear();
                     self.indices.clear();
                     self.timelines.clear();
                     self.pending.clear();
                     self.primary = None;
                     self.secondary = None;
+                    self.split_pick = false;
                     self.send_requested.clear();
                     self.reads.clear();
                     self.replies.clear();
@@ -943,6 +947,34 @@ mod tests {
                 .collect(),
             more,
         }
+    }
+
+    #[test]
+    fn disconnect_clears_search_and_selection_but_stages_only_the_safe_draft() {
+        let mut m = setup();
+        let ctx = eframe::egui::Context::default();
+        let peer = PeerId(1);
+        m.filter = "Synthetic Search".to_owned();
+        m.edit_filter();
+        m.split_pick = true;
+        m.drafts.insert(peer.0, "local draft".to_owned());
+        m.update_composer(&ctx, peer, "pin=0000".to_owned());
+        assert!(m.guard.transient(peer));
+        m.ingest(
+            Scope {
+                account: AccountId(5),
+                ..scope()
+            },
+            Event::Auth(Auth::Offline),
+        );
+        assert!(!m.filter.is_empty() && !m.filter_lower.is_empty() && m.split_pick);
+        m.ingest(scope(), Event::Auth(Auth::Offline));
+        assert!(m.filter.is_empty() && m.filter_lower.is_empty() && !m.split_pick);
+        assert!(m.composer(peer).is_empty() && !m.guard.transient(peer));
+        m.ingest(scope(), Event::Auth(Auth::Authorized));
+        m.ingest(scope(), page(false, 1..=3, false));
+        assert_eq!(m.filtered.len(), 3);
+        assert_eq!(m.composer(peer), "local draft");
     }
 
     #[test]

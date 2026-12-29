@@ -46,6 +46,11 @@ fn clear_undo(response: egui::Response) {
 }
 fn forget_inputs(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove_by_type::<egui::text_edit::TextEditState>());
+    // Labels and context menus have separate viewport state from TextEdit.
+    ctx.plugin::<egui::text_selection::LabelSelectionState>()
+        .lock()
+        .clear_selection();
+    egui::Popup::close_all(ctx);
     ctx.memory_mut(|memory| {
         if let Some(id) = memory.focused() {
             memory.surrender_focus(id);
@@ -2177,6 +2182,47 @@ mod tests {
         lab.draw(key(Key::PageDown, Modifiers::COMMAND));
         assert_eq!(lab.app.page, Page::Unlock);
         assert_eq!(lab.app.model.primary, Some(tg::PeerId(1)));
+    }
+
+    #[test]
+    fn session_boundary_clears_label_selection_and_open_context_menus() {
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut rect = Rect::NOTHING;
+            ctx.run_ui(
+                RawInput {
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    rect = ui
+                        .add(egui::Label::new("Synthetic search result").selectable(true))
+                        .rect;
+                },
+            )
+            .drop_without_applying_deltas();
+            rect
+        };
+        let rect = frame(vec![]);
+        let start = rect.left_center() + vec2(4., 0.);
+        let end = rect.right_center() - vec2(4., 0.);
+        let button = |pos, pressed| Event::PointerButton {
+            button: PointerButton::Primary,
+            pos,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![Event::PointerMoved(start), button(start, true)]);
+        frame(vec![Event::PointerMoved(end)]);
+        frame(vec![button(end, false)]);
+        let selection = ctx.plugin::<egui::text_selection::LabelSelectionState>();
+        assert!(selection.lock().has_selection());
+        egui::Popup::open_id(&ctx, egui::Id::unique("previous-account-menu"));
+        assert!(egui::Popup::is_any_open(&ctx));
+        forget_inputs(&ctx);
+        assert!(!selection.lock().has_selection());
+        assert!(!egui::Popup::is_any_open(&ctx));
     }
 
     #[test]
