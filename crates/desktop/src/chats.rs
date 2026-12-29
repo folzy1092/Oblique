@@ -966,7 +966,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
         m.request_read(peer, id, retry);
     }
     if let Some(file) = save {
-        crate::attachment::choose(m, file);
+        crate::attachment::choose(ui.ctx(), m, file);
     }
 }
 

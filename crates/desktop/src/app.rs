@@ -193,6 +193,7 @@ impl App {
             self.model.qr = None;
         }
         if page != Page::Chats {
+            crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
         }
         if page != Page::Settings {
@@ -1577,6 +1578,7 @@ impl eframe::App for App {
                         });
                 });
         }
+        crate::attachment::revoke_if_stale(&mut self.model);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);

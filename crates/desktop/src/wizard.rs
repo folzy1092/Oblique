@@ -1,4 +1,5 @@
 //! Local-only import. The wizard does not have a transport or vault handle.
+use crate::picker::Picker;
 use crate::profile::Settings;
 use crate::theme::{Mode, Palette, Theme};
 use eframe::egui::{self, RichText};
@@ -10,6 +11,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
+    task::Poll,
     thread,
 };
 
@@ -79,8 +81,14 @@ enum Step {
     Finished(Option<Profile>, Option<mig::Preferences>),
     Saved,
 }
+enum Selection {
+    Folder(PathBuf),
+    Preset(PathBuf),
+    Export(PathBuf),
+}
 #[derive(Default)]
 pub struct Wizard {
+    picker: Option<Picker<Selection>>,
     plan: Option<Plan>,
     pub current: Option<Profile>,
     selected: Option<[u8; 32]>,
@@ -186,6 +194,7 @@ impl Wizard {
         if self.busy() {
             return false;
         }
+        self.picker = None;
         self.plan = None;
         self.confirm_undo = false;
         self.confirmed_closed = false;
@@ -193,8 +202,36 @@ impl Wizard {
         true
     }
 
+    // Picking does not start a worker. Leaving or locking discards the
+    // pending choice, whereas a worker must finish before we leave.
     pub fn busy(&self) -> bool {
         self.rx.is_some()
+    }
+
+    fn selected_file(&mut self, ctx: &egui::Context, selection: Selection) {
+        match selection {
+            Selection::Export(path) => {
+                let Some(profile) = self.current.clone() else {
+                    return;
+                };
+                self.run(ctx, move |cancel| {
+                    mig::export_settings_if(&profile, &path, || !cancel.load(Ordering::Acquire))?;
+                    Ok(Step::Saved)
+                });
+            }
+            Selection::Folder(path) => self.preview(ctx, move |cancel| {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(mig::Error::Cancelled);
+                }
+                mig::preview_mawgram(&path, MawGramVersion::V0_7_0).map(Some)
+            }),
+            Selection::Preset(path) => self.preview(ctx, move |cancel| {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(mig::Error::Cancelled);
+                }
+                mig::preview_preset(&path).map(Some)
+            }),
+        }
     }
     fn run(
         &mut self,
@@ -428,6 +465,15 @@ impl Wizard {
         if let Some(info) = &self.status {
             ui.label(RichText::new(info).color(p.primary));
         }
+        if let Some(picker) = &mut self.picker {
+            if let Poll::Ready(selection) = picker.show(ui) {
+                self.picker = None;
+                if !lab && let Some(choice) = selection {
+                    self.selected_file(&ctx, choice);
+                }
+            }
+            return None;
+        }
         if self.busy() {
             ui.spinner();
             if self.cancel.load(Ordering::Acquire) {
@@ -628,20 +674,16 @@ impl Wizard {
             }
             if !lab && p.action(ui, "Экспортировать настройки", false).clicked()
             {
-                let profile = profile.clone();
-                self.run(&ctx, move |cancel| {
-                    let Some(path) = rfd::FileDialog::new()
+                self.confirmed_closed = false;
+                self.picker = Some(Picker::new(&ctx, async {
+                    let file = rfd::AsyncFileDialog::new()
+                        .add_filter("Oblique", &["obliquepreset"])
                         .set_file_name("Oblique.obliquepreset")
                         .save_file()
-                    else {
-                        return Ok(Step::Source);
-                    };
-                    if cancel.load(Ordering::Acquire) {
-                        return Err(mig::Error::Cancelled);
-                    }
-                    mig::export_settings_if(&profile, &path, || !cancel.load(Ordering::Acquire))?;
-                    Ok(Step::Saved)
-                });
+                        .await?;
+                    Some(Selection::Export(file.path().to_owned()))
+                }));
+                return None;
             }
         }
         ui.add_space(6.);
@@ -670,33 +712,25 @@ impl Wizard {
             ui.add_enabled_ui(self.confirmed_closed, |ui| {
                 if p.action(ui, "Выбрать папку tdata", true).clicked() {
                     self.confirmed_closed = false;
-                    self.preview(&ctx, move |cancel| {
-                        let Some(path) = rfd::FileDialog::new()
+                    self.picker = Some(Picker::new(&ctx, async {
+                        let folder = rfd::AsyncFileDialog::new()
                             .set_title("MawGram 0.7.0 • tdata")
                             .pick_folder()
-                        else {
-                            return Ok(None);
-                        };
-                        if cancel.load(Ordering::Acquire) {
-                            return Err(mig::Error::Cancelled);
-                        }
-                        mig::preview_mawgram(&path, MawGramVersion::V0_7_0).map(Some)
-                    });
+                            .await?;
+                        Some(Selection::Folder(folder.path().to_owned()))
+                    }));
                 }
             });
             if p.action(ui, "Открыть файл пресета", false).clicked() {
-                self.preview(&ctx, move |cancel| {
-                    let Some(path) = rfd::FileDialog::new()
+                self.confirmed_closed = false;
+                self.picker = Some(Picker::new(&ctx, async {
+                    let file = rfd::AsyncFileDialog::new()
                         .add_filter("MawGram", &["mawpreset", "obliquepreset"])
                         .pick_file()
-                    else {
-                        return Ok(None);
-                    };
-                    if cancel.load(Ordering::Acquire) {
-                        return Err(mig::Error::Cancelled);
-                    }
-                    mig::preview_preset(&path).map(Some)
-                });
+                        .await?;
+                    Some(Selection::Preset(file.path().to_owned()))
+                }));
+                return None;
             }
         }
         if ui.button("Назад").clicked() {
@@ -729,6 +763,9 @@ mod tests {
             .unwrap();
         assert!(!wizard.leave());
         assert!(matches!(wizard.poll(), Some(Action::Changed { .. })));
+        wizard.picker = Some(Picker::new(&Default::default(), std::future::pending()));
+        assert!(wizard.leave());
+        assert!(wizard.picker.is_none());
         wizard.plan = Some(mig::preview_preset(&source).unwrap());
         wizard.confirmed_closed = true;
         wizard.confirm_undo = true;

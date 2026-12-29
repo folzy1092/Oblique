@@ -1,11 +1,12 @@
 //! One native save operation at a time. Losing the model, the selection,
 //! authorization, or the bound row also revokes pending worker consent.
-use crate::model::Model;
+use crate::{model::Model, picker::Picker};
 use eframe::egui::{self, Ui};
 use oblique_telegram::{Auth, Command, Document, Scope};
 use std::{
     path::PathBuf,
     sync::{Arc, Weak, mpsc},
+    task::Poll,
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -14,17 +15,19 @@ type ResultCode = Result<(), oblique_migration::Error>;
 pub struct Save {
     scope: Scope,
     document: Document,
-    path: PathBuf,
     ticket: Arc<()>,
-    result: Option<mpsc::Receiver<ResultCode>>,
-    started: Instant,
+    stage: Stage,
+}
+enum Stage {
+    Choosing(Picker<PathBuf>),
+    Downloading { path: PathBuf, started: Instant },
+    Saving(mpsc::Receiver<ResultCode>),
 }
 impl Save {
     fn current(&self, m: &Model) -> bool {
         let (peer, id) = self.document.message();
-        m.auth == Auth::Authorized
-            && m.scope == self.scope
-            && (m.primary == Some(peer) || m.secondary == Some(peer))
+        m.scope == self.scope
+            && crate::chats::may_copy(m, peer)
             && m.timelines.get(&peer).is_some_and(|t| {
                 t.rows
                     .binary_search_by_key(&id.0, |row| row.id.0)
@@ -36,49 +39,51 @@ impl Save {
     }
 }
 
-pub fn choose(m: &mut Model, document: Document) {
+pub fn choose(ctx: &egui::Context, m: &mut Model, document: Document) {
     if m.save_document.is_some() || m.auth != Auth::Authorized {
         return;
     }
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Сохранить текстовый файл под новым именем")
-        .add_filter("Текст UTF-8", &["txt"])
-        .set_file_name("document.txt")
-        .save_file()
-    else {
-        return;
-    };
     let save = Save {
         scope: m.scope,
         document,
-        path,
         ticket: Arc::new(()),
-        result: None,
-        started: Instant::now(),
+        stage: Stage::Choosing(Picker::new(ctx, async {
+            let file = rfd::AsyncFileDialog::new()
+                .set_title("Сохранить текстовый файл под новым именем")
+                .add_filter("Текст UTF-8", &["txt"])
+                .set_file_name("document.txt")
+                .save_file()
+                .await?;
+            Some(file.path().to_owned())
+        })),
     };
-    if !save.current(m) {
-        return;
+    if save.current(m) {
+        m.save_document = Some(save);
     }
-    m.commands.push(Command::Download {
-        document: save.document.clone(),
-        ticket: Arc::downgrade(&save.ticket),
-    });
-    m.save_document = Some(save);
+}
+
+pub fn cancel_picker(m: &mut Model) {
+    if matches!(
+        m.save_document.as_ref().map(|s| &s.stage),
+        Some(Stage::Choosing(_))
+    ) {
+        m.save_document = None;
+    }
 }
 
 pub fn received(m: &mut Model, doc: Document, ticket: Weak<()>, bytes: Zeroizing<Vec<u8>>) {
     let Some(save) = &m.save_document else { return };
-    if doc != save.document
-        || !ticket.ptr_eq(&Arc::downgrade(&save.ticket))
-        || save.result.is_some()
-    {
+    let Stage::Downloading { path, started } = &save.stage else {
+        return;
+    };
+    if doc != save.document || !ticket.ptr_eq(&Arc::downgrade(&save.ticket)) {
         return;
     }
-    if !save.current(m) || save.started.elapsed() > Duration::from_secs(45) {
+    if !save.current(m) || started.elapsed() > Duration::from_secs(45) {
         m.save_document = None;
         return;
     }
-    let path = save.path.clone();
+    let path = path.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     let job = std::thread::Builder::new()
         .name("oblique-text-save".into())
@@ -91,21 +96,47 @@ pub fn received(m: &mut Model, doc: Document, ticket: Weak<()>, bytes: Zeroizing
     if job.is_err() {
         m.fail("Не удалось начать сохранение файла.");
     } else if let Some(save) = &mut m.save_document {
-        save.result = Some(rx);
+        save.stage = Stage::Saving(rx);
     }
 }
 
 pub fn revoke_if_stale(m: &mut Model) {
     if m.save_document.as_ref().is_some_and(|s| !s.current(m)) {
         m.save_document = None;
+        // Selection can change later in the same frame as the picker reply.
+        m.commands
+            .retain(|cmd| !matches!(cmd, Command::Download { .. }));
     }
 }
 
 pub fn status(ui: &mut Ui, m: &mut Model) {
     revoke_if_stale(m);
-    let Some(save) = &m.save_document else { return };
-    let saving = save.result.is_some();
-    if let Some(rx) = &save.result {
+    let Some(save) = &mut m.save_document else {
+        return;
+    };
+    if let Stage::Choosing(picker) = &mut save.stage {
+        let choice = egui::Panel::top("text-file-picker")
+            .show(ui, |ui| picker.show(ui))
+            .inner;
+        if let Poll::Ready(path) = choice {
+            let Some(path) = path else {
+                m.save_document = None;
+                return;
+            };
+            // The ticket, revision, current chat and scope were checked above.
+            save.stage = Stage::Downloading {
+                path,
+                started: Instant::now(),
+            };
+            m.commands.push(Command::Download {
+                document: save.document.clone(),
+                ticket: Arc::downgrade(&save.ticket),
+            });
+        }
+        return;
+    }
+    let saving = matches!(save.stage, Stage::Saving(_));
+    if let Stage::Saving(rx) = &save.stage {
         let result = match rx.try_recv() {
             Ok(value) => Some(value),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -130,7 +161,9 @@ pub fn status(ui: &mut Ui, m: &mut Model) {
             ui.ctx().request_repaint();
             return;
         }
-    } else if save.started.elapsed() > Duration::from_secs(45) {
+    } else if let Stage::Downloading { started, .. } = &save.stage
+        && started.elapsed() > Duration::from_secs(45)
+    {
         m.fail("Загрузка файла заняла слишком много времени.");
         return;
     }

@@ -16,6 +16,7 @@ mod metrics;
 mod model;
 mod navigation;
 mod paste_guard;
+mod picker;
 mod plugins;
 mod profile;
 mod setup;
