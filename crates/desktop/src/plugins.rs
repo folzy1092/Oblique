@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Declaration review is user initiated. Only the I/O worker opens files.
+use crate::picker::Picker;
 use eframe::egui::Ui;
 use oblique_plugins::{self as api, Consent, Error, Metadata, Review};
 use oblique_store::Store;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc, task::Poll};
 
 #[derive(Default)]
 pub enum Pane {
     #[default]
     Idle,
+    Picking(Picker<PathBuf>),
     Review(Box<Review>),
     Entries(Vec<Metadata>),
     Confirm(Box<Metadata>),
@@ -18,7 +20,7 @@ pub enum Pane {
 }
 
 pub enum Action {
-    Choose,
+    Preview(PathBuf),
     Refresh,
     Keep(Box<Review>),
     Remove(Box<Metadata>),
@@ -32,16 +34,7 @@ impl Action {
     fn execute(self, store: &Store) -> Result<Pane, Error> {
         let quarantine = store.plugin_quarantine();
         match self {
-            Action::Choose => {
-                let Some(path) = rfd::FileDialog::new()
-                    .set_title("Выберите файл плагина или metainfo.json")
-                    .add_filter("Плагин или описание", &["plugin", "py", "json"])
-                    .pick_file()
-                else {
-                    return Ok(Pane::Idle);
-                };
-                Ok(Pane::Review(Box::new(api::preview(&path)?)))
-            }
+            Action::Preview(path) => Ok(Pane::Review(Box::new(api::preview(&path)?))),
             Action::Refresh => api::list(quarantine).map(Pane::Entries),
             Action::Keep(review) => {
                 review.quarantine(quarantine, Consent::KeepDisabled)?;
@@ -109,6 +102,13 @@ impl Pane {
     pub fn ui(&mut self, ui: &mut Ui) -> Option<Action> {
         ui.label("Карантин общий для аккаунтов этого локального профиля. Запуск плагинов отключён. Код, зависимости и разрешения не активируются.");
         match self {
+            Self::Picking(picker) => {
+                if let Poll::Ready(path) = picker.show(ui) {
+                    *self = Self::Idle;
+                    return path.map(Action::Preview);
+                }
+                return None;
+            }
             Self::Review(review) => {
                 ui.strong("Непроверенные сведения из файла");
                 describe(ui, review.metadata());
@@ -161,7 +161,15 @@ impl Pane {
             Self::Idle => {}
         }
         if ui.button("Выбрать один файл…").clicked() {
-            return Some(Action::Choose);
+            *self = Self::Picking(Picker::new(ui.ctx(), async {
+                let file = rfd::AsyncFileDialog::new()
+                    .set_title("Выберите файл плагина или metainfo.json")
+                    .add_filter("Плагин или описание", &["plugin", "py", "json"])
+                    .pick_file()
+                    .await?;
+                Some(file.path().to_owned())
+            }));
+            return None;
         }
         ui.button("Показать копии")
             .clicked()
@@ -182,12 +190,16 @@ mod tests {
         let root = crate::lab_dir(&temp).unwrap();
         let key = b"only fabricated test data";
         let store = Arc::new(Store::create(&root.join("data"), key, b"{}").unwrap());
-        let review = api::preview(&root.join("synthetic.plugin")).unwrap();
+        let Pane::Review(review) =
+            Action::Preview(root.join("synthetic.plugin")).perform(store.clone())
+        else {
+            panic!()
+        };
         assert!(
             matches!(Action::Refresh.perform(store.clone()), Pane::Entries(rows) if rows.is_empty())
         );
         assert!(matches!(
-            Action::Keep(Box::new(review)).perform(store.clone()),
+            Action::Keep(review).perform(store.clone()),
             Pane::Saved
         ));
         drop(store);

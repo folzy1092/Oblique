@@ -63,7 +63,7 @@ enum Completion {
     Connected(Telegram),
     Disconnected(u64),
     Plugins(Box<crate::plugins::Pane>),
-    Report(bool),
+    Report,
     Locked,
 }
 
@@ -75,6 +75,8 @@ pub struct App {
     setup: Option<crate::setup::Setup>,
     plugins: crate::plugins::Pane,
     diagnostics: crate::metrics::Diagnostics,
+    report_picker:
+        Option<crate::picker::Picker<(oblique_migration::FrameReport, std::path::PathBuf)>>,
     updates: crate::updates::Updates,
     wallpaper: oblique_wallpaper::Wallpaper,
     local: Option<Local>,
@@ -140,6 +142,7 @@ impl App {
             setup: None,
             plugins: Default::default(),
             diagnostics: Default::default(),
+            report_picker: None,
             updates: Default::default(),
             wallpaper: Default::default(),
             model,
@@ -622,8 +625,8 @@ impl App {
                             self.plugins = *pane;
                         }
                     }
-                    Ok(Completion::Report(true)) => self.diagnostics.saved(),
-                    Ok(Completion::Report(false) | Completion::Locked) => (),
+                    Ok(Completion::Report) => self.diagnostics.saved(),
+                    Ok(Completion::Locked) => (),
                     Err(e) => self.model.fail(e),
                 }
             }
@@ -697,6 +700,15 @@ impl App {
                 }
             }
         }
+        // Auth transitions can redirect to Login or Chats without going
+        // through the normal navigation buttons.
+        if self.page != Page::Settings {
+            self.plugins = Default::default();
+        }
+        if self.page != Page::About {
+            self.report_picker = None;
+        }
+        self.updates.poll(self.page == Page::About);
         if !self.save_error
             && let Some(deadline) = self.save_at
         {
@@ -758,7 +770,20 @@ impl App {
         );
         ui.label("github.com/folzy1092/Oblique");
         ui.label("Лицензия и уведомления включены в исходный код и сборку.");
+        if let Some(picker) = &mut self.report_picker {
+            if let std::task::Poll::Ready(selection) = picker.show(ui) {
+                self.report_picker = None;
+                if let Some((report, path)) = selection {
+                    self.run(ui.ctx(), move || {
+                        report.save_to(&path).map_err(crate::errors::migration)?;
+                        Ok(Completion::Report)
+                    });
+                }
+            }
+            return;
+        }
         if !self.updates.busy()
+            && !self.updates.picking()
             && let Some(report) = ui
                 .collapsing("Диагностика интерфейса", |ui| {
                     self.diagnostics.ui(ui, self.startup.lab)
@@ -766,18 +791,15 @@ impl App {
                 .body_returned
                 .flatten()
         {
-            self.run(ui.ctx(), move || {
-                let Some(path) = rfd::FileDialog::new()
+            self.report_picker = Some(crate::picker::Picker::new(ui.ctx(), async move {
+                let file = rfd::AsyncFileDialog::new()
                     .set_title("Сохранить локальный отчёт")
                     .add_filter("Измерения Oblique", &["obliquediag"])
                     .set_file_name("ui.obliquediag")
                     .save_file()
-                else {
-                    return Ok(Completion::Report(false));
-                };
-                report.save_to(&path).map_err(crate::errors::migration)?;
-                Ok(Completion::Report(true))
-            });
+                    .await?;
+                Some((report, file.path().to_owned()))
+            }));
             return;
         }
         if !self.startup.lab {

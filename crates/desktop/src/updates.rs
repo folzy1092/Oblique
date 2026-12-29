@@ -1,10 +1,13 @@
 //! The update pane never contacts a feed. Official pins are compiled into
-//! the verifier only after owner provisioning. File selection runs off the UI.
+//! the verifier only after owner provisioning. Native sheets are polled on
+//! the window thread. Only a worker can inspect, verify or stage files.
+use crate::picker::Picker;
 use eframe::egui::Ui;
 use oblique_update::{Error, VerifiedUpdate, Verifier};
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver},
+    task::Poll,
 };
 
 #[derive(Default)]
@@ -16,46 +19,65 @@ pub struct Updates {
 enum Status {
     #[default]
     Idle,
+    Choose,
+    Choosing(Picker<[PathBuf; 3]>),
     Verified(Box<VerifiedUpdate>),
     Staged(String),
     Confirm(String),
     Failed(String),
 }
 
-fn verify(verifier: Verifier, dir: PathBuf) -> Result<Status, String> {
+fn check_staged(verifier: Verifier, dir: PathBuf) -> Result<Status, String> {
     oblique_store::private_directory(&dir).map_err(|e| e.to_string())?;
     if let Some(version) = verifier.staged_version(&dir).map_err(|e| e.to_string())? {
         return Ok(Status::Staged(version));
     }
-    let Some(metadata) = rfd::FileDialog::new()
+    Ok(Status::Choose)
+}
+
+async fn files() -> Option<[PathBuf; 3]> {
+    let metadata = rfd::AsyncFileDialog::new()
         .set_title("Метаданные обновления Oblique")
         .add_filter("JSON", &["json"])
         .pick_file()
-    else {
-        return Ok(Status::Idle);
-    };
-    let Some(signature) = rfd::FileDialog::new()
+        .await?;
+    let signature = rfd::AsyncFileDialog::new()
         .set_title("Подпись метаданных Oblique")
         .pick_file()
-    else {
-        return Ok(Status::Idle);
-    };
-    let Some(package) = rfd::FileDialog::new()
+        .await?;
+    let package = rfd::AsyncFileDialog::new()
         .set_title("Установщик Oblique")
         .add_filter("Oblique", &["msi", "dmg"])
         .pick_file()
-    else {
-        return Ok(Status::Idle);
-    };
-    verifier
-        .verify(&metadata, &signature, &package, &dir)
-        .map(|v| Status::Verified(Box::new(v)))
-        .map_err(|e| e.to_string())
+        .await?;
+    Some([metadata, signature, package].map(|file| file.path().to_owned()))
 }
 impl Updates {
     pub fn busy(&self) -> bool {
         self.job.is_some()
     }
+    pub fn picking(&self) -> bool {
+        matches!(self.status, Status::Choose | Status::Choosing(_))
+    }
+
+    // Authorization events can leave About without visiting its UI again.
+    // Drain terminal replies even there so a finished job cannot block lock.
+    pub fn poll(&mut self, active: bool) {
+        if let Some(rx) = &self.job {
+            self.status = match rx.try_recv() {
+                Ok(v) => v.unwrap_or_else(Status::Failed),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Status::Failed("Проверка прервана.".into())
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+            };
+            self.job = None;
+        }
+        if !active && !matches!(self.status, Status::Staged(_)) {
+            self.status = Status::Idle;
+        }
+    }
+
     fn run(&mut self, ui: &Ui, work: impl FnOnce() -> Result<Status, String> + Send + 'static) {
         let ctx = ui.ctx().clone();
         let (tx, rx) = mpsc::sync_channel(1);
@@ -79,31 +101,38 @@ impl Updates {
                 return;
             }
         };
-        if let Some(rx) = &self.job {
-            self.status = match rx.try_recv() {
-                Ok(v) => v.unwrap_or_else(Status::Failed),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Status::Failed("Проверка прервана.".into())
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ui.spinner();
-                    ui.label("Проверка локальных файлов…");
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(250));
-                    return;
-                }
-            };
-            self.job = None;
+        if self.busy() {
+            ui.spinner();
+            ui.label("Проверка локальных файлов…");
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+            return;
         }
         ui.label("Обновление можно проверить и сохранить локально. Установка не запускается.");
-        match &self.status {
+        match &mut self.status {
+            Status::Choose => {
+                self.status = Status::Choosing(Picker::new(ui.ctx(), files()));
+            }
+            Status::Choosing(picker) => {
+                if let Poll::Ready(selected) = picker.show(ui) {
+                    self.status = Status::Idle;
+                    if let Some([metadata, signature, package]) = selected {
+                        self.run(ui, move || {
+                            verifier
+                                .verify(&metadata, &signature, &package, &dir)
+                                .map(|v| Status::Verified(Box::new(v)))
+                                .map_err(|e| e.to_string())
+                        });
+                    }
+                }
+            }
             Status::Idle | Status::Failed(_) => {
                 if let Status::Failed(text) = &self.status {
                     ui.colored_label(ui.visuals().error_fg_color, text);
                 }
                 if ui.button("Проверить локальное обновление…").clicked()
                 {
-                    self.run(ui, move || verify(verifier, dir));
+                    self.run(ui, move || check_staged(verifier, dir));
                 }
             }
             Status::Verified(info) => {
@@ -153,6 +182,21 @@ impl Updates {
 mod tests {
     use super::*;
     use eframe::egui;
+    #[test]
+    fn leaving_about_drains_finished_checks_and_discards_file_choices() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut pane = Updates {
+            job: Some(rx),
+            ..Default::default()
+        };
+        tx.send(Ok(Status::Choose)).unwrap();
+        pane.poll(false);
+        assert!(!pane.busy() && !pane.picking());
+        pane.status = Status::Choosing(Picker::new(&Default::default(), std::future::pending()));
+        pane.poll(false);
+        assert!(!pane.picking());
+    }
+
     #[test]
     fn unpinned_about_page_never_creates_a_directory_or_opens_files() {
         let ctx = egui::Context::default();
