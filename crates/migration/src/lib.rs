@@ -31,7 +31,7 @@ pub use diagnostics::FrameReport;
 pub use export::{export_settings_if, export_settings_to};
 #[cfg(feature = "fixtures")]
 pub use fixtures::{FixtureView, preview_fixture, write_fixture};
-pub use journal::{reopen, rollback, rollback_if};
+pub use journal::{reopen, rollback, rollback_if, rollback_when, with_fresh_vault, with_selection};
 pub use settings::{Preferences, Skipped, Style};
 pub use source::{MawGramVersion, preview_mawgram, preview_preset};
 
@@ -283,6 +283,17 @@ impl Plan {
     /// Cancellation is honored until publication of the durable commit marker.
     /// An identical retry returns the same profile without adding history.
     pub fn commit(&self, destination: &Path, cancel: &AtomicBool) -> Result<Profile, Error> {
+        self.commit_when(destination, cancel, || Ok(()))
+    }
+
+    /// Check that the destination's setup state is still the one the user
+    /// saw. The last check runs under the same lock as vault initialization.
+    pub fn commit_when(
+        &self,
+        destination: &Path,
+        cancel: &AtomicBool,
+        check: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<Profile, Error> {
         check_cancel(cancel)?;
         let locked = self.source.verify(&self.snapshot)?;
         self.source.check_destination(destination)?;
@@ -290,6 +301,7 @@ impl Plan {
         let result = journal::commit(destination, &self.profile, &self.selection, cancel, || {
             check_cancel(cancel)?;
             self.source.verify(&self.snapshot)?;
+            check()?;
             check_cancel(cancel)
         });
         drop(locked);

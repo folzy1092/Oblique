@@ -294,10 +294,39 @@ pub fn reopen(destination: &Path) -> Result<Option<Profile>, Error> {
     Ok(journal.latest()?.and_then(|r| r.profile))
 }
 
+/// Keep the selected non-secret snapshot stable until a separate vault has
+/// atomically published its first encrypted record. The closure is local only.
+/// The lock is also needed for an empty selection to serialize first runs.
+pub fn with_selection<T>(
+    destination: &Path,
+    expected: Option<&Profile>,
+    start: impl FnOnce() -> T,
+) -> Result<T, Error> {
+    let journal = Journal::open(destination, Access::Commit)?.ok_or(Error::Io)?;
+    let current = journal.latest()?;
+    if current.as_ref().and_then(|entry| entry.profile.as_ref()) != expected {
+        return Err(Error::ProfileConflict);
+    }
+    let result = start();
+    drop(journal);
+    Ok(result)
+}
+
+/// Serialize an explicit start with defaults against first-run import jobs.
+/// No selection is consumed. Leave even a damaged selection intact and refuse
+/// an unsafe destination or an invalid lock file.
+pub fn with_fresh_vault<T>(destination: &Path, start: impl FnOnce() -> T) -> Result<T, Error> {
+    let dir = paths::private_dir(destination, true)?;
+    let lock = paths::journal_lock(&dir, true, true)?.ok_or(Error::Io)?;
+    let result = start();
+    drop(lock);
+    Ok(result)
+}
+
 /// Append the preceding accepted preferences as a new revision. The last
 /// rollback returns None. Repetition after that is a read-only no-op.
 pub fn rollback(destination: &Path) -> Result<Option<Profile>, Error> {
-    rollback_inner(destination, None, &AtomicBool::new(false))
+    rollback_inner(destination, None, &AtomicBool::new(false), || Ok(()))
 }
 
 /// Undo only the exact profile the user reviewed. The comparison and
@@ -307,14 +336,25 @@ pub fn rollback_if(
     expected: &Profile,
     cancel: &AtomicBool,
 ) -> Result<Option<Profile>, Error> {
+    rollback_when(destination, expected, cancel, || Ok(()))
+}
+
+/// Check the first-run state while the exclusive selection lock is held.
+pub fn rollback_when(
+    destination: &Path,
+    expected: &Profile,
+    cancel: &AtomicBool,
+    check: impl FnOnce() -> Result<(), Error>,
+) -> Result<Option<Profile>, Error> {
     check_cancel(cancel)?;
-    rollback_inner(destination, Some(expected), cancel)
+    rollback_inner(destination, Some(expected), cancel, check)
 }
 
 fn rollback_inner(
     destination: &Path,
     expected: Option<&Profile>,
     cancel: &AtomicBool,
+    check: impl FnOnce() -> Result<(), Error>,
 ) -> Result<Option<Profile>, Error> {
     let journal = Journal::open(destination, Access::Undo)?;
     let current = journal.as_ref().map(Journal::latest).transpose()?.flatten();
@@ -344,7 +384,7 @@ fn rollback_inner(
         undo,
         profile,
     };
-    journal.append(&record, cancel, || Ok(()))?;
+    journal.append(&record, cancel, check)?;
     Ok(record.profile)
 }
 

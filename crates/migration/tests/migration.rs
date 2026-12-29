@@ -794,3 +794,64 @@ fn overlay_chain_retains_explicit_keys_without_adding_legacy_defaults_to_a_new_v
     assert_eq!(back, second);
     assert!(reopen(&dst).unwrap().unwrap().uses_native_defaults());
 }
+
+#[test]
+fn creating_a_vault_holds_the_reviewed_selection_against_undo_or_replacement() {
+    use oblique_migration::{rollback_if, rollback_when, with_selection};
+    let lab = Lab::new();
+    let dest = lab.path("reviewed");
+    let source = lab.preset(json!({"exd_paste_guard":false}));
+    let initial = preview_preset(&source)
+        .unwrap()
+        .review_against(None)
+        .unwrap()
+        .commit(&dest, &GO)
+        .unwrap();
+    let second = preview_preset(&lab.preset(json!({"maw_avatar_shape":3})))
+        .unwrap()
+        .review_against(Some(&initial))
+        .unwrap();
+    with_selection(&dest, Some(&initial), || {
+        assert_eq!(rollback_if(&dest, &initial, &GO), Err(Error::Busy));
+        assert_eq!(second.commit(&dest, &GO), Err(Error::Busy));
+    })
+    .unwrap();
+    assert_eq!(
+        second.commit_when(&dest, &GO, || Err(Error::ProfileConflict)),
+        Err(Error::ProfileConflict)
+    );
+    assert_eq!(
+        rollback_when(&dest, &initial, &GO, || Err(Error::ProfileConflict)),
+        Err(Error::ProfileConflict)
+    );
+    assert_eq!(reopen(&dest).unwrap().as_ref(), Some(&initial));
+    assert_eq!(rollback_if(&dest, &initial, &GO).unwrap(), None);
+    assert_eq!(
+        with_selection(&dest, Some(&initial), || panic!("stale selection accepted")),
+        Err::<(), _>(Error::ProfileConflict)
+    );
+    with_selection(&dest, None, || ()).unwrap();
+}
+
+#[test]
+fn fresh_vault_ignores_corrupt_selection_without_bypassing_the_lock() {
+    use oblique_migration::{with_fresh_vault, with_selection};
+    let lab = Lab::new();
+    let dest = lab.path("damaged");
+    let source = lab.preset(json!({"maw_glass":true}));
+    let initial = preview_preset(&source).unwrap().commit(&dest, &GO).unwrap();
+    let record = dest.join("record-00000001.json");
+    std::fs::write(&record, b"truncated").unwrap();
+    assert_eq!(reopen(&dest), Err(Error::CorruptJournal));
+    assert_eq!(
+        with_selection(&dest, Some(&initial), || ()),
+        Err(Error::CorruptJournal)
+    );
+    with_fresh_vault(&dest, || {
+        assert_eq!(reopen(&dest), Err(Error::Busy));
+        assert_eq!(with_fresh_vault(&dest, || ()), Err(Error::Busy));
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(&record).unwrap(), b"truncated");
+    assert_eq!(reopen(&dest), Err(Error::CorruptJournal));
+}

@@ -189,3 +189,21 @@ explicit convenience choice. This cannot discover or connect MawGram identities.
 The selection stays in memory until the user creates the new vault, with no
 Telegram request. Back discards the selection and returns to the report.
 Undo affects the preferences. It cannot remove or transfer a Telegram login.
+
+### Interrupted first run and rollback
+
+Creation of the encrypted profile holds the import lock for the whole
+operation. If another window has rolled back or replaced the reviewed set,
+creation stops. If it has already created a vault, a stale first-run window
+cannot publish a different selection. Starting fresh deliberately ignores
+the selected settings and leaves the import history intact.
+
+The import journal and encrypted preferences are separate durable records.
+A power loss can interrupt the update between those writes. On unlock the
+login page and wizard warn when their selections disagree. The wizard can
+remove an unpaired import from the report without resetting existing settings.
+Repeat a reviewed import to apply it to the vault. When a previous encrypted
+checkpoint matches an interrupted rollback, choose
+**Завершить прерванный откат** to restore appearance and send warnings.
+This operation never changes account sessions. Check the warning settings
+before connecting. A damaged journal cannot authorize restoration.
