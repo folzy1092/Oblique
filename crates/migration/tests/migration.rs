@@ -688,6 +688,138 @@ fn reviewed_preset_keeps_omitted_settings_and_saved_sets_across_restarts() {
 }
 
 #[test]
+fn saved_preset_is_a_local_sparse_review_with_cancel_retry_and_undo() {
+    let lab = Lab::new();
+    let source = lab
+        .legacy(r##"{"maw_glass":false,"time_with_seconds":false,"maw_accent_color":"#333333"}"##);
+    fs::write(
+        source.join("exd_presets.json"),
+        r##"{
+            "ignored-private-name":{"ai_chat_key":"never-persist"},
+            "one-private-name":{"maw_glass_radius":17},
+            "two-private-name":{"maw_accent_color":"#1177bb","exd_paste_guard":false,
+                "maw_avatar_shape":2,"ws_proxy_secret":"never-persist"}
+        }"##,
+    )
+    .unwrap();
+    let dst = lab.path("oblique");
+    let initial = preview_mawgram(&source, MawGramVersion::V0_7_0)
+        .unwrap()
+        .review_against(None)
+        .unwrap()
+        .commit(&dst, &GO)
+        .unwrap();
+    assert_eq!(initial.summary().presets, 2);
+    assert_eq!(initial.summary().skipped, 2);
+    assert_eq!(initial.summary().loaded_preset(), None);
+    let original = files(&dst);
+    let original_source = files(&source);
+    let moved = lab.path("offline-source");
+    fs::rename(&source, &moved).unwrap();
+    assert_eq!(
+        initial.preview_saved_preset(2, false).unwrap_err(),
+        Error::NoSettings
+    );
+    let plan = initial.preview_saved_preset(1, false).unwrap();
+    assert_eq!(plan.summary().loaded_preset(), Some(1));
+    assert_eq!((plan.summary().accepted, plan.summary().retained), (3, 6));
+    assert_eq!((plan.summary().skipped, plan.summary().adjusted), (0, 0));
+    assert_eq!(
+        plan.summary().source_bytes as usize,
+        serde_json::to_vec(&initial.presets()[1]).unwrap().len()
+    );
+    assert!(plan.sparse_overrides() == Some(&initial.presets()[1]));
+    assert_eq!(plan.profile().style(), Style::Md3e);
+    assert!(!plan.profile().uses_native_defaults());
+    assert_eq!(plan.profile().accent(), [17, 119, 187]);
+    assert_eq!(plan.profile().bool("time_with_seconds"), Some(false));
+    assert_eq!(plan.profile().bool("exd_paste_guard"), Some(false));
+    assert!(plan.profile().presets() == initial.presets());
+    assert_eq!(
+        plan.commit(&dst, &AtomicBool::new(true)),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(
+        plan.commit_when(&dst, &GO, || Err(Error::ProfileConflict)),
+        Err(Error::ProfileConflict)
+    );
+    assert_eq!(files(&dst), original);
+    let applied = plan.commit(&dst, &GO).unwrap();
+    let committed = files(&dst);
+    assert_eq!(reopen(&dst).unwrap(), Some(applied.clone()));
+    assert_eq!(plan.commit(&dst, &GO).unwrap(), applied);
+    assert_eq!(
+        applied
+            .preview_saved_preset(1, false)
+            .unwrap()
+            .commit(&dst, &GO)
+            .unwrap(),
+        applied
+    );
+    assert_eq!(files(&dst), committed);
+    let exported = String::from_utf8(applied.export_settings().unwrap()).unwrap();
+    assert!(!exported.contains("loaded") && !exported.contains("maw_glass_radius"));
+    for marker in [
+        "private-name",
+        "never-persist",
+        "ws_proxy_secret",
+        "ai_chat_key",
+    ] {
+        assert!(!format!("{plan:?}{applied:?}{exported}").contains(marker));
+        assert!(
+            committed
+                .iter()
+                .all(|(_, data)| !String::from_utf8_lossy(data).contains(marker))
+        );
+    }
+    let reapplied = applied
+        .preview_saved_preset(1, true)
+        .unwrap()
+        .commit(&dst, &GO)
+        .unwrap();
+    assert_ne!(
+        reapplied.selection_digest().unwrap(),
+        applied.selection_digest().unwrap()
+    );
+    assert_eq!(rollback(&dst).unwrap(), Some(applied));
+    assert_eq!(rollback(&dst).unwrap(), Some(initial));
+    assert_eq!(files(&moved), original_source);
+    assert!(!source.exists());
+}
+
+#[test]
+fn saved_only_selection_keeps_native_defaults_and_rejects_a_replaced_collection() {
+    let lab = Lab::new();
+    let source = lab.legacy("{}");
+    let collection = source.join("exd_presets.json");
+    fs::write(&collection, r#"{"a":{"exd_paste_guard":false}}"#).unwrap();
+    let dst = lab.path("oblique");
+    let initial = preview_mawgram(&source, MawGramVersion::V0_7_0)
+        .unwrap()
+        .commit(&dst, &GO)
+        .unwrap();
+    let plan = initial.preview_saved_preset(0, false).unwrap();
+    assert!(plan.profile().uses_native_defaults());
+    assert_eq!(
+        initial
+            .preview_saved_preset(0, false)
+            .unwrap()
+            .review_against(None)
+            .unwrap_err(),
+        Error::ProfileConflict
+    );
+    fs::write(&collection, r#"{"b":{"exd_paste_guard":true}}"#).unwrap();
+    let changed = preview_mawgram(&source, MawGramVersion::V0_7_0)
+        .unwrap()
+        .commit(&dst, &GO)
+        .unwrap();
+    let original = files(&dst);
+    assert_eq!(plan.commit(&dst, &GO), Err(Error::ProfileConflict));
+    assert_eq!(files(&dst), original);
+    assert_eq!(reopen(&dst).unwrap(), Some(changed));
+}
+
+#[test]
 fn reviewed_destination_rejects_stale_import_or_rollback_and_honors_cancel() {
     use oblique_migration::rollback_if;
     let lab = Lab::new();

@@ -120,10 +120,9 @@ impl Plan {
         profile.validate()?;
         Ok(Self {
             profile,
-            source: self.source.clone(),
+            input: self.input.clone(),
             sparse: self.sparse.clone(),
             selection: self.selection.clone(),
-            snapshot: self.snapshot.clone(),
         })
     }
 }

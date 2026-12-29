@@ -946,22 +946,20 @@ impl App {
             )
             .changed();
         ui.weak("Проверка проходит на этом устройстве. Возможные секреты не сохраняются в черновиках даже при отключённых предупреждениях.");
-        if let Some(import) = &self.wizard.current
-            && !import.presets().is_empty()
+        if !self.startup.lab
+            && self
+                .wizard
+                .current
+                .as_ref()
+                .is_some_and(|p| !p.presets().is_empty())
         {
-            ui.collapsing("Наборы MawGram", |ui| {
-                for (index, set) in import.presets().iter().enumerate() {
-                    let theme = wizard::from_preferences(set);
-                    let mut title = format!("Набор {} · {}", index + 1, theme.mode.name());
-                    if self.settings.paste_guard && set.bool("exd_paste_guard") == Some(false) {
-                        title.push_str(" · отключит предупреждения о секретах");
-                    }
-                    if ui.button(title).clicked() {
-                        self.settings.overlay(set);
-                        dirty = true;
-                    }
+            if self.client.is_none() {
+                if p.action(ui, "Наборы MawGram", false).clicked() {
+                    self.go(Page::Wizard);
                 }
-            });
+            } else {
+                ui.weak("Наборы MawGram доступны в мастере переноса до подключения к Telegram.");
+            }
         }
         if !self.startup.lab {
             ui.separator();
@@ -1685,6 +1683,113 @@ mod tests {
             self.draw(vec![]);
         }
     }
+    #[test]
+    fn saved_preset_preview_cancel_explicit_load_and_undo_restore_native_choices() {
+        use oblique_migration::{MawGramVersion, preview_mawgram, reopen};
+        use std::{fs, sync::atomic::AtomicBool};
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::lab_dir(&temp).unwrap();
+        let root = base.join("profile");
+        oblique_store::private_directory(&root).unwrap();
+        let source = base.join("tdata");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("extera.json"), r#"{"maw_glass":false}"#).unwrap();
+        let bytes = br##"{"a-private":{"maw_glass_radius":7},"b-private":{
+            "maw_accent_color":"#1177BB","exd_paste_guard":false,"ai_chat_key":"discarded"
+        }}"##;
+        fs::write(source.join("exd_presets.json"), bytes).unwrap();
+        let dest = root.join("import");
+        let initial = preview_mawgram(&source, MawGramVersion::V0_7_0)
+            .unwrap()
+            .review_against(None)
+            .unwrap()
+            .commit(&dest, &AtomicBool::new(false))
+            .unwrap();
+        let mut lab = Lab::new(root.clone(), false);
+        lab.app.startup.lab = false;
+        lab.viewport.y = 2200.;
+        let mut settings = lab.app.settings.clone();
+        settings.theme.accent = [1, 2, 3];
+        settings.theme.night = Some(true);
+        settings.theme.shape = 6;
+        settings.slots = vec![1, 7];
+        settings.active = 7;
+        let prior = serde_json::to_vec(&settings).unwrap();
+        let pass = "disposable test material";
+        let (local, settings) = Local::unlock(
+            &root,
+            Zeroizing::new(pass.into()),
+            true,
+            settings,
+            lab.ctx.clone(),
+        )
+        .unwrap();
+        lab.app.local = Some(local);
+        lab.app.pass_exists = true;
+        lab.app.settings = settings;
+        lab.app.go(Page::Settings);
+        lab.click("Наборы MawGram");
+        assert_eq!(lab.app.page, Page::Wizard);
+        lab.click("Посмотреть набор №2");
+        let preview = lab.draw(vec![]);
+        let has = |needle: &str| {
+            preview
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(needle)))
+        };
+        assert!(has("Акцент  #010203 → #1177BB"));
+        assert!(has(
+            "предупреждения перед отправкой паролей и ключей отключатся"
+        ));
+        assert!(!has("private") && !has("discarded") && !has("ai_chat_key"));
+        assert_eq!(serde_json::to_vec(&lab.app.settings).unwrap(), prior);
+        assert_eq!(reopen(&dest).unwrap().as_ref(), Some(&initial));
+        lab.click("Отменить");
+        assert_eq!(serde_json::to_vec(&lab.app.settings).unwrap(), prior);
+        assert_eq!(reopen(&dest).unwrap().as_ref(), Some(&initial));
+        lab.click("Посмотреть набор №2");
+        lab.click("Применить набор");
+        let applied = reopen(&dest).unwrap().unwrap();
+        assert_eq!(applied.summary().loaded_preset(), Some(1));
+        assert!(applied.presets() == initial.presets());
+        assert!(!lab.app.settings.paste_guard);
+        assert_eq!(lab.app.settings.theme.accent, [17, 119, 187]);
+        assert_eq!(lab.app.settings.theme.shape, 6);
+        assert_eq!(lab.app.settings.theme.night, Some(true));
+        assert_eq!(lab.app.settings.active, 7);
+        assert!(!lab.app.wizard.mismatch(&lab.app.settings));
+
+        // A native edit after applying the same saved set needs its own undo.
+        lab.app.settings.paste_guard = true;
+        let edited = serde_json::to_vec(&lab.app.settings).unwrap();
+        lab.click("Посмотреть набор №2");
+        lab.click("Применить набор");
+        assert!(!lab.app.settings.paste_guard);
+        lab.click("Откатить перенос");
+        lab.click("Подтвердить откат");
+        assert_eq!(serde_json::to_vec(&lab.app.settings).unwrap(), edited);
+        assert_eq!(reopen(&dest).unwrap(), Some(applied));
+        lab.click("Откатить перенос");
+        lab.click("Подтвердить откат");
+        assert_eq!(serde_json::to_vec(&lab.app.settings).unwrap(), prior);
+        assert_eq!(reopen(&dest).unwrap(), Some(initial));
+        assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
+        lab.app.local.take().unwrap().finish();
+        let (local, restored) = Local::unlock(
+            &root,
+            Zeroizing::new(pass.into()),
+            false,
+            Settings::default(),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), prior);
+        local.finish();
+        assert_eq!(fs::read(source.join("exd_presets.json")).unwrap(), bytes);
+    }
+
     #[test]
     fn stale_first_run_cannot_create_a_vault_from_rolled_back_settings() {
         use std::sync::atomic::AtomicBool;

@@ -233,6 +233,7 @@ impl Source {
                 retained: 0,
                 adjusted: counts.adjusted,
                 presets: collection.len(),
+                loaded: None,
                 source_bytes: inputs.iter().map(|f| f.data.len() as u64).sum(),
                 required_bytes: 0,
             },
@@ -252,9 +253,8 @@ impl Source {
         profile.validate()?;
         Ok(Plan {
             sparse: profile.native_base.then(|| profile.preferences.clone()),
-            source: self,
+            input: crate::Input::Files(self, snapshot),
             selection: crate::Selection::Unspecified,
-            snapshot,
             profile,
         })
     }

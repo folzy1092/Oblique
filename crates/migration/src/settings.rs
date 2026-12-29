@@ -211,6 +211,25 @@ impl Preferences {
         self.0.len()
     }
 
+    pub(crate) fn canonical_len(&self) -> Result<u64, Error> {
+        serde_json::to_vec(self)
+            .map(|bytes| bytes.len() as u64)
+            .map_err(|_| Error::Malformed)
+    }
+
+    pub(crate) fn contains_patch(&self, patch: &Self) -> bool {
+        patch
+            .0
+            .iter()
+            .all(|(key, value)| self.0.get(key) == Some(value))
+    }
+
+    /// Include explicit overrides equal to a MawGram default. They can still
+    /// change native settings, even when the merged key diff would be empty.
+    pub fn explicit_keys(&self) -> impl Iterator<Item = &'static str> + '_ {
+        Self::supported_keys().filter(|key| self.contains_explicit(key))
+    }
+
     pub fn supported_keys() -> impl ExactSizeIterator<Item = &'static str> {
         RULES.iter().map(|r| r.0)
     }

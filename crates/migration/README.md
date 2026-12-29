@@ -74,6 +74,29 @@ main overrides survive. The report separates incoming and retained settings.
 The journal lock guards the reviewed selection during commit and `rollback_if`.
 A stale selection requires a fresh review. An identical retry adds no history.
 
+### Applying one imported preset
+
+After importing a compatible collection, open the report or choose **Наборы
+MawGram** in Settings before connecting to Telegram. Choose **Посмотреть
+набор №…** to see the effective appearance and send warnings. Expand **Все
+параметры набора** to inspect the explicit values, including overrides equal
+to a MawGram default. **Отменить** discards the preview. Only **Применить
+набор** publishes it. **Откатить перенос** and **Подтвердить откат** return
+to the previous selection, including its appearance and warning choices.
+
+The list contains only numbered, compatible settings sets. The original names,
+excluded values and source location never enter it. As in MawGram 0.7.0
+`exd_settings_sync.cpp::ApplyPreset` and `extera_config.cpp::importJson`,
+only supplied keys override the main set. The existing collection stays
+intact. The saved-set report counts its canonical settings bytes and accepted
+keys. It performs no new file import. The worker checks the exact selection
+under the journal lock, so changing the collection invalidates a preview.
+Reapplying the same set after editing the affected native choices creates a
+separate undo step. Retrying the same transaction creates none. Only the
+merged main set enters a subsequent settings export.
+
+### Publication and rollback
+
 The append-only journal stages one complete verified record and fsyncs it.
 The creating handle stays open while the stage identity and bytes are checked.
 Cleanup skips a replaced entry. Reopen requires the exact compact v1 encoding

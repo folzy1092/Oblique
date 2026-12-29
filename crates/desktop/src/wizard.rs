@@ -1,4 +1,5 @@
 //! Local-only import. The wizard does not have a transport or vault handle.
+use crate::profile::Settings;
 use crate::theme::{Mode, Palette, Theme};
 use eframe::egui::{self, RichText};
 use oblique_migration::{self as mig, MawGramVersion, Plan, Profile, Style, Summary};
@@ -13,6 +14,65 @@ use std::{
 };
 
 type Response = Result<Step, mig::Error>;
+
+fn rgb([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+fn state(enabled: bool) -> &'static str {
+    if enabled { "вкл." } else { "выкл." }
+}
+
+// No account, proxy, or undo history enters a preview or its worker.
+fn appearance(active: &Settings) -> Settings {
+    Settings {
+        theme: active.theme,
+        wallpaper: active.wallpaper,
+        quick: active.quick,
+        paste_guard: active.paste_guard,
+        ..Default::default()
+    }
+}
+
+fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
+    ui.label(format!(
+        "Стиль  {} → {}",
+        active.theme.mode.name(),
+        preview.theme.mode.name()
+    ));
+    ui.label(format!(
+        "Акцент  {} → {}",
+        rgb(active.theme.accent),
+        rgb(preview.theme.accent)
+    ));
+    ui.label(format!(
+        "Форма аватара  {} → {}",
+        active.theme.shape, preview.theme.shape
+    ));
+    ui.label(format!(
+        "Проверка перед отправкой  {} → {}",
+        state(active.paste_guard),
+        state(preview.paste_guard)
+    ));
+}
+
+fn saved_values(ui: &mut egui::Ui, set: &mig::Preferences) {
+    for key in set.explicit_keys() {
+        let value = if let Some(flag) = set.bool(key) {
+            state(flag).to_owned()
+        } else if let Some(n) = set.integer(key) {
+            n.to_string()
+        } else if key == "maw_accent_color" {
+            rgb(set.accent())
+        } else {
+            set.rail_items(key == "maw_rail_bottom_items")
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        ui.monospace(format!("{key}  {value}"));
+    }
+}
+
 enum Step {
     Source,
     Preview(Plan),
@@ -173,6 +233,34 @@ impl Wizard {
         });
     }
 
+    fn preview_saved(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        active: &Settings,
+        unlocked: bool,
+    ) {
+        let Some(profile) = self.current.clone() else {
+            return;
+        };
+        let mut preview = appearance(active);
+        let reapply = unlocked
+            && !self.mismatch(active)
+            && profile.summary().loaded_preset() == Some(index)
+            && profile.presets().get(index).is_some_and(|set| {
+                preview.overlay(set);
+                preview.theme != active.theme
+                    || preview.wallpaper != active.wallpaper
+                    || preview.quick != active.quick
+                    || preview.paste_guard != active.paste_guard
+            });
+        self.run(ctx, move |_| {
+            profile
+                .preview_saved_preset(index, reapply)
+                .map(Step::Preview)
+        });
+    }
+
     pub fn poll(&mut self) -> Option<Action> {
         let response = match self.rx.as_ref()?.try_recv() {
             Ok(result) => result,
@@ -190,6 +278,11 @@ impl Wizard {
                         "Перенос отменён. Настройки MawGram остались на месте."
                     } else if self.confirm_undo {
                         "Восстановлен предыдущий набор настроек Oblique."
+                    } else if profile
+                        .as_ref()
+                        .is_some_and(|p| p.summary().loaded_preset().is_some())
+                    {
+                        "Набор применён. Список наборов сохранён."
                     } else {
                         "Настройки сохранены. Проверьте оформление."
                     }
@@ -223,13 +316,31 @@ impl Wizard {
             .fill(p.panel)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let saved = s.loaded_preset();
+                if let Some(index) = saved {
+                    ui.strong(format!("Сохранённый набор №{}", index + 1));
+                }
                 for (label, value) in [
                     ("Оформление", style.name().to_owned()),
-                    ("Принято из источника", s.accepted.to_string()),
+                    (
+                        if saved.is_some() {
+                            "Параметров в наборе"
+                        } else {
+                            "Принято из источника"
+                        },
+                        s.accepted.to_string(),
+                    ),
                     ("Пропущено", s.skipped.to_string()),
                     ("Скорректировано", s.adjusted.to_string()),
                     ("Наборов в профиле", s.presets.to_string()),
-                    ("Прочитано", format!("{} Б", s.source_bytes)),
+                    (
+                        if saved.is_some() {
+                            "Размер набора"
+                        } else {
+                            "Прочитано"
+                        },
+                        format!("{} Б", s.source_bytes),
+                    ),
                     ("Требуется места", format!("{} Б", s.required_bytes)),
                 ] {
                     ui.horizontal(|ui| {
@@ -271,7 +382,7 @@ impl Wizard {
                 } else if s.skipped > 0 {
                     ui.weak("В этом отчёте есть только общее число пропусков.");
                 }
-                if s.accounts == 0 {
+                if s.accounts == 0 && saved.is_none() {
                     ui.label("Число аккаунтов неизвестно. Файлы авторизации не открывались.");
                 }
                 #[cfg(feature = "lab")]
@@ -296,15 +407,24 @@ impl Wizard {
         first: bool,
     ) -> Option<Action> {
         let ctx = ui.ctx().clone();
-        ui.heading("Перенести из MawGram");
-        ui.label(RichText::new("Только локальные настройки и пресеты версии 0.7.0. Исходные файлы останутся без изменений.").color(p.muted));
-        ui.add_space(4.);
-        ui.label(RichText::new("Для каждого аккаунта потребуется новый вход в Telegram. Старый сеанс останется в MawGram.").color(p.danger));
-        ui.collapsing("Что останется в MawGram", |ui| {
-            ui.label("Аккаунты и их порядок, локальные черновики, медиа и загрузки не копируются. Сохраните исходную папку.");
-            ui.label("Плагины и их разрешения не переносятся. Пароли, ключи и данные кошелька не нужны для этого шага.");
-            ui.label("Блокировка приложения и облачный пароль Telegram действуют отдельно. Для возврата закройте Oblique и откройте MawGram.");
-        });
+        let saved = self
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.summary().loaded_preset().is_some());
+        if saved {
+            ui.heading("Проверка набора MawGram");
+            ui.weak("Набор уже сохранён в Oblique. Исходная папка не нужна. Сеансы Telegram останутся без изменений.");
+        } else {
+            ui.heading("Перенести из MawGram");
+            ui.label(RichText::new("Только локальные настройки и пресеты версии 0.7.0. Исходные файлы останутся без изменений.").color(p.muted));
+            ui.add_space(4.);
+            ui.label(RichText::new("Для каждого аккаунта потребуется новый вход в Telegram. Старый сеанс останется в MawGram.").color(p.danger));
+            ui.collapsing("Что останется в MawGram", |ui| {
+                ui.label("Аккаунты и их порядок, локальные черновики, медиа и загрузки не копируются. Сохраните исходную папку.");
+                ui.label("Плагины и их разрешения не переносятся. Пароли, ключи и данные кошелька не нужны для этого шага.");
+                ui.label("Блокировка приложения и облачный пароль Telegram действуют отдельно. Для возврата закройте Oblique и откройте MawGram.");
+            });
+        }
         if let Some(info) = &self.status {
             ui.label(RichText::new(info).color(p.primary));
         }
@@ -342,13 +462,7 @@ impl Wizard {
             }
         }
         if let Some(plan) = &self.plan {
-            let mut preview = crate::profile::Settings {
-                theme: active.theme,
-                wallpaper: active.wallpaper,
-                quick: active.quick,
-                paste_guard: active.paste_guard,
-                ..Default::default()
-            };
+            let mut preview = appearance(active);
             // Preview never needs an undo checkpoint or a digest of all presets.
             if mismatch || self.current.as_ref() != Some(plan.profile()) {
                 preview.preview_change(Some(plan.profile()), plan.sparse_overrides(), unlocked);
@@ -361,52 +475,51 @@ impl Wizard {
                     "После переноса предупреждения перед отправкой паролей и ключей отключатся.",
                 );
             }
-            let base = mig::Preferences::default();
-            let prior = self
-                .current
-                .as_ref()
-                .map(Profile::preferences)
-                .unwrap_or(&base);
-            ui.collapsing("Сравнить перед переносом", |ui| {
-                let rgb = |c: [u8; 3]| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
-                ui.label(format!(
-                    "Стиль  {} → {}",
-                    active.theme.mode.name(),
-                    preview.theme.mode.name()
-                ));
-                ui.label(format!(
-                    "Акцент  {} → {}",
-                    rgb(active.theme.accent),
-                    rgb(preview.theme.accent)
-                ));
-                ui.label(format!(
-                    "Форма аватара  {} → {}",
-                    active.theme.shape, preview.theme.shape
-                ));
-                let state = |on| if on { "вкл." } else { "выкл." };
-                ui.label(format!(
-                    "Проверка перед отправкой  {} → {}",
-                    state(active.paste_guard),
-                    state(preview.paste_guard)
-                ));
-                if plan.sparse_overrides().is_some() {
-                    ui.label("В основном наборе изменятся только явно заданные параметры.");
+            if saved {
+                ui.label("Изменятся только параметры набора. Остальные настройки и список наборов сохранятся.");
+                compare(ui, active, &preview);
+                if let Some(set) = plan.sparse_overrides() {
+                    ui.collapsing("Все параметры набора", |ui| {
+                        saved_values(ui, set)
+                    });
                 }
-                if self.current.is_none() {
-                    ui.weak("Ниже указаны отличия файла от стандартных значений MawGram 0.7.0.");
-                } else {
-                    ui.weak("Ниже указаны отличия от предыдущего импортированного набора.");
-                }
-                let mut changed = false;
-                for key in prior.differences(plan.profile().preferences()) {
-                    changed = true;
-                    ui.monospace(key);
-                }
-                if !changed {
-                    ui.label("Отличий в основном наборе нет.");
-                }
-            });
-            if p.action(ui, "Перенести настройки", true).clicked() {
+            } else {
+                ui.collapsing("Сравнить перед переносом", |ui| {
+                    compare(ui, active, &preview);
+                    let base = mig::Preferences::default();
+                    let prior = self
+                        .current
+                        .as_ref()
+                        .map(Profile::preferences)
+                        .unwrap_or(&base);
+                    if plan.sparse_overrides().is_some() {
+                        ui.label("В основном наборе изменятся только явно заданные параметры.");
+                    }
+                    if self.current.is_none() {
+                        ui.weak(
+                            "Ниже указаны отличия файла от стандартных значений MawGram 0.7.0.",
+                        );
+                    } else {
+                        ui.weak("Ниже указаны отличия от предыдущего импортированного набора.");
+                    }
+                    let mut changed = false;
+                    for key in prior.differences(plan.profile().preferences()) {
+                        changed = true;
+                        ui.monospace(key);
+                    }
+                    if !changed {
+                        ui.label("Отличий в основном наборе нет.");
+                    }
+                });
+            }
+            let label = if saved {
+                "Применить набор"
+            } else {
+                "Перенести настройки"
+            };
+            if saved && !mismatch && self.current.as_ref() == Some(plan.profile()) {
+                ui.weak("Этот набор уже применён.");
+            } else if p.action(ui, label, true).clicked() {
                 let plan = self.plan.take()?;
                 self.run(&ctx, move |cancel| {
                     let patch = plan.sparse_overrides().cloned();
@@ -415,7 +528,9 @@ impl Wizard {
                     })
                     .map(|v| Step::Finished(Some(v), patch))
                 });
-            } else if p.action(ui, "Отменить", false).clicked() {
+                return None;
+            }
+            if p.action(ui, "Отменить", false).clicked() {
                 self.plan = None;
             }
             return None;
@@ -473,6 +588,37 @@ impl Wizard {
                     self.confirm_undo = false;
                 }
                 return None;
+            }
+            if !lab && !profile.presets().is_empty() {
+                ui.strong("Наборы MawGram");
+                ui.weak("Названия не перенесены. Выберите набор для сравнения.");
+                let mut selected = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("saved-mawgram-presets")
+                    .max_height(152.)
+                    .show(ui, |ui| {
+                        for (index, set) in profile.presets().iter().enumerate() {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .button(format!("Посмотреть набор №{}", index + 1))
+                                    .clicked()
+                                {
+                                    selected = Some(index);
+                                }
+                                if set.contains_explicit("maw_accent_color") {
+                                    ui.monospace(rgb(set.accent()));
+                                }
+                                if active.paste_guard && set.bool("exd_paste_guard") == Some(false)
+                                {
+                                    ui.colored_label(p.danger, "Отключит проверку перед отправкой");
+                                }
+                            });
+                        }
+                    });
+                if let Some(index) = selected {
+                    self.preview_saved(&ctx, index, active, unlocked);
+                    return None;
+                }
             }
             if p.action(ui, "Продолжить", true).clicked() {
                 return Some(Action::Return { proceed: true });

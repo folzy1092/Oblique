@@ -64,9 +64,28 @@ pub struct Summary {
     /// Numeric limits or rail items adjusted to the supported consumer.
     pub adjusted: usize,
     pub presets: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loaded: Option<PresetLoad>,
+    /// File sizes for a new import, canonical patch size for a saved preset.
     pub source_bytes: u64,
     /// Conservative estimate for the next journal entry, including metadata.
     pub required_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PresetLoad {
+    index: usize,
+    // Reapplying a preset after a native edit needs a separate undo checkpoint,
+    // even if the journal's main preferences already contain the same values.
+    generation: u16,
+}
+
+impl Summary {
+    /// Zero-based position in the anonymous collection, never a source name.
+    pub fn loaded_preset(&self) -> Option<usize> {
+        self.loaded.map(|load| load.index)
+    }
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -147,6 +166,48 @@ impl Profile {
         &self.presets
     }
 
+    /// Prepare a sparse overlay from one already imported set. The reviewed
+    /// selection is also the source, so no MawGram files are needed at commit.
+    /// Set `reapply` only when the same load was applied and local edits since
+    /// then would be overwritten. A retry of a missed vault write must use false.
+    pub fn preview_saved_preset(&self, index: usize, reapply: bool) -> Result<Plan, Error> {
+        self.validate()?;
+        if self.summary.auth != AuthStatus::Unsupported {
+            return Err(Error::ProfileConflict);
+        }
+        let patch = self.presets.get(index).ok_or(Error::NoSettings)?;
+        let generation = match self.summary.loaded {
+            Some(load) if load.index == index => load
+                .generation
+                .checked_add(u16::from(reapply))
+                .ok_or(Error::StorageLimit)?,
+            _ => 0,
+        };
+        let mut profile = self.clone();
+        profile.preferences = patch.clone();
+        profile.preferences.retain_missing(&self.preferences);
+        profile.summary = Summary {
+            loaded: Some(PresetLoad { index, generation }),
+            accepted: patch.len(),
+            retained: profile.preferences.len() - patch.len()
+                + self.presets.iter().map(Preferences::len).sum::<usize>(),
+            source_bytes: patch.canonical_len()?,
+            skipped: 0,
+            skipped_by_class: None,
+            adjusted: 0,
+            required_bytes: 0,
+            ..self.summary.clone()
+        };
+        profile.summary.required_bytes = journal::estimate(&profile)?;
+        profile.validate()?;
+        Ok(Plan {
+            input: Input::SavedPreset,
+            sparse: Some(patch.clone()),
+            selection: Selection::Reviewed(Some(Box::new(self.clone()))),
+            profile,
+        })
+    }
+
     /// Export the reviewed main preferences only. No account slots, identity,
     /// diagnostics, presets or paths are present in this interchange format.
     pub fn export_settings(&self) -> Result<Vec<u8>, Error> {
@@ -182,6 +243,18 @@ impl Profile {
             }
             preset.validate()?;
         }
+        if let Some(load) = s.loaded {
+            let patch = self.presets.get(load.index).ok_or(Error::CorruptJournal)?;
+            if s.auth != AuthStatus::Unsupported
+                || s.accepted != patch.len()
+                || s.skipped != 0
+                || s.adjusted != 0
+                || s.source_bytes != patch.canonical_len()?
+                || !self.preferences.contains_patch(patch)
+            {
+                return Err(Error::CorruptJournal);
+            }
+        }
         match s.auth {
             AuthStatus::Unsupported => {
                 if s.accounts != 0 || s.active.is_some() {
@@ -213,12 +286,17 @@ pub(crate) enum Selection {
     Reviewed(Option<Box<Profile>>),
 }
 
+#[derive(Clone)]
+enum Input {
+    Files(source::Source, source::Snapshot),
+    SavedPreset,
+}
+
 /// User-reviewed snapshot. The source path and digest are intentionally private
 /// and never persisted in the journal, exported or exposed through Debug.
 pub struct Plan {
-    source: source::Source,
+    input: Input,
     sparse: Option<Preferences>,
-    snapshot: source::Snapshot,
     selection: Selection,
     profile: Profile,
 }
@@ -232,7 +310,7 @@ impl fmt::Debug for Plan {
 }
 
 impl Plan {
-    /// The keys supplied by the selected file before any journal merge.
+    /// The keys supplied by the selected file or saved set before any merge.
     /// None is a replacement. An empty set preserves all native choices.
     pub fn sparse_overrides(&self) -> Option<&Preferences> {
         self.sparse.as_ref()
@@ -250,6 +328,9 @@ impl Plan {
     /// Oblique export replaces the main set. Neither file replaces the saved
     /// presets. A directory import with only saved sets keeps the main set.
     pub fn review_against(mut self, current: Option<&Profile>) -> Result<Self, Error> {
+        let Input::Files(source, _) = &self.input else {
+            return Err(Error::ProfileConflict);
+        };
         if !matches!(self.selection, Selection::Unspecified) {
             return Err(Error::ProfileConflict);
         }
@@ -259,13 +340,13 @@ impl Plan {
                 return Err(Error::ProfileConflict);
             }
             let profile = &mut self.profile;
-            if self.source.applies_explicit_only() || profile.preferences.len() == 0 {
+            if source.applies_explicit_only() || profile.preferences.len() == 0 {
                 profile.native_base = previous.native_base;
                 let incoming = profile.preferences.len();
                 profile.preferences.retain_missing(&previous.preferences);
                 profile.summary.retained += profile.preferences.len() - incoming;
             }
-            if self.source.is_preset() {
+            if source.is_preset() {
                 profile.presets.clone_from(&previous.presets);
                 profile.summary.presets = profile.presets.len();
                 profile.summary.retained +=
@@ -295,12 +376,22 @@ impl Plan {
         check: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Profile, Error> {
         check_cancel(cancel)?;
-        let locked = self.source.verify(&self.snapshot)?;
-        self.source.check_destination(destination)?;
+        let locked = match &self.input {
+            Input::Files(source, snapshot) => {
+                let locked = source.verify(snapshot)?;
+                source.check_destination(destination)?;
+                locked
+            }
+            // journal::commit compares the exact reviewed source under its
+            // exclusive lock. A replaced collection must never rebind an index.
+            Input::SavedPreset => Vec::new(),
+        };
         check_cancel(cancel)?;
         let result = journal::commit(destination, &self.profile, &self.selection, cancel, || {
             check_cancel(cancel)?;
-            self.source.verify(&self.snapshot)?;
+            if let Input::Files(source, snapshot) = &self.input {
+                source.verify(snapshot)?;
+            }
             check()?;
             check_cancel(cancel)
         });
