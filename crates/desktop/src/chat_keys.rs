@@ -83,14 +83,13 @@ fn binding(key: Key, mods: Modifiers, repeat: bool) -> Option<Action> {
 }
 
 fn take(ctx: &Context, m: &Model) -> Option<Action> {
-    if m.auth != Auth::Authorized
-        || m.change.is_some()
-        || m.guard.pending.is_some()
-        || ctx.memory(|mem| mem.top_modal_layer().is_some())
-        || egui::Popup::is_any_open(ctx)
-    {
+    if m.auth != Auth::Authorized {
         return None;
     }
+    let overlay = m.change.is_some()
+        || m.guard.pending.is_some()
+        || ctx.memory(|mem| mem.top_modal_layer().is_some())
+        || egui::Popup::is_any_open(ctx);
     // The platform may deliver preedit, a key and commit in separate frames.
     // Remember the composing widget only, never its text.
     let ime = Id::unique(("chat-ime", m.scope));
@@ -100,8 +99,19 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
     if owner != focus {
         owner = None;
     }
-    let pressed = ctx.input(|input| {
-        let mut blocked = !input.focused || owner.is_some();
+    // TextEdit interrupts composition when a fresh press moves the caret
+    // inside the focused editor. macOS need not send any subsequent Commit.
+    // Keep this pointer frame blocked even if the event ends composition.
+    let caret_press = owner
+        .and_then(|id| ctx.read_response(id))
+        .is_some_and(|response| response.is_pointer_button_down_on());
+    let submit_chord = |key: Key, mods: Modifiers| {
+        key == Key::Enter
+            && (mods == Modifiers::CTRL.plus(Modifiers::COMMAND)
+                || mods == Modifiers::MAC_CMD.plus(Modifiers::COMMAND))
+    };
+    let pressed = ctx.input_mut(|input| {
+        let mut blocked = overlay || !input.focused || owner.is_some();
         let mut pressed = None;
         for (i, event) in input.events.iter().enumerate() {
             match event {
@@ -112,6 +122,10 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
                         ImeEvent::Preedit { .. } | ImeEvent::Commit(_) => owner = None,
                         _ => (),
                     }
+                }
+                Event::PointerButton { pressed: true, .. } if caret_press => {
+                    owner = None;
+                    blocked = true;
                 }
                 Event::Text(_)
                 | Event::Paste(_)
@@ -132,28 +146,27 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
             }
         }
         if blocked {
+            // egui treats Enter, including modified Enter, as a click on
+            // the focused button. Never turn a rejected chord into a click.
+            if pressed.is_some() {
+                input.events.retain(|event| {
+                    !matches!(event,
+                    Event::Key { key, modifiers, pressed: true, .. }
+                        if submit_chord(*key, *modifiers))
+                });
+            }
             return None;
         }
         let (i, key, mods, repeat) = pressed?;
         // Keep Enter in the editor. Even a command chord is a send request
         // only in the exact composer which received it. Re-check visibility
         // after the resizable list has determined this frame's split geometry.
-        if key == Key::Enter
-            && (mods == Modifiers::CTRL.plus(Modifiers::COMMAND)
-                || mods == Modifiers::MAC_CMD.plus(Modifiers::COMMAND))
-        {
+        if submit_chord(key, mods) {
             let peer = [m.primary, m.secondary]
                 .into_iter()
                 .flatten()
-                .find(|&peer| focus == Some(composer_id(m.scope, peer)))?;
-            return Some((
-                i,
-                if repeat {
-                    None
-                } else {
-                    Some(Action::Submit(peer))
-                },
-            ));
+                .find(|&peer| focus == Some(composer_id(m.scope, peer)));
+            return Some((i, peer.filter(|_| !repeat).map(Action::Submit)));
         }
         Some((i, Some(binding(key, mods, repeat)?)))
     });
@@ -167,7 +180,7 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
     }
     let (i, action) = pressed?;
     let Some(action) = action else {
-        // Suppress the repeated chord instead of inserting a newline.
+        // Consume repeated or unfocused submit chords without activating any widget.
         ctx.input_mut(|input| input.events.remove(i));
         return None;
     };
@@ -577,11 +590,44 @@ mod tests {
     }
 
     #[test]
-    fn never_route_through_an_ime_popup_modal_or_inactive_window() {
+    fn modified_enter_cannot_become_a_click_on_a_focused_button() {
+        for command in [CTRL, CMD] {
+            let ctx = Context::default();
+            let m = model();
+            let mut clicked = false;
+            let mut draw_button = |events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        assert!(take(&ctx, &m).is_none());
+                        let button = ui.button("Отправить");
+                        button.request_focus();
+                        clicked |= button.clicked();
+                    },
+                )
+                .drop_without_applying_deltas();
+                clicked
+            };
+            assert!(!draw_button(Vec::new()));
+            assert!(!draw_button(key(Key::Enter, command)));
+            let mut mixed = key(Key::Enter, command);
+            mixed.push(Event::Ime(ImeEvent::Commit("あ".into())));
+            assert!(!draw_button(mixed));
+            assert!(draw_button(key(Key::Enter, Modifiers::NONE)));
+        }
+    }
+
+    #[test]
+    fn mac_caret_press_interrupts_preedit_without_an_explicit_commit() {
         let ctx = Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Mac);
         let mut m = model();
         let list = list_id(m.scope);
-        draw(&ctx, &mut m, key(Key::F, CTRL | Modifiers::SHIFT));
+        draw(&ctx, &mut m, key(Key::F, CMD | Modifiers::SHIFT));
         draw(
             &ctx,
             &mut m,
@@ -590,28 +636,74 @@ mod tests {
                 active_range_chars: None,
             })],
         );
-        draw(&ctx, &mut m, key(Key::F, CTRL));
+        let pos = ctx.read_response(list).unwrap().interact_rect.center();
+        draw(&ctx, &mut m, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            draw(
+                &ctx,
+                &mut m,
+                vec![Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        assert!(ctx.memory(|mem| mem.has_focus(list)));
+        draw(&ctx, &mut m, key(Key::F, CMD));
+        assert!(search_open(&ctx, m.scope, PeerId(1)));
+        assert!(m.commands.is_empty());
+    }
+
+    #[test]
+    fn never_route_through_an_ime_popup_modal_or_inactive_window() {
+        // Native macOS interprets Control-F as cursor-right. Its Command
+        // shortcut sets mac_cmd and command, never ctrl and command.
+        for (os, command) in [
+            (egui::os::OperatingSystem::Mac, CMD),
+            (egui::os::OperatingSystem::Windows, CTRL),
+        ] {
+            check_ime(os, command);
+        }
+    }
+
+    fn check_ime(os: egui::os::OperatingSystem, command: Modifiers) {
+        let ctx = Context::default();
+        ctx.set_os(os);
+        let mut m = model();
+        let list = list_id(m.scope);
+        draw(&ctx, &mut m, key(Key::F, command | Modifiers::SHIFT));
+        draw(
+            &ctx,
+            &mut m,
+            vec![Event::Ime(ImeEvent::Preedit {
+                text: "あ".into(),
+                active_range_chars: None,
+            })],
+        );
+        draw(&ctx, &mut m, key(Key::F, command));
         draw(&ctx, &mut m, key(Key::Escape, Modifiers::NONE));
         assert!(ctx.memory(|mem| mem.has_focus(list)));
-        let mut commit = key(Key::F6, CTRL);
+        let mut commit = key(Key::F6, command);
         commit.push(Event::Ime(ImeEvent::Commit("あ".into())));
         draw(&ctx, &mut m, commit);
         assert!(ctx.memory(|mem| mem.has_focus(list)));
         assert_eq!(m.filter, "あ");
         let row = &m.timelines[&PeerId(1)].rows[1];
         m.change = crate::actions::Change::new(m.scope, row, crate::actions::Operation::Edit);
-        draw(&ctx, &mut m, key(Key::F, CTRL));
+        draw(&ctx, &mut m, key(Key::F, command));
         assert!(ctx.memory(|mem| mem.has_focus(list)));
         m.change = None;
         let popup = Id::unique("test-popup");
         egui::Popup::open_id(&ctx, popup);
-        draw(&ctx, &mut m, key(Key::F, CTRL));
+        draw(&ctx, &mut m, key(Key::F, command));
         assert!(!search_open(&ctx, m.scope, PeerId(1)));
         egui::Popup::close_id(&ctx, popup);
         ctx.run_ui(
             egui::RawInput {
                 focused: false,
-                events: key(Key::F, CTRL),
+                events: key(Key::F, command),
                 ..Default::default()
             },
             |_| assert!(take(&ctx, &m).is_none()),
