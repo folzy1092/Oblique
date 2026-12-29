@@ -127,3 +127,22 @@ Two macOS questions remain open for distribution review.
 The SBOM flags the affected dependencies. The [notice review](reviews/notices.md)
 records the exact revisions and verification results for both platforms.
 License metadata and scanner results do not constitute legal clearance.
+
+## First launch on an isolated runner
+
+After artifacts are saved, the Apple Silicon check validates the final ZIP
+and ad-hoc seal, then looks for a stable, visible application window and the
+private application directory in a temporary home. Windows verifies and runs
+the executable from the portable archive with no arguments, looks for a
+responsive Oblique window and requests an ordinary close. The MSI installation
+test verifies the same executable hash. Windows first uses the installed
+graphics driver. An early exit triggers a recorded warning and a retry with
+a fixed software OpenGL driver only in a temporary test directory. An
+unsuccessful host-driver launch remains an open compatibility issue even if
+software rendering succeeds. The archive contains no extra graphics driver.
+
+Both checks require a clean, disposable hosted machine. Neither enters a
+passphrase, opens the user's profile, or requests a Telegram connection.
+These checks do not establish code-signing trust, OS download consent,
+interactive login, physical device performance or migration compatibility.
+See [first-run checks](FIRST_RUN.md) for the separate offline acceptance steps.

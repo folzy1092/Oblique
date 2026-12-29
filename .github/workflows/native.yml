@@ -55,6 +55,8 @@ jobs:
           fi
           cargo fmt --all -- --check
           python qa/packaging_tests.py
+          python -B qa/launch_windows_tests.py
+          python -B qa/launch_apple_tests.py
       - name: Test optimized workspace including isolated lab fixtures
         run: cargo test --workspace --locked --release --all-features
       - name: Build, inspect and verify development packages with lab disabled
@@ -71,3 +73,26 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
+
+      - name: Launch the actual Apple Silicon app ZIP on a clean hosted profile
+        if: runner.os == 'macOS'
+        run: python -B qa/launch_apple.py
+      - name: Check first launch of the verified portable Windows executable
+        id: first_window
+        if: runner.os == 'Windows'
+        run: python -B qa/launch_windows.py
+      - name: Retry a failed host launch with software GL in a disposable directory
+        if: runner.os == 'Windows' && steps.first_window.outputs.fallback == 'true'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'mesa-check.7z'
+          $digest = '13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c'
+          Invoke-WebRequest -Uri 'https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z' -OutFile $archive
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $digest) { throw 'Mesa digest mismatch' }
+          $dest = Join-Path $env:RUNNER_TEMP 'oblique-ci-gl'
+          New-Item -Path $dest -ItemType Directory -ErrorAction Stop | Out-Null
+          foreach ($file in @('opengl32.dll', 'libgallium_wgl.dll')) {
+            & 7z e $archive "-o$dest" "x64/$file"
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path (Join-Path $dest $file) -PathType Leaf)) { throw 'Missing Mesa component' }
+          }
+          python -B qa/launch_windows.py --mesa

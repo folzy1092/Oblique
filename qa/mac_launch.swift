@@ -18,6 +18,6 @@ for window in windows {
 
     // Ignore helper windows, off-display frames and tiny slivers at a screen edge.
     let visible = rect.intersection(CGDisplayBounds(CGMainDisplayID()))
-    if !visible.isNull && visible.width >= 320 && visible.height >= 240 { exit(0) }
+    if !visible.isNull && visible.width >= 560 && visible.height >= 360 { exit(0) }
 }
 exit(1)
