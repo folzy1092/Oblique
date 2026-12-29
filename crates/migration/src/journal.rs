@@ -305,6 +305,14 @@ mod tests {
     use crate::preview_preset;
     use std::{fs, process::Command};
 
+    fn temporary_root(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        #[cfg(windows)]
+        let path = dir.path().to_owned();
+        #[cfg(not(windows))]
+        let path = dir.path().canonicalize().unwrap();
+        path
+    }
+
     fn trial(path: &Path, glass: bool) -> Profile {
         let preset = path.join("trial.mawpreset");
         fs::write(
@@ -318,9 +326,7 @@ mod tests {
     #[test]
     fn late_cancel_and_injected_full_disk_preserve_last_revision() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        #[cfg(windows)]
-        let root = std::path::PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
+        let root = temporary_root(&dir);
         let dst = root.join("dest");
         let before = trial(&root, true);
         let after = trial(&root, false);
@@ -357,9 +363,7 @@ mod tests {
             std::process::exit(42);
         }
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        #[cfg(windows)]
-        let root = std::path::PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
+        let root = temporary_root(&dir);
         let dst = root.join("dest");
         let before = trial(&root, true);
         commit(&dst, &before, || Ok(())).unwrap();

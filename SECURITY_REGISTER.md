@@ -33,3 +33,13 @@ hides conversations, releases the active transport and preserves unsaved
 drafts in process memory pending a retry. Closing without saving requires a
 separate warning and confirmation. The data is not durably saved until the
 write succeeds. Use the OS lock for system-wide protection.
+
+## Interrupted profile recovery
+
+A forced shutdown can leave redb unable to open a read-only handle. Oblique
+checks the header of an encrypted scratch copy under the private directory,
+then permits repair of the original only after successful authentication.
+The copy needs space for approximately one additional database. The defensive
+upper bound is 16 GiB. The worker fails closed if space is unavailable. Tests
+force a process exit after committing seven synthetic slots and an outbox,
+check byte equality after a wrong passphrase and reopen the profile twice.

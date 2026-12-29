@@ -1,5 +1,7 @@
 //! Versioned local records. This crate has no legacy profile reader or network client.
 #![forbid(unsafe_code)]
+mod recovery;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, DirBuilder, OpenOptions};
@@ -73,7 +75,24 @@ pub fn private_directory(root: &Path) -> Result<(), Error> {
 
 fn directory(root: &Path, create: bool) -> Result<Dir, Error> {
     let unavailable = |_: std::io::Error| Error::Unavailable;
-    if root.file_name().is_none() || !root.is_absolute() {
+    // Validate the entire path before opening its root (including any Windows
+    // network prefix) or creating directories along an invalid path.
+    if root.file_name().is_none()
+        || !root.is_absolute()
+        || root.components().any(|part| match part {
+            Component::ParentDir => true,
+            Component::Normal(name) => {
+                name.eq_ignore_ascii_case("tdata")
+                    || (cfg!(windows) && {
+                        let value = name.to_string_lossy();
+                        value.ends_with([' ', '.']) || value.contains(':')
+                    })
+            }
+            #[cfg(windows)]
+            Component::Prefix(pre) => !matches!(pre.kind(), std::path::Prefix::Disk(_)),
+            _ => false,
+        })
+    {
         return Err(Error::Unavailable);
     }
     let anchor = root.ancestors().last().ok_or(Error::Unavailable)?;
@@ -88,35 +107,39 @@ fn directory(root: &Path, create: bool) -> Result<Dir, Error> {
     #[cfg(not(unix))]
     builder.recursive(false);
     for component in root.components() {
-        match component {
-            Component::ParentDir => return Err(Error::Unavailable),
-            Component::Normal(name) => {
-                if name.eq_ignore_ascii_case("tdata") {
-                    return Err(Error::Unavailable);
-                }
-                if create
-                    && matches!(dir.symlink_metadata(name), Err(ref e) if e.kind()==std::io::ErrorKind::NotFound)
-                {
-                    dir.create_dir_with(name, &builder).map_err(unavailable)?;
-                }
-                let meta = dir.symlink_metadata(name).map_err(unavailable)?;
-                if !meta.is_dir() || meta.is_symlink() {
-                    return Err(Error::Unavailable);
-                }
-                #[cfg(windows)]
-                {
-                    use cap_std::fs::MetadataExt;
-                    if meta.file_attributes() & 0x400 != 0 {
-                        return Err(Error::Unavailable);
-                    }
-                }
-                dir = dir.open_dir_nofollow(name).map_err(unavailable)?;
+        if let Component::Normal(name) = component {
+            if create
+                && matches!(dir.symlink_metadata(name), Err(ref e) if e.kind()==std::io::ErrorKind::NotFound)
+            {
+                dir.create_dir_with(name, &builder).map_err(unavailable)?;
             }
-            #[cfg(windows)]
-            Component::Prefix(pre) if !matches!(pre.kind(), std::path::Prefix::Disk(_)) => {
+            let meta = dir.symlink_metadata(name).map_err(unavailable)?;
+            if !meta.is_dir() || meta.is_symlink() {
                 return Err(Error::Unavailable);
             }
-            _ => (),
+            #[cfg(windows)]
+            {
+                use cap_std::fs::MetadataExt;
+                if meta.file_attributes() & 0x400 != 0 {
+                    return Err(Error::Unavailable);
+                }
+            }
+            dir = dir.open_dir_nofollow(name).map_err(unavailable)?;
+            let opened = dir.dir_metadata().map_err(unavailable)?;
+            #[cfg(windows)]
+            {
+                use cap_std::fs::MetadataExt;
+                if opened.file_attributes() & 0x400 != 0 {
+                    return Err(Error::Unavailable);
+                }
+            }
+            #[cfg(unix)]
+            {
+                use cap_std::fs::MetadataExt;
+                if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+                    return Err(Error::Unavailable);
+                }
+            }
         }
     }
     #[cfg(unix)]
@@ -210,9 +233,8 @@ impl Store {
         };
         let file = dir
             .open_with(&stage, &options)
-            .map_err(|_| Error::Unavailable)?
-            .into_std();
-        let result = Self::initialize(file, passphrase, create).and_then(|store| {
+            .map_err(|_| Error::Unavailable)?;
+        let result = Self::initialize(&dir, file, passphrase, create).and_then(|store| {
             if let Some(initial) = initial {
                 store.write(Record::Preferences, initial)?;
             }
@@ -244,28 +266,34 @@ impl Store {
         }
         result
     }
-    fn initialize(file: std::fs::File, passphrase: &[u8], create: bool) -> Result<Self, Error> {
+    fn initialize(
+        dir: &Dir,
+        file: cap_std::fs::File,
+        passphrase: &[u8],
+        create: bool,
+    ) -> Result<Self, Error> {
         let meta = file.metadata().map_err(|_| Error::Unavailable)?;
         if !meta.is_file() || (!create && meta.len() == 0) {
             return Err(Error::Corrupt);
         }
+        if cap_fs_ext::MetadataExt::nlink(&meta) != 1 {
+            return Err(Error::Unavailable);
+        }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            if meta.uid() != rustix::process::geteuid().as_raw()
-                || meta.nlink() != 1
-                || meta.mode() & 0o077 != 0
-            {
+            use cap_std::fs::MetadataExt;
+            if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
                 return Err(Error::Unavailable);
             }
         }
         #[cfg(windows)]
         {
-            use std::os::windows::fs::MetadataExt;
+            use cap_std::fs::MetadataExt;
             if meta.file_attributes() & 0x400 != 0 {
                 return Err(Error::Unavailable);
             }
         }
+        let file = file.into_std();
         let mut builder = Database::builder();
         builder
             .set_cache_size(4 * 1024 * 1024)
@@ -274,13 +302,7 @@ impl Store {
             let salt = random::<SALT_BYTES>()?;
             (salt.to_vec(), derive(passphrase, &salt)?)
         } else {
-            // Do not acquire redb's writable/repairing handle before authentication.
-            let reader = builder
-                .open_read_only_with_backend(redb::backends::FileBackend::new(
-                    file.try_clone().map_err(|_| Error::Unavailable)?,
-                ))
-                .map_err(|_| Error::Unavailable)?;
-            let header = Self::fetch(&reader, HEADER)?
+            let header = recovery::header(dir, &file, &builder)?
                 .filter(|h| h.len() == SALT_BYTES + NONCE_BYTES + 16)
                 .ok_or(Error::Corrupt)?;
             let key = derive(passphrase, &header[..SALT_BYTES])?;
@@ -299,7 +321,7 @@ impl Store {
         };
         let db = builder
             .create_with_backend(redb::backends::FileBackend::new(file))
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(recovery::open_error)?;
         let store = Self {
             db,
             key,
@@ -447,9 +469,19 @@ mod tests {
     use super::*;
     const PASS: &[u8] = b"isolated-fixture-phrase";
 
+    fn fixture() -> tempfile::TempDir {
+        // macOS presents the temporary directory via /var, a symlink. Only
+        // resolve the system test root. Product paths keep the no-link check.
+        #[cfg(unix)]
+        let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap());
+        #[cfg(not(unix))]
+        let temp = tempfile::tempdir();
+        temp.unwrap()
+    }
+
     #[test]
     fn reopen_keeps_seven_slots_separate_and_never_replaces_a_locked_profile() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = fixture();
         let root = temp.path().join("test");
         assert!(Store::open(&root, PASS, false).is_err());
         assert!(!root.exists());
@@ -491,7 +523,7 @@ mod tests {
 
     #[test]
     fn modified_truncated_and_substituted_data_are_rejected() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = fixture();
         let store = Store::open(&temp.path().join("test"), PASS, true).unwrap();
         let a = Record::Session(1).address().unwrap();
         let mut sealed = store.encrypt(&a, b"offline synthetic marker").unwrap();
@@ -523,7 +555,7 @@ mod tests {
     #[test]
     fn refuses_shared_paths_and_linked_files() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fixture();
         let root = tmp.path().join("test");
         private_directory(&root).unwrap();
         let link = tmp.path().join("ancestor");

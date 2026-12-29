@@ -1,11 +1,22 @@
-use oblique_store::{Record, Store};
-use std::fs;
+use oblique_store::{Error, Record, Store};
+use std::{fs, path::PathBuf, process::Command};
 
 const TEST: &[u8] = b"test-only-phrase";
+
+// Resolve macOS /var before supplying a synthetic root to the no-link API.
+// Windows canonicalize adds a verbatim prefix that a picker never supplies.
+fn temporary_root(tmp: &tempfile::TempDir) -> PathBuf {
+    #[cfg(windows)]
+    let root = tmp.path().to_owned();
+    #[cfg(not(windows))]
+    let root = tmp.path().canonicalize().unwrap();
+    root
+}
+
 #[test]
 fn open_missing_directory_is_side_effect_free() {
     let tmp = tempfile::tempdir().unwrap();
-    let missing = tmp.path().join("missing");
+    let missing = temporary_root(&tmp).join("missing");
     assert!(Store::open(&missing, TEST, false).is_err());
     assert!(
         !missing.exists(),
@@ -14,14 +25,67 @@ fn open_missing_directory_is_side_effect_free() {
 }
 
 #[test]
+fn invalid_roots_are_rejected_before_creating_any_ancestor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let prefix = temporary_root(&tmp).join("new");
+    for tail in ["../unrelated", "folder/TdAtA/profile"] {
+        assert_eq!(
+            oblique_store::private_directory(&prefix.join(tail)),
+            Err(Error::Unavailable)
+        );
+        assert!(!prefix.exists());
+    }
+}
+
+#[test]
+fn a_shared_profile_file_is_never_opened() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = temporary_root(&tmp).join("profile");
+    drop(Store::create(&root, TEST, b"drafts").unwrap());
+    let db = root.join("profile.redb");
+    fs::hard_link(&db, root.join("other-name")).unwrap();
+    let before = fs::read(&db).unwrap();
+    assert!(matches!(
+        Store::open(&root, TEST, false),
+        Err(Error::Unavailable)
+    ));
+    assert!(before == fs::read(&db).unwrap());
+}
+
+#[test]
+fn a_malformed_file_is_not_a_busy_or_missing_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = temporary_root(&tmp).join("profile");
+    oblique_store::private_directory(&root).unwrap();
+    let db = root.join("profile.redb");
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    drop(options.create_new(true).write(true).open(&db).unwrap());
+    for data in [b"".as_slice(), b"unrecognized database"] {
+        fs::write(&db, data).unwrap();
+        assert!(matches!(
+            Store::open(&root, TEST, false),
+            Err(Error::Corrupt)
+        ));
+        assert!(data == fs::read(&db).unwrap());
+        assert!(Store::create(&root, TEST, b"settings").is_err());
+    }
+}
+
+#[test]
 #[cfg(unix)]
 fn reject_linked_parent_before_writing() {
     use std::os::unix::fs::symlink;
     let tmp = tempfile::tempdir().unwrap();
-    let unrelated = tmp.path().join("elsewhere");
+    let root = temporary_root(&tmp);
+    let unrelated = root.join("elsewhere");
     fs::create_dir(&unrelated).unwrap();
-    symlink(&unrelated, tmp.path().join("linked")).unwrap();
-    let created = Store::open(&tmp.path().join("linked").join("profile"), TEST, true);
+    symlink(&unrelated, root.join("linked")).unwrap();
+    let created = Store::open(&root.join("linked").join("profile"), TEST, true);
     assert!(
         created.is_err() && !unrelated.join("profile").exists(),
         "linked parent accepted"
@@ -31,7 +95,7 @@ fn reject_linked_parent_before_writing() {
 #[test]
 fn bad_passphrase_cannot_change_bytes() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("new-user");
+    let root = temporary_root(&tmp).join("new-user");
     let db = root.join("profile.redb");
     drop(Store::open(&root, TEST, true).unwrap());
     let before = fs::read(&db).unwrap();
@@ -45,7 +109,7 @@ fn bad_passphrase_cannot_change_bytes() {
 #[test]
 fn hundred_slots_round_trip() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("new-user");
+    let root = temporary_root(&tmp).join("new-user");
     let store = Store::open(&root, TEST, true).unwrap();
     for i in 1_u64..=100 {
         store.write(Record::Drafts(i), &i.to_le_bytes()).unwrap();
@@ -58,4 +122,66 @@ fn hundred_slots_round_trip() {
             &i.to_le_bytes()
         );
     }
+}
+
+#[test]
+fn crash_reopen_authenticates_before_repair_and_recovers_durable_slots() {
+    const CHILD: &str = "OBLIQUE_STORE_CRASH_FIXTURE";
+    const CHILD_EXIT: i32 = 41;
+    if std::env::var_os(CHILD).is_some() {
+        let root = std::env::current_dir().unwrap().join("crash");
+        let store = Store::create(&root, TEST, b"active=7").unwrap();
+        for slot in 1..=7 {
+            store
+                .write(Record::Drafts(slot), &slot.to_le_bytes())
+                .unwrap();
+        }
+        store
+            .write(Record::Outbox(7), b"synthetic pending")
+            .unwrap();
+        // Exit after a durable commit, skipping the normal Database::drop.
+        std::process::exit(CHILD_EXIT);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = temporary_root(&tmp).join("crash");
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "crash_reopen_authenticates_before_repair_and_recovers_durable_slots",
+        ])
+        .env(CHILD, "1")
+        .current_dir(temporary_root(&tmp))
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(CHILD_EXIT));
+    let db = root.join("profile.redb");
+    let before = fs::read(&db).unwrap();
+    assert!(matches!(
+        Store::open(&root, b"incorrect-test", false),
+        Err(Error::Locked)
+    ));
+    assert!(before == fs::read(&db).unwrap());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    for _ in 0..2 {
+        let store = Store::open(&root, TEST, false).expect("durable store must survive a crash");
+        assert_eq!(
+            &**store.read(Record::Preferences).unwrap().unwrap(),
+            b"active=7"
+        );
+        for slot in 1..=7 {
+            assert_eq!(
+                &**store.read(Record::Drafts(slot)).unwrap().unwrap(),
+                &slot.to_le_bytes()
+            );
+            assert_eq!(
+                store.read(Record::Outbox(slot)).unwrap().is_some(),
+                slot == 7
+            );
+        }
+        assert!(matches!(
+            Store::open(&root, TEST, false),
+            Err(Error::Unavailable)
+        ));
+    }
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
 }

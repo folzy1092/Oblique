@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     AuthStatus, Error, Plan, Preferences, Profile, Summary, journal,
     paths::{self, Identity, Input},
-    settings::{Counts, PORTABLE},
+    settings::{Counts, PORTABLE, parse_rgb},
 };
 
 const MAX_CONFIG: u64 = 1024 * 1024;
@@ -347,11 +347,30 @@ fn parse_preset(
         {
             return Err(Error::Checksum);
         }
-    } else if root
-        .keys()
-        .any(|k| !matches!(k.as_str(), "name" | "author" | "description" | "accent"))
-    {
-        return Err(Error::UnsupportedSchema);
+    } else {
+        // Optional display metadata written by maw_presets_store.cpp. QString
+        // measures UTF-16 units. Verify the type and bounds, then discard it.
+        for (key, raw) in root {
+            let limit = match key.as_str() {
+                "name" => 64,
+                "author" => 48,
+                "description" => 220,
+                "accent" => 7,
+                _ => return Err(Error::UnsupportedSchema),
+            };
+            // A JSON escape may take six bytes per UTF-16 code unit.
+            if raw.get().len() > 6 * limit + 2 {
+                return Err(Error::Malformed);
+            }
+            let value = zeroize::Zeroizing::new(
+                serde_json::from_str::<String>(raw.get()).map_err(|_| Error::Malformed)?,
+            );
+            if value.encode_utf16().count() > limit
+                || (key == "accent" && parse_rgb(&value).is_none())
+            {
+                return Err(Error::Malformed);
+            }
+        }
     }
     Ok(prefs)
 }

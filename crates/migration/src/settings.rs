@@ -69,7 +69,7 @@ impl Value {
     }
 }
 
-fn parse_rgb(text: &str) -> Option<[u8; 3]> {
+pub(crate) fn parse_rgb(text: &str) -> Option<[u8; 3]> {
     let hex = text.strip_prefix('#')?;
     if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;

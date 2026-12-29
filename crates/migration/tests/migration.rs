@@ -23,9 +23,10 @@ struct Lab {
 impl Lab {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
+        #[cfg(not(windows))]
         let root = temp.path().canonicalize().unwrap();
         #[cfg(windows)]
-        let root = PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
+        let root = temp.path().to_owned();
         Self { _temp: temp, root }
     }
     fn path(&self, name: &str) -> PathBuf {
@@ -318,6 +319,46 @@ fn untrusted_input_is_bounded_and_rejected_without_echo() {
 }
 
 #[test]
+fn preset_metadata_obeys_the_reference_writer_without_being_imported() {
+    let lab = Lab::new();
+    let path = lab.path("selected.mawpreset");
+    let mut preset = json!({
+        "format": "mawgram-preset-v1",
+        "settings": {"md3": true},
+        "name": "🧪".repeat(32),
+        "author": "a".repeat(48),
+        "description": "b".repeat(220),
+        "accent": "#a6979c"
+    });
+    fs::write(&path, preset.to_string()).unwrap();
+    let reviewed = preview_preset(&path).unwrap();
+    assert_eq!(reviewed.summary().accepted, 1);
+    let clean = String::from_utf8(reviewed.profile().export_settings().unwrap()).unwrap();
+    assert!(!clean.contains('🧪') && !clean.contains("#a6979c"));
+    for (field, value) in [
+        ("name", json!("🧪".repeat(33))),
+        ("author", json!("a".repeat(49))),
+        ("description", json!("b".repeat(221))),
+        ("description", json!({"data":"never-persist"})),
+        ("author", json!(false)),
+        ("name", json!([])),
+        ("accent", json!(null)),
+        ("accent", json!("never-persist")),
+    ] {
+        let valid = preset[field].take();
+        preset[field] = value;
+        fs::write(&path, preset.to_string()).unwrap();
+        assert_eq!(
+            preview_preset(&path).unwrap_err(),
+            Error::Malformed,
+            "{field}"
+        );
+        preset[field] = valid;
+    }
+    assert_eq!(files(&lab.root).len(), 1);
+}
+
+#[test]
 fn refuses_overlap_aliases_and_private_destinations_from_other_programs() {
     let lab = Lab::new();
     let dir = lab.legacy(r#"{"md3":false}"#);
@@ -331,7 +372,11 @@ fn refuses_overlap_aliases_and_private_destinations_from_other_programs() {
     for name in [
         "../escape.mawpreset",
         "COM1.mawpreset",
+        "com0.mawpreset",
+        "LPT0.mawpreset",
         "field:stream.mawpreset",
+        "name.mawpreset.",
+        "name.mawpreset ",
         #[cfg(unix)]
         "\\host\\folder.mawpreset",
     ] {

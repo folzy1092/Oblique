@@ -44,7 +44,7 @@ fn safe_component(name: &OsStr) -> Result<(), Error> {
         stem.strip_prefix(prefix).is_some_and(|n| {
             matches!(
                 n,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
             )
         })
     }) {
@@ -63,11 +63,18 @@ pub(crate) fn checked_path(path: &Path, allow_tdata: bool) -> Result<PathBuf, Er
         return Err(Error::UnsafePath);
     }
     #[cfg(windows)]
-    if path.components().any(|c| {
-        matches!(c, Component::Prefix(p)
-            if !matches!(p.kind(), std::path::Prefix::Disk(_)))
-    }) {
-        return Err(Error::UnsafePath);
+    {
+        // Inspect the exact picker input first. Windows absolute-path
+        // normalization may silently trim a trailing dot or space.
+        for part in path.components() {
+            match part {
+                Component::Prefix(p) if !matches!(p.kind(), std::path::Prefix::Disk(_)) => {
+                    return Err(Error::UnsafePath);
+                }
+                Component::Normal(name) => safe_component(name)?,
+                _ => {}
+            }
+        }
     }
     let path = std::path::absolute(path)?;
     for c in path.components() {
