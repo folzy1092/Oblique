@@ -43,3 +43,11 @@ The copy needs space for approximately one additional database. The defensive
 upper bound is 16 GiB. The worker fails closed if space is unavailable. Tests
 force a process exit after committing seven synthetic slots and an outbox,
 check byte equality after a wrong passphrase and reopen the profile twice.
+
+## Dependency review on 2026-12-29
+
+[RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543)
+flags unmaintained chrono versions. The desktop clock now uses the Jiff
+version already linked by the transport. Cargo.lock can retain an optional
+chrono resolution through serde_with. Inspect the enabled graph and packaged
+SBOM for each native target. No advisory exception is configured.

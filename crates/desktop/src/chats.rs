@@ -525,6 +525,43 @@ fn details(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
     close
 }
 
+fn message_clock(
+    seconds: i32,
+    edited: bool,
+    show_seconds: bool,
+    zone: &jiff::tz::TimeZone,
+) -> String {
+    let Some(date) = jiff::Timestamp::from_second(i64::from(seconds))
+        .ok()
+        .filter(|_| seconds > 0)
+    else {
+        return "отправлено".into();
+    };
+    let local = zone.to_datetime(date);
+    let prefix = if edited { "изм. " } else { "" };
+    if show_seconds {
+        format!(
+            "{prefix}{:02}:{:02}:{:02}",
+            local.hour(),
+            local.minute(),
+            local.second()
+        )
+    } else {
+        format!("{prefix}{:02}:{:02}", local.hour(), local.minute())
+    }
+}
+
+#[test]
+fn local_message_clock_tracks_offset_edit_marker_and_seconds() {
+    let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(3));
+    assert_eq!(message_clock(61, false, true, &zone), "03:01:01");
+    assert_eq!(
+        message_clock(61, true, false, &jiff::tz::TimeZone::UTC),
+        "изм. 00:01"
+    );
+    assert_eq!(message_clock(0, false, false, &zone), "отправлено");
+}
+
 fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
@@ -609,33 +646,21 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                 .get(start)
                 .map(|row| (row.id, (viewport.min.y - t.heights.top(start)).max(0.)));
         }
+        #[cfg(feature = "lab")]
+        let zone = if m.offline_fixture {
+            jiff::tz::TimeZone::UTC
+        } else {
+            jiff::tz::TimeZone::system()
+        };
+        #[cfg(not(feature = "lab"))]
+        let zone = jiff::tz::TimeZone::system();
         for index in start..n {
             let top = t.heights.top(index);
             if top > viewport.max.y + 40. {
                 break;
             }
             let message = &t.rows[index];
-            let suffix = if let Some(date) =
-                chrono::DateTime::from_timestamp(i64::from(message.date), 0)
-                    .filter(|_| message.date > 0)
-            {
-                #[cfg(feature = "lab")]
-                let clock = if m.offline_fixture {
-                    date.naive_utc()
-                } else {
-                    date.with_timezone(&chrono::Local).naive_local()
-                };
-                #[cfg(not(feature = "lab"))]
-                let clock = date.with_timezone(&chrono::Local).naive_local();
-                let pattern = if p.seconds { "%H:%M:%S" } else { "%H:%M" };
-                format!(
-                    "{}{}",
-                    if message.edited { "изм. " } else { "" },
-                    clock.format(pattern)
-                )
-            } else {
-                "отправлено".into()
-            };
+            let suffix = message_clock(message.date, message.edited, p.seconds, &zone);
             let stamp = ui
                 .painter()
                 .layout_no_wrap(suffix, FontId::proportional(11.5), p.muted);
