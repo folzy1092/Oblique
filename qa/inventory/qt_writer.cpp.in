@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Test glue. Source fragments are read at test time, solely from pinned Git objects.
+// No network, plugin host, Telegram identity, updater or user-selected input.
+#include <QtCore/QtCore>
+#include <algorithm>
+#include <cassert>
+#include <map>
+
+static QString operator""_q(const char16_t *s, size_t n) {
+    return QString::fromUtf16(s, qsizetype(n));
+}
+
+// Preserve the Qt reader, sparse defaults, schema upgrades and QSaveFile code.
+// Substitute only scheduling, notifications, clock and working directory.
+namespace crl { using time = qint64; }
+namespace base {
+struct Timer {
+    template <typename Callback> explicit Timer(Callback) {}
+    void callOnce(qint64) {}
+    void cancel() {}
+};
+namespace unixtime { int now() { return 1770000000; } }
+}
+namespace rpl {
+template <typename T> class producer;
+template <typename T> struct event_stream { void fire_copy(const T &) {} };
+}
+static QString directory;
+static QString cWorkingDir() { return directory; }
+
+namespace Extera {
+@DECLARATION@
+}
+@CONFIG@
+}
+namespace Exd::SettingsSync {
+@PRESET_LIMITS@
+@PRESET_FILTER@
+@PRESET_IO@
+@PRESET_SAVE@
+}
+namespace Maw::Presets {
+@RULES@
+@EXPORT@
+}
+
+int main() {
+    using Maw::Presets::ExportCurrentSafe;
+    auto &config = Extera::Config::Instance();
+    for (int i = 0; i != 4; ++i) {
+        directory = QString("/out/%1/").arg(i);
+        assert(QDir().mkpath(directory + "tdata"));
+        config.setWorkingDir(directory);
+        config.setBool("maw_glass", i == 0);
+        config.setBool("md3", i != 3);
+        config.setBool("maw_base_md3", i == 2);
+        config.setString("maw_accent_color", "#996633");
+        config.setInt("maw_anim_fps", 180);
+        config.setInt("maw_avatar_shape", 8);
+        config.setBool("cat_notify", true);
+        config.setInt("exd_shot_theme", 2);
+        config.setBool("maw_quick_bar_enabled", true);
+        config.setBool("fixture_unknown_switch", true);
+        Exd::SettingsSync::SavePreset("Synthetic");
+        config.saveNow();
+        config.setWorkingDir(directory);
+        assert(config.boolValue("maw_glass") == (i == 0));
+        assert(config.boolValue("md3") == (i != 3));
+        assert(config.boolValue("maw_base_md3") == (i == 2));
+        assert(config.intValue("maw_anim_fps") == 180);
+        assert(config.intValue("maw_avatar_shape") == 8);
+        assert(config.boolValue("cat_notify"));
+        assert(Exd::SettingsSync::ReadPresets().size() == 1);
+        const QString name = "Synthetic", author = "", desc = "";
+@PRESET_ENVELOPE@
+        QSaveFile file(directory + "synthetic.mawpreset");
+        assert(file.open(QIODevice::WriteOnly));
+        assert(file.write(bytes) == bytes.size());
+        assert(file.commit());
+    }
+}

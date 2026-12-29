@@ -1,0 +1,95 @@
+id	requirement	legacy_class	path_or_format	scope	source_entry	action	condition
+cloud-history	MIG-07	Cloud history and dialogs	messages.getHistory	account	mtproto/scheme/api.tl:2618	resync	After official authorization, verify stable pagination and no duplicate sends
+cloud-contacts	MIG-07	Contacts	contacts.getContacts	account	mtproto/scheme/api.tl:2587	resync	Refresh only through the selected authorized account
+cloud-folders	MIG-07	Folders, pins, Saved Messages	messages.getDialogFilters	account	mtproto/scheme/api.tl:2732	resync	Reconcile cloud order and unread state
+authorization	MIG-04	Authorization and MTP session	encrypted account	account	storage/storage_account.cpp:1216	block	Official login required, no authorized Qt session transfer
+session-roster	MIG-05	Ordered accounts, active slot	encrypted roster	profile	storage/storage_domain.cpp:630	block	1 to 100 slots, no legacy identity import
+app-lock	MIG-04	App lock and local passcode	encrypted domain	profile	storage/storage_domain.cpp:1133	block	Independent of Telegram 2FA and wallet, no protection downgrade
+wallet	MIG-04	Wallet and engine data	encrypted domain/account	profile	storage/storage_domain.cpp:799	exclude	SEC-10 · no wallet transfer or signing
+payment	MIG-04	Payment and peer trust flags	encrypted account	account	storage/storage_account.cpp:3500	exclude	SEC-10 · no transferred payment authority
+login-secrets	MIG-04	2FA, passcodes and session credentials	secure authentication subsystem	account	storage/storage_domain.cpp:881	exclude	SEC-04 · never export sensitive material
+profile-lock	MIG-01	Legacy reader file locks	FileLock	profile	storage/storage_file_lock.h:19	block	Enforce exclusive ownership before a real migration
+instance-lock	MIG-01	Running client lock	tdata/exd_instance.lock	profile	core/sandbox.cpp:466	block	Do not launch two clients on one authorization
+profile-version	MIG-01	Legacy file envelope	TDF$ plus application version	profile	storage/details/storage_file_utilities.cpp:795	block	Do not infer compatibility from the magic bytes
+legacy-global	MIG-04	Old settings	legacy Qt stream	profile	storage/localstorage.cpp:147	block	Never run legacy cleanup on user data
+legacy-user	MIG-04	Old per-user settings	legacy Qt stream	account	storage/localstorage.cpp:243	block	No legacy decoder
+legacy-mtp	MIG-04	Old transport data	legacy Qt stream	account	storage/localstorage.cpp:324	block	No decoder, fresh authorization required
+settings	MIG-06	App settings	Qt 5.1 QDataStream	profile	core/core_settings.cpp:424	block	Read global and per-window fields separately
+session-settings	MIG-06	Session settings	version tag -1, version 2	account	main/main_session_settings.cpp:107	block	Preserve per-account semantics
+proxies	MIG-09	Proxy selection and list	Qt 5.1 QDataStream	profile	core/core_settings_proxy.cpp:117	block	No automatic credential transfer or proxy activation
+extera	MIG-06	MawGram preferences	tdata/extera.json	profile	extera/extera_config.cpp:411	map	Accept reviewed scalar settings and navigation only
+extera-corrupt	MIG-02	Corruption backup	tdata/extera.json.corrupt	profile	extera/extera_config.cpp:441	skip	Do not replace the source or restore implicitly
+extera-presets	MIG-06	Local named presets	tdata/exd_presets.json	profile	extera/exd_settings_sync.cpp:186	map	Import reviewed controls, omit free-text names
+portable-preset	MIG-09	Shared preferences	mawgram-preset-v1	profile	extera/maw_presets_store.cpp:1162	map	Typed settings only, no author, description or external content
+legacy-install	MIG-06	Installer feature flag	exd_install.conf / ayu	profile	core/application.cpp:223	exclude	SEC-01 · old feature bundle cannot grant privileges
+settings-sync	MIG-09	Bot settings synchronization	qz_base64_v1	profile	extera/exd_settings_sync.cpp:463	exclude	SEC-07 · no transfer to a third-party bot
+preset-backup	MIG-09	Preset backup	tdata/maw_preset_backup.json	profile	extera/maw_presets_store.cpp:251	skip	May contain old options, keep separate
+preset-catalog	MIG-09	Community preset catalog	tdata/maw_presets_catalog.json	profile	extera/maw_presets_store.cpp:255	skip	Do not trust external metadata or apply automatically
+experimental	MIG-06	Experimental options	tdata/experimental_options.json	profile	core/launcher.cpp:403	skip	No implicit opt-in
+shortcut-custom	MIG-06	User keyboard bindings	tdata/shortcuts-custom.json	profile	core/shortcuts.cpp:242	block	Validate action and platform, no automatic global hooks
+shortcut-default	MIG-06	Generated shortcut defaults	tdata/shortcuts-default.json	profile	core/shortcuts.cpp:238	skip	Recreate for the target platform
+background	MIG-06	Day/night backgrounds	encrypted global settings	profile	storage/localstorage.cpp:698	block	Audit availability and content rights, preserve original
+palette	MIG-06	Day/night custom themes	encrypted theme files	profile	storage/localstorage.cpp:1091	block	Require explicit file choice
+palette-edit	MIG-06	Unfinished theme edit	tdata/editing-theme.tdesktop-palette	profile	window/themes/window_theme.cpp:1619	block	Retain unsaved user edits
+wallpapers	MIG-06	Local wallpaper library and chat mapping	extera.json plus selected files	profile	extera/maw_video_bg.cpp:2361	block	Need owner-selected files and exact account to peer mapping
+external-walls	MIG-06	Downloaded wallpaper cache	Qt CacheLocation/maw_video_wallpapers	device	extera/maw_live_wallpapers.cpp:56	skip	Rebuild only with rights and consent
+lang-pack	MIG-06	Local language pack	encrypted global settings	profile	storage/localstorage.cpp:1257	block	Restore supported language independently of custom labels
+lang-recent	MIG-06	Recent languages	encrypted global settings	profile	storage/localstorage.cpp:1347	block	Preserve language preference and account separation
+dictionaries	MIG-06	Spellchecking	tdata/dictionaries	device	chat_helpers/spellchecker_common.cpp:566	skip	Obtain reviewed dictionary packages separately
+fonts	MIG-06	Fonts	tdata/fonts	device	core/ui_integration.cpp:380	skip	No import of unverified font files
+emoji-cache	MIG-06	Emoji cache	tdata/emoji	device	core/ui_integration.cpp:376	skip	Rebuild authorized cache
+drafts	MIG-07	Local drafts and quoted replies	encrypted per-peer records	account	storage/storage_account.cpp:1591	block	Preserve authored text and distinguish cloud drafts
+drafts-old	MIG-07	Legacy drafts	legacy per-peer record	account	storage/storage_account.cpp:1732	block	No fallback to a newer decoder
+cursor	MIG-07	Cursors	encrypted per-peer records	account	storage/storage_account.cpp:1507	block	Retain grapheme and scroll position
+cursor-old	MIG-07	Legacy cursor	legacy per-peer record	account	storage/storage_account.cpp:1557	block	Handle separate version
+scroll	MIG-07	Windows and scroll anchors	windows_state	profile/window	window/window_saved_windows.cpp:504	block	Keep per-chat and split state distinct
+pending	MIG-07	Unsent messages and queues	in-memory or cloud pending operations	account	apiwrap.cpp:4673	block	No automatic resend, durable legacy outbox unconfirmed
+locations	MIG-07	File locations	encrypted map	account	storage/storage_account.cpp:995	block	Explicit selection and path validation
+downloads	MIG-07	Files retained by the owner	user-selected files	account	storage/storage_account.cpp:1810	block	Respect content restrictions and never erase user files
+download-tmp	MIG-07	Temporary downloads	tdata/tdld/	account	storage/storage_account.cpp:147	skip	No orphaned transfer replay
+cache	MIG-07	Standard cache	managed cache	account	storage/storage_account.cpp:1891	skip	Rebuild only permitted entries
+cache-large	MIG-07	Large file cache	managed cache	account	storage/storage_account.cpp:1927	skip	Enforce separate quota
+stickers	MIG-07	Installed, recent, featured and saved stickers	encrypted account map	account	storage/storage_account.cpp:2646	block	Separate local order from server entitlement
+masks	MIG-07	Sticker masks	encrypted account map	account	storage/storage_account.cpp:2734	block	Restore only valid items
+emoji	MIG-07	Installed custom emoji	encrypted account map	account	storage/storage_account.cpp:2743	block	No entitlement bypass
+gifs	MIG-07	Saved GIFs	encrypted account map	account	storage/storage_account.cpp:2780	block	Restore permitted entries only
+hashtags	MIG-07	Recent hashtags and bots	encrypted account map	account	storage/storage_account.cpp:2878	block	Local private metadata
+export	MIG-09	Export preferences	encrypted account map	account	storage/storage_account.cpp:2998	block	No automatic chat export
+playback	MIG-07	Media playback positions	encrypted account map	account	storage/storage_account.cpp:3214	block	Match verified media identity
+search	MIG-07	Recent search suggestions	encrypted account map	account	storage/storage_account.cpp:3304	block	No cross-account reuse
+self	MIG-05	Cached account details	encrypted account map	account	storage/storage_account.cpp:3354	resync	Confirm from server after login
+trust	MIG-08	Trusted peer actions	encrypted account map	account	storage/storage_account.cpp:3413	exclude	SEC-05 · fresh permission per action
+round	MIG-07	Round-video placeholder	encrypted account map	account	storage/storage_account.cpp:3620	skip	Regenerate from permitted media
+bot-downloads	MIG-07	Inline bot downloads	encrypted account map	account	storage/storage_account.cpp:3666	block	No automatic downloads
+bot-storage	MIG-08	Local bot storage	encrypted account map	account	storage/storage_account.cpp:3733	block	Reauthorize origin and account
+bot-tokens	MIG-08	WebView tokens	lskWebviewTokens	account	storage/storage_account.cpp:105	exclude	SEC-05 · no portable WebView credentials
+local-prefs	MIG-06	Per-account preference map	lskPrefs	account	storage/storage_account.cpp:3978	block	Review every key before promotion
+plugin-code	MIG-08	Installed plugin files	tdata/plugins/plugins/	profile	extera/extera_plugins.cpp:2573	block	Inert only, no evaluation
+plugin-data	MIG-08	Plugin-specific settings	tdata/plugins/settings/<plugin>.json	plugin	extera/python/plugin_settings.py:22	block	Review schema, permissions and owner consent
+plugin-state	MIG-08	Plugin enabled states	tdata/plugins/settings/_state.json	profile	extera/python/extera_host.py:251	exclude	SEC-06 · never re-enable automatically
+plugin-trust	MIG-08	Plugin trust cache	tdata/plugins/settings/_trusted.json	profile	extera/python/extera_host.py:321	exclude	SEC-06 · no inherited allowlist
+plugin-sandbox	MIG-08	Plugin sandbox policy	tdata/plugins/settings/_sandbox.json	profile	extera/python/exd_sandbox.py:450	exclude	SEC-06 · require fresh capabilities
+plugin-deps	MIG-08	Installed dependencies	tdata/plugins/plugin_deps/	profile	extera/python/extera_host.py:1724	exclude	SEC-06 · no executable reuse
+plugin-ports	MIG-08	Generated plugin ports	tdata/plugins/ai_ports/	profile	extera/python/extera_host.py:1867	exclude	SEC-06 · generated code remains disabled
+plugin-lock	MIG-08	Startup markers	tdata/plugins/starting.lock and plugin_hang.lock	profile	extera/extera_plugins.cpp:236	skip	No inherited execution or restart policy
+plugin-guard	MIG-08	Guard model	tdata/plugin_guard/	device	extera/exd_plugin_guard.cpp:217	exclude	SEC-08 · do not trust model artifacts
+plugin-icons	MIG-08	Plugin icon cache	tdata/exd_plugin_icons/	device	extera/extera_plugins_ui.cpp:941	skip	No untrusted image decode
+plugin-logs	MIG-08	Port logs	tdata/exd_port_logs/	profile	extera/exd_plugin_porter.cpp:327	exclude	SEC-02 · logs may contain private material
+trust-hashes	MIG-08	External trust hashes	tdata/exd_trusted_hashes.json	profile	extera/extera_badges.cpp:90	exclude	SEC-06 · no external trust inheritance
+badges	MIG-08	Badge cache	tdata/exd_badges.json	profile	extera/extera_badges.cpp:94	skip	No badge-derived privileges
+badges-old	MIG-08	Legacy badge cache	tdata/extera_badges.json	profile	extera/extera_badges.cpp:108	skip	No badge-derived privileges
+margy-badges	MIG-08	Margy badge cache	tdata/maw_margy_badges.json	profile	extera/maw_margygram.cpp:146	skip	External status requires validation
+margy-banners	MIG-08	Margy banners	tdata/maw_margy_banners/	profile	extera/maw_margygram.cpp:150	skip	No contact with old bot or cached profile image reuse
+margy-streaks	MIG-08	Margy streaks	tdata/maw_margy_streaks.json	profile	extera/maw_margygram.cpp:154	block	Private peer metadata, preserve original
+ai-history	MIG-08	AI chat log	tdata/exd_ai_chat.json	profile	extera/extera_ai_chat.cpp:1144	exclude	SEC-07 · do not open or forward chat material
+ai-wallpapers	MIG-08	AI wallpaper files	tdata/maw_ai_wallpapers/	profile	extera/extera_ai_chat.cpp:424	block	Explicit owner selection and licensed content only
+ai-sandbox	MIG-08	Model workspace	tdata/opencode_sandbox/	profile	extera/extera_ai_chat.cpp:857	exclude	SEC-07 · no external agent workspace import
+tools	MIG-08	Downloaded helper binaries	tdata/tools/	device	extera/extera_ai_chat.cpp:533	exclude	SEC-08 · no unverified executable reuse
+logs	MIG-09	Crash dumps and log files	tdata/dumps/ and logs	device	core/application.cpp:221	exclude	SEC-02 · no diagnostic archive transfer
+proxy-log	MIG-09	Proxy logging	tdata/tgws.log	device	extera/extera_ws_proxy.cpp:531	exclude	SEC-02 · may contain network metadata
+deleted	MIG-07	Removed content	tdata/exd_deleted/	account	data/data_session.cpp:2339	exclude	SEC-01 · no retention or migration
+edits	MIG-07	Retained previous message versions	tdata/exd_edits/	account	data/data_session.cpp:2451	exclude	SEC-01 · no retained message archive
+ghost-read	MIG-07	Simulated read state	tdata/exd_ghost_read/	account	data/data_session.cpp:2506	exclude	SEC-01 · use normal server read state
+updates	MIG-09	Previous release catalog	tdata/exd_releases.json	device	extera/extera_changelog.cpp:65	skip	Separate Oblique version and release namespace
+manifest	MIG-09	Legacy update manifest	tdata/update-manifest	device	storage/localstorage.cpp:593	exclude	SEC-09 · do not import previous signing or update state
+update-prefix	MIG-09	Legacy update endpoint	tdata/prefix	device	storage/localstorage.cpp:542	exclude	SEC-09 · separate namespace

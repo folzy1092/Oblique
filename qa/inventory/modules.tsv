@@ -1,0 +1,59 @@
+module	requirement	feature	source_entry	consumer	decision	acceptance
+exd_ai_chat_section	F-11	Dedicated AI history and composer	core/local_url_handlers.cpp:2128	ShowAiChatSection	exclude	SEC-07 · no automatic disclosure or model actions
+exd_cats_on_composer	UI-07	Composer cats and novelty notifications	window/notifications_manager.cpp:1723	ShowCatNotification	port	Respect mute, motion and privacy settings
+exd_crash_log	SEC-02	Crash log and startup report	core/launcher.cpp:402	Install	review	Redact, local opt-in only, no automatic upload
+exd_flood	F-03	Collapse repeated message runs	history/history_inner_widget.cpp:564	Refresh	port	Toggle expanded state without altering real messages
+exd_md3	UI-02	MD3 controls and typography	core/application.cpp:609	ApplyBeforeStyles	port	Compare controls, foreground colors and invalidation
+exd_message_shot	F-03	Message composition for copy and save	extera/extera_menu.cpp:456	Show	review	Refuse protected, expired or removed content
+exd_plugin_guard	F-07	Package scan and block UI	extera/extera_plugins_ui.cpp:3217	Scan	review	No inherited trust, unsigned models or network scanning
+exd_plugin_porter	F-07	External plugin translation and generation	extera/extera_plugins_ui.cpp:1513	Start	exclude	SEC-07 · no external code upload or generated execution
+exd_plugin_webview	F-07	Plugin web content	extera/extera_plugins.cpp:1499	Open	review	Isolate origins and deny arbitrary native or script bridges
+exd_port_bar	F-07	Porting progress and cancellation	dialogs/dialogs_widget.cpp:1490	PortBar	review	Allow cancellation with no unreviewed upload
+exd_radar	F-03	Local keyword highlights	history/history_item.cpp:3303	Matches	port	Respect account scope, protected previews and notification mute
+exd_safety	F-03	Paste and suspicious link warnings	core/ui_integration.cpp:423	LinkWarning	port	Validate scheme and prevent accidental submission
+exd_settings_sync	F-08	Save, apply and remove local presets	settings/sections/settings_extera.cpp:5656	SavePreset	port	Retain local choice, limit fields and allow rollback
+exd_ttl_saver	SEC-01	Self-destructing media retention	window/window_session_controller.cpp:1774	Start	exclude	SEC-01 · respect official expiry
+exd_update_box	F-09	Update review and retry	dialogs/dialogs_widget.cpp:534	ShowUpdateBox	review	Use only independently verified Oblique packages
+extera_ai_chat	F-11	External agent and chat-triggered actions	extera/exd_ai_chat_section.cpp:956	AiChatSend	exclude	SEC-07 · no Telegram data or automatic user actions
+extera_app_icon	UI-13	App icon variants and shortcuts	window/main_window.cpp:154	Current	port	Use independent Oblique art and explicit user selection
+extera_badges	F-10	Client supporter badges	core/application.cpp:756	StartBadges	review	Independent visual, verified provenance, no rights
+extera_changelog	F-09	Change history	core/application.cpp:764	Start	port	Own version history and offline display
+extera_config	MIG-06	Sparse typed settings with schema upgrades	core/application.cpp:220	setWorkingDir	port	Typed subset only, no actions during import
+extera_cross_send	F-05	Choose another account to send	window/window_peer_menu.cpp:3890	AddSendFromAccountActions	review	Explicit account, recipient and confirmation at dispatch
+extera_emoji	SEC-01	Local premium emoji substitution	history/history_item.cpp:4848	ApplyLocalPremiumEmoji	exclude	SEC-01 · respect server entitlement
+extera_feed	F-03	Combined channel feed	core/local_url_handlers.cpp:1941	ShowChannelFeed	port	Category, archive, unread and hidden channels in one account
+extera_full_player	UI-12	Full player	media/player/media_player_widget.cpp:561	Show	port	Follow queue, progress, seek and volume with licensed inputs
+extera_lang	F-12	Custom Russian overlays and fallback labels	lang/lang_instance.cpp:798	ApplyRussian	port	Resolve keys, test long strings and language change
+extera_menu	F-03	Message quick actions	history/history_inner_widget.cpp:3786	AddMessageMenuActions	port	Respect ordering, confirmation and content rights
+extera_mtproxy	F-08	MTProto proxy preferences and selection	core/application.cpp:762	Start	review	No untrusted auto-selection or credential reuse
+extera_navigation	UI-04	Menu order and visibility	window/window_main_menu.cpp:1061	ApplyMenuLayout	port	Persist ordering and keyboard access
+extera_pdf_viewer	F-04	Internal PDF preview	data/data_document_resolver.cpp:377	Show	review	Sandbox decoder, bound size, handle unsupported platform
+extera_plugin_trust	F-07	Channel and hash trust rules	extera/extera_plugins_ui.cpp:3765	Verify	exclude	SEC-06 · do not inherit plugin approvals
+extera_plugins	F-07	In-process Python host and hooks	core/application.cpp:759	Start	review	Only an isolated opt-in runtime with typed capabilities
+extera_plugins_ui	F-07	Install, list, inspect and remove plugins	window/window_main_menu.cpp:872	ShowPluginsWindow	review	Disabled by default, consent and revocation visible
+extera_round_video	F-04	Prepare a circular video from a file	boxes/send_files_box.cpp:1514	ShowForPath	port	Preview, cancel, encode and send only on confirmation
+extera_streamer	F-05	Streamer redaction	tray.cpp:128	Active	review	Apply to all surfaces, no implicit global capture hooks
+extera_supporter_gifts	F-11	External gift issuer and display	core/application.cpp:758	Start	exclude	SEC-10 · no issuer identity, gift creation or false status
+extera_update	F-09	Legacy update channel and installer	core/application.cpp:760	Start	review	Signed new namespace, anti-rollback, no legacy scripts
+extera_utils	F-03	Text cleanup, number and time formatting	data/data_peer.cpp:317	FilterZalgo	port	Local display only, preserve original text
+extera_views	F-07	Plugin sheets and controls	extera/extera_plugins.cpp:2131	ShowSheet	review	Bound schema and require explicit capabilities
+extera_welcome	UI-13	Welcome and optional personalization	core/application.cpp:763	StartWelcome	port	No automated external messages or account actions
+extera_ws_proxy	F-08	Local websocket relay startup	core/application.cpp:761	Start	review	No unverified helpers, endpoints or automatic forwarding
+maw_api_credentials	SEC-02	Legacy application credentials	intro/intro_qr.cpp:11	-	exclude	SEC-02 · never read or distribute embedded credentials
+maw_bass_sounds	UI-07	Feedback on local UI actions	core/application.cpp:620	Init	port	Only licensed or synthetic sounds, mute and shutdown
+maw_glass	UI-02	Atmospheric background and layered panels	window/section_widget.cpp:507	PaintWallpaperSlice	port	Preserve blur, opacity and accent in four modes
+maw_litegram	UI-13	Per-surface decluttering	window/window_main_menu.cpp:781	HideCreate	port	Hide only selected UI, preserve sponsored messages
+maw_live_wallpapers	UI-11	Twenty-one downloadable backgrounds	extera/extera_ai_chat.cpp:397	DownloadVideo	indirect	Catalog and cache references, licensing and normal UI entry unresolved
+maw_margygram	F-11	Profile, badges, streaks and custom markup	core/application.cpp:757	Start	review	Local presentation only pending privacy review
+maw_media_filter	F-04	Transfer selected shared media type	info/media/info_media_list_widget.cpp:797	SetPendingSharedMediaType	port	Isolate media type by account and active viewer
+maw_motion	UI-10	Spring transitions and reduced motion	history/history_inner_widget.cpp:1846	SpringSoft	port	Clamp sampled progress and indices, stop offscreen work
+maw_music_island	UI-12	Floating music player	mainwidget.cpp:387	Widget	port	Playback, queue, authorized lyrics and clean shutdown
+maw_onboarding	UI-13	Sixteen-step onboarding	extera/extera_welcome.cpp:519	Show	port	Skip, resume and persist without external actions
+maw_optimization	PERF-05	Quality profiles, memory and cache limits	settings/sections/settings_extera.cpp:5878	BuildSectionContent	port	Explicit changes and measured memory, no paging shortcuts
+maw_presets_store	UI-13	Preset catalog, preview, import and export	extera/extera_ai_chat.cpp:707	ShowStore	indirect	Only AI action route located, eventual direct consent UI
+maw_quick_chats_bar	UI-04	Favorite chat bar and ordering	mainwidget.cpp:379	Widget	port	Respect account ownership, overflow, split and removal
+maw_radial_menu	UI-13	Radial action menu	mainwindow.cpp:46	Enabled	hidden	UI-13 · include only, no external invocation
+maw_side_rail	UI-04	Side rail and bottom actions	window/window_filters_menu.cpp:522	TriggerItem	port	Reorder, compact, keyboard, safe entries only
+maw_studio_bg	UI-11	Procedural backgrounds and worker fallback	extera/maw_glass.cpp:996	Paint	port	Pause invisibly, handle device loss and preserve quality
+maw_typing_anim	UI-07	Typing and deletion feedback	history/view/controls/history_view_compose_controls.cpp:1311	Attach	port	IME preedit, reduced motion and cursor ownership
+maw_video_bg	UI-11	Local video and per-chat wallpapers	window/window_peer_menu.cpp:1997	ShowChatWallpaperBox	review	No implicit download, explicit selected files only
