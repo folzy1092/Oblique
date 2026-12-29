@@ -278,7 +278,8 @@ class Runner(unittest.TestCase):
 
     def test_windows_hosted_mesa_keeps_native_temp_separate_from_the_sandbox(self):
         ambient = {"SYSTEMROOT": r"C:\Windows", "GALLIUM_DRIVER": "llvmpipe",
-                   "GITHUB_ACTIONS": "true", "GITHUB_TOKEN": "private-test"}
+                   "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+                   "GITHUB_TOKEN": "private-test"}
         with patch.object(os, "name", "nt"), patch.dict(os.environ, ambient, clear=True):
             child = native.environment("sandbox")
             for key in ("TMP", "TEMP", "TMPDIR"):
@@ -286,6 +287,17 @@ class Runner(unittest.TestCase):
             for key in ("HOME", "APPDATA", "USERPROFILE", "LOCALAPPDATA"):
                 self.assertEqual(child[key], "sandbox")
             self.assertNotIn("GITHUB_TOKEN", child)
+
+    def test_windows_mesa_keeps_temp_isolated_without_a_hosted_runner(self):
+        base = {"SYSTEMROOT": r"C:\Windows", "GALLIUM_DRIVER": "llvmpipe"}
+        for metadata in ({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"},
+                         {"GITHUB_ACTIONS": "true"}, {"RUNNER_ENVIRONMENT": "github-hosted"}):
+            with self.subTest(metadata=metadata), patch.object(os, "name", "nt"), \
+                    patch.dict(os.environ, base | metadata, clear=True):
+                child = native.environment("sandbox")
+                self.assertEqual(child["GALLIUM_DRIVER"], "llvmpipe")
+                for key in ("TMP", "TEMP", "TMPDIR"):
+                    self.assertEqual(child[key], "sandbox")
 
     def test_software_renderer_request_is_visible_in_the_run_and_ci_log(self):
         self.backend.target = WINDOWS

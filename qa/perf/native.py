@@ -88,9 +88,10 @@ def environment(home):
         env["SYSTEMROOT"] = env["WINDIR"] = root
         if driver := requested_driver():
             env["GALLIUM_DRIVER"] = driver
-            if os.environ.get("GITHUB_ACTIONS") == "true":
-                # Same native temp parent as the successful capture child.
-                # The Rust lab creates and checks its own disposable profile.
+            if (os.environ.get("GITHUB_ACTIONS") == "true"
+                    and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"):
+                # Only disposable hosted runners clean the separate Rust
+                # profile after forced termination. Match the capture child.
                 for key in ("TMP", "TEMP", "TMPDIR"):
                     env[key] = str(temp_parent())
     return env
