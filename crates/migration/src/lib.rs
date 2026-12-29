@@ -392,10 +392,14 @@ impl Plan {
         check_cancel(cancel)?;
         let result = journal::commit(destination, &self.profile, &self.selection, cancel, || {
             check_cancel(cancel)?;
+            // The setup check can take time. A shared descriptor lock cannot
+            // prevent the original directory entry being replaced on Unix.
+            // Reopen and compare all approved inputs after the callback too.
+            check()?;
+            check_cancel(cancel)?;
             if let Input::Files(source, snapshot) = &self.input {
                 source.verify(snapshot)?;
             }
-            check()?;
             check_cancel(cancel)
         });
         drop(locked);
