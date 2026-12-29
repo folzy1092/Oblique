@@ -10,3 +10,11 @@ OpenSSL exception concerns the covered upstream code only. No Telegram
 logo, upstream application credentials, Python SDK or compiled MawGram
 client is included. See docs/mawgram.gitlinks for the reference tree's
 submodules. Those gitlinks are inventory data, not linked libraries.
+
+The HSL palette in crates/desktop/src/theme.rs adapts the tonal roles from
+[mawwki/lib_ui, style_core.cpp](https://github.com/mawwki/lib_ui/blob/71a6895cd9a525109865867744d6479470082fab/ui/style/style_core.cpp)
+at 71a6895cd9a525109865867744d6479470082fab to Rust and egui colors.
+Copyright (c) 2014–2026 The Telegram Desktop Authors. GPL-3.0-or-later.
+The user interface and settings rules were written for Oblique. Their
+reference is the MawGram snapshot above, including extera_config.cpp and
+maw_presets_store.cpp. They do not include the original executable.

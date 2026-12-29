@@ -1,0 +1,29 @@
+[package]
+name = "oblique-migration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Read-only MawGram preferences importer and isolated recovery journal"
+
+[features]
+default = []
+fixtures = []
+
+[dependencies]
+cap-fs-ext = "4"
+cap-std = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+zeroize = "1.8"
+thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[dev-dependencies]
+tempfile = "3"

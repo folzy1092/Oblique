@@ -1,0 +1,14 @@
+# Security review register
+
+|Severity|Trust boundary|Mitigation or evidence|Remaining acceptance|
+|---|---|---|---|
+|P0|Legacy authorization, lock and wallet|Exclude credential files and old trust lists. Never share an authorization profile.|No supported state-preserving path. MIG-12 blocked.|
+|P0|Account switch during RPC|Per-slot lease, generation check and separate encrypted records|Independent delayed completion, live revocation and cancellation tests|
+|P0|Local storage|Authenticated records, bounded writes, no plaintext fallback. Review found linked ancestors and writable open before unlock. Added handle-based traversal, pre-auth read and regression tests.|Native ACL and keychain tests, interrupted writes and hardware acceptance|
+|P0|Unknown messages, files and URLs|Bounded parsing and explicit actions. No automatic file execution or third-party requests.|TL, compressed file, media and content restrictions review|
+|P0|Updater / package origin|No silent updater, no release secrets in development, no old feed|Owner key custody, signature, replay and atomic rollback tests|
+|P0|Python, JS, Mini Apps, SDK calls, payments|No legacy code execution or grants, no payment actions|Isolated runtime, consent, quotas and origin verification|
+|P1|Application API credentials|OS credential service only, no telemetry, no request to share secrets|Owner-provisioned test identity and real platform store checks|
+|P1|Supply chain|Cargo.lock, signed registry sources where available and license inventory|Review advisories and FFI reachability on all platforms|
+|P1|Legacy Ghost / protection bypass, impersonation, AI export|Intentionally excluded under Telegram API rules|Verify all normal read, typing and sponsored-message paths before production|
+|P2|Rendering and input|Bounded visible rows, explicit theme state|Matched native capture, screen reader, IME and frame measurements|

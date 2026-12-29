@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Resolve components individually under directory handles. Limit ambient path
+//! authority to the local filesystem root and never follow a selected link.
+use std::{
+    ffi::OsStr,
+    fs::{File, TryLockError},
+    io::{self, Read},
+    path::{Component, Path, PathBuf},
+};
+
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, DirBuilder, Metadata, OpenOptions};
+#[cfg(unix)]
+use cap_std::fs::{DirBuilderExt, OpenOptionsExt};
+use zeroize::Zeroizing;
+
+use crate::Error;
+
+pub(crate) type Identity = (u64, u64);
+
+pub(crate) fn identity(meta: &Metadata) -> Identity {
+    (meta.dev(), meta.ino())
+}
+
+fn safe_component(name: &OsStr) -> Result<(), Error> {
+    let s = name.to_str().ok_or(Error::UnsafePath)?;
+    if s.is_empty()
+        || s.ends_with([' ', '.'])
+        || s.contains([':', '/', '\\'])
+        || s.chars().any(char::is_control)
+    {
+        return Err(Error::UnsafePath);
+    }
+    let stem = s
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].into_iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    }) {
+        return Err(Error::UnsafePath);
+    }
+    Ok(())
+}
+
+/// Reject user-provided parent traversals before converting relative paths to
+/// absolute paths. Only the explicit MawGram reader may select a tdata folder.
+pub(crate) fn checked_path(path: &Path, allow_tdata: bool) -> Result<PathBuf, Error> {
+    if path.as_os_str().is_empty()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+        || path.to_string_lossy().starts_with("//")
+    {
+        return Err(Error::UnsafePath);
+    }
+    #[cfg(windows)]
+    if path.components().any(|c| {
+        matches!(c, Component::Prefix(p)
+            if !matches!(p.kind(), std::path::Prefix::Disk(_)))
+    }) {
+        return Err(Error::UnsafePath);
+    }
+    let path = std::path::absolute(path)?;
+    for c in path.components() {
+        if let Component::Normal(name) = c {
+            safe_component(name)?;
+            if !allow_tdata && name.eq_ignore_ascii_case("tdata") {
+                return Err(Error::UnsafePath);
+            }
+        }
+    }
+    if path.file_name().is_none() {
+        return Err(Error::UnsafePath);
+    }
+    Ok(path)
+}
+
+fn is_link(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt as _;
+        // All reparse points, including junctions and cloud placeholders.
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.is_symlink()
+}
+
+fn child(dir: &Dir, name: &OsStr) -> Result<Dir, Error> {
+    let meta = dir.symlink_metadata(name)?;
+    if is_link(&meta) || !meta.is_dir() {
+        return Err(Error::UnsafePath);
+    }
+    let opened = dir.open_dir_nofollow(name)?;
+    let after = opened.dir_metadata()?;
+    #[cfg(unix)]
+    if identity(&meta) != identity(&after) {
+        return Err(Error::SourceChanged);
+    }
+    if is_link(&after) {
+        return Err(Error::UnsafePath);
+    }
+    Ok(opened)
+}
+
+pub(crate) fn open_dir(path: &Path) -> Result<Dir, Error> {
+    let root = path
+        .ancestors()
+        .last()
+        .filter(|root| root.is_absolute())
+        .ok_or(Error::UnsafePath)?;
+    let mut dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => dir = child(&dir, name)?,
+            Component::ParentDir => return Err(Error::UnsafePath),
+            _ => (),
+        }
+    }
+    Ok(dir)
+}
+
+pub(crate) fn private_dir(path: &Path, create: bool) -> Result<Dir, Error> {
+    let path = checked_path(path, false)?;
+    let parent = open_dir(path.parent().ok_or(Error::UnsafePath)?)?;
+    let name = path.file_name().ok_or(Error::UnsafePath)?;
+    if create {
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        #[cfg(not(unix))]
+        builder.recursive(false);
+        match parent.create_dir_with(name, &builder) {
+            Ok(()) => sync_dir(&parent)?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let dir = child(&parent, name)?;
+    private(&dir.dir_metadata()?)?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn private(meta: &Metadata) -> Result<(), Error> {
+    use cap_std::fs::MetadataExt as _;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(Error::Permission);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn private(_: &Metadata) -> Result<(), Error> {
+    // Non-sensitive preferences only. Windows inherits the per-user app
+    // directory ACL. Verifying DACL policy is a separate native release gate.
+    Ok(())
+}
+
+pub(crate) fn sync_dir(dir: &Dir) -> Result<(), Error> {
+    // Directory handles may be O_PATH. Reopen "." for fsync on Unix.
+    #[cfg(unix)]
+    dir.open(".")?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+pub(crate) fn ensure_space(dir: &Dir, bytes: u64) -> Result<(), Error> {
+    #[cfg(unix)]
+    {
+        let stat = rustix::fs::fstatvfs(dir).map_err(|e| Error::from(io::Error::from(e)))?;
+        let available = stat.f_bavail.saturating_mul(stat.f_frsize);
+        if available < bytes {
+            return Err(Error::NoSpace);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (dir, bytes);
+    Ok(())
+}
+
+/// Fresh files are created with exclusive create, never truncate or replace.
+pub(crate) fn create_new(dir: &Dir, name: &str) -> Result<File, Error> {
+    safe_component(OsStr::new(name))?;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    options.mode(0o600);
+    Ok(dir.open_with(name, &options)?.into_std())
+}
+
+/// Only ordinary, single-link local files are opened. O_NONBLOCK avoids a
+/// blocking FIFO open if an input is swapped after the metadata check.
+fn open_file(dir: &Dir, name: &OsStr, private_file: bool) -> Result<(File, Metadata), Error> {
+    safe_component(name)?;
+    let before = dir.symlink_metadata(name)?;
+    if is_link(&before) || !before.is_file() {
+        return Err(Error::UnsafePath);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    let file = dir.open_with(name, &options)?;
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    if identity(&before) != identity(&meta) {
+        return Err(Error::SourceChanged);
+    }
+    if !meta.is_file() || is_link(&meta) || meta.nlink() != 1 {
+        return Err(Error::UnsafePath);
+    }
+    if private_file {
+        private(&meta)?;
+    }
+    Ok((file.into_std(), meta))
+}
+
+fn lock_error(error: TryLockError) -> Error {
+    match error {
+        TryLockError::WouldBlock => Error::Busy,
+        TryLockError::Error(e) => e.into(),
+    }
+}
+
+pub(crate) fn journal_lock(
+    dir: &Dir,
+    create: bool,
+    exclusive: bool,
+) -> Result<Option<File>, Error> {
+    let name = "oblique-migration-v1.lock";
+    let lock = match open_file(dir, OsStr::new(name), true) {
+        Ok((file, meta)) if meta.len() == 0 => file,
+        Ok(_) => return Err(Error::ProfileConflict),
+        Err(Error::Missing) => {
+            if dir.entries()?.next().transpose()?.is_some() {
+                return Err(Error::ProfileConflict);
+            }
+            if !create {
+                return Ok(None);
+            }
+            create_new(dir, name)?
+        }
+        Err(error) => return Err(error),
+    };
+    if exclusive {
+        lock.try_lock().map_err(lock_error)?;
+    } else {
+        lock.try_lock_shared().map_err(lock_error)?;
+    }
+    Ok(Some(lock))
+}
+
+pub(crate) struct Input {
+    pub(crate) data: Zeroizing<Vec<u8>>,
+    pub(crate) id: Identity,
+    pub(crate) lock: File,
+}
+
+pub(crate) fn read_file(
+    dir: &Dir,
+    name: &OsStr,
+    max: u64,
+    private_file: bool,
+) -> Result<Input, Error> {
+    let (mut file, meta) = open_file(dir, name, private_file)?;
+    file.try_lock_shared().map_err(lock_error)?;
+    let len = meta.len();
+    if len > max {
+        return Err(Error::TooLarge);
+    }
+    let mut data = Zeroizing::new(Vec::with_capacity(len as usize + 1));
+    (&mut file).take(len + 1).read_to_end(&mut data)?;
+    if data.len() as u64 != len || file.metadata()?.len() != len {
+        return Err(Error::SourceChanged);
+    }
+    Ok(Input {
+        data,
+        id: identity(&meta),
+        lock: file,
+    })
+}

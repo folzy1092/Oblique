@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Import only reviewed, non-sensitive MawGram preferences. No account database,
+//! authentication material, plugins, external files or network program is opened.
+//! Previews are read-only. Commit requires the same source and a private, isolated
+//! destination. A separate opt-in feature exercises ordered **synthetic** slots.
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "fixtures")]
+mod fixtures;
+mod journal;
+mod paths;
+mod rules;
+mod settings;
+mod source;
+
+use std::{
+    fmt, io,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "fixtures")]
+pub use fixtures::{FixtureView, preview_fixture, write_fixture};
+pub use journal::{reopen, rollback};
+pub use settings::{Preferences, Style};
+pub use source::{MawGramVersion, preview_mawgram, preview_preset};
+
+/// No variant here grants access to a Telegram session.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum AuthStatus {
+    Unsupported,
+    #[cfg(feature = "fixtures")]
+    SyntheticOnly,
+}
+
+/// Counts describe the selected safe inputs only. A real account count and
+/// active slot are unknown, represented as 0 and None when auth is unsupported.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Summary {
+    pub accounts: usize,
+    pub active: Option<u8>,
+    pub auth: AuthStatus,
+    /// Explicit settings across the main config and any saved presets.
+    pub accepted: usize,
+    /// Unknown, nonportable or deliberately excluded values. No raw names.
+    pub skipped: usize,
+    /// Numeric limits or rail items adjusted to the supported consumer.
+    pub adjusted: usize,
+    pub presets: usize,
+    pub source_bytes: u64,
+    /// Conservative estimate for the next journal entry, including metadata.
+    pub required_bytes: u64,
+}
+
+/// A verified portable preference set, never a Telegram identity or session.
+/// Only the opt-in fixture format can populate slots and per-slot view data.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    summary: Summary,
+    preferences: Preferences,
+    presets: Vec<Preferences>,
+    #[cfg(feature = "fixtures")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    slots: Vec<u8>,
+    #[cfg(feature = "fixtures")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    views: Vec<FixtureView>,
+}
+
+impl Profile {
+    pub fn summary(&self) -> &Summary {
+        &self.summary
+    }
+
+    pub fn slots(&self) -> &[u8] {
+        #[cfg(feature = "fixtures")]
+        {
+            &self.slots
+        }
+        #[cfg(not(feature = "fixtures"))]
+        {
+            &[]
+        }
+    }
+
+    pub fn active(&self) -> Option<u8> {
+        self.summary.active
+    }
+    pub fn style(&self) -> Style {
+        self.preferences.style()
+    }
+    pub fn accent(&self) -> [u8; 3] {
+        self.preferences.accent()
+    }
+    pub fn bool(&self, key: &str) -> Option<bool> {
+        self.preferences.bool(key)
+    }
+    pub fn integer(&self, key: &str) -> Option<i32> {
+        self.preferences.integer(key)
+    }
+    pub fn preferences(&self) -> &Preferences {
+        &self.preferences
+    }
+    /// Saved presets retain their settings, never their free-text names.
+    pub fn presets(&self) -> &[Preferences] {
+        &self.presets
+    }
+
+    /// Export the reviewed main preferences only. No account slots, identity,
+    /// diagnostics, presets or paths are present in this interchange format.
+    pub fn export_settings(&self) -> Result<Vec<u8>, Error> {
+        self.preferences.export()
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        let s = &self.summary;
+        if s.accounts != self.slots().len()
+            || s.presets != self.presets.len()
+            || s.presets > source::MAX_PRESETS
+            || s.accepted
+                != self.preferences.len() + self.presets.iter().map(Preferences::len).sum::<usize>()
+            || s.accepted == 0
+            || s.adjusted > s.accepted
+            || s.skipped > source::MAX_FIELDS * (source::MAX_PRESETS + 1)
+            || s.source_bytes == 0
+            || s.source_bytes > source::MAX_SOURCE_BYTES
+            || s.required_bytes < journal::OVERHEAD
+            || s.required_bytes > journal::MAX_ENTRY + journal::OVERHEAD
+        {
+            return Err(Error::CorruptJournal);
+        }
+        self.preferences.validate()?;
+        for preset in &self.presets {
+            if preset.len() == 0 {
+                return Err(Error::CorruptJournal);
+            }
+            preset.validate()?;
+        }
+        match s.auth {
+            AuthStatus::Unsupported => {
+                if s.accounts != 0 || s.active.is_some() {
+                    return Err(Error::CorruptJournal);
+                }
+                #[cfg(feature = "fixtures")]
+                if !self.views.is_empty() {
+                    return Err(Error::CorruptJournal);
+                }
+            }
+            #[cfg(feature = "fixtures")]
+            AuthStatus::SyntheticOnly => self.validate_fixture()?,
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Profile")
+            .field("summary", &self.summary)
+            .finish_non_exhaustive()
+    }
+}
+
+/// User-reviewed snapshot. The source path and digest are intentionally private
+/// and never persisted in the journal, exported or exposed through Debug.
+pub struct Plan {
+    source: source::Source,
+    snapshot: source::Snapshot,
+    profile: Profile,
+}
+
+impl fmt::Debug for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Plan")
+            .field("summary", &self.summary())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Plan {
+    pub fn summary(&self) -> &Summary {
+        self.profile.summary()
+    }
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    /// Call on an I/O worker only after the user confirms the preview.
+    /// Cancellation is honored until publication of the durable commit marker.
+    /// An identical retry returns the same profile without adding history.
+    pub fn commit(&self, destination: &Path, cancel: &AtomicBool) -> Result<Profile, Error> {
+        check_cancel(cancel)?;
+        let locked = self.source.verify(&self.snapshot)?;
+        self.source.check_destination(destination)?;
+        check_cancel(cancel)?;
+        let result = journal::commit(destination, &self.profile, || {
+            check_cancel(cancel)?;
+            self.source.verify(&self.snapshot)?;
+            check_cancel(cancel)
+        });
+        drop(locked);
+        result
+    }
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), Error> {
+    if cancel.load(Ordering::Acquire) {
+        Err(Error::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Errors are deliberately closed and path-free, even for malformed JSON.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum Error {
+    #[error("Choose the exact supported source or an exported MawGram preset.")]
+    UnsupportedSource,
+    #[error("Only MawGram 0.7.0 settings and v1 presets are supported.")]
+    UnsupportedSchema,
+    #[error("Choose a separate local directory without links, aliases or parent traversal.")]
+    UnsafePath,
+    #[error("The selected source or its required file is missing.")]
+    Missing,
+    #[error("Required local read or private storage permissions are missing.")]
+    Permission,
+    #[error("A file is in use. Close the source yourself before trying again.")]
+    Busy,
+    #[error("The selected data exceeds the import size or complexity limit.")]
+    TooLarge,
+    #[error("Invalid or ambiguous settings file. Keep the original and export a fresh preset.")]
+    Malformed,
+    #[error("An approved setting has an invalid type or value.")]
+    InvalidSetting,
+    #[error("No compatible settings were found. The original is unchanged.")]
+    NoSettings,
+    #[error("The settings checksum is incorrect.")]
+    Checksum,
+    #[error("The source changed after preview. Review a new preview.")]
+    SourceChanged,
+    #[error("An account slot is missing, duplicated, or outside the 0–99 range.")]
+    InvalidRoster,
+    #[error("This destination belongs to another profile or profile type.")]
+    ProfileConflict,
+    #[error("There is insufficient free space to commit the import.")]
+    NoSpace,
+    #[error("Migration was cancelled before commit.")]
+    Cancelled,
+    #[error("The recovery journal is damaged or incompatible. Preserve it for review.")]
+    CorruptJournal,
+    #[error("The migration history reached its storage limit. Choose a new private destination.")]
+    StorageLimit,
+    #[error("Publication may have completed. Reopen and verify the destination before retrying.")]
+    CheckAfterRestart,
+    #[error("A local file operation failed. Check the location and disk permissions.")]
+    Io,
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::NotFound => Self::Missing,
+            io::ErrorKind::PermissionDenied => Self::Permission,
+            io::ErrorKind::WouldBlock | io::ErrorKind::AlreadyExists => Self::Busy,
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Self::NoSpace,
+            _ => Self::Io,
+        }
+    }
+}
