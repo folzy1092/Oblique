@@ -7,6 +7,18 @@ mod deleted;
 #[cfg(test)]
 mod scaling;
 
+// Keep the existing Unicode scalar limits without allocating an intermediate
+// String or copying the rest of a long message.
+pub fn text_prefix(text: &str, limit: usize) -> &str {
+    if text.len() > limit
+        && let Some((end, _)) = text.char_indices().nth(limit)
+    {
+        &text[..end]
+    } else {
+        text
+    }
+}
+
 pub struct Sending {
     request: u64,
     text: String,
@@ -119,6 +131,7 @@ pub struct Model {
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
     pub filter: String,
+    filter_lower: String,
     pub archived: bool,
     pub filtered: Vec<usize>,
     pub timelines: HashMap<PeerId, Timeline>,
@@ -155,6 +168,7 @@ impl Model {
             dialogs: vec![],
             indices: HashMap::new(),
             filter: String::new(),
+            filter_lower: String::new(),
             archived: false,
             filtered: vec![],
             timelines: HashMap::new(),
@@ -220,21 +234,39 @@ impl Model {
         }
     }
     pub fn refilter(&mut self) {
+        self.reset_filter(self.filter.trim().to_lowercase());
+    }
+    // Only the query changed. Compare the normalized strings because adding
+    // a character can change the preceding one in Unicode lowercasing.
+    pub fn edit_filter(&mut self) {
+        let q = self.filter.trim().to_lowercase();
+        if q == self.filter_lower {
+            return;
+        }
+        if q.starts_with(&self.filter_lower) {
+            self.filtered
+                .retain(|&i| Self::matches(&self.dialogs[i], &q));
+            self.filter_lower = q;
+        } else {
+            self.reset_filter(q);
+        }
+    }
+    fn reset_filter(&mut self, q: String) {
+        self.filter_lower = q;
         self.filtered.clear();
         self.extend_filter(0);
     }
+    fn matches(d: &Dialog, q: &str) -> bool {
+        q.is_empty() || d.title.to_lowercase().contains(q) || d.preview.to_lowercase().contains(q)
+    }
     fn extend_filter(&mut self, start: usize) {
-        let q = self.filter.trim().to_lowercase();
         self.filtered.extend(
             self.dialogs
                 .iter()
                 .enumerate()
                 .skip(start)
                 .filter(|(_, d)| {
-                    d.archived == self.archived
-                        && (q.is_empty()
-                            || d.title.to_lowercase().contains(&q)
-                            || d.preview.to_lowercase().contains(&q))
+                    d.archived == self.archived && Self::matches(d, &self.filter_lower)
                 })
                 .map(|(i, _)| i),
         );
@@ -471,14 +503,11 @@ impl Model {
                 .as_deref()
                 .is_some_and(oblique_telegram::GroupInfo::hide_preview)
             {
-                dialog.preview = m.text.chars().take(256).collect();
+                dialog.preview = text_prefix(&m.text, 256).to_owned();
             }
-            if !self.filter.is_empty() {
-                let q = self.filter.trim().to_lowercase();
-                let d = &self.dialogs[index];
-                let matches = d.archived == self.archived
-                    && (d.title.to_lowercase().contains(&q)
-                        || d.preview.to_lowercase().contains(&q));
+            if !self.filter_lower.is_empty() {
+                let matches =
+                    dialog.archived == self.archived && Self::matches(dialog, &self.filter_lower);
                 match (matches, self.filtered.binary_search(&index)) {
                     (true, Err(at)) => self.filtered.insert(at, index),
                     (false, Ok(at)) => {

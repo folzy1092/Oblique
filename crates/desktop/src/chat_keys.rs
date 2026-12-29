@@ -182,11 +182,15 @@ impl Navigation {
             ctx.memory_mut(|mem| mem.request_focus(row_id(m.scope, primary)));
             ctx.request_repaint();
         } else if self.pane_action == Some(Action::Composer) && m.drafts_ready {
+            let first_enabled = !m.group_unavailable(primary);
+            let second = m
+                .secondary
+                .filter(|&peer| split && !m.group_unavailable(peer));
             ctx.memory_mut(|mem| {
                 let first = composer_id(m.scope, primary);
-                if let Some(other) = m.secondary.filter(|_| split && mem.has_focus(first)) {
+                if let Some(other) = second.filter(|_| !first_enabled || mem.has_focus(first)) {
                     mem.request_focus(composer_id(m.scope, other));
-                } else {
+                } else if first_enabled {
                     mem.request_focus(first);
                 }
             });
@@ -196,6 +200,14 @@ impl Navigation {
 
 pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
     let mut nav = Navigation::default();
+    // Revocation removes the editor even when it had focus. Do not keep
+    // an invisible search layer that consumes the next Escape.
+    for peer in [m.primary, m.secondary].into_iter().flatten() {
+        if m.group_unavailable(peer) && search_open(ctx, m.scope, peer) {
+            show_search(ctx, m.scope, peer, false);
+            ctx.memory_mut(|mem| mem.surrender_focus(search_id(m.scope, peer)));
+        }
+    }
     let Some(action) = take(ctx, m) else {
         return nav;
     };
@@ -216,7 +228,9 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
     match action {
         Action::Search => {
             if let Some(peer) = active {
-                show_search(ctx, scope, peer, true);
+                if !m.group_unavailable(peer) {
+                    show_search(ctx, scope, peer, true);
+                }
             } else {
                 ctx.memory_mut(|mem| mem.request_focus(list));
             }

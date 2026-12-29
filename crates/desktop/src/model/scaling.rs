@@ -25,6 +25,80 @@ fn message(peer: PeerId, id: i32) -> Message {
 }
 
 #[test]
+fn edited_search_matches_full_scan_after_unicode_changes_pages_and_live_events() {
+    let mut m = model(1);
+    fixture::load(&mut m, 30, 1);
+    m.dialogs[1].title = "ΟΣΑ".into();
+    m.dialogs[2].title = "İstanbul 👋".into();
+    fn edit(m: &mut Model, text: &str) {
+        m.filter = text.into();
+        m.edit_filter();
+        let q = text.trim().to_lowercase();
+        let expected: Vec<_> = m
+            .dialogs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| {
+                (d.archived == m.archived
+                    && (d.title.to_lowercase().contains(&q)
+                        || d.preview.to_lowercase().contains(&q)))
+                .then_some(i)
+            })
+            .collect();
+        assert_eq!(m.filtered, expected, "query={text:?}");
+    }
+    for query in [
+        " ΟΣ",
+        " ΟΣΑ ",
+        "",
+        "İ",
+        "İs",
+        "👋",
+        "👋 ",
+        "ф",
+        "ФО",
+        "фоток",
+    ] {
+        edit(&mut m, query);
+    }
+    let peer = PeerId(4);
+    let mut row = message(peer, 2);
+    row.text = "Фотоклуб".into();
+    m.ingest(m.scope, Event::Message(row));
+    edit(&mut m, "ФОТОКЛ");
+    assert_eq!(m.filtered.len(), 2);
+    m.ingest(m.scope, Event::DialogPinned { peer, pinned: true });
+    edit(&mut m, "ФОТОКЛУ");
+    m.ingest(
+        m.scope,
+        Event::Deleted {
+            peer: Some(peer),
+            ids: vec![MessageId(2)],
+        },
+    );
+    edit(&mut m, "фотоклуб");
+    assert_eq!(m.filtered.len(), 1);
+    m.select_folder(true);
+    edit(&mut m, "фотоклуб ");
+    let mut new = m.dialogs[1].clone();
+    new.peer = PeerId(31);
+    new.title = "Фотоклуб 🌙".into();
+    new.archived = true;
+    new.pinned = false;
+    m.ingest(
+        m.scope,
+        Event::Dialogs {
+            archived: true,
+            dialogs: vec![new],
+            more: false,
+        },
+    );
+    edit(&mut m, "фотоклуб 🌙");
+    assert_eq!(m.filtered, [30]);
+    edit(&mut m, "");
+}
+
+#[test]
 fn overlapping_pages_and_live_rows_keep_the_anchor_and_read_interval() {
     let peer = PeerId(1);
     let mut m = model(1);

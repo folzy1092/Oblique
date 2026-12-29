@@ -2,7 +2,7 @@ mod details;
 mod markers;
 
 use crate::chat_keys;
-use crate::model::{DialogPage, Model};
+use crate::model::{DialogPage, Model, text_prefix};
 use crate::profile::Settings;
 use crate::theme::Palette;
 use eframe::egui::{
@@ -10,6 +10,7 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
 };
 use oblique_telegram::{Command, PeerId};
+use std::borrow::Cow;
 
 pub enum Route {
     Player,
@@ -275,6 +276,43 @@ fn rail(ui: &mut Ui, m: &mut Model, p: Palette, s: &mut Settings) -> Option<Rout
     route
 }
 
+fn preview_line(text: &str, draft: bool) -> Cow<'_, str> {
+    let text = text_prefix(text, 85);
+    if !draft && !text.contains(['\n', '\r']) {
+        return Cow::Borrowed(text);
+    }
+    let prefix = if draft { "Черновик  " } else { "" };
+    let mut line = String::with_capacity(prefix.len() + text.len());
+    line.push_str(prefix);
+    line.extend(text.chars().map(|c| match c {
+        '\r' | '\n' => ' ',
+        c => c,
+    }));
+    Cow::Owned(line)
+}
+
+#[test]
+fn dialog_labels_preserve_character_limits_and_newlines() {
+    let long = "🇦🇲📆 أهلا Й\r\n".repeat(40);
+    let plain = "👋".repeat(90);
+    for text in ["", "Сбор в 8", "1\r2\n3", &plain, &long] {
+        for limit in [80, 85, 256] {
+            assert_eq!(
+                text_prefix(text, limit),
+                text.chars().take(limit).collect::<String>()
+            );
+        }
+        let expected = text
+            .chars()
+            .take(85)
+            .collect::<String>()
+            .replace(['\n', '\r'], " ");
+        assert_eq!(preview_line(text, false), expected);
+        assert_eq!(preview_line(text, true), format!("Черновик  {expected}"));
+    }
+    assert!(matches!(preview_line(&plain, false), Cow::Borrowed(_)));
+}
+
 fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usize>) {
     ui.add_space(4.);
     Frame::new()
@@ -298,7 +336,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         .char_limit(128),
                 );
                 if r.changed() {
-                    m.refilter();
+                    m.edit_filter();
                 }
             });
         });
@@ -476,22 +514,20 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     painter.text(
                         pos2(x, center.y - 10.),
                         Align2::LEFT_CENTER,
-                        d.title.chars().take(80).collect::<String>(),
+                        text_prefix(&d.title, 80),
                         FontId::proportional(16.),
                         p.text,
                     );
                     let draft = m.drafts.get(&d.peer.0).filter(|d| !d.is_empty());
                     let preview = if m.guard.transient(d.peer) {
-                        "Черновик только в памяти".to_owned()
-                    } else if let Some(text) = draft {
-                        format!("Черновик  {}", text.chars().take(85).collect::<String>())
+                        Cow::Borrowed("Черновик только в памяти")
                     } else {
-                        d.preview.chars().take(85).collect()
+                        preview_line(draft.unwrap_or(&d.preview), draft.is_some())
                     };
                     painter.text(
                         pos2(x, center.y + 12.),
                         Align2::LEFT_CENTER,
-                        preview.replace(['\n', '\r'], " "),
+                        preview,
                         FontId::proportional(14.),
                         if draft.is_some() { p.primary } else { p.muted },
                     );
@@ -505,6 +541,40 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
             chat_keys::open_passive(m, peer);
         }
     }
+}
+
+#[test]
+fn transient_composition_stays_out_of_the_dialog_list() {
+    use oblique_telegram::{AccountId, Scope};
+
+    let mut m = Model::new(Scope {
+        account: AccountId(2),
+        generation: 1,
+    });
+    crate::model::fixture::load(&mut m, 2, 4);
+    let ctx = egui::Context::default();
+    let settings = Settings::default();
+    let peer = PeerId(1);
+    m.drafts.insert(peer.0, "saved draft".into());
+    m.update_composer(&ctx, peer, "pin=0000".into());
+    assert!(m.guard.transient(peer));
+    let output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 600.))),
+            ..Default::default()
+        },
+        |ui| list(ui, &mut m, &settings, settings.theme.palette(false), None),
+    );
+    let mut warning = false;
+    for shape in &output.shapes {
+        if let egui::Shape::Text(t) = &shape.shape {
+            let line = t.galley.text();
+            assert!(!line.contains("saved draft") && !line.contains("pin=0000"));
+            warning |= line == "Черновик только в памяти";
+        }
+    }
+    output.drop_without_applying_deltas();
+    assert!(warning);
 }
 
 #[test]

@@ -19,6 +19,39 @@ always leaves the comparison inconclusive. Do not reduce quality for a score.
 |---|---|---|---|
 |Paired launch, interaction, frames, idle, media, soak|Pending|Pending|No paired acceptance data|
 
+## History buffer check
+
+The [offline test](crates/desktop/src/model/scaling.rs) keeps seven independent
+models alive, each with 10,000 dialogs. The desktop normally holds one active
+model. This stress test uses no live accounts or network. Each model receives
+100,000 messages in 50-row pages from newest to oldest, then one live message.
+The deterministic text includes Cyrillic, Arabic, emoji and a long message
+every 257 rows. The test compares every field against the earlier Rust
+`Vec::append` path from `d5469a8`, then deletes 10,000 IDs per model and
+checks the complete surviving order. Run it separately from timing trials.
+
+```sh
+cargo test --locked --release -p oblique --features lab model::scaling -- --include-ignored --nocapture --test-threads=1
+```
+
+One local structural check on Linux x86_64 used rustc 1.101.0 and debug lab
+dependencies. Each `Message` occupied 56 bytes in the row buffer. The values
+below are summed `capacity() × size_of::<Message>()` across seven models.
+
+|Checkpoint|Previous vector, bytes|Double-ended queue, bytes|
+|---|---:|---:|
+|After all history pages|39,200,000|41,431,656|
+|After the next live message in each chat|78,400,000|41,431,656|
+
+When full, a large queue requests an extra eighth of its row count. This
+uses additional space before the first live message in this test. The vector
+copied 699,650,000 existing rows across 13,993 prepends. The queue grew on
+406 of those prepends. The sum of row counts at growth was 5,965,050.
+Actual bytes moved depend on the allocator and queue layout. These figures
+exclude the text allocations, dialogs, renderer and other process memory.
+Timing and parity with MawGram still require paired release trials on
+Apple Silicon and Windows x64.
+
 ## Linux driver check, 2026-12-29 22:14 UTC
 
 [Harness](docs/PERF_HARNESS.md) at 53323c5 passed 10 local tests. The

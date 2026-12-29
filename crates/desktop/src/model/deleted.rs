@@ -61,7 +61,7 @@ impl Model {
 
         // Clearing previews can only remove filter hits. Check the title of
         // each affected hit, without lowercasing unrelated titles or previews.
-        let query = self.filter.trim();
+        let query = self.filter_lower.as_str();
         if let Some(peer) = peer {
             if let Some(&i) = self.indices.get(&peer)
                 && deleted(&self.dialogs[i].top_message)
@@ -70,7 +70,7 @@ impl Model {
                 d.preview.clear();
                 if !query.is_empty()
                     && let Ok(at) = self.filtered.binary_search(&i)
-                    && !d.title.to_lowercase().contains(&query.to_lowercase())
+                    && !d.title.to_lowercase().contains(query)
                 {
                     self.filtered.remove(at);
                 }
@@ -82,12 +82,11 @@ impl Model {
                 }
             }
             if !query.is_empty() {
-                let query = query.to_lowercase();
                 self.filtered.retain(|&i| {
                     let d = &self.dialogs[i];
                     !applies(d.peer)
                         || !deleted(&d.top_message)
-                        || d.title.to_lowercase().contains(&query)
+                        || d.title.to_lowercase().contains(query)
                 });
             }
         }

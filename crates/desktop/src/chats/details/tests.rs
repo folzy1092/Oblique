@@ -371,3 +371,47 @@ fn compact_permissions_scroll_and_backdrop_dismissal_does_not_activate_history()
     assert_eq!(m.primary, Some(FIRST));
     assert!(m.timelines[&FIRST].passive);
 }
+
+#[test]
+fn revocation_closes_search_and_shortcuts_cannot_reopen_hidden_editors() {
+    use crate::chat_keys;
+    let ctx = Context::default();
+    let size = vec2(420., 480.);
+    let mut s = Settings::default();
+    let mut m = model(false);
+    let key = |key, modifiers| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                modifiers,
+                pressed,
+                repeat: false,
+                physical_key: None,
+            })
+            .into()
+    };
+    let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+    draw(&ctx, &mut m, &mut s, size, vec![]);
+    draw(&ctx, &mut m, &mut s, size, key(Key::F, ctrl));
+    assert!(chat_keys::search_open(&ctx, m.scope, FIRST));
+    m.ingest(
+        m.scope,
+        Network::Groups(vec![(FIRST, GroupInfo::Unavailable.into())]),
+    );
+    draw(&ctx, &mut m, &mut s, size, vec![]);
+    assert!(!chat_keys::search_open(&ctx, m.scope, FIRST));
+    for modifier in [ctrl, Modifiers::COMMAND | Modifiers::MAC_CMD] {
+        draw(&ctx, &mut m, &mut s, size, key(Key::F, modifier));
+        assert!(!chat_keys::search_open(&ctx, m.scope, FIRST));
+        draw(&ctx, &mut m, &mut s, size, key(Key::F6, modifier));
+        assert!(!ctx.memory(|mem| mem.has_focus(chat_keys::composer_id(m.scope, FIRST))));
+    }
+    draw(
+        &ctx,
+        &mut m,
+        &mut s,
+        size,
+        key(Key::Escape, Modifiers::NONE),
+    );
+    assert!(m.primary.is_none());
+}
