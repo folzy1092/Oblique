@@ -11,6 +11,12 @@ from identity import REPOSITORY
 
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 NOTICE = re.compile(r"(?:licen[cs]e|unlicense|notice|copyright|copying)(?:$|[-_.].*)", re.I)
+# These four files implement or test NSCopying. None contains a license notice.
+COPYING_MODULES = {
+    f"objc2-foundation-{version}/src/{module}"
+    for version in ("0.2.2", "0.3.2")
+    for module in ("copying.rs", "tests/copying.rs")
+}
 
 
 LICENSES = Path(__file__).resolve().parent / "licenses"
@@ -24,6 +30,8 @@ def supplements():
                 f"License supplement changed: {name}")
     for entry in index["source"]:
         require(entry["texts"].keys() <= index["hashes"].keys(), "Unknown license supplement")
+        if "SPDX-MIT-template.txt" in entry["texts"]:
+            require(entry.get("review"), "Reference templates require notice review")
         for key in entry["crates"]:
             require(key not in grouped, "Duplicate supplemental license mapping")
             grouped[key] = entry
@@ -44,6 +52,8 @@ def license_files(crate, revision=None):
                 require(member.size < 65536, "Oversized Cargo provenance")
                 source = json.loads(members.extractfile(member).read())["git"]
                 verified = source["sha1"] == revision and not source.get("dirty", False)
+                continue
+            if member.name in COPYING_MODULES:
                 continue
             if not member.isfile() or not (NOTICE.fullmatch(path.name)
                     or (path.parent.name == "fonts" and path.suffix == ".txt")):
@@ -90,8 +100,6 @@ def component(package, build, checksums, notices):
     for filename, url in extra.get("texts", {}).items():
         files.append(filename)
         notices.write(f"\n--- {url} ---\n".encode() + (LICENSES / filename).read_bytes() + b"\n")
-    if "manifest" in extra:
-        notices.write((extra["manifest"] + "\n").encode())
     review = extra.get("review") if files else "No bundled license text. Review before publication."
     if review:
         notices.write((review + "\n").encode())

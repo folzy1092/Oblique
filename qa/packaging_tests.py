@@ -9,6 +9,7 @@ import struct
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from xml.etree import ElementTree
 from zipfile import ZipFile, ZipInfo
@@ -341,6 +342,50 @@ class PackageRules(unittest.TestCase):
             self.assertEqual(list(notices.license_files(archive, COMMIT)), [])
             with self.assertRaises(RuntimeError):
                 list(notices.license_files(archive, "0" * 40))
+
+    def test_apple_notice_evidence_and_review_flags(self):
+        manifest = notices.LICENSES / "dispatch-Cargo.toml.orig"
+        package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
+        self.assertEqual((package["name"], package["version"], package["authors"], package["license"]),
+                         ("dispatch", "0.2.0", ["Steven Sheldon"], "MIT"))
+        template = (notices.LICENSES / "SPDX-MIT-template.txt").read_bytes()
+        for name, version, filename, review in [
+                ("dispatch", "0.2.0", manifest.name, True),
+                ("objc2-foundation", "0.3.2", "objc2-LICENSE.md", True),
+                ("objc2-foundation", "0.2.2", "objc2-LICENSE.txt", False)]:
+            with self.subTest(version=version, name=name), tempfile.TemporaryDirectory() as root:
+                group = notices.SUPPLEMENTS[f"{name}@{version}"]
+                evidence = (notices.LICENSES / filename).read_bytes()
+                base = f"{name}-{version}"
+                archive = Path(root) / f"cache/fixture/{base}.crate"
+                archive.parent.mkdir(parents=True)
+                files = {".cargo_vcs_info.json": json.dumps({"git": {"sha1": group["commit"]}}).encode()}
+                if name == "objc2-foundation":
+                    files.update({"src/copying.rs": b"code", "src/tests/copying.rs": b"test",
+                                  "COPYING": b"Keep this notice"})
+                with tarfile.open(archive, "w:gz") as tar:
+                    for path, contents in files.items():
+                        record = tarfile.TarInfo(f"{base}/{path}")
+                        record.size = len(contents)
+                        tar.addfile(record, io.BytesIO(contents))
+                package = {"name": name, "version": version, "license": "MIT",
+                           "manifest_path": Path(root) / f"src/fixture/{base}/Cargo.toml",
+                           "source": notices.REGISTRY}
+                data = io.BytesIO()
+                item = notices.component(package, EXAMPLE, {(name, version): digest(archive)}, data)
+                body = data.getvalue()
+                self.assertIn(evidence, body)
+                if name == "objc2-foundation":
+                    self.assertNotIn(b"copying.rs", body)
+                    self.assertIn(b"Keep this notice", body)
+                if review:
+                    self.assertLess(body.index(evidence), body.index(template))
+                    self.assertIn("reference template", group["review"])
+                    self.assertIn(group["review"].encode(), body)
+                    self.assertEqual(item["properties"], [
+                        {"name": "oblique:notice-review", "value": group["review"]}])
+                else:
+                    self.assertNotIn(template, body)
 
     def test_workflow_boundaries(self):
         for path in (ROOT / ".github/workflows").glob("*.yml"):

@@ -120,8 +120,10 @@ Two macOS questions remain open for distribution review.
   applicable Apple agreements and confirm the obligations before publication.
 * [dispatch 0.2.0](https://github.com/SSheldon/rust-dispatch/blob/82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748/Cargo.toml)
   declares MIT and credits Steven Sheldon. Its source revision has no license
-  text. The package identifies the standard SPDX MIT template as a reference.
-  Obtain confirmation of attribution requirements before distribution.
+  text. The notices include the [original manifest](../packaging/licenses/dispatch-Cargo.toml.orig)
+  and identify the standard SPDX MIT template as a reference. Obtain
+  confirmation of attribution requirements before distribution.
 
-The SBOM flags the affected dependencies. License metadata and scanner results
-do not constitute legal clearance.
+The SBOM flags the affected dependencies. The [notice review](reviews/notices.md)
+records the exact revisions and verification results for both platforms.
+License metadata and scanner results do not constitute legal clearance.

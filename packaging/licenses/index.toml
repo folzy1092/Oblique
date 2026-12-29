@@ -1,4 +1,4 @@
-# Texts outside .crate archives, tied to the exact published source revision.
+# Supplemental license texts and evidence tied to the exact published source revision.
 # See docs/PACKAGING.md for the two macOS review items.
 
 [hashes]
@@ -6,6 +6,7 @@
 "accesskit-LICENSE-APACHE.txt" = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 "accesskit-LICENSE-MIT.txt" = "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
 "clipboard-win-LICENSE.txt" = "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+"dispatch-Cargo.toml.orig" = "05c60b829931ef7f1f130735843c11f5cf9cc69546eca5fc941d014781c68e31"
 "egui-LICENSE-APACHE.txt" = "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90"
 "egui-LICENSE-MIT.txt" = "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
 "gl-rs-LICENSE.txt" = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
@@ -53,10 +54,10 @@ commit = "b4167b582b2f75f9a1be75495c41b765344fd03c"
 crates = [
     "block2@0.6.2",
 ]
-review = "Review Apple SDK redistribution terms. See the upstream notice. Standard MIT terms follow as a reference."
+review = "Review Apple SDK redistribution terms. See the upstream notice. The SPDX MIT text is a reference template."
 [source.texts]
-"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
 "objc2-LICENSE.md" = "https://github.com/madsmtm/objc2/blob/b4167b582b2f75f9a1be75495c41b765344fd03c/LICENSE.md"
+"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
 
 [[source]]
 commit = "f5c82a7986ab40b61fc11969cdc10a243e73c175"
@@ -71,19 +72,19 @@ commit = "8852b424193ca41602281b3d7540d7c8ed51e49a"
 crates = [
     "dispatch2@0.3.1",
 ]
-review = "Review Apple SDK redistribution terms. See the upstream notice. Standard MIT terms follow as a reference."
+review = "Review Apple SDK redistribution terms. See the upstream notice. The SPDX MIT text is a reference template."
 [source.texts]
-"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
 "objc2-LICENSE.md" = "https://github.com/madsmtm/objc2/blob/8852b424193ca41602281b3d7540d7c8ed51e49a/LICENSE.md"
+"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
 
 [[source]]
 commit = "82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748"
 crates = [
     "dispatch@0.2.0",
 ]
-review = "Steven Sheldon declares MIT in rust-dispatch Cargo.toml. No license file was supplied. The SPDX text below is a reference template."
-manifest = "https://github.com/SSheldon/rust-dispatch/blob/82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748/Cargo.toml"
+review = "The rust-dispatch manifest names Steven Sheldon and declares MIT. No license file was supplied. The SPDX text is a reference template. Confirm attribution before distribution."
 [source.texts]
+"dispatch-Cargo.toml.orig" = "https://github.com/SSheldon/rust-dispatch/blob/82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748/Cargo.toml"
 "SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
 
 [[source]]
@@ -160,20 +161,20 @@ crates = [
     "objc2-io-surface@0.3.2",
     "objc2-uniform-type-identifiers@0.3.2",
 ]
-review = "Review Apple SDK redistribution terms. See the upstream notice. Standard MIT terms follow as a reference."
+review = "Review Apple SDK redistribution terms. See the upstream notice. The SPDX MIT text is a reference template."
 [source.texts]
-"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
 "objc2-LICENSE.md" = "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
 
 [[source]]
 commit = "8d214f5477365ffcbcbb7de058c86ed9a518efb7"
 crates = [
     "objc2-encode@4.1.0",
 ]
-review = "Review Apple SDK redistribution terms. See the upstream notice. Standard MIT terms follow as a reference."
+review = "Review Apple SDK redistribution terms. See the upstream notice. The SPDX MIT text is a reference template."
 [source.texts]
-"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
 "objc2-LICENSE.md" = "https://github.com/madsmtm/objc2/blob/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md"
+"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
 
 [[source]]
 commit = "5237cbf081d04ef75a1f6a207b4018e7c1ae7438"
@@ -188,10 +189,10 @@ commit = "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df"
 crates = [
     "objc2@0.6.5",
 ]
-review = "Review Apple SDK redistribution terms. See the upstream notice. Standard MIT terms follow as a reference."
+review = "Review Apple SDK redistribution terms. See the upstream notice. The SPDX MIT text is a reference template."
 [source.texts]
-"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
 "objc2-LICENSE.md" = "https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md"
+"SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
 
 [[source]]
 commit = "8271551172eb6fa4cba47369aedd93790c623df9"
