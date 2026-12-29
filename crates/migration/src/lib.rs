@@ -24,7 +24,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-pub use export::export_settings_to;
+pub use export::{export_settings_if, export_settings_to};
 #[cfg(feature = "fixtures")]
 pub use fixtures::{FixtureView, preview_fixture, write_fixture};
 pub use journal::{reopen, rollback};

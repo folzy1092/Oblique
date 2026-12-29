@@ -14,10 +14,39 @@ use crate::{Error, Profile, paths};
 /// Write a checksummed, settings-only export in a location explicitly selected
 /// by the user. Requires a new .obliquepreset path outside any tdata tree.
 pub fn export_settings_to(profile: &Profile, path: &Path) -> Result<(), Error> {
+    export_settings_if(profile, path, || true)
+}
+
+/// Export a reviewed settings profile only while the user still consents.
+/// An interrupted operation leaves an existing destination untouched.
+pub fn export_settings_if(
+    profile: &Profile,
+    path: &Path,
+    allowed: impl Fn() -> bool,
+) -> Result<(), Error> {
+    profile.validate()?;
+    let bytes = profile.export_settings()?;
+    publish_bytes_if(path, "obliquepreset", &bytes, allowed)
+}
+
+pub(crate) fn publish_bytes_if(
+    path: &Path,
+    extension: &str,
+    bytes: &[u8],
+    allowed: impl Fn() -> bool,
+) -> Result<(), Error> {
+    let guard = || {
+        if allowed() {
+            Ok(())
+        } else {
+            Err(Error::Cancelled)
+        }
+    };
+    guard()?;
     let checked = paths::checked_path(path, false)?;
     if !checked
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("obliquepreset"))
+        .is_some_and(|e| e.eq_ignore_ascii_case(extension))
     {
         return Err(Error::UnsupportedSource);
     }
@@ -28,15 +57,14 @@ pub fn export_settings_to(profile: &Profile, path: &Path) -> Result<(), Error> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
-    profile.validate()?;
-    let bytes = profile.export_settings()?;
     paths::ensure_space(&dir, bytes.len() as u64 + 4096)?;
     let mut random = [0_u8; 16];
     getrandom::fill(&mut random).map_err(|_| Error::Io)?;
     let temp = format!(".oblique-{:032x}.part", u128::from_ne_bytes(random));
     let mut file = paths::create_new(&dir, &temp)?;
     let result = (|| {
-        file.write_all(&bytes)?;
+        guard()?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         #[cfg(windows)]
         let publication = {
@@ -47,16 +75,18 @@ pub fn export_settings_to(profile: &Profile, path: &Path) -> Result<(), Error> {
             if staged != bytes || file.metadata()?.len() != bytes.len() as u64 {
                 return Err(Error::Checksum);
             }
+            guard()?;
             oblique_windows_shell::publish_stage(&file, name)
         };
         #[cfg(not(windows))]
         let publication = {
             drop(file);
             let staged = paths::read_file(&dir, OsStr::new(&temp), bytes.len() as u64, true)?;
-            if *staged.data != bytes {
+            if staged.data.as_slice() != bytes {
                 return Err(Error::Checksum);
             }
             drop(staged);
+            guard()?;
             publish(&dir, &temp, name)
         };
         publication.map_err(|e| match e.kind() {
@@ -83,4 +113,37 @@ fn publish(dir: &Dir, source: &str, target: &OsStr) -> io::Result<()> {
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn publish(dir: &Dir, source: &str, target: &OsStr) -> io::Result<()> {
     dir.hard_link(source, dir, target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, fs};
+
+    #[test]
+    fn export_cancel_during_publication_keeps_the_directory_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let root = dir.path().canonicalize().unwrap();
+        #[cfg(not(unix))]
+        let root = dir.path().to_path_buf();
+        let path = root.join("sample.test");
+        for cancel_at in 1..=3 {
+            let seen = Cell::new(0);
+            assert_eq!(
+                publish_bytes_if(&path, "test", b"synthetic", || {
+                    seen.set(seen.get() + 1);
+                    seen.get() < cancel_at
+                }),
+                Err(Error::Cancelled)
+            );
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        }
+        publish_bytes_if(&path, "test", b"original", || true).unwrap();
+        assert_eq!(
+            publish_bytes_if(&path, "test", b"overwrite", || true),
+            Err(Error::ExportExists)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+    }
 }
