@@ -69,6 +69,32 @@ impl Timeline {
         }
     }
 
+    fn anchor_index(&self) -> Option<usize> {
+        let (id, _) = self.anchor?;
+        self.rows.binary_search_by_key(&id.0, |row| row.id.0).ok()
+    }
+
+    fn reindex(&mut self, previous: Option<usize>) {
+        self.restore = true;
+        let anchor = previous.and_then(|before| {
+            let (id, _) = self.anchor?;
+            match self.rows.binary_search_by_key(&id.0, |row| row.id.0) {
+                Ok(after) => Some((before, after)),
+                Err(next) => {
+                    // The anchor was deleted. Start at its successor, or at
+                    // the final row if there are no newer messages left.
+                    self.anchor = self
+                        .rows
+                        .get(next)
+                        .or_else(|| self.rows.back())
+                        .map(|row| (row.id, 0.));
+                    None
+                }
+            }
+        });
+        self.heights.reindex(self.rows.len(), anchor);
+    }
+
     pub fn page(&mut self, peer: PeerId, mut incoming: Vec<Message>) {
         incoming.retain(|row| row.peer == peer);
         if incoming.is_empty() {
@@ -97,16 +123,13 @@ impl Timeline {
             return;
         }
         if incoming.last().is_some_and(|m| m.id.0 < self.rows[0].id.0) {
-            let anchor = self
-                .anchor
-                .and_then(|(id, _)| self.rows.binary_search_by_key(&id.0, |m| m.id.0).ok());
-            self.heights.prepend(incoming.len(), anchor);
+            let anchor = self.anchor_index();
             self.reserve_rows(incoming.len());
             for row in incoming.into_iter().rev() {
                 self.text_bytes += row.text.capacity();
                 self.rows.push_front(row);
             }
-            self.restore = true;
+            self.reindex(anchor);
         } else {
             for item in incoming {
                 self.upsert(item);
@@ -126,10 +149,10 @@ impl Timeline {
                 self.rows[index] = m;
             }
             Err(index) => {
-                self.heights.invalidate();
-                self.restore = true;
+                let anchor = self.anchor_index();
                 self.reserve_rows(1);
                 self.rows.insert(index, m);
+                self.reindex(anchor);
             }
         }
     }

@@ -283,6 +283,46 @@ fn count_limit_uses_recency_and_protects_outstanding_search_and_history() {
 }
 
 #[test]
+fn deleting_retained_replies_and_hits_keeps_the_surviving_tall_anchor() {
+    let peer = PeerId(1);
+    let mut m = model();
+    load(&mut m, peer, 300, 20);
+    let d = &mut m.dialogs[m.indices[&peer]];
+    d.read_inbox_max_id = MessageId(200);
+    d.top_message = MessageId(300);
+    d.unread = 100;
+    let t = m.timelines.get_mut(&peer).unwrap();
+    t.anchor = Some((MessageId(250), 160.5));
+    t.heights.prepare(450., t.rows.len());
+    t.heights.measure(249, 327.);
+    t.results.push(row(peer, 226, 20));
+    m.replies.insert(peer, MessageId(211));
+    m.primary = None;
+    m.trim_histories(0);
+    assert_eq!(m.timelines[&peer].rows[0].id, MessageId(200));
+
+    let delete = |ids: [i32; 2]| Event::Deleted {
+        peer: Some(peer),
+        ids: ids.map(MessageId).into(),
+    };
+    m.ingest(m.scope, delete([226, 211]));
+    assert!(!m.replies.contains_key(&peer));
+    let t = m.timelines.get_mut(&peer).unwrap();
+    assert!(t.results.is_empty() && t.restore);
+    assert_eq!(t.anchor, Some((MessageId(250), 160.5)));
+    assert_eq!(t.rows[48].id, MessageId(250));
+    t.heights.prepare(450., t.rows.len());
+    assert_eq!(t.heights.row(t.heights.top(48) + 160.5), 48);
+    check_bytes(t);
+
+    m.ingest(m.scope, delete([250, 251]));
+    let t = &m.timelines[&peer];
+    assert_eq!(t.anchor, Some((MessageId(252), 0.)));
+    assert_eq!(t.rows[0].id, MessageId(200));
+    check_bytes(t);
+}
+
+#[test]
 fn row_allocation_accounting_survives_overlaps_deletions_and_disconnect() {
     let mut m = model();
     let peer = PeerId(1);

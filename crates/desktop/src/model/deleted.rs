@@ -10,6 +10,10 @@ impl Timeline {
         };
         let start = self.rows.partition_point(|row| row.id.0 < first.0);
         let end = self.rows.partition_point(|row| row.id.0 <= last.0);
+        if start == end {
+            return;
+        }
+        let anchor = self.anchor_index();
         let mut keep = start;
         for i in start..end {
             let id = self.rows[i].id;
@@ -26,7 +30,7 @@ impl Timeline {
         if keep < end {
             // All removed rows are now together. Shift the shorter side once.
             self.drain_rows(keep..end);
-            self.heights.invalidate();
+            self.reindex(anchor);
         }
     }
 }

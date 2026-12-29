@@ -13,16 +13,16 @@ impl Heights {
     pub fn invalidate(&mut self) {
         *self = Self::default();
     }
-    // Prepending shifts all indices. Carry just the anchor measurement so
-    // a deep offset stays in that message without reindexing the whole chat.
-    pub fn prepend(&mut self, rows: usize, anchor: Option<usize>) {
+    // Keep a deep offset in the same message when row indices change.
+    // Only the surviving anchor needs its measurement before the next layout.
+    pub fn reindex(&mut self, count: usize, anchor: Option<(usize, usize)>) {
         let old = std::mem::take(self);
-        if let Some(index) = anchor
-            && let Some(&extra) = old.measured.get(&index)
+        if let Some((before, after)) = anchor
+            && let Some(&extra) = old.measured.get(&before)
         {
             self.width = old.width;
-            self.count = old.count + rows;
-            self.measure(index + rows, BASE + extra);
+            self.count = count;
+            self.measure(after, BASE + extra);
         }
     }
     // A stored scroll offset may be hundreds of pixels into a tall message.
