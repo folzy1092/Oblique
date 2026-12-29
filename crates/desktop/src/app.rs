@@ -61,6 +61,7 @@ pub struct App {
     page: Page,
     settings: Settings,
     wizard: Wizard,
+    updates: crate::updates::Updates,
     local: Option<Local>,
     model: Model,
     client: Option<Telegram>,
@@ -124,6 +125,7 @@ impl App {
             startup,
             settings,
             wizard,
+            updates: Default::default(),
             model,
             local: None,
             client: None,
@@ -364,6 +366,7 @@ impl App {
         });
         self.proxy.zeroize();
         self.read_error = false;
+        self.updates = Default::default();
         self.settings = Settings::default();
         self.go(Page::Unlock);
         self.run(ctx, move || {
@@ -638,6 +641,12 @@ impl App {
         );
         ui.label("github.com/folzy1092/Oblique");
         ui.label("Лицензия и уведомления включены в исходный код и сборку.");
+        if !self.startup.lab {
+            self.updates.ui(ui, self.startup.root.join("updates"));
+            if self.updates.busy() {
+                return;
+            }
+        }
         if p.action(ui, "Назад", false).clicked() {
             self.back();
         }
@@ -1095,10 +1104,13 @@ impl eframe::App for App {
         self.poll(ctx);
         if ctx.input(|i| i.viewport().close_requested())
             && !self.joining
-            && (self.job.is_some() || self.wizard.busy() || self.local.is_some())
+            && (self.job.is_some()
+                || self.wizard.busy()
+                || self.local.is_some()
+                || self.updates.busy())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if !self.wizard.busy() {
+            if !self.wizard.busy() && !self.updates.busy() {
                 self.defer(AfterSave::Close);
                 self.protect_on_error(ctx, AfterSave::Close);
             }
@@ -1119,6 +1131,7 @@ impl eframe::App for App {
         if self.local.is_some()
             && self.job.is_none()
             && !self.wizard.busy()
+            && !self.updates.busy()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L))
         {
             self.lock(&ctx);
@@ -1159,6 +1172,7 @@ impl eframe::App for App {
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && self.job.is_none()
             && !self.wizard.busy()
+            && !self.updates.busy()
         {
             match self.page {
                 Page::Chats if self.model.secondary.is_some() => self.model.secondary = None,

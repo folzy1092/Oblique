@@ -7,6 +7,7 @@ mod heights;
 mod model;
 mod profile;
 mod theme;
+mod updates;
 mod wizard;
 
 use eframe::egui;

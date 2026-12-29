@@ -3437,6 +3437,7 @@ dependencies = [
  "oblique-migration",
  "oblique-store",
  "oblique-telegram",
+ "oblique-update",
  "oblique-windows-shell",
  "rfd",
  "serde",
@@ -3512,6 +3513,22 @@ dependencies = [
  "tokio",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "oblique-update"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "cap-fs-ext",
+ "cap-std",
+ "hex",
+ "ring",
+ "rustix 1.1.7",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
