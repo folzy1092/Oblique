@@ -119,6 +119,10 @@ pub(crate) fn open(path: &Path) -> Result<(File, u64), Failure> {
     validate(path, AUDIO)?;
     let root = path.ancestors().last().ok_or(Failure::Path)?;
     let parent = path.parent().ok_or(Failure::Path)?;
+    // A mapped network share may have a normal drive letter. Check the
+    // volume class on the playback worker, before every open or seek.
+    #[cfg(windows)]
+    oblique_windows_shell::require_local_drive(root).map_err(|_| Failure::Path)?;
     let mut dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
     for component in parent.components() {
         if let Component::Normal(name) = component {

@@ -475,7 +475,13 @@ fn native_queue_buttons_and_compact_title_are_live() {
         draw(p, compact, vec![Event::PointerMoved(pos), button(true)]);
         draw(p, compact, vec![button(false)]).1
     };
+    player.picker = Some(Box::pin(async {
+        panic!("compact mode polled a native dialog")
+    }));
     assert!(click(&mut player, true, "first.wav"));
+    player.cancel_picker();
+    assert!(player.picker.is_none());
+    assert_eq!(player.control.lock().queue.items.len(), 2);
     click(&mut player, false, "Без повтора");
     assert_eq!(player.control.lock().queue.repeat, queue::Repeat::All);
     click(&mut player, false, "Вразброс");

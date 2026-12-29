@@ -288,6 +288,12 @@ pub struct Player {
 }
 
 impl Player {
+    /// Leaving the full player revokes only its unfinished file choice.
+    /// Existing playback and explicitly accepted queue entries survive.
+    pub fn cancel_picker(&mut self) {
+        self.picker = None;
+    }
+
     /// Do not reserve space in the chat when the queue is empty.
     pub fn has_selection(&self) -> bool {
         self.control.lock().queue.selected().is_some()

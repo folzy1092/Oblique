@@ -1,0 +1,95 @@
+# Первый запуск без Telegram
+
+[English](#english) · [Проверка архива](PACKAGING.md#check-a-download-before-opening-it)
+
+Проверяйте каждую сборку в новой локальной тестовой учётной записи ОС.
+Не открывайте личный профиль или папку `tdata`. В этом сценарии не нажимайте
+«Подключиться к Telegram». Защиту ОС оставьте включённой. Если запуск
+заблокирован, зафиксируйте этот результат и остановите проверку пакета.
+
+* **Windows x64.** Нужны совместимый драйвер OpenGL и
+  [Microsoft Visual C++ v14 Redistributable x64](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
+  Для проверки на чистой системе установите недостающие компоненты только
+  из официальных источников. Запустите проверенный MSI и откройте Oblique из меню
+  «Пуск». Для отдельной проверки ZIP распакуйте всю папку и откройте
+  `Oblique\oblique.exe`. Оба варианта используют один профиль в
+  `%LOCALAPPDATA%\folzy1092\Oblique\data`.
+* **Apple Silicon, включая M5.** Откройте проверенный DMG или распакуйте
+  ZIP. Скопируйте `Oblique.app` в папку приложений тестового пользователя
+  и откройте в Finder. Профиль расположен в
+  `~/Library/Application Support/io.github.folzy1092.Oblique`. У сборки
+  нет нотариального заверения Apple, поэтому Gatekeeper может её отклонить.
+
+## Перенос и откат
+
+1. Распакуйте [first-run.mawpreset](../qa/first-run.mawpreset) из папки
+   `qa` соответствующего архива исходников в обычную локальную папку.
+   Файл содержит четыре параметра оформления.
+2. Выберите «Перенести из MawGram» → «Открыть файл пресета». Укажите
+   распакованный файл. Ожидаются стиль **baseMD3**, 4 принятых параметра,
+   0 пропущенных и 0 скорректированных. Нажмите «Отменить», затем «Назад».
+   Закройте и снова откройте приложение. Отчёта о переносе быть не должно.
+3. Ещё раз выберите файл. Нажмите «Перенести настройки» → «Продолжить» →
+   «Семь» → «Последний». Дважды введите новую локальную фразу длиной
+   от 12 символов и нажмите «Создать локальный профиль». Ожидается
+   «Аккаунт №7». Все семь мест пусты, подключение к Telegram не требуется.
+4. Проверьте стиль в «Настройках». Закройте Oblique, запустите снова
+   и разблокируйте той же фразой. Номер 7 и стиль **baseMD3** должны сохраниться.
+5. Выберите «Настройки» → «Перенос из MawGram» → «Откатить перенос» →
+   «Подтвердить откат». После перезапуска ожидаются исходный стиль **MD3E**,
+   семь мест и активный номер 7. Убедитесь, что файл пресета не изменился.
+
+Для возврата к MawGram закройте Oblique и откройте прежнее приложение.
+Не удаляйте профили. Сообщите только версию ОС, модель процессора, формат
+пакета, SHA сборки и первый шаг, где результат разошёлся с ожидаемым.
+Не прикладывайте значения ключей, фразы, коды, снимки экрана с данными
+аккаунта и пути к личным файлам.
+
+## English
+
+Windows requires an OpenGL driver and the Microsoft Visual C++ v14 x64
+Redistributable. The packages rely on the operating system for both.
+Use a different disposable OS user for each package. Keep OS security checks
+enabled. Stop and record any block. After [verifying the archive](PACKAGING.md#check-a-download-before-opening-it),
+install the Windows x64 MSI and start Oblique from the Start menu, or extract
+the portable ZIP and run `Oblique\oblique.exe`. Both use the same OS user's
+profile. On Apple Silicon, including M5, copy `Oblique.app` from the DMG or
+extracted ZIP to the test user's Applications folder and launch from Finder.
+Gatekeeper may reject this ad-hoc build. The platform paths are listed above.
+
+1. Extract [qa/first-run.mawpreset](../qa/first-run.mawpreset) from the matching
+   source archive to a local folder. Never select personal files or `tdata`.
+   Leave **Подключиться к Telegram** untouched throughout this test.
+2. Choose **Перенести из MawGram** → **Открыть файл пресета** and select the
+   file. Expect **baseMD3**, 4 accepted, 0 skipped and 0 adjusted. Cancel with
+   **Отменить** → **Назад**. Reopen the app and check that there is no report.
+3. Repeat the preview. Choose **Перенести настройки** → **Продолжить** →
+   **Семь** → **Последний**. Enter a new local passphrase of at least 12
+   characters twice, then choose **Создать локальный профиль**. Expect seven
+   empty slots with slot 7 active. Check **baseMD3** in **Настройки**.
+4. Close, reopen and unlock. Verify slot 7 and **baseMD3**. Choose
+   **Настройки** → **Перенос из MawGram** → **Откатить перенос** →
+   **Подтвердить откат**. Reopen and verify **MD3E**, the same seven slots
+   and slot 7 active. The preset must remain unchanged.
+
+Keep both profiles intact. Close Oblique before returning to the original
+client. Report only the OS version, chip, package format, build commit and
+the first unexpected result. This check cannot establish Telegram login,
+legacy session transfer or chat rendering.
+
+## Project identity for separately approved network tests
+
+Only the project owner should provision the [project's API identity](https://core.telegram.org/api/obtaining_api_id)
+for an explicitly authorized isolated test. Use the OS credential manager.
+Do not supply values in chat, arguments, environment variables, files or CI.
+Neither value is a local passphrase, Telegram sign-in code or 2FA password.
+
+| Account or username | Windows Generic Credential target | macOS login keychain generic password service |
+|---|---|---|
+| `api_id` | `api_id.io.github.folzy1092.Oblique` | `io.github.folzy1092.Oblique` |
+| `api_hash` | `api_hash.io.github.folzy1092.Oblique` | `io.github.folzy1092.Oblique` |
+
+The two password fields contain the project's positive decimal ID and
+32-digit hexadecimal hash respectively. These names follow the
+[store reader](../crates/store/src/lib.rs) and the pinned keyring 3.6.3
+backends. Native provisioning and live sign-in still require verification.

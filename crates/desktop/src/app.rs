@@ -1060,7 +1060,8 @@ impl App {
                     return;
                 }
             }
-            ui.label("Нужна отдельная авторизация Telegram. Существующий сеанс MawGram останется доступным.");
+            ui.label("Для входа нужны параметры API проекта Oblique в системном хранилище. Сеанс MawGram останется доступным.");
+            ui.weak("Без подключения можно изменить настройки, выбрать аккаунт и открыть локальный плеер.");
             if self.client.is_none() {
                 if p.action(ui, "Подключиться к Telegram", true).clicked() {
                     self.connect(ui.ctx());
@@ -1393,6 +1394,7 @@ impl App {
             Page::Player => {
                 if ui.button("Назад").clicked() {
                     self.back();
+                    return;
                 }
                 if self.local.is_some() && !self.startup.lab {
                     self.player.ui(ui);
@@ -1534,6 +1536,9 @@ impl eframe::App for App {
                         }
                     });
                 });
+        }
+        if self.page != Page::Player {
+            self.player.cancel_picker();
         }
         if self.local.is_some()
             && self.page != Page::Player

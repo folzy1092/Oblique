@@ -1,0 +1,9 @@
+{
+  "format": "mawgram-preset-v1",
+  "settings": {
+    "md3": true,
+    "maw_glass": false,
+    "maw_base_md3": true,
+    "maw_accent_color": "#5080B3"
+  }
+}

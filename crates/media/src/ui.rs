@@ -158,7 +158,6 @@ impl Player {
     }
 
     fn snapshot(&mut self, ui: &Ui) -> State {
-        self.poll_picker(ui);
         let state = self.control.lock().clone();
         if state.status.active()
             && ui.is_visible()
@@ -240,6 +239,7 @@ impl Player {
     /// Expanded view. No audio is selected, opened or played automatically
     /// when this panel is first shown.
     pub fn ui(&mut self, ui: &mut Ui) {
+        self.poll_picker(ui);
         let state = self.snapshot(ui);
         ui.horizontal(|ui| {
             ui.heading("Плеер");

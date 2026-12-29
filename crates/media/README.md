@@ -31,9 +31,11 @@ The native picker opens only after an explicit click. Adding files does
 not start playback. Opening is read-only and handle-relative. Components
 are checked for symlinks, Windows reparse points, traversal and device
 names. Reject tdata paths, UNC paths, alternate streams, special files
-and hard links. The operating system can still mount a remote filesystem
-under a local path. The picker and system audio configuration are trusted
-OS facilities. Do not use this boundary for unattended remote attachments.
+and hard links. Before opening a Windows drive root, the playback worker
+rejects mapped shares and unknown drive types. The operating system can
+still mount a remote filesystem under a local path. The picker and system
+audio configuration are trusted OS facilities. Do not use this boundary
+for unattended remote attachments.
 
 | Resource | Bound |
 | --- | --- |

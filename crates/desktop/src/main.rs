@@ -56,8 +56,9 @@ fn lab_dir(temp: &tempfile::TempDir) -> std::io::Result<PathBuf> {
 impl Startup {
     fn prepare() -> Result<Self, &'static str> {
         #[cfg(windows)]
-        oblique_windows_shell::set_identity()
-            .map_err(|_| "Windows application identity unavailable")?;
+        oblique_windows_shell::set_identity().map_err(
+            |_| "Не удалось задать идентификатор Oblique в Windows. Проверьте установку приложения.",
+        )?;
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         #[cfg(feature = "lab")]
         if args.len() == 1 && (args[0] == "--lab" || args[0] == "--lab-wizard") {
@@ -77,11 +78,11 @@ impl Startup {
             return Err("Unsupported startup argument. No profile opened.");
         }
         let root = directories::ProjectDirs::from("io.github", "folzy1092", "Oblique")
-            .ok_or("No per-user data directory")?
+            .ok_or("Не найдена личная папка для данных. Проверьте локальную учётную запись ОС.")?
             .data_local_dir()
             .to_owned();
         oblique_store::private_directory(&root)
-            .map_err(|_| "Cannot open a private per-user data directory")?;
+            .map_err(|_| "Не удалось открыть личную папку Oblique. Проверьте свободное место и права доступа. Используйте локальную папку без ссылок. Не удаляйте профиль.")?;
         Ok(Self {
             root,
             lab: false,
@@ -123,6 +124,21 @@ fn icon() -> egui::IconData {
     }
 }
 
+// Finder and the Windows GUI subsystem normally hide standard error.
+// Keep command-line probes noninteractive, including rejected lab flags.
+// Only static messages can reach the dialog. Never include paths or driver output.
+fn stop_launch(message: &'static str, code: i32) -> ! {
+    eprintln!("{message}");
+    if cfg!(any(windows, target_os = "macos")) && std::env::args_os().nth(1).is_none() {
+        let _ = rfd::MessageDialog::new()
+            .set_title("Не удалось открыть Oblique")
+            .set_level(rfd::MessageLevel::Error)
+            .set_description(message)
+            .show();
+    }
+    std::process::exit(code);
+}
+
 fn main() -> eframe::Result {
     #[cfg(feature = "lab")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--lab-capture")) {
@@ -130,10 +146,7 @@ fn main() -> eframe::Result {
     }
     let startup = match Startup::prepare() {
         Ok(startup) => startup,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }
+        Err(e) => stop_launch(e, 2),
     };
     let title = if startup.lab {
         "Oblique · Синтетический стенд"
@@ -154,4 +167,11 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(startup, &cc.egui_ctx)))),
     )
+    .unwrap_or_else(|_| {
+        stop_launch(
+            "Не удалось открыть окно приложения. Проверьте графический драйвер и поддержку OpenGL в этом сеансе.",
+            1,
+        )
+    });
+    Ok(())
 }

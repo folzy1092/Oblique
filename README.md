@@ -10,7 +10,18 @@
 заблокировано. Не используйте личные данные, не копируйте файлы авторизации
 и не запускайте оба приложения с одним профилем.
 
-## Быстрая проверка
+## Проверка установщика без входа
+
+После [проверки архива](docs/PACKAGING.md#check-a-download-before-opening-it)
+запустите Oblique в отдельной тестовой учётной записи ОС. Выберите
+«Начать с нуля», придумайте локальную фразу из 12 или более символов и
+нажмите «Создать локальный профиль». До подключения к Telegram доступны
+«Настройки», «Аккаунты», «Локальный плеер» и «Заблокировать». Чаты
+откроются только после авторизации. Для проверки переноса с нуля используйте
+[тестовый пресет и сценарий отката](docs/FIRST_RUN.md). Он не требует
+MawGram, данных Telegram или ключей API.
+
+## Стенд из исходного кода
 
 На Apple Silicon, включая M5, собирайте нативный arm64. На Windows используйте
 x64 и инструменты MSVC. Установите Git, rustup и средства разработки своей ОС
@@ -97,7 +108,15 @@ Apple Silicon macOS (arm64, including M5) and Windows x64. Rust port authors
 and maintainers are **@matveykurtov and @cocainemodel**. The UI currently uses
 Russian. Use only synthetic profiles in an isolated OS account.
 
-Install Git, rustup and the [native build tools](docs/PACKAGING.md). Run
+For a [verified development package](docs/PACKAGING.md#check-a-download-before-opening-it),
+open Oblique with no arguments in a disposable OS account. Choose **Начать с нуля**
+(start fresh), enter a new local passphrase of at least 12 characters twice
+and select **Создать локальный профиль**. Settings, empty account slots,
+the local player and locking work offline. Chat access requires authorization.
+The [installer checklist](docs/FIRST_RUN.md#english) covers preset import,
+restart and rollback without a Telegram account, project credentials or MawGram.
+
+For the separate lab, install Git, rustup and the [native build tools](docs/PACKAGING.md). Run
 `cargo run --locked -p oblique --features lab -- --lab-wizard` from a clean
 checkout. Select the first-run import button, the seven-account test profile
 and the transfer button. Continuing opens slot seven and dialog 601.

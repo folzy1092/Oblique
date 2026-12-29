@@ -987,3 +987,33 @@ fn fresh_vault_ignores_corrupt_selection_without_bypassing_the_lock() {
     assert_eq!(std::fs::read(&record).unwrap(), b"truncated");
     assert_eq!(reopen(&dest), Err(Error::CorruptJournal));
 }
+
+#[test]
+fn bundled_offline_first_run_preset_is_reversible() {
+    let lab = Lab::new();
+    let source = lab.path("first-run.mawpreset");
+    let sample = include_bytes!("../../../qa/first-run.mawpreset");
+    fs::write(&source, sample).unwrap();
+    let dest = lab.path("selection");
+    let plan = preview_preset(&source)
+        .unwrap()
+        .review_against(None)
+        .unwrap();
+    assert_eq!(plan.summary().accepted, 4);
+    assert_eq!((plan.summary().skipped, plan.summary().adjusted), (0, 0));
+    assert_eq!(plan.profile().style(), Style::BaseMd3);
+    assert_eq!(plan.summary().auth, AuthStatus::Unsupported);
+    assert_eq!(
+        plan.commit(&dest, &AtomicBool::new(true)),
+        Err(Error::Cancelled)
+    );
+    assert!(reopen(&dest).unwrap().is_none());
+    let selected = plan.commit(&dest, &GO).unwrap();
+    assert_eq!(reopen(&dest).unwrap().as_ref(), Some(&selected));
+    assert_eq!(
+        oblique_migration::rollback_if(&dest, &selected, &GO).unwrap(),
+        None
+    );
+    assert!(reopen(&dest).unwrap().is_none());
+    assert_eq!(fs::read(source).unwrap(), sample);
+}
