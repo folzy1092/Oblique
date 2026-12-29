@@ -38,3 +38,23 @@ hardware power loss.
 * MIG-12 remains blocked. Windows x64 and macOS on Apple Silicon M5 still need
   native installation, first-run UI, cancellation, crash recovery and rollback
   checks. Safe legacy authorization and account migration remain unverified.
+
+## Follow-up on 9a57609 and e0045dc
+
+The independent rerun of eleven regressions passed on the development host.
+A stale first-run form can no longer publish a vault after another window
+has rolled back the approved selection. A separate fresh start can proceed
+without reading a damaged record while keeping the same exclusive lock.
+
+The interrupted import and interrupted undo paths passed in both directions.
+An accepted import followed by a second interrupted publication retained the
+first encrypted checkpoint and all 28 synthetic records in seven slots.
+The UI now warns at login and offers explicit recovery for an interrupted
+undo when the preceding selection matches the encrypted checkpoint. A third
+import made before resolving a missed second publication previously discarded
+that checkpoint. The regression now rolls back all three revisions and
+restores the original send-warning preference. A two-preset chain that
+changes related appearance flags matches a fresh start.
+
+The independent tests reconstruct process boundaries with generated inputs.
+They provide no evidence for transferring active Telegram sessions.

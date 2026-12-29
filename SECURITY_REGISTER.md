@@ -51,3 +51,21 @@ flags unmaintained chrono versions. The desktop clock now uses the Jiff
 version already linked by the transport. Cargo.lock can retain an optional
 chrono resolution through serde_with. Inspect the enabled graph and packaged
 SBOM for each native target. No advisory exception is configured.
+
+## Interrupted import and content protection
+
+* [Independent migration follow-up](docs/reviews/wizard-crosscheck.md) covers
+  stale windows, sparse settings replay, report-only undo and recovery after
+  an interrupted save. The two stores still publish separately. The app
+  reports differences and requests a decision before restoring settings.
+* At `58b3cb3` search results, deletion previews and the outgoing editor
+  respect known group restrictions. Replacement starts empty for protected
+  chats. At `528ca6f` the worker tightens permissions on overlapping dialog,
+  history and search responses before making new rows visible. No extra
+  permission is inferred from a missing peer. At `5473d07` logout and account
+  changes clear stale egui selections, popups and display searches. These
+  checks leave existing system clipboard contents untouched. Per-message
+  Telegram flags still govern private chats. Live revocations need testing.
+* `80e94d6` displays a short anonymous incoming call notice only in an
+  authorized chat view. It does not answer calls, request device access or
+  retain a call log. Real media and device support remain open.
