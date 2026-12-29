@@ -28,3 +28,16 @@ counts = Counter(row["Status"] for row in rows)
 print(f"{counts['ПРОВЕРЕНО']}/{len(ids)} ({100*counts['ПРОВЕРЕНО']/len(ids):.2f}%)")
 for status, count in sorted(counts.items()):
     print(f"{count} {status}  " + " ".join(r["ID"] for r in rows if r["Status"] == status))
+
+# Additional catalogs overlap the top-level requirements. Never add the
+# denominators together or treat a populated inventory as functional proof.
+for name in ("PARITY_MATRIX.tsv", "MIGRATION_MATRIX.tsv"):
+    with (ROOT / name).open(encoding="utf-8") as source:
+        catalog = list(csv.DictReader(source, delimiter="\t"))
+    if not catalog or len({r["id"] for r in catalog}) != len(catalog):
+        sys.exit(f"{name} empty or duplicate entries")
+    statistics = Counter(r["status"] for r in catalog)
+    if statistics.keys() - STATES:
+        sys.exit(f"Unknown states in {name}")
+    print(f"{name} {statistics['ПРОВЕРЕНО']}/{len(catalog)} "
+          f"({100*statistics['ПРОВЕРЕНО']/len(catalog):.2f}%)")

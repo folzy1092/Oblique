@@ -18,3 +18,20 @@ always leaves the comparison inconclusive. Do not reduce quality for a score.
 |Scenario|Original|Oblique|Verdict|
 |---|---|---|---|
 |Paired launch, interaction, frames, idle, media, soak|Pending|Pending|No paired acceptance data|
+
+## Linux driver check, 2026-12-29 22:14 UTC
+
+[Harness](docs/PERF_HARNESS.md) at 53323c5 passed 10 local tests. The
+unoptimized lab executable changed during integration. The sampled file had
+SHA-256 `41f4fcc322cf2d1e5e25403ce014dfd8e764643b9daea48515a6647fb3eff01d`.
+The host was also compiling and running screen captures on another display.
+
+|Isolated Xvfb, software GL|Observed|Tree RSS / PSS (KiB)|
+|---|---|---|
+|Fresh XDG cache, one start|Content 6,774 ms, first observable response 7,486 ms|137,048 / 93,774|
+|Reused XDG cache, one start|Content 4,194 ms, first observable response 5,106 ms|127,556 / 87,324|
+|3 s static|No change in CPU ticks at 100 Hz|127,044 / 87,195|
+|3 s scroll, invalid|Generator sent 27/30 inputs, visible updates in 3/3 probes|127,368 / 87,858|
+
+Both earlier preflights and the failed scroll trial were retained locally.
+These values include the driver. No performance gain can be inferred.
