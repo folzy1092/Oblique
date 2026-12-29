@@ -4,6 +4,7 @@
 import argparse
 import csv
 from io import StringIO
+from evidence import progress
 from pathlib import Path
 
 from catalog import (data_rows, labels, methods, modules, python_files, route,
@@ -58,6 +59,7 @@ def build(s, project):
     for row in parity:
         if row[0] == "MOD.extera_plugins":
             row[12] = "upstream synthetic hook test failed at line 193"
+    progress(parity, project)
     tables = {
         "MIGRATION_MATRIX.tsv": (MIG_COLUMNS, sorted(migration)),
         "PARITY_MATRIX.tsv": (PARITY_COLUMNS, sorted(parity)),
