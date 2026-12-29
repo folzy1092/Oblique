@@ -15,10 +15,19 @@ use crate::{Dialog, Failure, Message, MessageId, PeerId};
 
 const PAGE: i32 = 50;
 
-#[derive(Default)]
-pub(crate) struct Cursor {
-    offset: Option<(PeerRef, i32, i32)>,
-    done: bool,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Cursor {
+    #[default]
+    Start,
+    // A slice can contain only pins and the archive header. Resume from
+    // the start of the unpinned list without using an arbitrary pin's date.
+    Unpinned,
+    After {
+        peer: PeerRef,
+        id: i32,
+        date: i32,
+    },
+    End,
 }
 
 pub(crate) fn peer_id(peer: &e::Peer) -> Result<PeerId, Failure> {
@@ -180,20 +189,20 @@ pub(crate) fn project(raw: e::Message) -> Result<Option<Message>, Failure> {
 
 pub(crate) async fn dialogs(
     wire: &Wire,
-    cursor: &mut Cursor,
+    archived: bool,
+    cursor: Cursor,
     boxes: &mut MessageBoxes,
-) -> Result<Vec<Dialog>, Failure> {
-    if cursor.done {
-        return Ok(Vec::new());
-    }
-    let (offset_peer, offset_id, offset_date) = cursor
-        .offset
-        .map(|(peer, id, date)| (peer.into(), id, date))
-        .unwrap_or((e::InputPeer::Empty, 0, 0));
+) -> Result<(Vec<Dialog>, Cursor), Failure> {
+    let (offset_peer, offset_id, offset_date) = match cursor {
+        Cursor::Start | Cursor::Unpinned => (e::InputPeer::Empty, 0, 0),
+        Cursor::After { peer, id, date } => (peer.into(), id, date),
+        Cursor::End => return Ok((Vec::new(), Cursor::End)),
+    };
+    let folder = i32::from(archived);
     let reply = wire
         .invoke(&f::messages::GetDialogs {
-            exclude_pinned: cursor.offset.is_some(),
-            folder_id: None,
+            exclude_pinned: cursor != Cursor::Start,
+            folder_id: Some(folder),
             offset_peer,
             offset_id,
             offset_date,
@@ -203,8 +212,11 @@ pub(crate) async fn dialogs(
         .await?;
     let (dialogs, messages, users, chats, last) = match reply {
         e::messages::Dialogs::Dialogs(d) => (d.dialogs, d.messages, d.users, d.chats, true),
-        e::messages::Dialogs::Slice(d) => (d.dialogs, d.messages, d.users, d.chats, false),
-        e::messages::Dialogs::NotModified(_) => return Err(Failure::Protocol),
+        e::messages::Dialogs::Slice(d) if d.count >= 0 => {
+            let empty = d.dialogs.is_empty();
+            (d.dialogs, d.messages, d.users, d.chats, empty)
+        }
+        _ => return Err(Failure::Protocol),
     };
     if dialogs.len() > 1000 || messages.len() > 1000 {
         return Err(Failure::Protocol);
@@ -228,28 +240,30 @@ pub(crate) async fn dialogs(
         latest.insert(key, (date, preview));
     }
     let mut result = Vec::with_capacity(dialogs.len());
-    let mut next = None;
+    let mut anchors = Vec::new();
     for dialog in dialogs {
         let e::Dialog::Dialog(dialog) = dialog else {
             continue;
         };
-        let peer = peer_id(&dialog.peer)?;
-        let Some(title) = titles.remove(&peer) else {
+        // Telegram can omit the folder on folder-scoped replies. An explicit
+        // different folder must never become this list's continuation point.
+        if dialog.folder_id.is_some_and(|id| id != folder) {
             continue;
-        };
+        }
+        let peer = peer_id(&dialog.peer)?;
         let (date, preview) = latest
             .remove(&(peer, dialog.top_message))
             .unwrap_or_default();
+        if !last && !dialog.pinned && dialog.top_message > 0 && date > 0 {
+            anchors.push((peer, dialog.top_message, date));
+        }
+        let Some(title) = titles.remove(&peer) else {
+            continue;
+        };
         if let (e::Peer::Channel(c), Some(pts)) = (&dialog.peer, dialog.pts)
             && pts > 0
         {
             boxes.try_set_channel_state(c.channel_id, pts);
-        }
-        if date > 0
-            && !dialog.pinned
-            && let Ok(reference) = resolve(wire, peer).await
-        {
-            next = Some((reference, dialog.top_message, date));
         }
         result.push(Dialog {
             peer,
@@ -257,12 +271,29 @@ pub(crate) async fn dialogs(
             preview,
             unread: u32::try_from(dialog.unread_count).map_err(|_| Failure::Protocol)?,
             pinned: dialog.pinned,
-            archived: dialog.folder_id == Some(1),
+            archived,
         });
     }
-    cursor.done = last || next.is_none() || cursor.offset == next;
-    cursor.offset = next;
-    Ok(result)
+    let mut next = if !last && cursor == Cursor::Start {
+        Cursor::Unpinned
+    } else {
+        Cursor::End
+    };
+    // Keep the peer, message ID and date together even if some top messages
+    // were omitted. The last resolvable row may have no displayable preview.
+    for (peer, id, date) in anchors.into_iter().rev() {
+        let peer = match resolve(wire, peer).await {
+            Ok(peer) => peer,
+            Err(Failure::UnknownPeer) => continue,
+            Err(err) => return Err(err),
+        };
+        next = Cursor::After { peer, id, date };
+        if next == cursor {
+            next = Cursor::End;
+        }
+        break;
+    }
+    Ok((result, next))
 }
 
 pub(crate) async fn history(

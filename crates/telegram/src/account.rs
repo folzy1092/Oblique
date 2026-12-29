@@ -37,7 +37,7 @@ struct Connected<'a> {
     refresh: Option<Instant>,
     outbox: Outbox,
     boxes: MessageBoxes,
-    cursor: Cursor,
+    cursors: [Cursor; 2],
     targets: Targets,
     last_sync: Instant,
     dirty: bool,
@@ -129,6 +129,10 @@ impl Account {
                     _ = wait_until(reconnect) => Ok(Input::Command(Command::Connect)),
                 },
             };
+            let folder = match &input {
+                Ok(Input::Command(Command::Dialogs { archived })) => Some(*archived),
+                _ => None,
+            };
             let background = matches!(input, Ok(Input::Deadline | Input::Update(_)));
             let result = match input {
                 Ok(Input::Command(Command::Connect)) if live.is_none() => {
@@ -218,7 +222,14 @@ impl Account {
                 } else if !transient {
                     attempts = 0;
                 }
-                self.emit(Event::Failed(failure)).await?;
+                self.emit(match folder {
+                    Some(archived) => Event::DialogsFailed {
+                        archived,
+                        error: failure,
+                    },
+                    None => Event::Failed(failure),
+                })
+                .await?;
             }
         }
     }
@@ -241,7 +252,7 @@ impl<'a> Connected<'a> {
             refresh: None,
             outbox,
             boxes: MessageBoxes::new(),
-            cursor: Cursor::default(),
+            cursors: Default::default(),
             targets: Targets::default(),
             last_sync: Instant::now(),
             dirty: false,
@@ -270,6 +281,7 @@ impl<'a> Connected<'a> {
     async fn transition(&mut self, state: Auth) -> Result<(), Failure> {
         if state != Auth::Authorized {
             self.targets = Targets::default();
+            self.cursors = Default::default();
         }
         if state != Auth::Code {
             self.challenge = None;
@@ -391,14 +403,21 @@ impl<'a> Connected<'a> {
                 return Ok(());
             }
             _ if self.auth != Auth::Authorized => return Err(Failure::State),
-            Command::Dialogs | Command::MoreDialogs => {
-                if matches!(command, Command::Dialogs) {
-                    self.cursor = Cursor::default();
+            Command::Dialogs { archived } => {
+                let index = usize::from(archived);
+                let cursor = self.cursors[index];
+                let (dialogs, next) =
+                    chats::dialogs(&self.wire, archived, cursor, &mut self.boxes).await?;
+                if cursor != Cursor::End {
+                    self.dirty = true;
+                    self.flush().await?;
                 }
-                let dialogs = chats::dialogs(&self.wire, &mut self.cursor, &mut self.boxes).await?;
-                self.dirty = true;
-                self.flush().await?;
-                Event::Dialogs(dialogs)
+                self.cursors[index] = next;
+                Event::Dialogs {
+                    archived,
+                    dialogs,
+                    more: next != Cursor::End,
+                }
             }
             Command::History { peer, before } => Event::History {
                 peer,

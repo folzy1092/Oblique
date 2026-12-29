@@ -106,8 +106,10 @@ pub enum Command {
     SubmitCode(String),
     SubmitPassword(String),
     CancelLogin,
-    Dialogs,
-    MoreDialogs,
+    /// Request one page in this folder. Each authorization starts new cursors.
+    Dialogs {
+        archived: bool,
+    },
     History {
         peer: PeerId,
         before: Option<MessageId>,
@@ -168,7 +170,16 @@ pub enum Auth {
 pub enum Event {
     Auth(Auth),
     Qr(QrImage),
-    Dialogs(Vec<Dialog>),
+    /// The folder and completion flag belong to the request, including empty pages.
+    Dialogs {
+        archived: bool,
+        dialogs: Vec<Dialog>,
+        more: bool,
+    },
+    DialogsFailed {
+        archived: bool,
+        error: Failure,
+    },
     DialogPinned {
         peer: PeerId,
         pinned: bool,

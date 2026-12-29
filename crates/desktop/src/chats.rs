@@ -1,4 +1,4 @@
-use crate::model::Model;
+use crate::model::{DialogPage, Model};
 use crate::profile::Settings;
 use crate::theme::Palette;
 use eframe::egui::{
@@ -210,10 +210,7 @@ fn rail(ui: &mut Ui, m: &mut Model, p: Palette, slot: u64) -> Option<Route> {
             (Glyph::Archive, "Архив", true),
         ] {
             if icon(ui, kind, label, m.archived == archived, p).clicked() {
-                m.archived = archived;
-                m.refilter();
-                m.primary = None;
-                m.secondary = None;
+                m.select_folder(archived);
             }
         }
         if icon(ui, Glyph::Player, "Локальный плеер", false, p).clicked() {
@@ -237,7 +234,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette) {
         .inner_margin(3)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let search_id = ui.make_persistent_id(("search", m.scope.generation));
+                let search_id = ui.make_persistent_id(("search", m.scope));
                 if icon(ui, Glyph::Search, "Найти диалог", false, p).clicked() {
                     ui.memory_mut(|mem| mem.request_focus(search_id));
                 }
@@ -258,33 +255,43 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette) {
     if m.split_pick {
         ui.colored_label(p.primary, "Выберите второй чат");
     }
-    if m.loading {
-        ui.spinner();
-    }
-    if !m.loading && m.filtered.is_empty() {
-        ui.label(if m.archived {
-            "В архиве нет загруженных чатов"
-        } else {
-            "Диалоги не найдены"
-        });
+    if m.filtered.is_empty() && m.page() != DialogPage::Loading {
+        if !m.filter.trim().is_empty() {
+            ui.label("Среди загруженных чатов ничего не найдено");
+        } else if m.page() == DialogPage::End {
+            ui.label(if m.archived {
+                "В архиве нет чатов"
+            } else {
+                "Диалоги не найдены"
+            });
+        }
     }
     let height = if s.compact { 54. } else { 68. };
     ui.spacing_mut().item_spacing.y = 3.;
     let mut picked = None;
     let n = m.filtered.len();
     ScrollArea::vertical()
-        .id_salt(("dialogs", m.scope.generation, m.archived))
+        .id_salt(("dialogs", m.scope, m.archived))
         .auto_shrink([false, false])
         .show_rows(
             ui,
             height,
-            n + usize::from(m.more && !m.loading),
+            n + usize::from(m.page() != DialogPage::End),
             |ui, range| {
+                m.prefetch_dialogs(range.end);
                 for row in range {
                     if row == n {
-                        if p.action(ui, "Ещё диалоги", false).clicked() {
-                            m.commands.push(Command::MoreDialogs);
-                            m.loading = true;
+                        if m.page() == DialogPage::Loading {
+                            ui.spinner();
+                        } else {
+                            let label = if m.page() == DialogPage::Retry {
+                                "Повторить загрузку"
+                            } else {
+                                "Ещё диалоги"
+                            };
+                            if p.action(ui, label, false).clicked() {
+                                m.request_dialogs();
+                            }
                         }
                         continue;
                     }
@@ -411,6 +418,63 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette) {
     if let Some(peer) = picked {
         m.open(peer);
     }
+}
+
+#[test]
+fn scrolling_to_the_list_tail_queues_one_page_and_waits_for_retry_on_error() {
+    use oblique_telegram::{AccountId, Scope};
+
+    let ctx = egui::Context::default();
+    let settings = Settings::default();
+    let mut model = Model::new(Scope {
+        account: AccountId(1),
+        generation: 2,
+    });
+    crate::model::fixture::load(&mut model, 50, 1);
+    model.pages[0] = DialogPage::More;
+    let draw = |model: &mut Model, scroll: bool| {
+        let mut events = vec![egui::Event::PointerMoved(pos2(120., 250.))];
+        if scroll {
+            events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -500.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Default::default(),
+            });
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 600.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            list(ui, model, &settings, settings.theme.palette(false))
+        })
+        .drop_without_applying_deltas();
+    };
+    draw(&mut model, false);
+    assert!(model.commands.is_empty());
+    for _ in 0..24 {
+        draw(&mut model, true);
+    }
+    assert!(matches!(
+        model.commands.as_slice(),
+        [Command::Dialogs { archived: false }]
+    ));
+    model.commands.clear();
+    model.ingest(
+        model.scope,
+        oblique_telegram::Event::DialogsFailed {
+            archived: false,
+            error: oblique_telegram::Failure::Denied,
+        },
+    );
+    for _ in 0..4 {
+        draw(&mut model, false);
+    }
+    assert!(model.commands.is_empty());
+    assert_eq!(model.page(), DialogPage::Retry);
 }
 
 fn details(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {

@@ -196,7 +196,10 @@ async fn phone_wrong_code_password_and_cancel_are_separate_steps() {
     c.command(Command::SubmitCode("2".into())).await.unwrap();
     assert!(c.challenge.is_none());
     assert_eq!(c.auth, Auth::Password);
-    assert_eq!(c.command(Command::Dialogs).await, Err(Failure::State));
+    assert_eq!(
+        c.command(Command::Dialogs { archived: false }).await,
+        Err(Failure::State)
+    );
     c.command(Command::CancelLogin).await.unwrap();
     c.command(Command::RequestCode("00000".into()))
         .await
@@ -310,8 +313,15 @@ async fn qr_authorization_to_dialog_history_and_restart() {
         events.try_recv(),
         Ok(Event::Auth(Auth::Authorized))
     ));
-    c.command(Command::Dialogs).await.unwrap();
-    let Event::Dialogs(list) = events.try_recv().unwrap() else {
+    c.command(Command::Dialogs { archived: true })
+        .await
+        .unwrap();
+    let Event::Dialogs {
+        archived: true,
+        dialogs: list,
+        more: false,
+    } = events.try_recv().unwrap()
+    else {
         panic!()
     };
     assert_eq!(list.len(), 1);
@@ -571,7 +581,7 @@ fn offline_worker_rejects_stale_dispatch_and_cancels_with_backpressure() {
         Err(Failure::Input)
     );
     for _ in 0..1000 {
-        if worker.submit(scope, Command::Dialogs) == Err(Failure::Busy) {
+        if worker.submit(scope, Command::Dialogs { archived: false }) == Err(Failure::Busy) {
             break;
         }
     }
@@ -697,3 +707,4 @@ fn slot_cannot_show_drafts_to_a_different_owner_after_logout() {
 }
 
 mod mutations;
+mod paging;

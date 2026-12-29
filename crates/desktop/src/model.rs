@@ -63,6 +63,18 @@ impl Timeline {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DialogPage {
+    #[default]
+    Initial,
+    Loading,
+    More,
+    // A page without any new rows must not trigger a fetch loop.
+    Manual,
+    Retry,
+    End,
+}
+
 pub struct Model {
     pub scope: Scope,
     #[cfg(feature = "lab")]
@@ -86,8 +98,7 @@ pub struct Model {
     pub pending: Vec<Pending>,
     pub notice: Option<String>,
     pub error: bool,
-    pub loading: bool,
-    pub more: bool,
+    pub pages: [DialogPage; 2],
     pub commands: Vec<Command>,
     pub send_requested: HashMap<PeerId, String>,
 }
@@ -117,8 +128,7 @@ impl Model {
             pending: vec![],
             notice: None,
             error: false,
-            loading: false,
-            more: true,
+            pages: Default::default(),
             commands: vec![],
             send_requested: HashMap::new(),
         }
@@ -126,13 +136,49 @@ impl Model {
     pub fn dialog(&self, peer: PeerId) -> Option<&Dialog> {
         self.indices.get(&peer).map(|&i| &self.dialogs[i])
     }
+    pub fn page(&self) -> DialogPage {
+        self.pages[usize::from(self.archived)]
+    }
+    pub fn request_dialogs(&mut self) {
+        if self.auth == Auth::Authorized
+            && !matches!(self.page(), DialogPage::Loading | DialogPage::End)
+        {
+            self.pages[usize::from(self.archived)] = DialogPage::Loading;
+            self.commands.push(Command::Dialogs {
+                archived: self.archived,
+            });
+        }
+    }
+    pub fn select_folder(&mut self, archived: bool) {
+        self.archived = archived;
+        self.refilter();
+        self.primary = None;
+        self.secondary = None;
+        self.split_pick = false;
+        if self.page() == DialogPage::Initial {
+            self.request_dialogs();
+        }
+    }
+    pub fn prefetch_dialogs(&mut self, visible_end: usize) {
+        // A local search with few hits must not walk the entire account.
+        if self.page() == DialogPage::More
+            && self.filter.trim().is_empty()
+            && visible_end >= self.filtered.len().saturating_sub(5)
+        {
+            self.request_dialogs();
+        }
+    }
     pub fn refilter(&mut self) {
-        let q = self.filter.trim().to_lowercase();
         self.filtered.clear();
+        self.extend_filter(0);
+    }
+    fn extend_filter(&mut self, start: usize) {
+        let q = self.filter.trim().to_lowercase();
         self.filtered.extend(
             self.dialogs
                 .iter()
                 .enumerate()
+                .skip(start)
                 .filter(|(_, d)| {
                     d.archived == self.archived
                         && (q.is_empty()
@@ -141,6 +187,35 @@ impl Model {
                 })
                 .map(|(i, _)| i),
         );
+    }
+    fn append_dialogs(&mut self, archived: bool, dialogs: Vec<Dialog>, more: bool) {
+        const MAX_DIALOGS: usize = 100_000;
+        let start = self.dialogs.len();
+        let mut pinned = false;
+        for dialog in dialogs {
+            if self.dialogs.len() == MAX_DIALOGS {
+                break;
+            }
+            // Overlapping pages must not undo a later live pin, move or edit.
+            if dialog.archived != archived || self.indices.contains_key(&dialog.peer) {
+                continue;
+            }
+            pinned |= dialog.pinned;
+            self.indices.insert(dialog.peer, self.dialogs.len());
+            self.dialogs.push(dialog);
+        }
+        self.pages[usize::from(archived)] = if !more || self.dialogs.len() == MAX_DIALOGS {
+            DialogPage::End
+        } else if self.dialogs.len() == start {
+            DialogPage::Manual
+        } else {
+            DialogPage::More
+        };
+        if pinned {
+            self.reorder();
+        } else if archived == self.archived {
+            self.extend_filter(start);
+        }
     }
     fn reorder(&mut self) {
         self.dialogs.sort_by_key(|row| !row.pinned);
@@ -180,9 +255,16 @@ impl Model {
         }
     }
     pub fn fail(&mut self, message: impl Into<String>) {
+        for page in &mut self.pages {
+            if *page == DialogPage::Loading {
+                *page = DialogPage::Retry;
+            }
+        }
+        self.fail_action(message);
+    }
+    fn fail_action(&mut self, message: impl Into<String>) {
         self.error = true;
         self.notice = Some(message.into());
-        self.loading = false;
         self.send_requested.clear();
         for t in self.timelines.values_mut() {
             t.loading = false;
@@ -221,9 +303,11 @@ impl Model {
                 self.auth = auth;
                 self.qr = None;
                 if auth == Auth::Authorized {
-                    self.loading = true;
-                    self.commands.push(Command::Dialogs);
+                    if self.page() == DialogPage::Initial {
+                        self.request_dialogs();
+                    }
                 } else {
+                    self.pages = Default::default();
                     self.change = None;
                     self.dialogs.clear();
                     self.filtered.clear();
@@ -241,21 +325,21 @@ impl Model {
                 self.auth = Auth::Qr;
                 self.qr = Some(image);
             }
-            Event::Failed(err) => self.fail(crate::errors::network(err)),
-            _ if self.auth != Auth::Authorized => (),
-            Event::Dialogs(dialogs) => {
-                self.loading = false;
-                self.more = !dialogs.is_empty();
-                for d in dialogs {
-                    if let Some(&idx) = self.indices.get(&d.peer) {
-                        self.dialogs[idx] = d;
-                    } else if self.dialogs.len() < 100_000 {
-                        self.indices.insert(d.peer, self.dialogs.len());
-                        self.dialogs.push(d);
-                    }
+            Event::Failed(err) => self.fail_action(crate::errors::network(err)),
+            Event::DialogsFailed { archived, error } => {
+                let page = &mut self.pages[usize::from(archived)];
+                if *page == DialogPage::Loading {
+                    *page = DialogPage::Retry;
                 }
-                self.refilter();
+                self.error = true;
+                self.notice = Some(crate::errors::network(error));
             }
+            _ if self.auth != Auth::Authorized => (),
+            Event::Dialogs {
+                archived,
+                dialogs,
+                more,
+            } => self.append_dialogs(archived, dialogs, more),
             Event::History { peer, messages } => {
                 if let Some(t) = self.timelines.get_mut(&peer) {
                     t.loading = false;
@@ -424,7 +508,7 @@ pub mod fixture {
             "Саша и Лена тоже придут.",
             "Тогда до встречи!",
         ];
-        let items = (0..dialogs)
+        let (archive, inbox): (Vec<_>, Vec<_>) = (0..dialogs)
             .map(|i| Dialog {
                 peer: PeerId(i as i64 + 1),
                 title: if i < names.len() {
@@ -437,11 +521,19 @@ pub mod fixture {
                 pinned: i == 0,
                 archived: i % 17 == 16,
             })
-            .collect();
+            .partition(|d| d.archived);
         model.auth = Auth::Authorized;
         model.drafts_ready = true;
-        model.ingest(scope, Event::Dialogs(items));
-        model.more = false;
+        for (archived, dialogs) in [(false, inbox), (true, archive)] {
+            model.ingest(
+                scope,
+                Event::Dialogs {
+                    archived,
+                    dialogs,
+                    more: false,
+                },
+            );
+        }
         if model.dialog(peer).is_some_and(|d| d.archived) {
             model.archived = true;
             model.refilter();
@@ -484,14 +576,138 @@ pub mod fixture {
 mod tests {
     use super::*;
     use oblique_telegram::AccountId;
-    fn setup() -> Model {
-        let mut m = Model::new(Scope {
+    fn scope() -> Scope {
+        Scope {
             account: AccountId(3),
             generation: 8,
-        });
+        }
+    }
+    fn setup() -> Model {
+        let mut m = Model::new(scope());
         fixture::load(&mut m, 10, 100);
         m
     }
+    fn page(archived: bool, range: std::ops::RangeInclusive<i64>, more: bool) -> Event {
+        Event::Dialogs {
+            archived,
+            dialogs: range
+                .map(|id| Dialog {
+                    peer: PeerId(id),
+                    title: format!("Dialog {id}"),
+                    preview: String::new(),
+                    unread: 0,
+                    pinned: id == 2,
+                    archived,
+                })
+                .collect(),
+            more,
+        }
+    }
+
+    #[test]
+    fn folder_switch_and_generation_change_cannot_consume_the_wrong_page() {
+        let scope = scope();
+        let mut m = Model::new(scope);
+        m.ingest(scope, Event::Auth(Auth::Authorized));
+        m.select_folder(true);
+        m.select_folder(false);
+        m.select_folder(true);
+        assert!(matches!(
+            m.commands.as_slice(),
+            [
+                Command::Dialogs { archived: false },
+                Command::Dialogs { archived: true }
+            ]
+        ));
+        m.commands.clear();
+        m.ingest(
+            Scope {
+                generation: 7,
+                ..scope
+            },
+            page(true, 9..=10, false),
+        );
+        m.ingest(
+            Scope {
+                account: AccountId(1),
+                ..scope
+            },
+            page(true, 9..=10, false),
+        );
+        assert!(m.dialogs.is_empty());
+        m.ingest(
+            scope,
+            Event::DialogsFailed {
+                archived: false,
+                error: oblique_telegram::Failure::Denied,
+            },
+        );
+        assert_eq!(m.pages, [DialogPage::Retry, DialogPage::Loading]);
+        m.select_folder(false);
+        m.request_dialogs();
+        m.commands.clear();
+        m.select_folder(true);
+        m.ingest(scope, page(false, 1..=3, true));
+        assert_eq!(m.page(), DialogPage::Loading);
+        assert!(m.filtered.is_empty());
+        m.ingest(scope, page(true, 4..=5, false));
+        assert_eq!(m.filtered.len(), 2);
+        assert_eq!(m.page(), DialogPage::End);
+        m.request_dialogs();
+        m.select_folder(false);
+        assert_eq!(m.page(), DialogPage::More);
+        assert_eq!(m.dialogs[m.filtered[0]].peer, PeerId(2));
+        assert!(m.commands.is_empty());
+        m.ingest(scope, Event::Auth(Auth::Offline));
+        m.ingest(scope, page(false, 1..=3, true));
+        assert!(m.dialogs.is_empty());
+        assert_eq!(m.pages, [DialogPage::Initial; 2]);
+    }
+
+    #[test]
+    fn filtered_or_repeated_pages_need_explicit_load_and_preserve_newer_updates() {
+        let mut m = Model::new(scope());
+        m.ingest(m.scope, Event::Auth(Auth::Authorized));
+        m.commands.clear();
+        m.ingest(m.scope, page(false, 1..=3, true));
+        m.ingest(
+            m.scope,
+            Event::Archived {
+                peer: PeerId(2),
+                archived: true,
+            },
+        );
+        m.ingest(
+            m.scope,
+            Event::DialogPinned {
+                peer: PeerId(3),
+                pinned: true,
+            },
+        );
+        m.filter = "dialog 4".into();
+        m.refilter();
+        m.prefetch_dialogs(1);
+        assert!(m.commands.is_empty());
+        m.request_dialogs();
+        m.request_dialogs();
+        assert_eq!(m.commands.len(), 1);
+        m.commands.clear();
+        m.ingest(m.scope, page(false, 2..=4, true));
+        assert_eq!(m.filtered, [m.indices[&PeerId(4)]]);
+        assert_eq!(m.dialogs.len(), 4);
+        assert!(m.dialog(PeerId(2)).unwrap().archived);
+        assert_eq!(m.dialogs[0].peer, PeerId(3));
+        m.filter.clear();
+        m.refilter();
+        m.prefetch_dialogs(3);
+        assert_eq!(m.commands.len(), 1);
+        m.commands.clear();
+        m.ingest(m.scope, page(false, 2..=4, true));
+        m.prefetch_dialogs(3);
+        assert!(m.commands.is_empty());
+        assert_eq!(m.page(), DialogPage::Manual);
+    }
+
     #[test]
     fn pin_and_archive_apply_only_confirmed_matching_events() {
         let mut m = setup();

@@ -139,8 +139,11 @@ impl Case {
             app.activate(self.accounts);
             if self.state != "offline" {
                 app.model.auth = tg::Auth::Authorized;
-                app.model.more = false;
-                app.model.loading = self.state == "loading";
+                app.model.pages = [if self.state == "loading" {
+                    crate::model::DialogPage::Loading
+                } else {
+                    crate::model::DialogPage::End
+                }; 2];
                 app.go(Page::Chats);
             }
         }
