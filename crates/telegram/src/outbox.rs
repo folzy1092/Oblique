@@ -1,0 +1,195 @@
+//! A persisted intent is never replayed by startup or reconnection. Only an
+//! explicit retry may reuse its original Telegram random_id and destination.
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use grammers_session::types::PeerId as Id;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::session::MAX_RECORD;
+use crate::{AccountId, Event, Failure, MessageId, PeerId, Record, Vault, VaultError, valid_text};
+
+const LIMIT: usize = 128;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Intent {
+    pub(crate) peer: PeerId,
+    pub(crate) random_id: i64,
+    pub(crate) text: String,
+    pub(crate) reply_to: Option<MessageId>,
+}
+
+impl Drop for Intent {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+impl Intent {
+    pub(crate) fn pending(&self) -> Event {
+        Event::Pending {
+            peer: self.peer,
+            random_id: self.random_id,
+            text: self.text.clone(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    version: u8,
+    account: AccountId,
+    owner: Option<i64>,
+    retry_until: u64,
+    pending: Vec<Intent>,
+}
+
+pub(crate) struct Outbox {
+    vault: Arc<dyn Vault>,
+    data: Journal,
+}
+
+fn now() -> Result<u64, Failure> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Failure::Protocol)?
+        .as_secs())
+}
+
+impl Outbox {
+    pub(crate) fn open(vault: Arc<dyn Vault>, account: AccountId) -> Result<Self, Failure> {
+        let data = if let Some(bytes) = vault.load(account, Record::Outbox)? {
+            if bytes.len() > MAX_RECORD {
+                return Err(VaultError::Corrupt.into());
+            }
+            let data: Journal = serde_json::from_slice(&bytes).map_err(|_| VaultError::Corrupt)?;
+            let mut ids = HashSet::new();
+            if data.account != account
+                || data.version != 1
+                || data.pending.len() > LIMIT
+                || (!data.pending.is_empty() && data.owner.and_then(Id::user).is_none())
+                || data.pending.iter().any(|item| {
+                    item.random_id == 0
+                        || !ids.insert(item.random_id)
+                        || Id::from_bot_api_dialog_id(item.peer.0).is_none()
+                        || !valid_text(&item.text)
+                        || item.reply_to.is_some_and(|id| id.0 <= 0)
+                })
+            {
+                return Err(VaultError::Corrupt.into());
+            }
+            data
+        } else {
+            Journal {
+                version: 1,
+                account,
+                owner: None,
+                retry_until: 0,
+                pending: Vec::new(),
+            }
+        };
+        Ok(Self { vault, data })
+    }
+
+    fn persist(&self) -> Result<(), Failure> {
+        let data = Zeroizing::new(serde_json::to_vec(&self.data).map_err(|_| VaultError::Corrupt)?);
+        if data.len() > MAX_RECORD {
+            return Err(VaultError::Unavailable.into());
+        }
+        self.vault
+            .commit(self.data.account, Record::Outbox, &data)?;
+        Ok(())
+    }
+
+    pub(crate) fn bind(&mut self, owner: Option<i64>) -> Result<(), Failure> {
+        if !self.data.pending.is_empty() && self.data.owner != owner {
+            return Err(Failure::Identity);
+        }
+        self.data.owner = owner;
+        Ok(())
+    }
+
+    pub(crate) fn check_wait(&self) -> Result<(), Failure> {
+        let remaining = self.data.retry_until.saturating_sub(now()?);
+        if remaining == 0 {
+            Ok(())
+        } else {
+            Err(Failure::FloodWait(
+                u32::try_from(remaining).unwrap_or(u32::MAX),
+            ))
+        }
+    }
+
+    pub(crate) fn defer(&mut self, seconds: u32) -> Result<(), Failure> {
+        // Keep the in-memory gate closed even when storage is unavailable.
+        self.data.retry_until = self
+            .data
+            .retry_until
+            .max(now()?.saturating_add(u64::from(seconds)));
+        self.persist()
+    }
+
+    pub(crate) fn pending(&self) -> &[Intent] {
+        &self.data.pending
+    }
+
+    pub(crate) fn lookup(&self, id: i64) -> Option<&Intent> {
+        self.data.pending.iter().find(|item| item.random_id == id)
+    }
+
+    pub(crate) fn stage(
+        &mut self,
+        peer: PeerId,
+        text: String,
+        reply_to: Option<MessageId>,
+    ) -> Result<i64, Failure> {
+        if self.data.owner.is_none() {
+            return Err(Failure::State);
+        }
+        if self.data.pending.len() >= LIMIT {
+            return Err(Failure::Busy);
+        }
+        let id = i64::from_ne_bytes(
+            getrandom::u64()
+                .map_err(|_| Failure::Stopped)?
+                .to_ne_bytes(),
+        );
+        if id == 0 || self.lookup(id).is_some() {
+            return Err(Failure::Stopped);
+        }
+        self.data.pending.push(Intent {
+            peer,
+            text,
+            reply_to,
+            random_id: id,
+        });
+        if let Err(err) = self.persist() {
+            self.data.pending.pop();
+            return Err(err);
+        }
+        Ok(id)
+    }
+
+    /// Duplicate or unrelated acknowledgements are harmless. Commit removal
+    /// before the UI marks a message sent (or a local retry aborted).
+    pub(crate) fn finish(&mut self, id: i64) -> Result<Option<PeerId>, Failure> {
+        let Some(index) = self
+            .data
+            .pending
+            .iter()
+            .position(|item| item.random_id == id)
+        else {
+            return Ok(None);
+        };
+        let item = self.data.pending.remove(index);
+        if let Err(err) = self.persist() {
+            self.data.pending.insert(index, item);
+            return Err(err);
+        }
+        Ok(Some(item.peer))
+    }
+}

@@ -1,0 +1,433 @@
+//! TL projections for native presentation. No message bodies are written into
+//! the session cache. Counts, names and peer references come from Telegram.
+use std::collections::HashMap;
+
+use grammers_client::tl::{self, enums as e, functions as f, types as t};
+use grammers_session::Session;
+use grammers_session::types::{PeerId as Id, PeerInfo, PeerKind, PeerRef};
+use grammers_session::updates::MessageBoxes;
+
+use crate::outbox::Intent;
+use crate::session::{channel_id, chat_id};
+use crate::wire::Wire;
+use crate::{Dialog, Failure, Message, MessageId, PeerId};
+
+const PAGE: i32 = 50;
+
+#[derive(Default)]
+pub(crate) struct Cursor {
+    offset: Option<(PeerRef, i32, i32)>,
+    done: bool,
+}
+
+pub(crate) fn peer_id(peer: &e::Peer) -> Result<PeerId, Failure> {
+    let id = match peer {
+        e::Peer::User(u) => Id::user(u.user_id),
+        e::Peer::Chat(c) => chat_id(c.chat_id),
+        e::Peer::Channel(c) => channel_id(c.channel_id),
+    };
+    id.and_then(Id::bot_api_dialog_id)
+        .map(PeerId)
+        .ok_or(Failure::Protocol)
+}
+
+pub(crate) async fn resolve(wire: &Wire, peer: PeerId) -> Result<PeerRef, Failure> {
+    let id = Id::from_bot_api_dialog_id(peer.0).ok_or(Failure::UnknownPeer)?;
+    wire.session.peer_ref(id).await?.ok_or(Failure::UnknownPeer)
+}
+
+pub(crate) async fn cache(
+    wire: &Wire,
+    users: &[e::User],
+    chats: &[e::Chat],
+) -> Result<(), Failure> {
+    if users.len().saturating_add(chats.len()) > 10_000 {
+        return Err(Failure::Protocol);
+    }
+    let peers = users
+        .iter()
+        .map(PeerInfo::from)
+        .chain(chats.iter().map(PeerInfo::from));
+    wire.session.cache_peers(peers.collect()).await?;
+    Ok(())
+}
+
+fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, String> {
+    let mut result = HashMap::with_capacity(users.len() + chats.len());
+    for user in users {
+        if let e::User::User(user) = user {
+            let name = [
+                user.first_name.unwrap_or_default(),
+                user.last_name.unwrap_or_default(),
+            ]
+            .join(" ");
+            let label = if name.trim().is_empty() {
+                user.username.unwrap_or_default()
+            } else {
+                name.trim().to_owned()
+            };
+            result.insert(PeerId(user.id), label);
+        }
+    }
+    for chat in chats {
+        let Some(id) = PeerInfo::from(&chat).id().bot_api_dialog_id() else {
+            continue;
+        };
+        let label = match chat {
+            e::Chat::Empty(_) => continue,
+            e::Chat::Chat(c) => c.title,
+            e::Chat::Forbidden(c) => c.title,
+            e::Chat::Channel(c) => c.title,
+            e::Chat::ChannelForbidden(c) => c.title,
+            e::Chat::Community(c) => c.title,
+            e::Chat::CommunityForbidden(c) => c.title,
+        };
+        result.insert(PeerId(id), label);
+    }
+    result
+}
+
+/// The text-only projection must never leak restricted, expiring or paid
+/// content to a view which cannot enforce the corresponding restrictions.
+fn visible(message: &t::Message) -> bool {
+    if message.noforwards
+        || message.ttl_period.is_some()
+        || message.restriction_reason.is_some()
+        || message.message.is_empty()
+        || message.message.len() > 64 * 1024
+    {
+        return false;
+    }
+    match &message.media {
+        Some(e::MessageMedia::Photo(photo)) => photo.ttl_seconds.is_none(),
+        Some(e::MessageMedia::Document(file)) => file.ttl_seconds.is_none(),
+        Some(e::MessageMedia::PaidMedia(_) | e::MessageMedia::Story(_)) => false,
+        _ => true,
+    }
+}
+
+pub(crate) fn project(raw: e::Message) -> Result<Option<Message>, Failure> {
+    let e::Message::Message(message) = raw else {
+        return Ok(None);
+    };
+    if !visible(&message) {
+        return Ok(None);
+    }
+    if message.id <= 0 || message.date < 0 {
+        return Err(Failure::Protocol);
+    }
+    Ok(Some(Message {
+        peer: peer_id(&message.peer_id)?,
+        id: MessageId(message.id),
+        text: message.message,
+        outgoing: message.out,
+        date: message.date,
+        edited: message.edit_date.is_some() && !message.edit_hide,
+    }))
+}
+
+pub(crate) async fn dialogs(
+    wire: &Wire,
+    cursor: &mut Cursor,
+    boxes: &mut MessageBoxes,
+) -> Result<Vec<Dialog>, Failure> {
+    if cursor.done {
+        return Ok(Vec::new());
+    }
+    let (offset_peer, offset_id, offset_date) = cursor
+        .offset
+        .map(|(peer, id, date)| (peer.into(), id, date))
+        .unwrap_or((e::InputPeer::Empty, 0, 0));
+    let reply = wire
+        .invoke(&f::messages::GetDialogs {
+            exclude_pinned: cursor.offset.is_some(),
+            folder_id: None,
+            offset_peer,
+            offset_id,
+            offset_date,
+            limit: PAGE,
+            hash: 0,
+        })
+        .await?;
+    let (dialogs, messages, users, chats, last) = match reply {
+        e::messages::Dialogs::Dialogs(d) => (d.dialogs, d.messages, d.users, d.chats, true),
+        e::messages::Dialogs::Slice(d) => (d.dialogs, d.messages, d.users, d.chats, false),
+        e::messages::Dialogs::NotModified(_) => return Err(Failure::Protocol),
+    };
+    if dialogs.len() > 1000 || messages.len() > 1000 {
+        return Err(Failure::Protocol);
+    }
+    cache(wire, &users, &chats).await?;
+    let mut titles = names(users, chats);
+    let mut latest = HashMap::new();
+    for message in messages {
+        let (key, date, preview) = match message {
+            e::Message::Message(m) => {
+                let preview = if visible(&m) {
+                    m.message.chars().take(256).collect()
+                } else {
+                    String::new()
+                };
+                ((peer_id(&m.peer_id)?, m.id), m.date, preview)
+            }
+            e::Message::Service(m) => ((peer_id(&m.peer_id)?, m.id), m.date, String::new()),
+            _ => continue,
+        };
+        latest.insert(key, (date, preview));
+    }
+    let mut result = Vec::with_capacity(dialogs.len());
+    let mut next = None;
+    for dialog in dialogs {
+        let e::Dialog::Dialog(dialog) = dialog else {
+            continue;
+        };
+        let peer = peer_id(&dialog.peer)?;
+        let Some(title) = titles.remove(&peer) else {
+            continue;
+        };
+        let (date, preview) = latest
+            .remove(&(peer, dialog.top_message))
+            .unwrap_or_default();
+        if let (e::Peer::Channel(c), Some(pts)) = (&dialog.peer, dialog.pts)
+            && pts > 0
+        {
+            boxes.try_set_channel_state(c.channel_id, pts);
+        }
+        if date > 0
+            && !dialog.pinned
+            && let Ok(reference) = resolve(wire, peer).await
+        {
+            next = Some((reference, dialog.top_message, date));
+        }
+        result.push(Dialog {
+            peer,
+            title,
+            preview,
+            unread: u32::try_from(dialog.unread_count).map_err(|_| Failure::Protocol)?,
+            pinned: dialog.pinned,
+            archived: dialog.folder_id == Some(1),
+        });
+    }
+    cursor.done = last || next.is_none() || cursor.offset == next;
+    cursor.offset = next;
+    Ok(result)
+}
+
+pub(crate) async fn history(
+    wire: &Wire,
+    peer: PeerId,
+    before: Option<MessageId>,
+    query: Option<String>,
+) -> Result<Vec<Message>, Failure> {
+    let input = resolve(wire, peer).await?;
+    let offset_id = before.map_or(0, |id| id.0);
+    let response = if let Some(query) = query {
+        wire.invoke(&f::messages::Search {
+            peer: input.into(),
+            q: query,
+            from_id: None,
+            saved_peer_id: None,
+            saved_reaction: None,
+            top_msg_id: None,
+            filter: e::MessagesFilter::InputMessagesFilterEmpty,
+            min_date: 0,
+            max_date: 0,
+            offset_id,
+            add_offset: 0,
+            limit: PAGE,
+            max_id: 0,
+            min_id: 0,
+            hash: 0,
+        })
+        .await?
+    } else {
+        wire.invoke(&f::messages::GetHistory {
+            peer: input.into(),
+            offset_id,
+            offset_date: 0,
+            add_offset: 0,
+            limit: PAGE,
+            max_id: 0,
+            min_id: 0,
+            hash: 0,
+        })
+        .await?
+    };
+    let (messages, users, chats) = match response {
+        e::messages::Messages::Messages(m) => (m.messages, m.users, m.chats),
+        e::messages::Messages::Slice(m) => (m.messages, m.users, m.chats),
+        e::messages::Messages::ChannelMessages(m) => (m.messages, m.users, m.chats),
+        e::messages::Messages::NotModified(_) => return Err(Failure::Protocol),
+    };
+    if messages.len() > 100 {
+        return Err(Failure::Protocol);
+    }
+    cache(wire, &users, &chats).await?;
+    let mut result = Vec::with_capacity(messages.len());
+    for raw in messages {
+        if let Some(message) = project(raw)? {
+            if message.peer != peer {
+                return Err(Failure::Protocol);
+            }
+            result.push(message);
+        }
+    }
+    result.sort_unstable_by_key(|m| m.id.0);
+    result.dedup_by_key(|m| m.id);
+    Ok(result)
+}
+
+pub(crate) async fn read(wire: &Wire, peer: PeerId, through: MessageId) -> Result<(), Failure> {
+    let reference = resolve(wire, peer).await?;
+    if reference.id.kind() == PeerKind::Channel {
+        if !wire
+            .invoke(&f::channels::ReadHistory {
+                channel: reference.into(),
+                max_id: through.0,
+            })
+            .await?
+        {
+            return Err(Failure::Denied);
+        }
+    } else {
+        wire.invoke(&f::messages::ReadHistory {
+            peer: reference.into(),
+            max_id: through.0,
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn typing(wire: &Wire, peer: PeerId) -> Result<(), Failure> {
+    let reference = resolve(wire, peer).await?;
+    if !wire
+        .invoke(&f::messages::SetTyping {
+            peer: reference.into(),
+            top_msg_id: None,
+            action: e::SendMessageAction::SendMessageTypingAction,
+        })
+        .await?
+    {
+        return Err(Failure::Denied);
+    }
+    Ok(())
+}
+
+fn reply(id: MessageId) -> e::InputReplyTo {
+    t::InputReplyToMessage {
+        reply_to_msg_id: id.0,
+        top_msg_id: None,
+        reply_to_peer_id: None,
+        quote_text: None,
+        quote_entities: None,
+        quote_offset: None,
+        monoforum_peer_id: None,
+        todo_item_id: None,
+        poll_option: None,
+        quote_rich: None,
+    }
+    .into()
+}
+
+pub(crate) async fn send(wire: &Wire, item: &Intent) -> Result<MessageId, Failure> {
+    let reference = resolve(wire, item.peer).await?;
+    let response = wire
+        .invoke(&f::messages::SendMessage {
+            no_webpage: false,
+            silent: false,
+            background: false,
+            clear_draft: false,
+            noforwards: false,
+            update_stickersets_order: false,
+            invert_media: false,
+            allow_paid_floodskip: false,
+            peer: reference.into(),
+            reply_to: item.reply_to.map(reply),
+            message: item.text.clone(),
+            random_id: item.random_id,
+            reply_markup: None,
+            entities: None,
+            schedule_date: None,
+            schedule_repeat_period: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+            rich_message: None,
+        })
+        .await?;
+    acknowledgement(response, item.random_id)
+}
+
+fn acknowledgement(response: tl::enums::Updates, random_id: i64) -> Result<MessageId, Failure> {
+    let find = |update: e::Update| match update {
+        e::Update::MessageId(ack) if ack.random_id == random_id => Some(ack.id),
+        _ => None,
+    };
+    match response {
+        e::Updates::UpdateShortSentMessage(m) => Some(m.id),
+        e::Updates::UpdateShort(u) => find(u.update),
+        e::Updates::Updates(u) => u.updates.into_iter().find_map(find),
+        e::Updates::Combined(u) => u.updates.into_iter().find_map(find),
+        _ => None,
+    }
+    .filter(|id| *id > 0)
+    .map(MessageId)
+    .ok_or(Failure::Unconfirmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_matching_ack_can_finish_an_intent() {
+        let ack = || {
+            e::Updates::UpdateShort(t::UpdateShort {
+                update: t::UpdateMessageId {
+                    random_id: 29,
+                    id: 7,
+                }
+                .into(),
+                date: 1,
+            })
+        };
+        assert_eq!(acknowledgement(ack(), 29), Ok(MessageId(7)));
+        assert_eq!(acknowledgement(ack(), 30), Err(Failure::Unconfirmed));
+        assert_eq!(
+            acknowledgement(e::Updates::TooLong, 29),
+            Err(Failure::Unconfirmed)
+        );
+    }
+
+    #[test]
+    fn ids_from_different_peer_kinds_do_not_alias() {
+        let user = peer_id(&t::PeerUser { user_id: 12 }.into()).unwrap();
+        let chat = peer_id(&t::PeerChat { chat_id: 12 }.into()).unwrap();
+        let channel = peer_id(&t::PeerChannel { channel_id: 12 }.into()).unwrap();
+        assert_ne!(user, chat);
+        assert_ne!(chat, channel);
+        assert_ne!(channel, user);
+        assert!(peer_id(&t::PeerChat { chat_id: i64::MIN }.into()).is_err());
+        assert!(
+            peer_id(
+                &t::PeerChannel {
+                    channel_id: i64::MIN
+                }
+                .into()
+            )
+            .is_err()
+        );
+        assert!(
+            peer_id(
+                &t::PeerChannel {
+                    channel_id: i64::MAX
+                }
+                .into()
+            )
+            .is_err()
+        );
+    }
+}

@@ -1,0 +1,287 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use grammers_client::client::PasswordToken;
+use grammers_client::sender::{ConnectionParams, NoRetries, SenderPoolHandle};
+use grammers_client::{Client, InvocationError, SenderPool, SignInError, tl};
+use grammers_session::Session;
+use grammers_session::updates::UpdatesLike;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use zeroize::Zeroizing;
+
+use crate::session::AccountSession;
+use crate::{Failure, Network, VaultError};
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_BODY: usize = 8 * 1024 * 1024;
+
+/// Redirects and password challenges are valid only at the expected step of
+/// authentication. Elsewhere they are rejected, never auto-followed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RpcFailure {
+    Migrate(i32),
+    Password,
+    Other(Failure),
+}
+
+impl From<RpcFailure> for Failure {
+    fn from(value: RpcFailure) -> Self {
+        match value {
+            RpcFailure::Migrate(_) | RpcFailure::Password => Self::Protocol,
+            RpcFailure::Other(err) => err,
+        }
+    }
+}
+
+fn redact(err: InvocationError, proxy: bool) -> RpcFailure {
+    use InvocationError::*;
+    RpcFailure::Other(match err {
+        Rpc(e)
+            if e.code == 303
+                && (e.is("PHONE_MIGRATE") || e.is("NETWORK_MIGRATE") || e.is("USER_MIGRATE")) =>
+        {
+            if let Some(dc) = e
+                .value
+                .and_then(|id| i32::try_from(id).ok())
+                .filter(|dc| *dc > 0)
+            {
+                return RpcFailure::Migrate(dc);
+            }
+            Failure::Protocol
+        }
+        Rpc(e) if e.is("SESSION_PASSWORD_NEEDED") => return RpcFailure::Password,
+        Rpc(e) if e.code == 420 || e.is("SLOWMODE_WAIT") => {
+            Failure::FloodWait(e.value.unwrap_or(60).max(1))
+        }
+        Rpc(e) if e.is("PHONE_CODE_EXPIRED") || e.is("AUTH_TOKEN_EXPIRED") => Failure::Expired,
+        Rpc(e) if e.is("PHONE_CODE_INVALID") || e.is("PHONE_CODE_EMPTY") => Failure::InvalidCode,
+        Rpc(e) if e.is("PASSWORD_HASH_INVALID") => Failure::InvalidPassword,
+        Rpc(e) if e.is("PHONE_NUMBER_INVALID") => Failure::Input,
+        Rpc(e) if e.is("API_ID_INVALID") || e.is("API_ID_PUBLISHED_FLOOD") => Failure::Credentials,
+        Rpc(e) if e.is("RANDOM_ID_DUPLICATE") => Failure::Unconfirmed,
+        Rpc(e) if e.code == 401 || e.is("AUTH_KEY_DUPLICATED") => Failure::Revoked,
+        Rpc(e) if e.code == 403 || e.code == 400 || e.code == 406 => Failure::Denied,
+        Rpc(_) => Failure::Server,
+        Session(err) => Failure::Vault(
+            err.downcast_ref::<VaultError>()
+                .copied()
+                .unwrap_or(VaultError::Unavailable),
+        ),
+        Io(_) if proxy => Failure::Proxy,
+        Io(_) | Dropped(_) => Failure::Offline,
+        Authentication(_) | Deserialize(_) | Transport(_) | InvalidDc => Failure::Protocol,
+    })
+}
+
+pub(crate) fn decode<T: tl::Deserializable>(body: &[u8]) -> Result<T, Failure> {
+    if body.is_empty() || body.len() > MAX_BODY || !body.len().is_multiple_of(4) {
+        return Err(Failure::Protocol);
+    }
+    let mut cursor = tl::Cursor::from_slice(body);
+    let result = T::deserialize(&mut cursor).map_err(|_| Failure::Protocol)?;
+    if cursor.pos() != body.len() {
+        return Err(Failure::Protocol);
+    }
+    Ok(result)
+}
+
+struct Live {
+    client: Client,
+    handle: SenderPoolHandle,
+    runner: JoinHandle<()>,
+    proxy: bool,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.handle.quit();
+        self.runner.abort();
+    }
+}
+
+#[cfg(test)]
+pub(crate) type Script = Box<dyn Fn(Vec<u8>) -> Result<Vec<u8>, RpcFailure>>;
+
+enum Endpoint {
+    Live(Live),
+    #[cfg(test)]
+    Fixture(Script),
+}
+
+pub(crate) struct Wire {
+    pub(crate) session: Arc<AccountSession>,
+    endpoint: Endpoint,
+    updates: mpsc::Receiver<UpdatesLike>,
+}
+
+impl Wire {
+    pub(crate) fn open(session: Arc<AccountSession>, api_id: i32, network: Network) -> Self {
+        let params = ConnectionParams {
+            device_model: format!("Oblique ({})", std::env::consts::OS),
+            app_version: format!("Oblique {}", env!("CARGO_PKG_VERSION")),
+            use_ipv6: network.ipv6,
+            proxy_url: network.socks5.map(|addr| format!("socks5://{addr}")),
+            retry_policy: Box::new(NoRetries),
+            ..Default::default()
+        };
+        let pool = SenderPool::with_configuration(session.clone(), api_id, params);
+        let live = Live {
+            handle: pool.handle.thin.clone(),
+            client: Client::new(pool.handle),
+            runner: tokio::spawn(pool.runner.run()),
+            proxy: network.socks5.is_some(),
+        };
+        Self {
+            session,
+            endpoint: Endpoint::Live(live),
+            updates: pool.updates,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(session: Arc<AccountSession>, script: Script) -> Self {
+        Self {
+            session,
+            endpoint: Endpoint::Fixture(script),
+            updates: mpsc::channel(1).1,
+        }
+    }
+
+    pub(crate) async fn next(&mut self) -> Result<UpdatesLike, Failure> {
+        self.updates.recv().await.ok_or(Failure::Offline)
+    }
+
+    pub(crate) async fn invoke<R: tl::RemoteCall>(
+        &self,
+        request: &R,
+    ) -> Result<R::Return, RpcFailure> {
+        let body = match &self.endpoint {
+            Endpoint::Live(live) => {
+                let dc = self
+                    .session
+                    .home_dc_id()
+                    .map_err(|e| RpcFailure::Other(e.into()))?;
+                timeout(
+                    RPC_TIMEOUT,
+                    live.handle.raw_invoke_in_dc(dc, request.to_bytes()),
+                )
+                .await
+                .map_err(|_| RpcFailure::Other(Failure::Timeout))?
+                .map_err(|err| redact(err, live.proxy))?
+            }
+            #[cfg(test)]
+            Endpoint::Fixture(script) => script(request.to_bytes())?,
+        };
+        decode(&Zeroizing::new(body)).map_err(RpcFailure::Other)
+    }
+
+    pub(crate) async fn migrate(&self, dc: i32) -> Result<(), Failure> {
+        let old = self.session.home_dc_id()?;
+        if dc == old || self.session.dc_option(dc)?.is_none() || self.session.owner()?.is_some() {
+            return Err(Failure::Protocol);
+        }
+        match &self.endpoint {
+            Endpoint::Live(live) => {
+                live.handle.disconnect_from_dc(old);
+            }
+            #[cfg(test)]
+            Endpoint::Fixture(_) => {}
+        }
+        self.session.set_home_dc_id(dc).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn password(&self, password: Zeroizing<String>) -> Result<(), Failure> {
+        let tl::enums::account::Password::Password(info) =
+            self.invoke(&tl::functions::account::GetPassword {}).await?;
+        if !info.has_password
+            || info.srp_id.is_none()
+            || info.srp_b.as_ref().is_none_or(Vec::is_empty)
+            || info.secure_random.is_empty()
+            || matches!(
+                info.current_algo,
+                None | Some(tl::enums::PasswordKdfAlgo::Unknown)
+            )
+        {
+            return Err(Failure::Unsupported);
+        }
+        #[cfg(not(test))]
+        let Endpoint::Live(live) = &self.endpoint;
+        #[cfg(test)]
+        let Endpoint::Live(live) = &self.endpoint else {
+            return Err(Failure::Unsupported);
+        };
+        match timeout(
+            RPC_TIMEOUT,
+            live.client
+                .check_password(PasswordToken::new(info), password.as_bytes()),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(SignInError::InvalidPassword(_))) => Err(Failure::InvalidPassword),
+            Ok(Err(SignInError::Other(err))) => Err(redact(err, live.proxy).into()),
+            Ok(Err(_)) => Err(Failure::Unsupported),
+            Err(_) => Err(Failure::Timeout),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use grammers_client::sender::RpcError;
+
+    #[test]
+    fn errors_are_closed_and_flood_wait_is_not_retried() {
+        let rpc = |code, name: &str, value| {
+            redact(
+                InvocationError::Rpc(RpcError {
+                    code,
+                    name: name.to_owned(),
+                    value,
+                    caused_by: None,
+                }),
+                false,
+            )
+        };
+        assert_eq!(
+            rpc(420, "FLOOD_WAIT", Some(86)),
+            RpcFailure::Other(Failure::FloodWait(86))
+        );
+        assert_eq!(
+            rpc(303, "PHONE_MIGRATE", None),
+            RpcFailure::Other(Failure::Protocol)
+        );
+        assert_eq!(
+            rpc(401, "SESSION_PASSWORD_NEEDED", None),
+            RpcFailure::Password
+        );
+        assert_eq!(
+            rpc(400, "PHONE_CODE_EXPIRED", None),
+            RpcFailure::Other(Failure::Expired)
+        );
+        assert_eq!(
+            rpc(400, "PASSWORD_HASH_INVALID", None),
+            RpcFailure::Other(Failure::InvalidPassword)
+        );
+        let err: Failure = rpc(403, "private-error-detail", None).into();
+        assert!(!err.to_string().contains("private-error-detail"));
+    }
+
+    #[test]
+    fn malformed_and_oversized_tl_fails_closed() {
+        use tl::Serializable;
+        let mut packet = true.to_bytes();
+        assert_eq!(decode::<bool>(&packet), Ok(true));
+        for n in 0..packet.len() {
+            assert!(decode::<bool>(&packet[..n]).is_err());
+        }
+        packet.extend_from_slice(&[0; 4]);
+        assert!(decode::<bool>(&packet).is_err());
+        assert!(decode::<bool>(&vec![0; MAX_BODY + 4]).is_err());
+        assert!(decode::<tl::enums::Updates>(&[0; 4]).is_err());
+    }
+}

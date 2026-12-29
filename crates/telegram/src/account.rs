@@ -1,0 +1,573 @@
+use std::future::pending;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use grammers_client::tl::{enums as e, functions as f};
+use grammers_session::Session;
+use grammers_session::types::{PeerId as Id, UpdateState};
+use grammers_session::updates::{MessageBoxes, PrematureEndReason, UpdateAndPeers, UpdatesLike};
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+use crate::auth::{self, PhoneChallenge, Step};
+use crate::chats::{self, Cursor};
+use crate::outbox::Outbox;
+use crate::session::{AccountSession, channel_id};
+use crate::wire::{RpcFailure, Wire};
+use crate::{
+    AccountId, Auth, Command, Credentials, Event, Failure, MessageId, Network, PeerId, Record,
+    Vault,
+};
+
+pub(crate) struct Account {
+    id: AccountId,
+    vault: Arc<dyn Vault>,
+    credentials: Credentials,
+    network: Network,
+    events: mpsc::Sender<Event>,
+    pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+struct Connected<'a> {
+    account: &'a Account,
+    wire: Wire,
+    auth: Auth,
+    challenge: Option<PhoneChallenge>,
+    refresh: Option<Instant>,
+    outbox: Outbox,
+    boxes: MessageBoxes,
+    cursor: Cursor,
+    last_sync: Instant,
+    dirty: bool,
+    next_difference: Instant,
+}
+
+enum Input {
+    Command(Command),
+    Update(Box<UpdatesLike>),
+    Deadline,
+}
+
+impl Account {
+    pub(crate) fn new(
+        id: AccountId,
+        vault: Arc<dyn Vault>,
+        credentials: Credentials,
+        network: Network,
+        events: mpsc::Sender<Event>,
+    ) -> Self {
+        Self {
+            id,
+            vault,
+            credentials,
+            network,
+            events,
+            wake: None,
+        }
+    }
+
+    // The caller holds an exclusive slot lease. Never show local drafts to
+    // a replacement identity, even after logout erased the previous session.
+    fn bind_owner(&self, owner: i64) -> Result<(), Failure> {
+        if owner <= 0 {
+            return Err(Failure::Identity);
+        }
+        match self.vault.load(self.id, Record::Owner)? {
+            Some(saved) if saved.as_slice() == owner.to_le_bytes() => Ok(()),
+            Some(_) => Err(Failure::Identity),
+            None => Ok(self
+                .vault
+                .commit(self.id, Record::Owner, &owner.to_le_bytes())?),
+        }
+    }
+
+    async fn emit(&self, event: Event) -> Result<(), Failure> {
+        self.events
+            .send(event)
+            .await
+            .map_err(|_| Failure::Stopped)?;
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+        Ok(())
+    }
+
+    async fn connect(&self) -> Result<Connected<'_>, Failure> {
+        let session = Arc::new(AccountSession::open(
+            self.vault.as_ref(),
+            self.id,
+            self.credentials.id,
+        )?);
+        let mut outbox = Outbox::open(self.vault.clone(), self.id)?;
+        let owner = session.owner()?;
+        outbox.bind(owner)?;
+        outbox.check_wait()?;
+        let wire = Wire::open(session, self.credentials.id, self.network);
+        let mut connection = Connected::new(self, wire, outbox);
+        if owner.is_some() {
+            connection.restore().await?;
+        } else {
+            connection.transition(Auth::Login).await?;
+        }
+        Ok(connection)
+    }
+
+    pub(crate) async fn run(self, mut commands: mpsc::Receiver<Command>) -> Result<(), Failure> {
+        let mut live: Option<Connected<'_>> = None;
+        let mut reconnect = None;
+        let mut attempts = 0u32;
+        self.emit(Event::Auth(Auth::Offline)).await?;
+        loop {
+            // Let the outer biased shutdown branch preempt queued commands.
+            tokio::task::yield_now().await;
+            let input = match live.as_mut() {
+                Some(connection) => connection.next(&mut commands).await,
+                None => tokio::select! {
+                    command = commands.recv() => command.map(Input::Command).ok_or(Failure::Stopped),
+                    _ = wait_until(reconnect) => Ok(Input::Command(Command::Connect)),
+                },
+            };
+            let background = matches!(input, Ok(Input::Deadline | Input::Update(_)));
+            let result = match input {
+                Ok(Input::Command(Command::Connect)) if live.is_none() => {
+                    reconnect = None;
+                    match self.connect().await {
+                        Ok(connection) => {
+                            live = Some(connection);
+                            attempts = 0;
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                Ok(Input::Command(Command::Disconnect)) => {
+                    reconnect = None;
+                    attempts = 0;
+                    let result = if let Some(mut connection) = live.take() {
+                        connection.flush().await
+                    } else {
+                        Ok(())
+                    };
+                    self.emit(Event::Auth(Auth::Offline)).await?;
+                    result
+                }
+                Ok(Input::Command(Command::Logout))
+                    if live.as_ref().is_some_and(|c| c.auth == Auth::Authorized) =>
+                {
+                    if live
+                        .as_ref()
+                        .is_some_and(|c| !c.outbox.pending().is_empty())
+                    {
+                        Err(Failure::Pending)
+                    } else if let Some(connection) = live.take() {
+                        let result = connection.logout().await;
+                        self.emit(Event::Auth(Auth::Offline)).await?;
+                        result
+                    } else {
+                        Err(Failure::State)
+                    }
+                }
+                Ok(input) => match live.as_mut() {
+                    Some(c) => c.process(input).await,
+                    None => Err(Failure::Offline),
+                },
+                Err(Failure::Stopped) => return Ok(()),
+                Err(err) => Err(err),
+            };
+            if let Err(mut failure) = result {
+                if failure == Failure::Stopped {
+                    return Err(failure);
+                }
+                let authorized = live.as_ref().is_some_and(|c| c.auth == Auth::Authorized);
+                if let Some(connection) = live.as_mut() {
+                    if let Failure::FloodWait(seconds) = failure {
+                        if let Err(err) = connection.outbox.defer(seconds) {
+                            failure = err;
+                        }
+                    } else if failure == Failure::Expired {
+                        connection.transition(Auth::Login).await?;
+                    }
+                }
+                let transient = matches!(
+                    failure,
+                    Failure::Offline | Failure::Timeout | Failure::Proxy | Failure::Server
+                );
+                let fatal = background
+                    || transient
+                    || matches!(
+                        failure,
+                        Failure::Identity
+                            | Failure::Protocol
+                            | Failure::Vault(_)
+                            | Failure::Revoked
+                            | Failure::Credentials
+                    );
+                if fatal && live.take().is_some() {
+                    self.emit(Event::Auth(Auth::Offline)).await?;
+                }
+                // Never replay an operation. Reconnect only an already
+                // authorized session, with bounded exponential jitter.
+                if transient && (authorized || attempts > 0) && attempts < 5 {
+                    let jitter = getrandom::u32().unwrap_or_default() % 1000;
+                    let delay =
+                        Duration::from_secs(1 << attempts) + Duration::from_millis(jitter.into());
+                    reconnect = Some(Instant::now() + delay);
+                    attempts += 1;
+                } else if !transient {
+                    attempts = 0;
+                }
+                self.emit(Event::Failed(failure)).await?;
+            }
+        }
+    }
+}
+
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(time) => tokio::time::sleep_until(time.into()).await,
+        None => pending::<()>().await,
+    }
+}
+
+impl<'a> Connected<'a> {
+    fn new(account: &'a Account, wire: Wire, outbox: Outbox) -> Self {
+        Self {
+            account,
+            wire,
+            auth: Auth::Offline,
+            challenge: None,
+            refresh: None,
+            outbox,
+            boxes: MessageBoxes::new(),
+            cursor: Cursor::default(),
+            last_sync: Instant::now(),
+            dirty: false,
+            next_difference: Instant::now(),
+        }
+    }
+
+    async fn next(&mut self, commands: &mut mpsc::Receiver<Command>) -> Result<Input, Failure> {
+        let deadline = if self.auth == Auth::Authorized {
+            let due = self.boxes.check_deadlines().max(self.next_difference);
+            Some(if self.dirty {
+                due.min(self.last_sync + Duration::from_secs(3))
+            } else {
+                due
+            })
+        } else {
+            self.refresh
+        };
+        tokio::select! {
+            command = commands.recv() => command.map(Input::Command).ok_or(Failure::Stopped),
+            received = self.wire.next() => received.map(|x| Input::Update(Box::new(x))),
+            _ = wait_until(deadline) => Ok(Input::Deadline),
+        }
+    }
+
+    async fn transition(&mut self, state: Auth) -> Result<(), Failure> {
+        if state != Auth::Code {
+            self.challenge = None;
+        }
+        if state != Auth::Qr {
+            self.refresh = None;
+        }
+        self.auth = state;
+        self.account.emit(Event::Auth(state)).await
+    }
+
+    async fn restore(&mut self) -> Result<(), Failure> {
+        let result = self.authorize(true).await;
+        if let Err(Failure::FloodWait(seconds)) = result {
+            self.outbox.defer(seconds)?;
+        }
+        result
+    }
+
+    async fn authorize(&mut self, restored: bool) -> Result<(), Failure> {
+        let owner = auth::verify(&self.wire, restored).await?;
+        self.account.bind_owner(owner)?;
+        self.outbox.bind(Some(owner))?;
+        let state = self.wire.session.updates_state().await?;
+        if state.pts <= 0 {
+            return Err(Failure::Protocol);
+        }
+        self.boxes = MessageBoxes::load(state);
+        self.wire.session.checkpoint(self.account.vault.as_ref())?;
+        self.transition(Auth::Authorized).await?;
+        for item in self.outbox.pending() {
+            self.account.emit(item.pending()).await?;
+        }
+        Ok(())
+    }
+
+    async fn advance(&mut self, step: Step) -> Result<(), Failure> {
+        match step {
+            Step::Accepted => self.authorize(false).await,
+            Step::Password => self.transition(Auth::Password).await,
+            Step::Code(challenge) => {
+                self.challenge = Some(challenge);
+                self.transition(Auth::Code).await
+            }
+            Step::Qr(image) => {
+                let ttl = image
+                    .expires
+                    .duration_since(SystemTime::now())
+                    .map_err(|_| Failure::Expired)?;
+                self.refresh = Some(Instant::now() + ttl.max(Duration::from_secs(1)));
+                self.transition(Auth::Qr).await?;
+                self.account.emit(Event::Qr(image)).await
+            }
+        }
+    }
+
+    async fn process(&mut self, input: Input) -> Result<(), Failure> {
+        match input {
+            Input::Command(cmd) => self.command(cmd).await,
+            Input::Update(update) if self.auth == Auth::Authorized => {
+                if let Ok(batch) = self.boxes.process_updates(*update) {
+                    self.batch(batch).await?;
+                }
+                Ok(())
+            }
+            Input::Update(update) if self.auth == Auth::Qr && auth::refresh_requested(&update) => {
+                self.renew_qr().await
+            }
+            Input::Update(_) => Ok(()),
+            Input::Deadline if self.auth == Auth::Qr => self.renew_qr().await,
+            Input::Deadline => self.sync().await,
+        }
+    }
+
+    async fn renew_qr(&mut self) -> Result<(), Failure> {
+        self.outbox.check_wait()?;
+        let step = auth::qr(&self.wire, &self.account.credentials).await?;
+        self.advance(step).await
+    }
+
+    async fn command(&mut self, mut command: Command) -> Result<(), Failure> {
+        command.validate()?;
+        if !matches!(command, Command::CancelLogin | Command::Abort(_)) {
+            self.outbox.check_wait()?;
+        }
+        let event = match command {
+            Command::LoginQr if self.auth == Auth::Login => return self.renew_qr().await,
+            Command::RequestCode(ref mut phone) if self.auth == Auth::Login => {
+                let step = auth::request_code(
+                    &self.wire,
+                    &self.account.credentials,
+                    Zeroizing::new(std::mem::take(phone)),
+                )
+                .await?;
+                return self.advance(step).await;
+            }
+            Command::SubmitCode(ref mut code) if self.auth == Auth::Code => {
+                let challenge = self.challenge.as_ref().ok_or(Failure::State)?;
+                let step = challenge.submit(&self.wire, std::mem::take(code)).await?;
+                return self.advance(step).await;
+            }
+            Command::SubmitPassword(ref mut password) if self.auth == Auth::Password => {
+                self.wire
+                    .password(Zeroizing::new(std::mem::take(password)))
+                    .await?;
+                return self.advance(Step::Accepted).await;
+            }
+            Command::CancelLogin if self.auth != Auth::Authorized => {
+                let challenge = self.challenge.take();
+                self.transition(Auth::Login).await?;
+                if let Some(challenge) = challenge
+                    && self.outbox.check_wait().is_ok()
+                {
+                    challenge.cancel(&self.wire).await?;
+                }
+                return Ok(());
+            }
+            _ if self.auth != Auth::Authorized => return Err(Failure::State),
+            Command::Dialogs | Command::MoreDialogs => {
+                if matches!(command, Command::Dialogs) {
+                    self.cursor = Cursor::default();
+                }
+                let dialogs = chats::dialogs(&self.wire, &mut self.cursor, &mut self.boxes).await?;
+                self.dirty = true;
+                self.flush().await?;
+                Event::Dialogs(dialogs)
+            }
+            Command::History { peer, before } => Event::History {
+                peer,
+                messages: chats::history(&self.wire, peer, before, None).await?,
+            },
+            Command::Search {
+                peer,
+                ref mut query,
+            } => Event::Search {
+                peer,
+                messages: chats::history(&self.wire, peer, None, Some(std::mem::take(query)))
+                    .await?,
+            },
+            Command::Send {
+                peer,
+                ref mut text,
+                reply_to,
+            } => {
+                chats::resolve(&self.wire, peer).await?;
+                let id = self.outbox.stage(peer, std::mem::take(text), reply_to)?;
+                let pending = self.outbox.lookup(id).ok_or(Failure::State)?.pending();
+                self.account.emit(pending).await?;
+                return self.send(id).await;
+            }
+            Command::Retry(id) => return self.send(id).await,
+            Command::Abort(id) => {
+                self.outbox.finish(id)?.ok_or(Failure::State)?;
+                Event::Aborted(id)
+            }
+            Command::Read { peer, through } => return chats::read(&self.wire, peer, through).await,
+            Command::Typing(peer) => return chats::typing(&self.wire, peer).await,
+            _ => return Err(Failure::State),
+        };
+        self.account.emit(event).await
+    }
+
+    async fn send(&mut self, random_id: i64) -> Result<(), Failure> {
+        let item = self.outbox.lookup(random_id).ok_or(Failure::State)?;
+        let id = chats::send(&self.wire, item).await?;
+        self.ack(random_id, id).await
+    }
+
+    async fn ack(&mut self, random_id: i64, id: MessageId) -> Result<(), Failure> {
+        if id.0 <= 0 {
+            return Err(Failure::Protocol);
+        }
+        if let Some(peer) = self.outbox.finish(random_id)? {
+            self.account
+                .emit(Event::Sent {
+                    peer,
+                    random_id,
+                    id,
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn logout(mut self) -> Result<(), Failure> {
+        self.outbox.check_wait()?;
+        match self.wire.invoke(&f::auth::LogOut {}).await {
+            Err(RpcFailure::Other(Failure::FloodWait(secs))) => {
+                self.outbox.defer(secs)?;
+                return Err(Failure::FloodWait(secs));
+            }
+            other => {
+                other?;
+            }
+        }
+        self.account.vault.erase(self.account.id, Record::Session)?;
+        self.account.vault.erase(self.account.id, Record::Outbox)?;
+        Ok(())
+    }
+
+    async fn batch(&mut self, (updates, users, chats): UpdateAndPeers) -> Result<(), Failure> {
+        if updates.len() > 10_000 {
+            return Err(Failure::Protocol);
+        }
+        chats::cache(&self.wire, &users, &chats).await?;
+        for (update, _) in updates {
+            use e::Update::*;
+            let raw = match update {
+                NewMessage(u) => u.message,
+                NewChannelMessage(u) => u.message,
+                EditMessage(u) => u.message,
+                EditChannelMessage(u) => u.message,
+                DeleteMessages(u) => {
+                    self.deleted(None, u.messages).await?;
+                    continue;
+                }
+                DeleteChannelMessages(u) => {
+                    let peer = channel_id(u.channel_id)
+                        .and_then(Id::bot_api_dialog_id)
+                        .ok_or(Failure::Protocol)?;
+                    self.deleted(Some(PeerId(peer)), u.messages).await?;
+                    continue;
+                }
+                MessageId(u) => {
+                    self.ack(u.random_id, crate::MessageId(u.id)).await?;
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Some(message) = chats::project(raw)? {
+                self.account.emit(Event::Message(message)).await?;
+            }
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    async fn deleted(&self, peer: Option<PeerId>, messages: Vec<i32>) -> Result<(), Failure> {
+        if messages.len() > 10_000 || messages.iter().any(|id| *id <= 0) {
+            return Err(Failure::Protocol);
+        }
+        self.account
+            .emit(Event::Deleted {
+                peer,
+                ids: messages.into_iter().map(MessageId).collect(),
+            })
+            .await
+    }
+
+    async fn flush(&mut self) -> Result<(), Failure> {
+        if self.dirty && self.auth == Auth::Authorized {
+            self.wire
+                .session
+                .set_update_state(UpdateState::All(self.boxes.session_state()))
+                .await?;
+            self.wire.session.checkpoint(self.account.vault.as_ref())?;
+            self.dirty = false;
+            self.last_sync = Instant::now();
+        }
+        Ok(())
+    }
+
+    async fn sync(&mut self) -> Result<(), Failure> {
+        if self.last_sync.elapsed() >= Duration::from_secs(3) {
+            self.flush().await?;
+        }
+        self.boxes.check_deadlines();
+        if Instant::now() < self.next_difference {
+            return Ok(());
+        }
+        self.outbox.check_wait()?;
+        let batch = if let Some(request) = self.boxes.get_difference() {
+            let response = self.wire.invoke(&request).await?;
+            self.boxes.apply_difference(response)
+        } else if let Some(mut request) = self.boxes.get_channel_difference() {
+            let e::InputChannel::Channel(channel) = &request.channel else {
+                return Err(Failure::Protocol);
+            };
+            let id = channel_id(channel.channel_id).ok_or(Failure::Protocol)?;
+            let Some(reference) = self.wire.session.peer_ref(id).await? else {
+                self.boxes
+                    .end_channel_difference(PrematureEndReason::Banned);
+                self.dirty = true;
+                return Ok(());
+            };
+            request.channel = reference.into();
+            request.limit = 100;
+            match self.wire.invoke(&request).await {
+                Ok(response) => self.boxes.apply_channel_difference(response),
+                Err(RpcFailure::Other(Failure::Denied)) => {
+                    self.boxes
+                        .end_channel_difference(PrematureEndReason::Banned);
+                    self.dirty = true;
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            return Ok(());
+        };
+        self.next_difference = Instant::now() + Duration::from_millis(250);
+        self.batch(batch).await
+    }
+}
+
+#[cfg(test)]
+mod tests;

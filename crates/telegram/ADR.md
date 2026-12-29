@@ -1,0 +1,49 @@
+# ADR R1 · Telegram transport and authentication
+
+**Decision for G1–G2** · Use Grammers 0.12.0 for the Rust integration and retain the release gate. No real account, service request, message, payment or sign-out has been used for verification.
+
+## Evaluated engines
+
+| Candidate | Evidence from upstream | Decision |
+| --- | --- | --- |
+| [TelegramMessenger/mtproto-engine](https://github.com/TelegramMessenger/mtproto-engine/tree/21baadcd1cf22e088d8310c0d86767efb5abff77) | HEAD 21baadcd, 0.1.0, GPL-2.0-or-later, Rust 1.96.1. Its Cargo manifest and README describe a Rust core, socket runtime, fake server, network simulator, fuzz and benchmark tools. TelegramCore still provides the high-level API and Swift MTContext integration. | A strong option for a later engine comparison. Building a desktop account client requires a separate application TL layer, update policy and session adapter. Shared state with an Apple client gives no evidence of Qt profile compatibility. |
+| [Grammers](https://codeberg.org/Lonami/grammers) | Cargo package 0.12.0, VCS e61cf8585e1e9969ab81eda9fb4725a1500e2d86, MIT OR Apache-2.0. Rust 2024, generated layer 233, pluggable Session, password verification, typed RPC, message boxes with gap and difference handling. | Chosen for the working Rust path. Default SQLite storage disabled. The high-level code request helper contains panic paths for some login replies, so the adapter handles those variants through typed TL. All protocol cryptography stays in the dependency. |
+| [TDLib](https://github.com/tdlib/td/tree/61f2c63ee8aa0020f00d1d937b3eefb47a466767) | HEAD 61f2c63e, BSL-1.0. Upstream documents ordered updates, networking, encrypted data and a C/JSON interface. | A hybrid fallback would require C++ shipping, FFI review and a separate encrypted database lifecycle. No evidence for opening Qt tdata or for a complete media calling stack. |
+
+No independent audit of the selected transport or password implementation has been established. Neither alternative has been benchmarked in the same desktop client. Comparative CPU, RSS, throughput, size and tail latency on native Windows, macOS and Linux remain open. Upstream numbers cannot establish Oblique performance.
+
+## Source correspondence
+
+MawGram commit 005e8da85278b1840fb67e38e31a21a6d253cd76 was inspected read-only.
+
+| Source under Telegram/SourceFiles | Oblique |
+| --- | --- |
+| intro/intro_phone.cpp, intro_code.cpp, intro_password_check.cpp, intro_qr.cpp | auth.rs and wire.rs handle phone challenges, QR refresh, migration, password verification and typed failures. The official API credentials must be the project's own. |
+| main/main_domain.h and .cpp | The reference has both account caps set to 100. One worker belongs to one local account and screen generation. Synthetic roster limits are independently checked in migration. |
+| apiwrap.cpp, data/data_histories.cpp | chats.rs projects dialogs, history pages, search, read-through receipts, typing and plain text replies. An outgoing random ID is committed before invoking messages.sendMessage. |
+| api/api_updates.cpp | account.rs uses Grammers MessageBoxes with account and channel difference requests. Peers and checkpoints stay in the encrypted session record. |
+| mtproto/scheme/api.tl | [TL.tsv](TL.tsv) records 1,563 other types, 176 Update constructors and 867 RPC names. Names and constructor IDs match the pinned Grammers schema at layer 233. Binding-only entries have no explicit application consumer. A consumer label identifies source wiring only. |
+
+Reproduce the comparison using Python 3.10 or newer and local checkouts of the two sources.
+
+```sh
+python3 crates/telegram/tools/schema.py "$MAWGRAM/Telegram/SourceFiles/mtproto/scheme/api.tl" "$GRAMMERS_TL_TYPES/tl/api.tl" --inventory crates/telegram/TL.tsv
+cargo test --locked -p oblique-telegram
+cargo clippy --locked --all-targets -p oblique-telegram -- -D warnings
+```
+
+## Integration contract
+
+1. Only a trusted native account controller may construct a worker. Lease the profile exclusively, including among clones of an Arc. Commit records atomically with authenticated account and record labels. Keep the API identity in protected configuration. No user data, test profile or copied Qt credentials belong in the build.
+2. Create Telegram with the active Scope. The worker starts offline. Only a deliberate Connect starts the pool. For a new account, explicitly select LoginQr or RequestCode. Render QrImage only while it remains current. Discard all images, pending user inputs and visible content on transition, lock or switch. Never log or capture a login screen. CancelLogin abandons the challenge. Disconnect stops the connection without revocation. Logout is a separate confirmed server action and refuses pending intents.
+3. Use submit and poll_scoped with the active generation. Shutdown cancels the runtime even if the event channel fills. Join off the UI thread before slot reuse. Each worker owns a single-thread Tokio runtime, 32 command slots and 64 event slots. Incoming transport updates are bounded by Grammers. Only the worker submits RPCs. A selected SOCKS5 IP and port are mandatory for that connection. There is no automatic proxy discovery or direct fallback.
+4. On Authorized request Dialogs, then MoreDialogs. History is oldest first within each page. Merge by account, peer and message. A deletion with no peer applies to non-channel IDs in that account only. Refresh server state on reconnect. Read must refer to the last actually visible message. Typing is for real typing activity only. Do not silently drop incoming deletions or reuse a screen from an earlier generation.
+5. Each explicit Send stages an encrypted intent. Display Pending as a local echo. Only a matching reply or update removes the intent. Retry and Abort are explicit commands. An Abort removes a local retry and cannot retract an accepted message. An uncertain delivery requires the user to check the conversation. Duplicate acknowledgement is a no-op. There is no automatic replay on restore, including after a timeout. Restore verifies Telegram's self user against both account records.
+
+## Boundaries and remaining gates
+
+- No plaintext fallback, credential discovery, tdata parsing or migration of authorization. A new connection uses official sign-in. Compatibility without reauthentication is unproved. Never share one authorization between processes.
+- Direct RPC replies reject oversize bodies, trailing bytes and decode errors. Session and outbox snapshots are each capped at 8 MiB. The command/error boundary suppresses private data and worker tracing. Sensitive command fields and temporary buffers are cleared on drop where controllable. Third-party copies, native crash dumps, recursive TL types, decompression limits and library panic paths still require independent review.
+- A dirty checkpoint is coalesced over three seconds and persisted on explicit disconnect. A crash may replay recent updates. Cloud message bodies are not persisted in this adapter. Full offline history, transactional message storage with the checkpoint, offline composition, and complete update handling are open.
+- The initial projection handles ordinary text. Restricted, TTL and paid content needs specialized views before presentation. Login requiring payment, email setup, account creation or recovery is unsupported. Sponsored-message placement and view reporting, account status, attachments, plugins, advanced actions, media and calls require separate integration. Do not promote this worker to production while these gates remain open.
+- Synthetic tests use a private fixture endpoint and a memory-only test vault compiled only under cfg(test). They cover authorization transitions, account binding, QR expiry, dialog/history projection, stale generations, persisted throttling, interrupted sends, duplicates, gaps and malformed responses. Live test credentials and authorization require separate owner consent and an isolated environment. Delivery outside Telegram's deduplication window requires manual confirmation. Telegram cloud chats lack end-to-end encryption.

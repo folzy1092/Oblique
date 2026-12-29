@@ -1,0 +1,294 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use grammers_client::tl;
+use grammers_session::Session;
+use grammers_session::types::{PeerInfo, UpdateState, UpdatesState};
+use grammers_session::updates::UpdatesLike;
+use qrcode::{Color, QrCode};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::wire::{RpcFailure, Wire};
+use crate::{Credentials, Failure, QrImage};
+
+// Keep the generated TL requests private and clear their owned login fields
+// on *all* exits, including cancellation while a request is in flight.
+struct Sensitive<T>(T, fn(&mut T));
+
+impl<T> Drop for Sensitive<T> {
+    fn drop(&mut self) {
+        (self.1)(&mut self.0);
+    }
+}
+
+pub(crate) struct PhoneChallenge {
+    phone: Zeroizing<String>,
+    hash: Zeroizing<String>,
+}
+
+pub(crate) enum Step {
+    Code(PhoneChallenge),
+    Qr(QrImage),
+    Password,
+    Accepted,
+}
+
+fn accepted(auth: tl::enums::auth::Authorization) -> Result<Step, Failure> {
+    match auth {
+        tl::enums::auth::Authorization::Authorization(mut auth) => {
+            auth.future_auth_token.zeroize();
+            if !matches!(auth.user, tl::enums::User::User(ref user) if user.is_self && !user.bot) {
+                return Err(Failure::Identity);
+            }
+            Ok(Step::Accepted)
+        }
+        tl::enums::auth::Authorization::SignUpRequired(_) => Err(Failure::Unsupported),
+    }
+}
+
+pub(crate) async fn request_code(
+    wire: &Wire,
+    credentials: &Credentials,
+    phone: Zeroizing<String>,
+) -> Result<Step, Failure> {
+    use tl::enums::auth::{SentCode, SentCodeType};
+    let request = tl::functions::auth::SendCode {
+        phone_number: phone.to_string(),
+        api_id: credentials.id,
+        api_hash: credentials.hash.to_string(),
+        settings: tl::types::CodeSettings {
+            allow_flashcall: false,
+            current_number: false,
+            allow_app_hash: false,
+            allow_missed_call: false,
+            allow_firebase: false,
+            unknown_number: false,
+            logout_tokens: None,
+            token: None,
+            app_sandbox: None,
+        }
+        .into(),
+    };
+    let request = Sensitive(request, |r| {
+        r.phone_number.zeroize();
+        r.api_hash.zeroize();
+    });
+    let result = match wire.invoke(&request.0).await {
+        Err(RpcFailure::Migrate(dc)) => {
+            wire.migrate(dc).await?;
+            wire.invoke(&request.0).await
+        }
+        result => result,
+    };
+    match result? {
+        SentCode::Code(code) => {
+            let hash = Zeroizing::new(code.phone_code_hash);
+            if hash.is_empty() || hash.len() > 1024 {
+                return Err(Failure::Protocol);
+            }
+            if !matches!(
+                code.r#type,
+                SentCodeType::App(_)
+                    | SentCodeType::Sms(_)
+                    | SentCodeType::Call(_)
+                    | SentCodeType::SmsWord(_)
+                    | SentCodeType::SmsPhrase(_)
+            ) {
+                return Err(Failure::Unsupported);
+            }
+            Ok(Step::Code(PhoneChallenge { phone, hash }))
+        }
+        SentCode::Success(success) => accepted(success.authorization),
+        SentCode::PaymentRequired(_) => Err(Failure::Unsupported),
+    }
+}
+
+impl PhoneChallenge {
+    pub(crate) async fn submit(&self, wire: &Wire, code: String) -> Result<Step, Failure> {
+        let request = tl::functions::auth::SignIn {
+            phone_number: self.phone.to_string(),
+            phone_code_hash: self.hash.to_string(),
+            phone_code: Some(code),
+            email_verification: None,
+        };
+        let request = Sensitive(request, |r| {
+            r.phone_number.zeroize();
+            r.phone_code_hash.zeroize();
+            r.phone_code.zeroize();
+        });
+        let result = wire.invoke(&request.0).await;
+        match result {
+            Ok(auth) => accepted(auth),
+            Err(RpcFailure::Password) => Ok(Step::Password),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) async fn cancel(&self, wire: &Wire) -> Result<(), Failure> {
+        let request = tl::functions::auth::CancelCode {
+            phone_number: self.phone.to_string(),
+            phone_code_hash: self.hash.to_string(),
+        };
+        let request = Sensitive(request, |r| {
+            r.phone_number.zeroize();
+            r.phone_code_hash.zeroize();
+        });
+        let result = wire.invoke(&request.0).await;
+        if result? {
+            Ok(())
+        } else {
+            Err(Failure::Denied)
+        }
+    }
+}
+
+pub(crate) fn refresh_requested(update: &UpdatesLike) -> bool {
+    use tl::enums::{Update, Updates};
+    let UpdatesLike::Updates(update) = update else {
+        return false;
+    };
+    match update {
+        Updates::UpdateShort(data) => matches!(data.update, Update::LoginToken),
+        Updates::Updates(data) => data.updates.iter().any(|u| matches!(u, Update::LoginToken)),
+        Updates::Combined(data) => data.updates.iter().any(|u| matches!(u, Update::LoginToken)),
+        _ => false,
+    }
+}
+
+fn qr_image(token: tl::types::auth::LoginToken) -> Result<QrImage, Failure> {
+    let bytes = Zeroizing::new(token.token);
+    if bytes.is_empty() || bytes.len() > 1024 {
+        return Err(Failure::Protocol);
+    }
+    let expiry = u64::try_from(token.expires).map_err(|_| Failure::Expired)?;
+    let expires = UNIX_EPOCH + Duration::from_secs(expiry);
+    let remaining = expires
+        .duration_since(SystemTime::now())
+        .map_err(|_| Failure::Expired)?;
+    if remaining > Duration::from_secs(120) {
+        return Err(Failure::Protocol);
+    }
+    let mut uri = Zeroizing::new(String::from("tg://login?token="));
+    URL_SAFE_NO_PAD.encode_string(&*bytes, &mut uri);
+    let qr = QrCode::new(uri.as_bytes()).map_err(|_| Failure::Protocol)?;
+    // Four light modules around the symbol are part of the rendering contract.
+    let side = qr.width() + 8;
+    let mut pixels = Zeroizing::new(vec![0; side * side]);
+    for y in 0..qr.width() {
+        for x in 0..qr.width() {
+            pixels[(y + 4) * side + x + 4] = u8::from(qr[(x, y)] == Color::Dark);
+        }
+    }
+    Ok(QrImage {
+        side,
+        pixels,
+        expires,
+    })
+}
+
+pub(crate) async fn qr(wire: &Wire, credentials: &Credentials) -> Result<Step, Failure> {
+    use tl::enums::auth::LoginToken;
+    let request = tl::functions::auth::ExportLoginToken {
+        api_id: credentials.id,
+        api_hash: credentials.hash.to_string(),
+        except_ids: vec![],
+    };
+    let request = Sensitive(request, |r| r.api_hash.zeroize());
+    let result = wire.invoke(&request.0).await;
+    let result = match result {
+        Ok(LoginToken::MigrateTo(migration)) => {
+            let import = Sensitive(
+                tl::functions::auth::ImportLoginToken {
+                    token: migration.token,
+                },
+                |r| r.token.zeroize(),
+            );
+            if import.0.token.is_empty() || import.0.token.len() > 1024 {
+                return Err(Failure::Protocol);
+            }
+            wire.migrate(migration.dc_id).await?;
+            wire.invoke(&import.0).await
+        }
+        result => result,
+    };
+    match result {
+        Ok(LoginToken::Token(token)) => Ok(Step::Qr(qr_image(token)?)),
+        Ok(LoginToken::Success(success)) => accepted(success.authorization),
+        Ok(LoginToken::MigrateTo(_)) => Err(Failure::Protocol),
+        Err(RpcFailure::Password) => Ok(Step::Password),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Re-query the account after login and on resume. A stale account slot may
+/// never be used to authorize a different user or inherit its outbox.
+pub(crate) async fn verify(wire: &Wire, restored: bool) -> Result<i64, Failure> {
+    let mut users = wire
+        .invoke(&tl::functions::users::GetUsers {
+            id: vec![tl::enums::InputUser::UserSelf],
+        })
+        .await?;
+    if users.len() != 1 {
+        return Err(Failure::Identity);
+    }
+    let Some(tl::enums::User::User(user)) = users.pop() else {
+        return Err(Failure::Identity);
+    };
+    if !user.is_self
+        || user.bot
+        || user.deleted
+        || user.min
+        || user.id <= 0
+        || wire.session.owner()?.is_some_and(|id| id != user.id)
+    {
+        return Err(Failure::Identity);
+    }
+    wire.session.cache_peer(PeerInfo::from(&user)).await?;
+    if !restored {
+        let tl::enums::updates::State::State(state) =
+            wire.invoke(&tl::functions::updates::GetState {}).await?;
+        wire.session
+            .set_update_state(UpdateState::All(UpdatesState {
+                pts: state.pts,
+                qts: state.qts,
+                date: state.date,
+                seq: state.seq,
+                channels: Vec::new(),
+            }))
+            .await?;
+    }
+    Ok(user.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_code_has_quiet_zone_bounds_and_expiry() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i32;
+        let token = |expires| tl::types::auth::LoginToken {
+            expires,
+            token: vec![1; 32],
+        };
+        assert!(matches!(qr_image(token(now - 5)), Err(Failure::Expired)));
+        assert!(matches!(qr_image(token(now + 300)), Err(Failure::Protocol)));
+        let image = qr_image(token(now + 20)).unwrap();
+        let side = image.size();
+        assert!(image.dark(4, 4));
+        assert!(!image.dark(usize::MAX, 0));
+        assert!(!image.dark(0, usize::MAX));
+        for i in 0..side {
+            assert!(
+                !(image.dark(i, 3)
+                    || image.dark(3, i)
+                    || image.dark(side - 4, i)
+                    || image.dark(i, side - 4))
+            );
+        }
+    }
+}

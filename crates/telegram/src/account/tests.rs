@@ -1,0 +1,690 @@
+//! Scripted TL replies are generated locally. The mock Endpoint cannot fall
+//! through to a SenderPool, even on an unexpected RPC or a failed assertion.
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use grammers_client::tl::{Deserializable, Identifiable, Serializable, types as t};
+use grammers_session::types::PeerInfo;
+
+use super::*;
+use crate::wire::Script;
+use crate::{Scope, Telegram, VaultError};
+
+#[derive(Default)]
+struct TestVault {
+    records: Mutex<HashMap<(AccountId, Record), Vec<u8>>>,
+    reject: AtomicBool,
+}
+
+impl Vault for TestVault {
+    fn load(
+        &self,
+        id: AccountId,
+        record: Record,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+        Ok(self
+            .records
+            .lock()
+            .unwrap()
+            .get(&(id, record))
+            .cloned()
+            .map(Zeroizing::new))
+    }
+    fn commit(&self, id: AccountId, record: Record, bytes: &[u8]) -> Result<(), VaultError> {
+        if self.reject.load(Ordering::Relaxed) {
+            return Err(VaultError::Unavailable);
+        }
+        self.records
+            .lock()
+            .unwrap()
+            .insert((id, record), bytes.to_vec());
+        Ok(())
+    }
+    fn erase(&self, id: AccountId, record: Record) -> Result<(), VaultError> {
+        self.records.lock().unwrap().remove(&(id, record));
+        Ok(())
+    }
+}
+
+fn credentials() -> Credentials {
+    Credentials::new(1, "0".repeat(32)).unwrap()
+}
+
+fn account(vault: Arc<TestVault>) -> (Account, mpsc::Receiver<Event>) {
+    let (tx, rx) = mpsc::channel(64);
+    (
+        Account::new(AccountId(2), vault, credentials(), Network::default(), tx),
+        rx,
+    )
+}
+
+fn scripted(script: Vec<(u32, Result<Vec<u8>, RpcFailure>)>) -> Script {
+    let queue = RefCell::new(VecDeque::from(script));
+    Box::new(move |bytes| {
+        let (constructor, response) = queue.borrow_mut().pop_front().expect("unexpected RPC");
+        assert_eq!(
+            u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            constructor
+        );
+        response
+    })
+}
+
+fn fixture(account: &Account, script: Script) -> Connected<'_> {
+    let session = Arc::new(AccountSession::open(account.vault.as_ref(), account.id, 1).unwrap());
+    let wire = Wire::fixture(session, script);
+    let outbox = Outbox::open(account.vault.clone(), account.id).unwrap();
+    Connected::new(account, wire, outbox)
+}
+
+fn user(id: i64, me: bool) -> e::User {
+    // Bare user with no optional fields. Populate only fixture data.
+    let mut bare = vec![0; 8];
+    bare.extend_from_slice(&id.to_le_bytes());
+    let mut user = t::User::from_bytes(&bare).unwrap();
+    user.is_self = me;
+    user.access_hash = Some(0);
+    user.first_name = Some("Local fixture".to_owned());
+    user.into()
+}
+
+fn peer() -> e::Peer {
+    t::PeerUser { user_id: 6 }.into()
+}
+
+fn text(id: i32) -> t::Message {
+    let mut bare = vec![0; 8];
+    bare.extend_from_slice(&id.to_le_bytes());
+    bare.extend_from_slice(&peer().to_bytes());
+    bare.extend_from_slice(&123i32.to_le_bytes());
+    bare.extend_from_slice(&"test".to_owned().to_bytes());
+    t::Message::from_bytes(&bare).unwrap()
+}
+
+fn state() -> t::updates::State {
+    t::updates::State {
+        pts: 10,
+        date: 5,
+        seq: 3,
+        qts: 0,
+        unread_count: 1,
+    }
+}
+
+fn sent_code() -> e::auth::SentCode {
+    t::auth::SentCode {
+        r#type: t::auth::SentCodeTypeApp { length: 4 }.into(),
+        phone_code_hash: "fixture".to_owned(),
+        next_type: None,
+        timeout: None,
+    }
+    .into()
+}
+
+async fn synthetic_dc(connection: &Connected<'_>) {
+    let session = &connection.wire.session;
+    let mut option = session
+        .dc_option(session.home_dc_id().unwrap())
+        .unwrap()
+        .unwrap();
+    option.auth_key = Some([0; 256]);
+    session.set_dc_option(&option).await.unwrap();
+}
+
+async fn authorized_fixture(account: &Account, script: Script) -> Connected<'_> {
+    let mut c = fixture(account, script);
+    synthetic_dc(&c).await;
+    c.wire
+        .session
+        .cache_peers(vec![
+            PeerInfo::from(user(5, true)),
+            PeerInfo::from(user(6, false)),
+        ])
+        .await
+        .unwrap();
+    c.outbox.bind(Some(5)).unwrap();
+    c.boxes.set_state(state());
+    c.auth = Auth::Authorized;
+    c.dirty = true;
+    c.flush().await.unwrap();
+    c
+}
+
+#[tokio::test]
+async fn phone_wrong_code_password_and_cancel_are_separate_steps() {
+    let (account, _) = account(Arc::new(TestVault::default()));
+    let (tx, mut events) = mpsc::channel(32);
+    let account = Account {
+        events: tx,
+        ..account
+    };
+    let mut c = fixture(
+        &account,
+        scripted(vec![
+            (
+                f::auth::SendCode::CONSTRUCTOR_ID,
+                Ok(sent_code().to_bytes()),
+            ),
+            (
+                f::auth::SignIn::CONSTRUCTOR_ID,
+                Err(RpcFailure::Other(Failure::InvalidCode)),
+            ),
+            (f::auth::SignIn::CONSTRUCTOR_ID, Err(RpcFailure::Password)),
+            (
+                f::auth::SendCode::CONSTRUCTOR_ID,
+                Ok(sent_code().to_bytes()),
+            ),
+            (f::auth::CancelCode::CONSTRUCTOR_ID, Ok(true.to_bytes())),
+        ]),
+    );
+    c.transition(Auth::Login).await.unwrap();
+    assert_eq!(
+        c.command(Command::SubmitCode("0".into())).await,
+        Err(Failure::State)
+    );
+    c.command(Command::RequestCode("00000".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        c.command(Command::SubmitCode("1".into())).await,
+        Err(Failure::InvalidCode)
+    );
+    assert_eq!(c.auth, Auth::Code);
+    c.command(Command::SubmitCode("2".into())).await.unwrap();
+    assert!(c.challenge.is_none());
+    assert_eq!(c.auth, Auth::Password);
+    assert_eq!(c.command(Command::Dialogs).await, Err(Failure::State));
+    c.command(Command::CancelLogin).await.unwrap();
+    c.command(Command::RequestCode("00000".into()))
+        .await
+        .unwrap();
+    c.command(Command::CancelLogin).await.unwrap();
+    assert!(c.challenge.is_none());
+    for expected in [
+        Auth::Login,
+        Auth::Code,
+        Auth::Password,
+        Auth::Login,
+        Auth::Code,
+        Auth::Login,
+    ] {
+        assert!(matches!(events.try_recv(),Ok(Event::Auth(actual)) if actual==expected));
+    }
+    assert!(
+        account
+            .vault
+            .load(account.id, Record::Session)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn qr_authorization_to_dialog_history_and_restart() {
+    let vault = Arc::new(TestVault::default());
+    let (account, mut events) = account(vault.clone());
+    let auth = e::auth::LoginToken::Success(t::auth::LoginTokenSuccess {
+        authorization: t::auth::Authorization {
+            setup_password_required: false,
+            otherwise_relogin_days: None,
+            tmp_sessions: None,
+            future_auth_token: None,
+            user: user(5, true),
+        }
+        .into(),
+    });
+    let dialogs = e::messages::Dialogs::Dialogs(t::messages::Dialogs {
+        dialogs: vec![
+            t::Dialog {
+                peer: peer(),
+                top_message: 43,
+                pinned: false,
+                unread_mark: false,
+                view_forum_as_messages: false,
+                read_inbox_max_id: 42,
+                read_outbox_max_id: 0,
+                unread_count: 1,
+                unread_mentions_count: 0,
+                unread_reactions_count: 0,
+                unread_poll_votes_count: 0,
+                notify_settings: t::PeerNotifySettings::from_bytes(&[0; 4]).unwrap().into(),
+                pts: None,
+                draft: None,
+                folder_id: Some(1),
+                ttl_period: None,
+            }
+            .into(),
+        ],
+        messages: vec![text(43).into()],
+        users: vec![user(6, false)],
+        chats: Vec::new(),
+    });
+    let mut protected = text(40);
+    protected.noforwards = true;
+    let mut ttl = text(41);
+    ttl.ttl_period = Some(60);
+    let messages = e::messages::Messages::Messages(t::messages::Messages {
+        messages: vec![
+            text(43).into(),
+            text(42).into(),
+            text(42).into(),
+            ttl.into(),
+            protected.into(),
+        ],
+        users: vec![],
+        chats: vec![],
+        topics: vec![],
+    });
+    let mut c = fixture(
+        &account,
+        scripted(vec![
+            (
+                f::auth::ExportLoginToken::CONSTRUCTOR_ID,
+                Ok(auth.to_bytes()),
+            ),
+            (
+                f::users::GetUsers::CONSTRUCTOR_ID,
+                Ok(vec![user(5, true)].to_bytes()),
+            ),
+            (
+                f::updates::GetState::CONSTRUCTOR_ID,
+                Ok(e::updates::State::State(state()).to_bytes()),
+            ),
+            (
+                f::messages::GetDialogs::CONSTRUCTOR_ID,
+                Ok(dialogs.to_bytes()),
+            ),
+            (
+                f::messages::GetHistory::CONSTRUCTOR_ID,
+                Ok(messages.to_bytes()),
+            ),
+        ]),
+    );
+    synthetic_dc(&c).await;
+    c.auth = Auth::Login;
+    c.command(Command::LoginQr).await.unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::Auth(Auth::Authorized))
+    ));
+    c.command(Command::Dialogs).await.unwrap();
+    let Event::Dialogs(list) = events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(list.len(), 1);
+    assert!(list[0].archived);
+    assert_eq!(list[0].peer, PeerId(6));
+    assert_eq!(list[0].unread, 1);
+    c.command(Command::History {
+        peer: list[0].peer,
+        before: None,
+    })
+    .await
+    .unwrap();
+    let Event::History { messages, .. } = events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        messages.iter().map(|m| m.id.0).collect::<Vec<_>>(),
+        [42, 43]
+    );
+    drop(c);
+    let mut restored = fixture(
+        &account,
+        scripted(vec![
+            (
+                f::users::GetUsers::CONSTRUCTOR_ID,
+                Ok(vec![user(5, true)].to_bytes()),
+            ),
+            (
+                f::updates::GetDifference::CONSTRUCTOR_ID,
+                Ok(
+                    e::updates::Difference::Empty(t::updates::DifferenceEmpty { date: 6, seq: 4 })
+                        .to_bytes(),
+                ),
+            ),
+        ]),
+    );
+    restored.authorize(true).await.unwrap();
+    assert_eq!(restored.wire.session.owner().unwrap(), Some(5));
+    restored.sync().await.unwrap();
+    restored.flush().await.unwrap();
+    assert_eq!(restored.wire.session.updates_state().await.unwrap().seq, 4);
+    let mut wrong = fixture(
+        &account,
+        scripted(vec![(
+            f::users::GetUsers::CONSTRUCTOR_ID,
+            Ok(vec![user(7, true)].to_bytes()),
+        )]),
+    );
+    assert_eq!(wrong.authorize(true).await, Err(Failure::Identity));
+    assert!(AccountSession::open(vault.as_ref(), account.id, 2).is_err());
+    let stored = vault.load(account.id, Record::Session).unwrap().unwrap();
+    vault
+        .commit(AccountId(4), Record::Session, &stored)
+        .unwrap();
+    assert!(AccountSession::open(vault.as_ref(), AccountId(4), 1).is_err());
+    vault
+        .commit(account.id, Record::Session, &stored[..5])
+        .unwrap();
+    assert!(AccountSession::open(vault.as_ref(), account.id, 1).is_err());
+}
+
+#[tokio::test]
+async fn failed_send_restart_and_retry_reuse_the_durable_intent() {
+    let vault = Arc::new(TestVault::default());
+    let (account, mut events) = account(vault.clone());
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let transport = |fail| {
+        let trace = trace.clone();
+        let vault = vault.clone();
+        Box::new(move |bytes: Vec<u8>| {
+            let sent = f::messages::SendMessage::from_boxed_bytes(&bytes).unwrap();
+            let outbox = Outbox::open(vault.clone(), AccountId(2)).unwrap();
+            let intent = outbox
+                .lookup(sent.random_id)
+                .expect("durability before RPC");
+            assert_eq!(intent.peer, PeerId(6));
+            assert!(sent.allow_paid_stars.is_none() && !sent.allow_paid_floodskip);
+            assert!(sent.reply_to.is_some());
+            trace.borrow_mut().push(sent.random_id);
+            if fail {
+                return Err(RpcFailure::Other(Failure::Timeout));
+            }
+            Ok(
+                e::Updates::UpdateShortSentMessage(t::UpdateShortSentMessage {
+                    out: true,
+                    id: 72,
+                    pts: 11,
+                    pts_count: 1,
+                    date: 42,
+                    media: None,
+                    entities: None,
+                    ttl_period: None,
+                })
+                .to_bytes(),
+            )
+        }) as Script
+    };
+    let mut c = authorized_fixture(&account, transport(true)).await;
+    let send = || Command::Send {
+        peer: PeerId(6),
+        text: "fixture".into(),
+        reply_to: Some(MessageId(1)),
+    };
+    vault.reject.store(true, Ordering::Relaxed);
+    assert_eq!(
+        c.command(send()).await,
+        Err(Failure::Vault(VaultError::Unavailable))
+    );
+    assert!(trace.borrow().is_empty());
+    assert!(c.outbox.pending().is_empty());
+    vault.reject.store(false, Ordering::Relaxed);
+    assert_eq!(c.command(send()).await, Err(Failure::Timeout));
+    let Event::Pending { random_id, .. } = events.try_recv().unwrap() else {
+        panic!()
+    };
+    drop(c);
+    let mut c = fixture(&account, transport(false));
+    assert_eq!(trace.borrow().len(), 1);
+    assert_eq!(c.outbox.bind(Some(7)), Err(Failure::Identity));
+    c.outbox.bind(Some(5)).unwrap();
+    c.auth = Auth::Authorized;
+    c.command(Command::Retry(random_id)).await.unwrap();
+    c.ack(random_id, MessageId(72)).await.unwrap();
+    assert_eq!(
+        c.command(Command::Retry(random_id)).await,
+        Err(Failure::State)
+    );
+    assert_eq!(&*trace.borrow(), &[random_id, random_id]);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::Sent {
+            id: MessageId(72),
+            ..
+        })
+    ));
+    assert!(events.try_recv().is_err());
+    assert!(
+        Outbox::open(vault, account.id)
+            .unwrap()
+            .pending()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn flood_wait_survives_restart_and_abort_is_local() {
+    let vault = Arc::new(TestVault::default());
+    let (account, mut events) = account(vault.clone());
+    let mut c = authorized_fixture(&account, scripted(vec![])).await;
+    let id = c.outbox.stage(PeerId(6), "fixture".into(), None).unwrap();
+    c.outbox.defer(3600).unwrap();
+    assert!(matches!(
+        c.command(Command::Retry(id)).await,
+        Err(Failure::FloodWait(_))
+    ));
+    c.command(Command::Abort(id)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Aborted(found)) if found == id));
+    let restored = Outbox::open(vault, account.id).unwrap();
+    assert!(restored.pending().is_empty());
+    assert!(matches!(restored.check_wait(), Err(Failure::FloodWait(_))));
+}
+
+#[tokio::test]
+async fn duplicates_out_of_order_updates_and_gaps_follow_telegram_state() {
+    let (account, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&account, scripted(vec![])).await;
+    let incoming = |pts| {
+        Input::Update(Box::new(UpdatesLike::Updates(e::Updates::UpdateShort(
+            t::UpdateShort {
+                update: t::UpdateDeleteMessages {
+                    messages: vec![pts],
+                    pts,
+                    pts_count: 1,
+                }
+                .into(),
+                date: 77,
+            },
+        ))))
+    };
+    c.process(incoming(12)).await.unwrap();
+    assert!(events.try_recv().is_err());
+    c.process(incoming(11)).await.unwrap();
+    c.process(incoming(11)).await.unwrap();
+    c.process(incoming(12)).await.unwrap();
+    for expected in [11, 12] {
+        assert!(
+            matches!(events.try_recv(),Ok(Event::Deleted {peer:None,ids}) if ids==[MessageId(expected)])
+        );
+    }
+    assert!(events.try_recv().is_err());
+    c.process(Input::Update(Box::new(UpdatesLike::Updates(
+        e::Updates::TooLong,
+    ))))
+    .await
+    .unwrap();
+    assert_eq!(c.boxes.get_difference().unwrap().pts, 12);
+}
+
+#[test]
+fn offline_worker_rejects_stale_dispatch_and_cancels_with_backpressure() {
+    let scope = Scope {
+        account: AccountId(2),
+        generation: 7,
+    };
+    let vault = Arc::new(TestVault::default());
+    let mut worker = Telegram::new(scope, vault.clone(), credentials()).unwrap();
+    assert!(matches!(
+        worker.poll_scoped(Scope {
+            generation: 8,
+            ..scope
+        }),
+        Err(Failure::Stale)
+    ));
+    assert_eq!(
+        worker.submit(
+            Scope {
+                generation: 8,
+                ..scope
+            },
+            Command::Connect
+        ),
+        Err(Failure::Stale)
+    );
+    assert_eq!(
+        worker.submit(
+            Scope {
+                account: AccountId(3),
+                ..scope
+            },
+            Command::Logout
+        ),
+        Err(Failure::Stale)
+    );
+    assert_eq!(
+        worker.submit(scope, Command::RequestCode("invalid".into())),
+        Err(Failure::Input)
+    );
+    assert_eq!(
+        worker.submit(
+            scope,
+            Command::Read {
+                peer: PeerId(6),
+                through: MessageId(0)
+            }
+        ),
+        Err(Failure::Input)
+    );
+    assert_eq!(
+        worker.submit(
+            scope,
+            Command::Send {
+                peer: PeerId(6),
+                text: "🙂".repeat(2049),
+                reply_to: None
+            }
+        ),
+        Err(Failure::Input)
+    );
+    for _ in 0..1000 {
+        if worker.submit(scope, Command::Dialogs) == Err(Failure::Busy) {
+            break;
+        }
+    }
+    worker.shutdown().unwrap();
+    assert!(vault.records.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restore_cannot_reset_flood_wait() {
+    let vault = Arc::new(TestVault::default());
+    let (account, _events) = account(vault.clone());
+    drop(authorized_fixture(&account, scripted(vec![])).await);
+    let mut c = fixture(
+        &account,
+        scripted(vec![(
+            f::users::GetUsers::CONSTRUCTOR_ID,
+            Err(RpcFailure::Other(Failure::FloodWait(90))),
+        )]),
+    );
+    assert_eq!(c.restore().await, Err(Failure::FloodWait(90)));
+    drop(c);
+    assert!(matches!(
+        Outbox::open(vault, account.id).unwrap().check_wait(),
+        Err(Failure::FloodWait(1..=90))
+    ));
+}
+
+#[tokio::test]
+async fn qr_refresh_and_dc_redirect_are_bounded() {
+    let (account, mut events) = account(Arc::new(TestVault::default()));
+    let migration = e::auth::LoginToken::MigrateTo(t::auth::LoginTokenMigrateTo {
+        dc_id: 1,
+        token: vec![0; 32],
+    });
+    let expires = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i32
+        + 45;
+    let token = e::auth::LoginToken::Token(t::auth::LoginToken {
+        expires,
+        token: vec![0; 32],
+    });
+    let mut c = fixture(
+        &account,
+        scripted(vec![
+            (
+                f::auth::ExportLoginToken::CONSTRUCTOR_ID,
+                Ok(token.to_bytes()),
+            ),
+            (
+                f::auth::ExportLoginToken::CONSTRUCTOR_ID,
+                Ok(migration.to_bytes()),
+            ),
+            (
+                f::auth::ImportLoginToken::CONSTRUCTOR_ID,
+                Err(RpcFailure::Password),
+            ),
+        ]),
+    );
+    c.auth = Auth::Login;
+    c.wire.session.set_home_dc_id(2).await.unwrap();
+    c.command(Command::LoginQr).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Auth(Auth::Qr))));
+    assert!(matches!(events.try_recv(), Ok(Event::Qr(_))));
+    c.process(Input::Update(Box::new(UpdatesLike::Updates(
+        e::Updates::UpdateShort(t::UpdateShort {
+            update: e::Update::LoginToken,
+            date: 123,
+        }),
+    ))))
+    .await
+    .unwrap();
+    assert_eq!(c.auth, Auth::Password);
+    assert!(c.refresh.is_none());
+    assert_eq!(c.wire.session.home_dc_id().unwrap(), 1);
+    assert_eq!(c.wire.migrate(0).await, Err(Failure::Protocol));
+    assert_eq!(c.wire.migrate(1).await, Err(Failure::Protocol));
+}
+
+#[tokio::test]
+async fn redraw_only_follows_successful_event_publication() {
+    let (mut worker, mut rx) = account(Arc::new(TestVault::default()));
+    let wake = Arc::new(AtomicBool::new(false));
+    let observed = wake.clone();
+    worker.wake = Some(Arc::new(move || observed.store(true, Ordering::Release)));
+    assert!(!wake.load(Ordering::Acquire));
+    worker.emit(Event::Auth(Auth::Offline)).await.unwrap();
+    assert!(wake.swap(false, Ordering::AcqRel));
+    assert!(matches!(rx.try_recv(), Ok(Event::Auth(Auth::Offline))));
+    drop(rx);
+    assert_eq!(
+        worker.emit(Event::Auth(Auth::Offline)).await,
+        Err(Failure::Stopped)
+    );
+    assert!(!wake.load(Ordering::Acquire));
+}
+
+#[test]
+fn slot_cannot_show_drafts_to_a_different_owner_after_logout() {
+    let vault = Arc::new(TestVault::default());
+    let (client, _) = account(vault.clone());
+    assert_eq!(client.bind_owner(0), Err(Failure::Identity));
+    vault.reject.store(true, Ordering::Relaxed);
+    assert_eq!(
+        client.bind_owner(4),
+        Err(Failure::Vault(VaultError::Unavailable))
+    );
+    vault.reject.store(false, Ordering::Relaxed);
+    client.bind_owner(4).unwrap();
+    vault.erase(client.id, Record::Session).unwrap();
+    vault.erase(client.id, Record::Outbox).unwrap();
+    let (new_client, _) = account(vault);
+    assert_eq!(new_client.bind_owner(9), Err(Failure::Identity));
+    new_client.bind_owner(4).unwrap();
+}

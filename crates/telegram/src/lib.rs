@@ -1,0 +1,446 @@
+//! One account and generation per worker. Only an explicit `Command::Connect`
+//! can start the network. A dormant worker may be shut down without ever
+//! accessing Telegram. Callers must supply a locked, authenticated vault.
+#![forbid(unsafe_code)]
+
+mod account;
+mod auth;
+mod chats;
+mod outbox;
+mod session;
+mod wire;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::SystemTime;
+
+// Feature unification for the desktop SOCKS5 dependency, see Cargo.toml.
+use once_cell as _;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::{mpsc, oneshot};
+use zeroize::{Zeroize, Zeroizing};
+
+/// Oblique-local slot, 1 through 100. Never a Telegram user identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AccountId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Scope {
+    pub account: AccountId,
+    pub generation: u64,
+}
+
+/// Telegram's signed Bot API dialog identifier, preserving the peer kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PeerId(pub i64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MessageId(pub i32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Record {
+    Session,
+    Outbox,
+    /// Encrypted slot binding retained across logout while local drafts exist.
+    Owner,
+}
+
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum VaultError {
+    #[error("Profile locked")]
+    Locked,
+    #[error("Profile data could not be verified")]
+    Corrupt,
+    #[error("Profile storage unavailable")]
+    Unavailable,
+}
+
+/// Implementations must exclusively lease this profile until all references
+/// are dropped, bind both labels to the ciphertext, and replace atomically.
+/// No unencrypted default implementation is provided.
+pub trait Vault: Send + Sync + 'static {
+    fn load(
+        &self,
+        account: AccountId,
+        record: Record,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError>;
+    fn commit(&self, account: AccountId, record: Record, data: &[u8]) -> Result<(), VaultError>;
+    fn erase(&self, account: AccountId, record: Record) -> Result<(), VaultError>;
+}
+
+/// Construct only with Oblique's own protected configuration. Not serializable
+/// or printable. Never store its contents in a settings export or a URL.
+pub struct Credentials {
+    id: i32,
+    hash: Zeroizing<String>,
+}
+
+impl Credentials {
+    pub fn new(api_id: i32, api_hash: String) -> Result<Self, Failure> {
+        let hash = Zeroizing::new(api_hash);
+        if api_id <= 0 || hash.len() != 32 || !hash.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+            return Err(Failure::Credentials);
+        }
+        Ok(Self { id: api_id, hash })
+    }
+}
+
+/// The proxy, when selected by the owner, is mandatory. The worker never
+/// selects a public proxy or silently falls back to a direct connection.
+#[derive(Default, Clone, Copy)]
+pub struct Network {
+    pub ipv6: bool,
+    pub socks5: Option<SocketAddr>,
+}
+
+/// This interface is for trusted native UI actions. Do not deserialize untrusted
+/// links, plugin input, or chat contents as commands.
+pub enum Command {
+    Connect,
+    Disconnect,
+    LoginQr,
+    RequestCode(String),
+    SubmitCode(String),
+    SubmitPassword(String),
+    CancelLogin,
+    Dialogs,
+    MoreDialogs,
+    History {
+        peer: PeerId,
+        before: Option<MessageId>,
+    },
+    Search {
+        peer: PeerId,
+        query: String,
+    },
+    Send {
+        peer: PeerId,
+        text: String,
+        reply_to: Option<MessageId>,
+    },
+    Retry(i64),
+    /// Drops a pending local retry. Cannot unsend a message already accepted.
+    Abort(i64),
+    Read {
+        peer: PeerId,
+        through: MessageId,
+    },
+    Typing(PeerId),
+    /// Revokes only this session. Requires explicit user confirmation in UI.
+    Logout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Auth {
+    Offline,
+    Login,
+    Code,
+    Qr,
+    Password,
+    Authorized,
+}
+
+pub enum Event {
+    Auth(Auth),
+    Qr(QrImage),
+    Dialogs(Vec<Dialog>),
+    History {
+        peer: PeerId,
+        messages: Vec<Message>,
+    },
+    Search {
+        peer: PeerId,
+        messages: Vec<Message>,
+    },
+    Message(Message),
+    /// A missing peer denotes account-global non-channel message IDs.
+    Deleted {
+        peer: Option<PeerId>,
+        ids: Vec<MessageId>,
+    },
+    Pending {
+        peer: PeerId,
+        random_id: i64,
+        text: String,
+    },
+    Sent {
+        peer: PeerId,
+        random_id: i64,
+        id: MessageId,
+    },
+    Aborted(i64),
+    Failed(Failure),
+}
+
+/// For immediate rendering on the active login screen only. Contains no
+/// plaintext login URI. Release on expiry, switch, lock, or any state change.
+pub struct QrImage {
+    side: usize,
+    pixels: Zeroizing<Vec<u8>>,
+    expires: SystemTime,
+}
+
+impl QrImage {
+    pub fn size(&self) -> usize {
+        self.side
+    }
+
+    pub fn expired(&self) -> bool {
+        SystemTime::now() >= self.expires
+    }
+
+    pub fn dark(&self, x: usize, y: usize) -> bool {
+        x < self.side && y < self.side && !self.expired() && self.pixels[y * self.side + x] != 0
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Dialog {
+    pub peer: PeerId,
+    pub title: String,
+    pub preview: String,
+    pub unread: u32,
+    pub pinned: bool,
+    pub archived: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Message {
+    pub peer: PeerId,
+    pub id: MessageId,
+    pub text: String,
+    pub outgoing: bool,
+    pub date: i32,
+    pub edited: bool,
+}
+
+/// Closed set of errors. Raw RPC messages, OS errors and exception contents
+/// never cross the worker boundary.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum Failure {
+    #[error("A different account or screen is active")]
+    Stale,
+    #[error("Request queue full")]
+    Busy,
+    #[error("Network worker stopped")]
+    Stopped,
+    #[error(transparent)]
+    Vault(#[from] VaultError),
+    #[error("Check the project's API credentials")]
+    Credentials,
+    #[error("Invalid input")]
+    Input,
+    #[error("This operation is unavailable in the current state")]
+    State,
+    #[error("Check the connection and reconnect")]
+    Offline,
+    #[error("The selected proxy could not be reached")]
+    Proxy,
+    #[error("The request timed out. Check for a result before retrying")]
+    Timeout,
+    #[error("Wait {0} seconds before trying again")]
+    FloodWait(u32),
+    #[error("The login code is incorrect")]
+    InvalidCode,
+    #[error("Login expired. Request a new code")]
+    Expired,
+    #[error("The password is incorrect")]
+    InvalidPassword,
+    #[error("This session is no longer authorized")]
+    Revoked,
+    #[error("Another account owns this profile")]
+    Identity,
+    #[error("The server denied this action")]
+    Denied,
+    #[error("This login method or server response is unsupported")]
+    Unsupported,
+    #[error("The conversation is unavailable. Refresh the chat list")]
+    UnknownPeer,
+    #[error("The response could not be verified")]
+    Protocol,
+    #[error("Delivery could not be confirmed. Check the conversation")]
+    Unconfirmed,
+    #[error("Resolve pending messages before signing out")]
+    Pending,
+    #[error("The server could not complete this request")]
+    Server,
+}
+
+pub struct Telegram {
+    scope: Scope,
+    commands: mpsc::Sender<Command>,
+    events: mpsc::Receiver<Event>,
+    stop: Option<oneshot::Sender<()>>,
+    worker: Option<JoinHandle<Result<(), Failure>>>,
+}
+
+impl Telegram {
+    pub fn new(
+        scope: Scope,
+        vault: Arc<dyn Vault>,
+        credentials: Credentials,
+    ) -> Result<Self, Failure> {
+        Self::with_network(scope, vault, credentials, Network::default())
+    }
+
+    pub fn with_network(
+        scope: Scope,
+        vault: Arc<dyn Vault>,
+        credentials: Credentials,
+        network: Network,
+    ) -> Result<Self, Failure> {
+        Self::with_wakeup(scope, vault, credentials, network, Arc::new(|| {}))
+    }
+
+    /// Request an event-loop wakeup only after a result is available.
+    pub fn with_wakeup(
+        scope: Scope,
+        vault: Arc<dyn Vault>,
+        credentials: Credentials,
+        network: Network,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, Failure> {
+        if !(1..=100).contains(&scope.account.0) {
+            return Err(Failure::Input);
+        }
+        if network.socks5.is_some_and(|addr| {
+            addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast()
+        }) {
+            return Err(Failure::Input);
+        }
+        let (commands, incoming) = mpsc::channel(32);
+        let (outgoing, events) = mpsc::channel(64);
+        let (stop, stopped) = oneshot::channel();
+        let worker = std::thread::Builder::new()
+            .name("oblique-telegram".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                // Grammers can trace raw RPCs. Never forward those to the app logger.
+                let _silent =
+                    tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::default());
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| Failure::Stopped)?;
+                let notify = wake.clone();
+                let result = runtime.block_on(async move {
+                    let mut actor =
+                        account::Account::new(scope.account, vault, credentials, network, outgoing);
+                    actor.wake = Some(notify);
+                    tokio::select! {
+                        biased;
+                        _ = stopped => Ok(()),
+                        result = actor.run(incoming) => result,
+                    }
+                });
+                wake();
+                result
+            })
+            .map_err(|_| Failure::Stopped)?;
+        Ok(Self {
+            scope,
+            commands,
+            events,
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    pub fn submit(&self, scope: Scope, command: Command) -> Result<(), Failure> {
+        if scope != self.scope {
+            return Err(Failure::Stale);
+        }
+        command.validate()?;
+        self.commands.try_send(command).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => Failure::Busy,
+            mpsc::error::TrySendError::Closed(_) => Failure::Stopped,
+        })
+    }
+
+    /// Check dispatch and completion against the same account generation.
+    pub fn poll_scoped(&mut self, active: Scope) -> Result<Option<Event>, Failure> {
+        if active != self.scope {
+            return Err(Failure::Stale);
+        }
+        self.poll()
+    }
+
+    /// For a handle whose entire lifetime is scoped to a single active view.
+    /// Shared routers should use `poll_scoped` instead.
+    pub fn poll(&mut self) -> Result<Option<Event>, Failure> {
+        match self.events.try_recv() {
+            Ok(event) => Ok(Some(event)),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(Failure::Stopped),
+        }
+    }
+
+    /// Cancel work even if the outputs are backpressured. Join before reusing
+    /// a profile. Run outside the frame loop, since vault I/O may be pending.
+    pub fn shutdown(mut self) -> Result<(), Failure> {
+        self.cancel();
+        self.worker
+            .take()
+            .ok_or(Failure::Stopped)?
+            .join()
+            .map_err(|_| Failure::Stopped)?
+    }
+
+    fn cancel(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+impl Drop for Telegram {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn valid_text(text: &str) -> bool {
+    text.len() <= 16_384 && !text.trim().is_empty() && text.encode_utf16().count() <= 4096
+}
+
+impl Command {
+    fn validate(&self) -> Result<(), Failure> {
+        let valid = match self {
+            Self::RequestCode(phone) => {
+                let number = phone.strip_prefix('+').unwrap_or(phone);
+                (5..=15).contains(&number.len()) && number.as_bytes().iter().all(u8::is_ascii_digit)
+            }
+            Self::SubmitCode(code) => (1..=128).contains(&code.len()) && !code.trim().is_empty(),
+            Self::SubmitPassword(pass) => (1..=1024).contains(&pass.len()),
+            Self::Search { query, .. } => query.len() <= 1024 && !query.trim().is_empty(),
+            Self::Send { text, reply_to, .. } => {
+                valid_text(text) && reply_to.is_none_or(|id| id.0 > 0)
+            }
+            Self::History { before, .. } => before.is_none_or(|id| id.0 > 0),
+            Self::Read { through, .. } => through.0 > 0,
+            Self::Retry(id) | Self::Abort(id) => *id != 0,
+            _ => true,
+        };
+        if valid { Ok(()) } else { Err(Failure::Input) }
+    }
+}
+
+// Applies to rejected commands, a disconnected queue and cancelled futures too.
+impl Drop for Command {
+    fn drop(&mut self) {
+        match self {
+            Self::RequestCode(value)
+            | Self::SubmitCode(value)
+            | Self::SubmitPassword(value)
+            | Self::Search { query: value, .. }
+            | Self::Send { text: value, .. } => value.zeroize(),
+            _ => {}
+        }
+    }
+}
