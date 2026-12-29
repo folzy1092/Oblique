@@ -1,0 +1,1336 @@
+use crate::{
+    Startup, chats,
+    model::Model,
+    profile::{self, Local, Reply, Settings},
+    theme::{Mode, Palette},
+    wizard::{self, Wizard},
+};
+use eframe::egui::{self, Align, Color32, Frame, Layout, RichText, TextEdit, Ui, Vec2, vec2};
+use oblique_telegram::{self as tg, AccountId, Auth, Command, Network, Scope, Telegram};
+use std::{
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum Page {
+    Welcome,
+    Wizard,
+    Unlock,
+    Login,
+    Chats,
+    Settings,
+    Accounts,
+    About,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterSave {
+    Switch(u64),
+    Lock,
+    Close,
+}
+
+fn clear_undo(response: egui::Response) {
+    if let Some(mut state) = TextEdit::load_state(&response.ctx, response.id) {
+        state.clear_undoer();
+        state.store(&response.ctx, response.id);
+    }
+}
+fn forget_inputs(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove_by_type::<egui::text_edit::TextEditState>());
+    ctx.memory_mut(|memory| {
+        if let Some(id) = memory.focused() {
+            memory.surrender_focus(id);
+        }
+    });
+}
+type JobResult = Result<Completion, String>;
+enum Completion {
+    Unlocked(Local, Settings),
+    Connected(Telegram),
+    Disconnected(u64),
+    Locked,
+}
+
+pub struct App {
+    startup: Startup,
+    page: Page,
+    settings: Settings,
+    wizard: Wizard,
+    local: Option<Local>,
+    model: Model,
+    client: Option<Telegram>,
+    job: Option<Receiver<JobResult>>,
+    entry: Zeroizing<String>,
+    repeat: Zeroizing<String>,
+    proxy: String,
+    pass_exists: bool,
+    save_at: Option<Instant>,
+    save_error: bool,
+    pending: Option<AfterSave>,
+    read_error: bool,
+    joining: bool,
+    logo: egui::TextureHandle,
+    #[cfg(feature = "lab")]
+    lab_drafts: std::collections::HashMap<u64, profile::Drafts>,
+}
+
+impl App {
+    pub fn new(startup: Startup, ctx: &egui::Context) -> Self {
+        let pass_exists = startup.root.join("profile.redb").exists();
+        let mut model = Model::new(Scope {
+            account: AccountId(1),
+            generation: 1,
+        });
+        let mut wizard = Wizard::default();
+        let mut settings = Settings::default();
+        match oblique_migration::reopen(&startup.root.join("import")) {
+            Ok(profile) => {
+                if let Some(p) = &profile {
+                    settings.theme = wizard::imported(p);
+                    settings.quick = p.bool("maw_quick_bar_enabled").unwrap_or(false);
+                }
+                #[cfg(feature = "lab")]
+                if startup.lab
+                    && let Some(p) = &profile
+                    && let Some(active) = p.active()
+                {
+                    settings.slots = p.slots().iter().map(|v| u64::from(*v) + 1).collect();
+                    settings.active = u64::from(active) + 1;
+                }
+                wizard.current = profile;
+            }
+            Err(e) => model.fail(e.to_string()),
+        }
+        let icon = crate::icon();
+        let logo = ctx.load_texture(
+            "Oblique",
+            egui::ColorImage::from_rgba_unmultiplied([128, 128], &icon.rgba),
+            Default::default(),
+        );
+        let app = Self {
+            page: if pass_exists {
+                Page::Unlock
+            } else {
+                Page::Welcome
+            },
+            startup,
+            settings,
+            wizard,
+            model,
+            local: None,
+            client: None,
+            job: None,
+            entry: Default::default(),
+            repeat: Default::default(),
+            proxy: String::new(),
+            pass_exists,
+            save_at: None,
+            save_error: false,
+            pending: None,
+            read_error: false,
+            joining: false,
+            logo,
+            #[cfg(feature = "lab")]
+            lab_drafts: Default::default(),
+        };
+        #[cfg(feature = "lab")]
+        let mut app = app;
+        #[cfg(feature = "lab")]
+        if app.startup.fixture {
+            app.settings.slots = (1..=7).collect();
+            app.lab_select(1);
+        }
+        app
+    }
+    fn run(&mut self, ctx: &egui::Context, task: impl FnOnce() -> JobResult + Send + 'static) {
+        if self.job.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.job = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(task());
+            ctx.request_repaint();
+        });
+    }
+    fn go(&mut self, page: Page) {
+        self.entry.zeroize();
+        self.repeat.zeroize();
+        if page != Page::Login {
+            self.model.qr = None;
+        }
+        self.page = page;
+    }
+    fn back(&mut self) {
+        let page = if self.model.auth == Auth::Authorized {
+            Page::Chats
+        } else if self.local.is_some() {
+            Page::Login
+        } else if self.pass_exists {
+            Page::Unlock
+        } else {
+            Page::Welcome
+        };
+        self.go(page);
+    }
+    fn dirty(&mut self, ctx: &egui::Context) {
+        if self.local.is_none() {
+            return;
+        }
+        let delay = Duration::from_millis(400);
+        self.save_at = Some(Instant::now() + delay);
+        ctx.request_repaint_after(delay);
+    }
+    fn save(&mut self) -> bool {
+        self.save_at = None;
+        let Some(local) = &self.local else {
+            return true;
+        };
+        let write = local.settings(&self.settings).and_then(|_| {
+            if self.model.draft_changed && self.model.drafts_ready {
+                local.drafts(self.settings.active, &self.model.drafts)
+            } else {
+                Ok(())
+            }
+        });
+        if write.is_err() {
+            self.model.fail(
+                "Не удалось сохранить изменения. Проверьте свободное место и повторите попытку.",
+            );
+            self.save_error = true;
+            return false;
+        }
+        self.model.draft_changed = false;
+        true
+    }
+    fn activate(&mut self, slot: u64) {
+        self.settings.active = slot;
+        self.model = Model::new(Scope {
+            account: AccountId(slot),
+            generation: self.model.scope.generation + 1,
+        });
+        if let Some(local) = &self.local
+            && (local.read(slot).is_err() || local.settings(&self.settings).is_err())
+        {
+            self.model.fail("Не удалось открыть данные аккаунта.");
+        }
+        self.go(Page::Login);
+    }
+    #[cfg(feature = "lab")]
+    fn lab_select(&mut self, slot: u64) {
+        if self.model.drafts_ready {
+            self.lab_drafts
+                .insert(self.settings.active, std::mem::take(&mut self.model.drafts));
+        }
+        self.activate(slot);
+        crate::model::fixture::load(&mut self.model, 10_000, 100_000);
+        if let Some(drafts) = self.lab_drafts.remove(&slot) {
+            self.model.drafts = drafts;
+        } else if let Some(v) = self
+            .wizard
+            .current
+            .as_ref()
+            .and_then(|p| p.fixture_view((slot - 1) as u8))
+        {
+            self.model.drafts.insert(1, v.draft.clone());
+        }
+        self.go(Page::Chats);
+    }
+    fn switch(&mut self, ctx: &egui::Context, slot: u64) {
+        if !self.settings.slots.contains(&slot) || self.job.is_some() {
+            return;
+        }
+        #[cfg(feature = "lab")]
+        if self.startup.lab {
+            self.lab_select(slot);
+            return;
+        }
+        self.defer(AfterSave::Switch(slot));
+        ctx.request_repaint();
+    }
+    fn defer(&mut self, action: AfterSave) {
+        if self.job.is_some()
+            || self.pending.is_some()
+            || self.save_error
+            || (self.read_error && matches!(action, AfterSave::Switch(_)))
+            || !self.save()
+        {
+            return;
+        }
+        if let Some(local) = &self.local {
+            if local.flush().is_ok() {
+                self.pending = Some(action);
+            } else {
+                self.save_error = true;
+                self.model
+                    .fail("Очередь записи заполнена. Повторите сохранение.");
+            }
+        }
+    }
+    fn complete(&mut self, ctx: &egui::Context, action: AfterSave) {
+        if self.save_error || (self.read_error && matches!(action, AfterSave::Switch(_))) {
+            return;
+        }
+        forget_inputs(ctx);
+        let slot = match action {
+            AfterSave::Lock => return self.lock_saved(ctx),
+            AfterSave::Close => {
+                self.joining = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            AfterSave::Switch(s) => s,
+        };
+        if let Some(old) = self.client.take() {
+            self.go(Page::Accounts);
+            self.run(ctx, move || {
+                old.shutdown().map_err(|e| e.to_string())?;
+                Ok(Completion::Disconnected(slot))
+            });
+        } else {
+            self.activate(slot);
+        }
+    }
+    fn lock(&mut self, ctx: &egui::Context) {
+        self.defer(AfterSave::Lock);
+        ctx.request_repaint();
+    }
+    fn lock_saved(&mut self, ctx: &egui::Context) {
+        let client = self.client.take();
+        let store = self.local.take();
+        self.model = Model::new(Scope {
+            account: AccountId(1),
+            generation: self.model.scope.generation + 1,
+        });
+        self.proxy.zeroize();
+        self.read_error = false;
+        self.settings = Settings::default();
+        self.go(Page::Unlock);
+        self.run(ctx, move || {
+            if let Some(c) = client {
+                let _ = c.shutdown();
+            }
+            if let Some(local) = store {
+                local.finish();
+            }
+            Ok(Completion::Locked)
+        });
+    }
+    fn connect(&mut self, ctx: &egui::Context) {
+        if self.startup.lab || self.client.is_some() || self.job.is_some() {
+            return;
+        }
+        let Some(local) = &self.local else { return };
+        let store = local.store.clone();
+        let scope = self.model.scope;
+        let network = Network {
+            ipv6: self.settings.use_ipv6,
+            socks5: self.settings.proxy,
+        };
+        let wake = ctx.clone();
+        self.run(ctx,move|| profile::connect(scope,store,network,wake).map(Completion::Connected).map_err(|err|match err {
+            tg::Failure::Credentials=>"Для входа нужны собственные API ID и API hash Oblique в системном хранилище. Подключение не начато.".into(),
+            _=>err.to_string(),
+        }));
+    }
+    fn submit(&mut self, command: Command) {
+        #[cfg(feature = "lab")]
+        if self.startup.lab {
+            let scope = self.model.scope;
+            match command {
+                Command::History { peer, .. } => {
+                    crate::model::fixture::populate(&mut self.model, peer, 35)
+                }
+                Command::Send { peer, ref text, .. } => {
+                    let id = self.model.timelines[&peer]
+                        .rows
+                        .last()
+                        .map_or(1, |m| m.id.0 + 1);
+                    self.model.ingest(
+                        scope,
+                        tg::Event::Pending {
+                            peer,
+                            random_id: i64::from(id),
+                            text: text.clone(),
+                        },
+                    );
+                    self.model.ingest(
+                        scope,
+                        tg::Event::Sent {
+                            peer,
+                            random_id: i64::from(id),
+                            id: tg::MessageId(id),
+                        },
+                    );
+                }
+                Command::Search { peer, ref query } => {
+                    let query = query.to_lowercase();
+                    let messages = self.model.timelines[&peer]
+                        .rows
+                        .iter()
+                        .rev()
+                        .filter(|m| m.text.to_lowercase().contains(&query))
+                        .take(50)
+                        .cloned()
+                        .collect();
+                    self.model
+                        .ingest(scope, tg::Event::Search { peer, messages });
+                }
+                _ => (),
+            }
+            return;
+        }
+        let result = self
+            .client
+            .as_ref()
+            .ok_or(tg::Failure::Offline)
+            .and_then(|c| c.submit(self.model.scope, command));
+        if let Err(e) = result {
+            self.model.fail(e.to_string());
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.job {
+            let res = match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(_) => Some(Err("Фоновая операция прервана.".into())),
+            };
+            if let Some(res) = res {
+                self.job = None;
+                match res {
+                    Ok(Completion::Unlocked(local, prefs)) => {
+                        self.local = Some(local);
+                        self.settings = prefs;
+                        self.pass_exists = true;
+                        self.proxy = self
+                            .settings
+                            .proxy
+                            .map(|p| p.to_string())
+                            .unwrap_or_default();
+                        self.activate(self.settings.active);
+                    }
+                    Ok(Completion::Connected(client)) => {
+                        self.client = Some(client);
+                    }
+                    Ok(Completion::Disconnected(slot)) => self.activate(slot),
+                    Ok(Completion::Locked) => (),
+                    Err(e) => self.model.fail(e),
+                }
+            }
+        }
+        let mut saved = None;
+        if let Some(local) = &self.local {
+            while let Ok(reply) = local.replies.try_recv() {
+                match reply {
+                    Reply::Drafts(slot, drafts) if slot == self.settings.active => {
+                        self.model.drafts = drafts;
+                        self.model.drafts_ready = true;
+                    }
+                    Reply::ReadError(slot) if slot == self.settings.active => {
+                        self.read_error = true;
+                        self.model
+                            .fail("Не удалось прочитать черновики. Изменения заблокированы.");
+                    }
+                    Reply::Error => {
+                        self.save_error = true;
+                        self.model.draft_changed = true;
+                        self.model.fail(
+                            "Ошибка записи или чтения. Проверьте диск. Данные не подтверждены.",
+                        );
+                    }
+                    Reply::Saved => saved = self.pending.take(),
+                    _ => (),
+                }
+            }
+        }
+        if let Some(action) = saved {
+            self.complete(ctx, action);
+            return;
+        }
+        if self.pending.is_some() {
+            return;
+        }
+        if let Some(client) = &mut self.client {
+            if self.model.auth == Auth::Qr {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+            for event_number in 0..64 {
+                let event = match client.poll_scoped(self.model.scope) {
+                    Ok(Some(e)) => e,
+                    Ok(None) => break,
+                    Err(e) => {
+                        self.model.fail(e.to_string());
+                        self.client = None;
+                        break;
+                    }
+                };
+                if let tg::Event::Auth(auth) = &event {
+                    self.entry.zeroize();
+                    self.page = if *auth == Auth::Authorized {
+                        Page::Chats
+                    } else {
+                        Page::Login
+                    };
+                }
+                self.model.ingest(self.model.scope, event);
+                if event_number == 63 {
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if !self.save_error
+            && let Some(deadline) = self.save_at
+        {
+            let now = Instant::now();
+            if now >= deadline {
+                self.save();
+            } else {
+                ctx.request_repaint_after(deadline - now);
+            }
+        }
+        if let Some(wizard::Action::Changed) = self.wizard.poll() {
+            let profile = self.wizard.current.as_ref();
+            self.settings.theme = profile.map(wizard::imported).unwrap_or_default();
+            self.settings.quick = profile
+                .and_then(|p| p.bool("maw_quick_bar_enabled"))
+                .unwrap_or(true);
+            #[cfg(feature = "lab")]
+            if self.startup.lab {
+                self.lab_drafts.clear();
+                self.settings.slots = profile
+                    .map(|p| p.slots().iter().map(|&n| u64::from(n) + 1).collect())
+                    .unwrap_or_default();
+                self.settings.active = profile
+                    .and_then(|p| p.active())
+                    .map_or(1, |n| u64::from(n) + 1);
+                self.model = Model::new(Scope {
+                    account: AccountId(self.settings.active),
+                    generation: self.model.scope.generation + 1,
+                });
+            }
+            self.dirty(ctx);
+        }
+    }
+    fn about(&mut self, ui: &mut Ui, p: Palette) {
+        ui.heading("Oblique");
+        ui.label(format!(
+            "Версия {} • GPL-3.0-or-later",
+            env!("CARGO_PKG_VERSION")
+        ));
+        ui.label("Независимый неофициальный клиент на базе Telegram API.");
+        ui.strong("Авторы и сопровождающие");
+        ui.label("@matveykurtov и @cocainemodel");
+        ui.label(
+            "На основе опыта Telegram Desktop Authors, MawGram, exDesktop, exteraGram и AyuGram.",
+        );
+        ui.label("github.com/folzy1092/Oblique");
+        ui.label("Лицензия и уведомления включены в исходный код и сборку.");
+        if p.action(ui, "Назад", false).clicked() {
+            self.back();
+        }
+    }
+    fn settings(&mut self, ui: &mut Ui, p: Palette) {
+        ui.heading("Настройки");
+        ui.strong("Оформление");
+        let mut dirty = false;
+        ui.horizontal_wrapped(|ui| {
+            for mode in Mode::ALL {
+                dirty |= ui
+                    .selectable_value(&mut self.settings.theme.mode, mode, mode.name())
+                    .changed();
+            }
+        });
+        ui.horizontal(|ui| {
+            for (night, title) in [
+                (None, "Система"),
+                (Some(false), "Светлая"),
+                (Some(true), "Тёмная"),
+            ] {
+                dirty |= ui
+                    .selectable_value(&mut self.settings.theme.night, night, title)
+                    .changed();
+            }
+        });
+        ui.horizontal(|ui| {
+            dirty |= ui
+                .color_edit_button_srgb(&mut self.settings.theme.accent)
+                .changed();
+            ui.label("Акцент");
+            for rgb in [
+                [166, 151, 156],
+                [213, 117, 73],
+                [80, 128, 179],
+                [147, 87, 196],
+            ] {
+                if ui
+                    .add(
+                        egui::Button::new("")
+                            .min_size(vec2(26., 26.))
+                            .corner_radius(13)
+                            .fill(Color32::from_rgb(rgb[0], rgb[1], rgb[2])),
+                    )
+                    .on_hover_text("Выбрать цвет")
+                    .clicked()
+                {
+                    self.settings.theme.accent = rgb;
+                    dirty = true;
+                }
+            }
+        });
+        if self.settings.theme.mode == Mode::Glass {
+            dirty |= ui
+                .add(
+                    egui::Slider::new(&mut self.settings.theme.opacity, 20..=95)
+                        .text("Плотность стекла"),
+                )
+                .changed();
+        }
+        if self.settings.theme.mode == Mode::Glass {
+            dirty |= ui
+                .add(
+                    egui::Slider::new(&mut self.settings.theme.panel_opacity, 15..=85)
+                        .text("Плотность панелей"),
+                )
+                .changed();
+        }
+        if self.settings.theme.mode != Mode::Classic {
+            dirty |= ui
+                .add(egui::Slider::new(&mut self.settings.theme.radius, 3..=28).text("Скругление"))
+                .changed();
+        }
+        dirty |= ui
+            .checkbox(&mut self.settings.compact, "Компактный список")
+            .changed();
+        dirty |= ui
+            .checkbox(&mut self.settings.quick, "Панель быстрых чатов")
+            .changed();
+        dirty |= ui
+            .checkbox(&mut self.settings.profile, "Сведения о чате справа")
+            .changed();
+        ui.collapsing("Панели и анимация", |ui| {
+            dirty |= ui
+                .checkbox(
+                    &mut self.settings.theme.hide_avatars,
+                    "Скрыть аватары в списке",
+                )
+                .changed();
+            dirty |= ui
+                .checkbox(&mut self.settings.theme.compact_rail, "Узкое боковое меню")
+                .changed();
+            dirty |= ui
+                .checkbox(
+                    &mut self.settings.theme.quick_names,
+                    "Имена в быстрых чатах",
+                )
+                .changed();
+            dirty |= ui
+                .checkbox(
+                    &mut self.settings.theme.rounded_selection,
+                    "Скруглять выделение",
+                )
+                .changed();
+            dirty |= ui
+                .checkbox(&mut self.settings.theme.motion, "Анимация при наведении")
+                .changed();
+        });
+        if let Some(import) = &self.wizard.current
+            && !import.presets().is_empty()
+        {
+            ui.collapsing("Наборы MawGram", |ui| {
+                for (index, set) in import.presets().iter().enumerate() {
+                    let theme = wizard::from_preferences(set);
+                    let title = format!("Набор {} · {}", index + 1, theme.mode.name());
+                    if ui.button(title).clicked() {
+                        self.settings.theme = theme;
+                        self.settings.quick = set.bool("maw_quick_bar_enabled").unwrap_or(false);
+                        dirty = true;
+                    }
+                }
+            });
+        }
+        if !self.startup.lab {
+            ui.separator();
+            ui.strong("Сеть");
+            ui.label("Настройки применятся при следующем подключении.");
+            dirty |= ui.checkbox(&mut self.settings.use_ipv6, "IPv6").changed();
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.proxy)
+                        .hint_text("SOCKS5  IP:порт")
+                        .char_limit(96),
+                );
+                if ui.button("Сохранить").clicked() {
+                    if self.proxy.is_empty() {
+                        self.settings.proxy = None;
+                        dirty = true;
+                    } else if let Ok(address) = self.proxy.parse::<std::net::SocketAddr>()
+                        && address.port() != 0
+                        && !address.ip().is_multicast()
+                        && !address.ip().is_unspecified()
+                    {
+                        self.settings.proxy = Some(address);
+                        dirty = true;
+                    } else {
+                        self.model.fail("Проверьте адрес и порт SOCKS5.");
+                    }
+                }
+            });
+        }
+        if dirty {
+            self.dirty(ui.ctx());
+        }
+        if p.action(ui, "Готово", true).clicked() {
+            self.back();
+        }
+        if self.client.is_none() && p.action(ui, "Перенос из MawGram", false).clicked() {
+            self.go(Page::Wizard);
+        }
+        if p.action(ui, "О программе", false).clicked() {
+            self.go(Page::About);
+        }
+        if self.local.is_some() && p.action(ui, "Заблокировать", false).clicked() {
+            self.lock(ui.ctx());
+        }
+    }
+    fn login(&mut self, ui: &mut Ui, p: Palette) {
+        ui.heading(format!("Аккаунт №{}", self.settings.active));
+        if self.model.auth == Auth::Offline {
+            ui.label("Нужна отдельная авторизация Telegram. Существующий сеанс MawGram останется доступным.");
+            if self.client.is_none() {
+                if p.action(ui, "Подключиться к Telegram", true).clicked() {
+                    self.connect(ui.ctx());
+                }
+            } else if p.action(ui, "Повторить подключение", true).clicked() {
+                self.submit(Command::Connect);
+            }
+            if p.action(ui, "Аккаунты", false).clicked() {
+                self.go(Page::Accounts);
+            }
+            if p.action(ui, "Настройки", false).clicked() {
+                self.go(Page::Settings);
+            }
+            if p.action(ui, "Заблокировать", false).clicked() {
+                self.lock(ui.ctx());
+            }
+            return;
+        }
+        if self.model.auth == Auth::Qr {
+            if let Some(qr) = self.model.qr.as_ref().filter(|q| !q.expired()) {
+                let side = qr.size();
+                let square = (ui.available_width().min(270.) / (side + 8) as f32).floor();
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::splat(square * (side + 8) as f32),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(rect, 0, Color32::WHITE);
+                for y in 0..side {
+                    for x in 0..side {
+                        if qr.dark(x, y) {
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    rect.min + vec2((x + 4) as f32, (y + 4) as f32) * square,
+                                    Vec2::splat(square),
+                                ),
+                                0,
+                                Color32::BLACK,
+                            );
+                        }
+                    }
+                }
+                ui.label("Откройте «Устройства» на телефоне и подтвердите подключение Oblique.");
+            } else {
+                self.model.qr = None;
+                if p.action(ui, "Получить новый QR-код", true).clicked() {
+                    self.submit(Command::LoginQr);
+                }
+            }
+        } else {
+            let (hint, button) = match self.model.auth {
+                Auth::Code => ("Код Telegram", "Подтвердить код"),
+                Auth::Password => ("Облачный пароль Telegram", "Войти"),
+                _ => ("Телефон с кодом страны", "Получить код"),
+            };
+            clear_undo(
+                ui.add_sized(
+                    [ui.available_width(), 38.],
+                    TextEdit::singleline(&mut *self.entry)
+                        .password(self.model.auth != Auth::Login)
+                        .hint_text(hint)
+                        .char_limit(1024)
+                        .id_salt(("login", self.model.scope.generation, hint)),
+                ),
+            );
+            if p.action(ui, button, true).clicked() {
+                let v = std::mem::take(&mut *self.entry);
+                self.submit(match self.model.auth {
+                    Auth::Code => Command::SubmitCode(v),
+                    Auth::Password => Command::SubmitPassword(v),
+                    _ => Command::RequestCode(v),
+                });
+            }
+            if self.model.auth == Auth::Login && p.action(ui, "Войти по QR-коду", false).clicked()
+            {
+                self.submit(Command::LoginQr);
+            }
+        }
+        if p.action(ui, "Отмена", false).clicked() {
+            self.model.qr = None;
+            self.entry.zeroize();
+            self.submit(if self.model.auth == Auth::Login {
+                Command::Disconnect
+            } else {
+                Command::CancelLogin
+            });
+        }
+    }
+    fn unlock(&mut self, ui: &mut Ui, p: Palette) {
+        let create = !self.pass_exists;
+        ui.heading(if create {
+            "Защита профиля Oblique"
+        } else {
+            "Открыть Oblique"
+        });
+        ui.label(
+            "Локальная парольная фраза защищает данные на этом устройстве. Никому её не сообщайте.",
+        );
+        clear_undo(
+            ui.add_sized(
+                [ui.available_width(), 40.],
+                TextEdit::singleline(&mut *self.entry)
+                    .id_salt("pass")
+                    .password(true)
+                    .char_limit(1024)
+                    .hint_text("Локальная фраза"),
+            ),
+        );
+        if create {
+            clear_undo(
+                ui.add_sized(
+                    [ui.available_width(), 40.],
+                    TextEdit::singleline(&mut *self.repeat)
+                        .id_salt("repeat")
+                        .password(true)
+                        .char_limit(1024)
+                        .hint_text("Повторите фразу"),
+                ),
+            );
+            ui.label(
+                "Минимум 12 символов. Без фразы восстановить зашифрованный профиль не получится.",
+            );
+        }
+        if p.action(
+            ui,
+            if create {
+                "Создать локальный профиль"
+            } else {
+                "Разблокировать"
+            },
+            true,
+        )
+        .clicked()
+        {
+            if create && (self.entry.chars().count() < 12 || self.entry != self.repeat) {
+                self.model
+                    .fail("Проверьте длину фразы и совпадение обоих полей.");
+            } else {
+                let pass = std::mem::take(&mut self.entry);
+                self.repeat.zeroize();
+                let root = self.startup.root.clone();
+                let initial = self.settings.clone();
+                let ctx = ui.ctx().clone();
+                self.run(ui.ctx(), move || {
+                    let (local, prefs) = Local::unlock(&root, pass, create, initial, ctx)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Completion::Unlocked(local, prefs))
+                });
+            }
+        }
+        if create && ui.button("Назад").clicked() {
+            self.go(Page::Welcome);
+        }
+    }
+    fn accounts(&mut self, ui: &mut Ui, p: Palette) {
+        ui.heading("Аккаунты");
+        ui.label("При переключении Oblique закрывает соединение с предыдущим аккаунтом. Его сеанс сохраняется.");
+        for slot in self.settings.slots.clone() {
+            if p.action(
+                ui,
+                &format!("Аккаунт №{slot}"),
+                slot == self.settings.active,
+            )
+            .clicked()
+            {
+                if slot == self.settings.active {
+                    self.back();
+                } else {
+                    self.switch(ui.ctx(), slot);
+                }
+                return;
+            }
+        }
+        if !self.startup.lab
+            && self.settings.slots.len() < 100
+            && p.action(ui, "Добавить аккаунт", false).clicked()
+        {
+            let slot = self.settings.slots.len() as u64 + 1;
+            self.settings.slots.push(slot);
+            self.switch(ui.ctx(), slot);
+        }
+        if ui.button("Назад").clicked() {
+            self.back();
+        }
+    }
+
+    fn card(&mut self, ui: &mut Ui, p: Palette) {
+        if self.job.is_some() {
+            ui.spinner();
+            ui.label("Обработка запроса…");
+            return;
+        }
+        match self.page {
+            Page::Welcome => {
+                ui.vertical_centered(|ui| {
+                    ui.image((self.logo.id(), Vec2::splat(88.)));
+                    ui.label(RichText::new("Oblique").size(34.).strong());
+                    ui.label(
+                        RichText::new("Неофициальный клиент Telegram")
+                            .size(16.)
+                            .color(p.muted),
+                    );
+                });
+                ui.add_space(15.);
+                if p.action(ui, "Перенести из MawGram", true).clicked() {
+                    self.go(Page::Wizard);
+                }
+                if p.action(ui, "Начать с нуля", false).clicked() {
+                    #[cfg(feature = "lab")]
+                    if self.startup.lab {
+                        self.settings.slots = vec![1];
+                        self.lab_select(1);
+                        return;
+                    }
+                    self.go(Page::Unlock);
+                }
+                ui.add_space(7.);
+                ui.label(RichText::new("Тестовая версия. Перенос авторизации пока недоступен. Используйте только синтетические данные.").color(p.muted));
+                if ui.link("О программе").clicked() {
+                    self.go(Page::About);
+                }
+            }
+            Page::Unlock => self.unlock(ui, p),
+            Page::Wizard => {
+                if let Some(wizard::Action::Return) =
+                    self.wizard
+                        .render(ui, p, self.startup.root.join("import"), self.startup.lab)
+                {
+                    #[cfg(feature = "lab")]
+                    if self.startup.lab && self.wizard.current.is_some() {
+                        self.lab_select(self.settings.active);
+                        return;
+                    }
+                    self.back();
+                }
+            }
+            Page::Accounts => self.accounts(ui, p),
+            Page::Login => self.login(ui, p),
+            Page::Settings => self.settings(ui, p),
+            Page::About => self.about(ui, p),
+            Page::Chats => (),
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll(ctx);
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.joining
+            && (self.job.is_some() || self.wizard.busy() || self.local.is_some())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.wizard.busy() {
+                self.defer(AfterSave::Close);
+            }
+        }
+    }
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.pending.is_some() || self.joining {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.centered_and_justified(|ui| ui.label("Сохранение…"));
+            });
+            return;
+        }
+        #[cfg(feature = "lab")]
+        if self.startup.lab && self.page == Page::Chats {
+            use egui::Key;
+            for (key, mode) in [Key::F1, Key::F2, Key::F3, Key::F4]
+                .into_iter()
+                .zip(Mode::ALL)
+            {
+                if ctx.input(|i| i.key_pressed(key)) {
+                    self.settings.theme.mode = mode;
+                }
+            }
+            if ctx.input(|i| i.key_pressed(Key::F5)) {
+                self.settings.theme.night = Some(true);
+            }
+            if ctx.input(|i| i.key_pressed(Key::F6)) {
+                self.settings.theme.night = Some(false);
+            }
+            if ctx.input(|i| i.key_pressed(Key::F8)) {
+                if self.model.secondary.is_some() {
+                    self.model.secondary = None;
+                } else {
+                    self.model.split_pick = true;
+                    self.model.open(tg::PeerId(2));
+                }
+            }
+        }
+        let p = self
+            .settings
+            .theme
+            .palette(ctx.system_theme().is_none_or(|t| t == egui::Theme::Dark));
+        p.apply(ui);
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && self.job.is_none()
+            && !self.wizard.busy()
+        {
+            match self.page {
+                Page::Chats if self.model.secondary.is_some() => self.model.secondary = None,
+                Page::Chats => {
+                    self.model.primary = None;
+                    self.model.split_pick = false;
+                }
+                Page::Settings | Page::About | Page::Accounts => self.back(),
+                _ => (),
+            }
+        }
+        if self.startup.lab {
+            egui::Panel::top("lab")
+                .frame(Frame::new().fill(p.tertiary).inner_margin(5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Синтетический стенд   •   сеть отключена");
+                    });
+                });
+        }
+        if let Some(notice) = self.model.notice.clone().or_else(|| {
+            (self.save_error || self.read_error).then(|| "Хранилище недоступно.".to_owned())
+        }) {
+            egui::Panel::top("notice")
+                .frame(Frame::new().fill(p.high).inner_margin(8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(if self.model.error { p.danger } else { p.text }, notice);
+                        if ui
+                            .button(if self.read_error {
+                                "Повторить чтение"
+                            } else if self.save_error {
+                                "Повторить запись"
+                            } else {
+                                "Закрыть"
+                            })
+                            .clicked()
+                        {
+                            self.model.notice = None;
+                            if self.read_error {
+                                if let Some(local) = &self.local {
+                                    self.read_error = local.read(self.settings.active).is_err();
+                                }
+                            } else if self.save_error {
+                                self.save_error = false;
+                                self.save();
+                            }
+                        }
+                    });
+                });
+        }
+        if self.page == Page::Chats && self.model.auth == Auth::Authorized {
+            let action = chats::render(ui, &mut self.model, &mut self.settings, p);
+            match action {
+                Some(chats::Route::Accounts) => self.go(Page::Accounts),
+                Some(chats::Route::Settings) => self.go(Page::Settings),
+                Some(chats::Route::Save) => self.dirty(&ctx),
+                None => (),
+            }
+        } else {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(p.surface))
+                .show(ui, |ui| {
+                    let w = ui.available_width().min(506.);
+                    let target = match self.page {
+                        Page::Welcome => 424.,
+                        Page::Unlock | Page::Login => 385.,
+                        Page::About => 370.,
+                        _ => 740.,
+                    };
+                    let offset = ((ui.available_height() - target) * 0.44).max(12.);
+                    egui::ScrollArea::vertical()
+                        .id_salt(self.page as u8)
+                        .show(ui, |ui| {
+                            ui.add_space(offset);
+                            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                                ui.allocate_ui_with_layout(
+                                    vec2(w - 20., 0.),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        Frame::new()
+                                            .fill(p.low)
+                                            .inner_margin(26)
+                                            .corner_radius(27)
+                                            .show(ui, |ui| {
+                                                ui.set_width((w - 72.).max(240.));
+                                                self.card(ui, p);
+                                            });
+                                    },
+                                );
+                            });
+                            ui.add_space(12.);
+                        });
+                });
+        }
+        for command in std::mem::take(&mut self.model.commands) {
+            self.submit(command);
+        }
+        if !self.save_error && self.model.draft_changed && self.save_at.is_none() {
+            self.dirty(&ctx);
+        }
+        if self.job.is_some() || self.wizard.busy() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if let Some(c) = self.client.take() {
+            let _ = c.shutdown();
+        }
+        if let Some(local) = self.local.take() {
+            local.finish();
+        }
+    }
+}
+
+#[cfg(all(test, feature = "lab"))]
+mod tests {
+    use super::*;
+    use eframe::App as _;
+    use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
+
+    struct Lab {
+        ctx: egui::Context,
+        app: App,
+        viewport: Vec2,
+    }
+    impl Lab {
+        fn new(root: std::path::PathBuf, fixture: bool) -> Self {
+            oblique_store::private_directory(&root).unwrap();
+            let ctx = egui::Context::default();
+            let app = App::new(
+                Startup {
+                    root,
+                    fixture,
+                    lab: true,
+                    _temp: None,
+                },
+                &ctx,
+            );
+            Self {
+                ctx,
+                app,
+                viewport: vec2(1340., 950.),
+            }
+        }
+        fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
+            self.app.poll(&self.ctx);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.viewport)),
+                events,
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut out = self.ctx.run_ui(input, |ui| self.app.ui(ui, &mut frame));
+            out.textures_delta.clear();
+            out
+        }
+        fn click(&mut self, label: &str) {
+            self.draw(vec![]);
+            let out = self.draw(vec![]);
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label} absent in {:?}", self.app.page));
+            assert!(
+                Rect::from_min_size(Pos2::ZERO, self.viewport).contains(pos),
+                "offscreen {label}"
+            );
+            let button = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            self.draw(vec![Event::PointerMoved(pos), button(true)]);
+            self.draw(vec![button(false)]);
+            let start = Instant::now();
+            while self.app.wizard.busy() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                thread::sleep(Duration::from_millis(5));
+                self.app.poll(&self.ctx);
+            }
+            self.draw(vec![]);
+        }
+    }
+    #[test]
+    fn cleared_secret_does_not_remain_in_undo() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("protected-entry");
+        let mut secret = String::from("synthetic-widget-only");
+        for i in 0..3 {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    time: Some(i as f64),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = ui.add(TextEdit::singleline(&mut secret).id(id).password(true));
+                    response.request_focus();
+                    clear_undo(response);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        secret.zeroize();
+        assert!(
+            !TextEdit::load_state(&ctx, id)
+                .unwrap()
+                .undoer()
+                .has_undo(&Default::default())
+        );
+        forget_inputs(&ctx);
+        assert!(TextEdit::load_state(&ctx, id).is_none());
+    }
+    #[test]
+    fn slot_switch_waits_for_storage_and_keeps_failed_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(dir.path().canonicalize().unwrap().join("lab"), false);
+        let mut settings = Settings::default();
+        settings.slots.push(2);
+        let (local, settings) = Local::unlock(
+            &lab.app.startup.root,
+            Zeroizing::new("synthetic-local-pass".into()),
+            true,
+            settings,
+            lab.ctx.clone(),
+        )
+        .unwrap();
+        lab.app.local = Some(local);
+        lab.app.settings = settings;
+        lab.app.model.drafts_ready = true;
+        lab.app.model.draft_changed = true;
+        lab.app.model.drafts.insert(7, "synthetic".into());
+        lab.app.defer(AfterSave::Switch(2));
+        assert_eq!(lab.app.pending, Some(AfterSave::Switch(2)));
+        assert_eq!(lab.app.settings.active, 1);
+        lab.app.save_error = true;
+        let start = Instant::now();
+        while lab.app.pending.is_some() {
+            lab.app.poll(&lab.ctx);
+            assert!(start.elapsed() < Duration::from_secs(15));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(lab.app.settings.active, 1);
+        assert_eq!(lab.app.model.drafts[&7], "synthetic");
+        lab.app.save_error = false;
+        lab.app.defer(AfterSave::Switch(2));
+        while lab.app.pending.is_some() || !lab.app.model.drafts_ready {
+            lab.app.poll(&lab.ctx);
+            assert!(start.elapsed() < Duration::from_secs(15));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(lab.app.settings.active, 2);
+        assert!(lab.app.model.drafts.is_empty());
+        lab.app.read_error = true;
+        lab.app.model.drafts_ready = false;
+        lab.app.defer(AfterSave::Lock);
+        assert_eq!(lab.app.pending, Some(AfterSave::Lock));
+        while lab.app.pending.is_some() || lab.app.job.is_some() {
+            lab.app.poll(&lab.ctx);
+            assert!(start.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(lab.app.page, Page::Unlock);
+        assert!(lab.app.local.is_none());
+    }
+    #[test]
+    fn seven_slot_ui_preview_cancel_commit_restart_and_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("lab");
+        let mut lab = Lab::new(root.clone(), false);
+        lab.click("Перенести из MawGram");
+        lab.click("Тестовый профиль • 7 аккаунтов");
+        lab.click("Отменить");
+        assert!(!root.join("import").exists());
+        lab.click("Тестовый профиль • 7 аккаунтов");
+        lab.click("Перенести настройки");
+        let profile = lab.app.wizard.current.as_ref().unwrap();
+        assert_eq!(profile.slots(), [0, 3, 1, 6, 5, 4, 2]);
+        assert_eq!(profile.active(), Some(6));
+        assert_eq!(lab.app.settings.active, 7);
+        assert!(lab.app.client.is_none());
+        drop(lab);
+        let mut lab = Lab::new(root.clone(), false);
+        assert_eq!(lab.app.wizard.current.as_ref().unwrap().active(), Some(6));
+        lab.click("Перенести из MawGram");
+        lab.click("Продолжить");
+        assert_eq!(lab.app.settings.active, 7);
+        assert_eq!(lab.app.model.drafts.get(&1).unwrap(), "Synthetic draft 6");
+        lab.app.go(Page::Wizard);
+        lab.click("Откатить перенос");
+        lab.click("Подтвердить откат");
+        assert!(lab.app.wizard.current.is_none());
+        assert!(lab.app.client.is_none());
+        assert!(
+            oblique_migration::reopen(&root.join("import"))
+                .unwrap()
+                .is_none()
+        );
+    }
+    #[test]
+    fn native_components_virtualize_a_large_timeline_and_preserve_split_drafts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(tmp.path().canonicalize().unwrap().join("fixture"), true);
+        let peer = tg::PeerId(1);
+        lab.app.model.drafts.insert(1, "independent".into());
+        lab.app.model.split_pick = true;
+        lab.app.model.open(tg::PeerId(2));
+        for mode in Mode::ALL {
+            for dark in [true, false] {
+                lab.app.settings.theme.mode = mode;
+                lab.app.settings.theme.night = Some(dark);
+                for size in [vec2(490., 700.), vec2(1280., 720.), vec2(1920., 1080.)] {
+                    lab.viewport = size;
+                    let out = lab.draw(vec![]);
+                    assert!(out.shapes.len() < 2500, "unexpected work for visible rows");
+                    assert!(out.shapes.iter().all(|s| s.clip_rect.is_finite()));
+                    assert!(lab.app.client.is_none());
+                }
+            }
+        }
+        assert_eq!(lab.app.model.timelines[&peer].rows.len(), 100_000);
+        assert_eq!(lab.app.model.drafts[&1], "independent");
+        assert_eq!(lab.app.model.secondary, Some(tg::PeerId(2)));
+    }
+}

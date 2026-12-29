@@ -624,6 +624,10 @@ async fn qr_refresh_and_dc_redirect_are_bounded() {
             ),
             (
                 f::auth::ExportLoginToken::CONSTRUCTOR_ID,
+                Ok(token.to_bytes()),
+            ),
+            (
+                f::auth::ExportLoginToken::CONSTRUCTOR_ID,
                 Ok(migration.to_bytes()),
             ),
             (
@@ -634,6 +638,9 @@ async fn qr_refresh_and_dc_redirect_are_bounded() {
     );
     c.auth = Auth::Login;
     c.wire.session.set_home_dc_id(2).await.unwrap();
+    c.command(Command::LoginQr).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Auth(Auth::Qr))));
+    assert!(matches!(events.try_recv(), Ok(Event::Qr(_))));
     c.command(Command::LoginQr).await.unwrap();
     assert!(matches!(events.try_recv(), Ok(Event::Auth(Auth::Qr))));
     assert!(matches!(events.try_recv(), Ok(Event::Qr(_))));

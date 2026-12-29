@@ -1,0 +1,511 @@
+//! Presentation state belongs to exactly one generation of one local account.
+use crate::profile::Drafts;
+use oblique_telegram::{Auth, Command, Dialog, Event, Message, MessageId, PeerId, QrImage, Scope};
+use std::collections::HashMap;
+
+pub struct Pending {
+    pub peer: PeerId,
+    pub id: i64,
+    pub text: String,
+}
+
+#[derive(Default)]
+pub struct Timeline {
+    pub rows: Vec<Message>,
+    pub heights: crate::heights::Heights,
+    pub anchor: Option<(MessageId, f32)>,
+    pub restore: bool,
+    pub loading: bool,
+    pub end: bool,
+    pub last_read: i32,
+    pub results: Vec<Message>,
+    pub query: String,
+    pub finding: bool,
+}
+
+impl Timeline {
+    pub fn page(&mut self, peer: PeerId, mut incoming: Vec<Message>) {
+        incoming.retain(|row| row.peer == peer);
+        if incoming.is_empty() {
+            return;
+        }
+        if !incoming.windows(2).all(|w| w[0].id.0 < w[1].id.0) {
+            incoming.sort_by_key(|m| m.id.0);
+            incoming.dedup_by_key(|m| m.id);
+        }
+        if self.rows.is_empty() {
+            self.rows = incoming;
+            return;
+        }
+        if incoming.last().is_some_and(|m| m.id.0 < self.rows[0].id.0) {
+            incoming.append(&mut self.rows);
+            self.rows = incoming;
+            self.heights.invalidate();
+            self.restore = true;
+        } else {
+            for item in incoming {
+                self.upsert(item);
+            }
+        }
+    }
+    pub fn upsert(&mut self, m: Message) {
+        match self.rows.binary_search_by_key(&m.id.0, |row| row.id.0) {
+            Ok(index) => self.rows[index] = m,
+            Err(index) => {
+                if index < self.rows.len() {
+                    self.heights.invalidate();
+                    self.restore = true;
+                }
+                self.rows.insert(index, m);
+            }
+        }
+    }
+}
+
+pub struct Model {
+    pub scope: Scope,
+    pub auth: Auth,
+    pub qr: Option<QrImage>,
+    pub dialogs: Vec<Dialog>,
+    pub indices: HashMap<PeerId, usize>,
+    pub filter: String,
+    pub archived: bool,
+    pub filtered: Vec<usize>,
+    pub timelines: HashMap<PeerId, Timeline>,
+    pub primary: Option<PeerId>,
+    pub secondary: Option<PeerId>,
+    pub split_pick: bool,
+    pub drafts: Drafts,
+    pub drafts_ready: bool,
+    pub draft_changed: bool,
+    pub replies: HashMap<PeerId, MessageId>,
+    pub pending: Vec<Pending>,
+    pub notice: Option<String>,
+    pub error: bool,
+    pub loading: bool,
+    pub more: bool,
+    pub commands: Vec<Command>,
+    pub send_requested: HashMap<PeerId, String>,
+}
+
+impl Model {
+    pub fn new(scope: Scope) -> Self {
+        Self {
+            scope,
+            auth: Auth::Offline,
+            qr: None,
+            dialogs: vec![],
+            indices: HashMap::new(),
+            filter: String::new(),
+            archived: false,
+            filtered: vec![],
+            timelines: HashMap::new(),
+            primary: None,
+            secondary: None,
+            split_pick: false,
+            drafts: Drafts::default(),
+            drafts_ready: false,
+            draft_changed: false,
+            replies: HashMap::new(),
+            pending: vec![],
+            notice: None,
+            error: false,
+            loading: false,
+            more: true,
+            commands: vec![],
+            send_requested: HashMap::new(),
+        }
+    }
+    pub fn dialog(&self, peer: PeerId) -> Option<&Dialog> {
+        self.indices.get(&peer).map(|&i| &self.dialogs[i])
+    }
+    pub fn refilter(&mut self) {
+        let q = self.filter.trim().to_lowercase();
+        self.filtered.clear();
+        self.filtered.extend(
+            self.dialogs
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| {
+                    d.archived == self.archived
+                        && (q.is_empty()
+                            || d.title.to_lowercase().contains(&q)
+                            || d.preview.to_lowercase().contains(&q))
+                })
+                .map(|(i, _)| i),
+        );
+    }
+    pub fn open(&mut self, peer: PeerId) {
+        if !self.indices.contains_key(&peer) {
+            return;
+        }
+        if self.split_pick && self.primary.is_some() && self.primary != Some(peer) {
+            self.secondary = Some(peer);
+        } else {
+            if self.secondary == Some(peer) {
+                self.secondary = None;
+            }
+            self.primary = Some(peer);
+        }
+        self.split_pick = false;
+        let t = self.timelines.entry(peer).or_default();
+        if t.rows.is_empty() && !t.loading {
+            self.commands.push(Command::History { peer, before: None });
+            t.loading = true;
+        }
+        if self.timelines.len() > 12 {
+            let keep = [self.primary, self.secondary];
+            if let Some(old) = self
+                .timelines
+                .keys()
+                .find(|key| !keep.contains(&Some(**key)))
+                .copied()
+            {
+                self.timelines.remove(&old);
+            }
+        }
+    }
+    pub fn fail(&mut self, message: impl Into<String>) {
+        self.error = true;
+        self.notice = Some(message.into());
+        self.loading = false;
+        self.send_requested.clear();
+        for t in self.timelines.values_mut() {
+            t.loading = false;
+            t.finding = false;
+        }
+    }
+    pub fn request_send(&mut self, peer: PeerId) {
+        if self.auth != Auth::Authorized
+            || !self.drafts_ready
+            || self.send_requested.contains_key(&peer)
+            || (self.primary != Some(peer) && self.secondary != Some(peer))
+        {
+            return;
+        }
+        let Some(text) = self
+            .drafts
+            .get(&peer.0)
+            .filter(|t| !t.trim().is_empty())
+            .cloned()
+        else {
+            return;
+        };
+        self.send_requested.insert(peer, text.clone());
+        self.commands.push(Command::Send {
+            peer,
+            text,
+            reply_to: self.replies.get(&peer).copied(),
+        });
+    }
+    pub fn ingest(&mut self, scope: Scope, event: Event) {
+        if self.scope != scope {
+            return;
+        }
+        match event {
+            Event::Auth(auth) => {
+                self.auth = auth;
+                self.qr = None;
+                if auth == Auth::Authorized {
+                    self.loading = true;
+                    self.commands.push(Command::Dialogs);
+                } else {
+                    self.dialogs.clear();
+                    self.filtered.clear();
+                    self.indices.clear();
+                    self.timelines.clear();
+                    self.pending.clear();
+                    self.primary = None;
+                    self.secondary = None;
+                    self.send_requested.clear();
+                    self.replies.clear();
+                    self.commands.clear();
+                }
+            }
+            Event::Qr(image) => {
+                self.auth = Auth::Qr;
+                self.qr = Some(image);
+            }
+            Event::Failed(err) => self.fail(err.to_string()),
+            _ if self.auth != Auth::Authorized => (),
+            Event::Dialogs(dialogs) => {
+                self.loading = false;
+                self.more = !dialogs.is_empty();
+                for d in dialogs {
+                    if let Some(&idx) = self.indices.get(&d.peer) {
+                        self.dialogs[idx] = d;
+                    } else if self.dialogs.len() < 100_000 {
+                        self.indices.insert(d.peer, self.dialogs.len());
+                        self.dialogs.push(d);
+                    }
+                }
+                self.refilter();
+            }
+            Event::History { peer, messages } => {
+                if let Some(t) = self.timelines.get_mut(&peer) {
+                    t.loading = false;
+                    t.end = messages.is_empty();
+                    t.page(peer, messages);
+                }
+            }
+            Event::Search { peer, messages } => {
+                if let Some(t) = self.timelines.get_mut(&peer) {
+                    t.results = messages.into_iter().filter(|m| m.peer == peer).collect();
+                    t.finding = false;
+                }
+            }
+            Event::Message(m) => {
+                if let Some(&index) = self.indices.get(&m.peer) {
+                    self.dialogs[index].preview = m.text.clone();
+                    if !self.filter.is_empty() {
+                        let q = self.filter.trim().to_lowercase();
+                        let d = &self.dialogs[index];
+                        let matches = d.archived == self.archived
+                            && (d.title.to_lowercase().contains(&q)
+                                || d.preview.to_lowercase().contains(&q));
+                        match (matches, self.filtered.binary_search(&index)) {
+                            (true, Err(at)) => self.filtered.insert(at, index),
+                            (false, Ok(at)) => {
+                                self.filtered.remove(at);
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                if let Some(t) = self.timelines.get_mut(&m.peer) {
+                    t.upsert(m);
+                }
+            }
+            Event::Deleted { peer, ids } => {
+                for (id, t) in &mut self.timelines {
+                    if peer.map_or(id.0 > -1_000_000_000_000, |peer| peer == *id) {
+                        let before = t.rows.len();
+                        t.rows.retain(|m| !ids.contains(&m.id));
+                        if before != t.rows.len() {
+                            t.heights.invalidate();
+                            t.restore = true;
+                        }
+                        t.results.retain(|m| !ids.contains(&m.id));
+                        if self.replies.get(id).is_some_and(|v| ids.contains(v)) {
+                            self.replies.remove(id);
+                        }
+                    }
+                }
+                // A dialog projection has no message id. Invalidate ambiguous previews.
+                for d in &mut self.dialogs {
+                    if peer.map_or(d.peer.0 > -1_000_000_000_000, |peer| peer == d.peer) {
+                        d.preview.clear();
+                    }
+                }
+                self.refilter();
+            }
+            Event::Pending {
+                peer,
+                random_id,
+                text,
+            } => {
+                if let Some(submitted) = self.send_requested.remove(&peer)
+                    && submitted == text
+                    && self.drafts.get(&peer.0) == Some(&text)
+                {
+                    self.drafts.remove(&peer.0);
+                    self.replies.remove(&peer);
+                    self.draft_changed = true;
+                }
+                if !self.pending.iter().any(|p| p.id == random_id) {
+                    self.pending.push(Pending {
+                        peer,
+                        id: random_id,
+                        text,
+                    });
+                }
+            }
+            Event::Sent {
+                peer,
+                random_id,
+                id,
+            } => {
+                if let Some(idx) = self
+                    .pending
+                    .iter()
+                    .position(|p| p.id == random_id && p.peer == peer)
+                {
+                    let sent = self.pending.remove(idx);
+                    if let Some(t) = self.timelines.get_mut(&peer)
+                        && t.rows.binary_search_by_key(&id.0, |m| m.id.0).is_err()
+                    {
+                        t.upsert(Message {
+                            peer,
+                            id,
+                            text: sent.text,
+                            outgoing: true,
+                            date: 0,
+                            edited: false,
+                        });
+                    }
+                }
+            }
+            Event::Aborted(id) => self.pending.retain(|p| p.id != id),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "lab"))]
+pub mod fixture {
+    use super::*;
+    pub fn load(model: &mut Model, dialogs: usize, messages: usize) {
+        let scope = model.scope;
+        let names = [
+            "Студия",
+            "Елена",
+            "Поход выходного дня",
+            "Кирилл",
+            "Фотоклуб",
+            "Мастерская",
+            "Дизайн-система",
+            "Мария",
+            "Книжный клуб",
+            "Дежурная смена",
+        ];
+        let texts = [
+            "Увидимся у северного входа?",
+            "Да, в половине шестого.",
+            "Я сохраню маршрут и карту.",
+            "Захвачу термос. Какой чай взять?",
+            "С чабрецом, спасибо!",
+            "Мы рядом с парком.",
+            "Отлично, скоро буду.",
+            "Кто ещё идёт с нами?",
+            "Саша и Лена тоже придут.",
+            "Тогда до встречи!",
+        ];
+        let items = (0..dialogs)
+            .map(|i| Dialog {
+                peer: PeerId(i as i64 + 1),
+                title: if i < names.len() {
+                    names[i].into()
+                } else {
+                    format!("Группа №{}", i + 1)
+                },
+                preview: texts[i % texts.len()].into(),
+                unread: if i % 3 == 2 { (i % 10 + 1) as u32 } else { 0 },
+                pinned: i == 0,
+                archived: i % 17 == 16,
+            })
+            .collect();
+        model.auth = Auth::Authorized;
+        model.drafts_ready = true;
+        model.ingest(scope, Event::Dialogs(items));
+        model.more = false;
+        model.open(PeerId(1));
+        model.commands.clear();
+        populate(model, PeerId(1), messages);
+    }
+    pub fn populate(model: &mut Model, peer: PeerId, n: usize) {
+        let words = [
+            "Смена начинается в десять?",
+            "Да, я уже собрал материалы.",
+            "Утром посмотрим новые эскизы.",
+            "Пришлёшь план встречи?",
+            "Он в общем блокноте.",
+            "Спасибо!",
+            "Загляни в мастерскую после обеда.",
+            "Буду в половине третьего.",
+            "Забронировала переговорную на первом этаже.",
+            "Договорились, до встречи.",
+        ];
+        let messages = (0..n)
+            .map(|i| Message {
+                peer,
+                id: MessageId(i as i32 + 1),
+                text: words[(i + peer.0 as usize) % words.len()].into(),
+                date: 1_800_000_000 + (i as i32) * 45,
+                outgoing: i % 5 == 1 || i % 5 == 2,
+                edited: i % 17 == 5,
+            })
+            .collect();
+        model.ingest(model.scope, Event::History { peer, messages });
+        if let Some(t) = model.timelines.get_mut(&peer) {
+            t.end = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oblique_telegram::AccountId;
+    fn setup() -> Model {
+        let mut m = Model::new(Scope {
+            account: AccountId(3),
+            generation: 8,
+        });
+        fixture::load(&mut m, 10, 100);
+        m
+    }
+    #[test]
+    fn duplicate_switch_and_out_of_order() {
+        let mut m = setup();
+        let peer = PeerId(1);
+        let mut msg = m.timelines[&peer].rows[0].clone();
+        msg.text = "edited".into();
+        let other = Scope {
+            generation: 7,
+            ..m.scope
+        };
+        m.ingest(other, Event::Message(msg.clone()));
+        assert_ne!(m.timelines[&peer].rows[0].text, "edited");
+        m.ingest(m.scope, Event::Message(msg));
+        assert_eq!(m.timelines[&peer].rows.len(), 100);
+        assert_eq!(m.timelines[&peer].rows[0].text, "edited");
+        m.ingest(
+            m.scope,
+            Event::Deleted {
+                peer: Some(peer),
+                ids: vec![MessageId(1)],
+            },
+        );
+        assert_eq!(m.timelines[&peer].rows.len(), 99);
+        assert!(m.dialog(peer).unwrap().preview.is_empty());
+    }
+    #[test]
+    fn pending_never_clears_next_draft_and_no_double_send() {
+        let mut m = setup();
+        let peer = PeerId(1);
+        m.drafts.insert(1, "first".into());
+        m.request_send(peer);
+        m.request_send(peer);
+        assert_eq!(m.commands.len(), 1);
+        m.drafts.insert(1, "second".into());
+        m.ingest(
+            m.scope,
+            Event::Pending {
+                peer,
+                random_id: 1,
+                text: "first".into(),
+            },
+        );
+        assert_eq!(m.drafts[&1], "second");
+        for _ in 0..2 {
+            m.ingest(
+                m.scope,
+                Event::Sent {
+                    peer,
+                    random_id: 1,
+                    id: MessageId(101),
+                },
+            );
+        }
+        assert_eq!(m.timelines[&peer].rows.len(), 101);
+    }
+    #[test]
+    fn large_fixture() {
+        let mut m = setup();
+        fixture::load(&mut m, 10_000, 100_000);
+        assert_eq!(m.dialogs.len(), 10_000);
+        assert_eq!(m.timelines[&PeerId(1)].rows.len(), 100_000);
+        m.filter = "фоток".into();
+        m.refilter();
+        assert_eq!(m.filtered.len(), 1);
+    }
+}

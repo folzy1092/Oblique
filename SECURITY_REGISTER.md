@@ -12,3 +12,17 @@
 |P1|Supply chain|Cargo.lock, signed registry sources where available and license inventory|Review advisories and FFI reachability on all platforms|
 |P1|Legacy Ghost / protection bypass, impersonation, AI export|Intentionally excluded under Telegram API rules|Verify all normal read, typing and sponsored-message paths before production|
 |P2|Rendering and input|Bounded visible rows, explicit theme state|Matched native capture, screen reader, IME and frame measurements|
+
+## Desktop review
+
+* A queued save could fail after switching accounts. A FIFO barrier now
+  precedes switching, locking and closing. The UI keeps the old model during
+  the barrier and keeps its draft after a failed write. An unavailable draft
+  remains read-only. The worker drains accepted writes on shutdown.
+* A masked input retained an undo snapshot. The form now clears the input
+  undoer after each frame. A lock or account switch drops edit states and
+  focus. This provides no guarantee about operating system swap or copies in
+  underlying input and graphics libraries.
+* Logout removes the session and outbox. An encrypted owner association stays
+  with the local slot to prevent another identity from using its drafts. Use
+  another slot for a different account. Device testing remains open.

@@ -1,0 +1,544 @@
+//! Versioned local records. This crate has no legacy profile reader or network client.
+#![forbid(unsafe_code)]
+use argon2::{Algorithm, Argon2, Params, Version};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, DirBuilder, OpenOptions};
+use chacha20poly1305::{
+    KeyInit, XChaCha20Poly1305, XNonce,
+    aead::{Aead, Payload},
+};
+use redb::{Database, ReadableDatabase, TableDefinition};
+#[cfg(test)]
+use std::fs;
+use std::path::{Component, Path};
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("oblique.records.v1");
+const HEADER: &[u8] = b"oblique/v1/argon2id/65536/3/1";
+const MAX_RECORD: usize = 8 * 1024 * 1024;
+const NONCE_BYTES: usize = 24;
+const SALT_BYTES: usize = 16;
+
+#[derive(Debug, Error, Clone, Copy, Eq, PartialEq)]
+pub enum Error {
+    #[error("Local storage is unavailable, busy, or has unsafe permissions")]
+    Unavailable,
+    #[error("The profile is damaged or uses an unsupported version")]
+    Corrupt,
+    #[error("The local passphrase is incorrect or the profile was modified")]
+    Locked,
+    #[error("Invalid local record size or slot")]
+    Invalid,
+    #[error("Oblique API credentials are unavailable in the OS credential store")]
+    Credentials,
+}
+
+/// The slot is an Oblique-local number, never a Telegram user identifier.
+#[derive(Clone, Copy)]
+pub enum Record {
+    Session(u64),
+    Outbox(u64),
+    Drafts(u64),
+    Owner(u64),
+    Preferences,
+}
+impl Record {
+    fn address(self) -> Result<[u8; 9], Error> {
+        let (class, slot) = match self {
+            Record::Session(s) => (1, s),
+            Record::Outbox(s) => (2, s),
+            Record::Drafts(s) => (3, s),
+            Record::Owner(s) => (5, s),
+            Record::Preferences => (4, 0),
+        };
+        if class != 4 && !(1..=100).contains(&slot) {
+            return Err(Error::Invalid);
+        }
+        let mut result = [class; 9];
+        result[1..].copy_from_slice(&slot.to_le_bytes());
+        Ok(result)
+    }
+}
+
+pub struct Store {
+    db: Database,
+    key: Zeroizing<[u8; 32]>,
+    leases: [std::sync::atomic::AtomicBool; 100],
+}
+
+pub fn private_directory(root: &Path) -> Result<(), Error> {
+    directory(root, true).map(drop)
+}
+
+fn directory(root: &Path, create: bool) -> Result<Dir, Error> {
+    let unavailable = |_: std::io::Error| Error::Unavailable;
+    if root.file_name().is_none() || !root.is_absolute() {
+        return Err(Error::Unavailable);
+    }
+    let anchor = root.ancestors().last().ok_or(Error::Unavailable)?;
+    let mut dir =
+        Dir::open_ambient_dir(anchor, cap_std::ambient_authority()).map_err(unavailable)?;
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use cap_std::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    #[cfg(not(unix))]
+    builder.recursive(false);
+    for component in root.components() {
+        match component {
+            Component::ParentDir => return Err(Error::Unavailable),
+            Component::Normal(name) => {
+                if name.eq_ignore_ascii_case("tdata") {
+                    return Err(Error::Unavailable);
+                }
+                if create
+                    && matches!(dir.symlink_metadata(name), Err(ref e) if e.kind()==std::io::ErrorKind::NotFound)
+                {
+                    dir.create_dir_with(name, &builder).map_err(unavailable)?;
+                }
+                let meta = dir.symlink_metadata(name).map_err(unavailable)?;
+                if !meta.is_dir() || meta.is_symlink() {
+                    return Err(Error::Unavailable);
+                }
+                #[cfg(windows)]
+                {
+                    use cap_std::fs::MetadataExt;
+                    if meta.file_attributes() & 0x400 != 0 {
+                        return Err(Error::Unavailable);
+                    }
+                }
+                dir = dir.open_dir_nofollow(name).map_err(unavailable)?;
+            }
+            #[cfg(windows)]
+            Component::Prefix(pre) if !matches!(pre.kind(), std::path::Prefix::Disk(_)) => {
+                return Err(Error::Unavailable);
+            }
+            _ => (),
+        }
+    }
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        let meta = dir.dir_metadata().map_err(unavailable)?;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+            return Err(Error::Unavailable);
+        }
+    }
+    Ok(dir)
+}
+fn derive(passphrase: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, Error> {
+    let mut key = Zeroizing::new([0; 32]);
+    let params = Params::new(65536, 3, 1, Some(32)).map_err(|_| Error::Unavailable)?;
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(passphrase, salt, key.as_mut())
+        .map_err(|_| Error::Unavailable)?;
+    Ok(key)
+}
+fn random<const N: usize>() -> Result<[u8; N], Error> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
+    Ok(bytes)
+}
+
+pub struct AccountGuard {
+    store: std::sync::Arc<Store>,
+    index: usize,
+}
+impl Drop for AccountGuard {
+    fn drop(&mut self) {
+        self.store.leases[self.index].store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Store {
+    pub fn lease(self: &std::sync::Arc<Self>, slot: u64) -> Result<AccountGuard, Error> {
+        if !(1..=100).contains(&slot) {
+            return Err(Error::Invalid);
+        }
+        let index = (slot - 1) as usize;
+        if self.leases[index].swap(true, std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Unavailable);
+        }
+        Ok(AccountGuard {
+            store: self.clone(),
+            index,
+        })
+    }
+    /// Publish a new profile only after its mandatory preference record is durable.
+    pub fn create(root: &Path, passphrase: &[u8], initial: &[u8]) -> Result<Self, Error> {
+        Self::open_profile(root, passphrase, true, Some(initial))
+    }
+    /// Call from a worker. Creation and unlock are separate operations so a
+    /// missing or corrupted profile is never silently replaced at sign-in.
+    pub fn open(root: &Path, passphrase: &[u8], create: bool) -> Result<Self, Error> {
+        Self::open_profile(root, passphrase, create, None)
+    }
+    fn open_profile(
+        root: &Path,
+        passphrase: &[u8],
+        create: bool,
+        initial: Option<&[u8]>,
+    ) -> Result<Self, Error> {
+        if !(12..=1024).contains(&passphrase.len()) {
+            return Err(Error::Invalid);
+        }
+        let dir = directory(root, create)?;
+        let path = "profile.redb";
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create_new(create)
+            .follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        }
+        if create && dir.symlink_metadata(path).is_ok() {
+            return Err(Error::Unavailable);
+        }
+        let stage = if create {
+            format!("new-{:032x}.part", u128::from_le_bytes(random()?))
+        } else {
+            path.to_owned()
+        };
+        let file = dir
+            .open_with(&stage, &options)
+            .map_err(|_| Error::Unavailable)?
+            .into_std();
+        let result = Self::initialize(file, passphrase, create).and_then(|store| {
+            if let Some(initial) = initial {
+                store.write(Record::Preferences, initial)?;
+            }
+            Ok(store)
+        });
+        if create {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let publish = result.is_ok()
+                && rustix::fs::renameat_with(
+                    &dir,
+                    stage.as_str(),
+                    &dir,
+                    path,
+                    rustix::fs::RenameFlags::NOREPLACE,
+                )
+                .is_ok();
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let publish = result.is_ok() && dir.hard_link(&stage, &dir, path).is_ok();
+            if !publish || !cfg!(any(target_os = "linux", target_os = "macos")) {
+                dir.remove_file(&stage).map_err(|_| Error::Unavailable)?;
+            }
+            if !publish {
+                return Err(Error::Unavailable);
+            }
+            #[cfg(unix)]
+            dir.open(".")
+                .and_then(|f| f.sync_all())
+                .map_err(|_| Error::Unavailable)?;
+        }
+        result
+    }
+    fn initialize(file: std::fs::File, passphrase: &[u8], create: bool) -> Result<Self, Error> {
+        let meta = file.metadata().map_err(|_| Error::Unavailable)?;
+        if !meta.is_file() || (!create && meta.len() == 0) {
+            return Err(Error::Corrupt);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.uid() != rustix::process::geteuid().as_raw()
+                || meta.nlink() != 1
+                || meta.mode() & 0o077 != 0
+            {
+                return Err(Error::Unavailable);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(Error::Unavailable);
+            }
+        }
+        let mut builder = Database::builder();
+        builder
+            .set_cache_size(4 * 1024 * 1024)
+            .set_check_integrity_on_open(true);
+        let (header, key) = if create {
+            let salt = random::<SALT_BYTES>()?;
+            (salt.to_vec(), derive(passphrase, &salt)?)
+        } else {
+            // Do not acquire redb's writable/repairing handle before authentication.
+            let reader = builder
+                .open_read_only_with_backend(redb::backends::FileBackend::new(
+                    file.try_clone().map_err(|_| Error::Unavailable)?,
+                ))
+                .map_err(|_| Error::Unavailable)?;
+            let header = Self::fetch(&reader, HEADER)?
+                .filter(|h| h.len() == SALT_BYTES + NONCE_BYTES + 16)
+                .ok_or(Error::Corrupt)?;
+            let key = derive(passphrase, &header[..SALT_BYTES])?;
+            let cipher = XChaCha20Poly1305::new((&*key).into());
+            let (nonce, tag) = header[SALT_BYTES..].split_at(NONCE_BYTES);
+            cipher
+                .decrypt(
+                    XNonce::from_slice(nonce),
+                    Payload {
+                        msg: tag,
+                        aad: HEADER,
+                    },
+                )
+                .map_err(|_| Error::Locked)?;
+            (header, key)
+        };
+        let db = builder
+            .create_with_backend(redb::backends::FileBackend::new(file))
+            .map_err(|_| Error::Unavailable)?;
+        let store = Self {
+            db,
+            key,
+            leases: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
+        };
+        if create {
+            let mut header = header;
+            header.extend(store.encrypt(HEADER, &[])?);
+            store.put(HEADER, Some(&header))?;
+        } else if store.raw(HEADER)?.as_ref() != Some(&header) {
+            return Err(Error::Corrupt);
+        }
+        Ok(store)
+    }
+
+    fn encrypt(&self, address: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
+        if data.len() > MAX_RECORD {
+            return Err(Error::Invalid);
+        }
+        let nonce = random::<NONCE_BYTES>()?;
+        let mut encoded = nonce.to_vec();
+        let aead = XChaCha20Poly1305::new((&*self.key).into());
+        encoded.extend(
+            aead.encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: data,
+                    aad: address,
+                },
+            )
+            .map_err(|_| Error::Unavailable)?,
+        );
+        Ok(encoded)
+    }
+    fn decrypt(&self, address: &[u8], encoded: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+        if !(NONCE_BYTES + 16..=MAX_RECORD + NONCE_BYTES + 16).contains(&encoded.len()) {
+            return Err(Error::Corrupt);
+        }
+        let (nonce, msg) = encoded.split_at(NONCE_BYTES);
+        let aead = XChaCha20Poly1305::new((&*self.key).into());
+        aead.decrypt(XNonce::from_slice(nonce), Payload { msg, aad: address })
+            .map(Zeroizing::new)
+            .map_err(|_| Error::Corrupt)
+    }
+
+    fn raw(&self, address: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        Self::fetch(&self.db, address)
+    }
+    fn fetch(db: &impl ReadableDatabase, address: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let txn = db.begin_read().map_err(|_| Error::Unavailable)?;
+        let table = txn.open_table(RECORDS).map_err(|_| Error::Corrupt)?;
+        let record = table.get_owned(address).map_err(|_| Error::Corrupt)?;
+        record
+            .map(|guard| {
+                let bytes = guard.value();
+                if bytes.len() > MAX_RECORD + NONCE_BYTES + 16 {
+                    return Err(Error::Corrupt);
+                }
+                Ok(bytes.to_vec())
+            })
+            .transpose()
+    }
+
+    fn put(&self, address: &[u8], data: Option<&[u8]>) -> Result<(), Error> {
+        let txn = self.db.begin_write().map_err(|_| Error::Unavailable)?;
+        {
+            let mut table = txn.open_table(RECORDS).map_err(|_| Error::Unavailable)?;
+            if let Some(data) = data {
+                table
+                    .insert(address, data)
+                    .map_err(|_| Error::Unavailable)?;
+            } else {
+                table.remove(address).map_err(|_| Error::Unavailable)?;
+            }
+        }
+        txn.commit().map_err(|_| Error::Unavailable)
+    }
+
+    pub fn read(&self, record: Record) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
+        let address = record.address()?;
+        self.raw(&address)?
+            .map(|data| self.decrypt(&address, &data))
+            .transpose()
+    }
+
+    pub fn write(&self, record: Record, data: &[u8]) -> Result<(), Error> {
+        let address = record.address()?;
+        self.put(&address, Some(&self.encrypt(&address, data)?))
+    }
+
+    pub fn remove(&self, record: Record) -> Result<(), Error> {
+        self.put(&record.address()?, None)
+    }
+}
+
+/// Read an owner-provisioned app identity on a background thread. No file,
+/// command-line, embedded credential, or fallback to another client.
+pub fn api_identity() -> Result<(i32, Zeroizing<String>), Error> {
+    #[cfg(target_os = "linux")]
+    let service =
+        secret_service::blocking::SecretService::connect(secret_service::EncryptionType::Dh)
+            .map_err(|_| Error::Credentials)?;
+    #[cfg(target_os = "linux")]
+    let collection = service
+        .get_default_collection()
+        .map_err(|_| Error::Credentials)?;
+    #[cfg(target_os = "linux")]
+    let read = |name| {
+        let items = collection
+            .search_items(std::collections::HashMap::from([
+                ("service", "io.github.folzy1092.Oblique"),
+                ("username", name),
+            ]))
+            .map_err(|_| Error::Credentials)?;
+        let [entry] = items.as_slice() else {
+            return Err(Error::Credentials);
+        };
+        if entry.is_locked().map_err(|_| Error::Credentials)? {
+            return Err(Error::Credentials);
+        }
+        let bytes = Zeroizing::new(entry.get_secret().map_err(|_| Error::Credentials)?);
+        std::str::from_utf8(&bytes)
+            .map(|s| Zeroizing::new(s.to_owned()))
+            .map_err(|_| Error::Credentials)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let read = |name| {
+        keyring::Entry::new("io.github.folzy1092.Oblique", name)
+            .and_then(|entry| entry.get_password())
+            .map(Zeroizing::new)
+            .map_err(|_| Error::Credentials)
+    };
+    let id = read("api_id")?
+        .parse::<i32>()
+        .map_err(|_| Error::Credentials)?;
+    let hash = read("api_hash")?;
+    if id <= 0 || hash.len() != 32 || !hash.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+        return Err(Error::Credentials);
+    }
+    Ok((id, hash))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const PASS: &[u8] = b"isolated-fixture-phrase";
+
+    #[test]
+    fn reopen_keeps_seven_slots_separate_and_never_replaces_a_locked_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("test");
+        assert!(Store::open(&root, PASS, false).is_err());
+        assert!(!root.exists());
+        {
+            let store = Store::open(&root, PASS, true).unwrap();
+            assert!(Store::open(&root, PASS, true).is_err());
+            assert!(Store::open(&root, PASS, false).is_err());
+            for i in 1..=7 {
+                let draft = format!("synthetic private draft {i}");
+                store.write(Record::Drafts(i), draft.as_bytes()).unwrap();
+                store.write(Record::Outbox(i), &[i as u8]).unwrap();
+            }
+            store.write(Record::Preferences, b"active=4").unwrap();
+        }
+        let bytes = fs::read(root.join("profile.redb")).unwrap();
+        for marker in [b"synthetic private draft".as_slice(), PASS, b"active=4"] {
+            assert!(!bytes.windows(marker.len()).any(|part| part == marker));
+        }
+        assert!(matches!(
+            Store::open(&root, b"incorrect-fixture", false),
+            Err(Error::Locked)
+        ));
+        assert_eq!(fs::read(root.join("profile.redb")).unwrap(), bytes);
+        let store = Store::open(&root, PASS, false).unwrap();
+        assert_eq!(
+            &**store.read(Record::Preferences).unwrap().unwrap(),
+            b"active=4"
+        );
+        store.remove(Record::Outbox(1)).unwrap();
+        for i in 1..=7 {
+            assert_eq!(
+                &**store.read(Record::Drafts(i)).unwrap().unwrap(),
+                format!("synthetic private draft {i}").as_bytes()
+            );
+            assert_eq!(store.read(Record::Outbox(i)).unwrap().is_some(), i != 1);
+            assert!(store.read(Record::Session(i)).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn modified_truncated_and_substituted_data_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("test"), PASS, true).unwrap();
+        let a = Record::Session(1).address().unwrap();
+        let mut sealed = store.encrypt(&a, b"offline synthetic marker").unwrap();
+        assert_ne!(
+            sealed,
+            store.encrypt(&a, b"offline synthetic marker").unwrap()
+        );
+        for n in 0..sealed.len() {
+            assert_eq!(store.decrypt(&a, &sealed[..n]), Err(Error::Corrupt));
+        }
+        for wrong in [Record::Outbox(1), Record::Session(2), Record::Preferences] {
+            assert_eq!(
+                store.decrypt(&wrong.address().unwrap(), &sealed),
+                Err(Error::Corrupt)
+            );
+        }
+        sealed[24] ^= 1;
+        store.put(&a, Some(&sealed)).unwrap();
+        assert_eq!(store.read(Record::Session(1)), Err(Error::Corrupt));
+        assert_eq!(store.write(Record::Session(0), b""), Err(Error::Invalid));
+        assert_eq!(store.write(Record::Session(101), b""), Err(Error::Invalid));
+        assert_eq!(
+            store.write(Record::Session(100), &vec![0; MAX_RECORD + 1]),
+            Err(Error::Invalid)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_shared_paths_and_linked_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("test");
+        private_directory(&root).unwrap();
+        let link = tmp.path().join("ancestor");
+        symlink(&root, &link).unwrap();
+        assert_eq!(
+            private_directory(&link.join("child")),
+            Err(Error::Unavailable)
+        );
+        assert!(!root.join("child").exists());
+        let decoy = tmp.path().join("unrelated");
+        fs::write(&decoy, b"untouched").unwrap();
+        symlink(&decoy, root.join("profile.redb")).unwrap();
+        assert!(Store::open(&root, PASS, false).is_err());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(private_directory(&root), Err(Error::Unavailable));
+        assert_eq!(fs::read(&decoy).unwrap(), b"untouched");
+    }
+}

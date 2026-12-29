@@ -350,7 +350,9 @@ impl<'a> Connected<'a> {
             self.outbox.check_wait()?;
         }
         let event = match command {
-            Command::LoginQr if self.auth == Auth::Login => return self.renew_qr().await,
+            Command::LoginQr if matches!(self.auth, Auth::Login | Auth::Qr) => {
+                return self.renew_qr().await;
+            }
             Command::RequestCode(ref mut phone) if self.auth == Auth::Login => {
                 let step = auth::request_code(
                     &self.wire,

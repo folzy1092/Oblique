@@ -1,0 +1,874 @@
+use crate::model::Model;
+use crate::profile::Settings;
+use crate::theme::Palette;
+use eframe::egui::{
+    self, Align, Align2, Button, Color32, FontId, Frame, Layout, Panel, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
+};
+use oblique_telegram::{Command, PeerId};
+
+pub enum Route {
+    Settings,
+    Accounts,
+    Save,
+}
+#[derive(Clone, Copy)]
+enum Glyph {
+    Chats,
+    Archive,
+    Person,
+    Settings,
+    Search,
+    Back,
+    Send,
+    Split,
+    Close,
+    Info,
+}
+
+fn icon(ui: &mut Ui, glyph: Glyph, title: &str, selected: bool, p: Palette) -> egui::Response {
+    let size = if matches!(glyph, Glyph::Send) {
+        43.
+    } else {
+        36.
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    let paint = ui.painter();
+    let c = rect.center();
+    let fill = if matches!(glyph, Glyph::Send) {
+        p.primary
+    } else if selected {
+        p.selected
+    } else if response.hovered() || response.has_focus() {
+        p.high
+    } else {
+        Color32::TRANSPARENT
+    };
+    let color = if matches!(glyph, Glyph::Send) {
+        p.on_primary
+    } else if selected || response.hovered() {
+        p.text
+    } else {
+        p.muted
+    };
+    if p.expressive && selected && matches!(glyph, Glyph::Chats | Glyph::Archive) {
+        paint.circle_filled(c, 14., fill);
+        for i in 0..10 {
+            let dir = Vec2::angled(i as f32 * std::f32::consts::TAU / 10.);
+            paint.circle_filled(c + dir * 12.7, 5.2, fill);
+        }
+    } else {
+        let progress = if p.motion {
+            ui.ctx()
+                .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.17)
+        } else {
+            f32::from(response.hovered())
+        };
+        let radius = f32::from(p.round.min(14));
+        paint.rect_filled(
+            rect,
+            (radius + (size / 2. - radius) * progress).round() as u8,
+            fill,
+        );
+    }
+    let stroke = Stroke::new(1.8, color);
+    let line = |a: f32, b: f32, d: f32, e: f32| {
+        paint.line_segment([c + vec2(a, b), c + vec2(d, e)], stroke)
+    };
+    let rect = |w: f32, h: f32| {
+        paint.rect_stroke(
+            Rect::from_center_size(c, vec2(w, h)),
+            4,
+            stroke,
+            egui::StrokeKind::Inside,
+        )
+    };
+    match glyph {
+        Glyph::Chats => {
+            rect(20., 15.);
+            line(-5., 7., -7., 11.);
+            line(-7., 11., 0., 7.);
+            line(-5., -2., 5., -2.);
+            line(-5., 2., 2., 2.);
+        }
+        Glyph::Person => {
+            paint.circle_stroke(c - vec2(0., 5.), 4.5, stroke);
+            paint.add(egui::Shape::line(
+                (0..=16)
+                    .map(|i| {
+                        c + vec2(0., 9.) + Vec2::angled(-std::f32::consts::PI * i as f32 / 16.) * 8.
+                    })
+                    .collect(),
+                stroke,
+            ));
+        }
+        Glyph::Archive => {
+            rect(19., 17.);
+            line(-9., -3., 9., -3.);
+            line(-3., 1., 3., 1.);
+        }
+        Glyph::Settings => {
+            paint.circle_stroke(c, 7.8, stroke);
+            paint.circle_stroke(c, 3., stroke);
+            for i in 0..8 {
+                let d = Vec2::angled(i as f32 * std::f32::consts::TAU / 8.);
+                paint.line_segment([c + d * 7.8, c + d * 10.], Stroke::new(3., color));
+            }
+        }
+        Glyph::Search => {
+            paint.circle_stroke(c - vec2(2., 2.), 6.7, stroke);
+            line(3., 3., 9., 9.);
+        }
+        Glyph::Info => {
+            paint.circle_stroke(c, 9., stroke);
+            line(0., -1., 0., 5.);
+            paint.circle_filled(c - vec2(0., 4.), 1.3, color);
+        }
+        Glyph::Split => {
+            rect(20., 18.);
+            line(3., -8., 3., 8.);
+        }
+        Glyph::Back => {
+            line(-8., 0., 8., 0.);
+            line(-8., 0., -1., -7.);
+            line(-8., 0., -1., 7.);
+        }
+        Glyph::Send => {
+            line(-8., -9., 10., 0.);
+            line(10., 0., -8., 9.);
+            line(-8., 9., -5., 0.);
+            line(-5., 0., -8., -9.);
+            line(-5., 0., 4., 0.);
+        }
+        Glyph::Close => {
+            line(-6., -6., 6., 6.);
+            line(-6., 6., 6., -6.);
+        }
+    }
+    response.on_hover_text(title)
+}
+
+fn avatar(ui: &Ui, c: Pos2, r: f32, id: PeerId, title: &str) {
+    const COLORS: [[u8; 3]; 8] = [
+        [154, 96, 134],
+        [65, 126, 186],
+        [40, 133, 122],
+        [182, 91, 64],
+        [115, 91, 171],
+        [63, 119, 144],
+        [131, 119, 63],
+        [176, 83, 120],
+    ];
+    let [red, green, blue] = COLORS[id.0.unsigned_abs() as usize % COLORS.len()];
+    ui.painter()
+        .circle_filled(c, r, Color32::from_rgb(red, green, blue));
+    let initials: String = title
+        .split_whitespace()
+        .filter_map(|s| s.chars().next())
+        .take(2)
+        .collect();
+    ui.painter().text(
+        c,
+        Align2::CENTER_CENTER,
+        initials,
+        FontId::proportional(r * 0.83),
+        Color32::WHITE,
+    );
+}
+
+fn rail(ui: &mut Ui, m: &mut Model, p: Palette, slot: u64) -> Option<Route> {
+    let mut route = None;
+    ui.vertical_centered(|ui| {
+        ui.add_space(8.);
+        if icon(ui, Glyph::Person, &format!("Аккаунт №{slot}"), false, p).clicked() {
+            route = Some(Route::Accounts);
+        }
+        ui.label(
+            RichText::new(format!("№{slot}"))
+                .small()
+                .background_color(p.secondary),
+        );
+        ui.add_space(5.);
+        for (kind, label, archived) in [
+            (Glyph::Chats, "Чаты", false),
+            (Glyph::Archive, "Архив", true),
+        ] {
+            if icon(ui, kind, label, m.archived == archived, p).clicked() {
+                m.archived = archived;
+                m.refilter();
+                m.primary = None;
+                m.secondary = None;
+            }
+        }
+        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+            ui.add_space(8.);
+            if icon(ui, Glyph::Settings, "Настройки", false, p).clicked() {
+                route = Some(Route::Settings);
+            }
+        });
+    });
+    route
+}
+
+fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette) {
+    ui.add_space(4.);
+    Frame::new()
+        .fill(p.high)
+        .corner_radius(24)
+        .inner_margin(3)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let search_id = ui.make_persistent_id(("search", m.scope.generation));
+                if icon(ui, Glyph::Search, "Найти диалог", false, p).clicked() {
+                    ui.memory_mut(|mem| mem.request_focus(search_id));
+                }
+                let r = ui.add_sized(
+                    [ui.available_width() - 8., 34.],
+                    TextEdit::singleline(&mut m.filter)
+                        .id(search_id)
+                        .frame(Frame::NONE)
+                        .align(egui::Align2::LEFT_CENTER)
+                        .hint_text("Поиск")
+                        .char_limit(128),
+                );
+                if r.changed() {
+                    m.refilter();
+                }
+            });
+        });
+    if m.split_pick {
+        ui.colored_label(p.primary, "Выберите второй чат");
+    }
+    if m.loading {
+        ui.spinner();
+    }
+    if !m.loading && m.filtered.is_empty() {
+        ui.label(if m.archived {
+            "В архиве нет загруженных чатов"
+        } else {
+            "Диалоги не найдены"
+        });
+    }
+    let height = if s.compact { 54. } else { 68. };
+    ui.spacing_mut().item_spacing.y = 3.;
+    let mut picked = None;
+    let n = m.filtered.len();
+    ScrollArea::vertical()
+        .id_salt(("dialogs", m.scope.generation, m.archived))
+        .auto_shrink([false, false])
+        .show_rows(
+            ui,
+            height,
+            n + usize::from(m.more && !m.loading),
+            |ui, range| {
+                for row in range {
+                    if row == n {
+                        if p.action(ui, "Ещё диалоги", false).clicked() {
+                            m.commands.push(Command::MoreDialogs);
+                            m.loading = true;
+                        }
+                        continue;
+                    }
+                    let d = &m.dialogs[m.filtered[row]];
+                    let selected = Some(d.peer) == m.primary || Some(d.peer) == m.secondary;
+                    let (r, response) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, d.title.as_str())
+                    });
+                    if response.clicked() {
+                        picked = Some(d.peer);
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button("Открыть рядом").clicked() {
+                            m.split_pick = true;
+                            picked = Some(d.peer);
+                            ui.close();
+                        }
+                    });
+                    if selected || response.hovered() || response.has_focus() {
+                        ui.painter().rect_filled(
+                            r,
+                            if s.theme.rounded_selection {
+                                p.round
+                            } else {
+                                0
+                            },
+                            if selected { p.selected } else { p.panel },
+                        );
+                    }
+                    let radius = height * 0.36;
+                    let center = pos2(r.left() + radius + 9., r.center().y);
+                    let x = if s.theme.hide_avatars {
+                        r.left() + 11.
+                    } else {
+                        avatar(ui, center, radius, d.peer, &d.title);
+                        center.x + radius + 11.
+                    };
+                    let mut right = r.right() - 10.;
+                    if d.unread > 0 {
+                        let label = if d.unread >= 1000 {
+                            "999+".into()
+                        } else {
+                            d.unread.to_string()
+                        };
+                        let width = 14. + label.len() as f32 * 7.5;
+                        let badge = Rect::from_center_size(
+                            pos2(right - width * 0.5, center.y + 10.),
+                            vec2(width, 22.),
+                        );
+                        ui.painter().rect_filled(badge, 11, p.primary);
+                        ui.painter().text(
+                            badge.center(),
+                            Align2::CENTER_CENTER,
+                            label,
+                            FontId::proportional(12.),
+                            p.on_primary,
+                        );
+                        right -= width + 6.;
+                    }
+                    if d.pinned {
+                        ui.painter().circle_filled(
+                            pos2(r.right() - 19., center.y - 11.),
+                            3.,
+                            p.primary,
+                        );
+                    }
+                    let painter = ui.painter_at(Rect::from_min_max(
+                        pos2(x, r.top()),
+                        pos2(right, r.bottom()),
+                    ));
+                    painter.text(
+                        pos2(x, center.y - 10.),
+                        Align2::LEFT_CENTER,
+                        d.title.chars().take(80).collect::<String>(),
+                        FontId::proportional(16.),
+                        p.text,
+                    );
+                    let draft = m.drafts.get(&d.peer.0).filter(|d| !d.is_empty());
+                    let preview = if let Some(text) = draft {
+                        format!("Черновик  {}", text.chars().take(85).collect::<String>())
+                    } else {
+                        d.preview.chars().take(85).collect()
+                    };
+                    painter.text(
+                        pos2(x, center.y + 12.),
+                        Align2::LEFT_CENTER,
+                        preview.replace(['\n', '\r'], " "),
+                        FontId::proportional(14.),
+                        if draft.is_some() { p.primary } else { p.muted },
+                    );
+                }
+            },
+        );
+    if let Some(peer) = picked {
+        m.open(peer);
+    }
+}
+
+fn details(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
+    let mut close = false;
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 42.),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            close = icon(ui, Glyph::Close, "Закрыть сведения", false, p).clicked();
+        },
+    );
+    if let Some(d) = m.dialog(peer) {
+        ui.vertical_centered(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(98.), Sense::hover());
+            avatar(ui, r.center(), 46., d.peer, &d.title);
+            ui.add_space(8.);
+            ui.label(RichText::new(&d.title).size(18.).strong());
+            ui.label(
+                RichText::new(if d.archived {
+                    "В архиве"
+                } else if d.pinned {
+                    "Закреплён"
+                } else {
+                    "Чат"
+                })
+                .color(p.muted),
+            );
+        });
+        ui.add_space(16.);
+        Frame::new()
+            .fill(p.high)
+            .inner_margin(16)
+            .corner_radius(p.round)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label("Непрочитанные");
+                ui.strong(d.unread.to_string());
+                ui.separator();
+                ui.label("Загружено сообщений");
+                ui.strong(
+                    m.timelines
+                        .get(&peer)
+                        .map_or(0, |t| t.rows.len())
+                        .to_string(),
+                );
+            });
+    }
+    close
+}
+
+fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
+    let Some(t) = m.timelines.get_mut(&peer) else {
+        return;
+    };
+    if t.loading {
+        ui.spinner();
+    }
+    if !t.loading && !t.end && ui.small_button("Предыдущие сообщения").clicked()
+    {
+        t.loading = true;
+        m.commands.push(Command::History {
+            peer,
+            before: t.rows.first().map(|m| m.id),
+        });
+    }
+    if !t.finding && !t.results.is_empty() {
+        Frame::new()
+            .fill(p.panel)
+            .corner_radius(12)
+            .inner_margin(9)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Найдено {}", t.results.len()));
+                    if ui.button("Закрыть").clicked() {
+                        t.results.clear();
+                    }
+                });
+                ScrollArea::vertical()
+                    .id_salt(("results", peer))
+                    .max_height(124.)
+                    .show(ui, |ui| {
+                        for row in &t.results {
+                            ui.label(&row.text);
+                        }
+                    });
+            });
+    }
+    if t.rows.is_empty() && !t.loading {
+        ui.label(RichText::new("Нет доступных текстовых сообщений").color(p.muted));
+    }
+    let mut last = None;
+    let mut reply = None;
+    let width = ui.available_width();
+    let bubble_width = (width * 0.81).clamp(150., 670.);
+    t.heights.prepare(bubble_width, t.rows.len());
+    let mut area = ScrollArea::vertical()
+        .id_salt(("history", m.scope, peer))
+        .stick_to_bottom(true)
+        .auto_shrink([false, false]);
+    if std::mem::take(&mut t.restore)
+        && let Some((anchor, offset)) = t.anchor
+        && let Ok(index) = t.rows.binary_search_by_key(&anchor.0, |row| row.id.0)
+    {
+        area = area.vertical_scroll_offset(t.heights.top(index) + offset);
+    }
+    area.show_viewport(ui, |ui, viewport| {
+        let n = t.rows.len();
+        let base = ui.max_rect().min;
+        let start = t.heights.row(viewport.min.y);
+        t.anchor = t
+            .rows
+            .get(start)
+            .map(|row| (row.id, viewport.min.y - t.heights.top(start)));
+        for index in start..n {
+            let top = t.heights.top(index);
+            if top > viewport.max.y + 40. {
+                break;
+            }
+            let message = &t.rows[index];
+            let suffix = if message.date > 0 {
+                format!(
+                    "{}{:02}:{:02}",
+                    if message.edited { "изм. " } else { "" },
+                    (message.date / 3600) % 24,
+                    (message.date / 60) % 60
+                )
+            } else {
+                "отправлено".into()
+            };
+            let stamp = ui
+                .painter()
+                .layout_no_wrap(suffix, FontId::proportional(11.5), p.muted);
+            let space = stamp.size().x + 39.;
+            let galley = ui.painter().layout(
+                message.text.clone(),
+                FontId::proportional(15.),
+                p.text,
+                (bubble_width - space).max(70.),
+            );
+            let size = vec2(
+                (galley.size().x + space).min(bubble_width),
+                (galley.size().y + 18.).max(38.),
+            );
+            if t.heights.measure(index, size.y + 10.) {
+                ui.ctx().request_repaint();
+            }
+            let x = if message.outgoing {
+                base.x + ui.available_width() - size.x - 8.
+            } else {
+                base.x + 7.
+            };
+            let bubble = Rect::from_min_size(pos2(x, base.y + top + 5.), size);
+            if !bubble.intersects(ui.clip_rect()) {
+                continue;
+            }
+            if !message.outgoing {
+                last = Some(message.id);
+            }
+            let response = ui.interact(
+                bubble,
+                ui.scope_id().with(("message", peer, message.id)),
+                Sense::click(),
+            );
+            response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &message.text));
+            response.context_menu(|ui| {
+                if ui.button("Ответить").clicked() {
+                    reply = Some(message.id);
+                    ui.close();
+                }
+                if ui.button("Копировать").clicked() {
+                    ui.ctx().copy_text(message.text.clone());
+                    ui.close();
+                }
+            });
+            ui.painter().rect_filled(
+                bubble,
+                p.bubble,
+                if message.outgoing { p.selected } else { p.high },
+            );
+            ui.painter_at(bubble)
+                .galley(bubble.min + vec2(13., 9.), galley, p.text);
+            ui.painter().galley(
+                pos2(bubble.right() - stamp.size().x - 11., bubble.bottom() - 23.),
+                stamp,
+                p.muted,
+            );
+        }
+        ui.set_height(t.heights.top(n));
+    });
+    if let Some(id) = reply {
+        m.replies.insert(peer, id);
+    }
+    if let Some(id) = last
+        && id.0 > t.last_read
+        && ui.ctx().input(|i| i.focused)
+    {
+        m.commands.push(Command::Read { peer, through: id });
+        t.last_read = id.0;
+    }
+}
+
+fn pane(
+    ui: &mut Ui,
+    m: &mut Model,
+    peer: PeerId,
+    secondary: bool,
+    p: Palette,
+    s: &mut Settings,
+    wide: bool,
+) -> Option<Route> {
+    let mut route = None;
+    let title = m.dialog(peer).map(|d| d.title.clone()).unwrap_or_default();
+    Panel::top(("heading", peer))
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(Frame::new().fill(p.surface).inner_margin(6))
+        .show(ui, |ui| {
+            Frame::new()
+                .fill(p.panel)
+                .inner_margin(6)
+                .corner_radius(p.round)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if icon(
+                            ui,
+                            if secondary { Glyph::Close } else { Glyph::Back },
+                            "Закрыть чат",
+                            false,
+                            p,
+                        )
+                        .clicked()
+                        {
+                            if secondary {
+                                m.secondary = None;
+                            } else {
+                                m.primary = m.secondary.take();
+                            }
+                        }
+                        if ui
+                            .add_sized(
+                                [
+                                    ui.available_width()
+                                        - if wide && !secondary { 133. } else { 48. },
+                                    33.,
+                                ],
+                                egui::Label::new(RichText::new(&title).size(16.).strong())
+                                    .truncate()
+                                    .sense(Sense::click()),
+                            )
+                            .clicked()
+                        {
+                            s.profile = !s.profile;
+                            route = Some(Route::Save);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if wide && !secondary {
+                                if icon(ui, Glyph::Info, "Сведения", s.profile, p).clicked()
+                                {
+                                    s.profile = !s.profile;
+                                    route = Some(Route::Save);
+                                }
+                                if icon(
+                                    ui,
+                                    Glyph::Split,
+                                    "Открыть рядом",
+                                    m.split_pick || m.secondary.is_some(),
+                                    p,
+                                )
+                                .clicked()
+                                {
+                                    if m.secondary.is_some() {
+                                        m.secondary = None;
+                                    } else {
+                                        m.split_pick = !m.split_pick;
+                                    }
+                                }
+                            }
+                            let find = ui.scope_id().with(("find", peer));
+                            let mut visible =
+                                ui.data(|d| d.get_temp::<bool>(find).unwrap_or(false));
+                            if icon(ui, Glyph::Search, "Поиск сообщений", visible, p).clicked()
+                            {
+                                visible = !visible;
+                                ui.data_mut(|d| d.insert_temp(find, visible));
+                            }
+                            ui.data_mut(|d| {
+                                d.insert_temp(
+                                    egui::Id::unique(("find-open", m.scope, peer)),
+                                    visible,
+                                )
+                            });
+                        });
+                    });
+                });
+            if ui.data(|d| {
+                d.get_temp(egui::Id::unique(("find-open", m.scope, peer)))
+                    .unwrap_or(false)
+            }) && let Some(t) = m.timelines.get_mut(&peer)
+            {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [ui.available_width() - 84., 32.],
+                        TextEdit::singleline(&mut t.query)
+                            .hint_text("Поиск в чате")
+                            .char_limit(256),
+                    );
+                    if ui
+                        .add_enabled(
+                            !t.finding && !t.query.trim().is_empty(),
+                            Button::new("Найти"),
+                        )
+                        .clicked()
+                    {
+                        t.finding = true;
+                        m.commands.push(Command::Search {
+                            peer,
+                            query: t.query.clone(),
+                        });
+                    }
+                });
+            }
+        });
+    Panel::bottom(("compose", peer))
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(Frame::new().fill(p.surface).inner_margin(9))
+        .show(ui, |ui| {
+            for item in m.pending.iter().filter(|q| q.peer == peer) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Ожидает подтверждения  {}",
+                            item.text.chars().take(36).collect::<String>()
+                        ))
+                        .color(p.muted),
+                    );
+                    if ui.small_button("Повторить").clicked() {
+                        m.commands.push(Command::Retry(item.id));
+                    }
+                    if ui.small_button("Отменить повтор").clicked() {
+                        m.commands.push(Command::Abort(item.id));
+                    }
+                });
+            }
+            if let Some(reply) = m.replies.get(&peer).copied() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Ответ на сообщение №{}", reply.0));
+                    if ui.button("Отменить").clicked() {
+                        m.replies.remove(&peer);
+                    }
+                });
+            }
+            ui.add_enabled_ui(m.drafts_ready, |ui| {
+                ui.horizontal(|ui| {
+                    let width = ui.available_width() - 55.;
+                    let mut empty = String::new();
+                    let draft = m.drafts.get_mut(&peer.0).unwrap_or(&mut empty);
+                    Frame::new()
+                        .fill(p.panel)
+                        .corner_radius(p.round)
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            let edit = TextEdit::multiline(draft)
+                                .id_salt(("compose", m.scope, peer))
+                                .desired_rows(1)
+                                .font(egui::FontId::proportional(16.))
+                                .hint_text("Сообщение…")
+                                .desired_width(width - 24.)
+                                .char_limit(4096)
+                                .frame(Frame::NONE);
+                            let response = ScrollArea::vertical()
+                                .id_salt(("text", peer))
+                                .min_scrolled_height(28.)
+                                .max_height(126.)
+                                .show(ui, |ui| ui.add(edit))
+                                .inner;
+                            if response.changed() {
+                                m.draft_changed = true;
+                                let id = ui.scope_id().with(("typing", m.scope, peer));
+                                let now = ui.input(|i| i.time);
+                                if ui.data(|d| d.get_temp::<f64>(id).is_none_or(|t| now - t > 4.)) {
+                                    m.commands.push(Command::Typing(peer));
+                                    ui.data_mut(|d| d.insert_temp(id, now));
+                                }
+                            }
+                        });
+                    if !empty.is_empty() {
+                        m.drafts.insert(peer.0, empty);
+                    } else if m.drafts.get(&peer.0).is_some_and(String::is_empty) {
+                        m.drafts.remove(&peer.0);
+                    }
+                    if icon(ui, Glyph::Send, "Отправить", false, p).clicked() {
+                        m.request_send(peer);
+                    }
+                });
+            });
+        });
+    egui::CentralPanel::default()
+        .frame(Frame::new().fill(p.surface).inner_margin(6))
+        .show(ui, |ui| history(ui, m, peer, p));
+    route
+}
+
+pub fn render(ui: &mut Ui, m: &mut Model, s: &mut Settings, p: Palette) -> Option<Route> {
+    let w = ui.available_width();
+    let compact = w < 790.;
+    let mut route = None;
+    if s.quick && !compact {
+        Panel::bottom("quick")
+            .resizable(false)
+            .show_separator_line(false)
+            .exact_size(44.)
+            .frame(Frame::new().fill(p.low).inner_margin(6))
+            .show(ui, |ui| {
+                let mut pick = None;
+                ScrollArea::horizontal().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for d in m.dialogs.iter().filter(|d| !d.archived).take(10) {
+                            let title = if s.theme.quick_names {
+                                d.title.chars().take(18).collect::<String>()
+                            } else {
+                                d.title
+                                    .split_whitespace()
+                                    .filter_map(|v| v.chars().next())
+                                    .take(2)
+                                    .collect()
+                            };
+                            if ui
+                                .add(Button::new(title).corner_radius(15).fill(
+                                    if Some(d.peer) == m.primary {
+                                        p.selected
+                                    } else {
+                                        p.panel
+                                    },
+                                ))
+                                .clicked()
+                            {
+                                pick = Some(d.peer);
+                            }
+                        }
+                    });
+                });
+                if let Some(peer) = pick {
+                    m.open(peer);
+                }
+            });
+    }
+    if !compact || m.primary.is_none() {
+        Panel::left("rail")
+            .resizable(false)
+            .show_separator_line(false)
+            .exact_size(if s.theme.compact_rail { 48. } else { 62. })
+            .frame(Frame::new().fill(p.low).inner_margin(5))
+            .show(ui, |ui| {
+                route = rail(ui, m, p, s.active);
+            });
+        if compact {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(p.low).inner_margin(8))
+                .show(ui, |ui| list(ui, m, s, p));
+            return route;
+        }
+        Panel::left("list")
+            .resizable(true)
+            .show_separator_line(false)
+            .default_size((w * 0.255).clamp(272., 456.))
+            .size_range(240.0..=(w * 0.41).min(495.))
+            .frame(Frame::new().fill(p.low).inner_margin(8))
+            .show(ui, |ui| list(ui, m, s, p));
+    }
+    let Some(peer) = m.primary else {
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.surface))
+            .show(ui, |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new("Выберите чат").color(p.muted).size(17.));
+                });
+            });
+        return route;
+    };
+    let split = ui.available_width() >= 720.;
+    if let Some(other) = m.secondary.filter(|_| split) {
+        let width = ui.available_width();
+        Panel::right("second")
+            .resizable(true)
+            .default_size(width * 0.5)
+            .size_range(330.0..=(width - 330.))
+            .frame(Frame::new().fill(p.surface))
+            .show(ui, |ui| {
+                route = pane(ui, m, other, true, p, s, true).or(route.take());
+            });
+    } else if s.profile && ui.available_width() >= 710. {
+        Panel::right("profile")
+            .resizable(false)
+            .show_separator_line(false)
+            .exact_size((w * 0.19).clamp(244., 360.))
+            .frame(Frame::new().fill(p.surface).inner_margin(14))
+            .show(ui, |ui| {
+                if details(ui, m, p, peer) {
+                    s.profile = false;
+                    route = Some(Route::Save);
+                }
+            });
+    }
+    pane(ui, m, peer, false, p, s, split).or(route.take())
+}

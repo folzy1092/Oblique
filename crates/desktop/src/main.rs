@@ -1,0 +1,124 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod app;
+mod chats;
+mod heights;
+mod model;
+mod profile;
+mod theme;
+mod wizard;
+
+use eframe::egui;
+use std::path::PathBuf;
+
+const ID: &str = "io.github.folzy1092.Oblique";
+
+struct Startup {
+    root: PathBuf,
+    lab: bool,
+    #[cfg(feature = "lab")]
+    fixture: bool,
+    #[cfg(feature = "lab")]
+    _temp: Option<tempfile::TempDir>,
+}
+
+impl Startup {
+    fn prepare() -> Result<Self, &'static str> {
+        #[cfg(windows)]
+        oblique_windows_shell::set_identity()
+            .map_err(|_| "Windows application identity unavailable")?;
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        #[cfg(feature = "lab")]
+        if args.len() == 1 && (args[0] == "--lab" || args[0] == "--lab-wizard") {
+            let temp = tempfile::tempdir().map_err(|_| "Cannot isolate the test directory")?;
+            let root = temp
+                .path()
+                .canonicalize()
+                .map_err(|_| "Cannot open test directory")?
+                .join("lab");
+            oblique_store::private_directory(&root).map_err(|_| "Cannot protect test directory")?;
+            return Ok(Self {
+                root,
+                lab: true,
+                fixture: args[0] == "--lab",
+                _temp: Some(temp),
+            });
+        }
+        if !args.is_empty() {
+            return Err("Unsupported startup argument. No profile opened.");
+        }
+        let root = directories::ProjectDirs::from("io.github", "folzy1092", "Oblique")
+            .ok_or("No per-user data directory")?
+            .data_local_dir()
+            .to_owned();
+        oblique_store::private_directory(&root)
+            .map_err(|_| "Cannot open a private per-user data directory")?;
+        Ok(Self {
+            root,
+            lab: false,
+            #[cfg(feature = "lab")]
+            fixture: false,
+            #[cfg(feature = "lab")]
+            _temp: None,
+        })
+    }
+}
+
+fn icon() -> egui::IconData {
+    let mut rgba = Vec::with_capacity(128 * 128 * 4);
+    for y in 0..128 {
+        for x in 0..128 {
+            let (u, v) = (x as f32 - 63.5, y as f32 - 63.5);
+            let r = (u + 0.36 * v).hypot(v);
+            let c = if u.abs().max(v.abs()) > 59.
+                || (u.abs() - 32.).max(0.).hypot((v.abs() - 32.).max(0.)) > 27.
+            {
+                [0; 4]
+            } else if (20.0..34.0).contains(&r) || ((u + 0.36 * v).abs() < 5.0 && v.abs() < 42.) {
+                [255, 246, 249, 255]
+            } else {
+                [
+                    120 + (x / 5) as u8,
+                    73 + (y / 4) as u8,
+                    104 + (x / 3) as u8,
+                    255,
+                ]
+            };
+            rgba.extend(c);
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: 128,
+        height: 128,
+    }
+}
+
+fn main() -> eframe::Result {
+    let startup = match Startup::prepare() {
+        Ok(startup) => startup,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let title = if startup.lab {
+        "Oblique · Синтетический стенд"
+    } else {
+        "Oblique"
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id(ID)
+            .with_title(title)
+            .with_inner_size([1340., 820.])
+            .with_min_inner_size([420., 480.])
+            .with_icon(icon()),
+        ..Default::default()
+    };
+    eframe::run_native(
+        title,
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(startup, &cc.egui_ctx)))),
+    )
+}
