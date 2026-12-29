@@ -336,6 +336,11 @@ async fn qr_authorization_to_dialog_history_and_restart() {
     })
     .await
     .unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::Deleted { peer: Some(PeerId(6)), ids })
+            if ids == [MessageId(40), MessageId(41)]
+    ));
     let Event::History { messages, .. } = events.try_recv().unwrap() else {
         panic!()
     };

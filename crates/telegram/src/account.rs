@@ -420,21 +420,16 @@ impl<'a> Connected<'a> {
             }
             Command::History { peer, before } => Event::History {
                 peer,
-                messages: chats::history(&self.wire, &mut self.targets, peer, before, None).await?,
+                messages: self.history(peer, before, None).await?,
             },
             Command::Search {
                 peer,
                 ref mut query,
             } => Event::Search {
                 peer,
-                messages: chats::history(
-                    &self.wire,
-                    &mut self.targets,
-                    peer,
-                    None,
-                    Some(std::mem::take(query)),
-                )
-                .await?,
+                messages: self
+                    .history(peer, None, Some(std::mem::take(query)))
+                    .await?,
             },
             Command::Download {
                 ref document,
@@ -534,6 +529,25 @@ impl<'a> Connected<'a> {
                 .await?;
         }
         Ok(())
+    }
+
+    async fn history(
+        &mut self,
+        peer: PeerId,
+        before: Option<MessageId>,
+        query: Option<String>,
+    ) -> Result<Vec<crate::Message>, Failure> {
+        let page = chats::history(&self.wire, &mut self.targets, peer, before, query).await?;
+        // Hide stale previews, search hits, editors and export selections
+        // before any rows from this response become actionable in the UI.
+        if let Some(event) = self.groups.restrict_page(peer, &page.chats) {
+            self.account.emit(event).await?;
+        }
+        self.deleted(Some(peer), page.revoked).await?;
+        if self.groups.unavailable(peer) {
+            return Ok(Vec::new());
+        }
+        Ok(page.messages)
     }
 
     async fn logout(mut self) -> Result<(), Failure> {

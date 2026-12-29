@@ -179,20 +179,19 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
 /// The text-only projection must never leak restricted, expiring or paid
 /// content to a view which cannot enforce the corresponding restrictions.
 pub(crate) fn visible(message: &t::Message) -> bool {
-    if message.noforwards
+    !message.message.is_empty() && message.message.len() <= 64 * 1024 && !restricted(message)
+}
+
+fn restricted(message: &t::Message) -> bool {
+    message.noforwards
         || message.ttl_period.is_some()
         || message.restriction_reason.is_some()
-        || message.message.is_empty()
-        || message.message.len() > 64 * 1024
-    {
-        return false;
-    }
-    match &message.media {
-        Some(e::MessageMedia::Photo(photo)) => photo.ttl_seconds.is_none(),
-        Some(e::MessageMedia::Document(file)) => file.ttl_seconds.is_none(),
-        Some(e::MessageMedia::PaidMedia(_) | e::MessageMedia::Story(_)) => false,
-        _ => true,
-    }
+        || match &message.media {
+            Some(e::MessageMedia::Photo(photo)) => photo.ttl_seconds.is_some(),
+            Some(e::MessageMedia::Document(file)) => file.ttl_seconds.is_some(),
+            Some(e::MessageMedia::PaidMedia(_) | e::MessageMedia::Story(_)) => true,
+            _ => false,
+        }
 }
 
 pub(crate) fn project(
@@ -338,13 +337,19 @@ pub(crate) async fn dialogs(
     Ok((result, next))
 }
 
+pub(crate) struct HistoryPage {
+    pub messages: Vec<Message>,
+    pub revoked: Vec<i32>,
+    pub chats: Vec<e::Chat>,
+}
+
 pub(crate) async fn history(
     wire: &Wire,
     targets: &mut Targets,
     peer: PeerId,
     before: Option<MessageId>,
     query: Option<String>,
-) -> Result<Vec<Message>, Failure> {
+) -> Result<HistoryPage, Failure> {
     let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
     let input = resolve(wire, peer).await?;
     let offset_id = before.map_or(0, |id| id.0);
@@ -391,11 +396,16 @@ pub(crate) async fn history(
     }
     cache(wire, &users, &chats).await?;
     let mut result = Vec::with_capacity(messages.len());
+    let mut revoked = Vec::new();
     for raw in messages {
-        if let e::Message::Message(m) = &raw
-            && peer_id(&m.peer_id)? != peer
-        {
-            return Err(Failure::Protocol);
+        if let e::Message::Message(m) = &raw {
+            if peer_id(&m.peer_id)? != peer {
+                return Err(Failure::Protocol);
+            }
+            if restricted(m) && m.id > 0 {
+                revoked.push(m.id);
+                continue;
+            }
         }
         targets.observe(&raw, owner)?;
         let document = targets.documents.get(&raw, wire.session.home_dc_id()?);
@@ -405,7 +415,17 @@ pub(crate) async fn history(
     }
     result.sort_unstable_by_key(|m| m.id.0);
     result.dedup_by_key(|m| m.id);
-    Ok(result)
+    if !revoked.is_empty() {
+        // A conflicting duplicate cannot restore a protected revision.
+        revoked.sort_unstable();
+        revoked.dedup();
+        result.retain(|m| revoked.binary_search(&m.id.0).is_err());
+    }
+    Ok(HistoryPage {
+        messages: result,
+        revoked,
+        chats,
+    })
 }
 
 pub(crate) async fn read(wire: &Wire, peer: PeerId, through: MessageId) -> Result<(), Failure> {

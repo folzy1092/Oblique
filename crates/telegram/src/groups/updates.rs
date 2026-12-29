@@ -30,7 +30,37 @@ fn changed_peer(update: &e::Update, owner: i64) -> Option<PeerId> {
     id.bot_api_dialog_id().map(PeerId)
 }
 
+fn snapshot(chat: &e::Chat) -> Option<GroupInfo> {
+    let next = GroupInfo::project(chat);
+    // An incidental min object does not invalidate a full record unless it
+    // explicitly reports a restriction.
+    if matches!(next, GroupInfo::Partial)
+        && (matches!(chat, e::Chat::Channel(c) if c.min && !c.noforwards)
+            || matches!(chat, e::Chat::Community(c) if c.min))
+    {
+        return None;
+    }
+    Some(next)
+}
+
 impl Loaded {
+    // A page can carry fresher restrictions than the original dialog. It
+    // cannot grant a role, restore access or turn protection off.
+    fn tighten(current: &mut Arc<GroupInfo>, next: &GroupInfo) -> bool {
+        if matches!(next, GroupInfo::Unavailable) && **current != *next {
+            *current = Arc::new(GroupInfo::Unavailable);
+        } else if !current.hide_preview() && next.hide_preview() {
+            if let (GroupInfo::Active(old), GroupInfo::Active(_)) = (Arc::make_mut(current), next) {
+                old.protected = true;
+            } else {
+                *current = Arc::new(next.clone());
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn watch(&mut self, page: &[Dialog]) -> Option<Event> {
         // Match the desktop's first occurrence rule for overlapping pages,
         // except a fresh denial must immediately hide earlier grants.
@@ -38,13 +68,33 @@ impl Loaded {
         for d in page {
             if let Some(group) = &d.group {
                 let current = self.0.entry(d.peer).or_insert_with(|| group.clone());
-                if matches!(group.as_ref(), GroupInfo::Unavailable) && current != group {
-                    *current = group.clone();
-                    changes.push((d.peer, group.clone()));
+                if Self::tighten(current, group) {
+                    changes.push((d.peer, current.clone()));
                 }
             }
         }
         (!changes.is_empty()).then_some(Event::Groups(changes))
+    }
+
+    pub(crate) fn restrict_page(&mut self, peer: PeerId, chats: &[e::Chat]) -> Option<Event> {
+        let current = self.0.get_mut(&peer)?;
+        let mut changed = false;
+        for chat in chats {
+            if PeerInfo::from(chat).id().bot_api_dialog_id() != Some(peer.0) {
+                continue;
+            }
+            if let Some(next) = snapshot(chat) {
+                changed |= Self::tighten(current, &next);
+            }
+        }
+        changed.then(|| Event::Groups(vec![(peer, current.clone())]))
+    }
+
+    pub(crate) fn unavailable(&self, peer: PeerId) -> bool {
+        matches!(
+            self.0.get(&peer).map(Arc::as_ref),
+            Some(GroupInfo::Unavailable)
+        )
     }
 
     pub(crate) fn changes(&mut self, batch: &UpdateAndPeers, owner: i64) -> Option<Event> {
@@ -72,13 +122,9 @@ impl Loaded {
             };
             // Incidental min objects cannot replace a full peer. Explicit
             // membership changes without a full replacement are handled below.
-            let next = GroupInfo::project(chat);
-            if matches!(&next, GroupInfo::Partial)
-                && (matches!(chat, e::Chat::Channel(c) if c.min && !c.noforwards)
-                    || matches!(chat, e::Chat::Community(c) if c.min))
-            {
+            let Some(next) = snapshot(chat) else {
                 continue;
-            }
+            };
             if let Some(current) = record {
                 current.reconcile(next);
             } else {

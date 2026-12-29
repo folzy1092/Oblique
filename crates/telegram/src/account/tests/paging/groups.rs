@@ -47,6 +47,121 @@ fn limits() -> t::ChatBannedRights {
 }
 
 #[tokio::test]
+async fn protected_pages_revoke_copy_and_conflicting_rows_before_history_or_search() {
+    let id = 73;
+    let peer = PeerId(-id);
+    let dialog_page = |protected| {
+        let mut page = slice(1..=1);
+        let mut chat = group(id);
+        chat.creator = false;
+        chat.noforwards = protected;
+        page.chats.push(chat.into());
+        let e::Dialog::Dialog(d) = &mut page.dialogs[0] else {
+            unreachable!()
+        };
+        d.peer = t::PeerChat { chat_id: id }.into();
+        let e::Message::Message(m) = &mut page.messages[0] else {
+            unreachable!()
+        };
+        m.peer_id = d.peer.clone();
+        e::messages::Dialogs::Slice(page).to_bytes()
+    };
+    let rows = |chats| {
+        let mut original = text(1);
+        original.peer_id = t::PeerChat { chat_id: id }.into();
+        let mut protected = original.clone();
+        protected.noforwards = true;
+        let mut visible = original.clone();
+        visible.id += 1;
+        e::messages::Messages::Messages(t::messages::Messages {
+            messages: vec![protected.into(), original.into(), visible.into()],
+            chats,
+            topics: vec![],
+            users: vec![],
+        })
+        .to_bytes()
+    };
+    let mut protected = group(id);
+    protected.noforwards = true;
+    let denied = t::ChatForbidden {
+        id,
+        title: "Local".into(),
+    };
+    for overlap in [true, false] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut script = vec![(
+            f::messages::GetDialogs::CONSTRUCTOR_ID,
+            Ok(dialog_page(false)),
+        )];
+        if overlap {
+            script.push((
+                f::messages::GetDialogs::CONSTRUCTOR_ID,
+                Ok(dialog_page(true)),
+            ));
+        }
+        script.push((
+            f::messages::GetHistory::CONSTRUCTOR_ID,
+            Ok(rows(vec![protected.clone().into(), group(id).into()])),
+        ));
+        script.push((
+            f::messages::Search::CONSTRUCTOR_ID,
+            Ok(rows(vec![denied.clone().into(), group(id).into()])),
+        ));
+        let mut c = authorized_fixture(&a, scripted(script)).await;
+        c.command(Command::Dialogs { archived: false })
+            .await
+            .unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::Dialogs { .. })));
+        if overlap {
+            c.command(Command::Dialogs { archived: false })
+                .await
+                .unwrap();
+        }
+        c.command(Command::History { peer, before: None })
+            .await
+            .unwrap();
+        let Event::Groups(changes) = events.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(
+            matches!(changes.as_slice(), [(p, detail)] if *p == peer && matches!(
+                detail.as_ref(), GroupInfo::Active(g) if g.protected && g.role == Some(GroupRole::Member)
+            ))
+        );
+        if overlap {
+            assert!(matches!(events.try_recv(), Ok(Event::Dialogs { .. })));
+        }
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Deleted { peer: Some(p), ids })
+            if p == peer && ids == [MessageId(1)])
+        );
+        assert!(
+            matches!(events.try_recv(), Ok(Event::History { messages, .. })
+            if messages.len() == 1 && messages[0].id == MessageId(2))
+        );
+        c.command(Command::Search {
+            peer,
+            query: "test".into(),
+        })
+        .await
+        .unwrap();
+        let Event::Groups(changes) = events.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(matches!(changes.as_slice(), [(p, detail)]
+            if *p == peer && matches!(detail.as_ref(), GroupInfo::Unavailable)));
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Deleted { peer: Some(p), ids })
+            if p == peer && ids == [MessageId(1)])
+        );
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Search { messages, .. }) if messages.is_empty())
+        );
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn same_bare_id_keeps_user_group_and_forum_rights_separate() {
     let id = user_id(1);
     let mut page = slice(1..=5);
