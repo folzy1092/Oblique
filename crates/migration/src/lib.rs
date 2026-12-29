@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Import only reviewed, non-sensitive MawGram preferences. No account database,
-//! authentication material, plugins, external files or network program is opened.
+//! authentication material, plugins, external files or network program is opened
+//! by preferences migration. The separate plugin reader opens one selected file.
 //! Previews are read-only. Commit requires the same source and a private, isolated
 //! destination. A separate opt-in feature exercises ordered **synthetic** slots.
 #![forbid(unsafe_code)]
@@ -10,6 +11,7 @@ mod export;
 mod fixtures;
 mod journal;
 mod paths;
+pub mod plugin;
 mod rules;
 mod settings;
 mod source;

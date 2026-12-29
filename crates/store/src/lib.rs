@@ -1,6 +1,8 @@
 //! Versioned local records. This crate has no legacy profile reader or network client.
 #![forbid(unsafe_code)]
+mod quarantine;
 mod recovery;
+pub use quarantine::PluginQuarantine;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -67,6 +69,7 @@ pub struct Store {
     db: Database,
     key: Zeroizing<[u8; 32]>,
     leases: [std::sync::atomic::AtomicBool; 100],
+    quarantine_lock: std::sync::Mutex<()>,
 }
 
 pub fn private_directory(root: &Path) -> Result<(), Error> {
@@ -330,6 +333,7 @@ impl Store {
             db,
             key,
             leases: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
+            quarantine_lock: std::sync::Mutex::new(()),
         };
         if create {
             let mut header = header;

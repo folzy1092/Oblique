@@ -57,6 +57,7 @@ enum Completion {
     Unlocked(Local, Settings),
     Connected(Telegram),
     Disconnected(u64),
+    Plugins(Box<crate::plugins::Pane>),
     Locked,
 }
 
@@ -65,6 +66,7 @@ pub struct App {
     page: Page,
     settings: Settings,
     wizard: Wizard,
+    plugins: crate::plugins::Pane,
     updates: crate::updates::Updates,
     local: Option<Local>,
     model: Model,
@@ -129,6 +131,7 @@ impl App {
             startup,
             settings,
             wizard,
+            plugins: Default::default(),
             updates: Default::default(),
             model,
             local: None,
@@ -176,6 +179,9 @@ impl App {
         self.repeat.zeroize();
         if page != Page::Login {
             self.model.qr = None;
+        }
+        if page != Page::Settings {
+            self.plugins = Default::default();
         }
         self.page = page;
     }
@@ -543,6 +549,12 @@ impl App {
                         self.client = Some(client);
                     }
                     Ok(Completion::Disconnected(slot)) => self.activate(slot),
+                    Ok(Completion::Plugins(pane)) => {
+                        if self.page == Page::Settings && self.local.is_some() && !self.startup.lab
+                        {
+                            self.plugins = *pane;
+                        }
+                    }
                     Ok(Completion::Locked) => (),
                     Err(e) => self.model.fail(e),
                 }
@@ -823,6 +835,19 @@ impl App {
         }
         if !self.startup.lab {
             ui.separator();
+            if let Some(local) = &self.local
+                && let Some(action) = ui
+                    .collapsing("Карантин плагинов", |ui| {
+                        self.plugins.ui(ui)
+                    })
+                    .body_returned
+                    .flatten()
+            {
+                let store = local.store.clone();
+                self.run(ui.ctx(), move || {
+                    Ok(Completion::Plugins(Box::new(action.perform(store))))
+                });
+            }
             ui.strong("Сеть");
             ui.label("Настройки применятся при следующем подключении.");
             dirty |= ui.checkbox(&mut self.settings.use_ipv6, "IPv6").changed();

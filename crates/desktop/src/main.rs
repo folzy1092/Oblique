@@ -10,6 +10,7 @@ mod chats;
 mod errors;
 mod heights;
 mod model;
+mod plugins;
 mod profile;
 mod theme;
 mod updates;
@@ -29,7 +30,7 @@ struct Startup {
     _temp: Option<tempfile::TempDir>,
 }
 
-#[cfg(feature = "lab")]
+#[cfg(any(test, feature = "lab"))]
 fn lab_dir(temp: &tempfile::TempDir) -> std::io::Result<PathBuf> {
     // Canonicalize Unix temp aliases only. Windows canonicalize returns a
     // verbatim namespace, which is intentionally rejected by the vault.
