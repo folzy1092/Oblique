@@ -22,6 +22,20 @@ struct Startup {
     _temp: Option<tempfile::TempDir>,
 }
 
+#[cfg(feature = "lab")]
+fn lab_dir(temp: &tempfile::TempDir) -> std::io::Result<PathBuf> {
+    // Canonicalize Unix temp aliases only. Windows canonicalize returns a
+    // verbatim namespace, which is intentionally rejected by the vault.
+    #[cfg(unix)]
+    {
+        temp.path().canonicalize()
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(temp.path().to_path_buf())
+    }
+}
+
 impl Startup {
     fn prepare() -> Result<Self, &'static str> {
         #[cfg(windows)]
@@ -31,9 +45,7 @@ impl Startup {
         #[cfg(feature = "lab")]
         if args.len() == 1 && (args[0] == "--lab" || args[0] == "--lab-wizard") {
             let temp = tempfile::tempdir().map_err(|_| "Cannot isolate the test directory")?;
-            let root = temp
-                .path()
-                .canonicalize()
+            let root = lab_dir(&temp)
                 .map_err(|_| "Cannot open test directory")?
                 .join("lab");
             oblique_store::private_directory(&root).map_err(|_| "Cannot protect test directory")?;

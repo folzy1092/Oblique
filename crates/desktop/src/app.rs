@@ -22,6 +22,7 @@ enum Page {
     Login,
     Chats,
     Settings,
+    Player,
     Accounts,
     About,
 }
@@ -62,6 +63,7 @@ pub struct App {
     local: Option<Local>,
     model: Model,
     client: Option<Telegram>,
+    player: oblique_media::Player,
     job: Option<Receiver<JobResult>>,
     entry: Zeroizing<String>,
     repeat: Zeroizing<String>,
@@ -122,6 +124,7 @@ impl App {
             model,
             local: None,
             client: None,
+            player: Default::default(),
             job: None,
             entry: Default::default(),
             repeat: Default::default(),
@@ -276,6 +279,7 @@ impl App {
             return;
         }
         forget_inputs(ctx);
+        self.player = Default::default();
         let slot = match action {
             AfterSave::Lock => return self.lock_saved(ctx),
             AfterSave::Close => {
@@ -471,6 +475,10 @@ impl App {
                     }
                 };
                 if let tg::Event::Auth(auth) = &event {
+                    if self.model.auth == Auth::Authorized && *auth != Auth::Authorized {
+                        self.player = Default::default();
+                        forget_inputs(ctx);
+                    }
                     self.entry.zeroize();
                     self.page = if *auth == Auth::Authorized {
                         Page::Chats
@@ -712,6 +720,10 @@ impl App {
             if p.action(ui, "Аккаунты", false).clicked() {
                 self.go(Page::Accounts);
             }
+            if self.local.is_some() && p.action(ui, "Локальный плеер", false).clicked()
+            {
+                self.go(Page::Player);
+            }
             if p.action(ui, "Настройки", false).clicked() {
                 self.go(Page::Settings);
             }
@@ -875,10 +887,9 @@ impl App {
             }
         }
         if !self.startup.lab
-            && self.settings.slots.len() < 100
+            && let Some(slot) = self.settings.available()
             && p.action(ui, "Добавить аккаунт", false).clicked()
         {
-            let slot = self.settings.slots.len() as u64 + 1;
             self.settings.slots.push(slot);
             self.switch(ui.ctx(), slot);
         }
@@ -941,6 +952,16 @@ impl App {
             Page::Login => self.login(ui, p),
             Page::Settings => self.settings(ui, p),
             Page::About => self.about(ui, p),
+            Page::Player => {
+                if ui.button("Назад").clicked() {
+                    self.back();
+                }
+                if self.local.is_some() && !self.startup.lab {
+                    self.player.ui(ui);
+                } else {
+                    ui.label("Стенд не открывает файлы из личных папок.");
+                }
+            }
             Page::Chats => (),
         }
     }
@@ -1008,7 +1029,7 @@ impl eframe::App for App {
                     self.model.primary = None;
                     self.model.split_pick = false;
                 }
-                Page::Settings | Page::About | Page::Accounts => self.back(),
+                Page::Settings | Page::About | Page::Accounts | Page::Player => self.back(),
                 _ => (),
             }
         }
@@ -1052,9 +1073,19 @@ impl eframe::App for App {
                     });
                 });
         }
+        if self.local.is_some() && self.page != Page::Player && self.player.has_selection() {
+            egui::Panel::top("audio")
+                .frame(Frame::new().fill(p.low).inner_margin(6))
+                .show(ui, |ui| {
+                    if self.player.compact_ui(ui) {
+                        self.go(Page::Player);
+                    }
+                });
+        }
         if self.page == Page::Chats && self.model.auth == Auth::Authorized {
             let action = chats::render(ui, &mut self.model, &mut self.settings, p);
             match action {
+                Some(chats::Route::Player) => self.go(Page::Player),
                 Some(chats::Route::Accounts) => self.go(Page::Accounts),
                 Some(chats::Route::Settings) => self.go(Page::Settings),
                 Some(chats::Route::Save) => self.dirty(&ctx),
@@ -1064,7 +1095,11 @@ impl eframe::App for App {
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(p.surface))
                 .show(ui, |ui| {
-                    let w = ui.available_width().min(506.);
+                    let w = ui.available_width().min(if self.page == Page::Player {
+                        720.
+                    } else {
+                        506.
+                    });
                     let target = match self.page {
                         Page::Welcome => 424.,
                         Page::Unlock | Page::Login => 385.,
@@ -1107,6 +1142,7 @@ impl eframe::App for App {
         }
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.player = Default::default();
         if let Some(c) = self.client.take() {
             let _ = c.shutdown();
         }
@@ -1225,7 +1261,7 @@ mod tests {
     #[test]
     fn slot_switch_waits_for_storage_and_keeps_failed_drafts() {
         let dir = tempfile::tempdir().unwrap();
-        let mut lab = Lab::new(dir.path().canonicalize().unwrap().join("lab"), false);
+        let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("lab"), false);
         let mut settings = Settings::default();
         settings.slots.push(2);
         let (local, settings) = Local::unlock(
@@ -1277,7 +1313,7 @@ mod tests {
     #[test]
     fn seven_slot_ui_preview_cancel_commit_restart_and_rollback() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap().join("lab");
+        let root = crate::lab_dir(&tmp).unwrap().join("lab");
         let mut lab = Lab::new(root.clone(), false);
         lab.click("Перенести из MawGram");
         lab.click("Тестовый профиль • 7 аккаунтов");
@@ -1311,7 +1347,7 @@ mod tests {
     #[test]
     fn native_components_virtualize_a_large_timeline_and_preserve_split_drafts() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut lab = Lab::new(tmp.path().canonicalize().unwrap().join("fixture"), true);
+        let mut lab = Lab::new(crate::lab_dir(&tmp).unwrap().join("fixture"), true);
         let peer = tg::PeerId(1);
         lab.app.model.drafts.insert(1, "independent".into());
         lab.app.model.split_pick = true;

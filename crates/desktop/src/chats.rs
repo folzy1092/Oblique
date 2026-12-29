@@ -8,12 +8,14 @@ use eframe::egui::{
 use oblique_telegram::{Command, PeerId};
 
 pub enum Route {
+    Player,
     Settings,
     Accounts,
     Save,
 }
 #[derive(Clone, Copy)]
 enum Glyph {
+    Player,
     Chats,
     Archive,
     Person,
@@ -85,6 +87,13 @@ fn icon(ui: &mut Ui, glyph: Glyph, title: &str, selected: bool, p: Palette) -> e
         )
     };
     match glyph {
+        Glyph::Player => {
+            line(-4., -6., 8., -9.);
+            line(-4., -6., -4., 7.);
+            line(8., -9., 8., 4.);
+            paint.circle_filled(c + vec2(-7., 7.), 3.5, color);
+            paint.circle_filled(c + vec2(5., 4.), 3.5, color);
+        }
         Glyph::Chats => {
             rect(20., 15.);
             line(-5., 7., -7., 11.);
@@ -200,6 +209,9 @@ fn rail(ui: &mut Ui, m: &mut Model, p: Palette, slot: u64) -> Option<Route> {
                 m.primary = None;
                 m.secondary = None;
             }
+        }
+        if icon(ui, Glyph::Player, "Локальный плеер", false, p).clicked() {
+            route = Some(Route::Player);
         }
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(8.);

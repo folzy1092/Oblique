@@ -114,6 +114,9 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub fn available(&self) -> Option<u64> {
+        (1..=100).find(|slot| !self.slots.contains(slot))
+    }
     fn valid(&self) -> bool {
         self.slots.len() <= 100
             && self.slots.contains(&self.active)
@@ -256,6 +259,22 @@ mod tests {
     use super::*;
     #[test]
     fn invalid_rosters_rejected() {
+        assert_eq!(
+            Settings {
+                slots: vec![1, 3],
+                ..Default::default()
+            }
+            .available(),
+            Some(2)
+        );
+        assert_eq!(
+            Settings {
+                slots: (1..=100).collect(),
+                ..Default::default()
+            }
+            .available(),
+            None
+        );
         for slots in [vec![0, 1], vec![1, 1], vec![1, 101], vec![2, 3], vec![]] {
             assert!(
                 !Settings {
@@ -276,6 +295,9 @@ mod tests {
     #[test]
     fn lease_rejects_another_slot_and_drafts_survive_a_switch() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let root = dir.path().canonicalize().unwrap().join("profile");
+        #[cfg(not(unix))]
         let root = dir.path().join("profile");
         let open = |create| {
             Local::unlock(
