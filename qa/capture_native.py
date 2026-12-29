@@ -101,6 +101,36 @@ def verify(folder, summary, args, binary_hash, target):
     require(names == {p.name for p in folder.iterdir()}, "Unexpected evidence files")
 
 
+def private_windows_sandbox(sandbox):
+    """Set inheritance only on this newly created, empty test directory.
+
+    Python 3.13's Windows 0700 includes OWNER RIGHTS rather than an explicit
+    user SID. Oblique requires the latter on all profile objects.
+    """
+    script = r"""
+    $ErrorActionPreference = "Stop"
+    $dir = Get-Item -LiteralPath $env:OBLIQUE_NEW_SANDBOX
+    if (!$dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        (Get-ChildItem -LiteralPath $dir.FullName -Force)) { throw "Invalid test directory" }
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner($user)
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $user, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"))
+    Set-Acl -LiteralPath $dir.FullName -AclObject $acl
+    $actual = Get-Acl -LiteralPath $dir.FullName
+    if (!$actual.AreAccessRulesProtected -or
+        !$actual.GetOwner([Security.Principal.SecurityIdentifier]).Equals($user)) {
+        throw "Test ACL not applied"
+    }
+    """
+    system = Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0"
+    subprocess.run([system / "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                    script], check=True, env=dict(os.environ, OBLIQUE_NEW_SANDBOX=sandbox),
+                   timeout=30, stdout=subprocess.DEVNULL)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -117,6 +147,8 @@ def main():
     index = {"target": target or "host-smoke", "binary_sha256": binary_hash, "runs": []}
     for args in cases(opt.layout, opt.matrix):
         with tempfile.TemporaryDirectory(dir=review) as sandbox:
+            if os.name == "nt":
+                private_windows_sandbox(sandbox)
             # Keep OS and isolated display plumbing. Avoid forwarding CI tokens and session data.
             inherited = ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG", "LC_ALL",
                          "DISPLAY", "XAUTHORITY", "LIBGL_ALWAYS_SOFTWARE", "LP_NUM_THREADS")
