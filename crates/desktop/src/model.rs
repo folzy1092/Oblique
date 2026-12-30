@@ -16,6 +16,7 @@ mod reaction_counts;
 mod retention;
 #[cfg(test)]
 mod scaling;
+mod shared_history;
 #[cfg(test)]
 mod type_ahead;
 
@@ -281,6 +282,7 @@ pub struct Model {
     pub change: Option<crate::actions::Change>,
     pub details: Option<(PeerId, eframe::egui::Id)>,
     pub save_document: Option<crate::attachment::Save>,
+    shared_history: Option<shared_history::SharedHistory>,
     pub forward: Option<crate::chats::forward::Forward>,
     pub shot: Option<crate::chats::shot::Shot>,
     pub auth: Auth,
@@ -328,6 +330,7 @@ impl Model {
             change: None,
             details: None,
             save_document: None,
+            shared_history: None,
             forward: None,
             shot: None,
             auth: Auth::Offline,
@@ -569,6 +572,7 @@ impl Model {
         if !self.indices.contains_key(&peer) {
             return;
         }
+        self.shared_history_cancel();
         self.resume.cancel();
         if self.split_pick && self.primary.is_some() && self.primary != Some(peer) {
             self.secondary = Some(peer);
@@ -604,6 +608,7 @@ impl Model {
         crate::chats::forward::cancel(self);
         self.shot = None;
         self.save_document = None;
+        self.shared_history_cancel();
         self.error = true;
         // Worker loss can arrive as Offline followed by a generic failure.
         // Keep the advice visible until the user dismisses the notice.
@@ -940,6 +945,20 @@ impl Model {
         if self.scope != scope {
             return;
         }
+        // Invalidate before applying any related live row/rights change,
+        // including deletion of a row outside the currently loaded window.
+        match &event {
+            Event::Auth(auth) if *auth != Auth::Authorized => self.shared_history_cancel(),
+            Event::Qr(_) => self.shared_history_cancel(),
+            Event::Message(row) => self.shared_history_cancel_peer(Some(row.peer)),
+            Event::Deleted { peer, .. } => self.shared_history_cancel_peer(*peer),
+            Event::Groups(changes) => {
+                for (peer, _) in changes {
+                    self.shared_history_cancel_peer(Some(*peer));
+                }
+            }
+            _ => (),
+        }
         match event {
             Event::Auth(auth) => {
                 if auth != Auth::Authorized {
@@ -1230,6 +1249,8 @@ impl Model {
             Event::ShotChecked { request, result } => {
                 crate::chats::shot::checked(self, request, result)
             }
+            Event::SharedHistory { id, result } => self.shared_history_page(id, result),
+            Event::SharedHistoryContext { id, result } => self.shared_history_context(id, result),
             Event::Downloaded {
                 document,
                 ticket,

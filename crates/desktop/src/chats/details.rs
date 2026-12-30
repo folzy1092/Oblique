@@ -1,5 +1,5 @@
 //! One read-only details view, docked when space allows and modal in a
-//! narrow window or split chat. It never queues a Telegram command.
+//! narrow window or split chat. Shared server history is explicit and read-only.
 mod shared;
 pub(crate) use shared::dismiss as forget_filter;
 
@@ -144,7 +144,18 @@ fn permissions(ui: &mut Ui, p: Palette, info: &GroupDetails) {
 }
 
 fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) -> bool {
-    let Some(d) = m.dialog(peer) else { return true };
+    let Some(d) = m.dialog(peer) else {
+        m.shared_history_cancel();
+        return true;
+    };
+    let (d_peer, d_title, d_group, d_unread, archived, pinned) = (
+        d.peer,
+        d.title.clone(),
+        d.group.clone(),
+        d.unread,
+        d.archived,
+        d.pinned,
+    );
     let close = ui
         .allocate_ui_with_layout(
             vec2(ui.available_width(), 42.),
@@ -152,7 +163,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
             |ui| icon(ui, Glyph::Close, "Закрыть сведения", false, p).clicked(),
         )
         .inner;
-    let group = d.group.as_deref();
+    let group = d_group.as_deref();
     let mut jump = None;
     ScrollArea::vertical()
         .id_salt(("details", m.scope, peer))
@@ -160,9 +171,9 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
         .show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(98.), Sense::hover());
-                avatar(ui, r.center(), 46., d.peer, &d.title, p);
+                avatar(ui, r.center(), 46., d_peer, &d_title, p);
                 ui.add_space(8.);
-                ui.label(RichText::new(&d.title).size(18.).strong());
+                ui.label(RichText::new(&d_title).size(18.).strong());
                 if let Some(group) = group {
                     match group {
                         GroupInfo::Active(info) => {
@@ -188,12 +199,12 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                         }
                     }
                 }
-                if d.archived || d.pinned || group.is_none() {
+                if archived || pinned || group.is_none() {
                     ui.colored_label(
                         p.muted,
-                        if d.archived {
+                        if archived {
                             "В архиве"
-                        } else if d.pinned {
+                        } else if pinned {
                             "Закреплён"
                         } else {
                             "Чат"
@@ -210,13 +221,16 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
             });
             ui.add_space(16.);
             jump = shared::show(ui, m, p, peer);
+            if jump.is_none() {
+                jump = shared::server(ui, m, p, peer);
+            }
             if let Some(GroupInfo::Active(info)) = group {
                 permissions(ui, p, info);
             }
             if !matches!(group, Some(GroupInfo::Unavailable)) {
                 card(ui, p, |ui| {
                     ui.label("Непрочитанные");
-                    ui.strong(d.unread.to_string());
+                    ui.strong(d_unread.to_string());
                     ui.separator();
                     ui.label("Загружено сообщений");
                     ui.strong(
@@ -229,10 +243,12 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
             }
         });
     if let Some(id) = jump {
+        m.shared_history_cancel();
         shared::jump(ui.ctx(), m, peer, id);
         return modal;
     }
     if close {
+        m.shared_history_cancel();
         shared::dismiss(ui.ctx());
     }
     close
@@ -251,6 +267,7 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
         || m.guard.pending.is_some()
         || !(m.primary == Some(peer) || (split && m.secondary == Some(peer)))
     {
+        m.shared_history_cancel();
         shared::dismiss(ctx);
         return;
     }
@@ -269,6 +286,7 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
             content(ui, m, p, peer, true)
         });
     if result.inner || result.should_close() {
+        m.shared_history_cancel();
         shared::dismiss(ctx);
         ctx.memory_mut(|mem| mem.request_focus(opener));
         ctx.request_repaint();

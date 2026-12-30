@@ -227,6 +227,7 @@ impl App {
             self.model.qr = None;
         }
         if page != Page::Chats {
+            self.model.shared_history_cancel();
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
@@ -557,6 +558,7 @@ impl App {
         self.login_form = Default::default();
         self.model.qr = None;
         self.model.save_document = None;
+        self.model.shared_history_cancel();
         self.model.typing.clear();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
@@ -706,6 +708,32 @@ impl App {
                             result: Ok(()),
                         },
                     );
+                }
+                Command::SharedHistory {
+                    id,
+                    ref request,
+                    ref ticket,
+                } => {
+                    let result = if self.model.offline_fixture && ticket.strong_count() > 0 {
+                        Ok(tg::shared_history::RawPage::lab(request))
+                    } else {
+                        Err(tg::Failure::Unsupported)
+                    };
+                    self.model
+                        .ingest(scope, tg::Event::SharedHistory { id, result });
+                }
+                Command::SharedHistoryOpen {
+                    id,
+                    ref jump,
+                    ref ticket,
+                } => {
+                    let result = if self.model.offline_fixture && ticket.strong_count() > 0 {
+                        Ok(tg::shared_history::Context::lab(jump))
+                    } else {
+                        Err(tg::Failure::Unsupported)
+                    };
+                    self.model
+                        .ingest(scope, tg::Event::SharedHistoryContext { id, result });
                 }
                 Command::Download {
                     ref document,
@@ -1821,7 +1849,9 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.model.shared_history_begin_frame();
         if self.pending.is_some() || self.protection.is_some() || self.joining {
+            self.model.shared_history_cancel();
             // A panicking worker may not get to issue a repaint.
             ctx.request_repaint_after(Duration::from_millis(150));
             egui::CentralPanel::default().show(ui, |ui| {
@@ -1830,6 +1860,7 @@ impl eframe::App for App {
             return;
         }
         if let Some(action) = self.shield {
+            self.model.shared_history_cancel();
             self.shield_ui(ui, action);
             return;
         }
@@ -1975,6 +2006,7 @@ impl eframe::App for App {
         }
         // A retry in the banner can start a barrier during this frame.
         if self.pending == Some(AfterSave::ConfirmProfile) {
+            self.model.shared_history_cancel();
             ui.label("Сохранение…");
             ctx.request_repaint();
             return;
@@ -2055,6 +2087,7 @@ impl eframe::App for App {
                 });
         }
         crate::attachment::revoke_if_stale(&mut self.model);
+        self.model.shared_history_end_frame();
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);

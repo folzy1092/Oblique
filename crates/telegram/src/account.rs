@@ -535,7 +535,9 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Shot(..)
                     | crate::FailureScope::Read(..)
                     | crate::FailureScope::History(..)
-                    | crate::FailureScope::Search(..) => {
+                    | crate::FailureScope::Search(..)
+                    | crate::FailureScope::SharedHistory(..)
+                    | crate::FailureScope::SharedHistoryOpen(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }
                     _ => Ok(()),
@@ -753,6 +755,32 @@ impl<'a> Connected<'a> {
                 Event::ShotChecked {
                     request,
                     result: Ok(()),
+                }
+            }
+            Command::SharedHistory {
+                id,
+                ref request,
+                ref ticket,
+            } => {
+                let page =
+                    crate::shared_history_wire::fetch(&self.wire, self.account.id, request, ticket)
+                        .await?;
+                Event::SharedHistory {
+                    id,
+                    result: Ok(page),
+                }
+            }
+            Command::SharedHistoryOpen {
+                id,
+                ref jump,
+                ref ticket,
+            } => {
+                let context =
+                    crate::shared_history_wire::open(&self.wire, self.account.id, jump, ticket)
+                        .await?;
+                Event::SharedHistoryContext {
+                    id,
+                    result: Ok(context),
                 }
             }
             Command::Download {

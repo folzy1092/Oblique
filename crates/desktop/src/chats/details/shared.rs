@@ -342,6 +342,133 @@ pub(super) fn show(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> Option<M
     jump
 }
 
+/// Server history is a separate explicit surface. The local loaded-history
+/// card above remains unchanged. No fetching on render, no URL or file open.
+pub(super) fn server(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) -> Option<MessageId> {
+    use oblique_telegram::shared_history::{Kind as ServerKind, Status};
+    let allowed = peer.0 > 0
+        && may_copy(m, peer)
+        && m.dialog(peer).is_some_and(|d| d.group.is_none())
+        && m.change.is_none()
+        && m.guard.pending.is_none()
+        && !m.split_pick
+        && ui.input(active_window);
+    m.shared_history_visible(peer, allowed);
+    if !allowed {
+        return None;
+    }
+    let display = m.shared_history_display(peer);
+    card(ui, p, |ui| {
+        ui.strong("История на сервере");
+        ui.label(
+            RichText::new("Только доступные файлы и домены, по запросу")
+                .small()
+                .color(p.muted),
+        );
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            for (kind, title) in [(ServerKind::File, "Файлы"), (ServerKind::Link, "Ссылки")]
+            {
+                let selected = display.as_ref().is_some_and(|d| d.kind == kind);
+                if ui.selectable_label(selected, title).clicked() {
+                    changed = true;
+                    if selected {
+                        m.shared_history_cancel();
+                    } else {
+                        m.shared_history_start(peer, kind);
+                    }
+                }
+            }
+        });
+        if changed {
+            return;
+        }
+        let Some(display) = display else {
+            return;
+        };
+        ui.separator();
+        if let Some(target) = display.target {
+            ui.label(
+                RichText::new("Контекст сообщения · только имена и домены")
+                    .small()
+                    .color(p.muted),
+            );
+            for (id, label) in &display.rows {
+                let label =
+                    RichText::new(label).color(if *id == target { p.text } else { p.muted });
+                ui.label(if *id == target { label.strong() } else { label });
+            }
+            if ui.small_button("К результатам").clicked() {
+                m.shared_history_back(peer);
+            }
+            return;
+        }
+        if display.opening {
+            ui.spinner();
+            ui.label("Проверяем сообщение…");
+        }
+        match display.status {
+            Status::Loading => {
+                ui.spinner();
+                ui.label("Загружаем страницу…");
+            }
+            Status::Empty => {
+                ui.colored_label(p.muted, "Нет результатов на сервере");
+            }
+            Status::End => {
+                ui.colored_label(p.muted, "Достигнут конец истории");
+            }
+            Status::NoVisible { .. } => {
+                ui.colored_label(p.muted, "На этой странице нет доступных результатов");
+            }
+            Status::Failed(_) => {
+                ui.colored_label(p.muted, "Не удалось проверить страницу");
+            }
+            _ => {}
+        }
+        for (id, label) in display.rows {
+            // ID and the panel scope identify the widget, never the label.
+            ui.push_id(
+                (peer, display.revision, id, display.kind == ServerKind::File),
+                |ui| {
+                    if ui
+                        .add_enabled(
+                            !display.opening,
+                            Button::new(RichText::new(&label).color(p.text))
+                                .min_size(egui::vec2(ui.available_width(), 28.))
+                                .truncate()
+                                .fill(p.panel),
+                        )
+                        .on_hover_text("Проверить и открыть контекст сообщения")
+                        .clicked()
+                    {
+                        m.shared_history_open(peer, id);
+                    }
+                },
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            let more = matches!(
+                display.status,
+                Status::Results { more: true } | Status::NoVisible { more: true }
+            );
+            if !display.opening && more && ui.small_button("Ранее").clicked() {
+                m.shared_history_next(peer);
+            }
+            if !display.opening
+                && matches!(display.status, Status::Failed(_))
+                && ui.small_button("Повторить").clicked()
+            {
+                m.shared_history_next(peer);
+            }
+            if ui.small_button("Закрыть").clicked() {
+                m.shared_history_cancel();
+            }
+        });
+    });
+    m.shared_history_jump(peer)
+}
+
 pub(super) fn jump(ctx: &egui::Context, m: &mut Model, peer: PeerId, id: MessageId) {
     if !may_copy(m, peer) || id.0 <= 0 {
         return;

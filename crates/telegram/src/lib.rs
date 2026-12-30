@@ -20,6 +20,9 @@ mod outbox;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 mod session;
+pub mod shared_history;
+#[path = "shared_history/wire.rs"]
+mod shared_history_wire;
 mod shot;
 mod typing;
 mod unread_mark;
@@ -219,6 +222,17 @@ pub enum Command {
         request: u64,
         around: MessageId,
     },
+    /// Explicit shared history for the current ordinary direct dialog.
+    SharedHistory {
+        id: u64,
+        request: shared_history::Request,
+        ticket: std::sync::Weak<()>,
+    },
+    SharedHistoryOpen {
+        id: u64,
+        jump: shared_history::Jump,
+        ticket: std::sync::Weak<()>,
+    },
     /// The native view holds the only strong ticket until cancellation or completion.
     Download {
         document: Document,
@@ -356,6 +370,14 @@ pub enum Event {
         peer: PeerId,
         request: u64,
         error: Failure,
+    },
+    SharedHistory {
+        id: u64,
+        result: Result<shared_history::RawPage, Failure>,
+    },
+    SharedHistoryContext {
+        id: u64,
+        result: Result<shared_history::Context, Failure>,
     },
     Message(Message),
     /// Display only, scoped to a previously projected ordinary direct text.
@@ -680,6 +702,16 @@ impl Telegram {
             return Err(Failure::Stale);
         }
         command.validate()?;
+        let shared_key = match &command {
+            Command::SharedHistory { request, .. } => Some(request.key()),
+            Command::SharedHistoryOpen { jump, .. } => Some(jump.key()),
+            _ => None,
+        };
+        if shared_key
+            .is_some_and(|key| key.slot != scope.account.0 || key.generation != scope.generation)
+        {
+            return Err(Failure::Stale);
+        }
         if self.commands.is_closed() {
             return Err(Failure::Stopped);
         }
@@ -781,6 +813,8 @@ pub enum FailureScope {
     Dialogs(bool),
     History(PeerId, u64),
     Search(PeerId, u64),
+    SharedHistory(u64),
+    SharedHistoryOpen(u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
 }
@@ -806,6 +840,14 @@ impl FailureScope {
                 peer,
                 request,
                 error,
+            },
+            Self::SharedHistory(id) => Event::SharedHistory {
+                id,
+                result: Err(error),
+            },
+            Self::SharedHistoryOpen(id) => Event::SharedHistoryContext {
+                id,
+                result: Err(error),
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
             Self::Send(peer, request) => Event::SendFailed {
@@ -833,6 +875,8 @@ impl Command {
             Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
                 FailureScope::Search(peer, request)
             }
+            Self::SharedHistory { id, .. } => FailureScope::SharedHistory(id),
+            Self::SharedHistoryOpen { id, .. } => FailureScope::SharedHistoryOpen(id),
             Self::Send { peer, request, .. } => FailureScope::Send(peer, request),
             Self::Read {
                 peer,
@@ -855,6 +899,8 @@ impl Command {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
             }
             Self::SearchContext { around, .. } => around.0 > 0,
+            Self::SharedHistory { id, request, .. } => *id > 0 && request.offset() >= 0,
+            Self::SharedHistoryOpen { id, jump, .. } => *id > 0 && jump.id() > 0,
             Self::Forward {
                 request,
                 source,
