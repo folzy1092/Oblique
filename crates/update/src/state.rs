@@ -3,8 +3,12 @@
 //! An uncommitted payload is never usable. Unexpected files block updates.
 //!
 //! The next receipt is saved as TEMP before the payload copy begins, and its
-//! rename to RECEIPT commits both. So a payload next to TEMP was interrupted
-//! and is safe to remove. A payload without TEMP must match RECEIPT.
+//! rename to RECEIPT commits both. The length of LOCK records the phase, so
+//! that neither a file name nor its content decides who left a payload:
+//!
+//! - RECEIPT_SEEN: a missing RECEIPT is an error, not a first use.
+//! - COPYING: a copy began after the committed payload was gone. A payload
+//!   next to TEMP is its unfinished result and may be replaced.
 
 use std::{
     fs::{File, TryLockError},
@@ -23,6 +27,8 @@ const LOCK: &str = "oblique-update-v1.lock";
 const RECEIPT: &str = "oblique-update-v1.receipt";
 const TEMP: &str = "oblique-update-v1.incomplete";
 pub(super) const PAYLOAD: &str = "oblique-update-v1.pending";
+const RECEIPT_SEEN: u64 = 1;
+const COPYING: u64 = 2;
 
 pub(super) enum Access {
     Preview,
@@ -55,14 +61,17 @@ impl Snapshot {
         Ok(Some(release.version.clone()))
     }
 
-    /// From here on a missing receipt blocks updates. The receipt's own name
-    /// must reach the disk first. A crash can leave the marker behind it.
+    /// The receipt is published. A crash can leave the phase behind it.
     pub(super) fn mark_committed(&self, dir: &Dir) -> Result<(), Error> {
+        self.enter(dir, RECEIPT_SEEN)
+    }
+
+    /// Every rename and removal so far must reach the disk before the phase
+    /// that relies on it, and the phase before any later file.
+    fn enter(&self, dir: &Dir, phase: u64) -> Result<(), Error> {
         files::sync_dir(dir)?;
         let lock = self.lock.as_ref().ok_or(Error::State)?;
-        if lock.metadata()?.len() != 1 {
-            lock.set_len(1)?;
-        }
+        lock.set_len(phase)?;
         lock.sync_all()?;
         Ok(())
     }
@@ -102,7 +111,10 @@ impl Verifier {
             TryLockError::WouldBlock => Error::Busy,
             TryLockError::Error(_) => Error::File,
         })?;
-        let marker = lock.metadata()?.len();
+        let phase = lock.metadata()?.len();
+        if phase > RECEIPT_SEEN | COPYING {
+            return Err(Error::State);
+        }
         let mut state = Snapshot {
             lock: Some(lock),
             last: None,
@@ -124,25 +136,23 @@ impl Verifier {
             }
         }
         if let Some(bytes) = unfinished {
-            // Before the first commit there is nothing to lose, even if this
-            // build no longer trusts the key that signed the unfinished copy.
-            // After it, the copy starts only once a complete newer receipt is
-            // on disk and the committed payload is gone. Anything else was not
-            // left by an interrupted operation.
+            if phase & COPYING == 0 {
+                return Err(Error::State);
+            }
+            // The payload starts only once a complete newer receipt is on
+            // disk. Before the first commit there is no floor to compare, and
+            // this build may no longer trust the key of the unfinished copy.
             if state.pending
                 && let Some(last) = &state.last
+                && !follows(&self.receipt(&bytes)?, last)?
             {
-                let next = self.receipt(&bytes)?;
-                // Two releases with the same bytes are the same payload.
-                if !follows(&next, last)? || (next.sha256 != last.sha256 && committed(dir, last)?) {
-                    return Err(Error::State);
-                }
+                return Err(Error::State);
             }
             state.interrupted = Some(Interrupted {
                 payload: std::mem::take(&mut state.pending),
             });
         }
-        if marker > 1 || (state.last.is_none() && (marker != 0 || state.pending)) {
+        if state.last.is_none() && (phase & RECEIPT_SEEN != 0 || state.pending) {
             return Err(Error::State);
         }
         Ok(state)
@@ -180,20 +190,6 @@ fn follows(next: &Release, last: &Release) -> Result<bool, Error> {
     Ok(candidate > floor && next.sequence > last.sequence && next.issued_at >= last.issued_at)
 }
 
-/// Whether the payload is the complete one that `last` describes.
-fn committed(dir: &Dir, last: &Release) -> Result<bool, Error> {
-    // A file left by a failed creation may not even pass the access check.
-    if dir.symlink_metadata(PAYLOAD)?.len() != last.bytes {
-        return Ok(false);
-    }
-    let mut file = files::private_file(dir, PAYLOAD)?;
-    match check_bytes(&mut file, last, std::io::sink()) {
-        Ok(()) => Ok(true),
-        Err(Error::Integrity) => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
 fn read_receipt(dir: &Dir, name: &str) -> Result<Vec<u8>, Error> {
     files::read_small(files::private_file(dir, name)?, SIGNATURE_LEN + MAX_JSON)
         .map_err(|_| Error::State)
@@ -202,6 +198,7 @@ fn read_receipt(dir: &Dir, name: &str) -> Result<Vec<u8>, Error> {
 /// Remove TEMP last, so a second interruption leaves the same known state.
 fn remove_uncommitted(dir: &Dir, payload: bool, step: &mut impl FnMut(Step)) -> Result<(), Error> {
     if payload {
+        files::check_leftover(dir, PAYLOAD)?;
         dir.remove_file(PAYLOAD)?;
         files::sync_dir(dir)?;
         step(Step::PayloadRemoved);
@@ -233,13 +230,12 @@ impl VerifiedUpdate {
         let state = self.verifier.snapshot(dir, Access::Commit)?;
         self.verifier.check_newer(&self.release, &state)?;
 
-        // A discarded payload may still be on disk after a crash. It must be
-        // gone before TEMP appears, or it would look committed next to it.
-        if state.last.is_some() {
-            state.mark_committed(dir)?;
+        let seen = if state.last.is_some() {
+            RECEIPT_SEEN
         } else {
-            files::sync_dir(dir)?;
-        }
+            0
+        };
+        state.enter(dir, seen | COPYING)?;
         // Only remove files of an unfinished transaction, this one or the one
         // recognized above. No input name or JSON field participates in any
         // write, rename or remove operation.

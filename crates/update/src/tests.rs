@@ -451,6 +451,11 @@ impl Fixture {
         names
     }
 
+    fn phase(&self) -> u64 {
+        let lock = self.dir.join("oblique-update-v1.lock");
+        fs::metadata(lock).unwrap().len()
+    }
+
     fn write_private(&self, name: &str, bytes: &[u8]) {
         let path = self.dir.join(name);
         fs::write(&path, bytes).unwrap();
@@ -549,22 +554,17 @@ fn failed_cleanup_keeps_the_receipt_next_to_a_payload_it_did_not_create() {
 fn a_crash_right_after_publication_cannot_leave_a_lost_receipt_unnoticed() {
     let f = Fixture::new(Platform::WINDOWS);
     f.interrupt(state::Step::Published);
-    let marker = || {
-        fs::metadata(f.dir.join("oblique-update-v1.lock"))
-            .unwrap()
-            .len()
-    };
-    assert_eq!(marker(), 0);
+    // The copy was the first one, and the phase still says so.
+    assert_eq!(f.phase(), 2);
     f.verifier.discard_staged(&f.dir, "0.1.0-alpha.2").unwrap();
-    assert_eq!(marker(), 1);
+    assert_eq!(f.phase(), 1);
     fs::remove_file(f.dir.join(RECEIPT)).unwrap();
     assert_eq!(f.verify().err(), Some(Error::State));
 
     // An ordinary stage sets it at once.
     let f = Fixture::new(Platform::WINDOWS);
     f.verify().unwrap().stage().unwrap();
-    let lock = f.dir.join("oblique-update-v1.lock");
-    assert_eq!(fs::metadata(lock).unwrap().len(), 1);
+    assert_eq!(f.phase(), 1);
 }
 
 #[cfg(unix)]
@@ -575,17 +575,35 @@ fn an_unreadable_leftover_does_not_block_a_later_release() {
     f.verify().unwrap().stage().unwrap();
     f.verifier.discard_staged(&f.dir, "0.1.0-alpha.2").unwrap();
     f.prepare("0.1.0-alpha.3", 3);
-    f.json["sha256"] = json!("b".repeat(64));
-    f.sign(&f.json);
-    let signed = [fs::read(&f.sig).unwrap(), fs::read(&f.raw).unwrap()].concat();
-    f.write_private(TEMP, &signed);
-    f.write_private(state::PAYLOAD, b"");
     let path = f.dir.join(state::PAYLOAD);
-    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
-    f.json["sha256"] = json!(hex::encode(digest::digest(&digest::SHA256, &f.data)));
-    f.sign(&f.json);
+    let leave = |bytes: &[u8]| {
+        f.write_private(state::PAYLOAD, bytes);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    };
+    // Only an empty file can come from a failed creation. Keep any other file,
+    // link or directory that this operation cannot have left.
+    f.interrupt(state::Step::ReceiptSaved);
+    leave(b"someone else's file");
+    let kept = f.names();
+    assert_eq!(f.verify().unwrap().stage(), Err(Error::UnsafePath));
+    assert_eq!(fs::read(&path).unwrap(), b"someone else's file");
+    let other = f.dir.parent().unwrap().join("other");
+    fs::rename(&path, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    assert_eq!(f.verify().unwrap().stage(), Err(Error::UnsafePath));
+    assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+    fs::remove_file(&path).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&other, &path).unwrap();
+    assert_eq!(f.verify().unwrap().stage(), Err(Error::UnsafePath));
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(f.verify().unwrap().stage(), Err(Error::UnsafePath));
+    assert_eq!(f.names(), kept);
+    fs::remove_dir(&path).unwrap();
+    leave(b"");
     f.verify().unwrap().stage().unwrap();
-    assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+    assert_eq!(fs::read(&path).unwrap(), f.data);
 }
 
 #[test]
@@ -640,7 +658,10 @@ fn a_committed_payload_is_never_mistaken_for_an_interrupted_one() {
     let mut f = Fixture::new(Platform::WINDOWS);
     f.verify().unwrap().stage().unwrap();
     let receipt = fs::read(f.dir.join(RECEIPT)).unwrap();
-    // Not even a trusted receipt of a later release makes the payload partial.
+    // Not even a trusted receipt of a later release makes the payload partial,
+    // whether that release has other bytes or exactly the same ones.
+    f.prepare("0.1.0-alpha.3", 3);
+    let same = [fs::read(&f.sig).unwrap(), fs::read(&f.raw).unwrap()].concat();
     let committed = std::mem::replace(&mut f.data, vec![7; 1000]);
     f.json["bytes"] = json!(f.data.len());
     f.json["sha256"] = json!(hex::encode(digest::digest(&digest::SHA256, &f.data)));
@@ -655,6 +676,7 @@ fn a_committed_payload_is_never_mistaken_for_an_interrupted_one() {
         &receipt[..100],
         b"",
         &[1; 300],
+        &same,
         &newer,
         &older,
     ] {
@@ -669,12 +691,45 @@ fn a_committed_payload_is_never_mistaken_for_an_interrupted_one() {
     }
     fs::remove_file(f.dir.join(TEMP)).unwrap();
     assert!(f.verifier.staged_version(&f.dir).unwrap().is_some());
+    assert_eq!(f.phase(), 1);
+    // The same holds for a first copy that never entered its phase.
+    f.verifier.discard_staged(&f.dir, "0.1.0-alpha.2").unwrap();
+    fs::remove_file(f.dir.join(RECEIPT)).unwrap();
+    for phase in [&b""[..], b"1", b"4444", b"666666"] {
+        f.write_private("oblique-update-v1.lock", phase);
+        f.write_private(TEMP, &newer);
+        f.write_private(state::PAYLOAD, &committed);
+        assert_eq!(f.verify().err(), Some(Error::State));
+        assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), committed);
+    }
     // A payload with neither receipt has no known origin.
     let f = Fixture::new(Platform::WINDOWS);
     f.write_private("oblique-update-v1.lock", b"");
     f.write_private(state::PAYLOAD, &f.data);
     assert_eq!(f.verify().err(), Some(Error::State));
     assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+}
+
+#[test]
+fn a_later_copy_keeps_the_floor_and_accepts_only_its_own_receipt() {
+    let mut f = Fixture::new(Platform::WINDOWS);
+    f.verify().unwrap().stage().unwrap();
+    f.verifier.discard_staged(&f.dir, "0.1.0-alpha.2").unwrap();
+    let floor = fs::read(f.dir.join(RECEIPT)).unwrap();
+    f.prepare("0.1.0-alpha.3", 3);
+    f.interrupt(state::Step::PayloadSaved);
+    assert_eq!(f.phase(), 3);
+    // The copy cannot hide that an earlier receipt is missing.
+    fs::remove_file(f.dir.join(RECEIPT)).unwrap();
+    assert_eq!(f.verify().err(), Some(Error::State));
+    f.write_private(RECEIPT, &floor);
+    // It only ever begins with a newer receipt.
+    let own = fs::read(f.dir.join(TEMP)).unwrap();
+    f.write_private(TEMP, &floor);
+    assert_eq!(f.verify().err(), Some(Error::State));
+    f.write_private(TEMP, &own);
+    f.verify().unwrap().stage().unwrap();
+    assert_eq!(f.phase(), 1);
 }
 
 #[test]

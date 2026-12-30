@@ -22,7 +22,8 @@ preview. After explicit confirmation, `stage()` rechecks the open installer
 while copying, verifies the copy and clock, then publishes a signed receipt by
 rename under a file lock. The only staged payload has a fixed `.pending` name.
 The receipt is saved under the fixed `.incomplete` name before the copy
-begins, so an interrupted copy can always be told from a committed one.
+begins. The length of the lock file records that a copy is in progress, so an
+interrupted copy is told from a committed one without comparing their bytes.
 No code downloads, extracts, mounts, launches or installs anything.
 
 After restart, `staged_version(dir)` checks the receipt and pending bytes.
@@ -31,6 +32,8 @@ intact staged copy. Its receipt remains the minimum accepted version and
 sequence, even after expiry. A stale preview cannot replace a newer stage.
 After an interrupted write, a preview ignores the unfinished files and the
 next confirmed `stage()` replaces them. Until then they keep their disk space.
+A file with unexpected access rights under the payload name is replaced only
+if it is empty, as a failed creation leaves it.
 Before the first commit this also works if the build no longer trusts the key
 that signed the unfinished copy. After it, the committed receipt must stay
 trusted by the installed build, so rotate keys with an overlap.
