@@ -15,9 +15,11 @@ use std::{
 };
 use symphonia::{
     core::{
-        codecs::audio::AudioDecoder,
+        codecs::audio::{AudioDecoder, AudioDecoderOptions},
+        errors::Error,
         formats::{FormatReader, SeekMode, SeekTo, TrackType},
         io::MediaSourceStream,
+        packet::Packet,
         units::{TimeBase, Timestamp},
     },
     default::{
@@ -28,6 +30,83 @@ use symphonia::{
 
 const MAX_SECONDS: u64 = 12 * 60 * 60;
 const PACKET_FRAMES: usize = 65536;
+// MPEG Layer III has at most 1152 PCM frames per MPEG frame. LAME encodes
+// its delay and padding in 12-bit fields. Symphonia adjusts for decoder delay.
+const MP3_MAX_PADDING: usize = 4095;
+const MP3_PREROLL: i64 = 32 * 1152;
+const MP3_CONSECUTIVE_ERRORS: u8 = 3;
+const MP3_TOTAL_ERRORS: u8 = 32;
+
+struct Mp3Playback {
+    declared_frames: Option<u64>,
+    padding: usize,
+    tail: Vec<f32>,
+    pending: Option<Packet>,
+    end: i64,
+    decoded: bool,
+    consecutive_errors: u8,
+    errors: u8,
+    ended: bool,
+}
+
+// Validate the real Layer III frame geometry rather than trusting packet.dur
+// (trimmed by the demuxer) or a file-controlled duration estimate. A change
+// of signal specification must fail rather than be concealed as corruption.
+fn mp3_frames(packet: &Packet, rate: u32, channels: usize) -> Result<usize, Failure> {
+    let h = packet.data.get(..4).ok_or(Failure::Format)?;
+    let version = (h[1] >> 3) & 3;
+    let sample_index = ((h[2] >> 2) & 3) as usize;
+    let bitrate_index = (h[2] >> 4) as usize;
+    if h[0] != 0xff
+        || h[1] & 0xe6 != 0xe2
+        || version == 1
+        || sample_index == 3
+        || !(1..15).contains(&bitrate_index)
+        || (if h[3] >> 6 == 3 { 1 } else { 2 }) != channels
+    {
+        return Err(Failure::Format);
+    }
+    let divisor = match version {
+        3 => 1,
+        2 => 2,
+        0 => 4,
+        _ => unreachable!(),
+    };
+    let expected_rate = [44100, 48000, 32000][sample_index] / divisor;
+    let bitrate = if version == 3 {
+        [
+            0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+        ][bitrate_index]
+    } else {
+        [
+            0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+        ][bitrate_index]
+    };
+    let scale = if version == 3 { 144000 } else { 72000 };
+    if expected_rate != rate
+        || packet.data.len() != (scale * bitrate / rate + u32::from((h[2] >> 1) & 1)) as usize
+    {
+        return Err(Failure::Format);
+    }
+    Ok(if version == 3 { 1152 } else { 576 })
+}
+
+// These are bitstream errors from the pinned MP3 decoder. Other decoder
+// errors (including format changes, I/O, limits and resets) remain fatal.
+fn recoverable_mp3(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::DecodeError(
+            "mpa: granule big_values > 288"
+                | "mpa: invalid block_type"
+                | "mpa: invalid main_data length, will exceed resevoir buffer"
+                | "mpa: invalid main_data offset"
+                | "mpa: part2_3_length is not valid"
+                | "mpa: huffman decode overrun"
+                | "mpa: stereo channel pair block_type mismatch"
+        )
+    )
+}
 
 pub(crate) struct Decoder {
     format: Box<dyn FormatReader>,
@@ -41,6 +120,9 @@ pub(crate) struct Decoder {
     target_frame: u64,
     frame_count: u64,
     exact_frames: Option<u64>,
+    mp3: Option<Mp3Playback>,
+    ticket: u64,
+    active: Arc<AtomicU64>,
 }
 
 impl Decoder {
@@ -68,7 +150,7 @@ impl Decoder {
             "flac" if &header[..4] == b"fLaC" => 0,
             _ => return Err(Failure::Format),
         };
-        let source = Source::new(file, size, base, ticket, active)?;
+        let source = Source::new(file, size, base, ticket, active.clone())?;
         let streaming = source.streaming.clone();
         let mss = MediaSourceStream::new(Box::new(source), Default::default());
         let mut format: Box<dyn FormatReader> = match kind.as_str() {
@@ -110,12 +192,57 @@ impl Decoder {
         }
         let duration_ms = total.map(|n| (n * 1000).div_ceil(u64::from(rate)));
         let target_frame = start_ms * u64::from(rate) / 1000;
-        if total.is_some_and(|n| target_frame >= n) {
+        if kind != "mp3" && total.is_some_and(|n| target_frame >= n) {
             return Err(Failure::Seek);
         }
-        let mut decoder = get_codecs().make_audio_decoder(params, &Default::default())?;
+        let is_mp3 = kind == "mp3";
+        let mut mp3 = if is_mp3 {
+            let padding = track.padding.unwrap_or(0) as usize;
+            if padding > MP3_MAX_PADDING {
+                return Err(Failure::Format);
+            }
+            Some(Mp3Playback {
+                declared_frames: total,
+                padding,
+                tail: Vec::new(),
+                pending: None,
+                end: 0,
+                decoded: false,
+                consecutive_errors: 0,
+                errors: 0,
+                ended: false,
+            })
+        } else {
+            None
+        };
+        // MpaReader always computes packet.trim_end against track.num_frames,
+        // including an estimate or a stale Xing/Info/VBRI count. Decode raw
+        // MP3 PCM, then trim encoder delay and physically verified padding.
+        let opts = AudioDecoderOptions::default().gapless(!is_mp3);
+        let mut decoder = get_codecs().make_audio_decoder(params, &opts)?;
         streaming.store(true, Ordering::Release);
-        if target_frame != 0 {
+        if target_frame != 0
+            && let Some(mp3) = &mut mp3
+        {
+            // Scan packet headers to a small pre-roll near the requested
+            // position. The demuxer's accurate seek rejects positions past
+            // its estimate and may count intervening Info packets differently.
+            // Source limits reads and checks cancellation throughout the scan.
+            loop {
+                if active.load(Ordering::Acquire) != ticket {
+                    return Err(Failure::Cancelled);
+                }
+                let packet = format.next_packet()?.ok_or(Failure::Seek)?;
+                if packet.track_id != track_id || packet.data.len() > 1024 * 1024 {
+                    return Err(Failure::Format);
+                }
+                mp3_frames(&packet, rate, channels)?;
+                if packet.pts.get() >= target_frame as i64 - MP3_PREROLL {
+                    mp3.pending = Some(packet);
+                    break;
+                }
+            }
+        } else if target_frame != 0 {
             let seek = SeekTo::Timestamp {
                 track_id,
                 ts: Timestamp::new(target_frame as i64),
@@ -136,12 +263,18 @@ impl Decoder {
             track_id,
             target_frame,
             frame_count: target_frame,
-            exact_frames: if kind == "mp3" { None } else { total },
+            exact_frames: if is_mp3 { None } else { total },
+            mp3,
+            ticket,
+            active,
         })
     }
 
     /// The interleaved buffer is reused across calls, never the entire track.
     pub fn next(&mut self) -> Result<Option<&[f32]>, Failure> {
+        if self.mp3.is_some() {
+            return self.next_mp3();
+        }
         for _ in 0..128 {
             let Some(packet) = self.format.next_packet()? else {
                 if self.frame_count == self.target_frame
@@ -187,6 +320,136 @@ impl Decoder {
                 *s = s.clamp(-1.0, 1.0);
             }
             return Ok(Some(result));
+        }
+        Err(Failure::Format)
+    }
+
+    fn next_mp3(&mut self) -> Result<Option<&[f32]>, Failure> {
+        let mp3 = self.mp3.as_mut().expect("MP3 decoder state");
+        for _ in 0..128 {
+            if self.active.load(Ordering::Acquire) != self.ticket {
+                return Err(Failure::Cancelled);
+            }
+            if mp3.ended {
+                return Ok(None);
+            }
+            let packet = match mp3.pending.take() {
+                Some(packet) => Some(packet),
+                None => self.format.next_packet()?,
+            };
+            let Some(packet) = packet else {
+                // The declared end may be reliable for a real LAME file but
+                // not for concatenated MP3 or guessed duration. Trim padding
+                // only when the actual last raw timestamp confirms it.
+                let matching_end = mp3.declared_frames.is_some_and(|n| {
+                    n.checked_add(mp3.padding as u64) == u64::try_from(mp3.end).ok()
+                });
+                if matching_end {
+                    mp3.tail
+                        .truncate(mp3.tail.len().saturating_sub(mp3.padding * self.channels));
+                }
+                if !mp3.decoded {
+                    return Err(Failure::Format);
+                }
+                if mp3.tail.is_empty() && self.frame_count == self.target_frame {
+                    return Err(if self.target_frame == 0 {
+                        Failure::Format
+                    } else {
+                        Failure::Seek
+                    });
+                }
+                self.frame_count += (mp3.tail.len() / self.channels) as u64;
+                if self.frame_count > MAX_SECONDS * u64::from(self.rate) {
+                    return Err(Failure::TooLarge);
+                }
+                mp3.ended = true;
+                self.data.clear();
+                std::mem::swap(&mut self.data, &mut mp3.tail);
+                return Ok((!self.data.is_empty()).then_some(self.data.as_slice()));
+            };
+            if packet.track_id != self.track_id
+                || packet.data.len() > 1024 * 1024
+                || packet.dur.get() > PACKET_FRAMES as u64
+            {
+                return Err(Failure::Format);
+            }
+            let frames = mp3_frames(&packet, self.rate, self.channels)?;
+            let end = packet
+                .pts
+                .get()
+                .checked_add(frames as i64)
+                .ok_or(Failure::TooLarge)?;
+            if end > (MAX_SECONDS * u64::from(self.rate)) as i64 + mp3.padding as i64 {
+                return Err(Failure::TooLarge);
+            }
+            mp3.end = end;
+            let samples = frames * self.channels;
+            match self.decoder.decode(&packet) {
+                Ok(audio) => {
+                    if audio.frames() != frames
+                        || audio.spec().channels().count() != self.channels
+                        || audio.spec().rate() != self.rate
+                    {
+                        return Err(Failure::Format);
+                    }
+                    self.data.resize(samples, 0.0);
+                    audio.copy_to_slice_interleaved(&mut self.data);
+                    mp3.decoded = true;
+                    mp3.consecutive_errors = 0;
+                }
+                Err(error)
+                    if mp3.decoded
+                        && recoverable_mp3(&error)
+                        && mp3.consecutive_errors < MP3_CONSECUTIVE_ERRORS
+                        && mp3.errors < MP3_TOTAL_ERRORS =>
+                {
+                    // A corrupt frame has a known PCM duration. Replace only
+                    // that bounded frame with silence; do not jump the clock.
+                    // Reset compressed reservoir/filter state after corruption.
+                    self.decoder.reset();
+                    mp3.consecutive_errors += 1;
+                    mp3.errors += 1;
+                    self.data.resize(samples, 0.0);
+                    self.data.fill(0.0);
+                }
+                Err(error) => return Err(error.into()),
+            }
+            let skip = (self.target_frame as i64)
+                .saturating_sub(packet.pts.get())
+                .max(0) as u64;
+            if skip >= frames as u64 {
+                continue;
+            }
+            let result = &mut self.data[skip as usize * self.channels..];
+            for s in &mut *result {
+                if !s.is_finite() {
+                    return Err(Failure::Format);
+                }
+                *s = s.clamp(-1.0, 1.0);
+            }
+            if mp3.padding == 0 {
+                self.frame_count += (result.len() / self.channels) as u64;
+                if self.frame_count > MAX_SECONDS * u64::from(self.rate) {
+                    return Err(Failure::TooLarge);
+                }
+                return Ok(Some(&self.data[skip as usize * self.channels..]));
+            }
+            // Keep at most the potential tail padding plus one bounded MPEG
+            // frame, never the entire track, and emit the rest immediately.
+            mp3.tail.extend_from_slice(result);
+            let emit = mp3.tail.len().saturating_sub(mp3.padding * self.channels);
+            if emit == 0 {
+                continue;
+            }
+            self.frame_count += (emit / self.channels) as u64;
+            if self.frame_count > MAX_SECONDS * u64::from(self.rate) {
+                return Err(Failure::TooLarge);
+            }
+            self.data.clear();
+            self.data.extend_from_slice(&mp3.tail[..emit]);
+            mp3.tail.copy_within(emit.., 0);
+            mp3.tail.truncate(mp3.tail.len() - emit);
+            return Ok(Some(&self.data));
         }
         Err(Failure::Format)
     }
@@ -243,3 +506,7 @@ fn check_wav(file: &mut File, header: &[u8; 12], size: u64) -> Result<(), Failur
 fn le32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
+
+#[cfg(test)]
+#[path = "decoder_review.rs"]
+mod review;
