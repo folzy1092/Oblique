@@ -11,6 +11,9 @@ pub(super) struct Reconnect {
     // A temporary composition can use the current choices, but it cannot
     // approve a change to the saved draft hidden underneath it.
     covered: HashSet<PeerId>,
+    // A rejection can restore the first draft's choices while the editor
+    // still displays unrelated, temporary text. That overlay needs consent.
+    restored_under_edit: HashSet<PeerId>,
 }
 
 #[derive(Clone, Copy)]
@@ -21,11 +24,20 @@ enum Review {
 
 impl Reconnect {
     pub(super) fn take_review(&mut self, peer: PeerId) -> bool {
+        self.restored_under_edit.remove(&peer);
         self.review.remove(&peer).is_some()
     }
 
     pub(super) fn require_reply(&mut self, peer: PeerId) {
         self.review.entry(peer).or_insert(Review::Reply);
+    }
+
+    pub(super) fn require_options(&mut self, peer: PeerId) {
+        self.review.insert(peer, Review::Options);
+    }
+
+    pub(super) fn review_temporary_edit(&mut self, peer: PeerId) {
+        self.restored_under_edit.insert(peer);
     }
 }
 
@@ -38,10 +50,13 @@ impl Model {
 
     pub(crate) fn replaced_covered_draft(&mut self, peer: PeerId) {
         self.reconnect.covered.remove(&peer);
+        self.reconnect.restored_under_edit.remove(&peer);
     }
 
     fn current_review(&self, peer: PeerId) -> Option<Review> {
-        if !self.guard.transient(peer) && self.reconnect.covered.contains(&peer) {
+        if self.guard.transient(peer) && self.reconnect.restored_under_edit.contains(&peer)
+            || !self.guard.transient(peer) && self.reconnect.covered.contains(&peer)
+        {
             Some(Review::Options)
         } else {
             self.reconnect.review.get(&peer).copied()
@@ -49,6 +64,9 @@ impl Model {
     }
 
     pub(crate) fn draft_review(&self, peer: PeerId) -> Option<(&'static str, &'static str)> {
+        if self.resume.view.second(peer).is_some() {
+            return None;
+        }
         match self.current_review(peer)? {
             Review::Reply if self.replies.contains_key(&peer) => None,
             Review::Reply => Some(("Ответ не выбран", "Продолжить без ответа")),
@@ -59,6 +77,7 @@ impl Model {
     // Review is a separate action. A user must still initiate a new send.
     pub(crate) fn accept_draft_review(&mut self, peer: PeerId) {
         if self.draft_review(peer).is_some() {
+            self.reconnect.restored_under_edit.remove(&peer);
             if self.guard.transient(peer) {
                 self.cover_choices(peer);
             } else {
@@ -75,6 +94,7 @@ impl Model {
         // Repeated offline notifications must not replace the first snapshot
         // with the empty login screen. Consumed drafts were settled first.
         if self.auth == Auth::Authorized {
+            self.reconnect.restored_under_edit.clear();
             for peer in self.reconnect.covered.drain() {
                 self.reconnect.review.insert(peer, Review::Options);
             }
@@ -246,6 +266,11 @@ mod tests {
         };
         m.set_send_options(A, next);
         reconnect(&mut m, false, true);
+        m.request_send(A);
+        assert!(m.commands.is_empty());
+        assert_eq!(m.draft_pair(A), Some(("С днём рождения!", "Следующее")));
+        m.keep_next_draft(A);
+        m.confirm_saved_pairs();
         m.request_send(A);
         assert!(
             matches!(m.commands.as_slice(), [Command::Send { options, reply_to:None, text,.. }] if *options==next && text=="Следующее")

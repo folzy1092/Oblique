@@ -634,8 +634,13 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         p.chat_name,
                     );
                     painter.set_clip_rect(preview_clip);
-                    let draft = m.drafts.get(&d.peer.0).filter(|d| !d.is_empty());
-                    let preview = if m.guard.transient(d.peer) {
+                    // The durable map can still hold the submitted revision.
+                    // Only the next composition belongs in the draft preview.
+                    let preparing = m.awaiting_submission(d.peer);
+                    let draft = m.saved_composer(d.peer).filter(|text| !text.is_empty());
+                    let preview = if preparing {
+                        Cow::Borrowed("Подготовка…")
+                    } else if m.guard.transient(d.peer) {
                         Cow::Borrowed("Черновик только в памяти")
                     } else {
                         preview_line(draft.unwrap_or(&d.preview), draft.is_some())

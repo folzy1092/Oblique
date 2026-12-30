@@ -532,6 +532,94 @@ fn empty_edits_in_the_submitted_field_preserve_the_draft_and_reply() {
 }
 
 #[test]
+fn narrow_pair_menu_shows_both_full_texts_and_never_sends_on_choice() {
+    let prefix = "одинаковое начало\n".repeat(75);
+    let first = format!("{prefix}первый");
+    let second = format!("{prefix}второй");
+    for action in [
+        "Отмена",
+        "Удалить второй и вернуть первый",
+        "Удалить первый и оставить второй",
+    ] {
+        let ctx = Context::default();
+        let mut m = model();
+        m.secondary = None;
+        m.update_composer(&ctx, A, first.clone());
+        m.request_send(A);
+        let failed = m
+            .commands
+            .pop()
+            .unwrap()
+            .failure_scope()
+            .failed(oblique_telegram::Failure::Busy);
+        m.update_composer(&ctx, A, second.clone());
+        m.ingest(m.scope, failed);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 480.));
+        let mut render = |events| {
+            let mut s = Settings::default();
+            ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let p = s.theme.palette(false);
+                    p.apply(ui);
+                    chats::render(ui, &mut m, &mut s, p, &mut Default::default());
+                },
+            )
+        };
+        for label in ["Выбрать черновик", action] {
+            for _ in 0..3 {
+                render(vec![]).drop_without_applying_deltas();
+            }
+            let out = render(vec![]);
+            let find = |value: &str| {
+                out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == value => {
+                        Some((t.visual_bounding_rect(), s.clip_rect))
+                    }
+                    _ => None,
+                })
+            };
+            if label == action {
+                for text in [&first, &second] {
+                    let (_, clip) = find(text).expect("entire draft in scroll area");
+                    assert!(screen.intersect(clip).is_positive());
+                }
+            }
+            let (bounds, clip) = find(label).unwrap_or_else(|| panic!("missing {label}"));
+            assert!(
+                screen.intersect(clip).contains_rect(bounds),
+                "{label}: {bounds:?}"
+            );
+            let pos = bounds.center();
+            out.drop_without_applying_deltas();
+            let button = |pressed| Input::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            render(vec![Input::PointerMoved(pos), button(true)]).drop_without_applying_deltas();
+            render(vec![button(false)]).drop_without_applying_deltas();
+        }
+        assert!(m.commands.is_empty());
+        assert_eq!(m.draft_pair(A).is_some(), action == "Отмена");
+        assert_eq!(
+            m.composer(A),
+            if action.contains("вернуть") {
+                &first
+            } else {
+                &second
+            }
+        );
+    }
+}
+
+#[test]
 fn cancelled_preedit_across_frames_keeps_the_submission_until_refusal() {
     let preedit = |text: &str| {
         Input::Ime(egui::ImeEvent::Preedit {

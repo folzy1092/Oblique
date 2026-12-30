@@ -143,7 +143,7 @@ impl Model {
             .volatile
             .get(&peer)
             .map(|s| s.as_str())
-            .or_else(|| self.drafts.get(&peer.0).map(String::as_str))
+            .or_else(|| self.saved_composer(peer))
             .unwrap_or_default()
     }
 
@@ -172,15 +172,35 @@ impl Model {
         // new composition and gets its own paste and sensitivity checks.
         let covered = self.guard.transient(peer);
         let previous = covered && !self.awaiting_submission(peer);
+        let next = self.drafts.contains_key(&peer.0)
+            && (self.send_requested.contains_key(&peer) || self.resume.view.second(peer).is_some());
         self.guard.forget(peer);
         if text.is_empty() {
             self.replaced_covered_draft(peer);
-            self.draft_changed |= self.drafts.remove(&peer.0).is_some();
-        } else if (previous && self.drafts.get(&peer.0) != Some(&text))
+            if next {
+                if self.send_requested.contains_key(&peer) {
+                    self.erase_next_during_submission(peer);
+                } else {
+                    self.keep_saved_draft(peer);
+                }
+            } else {
+                self.draft_changed |= self.drafts.remove(&peer.0).is_some();
+            }
+        } else if (previous && self.saved_composer(peer) != Some(text.as_str()))
             || sensitive_edit(ctx, &text)
         {
             // A paste truncated to the saved text can still contain a secret.
             self.guard.volatile.insert(peer, Zeroizing::new(text));
+        } else if next {
+            let repeated_cursor = (self.resume.view.second(peer).is_none()
+                && self.drafts.get(&peer.0) == Some(&text))
+            .then(|| self.resume.view.cursor(peer))
+            .flatten();
+            self.resume.view.set_second(peer, text);
+            if repeated_cursor.is_some() {
+                self.resume.view.set_cursor(peer, repeated_cursor);
+            }
+            self.draft_changed = true;
         } else if self.drafts.get(&peer.0) != Some(&text) {
             if covered {
                 self.replaced_covered_draft(peer);
@@ -188,7 +208,7 @@ impl Model {
             self.drafts.insert(peer.0, text);
             self.draft_changed = true;
         }
-        self.composer_edited(peer, previous);
+        self.composer_edited(peer);
         if previous != self.guard.transient(peer) {
             ctx.request_repaint();
         }
@@ -200,6 +220,49 @@ impl Model {
 }
 
 pub fn warning(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
+    if let Some((first, second)) = m.draft_pair(peer) {
+        let mut keep = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(p.danger, "Два черновика");
+            ui.menu_button("Выбрать черновик", |ui| {
+                ui.set_width(268.);
+                for (title, text) in [("Первый", first), ("Второй · в поле", second)]
+                {
+                    ui.strong(title);
+                    egui::ScrollArea::vertical()
+                        .id_salt((m.scope, peer, title))
+                        .min_scrolled_height(30.)
+                        .max_height(68.)
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(text).wrap().selectable(true));
+                        });
+                }
+                ui.label("Нужны оба? Скопируйте текст до удаления.");
+                if ui.button("Удалить второй и вернуть первый").clicked()
+                {
+                    keep = Some(true);
+                }
+                if ui.button("Удалить первый и оставить второй").clicked()
+                {
+                    keep = Some(false);
+                }
+                if keep.is_some() || ui.button("Отмена").clicked() {
+                    ui.close();
+                }
+            });
+        });
+        if let Some(first) = keep {
+            if first {
+                m.keep_saved_draft(peer);
+            } else {
+                m.keep_next_draft(peer);
+            }
+            ui.data_mut(|d| {
+                d.remove::<egui::text_edit::TextEditState>(chat_keys::composer_id(m.scope, peer))
+            });
+        }
+        return;
+    }
     if let Some((warning, confirm)) = m.draft_review(peer) {
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(p.danger, warning);
