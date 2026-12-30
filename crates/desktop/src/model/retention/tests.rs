@@ -10,6 +10,8 @@ fn model() -> Model {
     m.drafts_ready = true;
     let dialogs = (1..=15)
         .map(|id| Dialog {
+            unread_mark: None,
+            mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
             group: None,
             peer: PeerId(id),
             title: format!("Chat {id}"),

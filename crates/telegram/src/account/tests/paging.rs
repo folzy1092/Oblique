@@ -6,7 +6,7 @@ fn user_id(row: i32) -> i64 {
     i64::from(row) + 100_000
 }
 
-fn slice(range: impl Iterator<Item = i32>) -> t::messages::DialogsSlice {
+pub(super) fn slice(range: impl Iterator<Item = i32>) -> t::messages::DialogsSlice {
     let mut page = t::messages::DialogsSlice {
         count: 10_000,
         dialogs: vec![],

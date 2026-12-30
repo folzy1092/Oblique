@@ -8,16 +8,21 @@ mod actions;
 mod auth;
 mod calls;
 mod chats;
+pub mod dialog_mute;
 mod documents;
 mod forward;
 mod groups;
+mod mute;
 pub use calls::IncomingCall;
 pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 mod outbox;
+mod reaction_counts;
+pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 mod session;
 mod shot;
 mod typing;
+mod unread_mark;
 mod vault;
 mod wire;
 
@@ -308,6 +313,17 @@ pub enum Event {
         archived: bool,
         error: Failure,
     },
+    /// Presentation only. Never changes notification delivery or send options.
+    DialogMute {
+        peer: PeerId,
+        mute: dialog_mute::DialogMute,
+    },
+    /// Manual server mark for an existing dialog. None removes an
+    /// unconfirmed hint. This never changes counters or read receipts.
+    DialogUnreadMark {
+        peer: PeerId,
+        marked: Option<bool>,
+    },
     DialogPinned {
         peer: PeerId,
         pinned: bool,
@@ -332,6 +348,18 @@ pub enum Event {
         error: Failure,
     },
     Message(Message),
+    /// Display only, scoped to a previously projected ordinary direct text.
+    /// Empty counts revoke the display. They never authorize a reaction.
+    ReactionCounts {
+        peer: PeerId,
+        id: MessageId,
+        counts: ReactionCounts,
+    },
+    /// Replacements after a history page or a batch, including evictions.
+    PageReactionCounts {
+        peer: PeerId,
+        rows: Vec<(MessageId, ReactionCounts)>,
+    },
     /// Transient private-chat activity, in queue order. Observed already
     /// accounts for the outer packet's age. A cancel wins time ties.
     /// Expire after six seconds from this instant even if Cancel is lost.
@@ -435,7 +463,10 @@ pub struct Dialog {
     pub top_message: MessageId,
     pub read_inbox_max_id: MessageId,
     pub unread: u32,
+    /// Manual server mark, independent of unread count and inbox position.
+    pub unread_mark: Option<bool>,
     pub pinned: bool,
+    pub mute: dialog_mute::DialogMute,
     pub archived: bool,
 }
 
