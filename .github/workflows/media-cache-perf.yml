@@ -41,7 +41,7 @@ jobs:
             $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
           $acl.AddAccessRule($rule)
           Set-Acl -LiteralPath $dir -AclObject $acl -ErrorAction Stop
-          foreach ($key in @('TMP', 'TEMP', 'TMPDIR')) {
+          foreach ($key in @('TMP', 'TEMP', 'TMPDIR', 'OBLIQUE_PRIMARY_TEMP')) {
             "$key=$dir" >> $env:GITHUB_ENV
           }
       - name: Verify native MSVC toolchain
@@ -50,16 +50,94 @@ jobs:
           set -euo pipefail
           rustc -vV
           rustc -vV | tr -d '\r' | grep -Fx 'host: x86_64-pc-windows-msvc'
-      - name: Native media cache capability diagnosis
+      - name: Native media cache capability diagnosis (primary)
+        id: primary
         shell: bash
         env:
           CARGO_TERM_COLOR: never
         run: |
           set -euo pipefail
-          cargo test --locked --release -p oblique-windows-shell --lib media_file_version::tests::native_media_cache_capability -- --exact --nocapture --test-threads=1 2>&1 | tee media-cache-capability.log
-          grep -F 'running 1 test' media-cache-capability.log
-          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' media-cache-capability.log
-          grep -E 'MEDIA_CACHE_CAPABILITY stage=[a-z_]+ os_error=(none|-?[0-9]+)' media-cache-capability.log
+          cargo test --locked --release -p oblique-windows-shell --lib media_file_version::tests::native_media_cache_capability -- --exact --nocapture --test-threads=1 2>&1 | tee media-cache-capability-primary.log
+          grep -F 'running 1 test' media-cache-capability-primary.log
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' media-cache-capability-primary.log
+          test "$(grep -Ec 'MEDIA_CACHE_CAPABILITY stage=[a-z_]+ os_error=(none|-?[0-9]+)[[:space:]]*$' media-cache-capability-primary.log)" = 1
+          if grep -Eq 'MEDIA_CACHE_CAPABILITY stage=ok os_error=none[[:space:]]*$' media-cache-capability-primary.log; then
+            echo 'certified=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'certified=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Prepare alternate ordinary-user private test directory
+        id: alternate_dir
+        if: steps.primary.outputs.certified == 'false'
+        shell: pwsh
+        run: |
+          $available = $false
+          if ($env:LOCALAPPDATA) {
+            $base = Join-Path $env:LOCALAPPDATA 'Temp'
+            if (Test-Path -LiteralPath $base -PathType Container) {
+              try {
+                $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+                $dir = Join-Path $base ("oblique-media-tests-" + [Guid]::NewGuid().ToString("N"))
+                New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+                $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+                $acl.SetOwner($user)
+                $acl.SetAccessRuleProtection($true, $false)
+                $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+                  $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+                $acl.AddAccessRule($rule)
+                Set-Acl -LiteralPath $dir -AclObject $acl -ErrorAction Stop
+                "OBLIQUE_ALT_TEMP=$dir" >> $env:GITHUB_ENV
+                $available = $true
+              } catch {
+                Write-Output 'Alternate private test directory unavailable'
+              }
+            } else {
+              Write-Output 'Alternate existing Temp root unavailable'
+            }
+          } else {
+            Write-Output 'LOCALAPPDATA unavailable'
+          }
+          "available=$($available.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - name: Native media cache capability diagnosis (alternate)
+        id: alternate
+        if: steps.primary.outputs.certified == 'false' && steps.alternate_dir.outputs.available == 'true'
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+          TMP: ${{ env.OBLIQUE_ALT_TEMP }}
+          TEMP: ${{ env.OBLIQUE_ALT_TEMP }}
+          TMPDIR: ${{ env.OBLIQUE_ALT_TEMP }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p oblique-windows-shell --lib media_file_version::tests::native_media_cache_capability -- --exact --nocapture --test-threads=1 2>&1 | tee media-cache-capability-alternate.log
+          grep -F 'running 1 test' media-cache-capability-alternate.log
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' media-cache-capability-alternate.log
+          test "$(grep -Ec 'MEDIA_CACHE_CAPABILITY stage=[a-z_]+ os_error=(none|-?[0-9]+)[[:space:]]*$' media-cache-capability-alternate.log)" = 1
+          if grep -Eq 'MEDIA_CACHE_CAPABILITY stage=ok os_error=none[[:space:]]*$' media-cache-capability-alternate.log; then
+            echo 'certified=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'certified=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Require a certified ordinary-user media cache environment
+        shell: bash
+        env:
+          PRIMARY_CERTIFIED: ${{ steps.primary.outputs.certified }}
+          ALTERNATE_CERTIFIED: ${{ steps.alternate.outputs.certified }}
+        run: |
+          set -euo pipefail
+          chosen=''
+          if [[ "$PRIMARY_CERTIFIED" == true ]]; then
+            chosen="$OBLIQUE_PRIMARY_TEMP"
+            echo 'Primary environment certified'
+          elif [[ "$ALTERNATE_CERTIFIED" == true ]]; then
+            chosen="$OBLIQUE_ALT_TEMP"
+            echo 'Alternate environment certified'
+          fi
+          if [[ -z "$chosen" ]]; then
+            echo 'No certified NTFS/USN cache environment; strict proof blocked' >&2
+            exit 1
+          fi
+          printf 'TMP=%s\nTEMP=%s\nTMPDIR=%s\n' "$chosen" "$chosen" "$chosen" >> "$GITHUB_ENV"
       - name: Paired release-mode media cache proof
         shell: bash
         env:
