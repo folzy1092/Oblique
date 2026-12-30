@@ -102,7 +102,8 @@ fn entry(ui: &mut Ui, m: &Model, peer: PeerId, name: Option<&str>, p: Palette) -
         if loaded {
             Sense::click()
         } else {
-            Sense::hover()
+            // Otherwise Tab would leave the list at the first such row.
+            Sense::focusable_noninteractive()
         },
     );
     response.widget_info(|| {
@@ -117,7 +118,7 @@ fn entry(ui: &mut Ui, m: &Model, peer: PeerId, name: Option<&str>, p: Palette) -
         // Rows outside the view are not drawn, so Tab must pull them in.
         response.scroll_to_me(None);
     }
-    if loaded && (response.hovered() || response.has_focus()) {
+    if (loaded && response.hovered()) || response.has_focus() {
         ui.painter().rect_filled(r, p.round, p.panel);
     }
     let radius = 19.;
