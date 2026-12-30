@@ -15,6 +15,7 @@ pub(super) fn panel(
     peer: PeerId,
     p: Palette,
     can_copy: bool,
+    hide: bool,
 ) -> Option<Pick> {
     if !t.search.shown && !t.finding && t.search.retry.is_none() {
         return None;
@@ -123,7 +124,11 @@ pub(super) fn panel(
                                     .to_string();
                                 ui.weak(stamp);
                             }
-                            ui.add(egui::Label::new(&row.text).wrap().selectable(can_copy));
+                            if hide {
+                                ui.weak(crate::streamer::HIDDEN);
+                            } else {
+                                ui.add(egui::Label::new(&row.text).wrap().selectable(can_copy));
+                            }
                         });
                     });
                     if target && t.search.center {

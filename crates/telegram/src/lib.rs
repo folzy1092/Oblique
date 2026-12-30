@@ -15,6 +15,10 @@ pub mod dialog_mute;
 mod documents;
 mod forward;
 mod groups;
+mod moderation;
+pub use moderation::{
+    MemberRole, ModerationConsent, ModerationOutcome, ModerationTicket, ModerationView,
+};
 mod mute;
 pub use calls::IncomingCall;
 pub use contacts::Contact;
@@ -234,6 +238,20 @@ pub enum Command {
         request: u64,
         around: MessageId,
     },
+    /// Explicit read of one currently selected ordinary basic group.
+    OpenModeration {
+        request: u64,
+        scope: Scope,
+        peer: PeerId,
+        ticket: ModerationTicket,
+    },
+    /// One owner-confirmed ordinary member; never revoke message history.
+    RemoveBasicMember {
+        request: u64,
+        view: ModerationView,
+        index: usize,
+        ticket: ModerationTicket,
+    },
     /// Explicit read of a currently selected poll row.
     OpenPoll {
         request: u64,
@@ -431,6 +449,14 @@ pub enum Event {
     /// The same difference also establishes a new incoming delivery. Keep
     /// the final edited projection without displaying the original first.
     RecoveredMessage(Message),
+    ModerationViewed {
+        request: u64,
+        result: Result<ModerationView, Failure>,
+    },
+    ModerationRemoved {
+        request: u64,
+        result: Result<ModerationOutcome, Failure>,
+    },
     PollViewed {
         request: u64,
         result: Result<PollView, Failure>,
@@ -806,6 +832,8 @@ impl Telegram {
         }
         if matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
+            || matches!(&command, Command::OpenModeration { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::RemoveBasicMember { view, .. } if view.scope() != scope)
         {
             return Err(Failure::Stale);
         }
@@ -913,6 +941,8 @@ pub enum FailureScope {
     Forward(u64),
     Shot(u64),
     Poll(u64),
+    ModerationView(u64),
+    ModerationRemove(u64),
     Dialogs(bool),
     Contacts(u64),
     History(PeerId, u64),
@@ -927,6 +957,14 @@ impl FailureScope {
         match self {
             Self::General => Event::Failed(error),
             Self::Forward(request) => Event::Forwarded {
+                request,
+                result: Err(error),
+            },
+            Self::ModerationView(request) => Event::ModerationViewed {
+                request,
+                result: Err(error),
+            },
+            Self::ModerationRemove(request) => Event::ModerationRemoved {
                 request,
                 result: Err(error),
             },
@@ -985,6 +1023,8 @@ impl Command {
             } => FailureScope::Edit(peer, id, request),
             Self::Forward { request, .. } => FailureScope::Forward(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
+            Self::OpenModeration { request, .. } => FailureScope::ModerationView(request),
+            Self::RemoveBasicMember { request, .. } => FailureScope::ModerationRemove(request),
             Self::OpenPoll { request, .. } | Self::VotePoll { request, .. } => {
                 FailureScope::Poll(request)
             }
@@ -1025,6 +1065,15 @@ impl Command {
                     && shot::valid(std::slice::from_ref(source))
             }
             Self::CheckShot { rows, request, .. } => *request > 0 && shot::valid(rows),
+            Self::OpenModeration { request, peer, .. } => {
+                *request > 0 && (-999_999_999_999..=-1).contains(&peer.0)
+            }
+            Self::RemoveBasicMember {
+                request,
+                view,
+                index,
+                ..
+            } => *request > 0 && view.can_remove(*index),
             Self::OpenPoll {
                 request, peer, id, ..
             } => *request > 0 && peer.0 != 0 && id.0 > 0,

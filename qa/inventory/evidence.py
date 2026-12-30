@@ -54,6 +54,15 @@ def progress(features, project):
     record("CFG.exd_shot_theme CFG.exd_shot_background CFG.exd_shot_hide_date",
            "crates/desktop/src/chats/shot.rs",
            "choices kept between snapshots, import, export and undo, two palettes for five themes")
+    record("CFG.streamer_mode CFG.streamer_full CFG.streamer_everywhere",
+           "crates/desktop/src/streamer.rs",
+           "chat list, open chat, search, details and dialogs in synthetic frames, no exceptions for single chats")
+    record(" ".join(f"CFG.streamer_{kind}_{part}" for kind in ("private", "bots", "groups", "channels")
+                    for part in ("avatar", "name", "text")),
+           "crates/desktop/src/streamer.rs",
+           "import, export and undo, a person and a bot are not told apart yet")
+    record("CFG.streamer_capture", "crates/desktop/src/streamer.rs",
+           "window protection command only, both modes act alike, real recordings unverified")
     record("CFG.md3_expressive", "crates/desktop/src/theme.rs",
            "spring motion at the smooth level, curves compared with maw_motion.h, device timing unverified")
     record("CFG.maw_opt_pause_bg CFG.maw_opt_lite_glass", "crates/wallpaper/src/settings.rs",

@@ -234,6 +234,7 @@ impl App {
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
+            crate::chats::moderation::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
         }
@@ -381,6 +382,7 @@ impl App {
         ctx.request_repaint();
     }
     fn defer(&mut self, action: AfterSave) {
+        crate::chats::moderation::cancel(&mut self.model);
         // Revoke an unfinished document transfer as soon as the user
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
@@ -576,6 +578,7 @@ impl App {
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
         crate::chats::poll::cancel(&mut self.model);
+        crate::chats::moderation::cancel(&mut self.model);
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -696,7 +699,40 @@ impl App {
                 .map_err(crate::errors::network)
         });
     }
+    fn moderation_route_allowed(&self) -> bool {
+        self.page == Page::Chats
+            && self.pending.is_none()
+            && self.protection.is_none()
+            && self.shield.is_none()
+            && !self.joining
+            && self.job.is_none()
+    }
+    fn revoke_moderation(&mut self, ctx: &egui::Context) {
+        crate::chats::moderation::revoke_streamer(&mut self.model, self.settings.theme.streamer);
+        if !self.moderation_route_allowed() || !ctx.input(crate::chats::moderation::input_allowed) {
+            crate::chats::moderation::cancel(&mut self.model);
+        }
+        crate::chats::moderation::revoke(&mut self.model);
+    }
     fn submit(&mut self, command: Command) {
+        if matches!(
+            &command,
+            Command::OpenModeration { .. } | Command::RemoveBasicMember { .. }
+        ) {
+            crate::chats::moderation::revoke_streamer(&mut self.model, self.settings.theme.streamer);
+            if !self.moderation_route_allowed() {
+                crate::chats::moderation::cancel(&mut self.model);
+                return;
+            }
+            if !crate::chats::moderation::admits_command(
+                &self.model,
+                &command,
+                self.settings.theme.streamer,
+            ) {
+                return;
+            }
+        }
+
         #[cfg(feature = "lab")]
         if self.startup.lab {
             let scope = self.model.scope;
@@ -729,6 +765,20 @@ impl App {
                 } => {
                     crate::attachment::fixture::deliver(&mut self.model, document, ticket);
                 }
+                Command::OpenModeration { request, .. } => self.model.ingest(
+                    scope,
+                    tg::Event::ModerationViewed {
+                        request,
+                        result: Err(tg::Failure::Unsupported),
+                    },
+                ),
+                Command::RemoveBasicMember { request, .. } => self.model.ingest(
+                    scope,
+                    tg::Event::ModerationRemoved {
+                        request,
+                        result: Err(tg::Failure::Unsupported),
+                    },
+                ),
                 Command::Contacts { request } => {
                     let contacts = crate::model::fixture::contacts(&self.model);
                     self.model
@@ -921,6 +971,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.revoke_moderation(ctx);
         if let Some(rx) = &self.job {
             let res = match rx.try_recv() {
                 Ok(res) => Some(res),
@@ -1032,6 +1083,7 @@ impl App {
             self.complete(ctx, action, prepared);
             return;
         }
+        self.revoke_moderation(ctx);
         if self.pending.is_some() {
             return;
         }
@@ -1066,6 +1118,10 @@ impl App {
                     };
                 }
                 self.model.ingest(self.model.scope, event);
+                crate::chats::moderation::revoke_streamer(
+                    &mut self.model,
+                    self.settings.theme.streamer,
+                );
                 if event_number == 63 {
                     ctx.request_repaint();
                 }
@@ -1382,6 +1438,7 @@ impl App {
             dirty |= self.settings.theme.motion_controls(ui);
         });
         ui.strong("Безопасность сообщений");
+        dirty |= self.settings.theme.streamer.controls(ui);
         dirty |= ui
             .checkbox(
                 &mut self.settings.paste_guard,
@@ -1871,6 +1928,8 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.diagnostics.begin_frame();
+        self.settings.theme.streamer.protect(ctx);
+        self.revoke_moderation(ctx);
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
         if ctx.input(|i| i.viewport().close_requested())
@@ -2149,6 +2208,7 @@ impl eframe::App for App {
         }
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
+        self.revoke_moderation(&ctx);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);
@@ -2190,6 +2250,7 @@ mod tests {
     mod login;
     mod migration_layout;
     mod network;
+    mod streamer;
 
     struct Lab {
         ctx: egui::Context,
