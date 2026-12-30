@@ -584,6 +584,7 @@ async fn malformed_common_page_cannot_poison_a_restart() {
             t::updates::State { seq: -1, ..state() },
             t::updates::State { qts: -1, ..state() },
             t::updates::State { date: 0, ..state() },
+            t::updates::State { date: 4, ..state() },
             t::updates::State {
                 unread_count: -1,
                 ..state()
@@ -635,6 +636,7 @@ async fn malformed_common_page_cannot_poison_a_restart() {
                                 let request =
                                     f::updates::GetDifference::from_boxed_bytes(&bytes).unwrap();
                                 assert_eq!(request.pts, 10);
+                                assert_eq!(request.date, 5);
                                 Ok(empty_common())
                             }
                             other => panic!("unexpected RPC {other:x}"),
@@ -648,6 +650,41 @@ async fn malformed_common_page_cannot_poison_a_restart() {
             assert!(c.boxes.get_difference().is_none());
         }
     }
+}
+
+#[tokio::test]
+async fn empty_difference_cannot_undo_a_live_date_advance() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let empty = |date| {
+        e::updates::Difference::Empty(t::updates::DifferenceEmpty { date, seq: 3 }).to_bytes()
+    };
+    let script = scripted(vec![(COMMON, Ok(empty(7))), (COMMON, Ok(empty(8)))]);
+    let mut c = authorized_fixture(&a, script).await;
+    let row = t::UpdateNewMessage {
+        message: text(90).into(),
+        pts: 11,
+        pts_count: 1,
+    };
+    c.process(input(UpdatesLike::Updates(e::Updates::UpdateShort(
+        t::UpdateShort {
+            update: row.into(),
+            date: 8,
+        },
+    ))))
+    .await
+    .unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Message(_))));
+    c.process(input(UpdatesLike::ConnectionClosed))
+        .await
+        .unwrap();
+    assert_eq!(c.boxes.get_difference().unwrap().date, 8);
+    assert_eq!(c.recover().await, Err(Failure::Protocol));
+    assert_eq!(c.boxes.get_difference().unwrap().date, 8);
+    assert!(events.try_recv().is_err());
+    c.recover().await.unwrap();
+    assert!(c.boxes.get_difference().is_none());
+    assert_eq!(c.boxes.session_state().date, 8);
+    assert_eq!(c.boxes.session_state().pts, 11);
 }
 
 #[tokio::test]

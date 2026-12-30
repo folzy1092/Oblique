@@ -19,17 +19,20 @@ pub(super) fn check_common(
     response: &e::updates::Difference,
 ) -> Result<(), Failure> {
     use e::updates::Difference::*;
+    // Compare with the exact request, not the wall clock or a message date.
+    // An empty reply also replaces the date in Grammers.
+    let earliest = request.date.max(1);
     let e::updates::State::State(state) = match response {
         Difference(d) => &d.state,
         Slice(d) => &d.intermediate_state,
-        Empty(d) if d.date <= 0 || d.seq < 0 => return Err(Failure::Protocol),
+        Empty(d) if d.date < earliest || d.seq < 0 => return Err(Failure::Protocol),
         Empty(_) | TooLong(_) => return Ok(()),
     };
     if state.pts <= 0
         || state.pts < request.pts
         || state.qts < request.qts.max(0)
         || state.seq < 0
-        || state.date <= 0
+        || state.date < earliest
         || state.unread_count < 0
     {
         return Err(Failure::Protocol);
