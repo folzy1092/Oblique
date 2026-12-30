@@ -1,5 +1,7 @@
 //! One read-only details view, docked when space allows and modal in a
 //! narrow window or split chat. It never queues a Telegram command.
+mod shared;
+
 use super::{Glyph, avatar, icon};
 use crate::model::Model;
 use crate::theme::Palette;
@@ -140,7 +142,7 @@ fn permissions(ui: &mut Ui, p: Palette, info: &GroupDetails) {
     }
 }
 
-pub(super) fn panel(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
+fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) -> bool {
     let Some(d) = m.dialog(peer) else { return true };
     let close = ui
         .allocate_ui_with_layout(
@@ -150,6 +152,7 @@ pub(super) fn panel(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
         )
         .inner;
     let group = d.group.as_deref();
+    let mut jump = None;
     ScrollArea::vertical()
         .id_salt(("details", m.scope, peer))
         .auto_shrink([false, true])
@@ -205,6 +208,7 @@ pub(super) fn panel(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
                 }
             });
             ui.add_space(16.);
+            jump = shared::show(ui, m, p, peer);
             if let Some(GroupInfo::Active(info)) = group {
                 permissions(ui, p, info);
             }
@@ -223,7 +227,15 @@ pub(super) fn panel(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
                 });
             }
         });
+    if let Some(id) = jump {
+        shared::jump(ui.ctx(), m, peer, id);
+        return modal;
+    }
     close
+}
+
+pub(super) fn panel(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) -> bool {
+    content(ui, m, p, peer, false)
 }
 
 pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool) {
@@ -249,7 +261,7 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
         .show(ctx, |ui| {
             ui.set_width((size.x - 64.).clamp(210., 340.));
             ui.set_max_height((size.y - 64.).clamp(140., 680.));
-            panel(ui, m, p, peer)
+            content(ui, m, p, peer, true)
         });
     if result.inner || result.should_close() {
         ctx.memory_mut(|mem| mem.request_focus(opener));
