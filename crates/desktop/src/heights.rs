@@ -23,7 +23,7 @@ struct Page {
     joined: [u64; WORDS],
     // Inclusive population count through each word, at most PAGE.
     counts: [u16; WORDS],
-    custom: Vec<Change>,
+    custom: Changes,
     // Fenwick sum over *allocated pages*, independent of logical row count.
     // Convert to the UI's f32 only after combining the complete offset.
     // Large histories otherwise accumulate rounding on every row update.
@@ -34,32 +34,165 @@ struct Change {
     delta: f32,
     through: f64,
 }
+
+// A sorted list is compact for the usual isolated day headers and wrapped
+// messages. If over a quarter of a page has custom heights, its next vector
+// growth would exceed a fixed table. Direct indexing also avoids shifting the
+// entire list on every insertion when scrolling backwards through long posts.
+const STEP: usize = 16;
+struct Dense {
+    values: [f32; PAGE],
+    through: [f64; PAGE / STEP],
+    used: usize,
+}
+enum Changes {
+    Sparse(Vec<Change>),
+    Dense(Box<Dense>),
+}
+impl Default for Changes {
+    fn default() -> Self {
+        Self::Sparse(Vec::new())
+    }
+}
+impl Changes {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Sparse(list) if list.is_empty())
+    }
+
+    fn extra(&self, at: usize) -> f32 {
+        match self {
+            Self::Sparse(list) => list
+                .binary_search_by_key(&(at as u16), |c| c.at)
+                .map_or(0., |i| list[i].delta),
+            Self::Dense(d) => d.values[at],
+        }
+    }
+
+    fn prefix(&self, at: usize) -> f64 {
+        match self {
+            Self::Sparse(list) => {
+                let n = list.partition_point(|c| usize::from(c.at) < at);
+                if n == 0 { 0. } else { list[n - 1].through }
+            }
+            Self::Dense(d) => {
+                let group = at / STEP;
+                let before = if group == 0 { 0. } else { d.through[group - 1] };
+                before
+                    + d.values[group * STEP..at]
+                        .iter()
+                        .copied()
+                        .map(f64::from)
+                        .sum::<f64>()
+            }
+        }
+    }
+
+    fn visit(&self, mut emit: impl FnMut(usize, f32)) {
+        match self {
+            Self::Sparse(list) => {
+                for c in list {
+                    emit(usize::from(c.at), c.delta);
+                }
+            }
+            Self::Dense(d) => {
+                for (i, &v) in d.values.iter().enumerate() {
+                    if v != 0. {
+                        emit(i, v);
+                    }
+                }
+            }
+        }
+    }
+
+    fn replace(&mut self, at: u16, from: f32, to: f32) {
+        if let Self::Sparse(list) = self
+            && list.len() == PAGE / 4
+            && from == 0.
+        {
+            let mut d = Box::new(Dense {
+                values: [0.; PAGE],
+                through: [0.; PAGE / STEP],
+                used: list.len(),
+            });
+            for c in list {
+                d.values[usize::from(c.at)] = c.delta;
+            }
+            let mut sum = 0.;
+            for (chunk, total) in d.values.as_chunks::<STEP>().0.iter().zip(&mut d.through) {
+                for &v in chunk {
+                    sum += f64::from(v);
+                }
+                *total = sum;
+            }
+            *self = Self::Dense(d);
+        }
+        let change = f64::from(to) - f64::from(from);
+        match self {
+            Self::Sparse(list) => {
+                let i = list.partition_point(|c| c.at < at);
+                if to == 0. {
+                    list.remove(i);
+                } else if from == 0. {
+                    let through = if i == 0 { 0. } else { list[i - 1].through };
+                    list.insert(
+                        i,
+                        Change {
+                            at,
+                            delta: to,
+                            through,
+                        },
+                    );
+                } else {
+                    list[i].delta = to;
+                }
+                for c in &mut list[i..] {
+                    c.through += change;
+                }
+            }
+            Self::Dense(d) => {
+                let i = usize::from(at);
+                d.values[i] = to;
+                d.used += usize::from(from == 0.);
+                d.used -= usize::from(to == 0.);
+                for total in &mut d.through[i / STEP..] {
+                    *total += change;
+                }
+                // Hysteresis prevents oscillation around the promotion boundary.
+                if d.used <= PAGE / 8 {
+                    let mut list = Vec::with_capacity(d.used);
+                    let mut through = 0.;
+                    self.visit(|i, delta| {
+                        through += f64::from(delta);
+                        list.push(Change {
+                            at: i as u16,
+                            delta,
+                            through,
+                        });
+                    });
+                    *self = Self::Sparse(list);
+                }
+            }
+        }
+    }
+}
+
 impl Page {
     fn extra(&self, row: usize) -> f32 {
         let at = row % PAGE;
         if self.joined[at / BLOCK] & (1 << (at % BLOCK)) != 0 {
             return -TOP;
         }
-        self.custom
-            .binary_search_by_key(&(at as u16), |c| c.at)
-            .map_or(0., |i| self.custom[i].delta)
+        self.custom.extra(at)
     }
     fn prefix(&self, at: usize) -> f64 {
         let word = at / BLOCK;
         let whole = if word == 0 { 0 } else { self.counts[word - 1] };
         let mask = (1u64 << (at % BLOCK)) - 1;
         let joined = whole + (self.joined[word] & mask).count_ones() as u16;
-        let n = self.custom.partition_point(|c| usize::from(c.at) < at);
-        let other = if n == 0 {
-            0.
-        } else {
-            self.custom[n - 1].through
-        };
-        other - f64::from(TOP) * f64::from(joined)
+        self.custom.prefix(at) - f64::from(TOP) * f64::from(joined)
     }
     fn total(&self) -> f64 {
-        self.custom.last().map_or(0., |c| c.through)
-            - f64::from(TOP) * f64::from(self.counts[WORDS - 1])
+        self.custom.prefix(PAGE) - f64::from(TOP) * f64::from(self.counts[WORDS - 1])
     }
     fn replace(&mut self, row: usize, old: f32, new: f32) {
         let at = (row % PAGE) as u16;
@@ -79,29 +212,7 @@ impl Page {
         if from == to {
             return;
         }
-        let i = self.custom.partition_point(|c| c.at < at);
-        if to == 0. {
-            self.custom.remove(i);
-        } else if from == 0. {
-            let through = if i == 0 {
-                0.
-            } else {
-                self.custom[i - 1].through
-            };
-            self.custom.insert(
-                i,
-                Change {
-                    at,
-                    delta: to,
-                    through,
-                },
-            );
-        } else {
-            self.custom[i].delta = to;
-        }
-        for c in &mut self.custom[i..] {
-            c.through += f64::from(to) - f64::from(from);
-        }
+        self.custom.replace(at, from, to);
     }
 }
 
@@ -146,11 +257,11 @@ impl Heights {
                     }
                 }
             }
-            for c in page.custom {
-                if let Some(index) = (page.start + usize::from(c.at)).checked_sub(rows) {
-                    self.measure(index, BASE + c.delta);
+            page.custom.visit(|position, delta| {
+                if let Some(index) = (page.start + position).checked_sub(rows) {
+                    self.measure(index, BASE + delta);
                 }
-            }
+            });
         }
         self.rebuild();
     }
@@ -433,5 +544,60 @@ mod tests {
         assert_eq!(h.top(65_536) - y, 40.);
         assert_eq!(h.row(y), 65_535);
         assert_eq!(h.row(y + 40.), 65_536);
+    }
+
+    #[test]
+    fn dense_pages_reflow_both_ways_across_joined_rows_and_sparse_trim() {
+        let mut h = Heights::default();
+        let mut expected = vec![BASE; 3 * PAGE];
+        h.prepare(440., expected.len());
+        let check = |h: &Heights, sizes: &[f32]| {
+            let mut y = 0.;
+            for (i, &height) in sizes.iter().enumerate() {
+                assert_eq!(h.top(i), y);
+                assert_eq!(h.row(y), i);
+                assert_eq!(h.row(y + height - 0.5), i);
+                y += height;
+            }
+            assert_eq!(h.top(sizes.len()), y);
+        };
+        for i in (0..expected.len()).rev() {
+            let height = if i % 5 == 0 {
+                40.
+            } else {
+                111. + (i % 19) as f32
+            };
+            assert!(h.measure(i, height));
+            expected[i] = height;
+        }
+        assert!(
+            h.pages
+                .iter()
+                .all(|p| matches!(p.custom, Changes::Dense(_)))
+        );
+        check(&h, &expected);
+        h.discard_prefix(37);
+        expected.drain(..37);
+        check(&h, &expected);
+        for (i, height) in expected.iter_mut().enumerate() {
+            *height = if i % 9 == 0 {
+                87.
+            } else if i % 2 == 0 {
+                40.
+            } else {
+                BASE
+            };
+            h.measure(i, *height);
+        }
+        assert!(
+            h.pages
+                .iter()
+                .all(|p| matches!(p.custom, Changes::Sparse(_)))
+        );
+        check(&h, &expected);
+        for i in 0..expected.len() {
+            h.measure(i, BASE);
+        }
+        assert!(h.pages.is_empty());
     }
 }
