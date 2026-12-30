@@ -474,3 +474,65 @@ fn fixture_report_follows_the_selected_slot_after_switching() {
 }
 
 mod recovery;
+
+#[test]
+fn preset_polygon_preview_retains_the_exported_shape_and_only_warns_on_explicit_polygons() {
+    for shape in [6, 7, 8] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&tmp).unwrap();
+        let input = root.join("avatar.mawpreset");
+        let data = format!(
+            r#"{{"format":"mawgram-preset-v1","settings":{{"maw_avatar_shape":{shape}}}}}"#
+        );
+        fs::write(&input, &data).unwrap();
+        let mut w = Window::open(&root, true);
+        w.click("Перенести только настройки");
+        w.click("Открыть файл пресета");
+        w.pick(Selection::Preset(input.clone()));
+        let mut text = w.text();
+        for _ in 0..6 {
+            w.scroll_down();
+            text.push_str(&w.text());
+        }
+        assert_eq!(text.contains("Форма аватара в пресете"), shape > 6);
+        if shape > 6 {
+            assert!(text.contains(&format!("Oblique · {}", crate::avatar::LABELS[shape])));
+            assert!(text.contains("MawGram 0.7.0 · Солнце"));
+        }
+        assert!(!w.dest.exists());
+        w.click("Перенести настройки");
+        assert!(matches!(
+            w.wait(),
+            Some(Action::Changed { undo: false, .. })
+        ));
+        drop(w);
+        let mut reopened = Window::open(&root, true);
+        assert_eq!(usize::from(reopened.active.theme.shape), shape);
+        assert_eq!(fs::read_to_string(&input).unwrap(), data);
+        // Other presets must not warn about a polygon inherited from the journal.
+        let other = root.join("other.mawpreset");
+        fs::write(
+            &other,
+            br#"{"format":"mawgram-preset-v1","settings":{"maw_glass_radius":12}}"#,
+        )
+        .unwrap();
+        reopened.click("Открыть файл пресета");
+        reopened.pick(Selection::Preset(other));
+        assert_eq!(
+            reopened
+                .wizard
+                .plan
+                .as_ref()
+                .unwrap()
+                .profile()
+                .integer("maw_avatar_shape"),
+            Some(shape as i32)
+        );
+        for _ in 0..6 {
+            assert!(!reopened.text().contains("Форма аватара в пресете"));
+            reopened.scroll_down();
+        }
+        reopened.click("Отменить");
+        assert_eq!(usize::from(reopened.active.theme.shape), shape);
+    }
+}

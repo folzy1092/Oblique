@@ -15,6 +15,11 @@ All source paths below are relative to Telegram/SourceFiles in that revision.
   `extera/maw_presets_store.cpp` with format `mawgram-preset-v1` and a
   settings object. Its 128 KiB limit matches the old reader. Author, title,
   description and display metadata never enter the destination.
+  When a preset explicitly sets `maw_avatar_shape` to 7 or 8, the preview
+  shows both results. Oblique keeps the pentagon or hexagon the writer saved.
+  The 0.7.0 preset reader limits this field to 6 (Sun), even though
+  `extera/maw_glass.cpp` supports 0 through 8. An inherited shape or a
+  direct import of the main settings does not trigger this comparison.
 * Portable and installed builds share the working directory layout. The
   version-gated directory reader accepts an explicitly chosen `tdata` folder.
   `extera/extera_config.cpp` stores sparse overrides in `extera.json`

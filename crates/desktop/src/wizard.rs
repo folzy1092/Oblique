@@ -62,6 +62,32 @@ fn gesture_changes(ui: &mut egui::Ui, active: Theme, preview: Theme) {
     }
 }
 
+// MawGram 0.7.0's preset writer preserves shapes 7 and 8. Its preset
+// reader caps them at 6, but the normal renderer supports both polygons.
+// Keep the file value and show the difference before confirmation.
+fn preset_avatar(ui: &mut egui::Ui, plan: &Plan, p: Palette) {
+    let Some(kind @ (7 | 8)) = plan
+        .sparse_overrides()
+        .and_then(|set| set.integer("maw_avatar_shape"))
+    else {
+        return;
+    };
+    ui.label("Форма аватара в пресете");
+    for (label, shape) in [("Oblique", kind as u8), ("MawGram 0.7.0", 6)] {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(27.), egui::Sense::hover());
+            crate::avatar::draw(ui, rect.center(), 12., shape, None, p.primary);
+            ui.label(format!(
+                "{label} · {}",
+                crate::avatar::LABELS[usize::from(shape)]
+            ));
+        });
+    }
+    ui.weak(
+        "Oblique сохранит форму из файла. При применении такого пресета MawGram выбирает «Солнце».",
+    );
+}
+
 fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
     if !active.appearance_differs(preview) {
         ui.label("Оформление, действия в чате и проверка перед отправкой совпадают.");
@@ -991,6 +1017,7 @@ impl Wizard {
                     ui.label("Файл v1 заменит основной набор. Для отсутствующих параметров будут использованы стандартные настройки версии 0.7.0. Проверьте оформление перед переносом.");
                 }
             }
+            preset_avatar(ui, plan, p);
             gesture_changes(ui, active.theme, preview.theme);
             if active.paste_guard && !preview.paste_guard {
                 ui.colored_label(
