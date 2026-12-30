@@ -109,9 +109,13 @@ Oblique этот файл не откроют. **Экспортировать н
 Оба варианта показывают состав файла перед сохранением. Файл не зашифрован.
 В него не входят аккаунты, переписка, адрес прокси и сохранённая коллекция.
 
-Определены правила для 222 настроек. Интерфейс применяет часть из них, включая
+Для 222 настроек есть правила переноса. С интерфейсом связаны 36 из них, включая
 режим, цвет, некоторые размеры и прозрачность, форму аватара и параметры
-анимированных обоев. У входящих и исходящих сообщений есть отдельные действия
+анимированных обоев. В разделе «Ввод и правки» можно убрать уголок сообщения.
+В ранее созданном профиле Oblique проверьте эту опцию вручную. Старые версии
+могли сохранить её в журнале, не применяя к оформлению.
+
+У входящих и исходящих сообщений есть отдельные действия
 по двойному щелчку. На обычном тексте в доступном чате можно открыть ответ,
 скопировать текст или начать правку своего сообщения. Для отправки нужна
 отдельная команда. Реакции, пересылка и правка входящих сообщений при таком
@@ -120,6 +124,12 @@ Oblique этот файл не откроют. **Экспортировать н
 импорта. Чтобы вернуться, закройте Oblique и откройте
 прежнее приложение. Не удаляйте профили, если мастер просит проверить
 состояние после сбоя.
+
+Перед откатом мастер сообщает, изменятся ли компактный список и правая панель.
+Если восстановление прервётся, откройте «Проверить перенос» и проверьте
+предстоящие изменения перед нажатием «Завершить прерванный откат».
+Для разных тестовых версий используйте отдельные профили ОС. Старые сборки
+не читают [новую отметку о сохранении расположения панелей][migration].
 
 ## Проверка сообщений
 
@@ -210,7 +220,10 @@ Check the preview before committing. Undo restores the preceding Oblique
 import. Once unlocked, the wizard can export either the last imported main
 set or the current appearance, including manual edits. The new v3 display file
 is unencrypted. It excludes the account roster, network address, local history
-and separate presets. Older builds cannot read v3.
+and separate presets. Older builds cannot read v3. Use separate test OS users
+across versions. Older readers may reject an overlay journal from this build.
+36 of the 222 typed preferences have runtime bindings. In an older profile,
+check the message tail setting under **Ввод и правки** manually.
 
 **Live authorization transfer is blocked.** The backend has no safe
 supported reader for existing Qt sessions. Account rosters, messages, media

@@ -160,3 +160,35 @@ and `cargo test --locked -p oblique --all-features -- theme::cadence`.
 egui can coalesce requests at a later stage. This test measures requests from
 the avatar renderer only. It gives no estimate of frames presented, CPU or
 memory on a device. Other inputs, video and Studio retain their own clocks.
+
+## Matching loaded dialogs
+
+On this guest, `dd76b68` was compared with the earlier Rust predicate
+`field.to_lowercase().contains(query)`. Each sample consists of **five
+queries across 10,000 synthetic titles and previews**. Both versions use
+the same rows, output buffer and queries. Every sample produced the same
+ordered hits. Three executions of ten ABBA groups gave 60 samples per
+version and language, pinned to logical CPU 4 with other builds active.
+Quantiles use nearest rank. The upper tail has few independent observations.
+
+| Input | Earlier p50 / p95 / p99, ms | New p50 / p95 / p99, ms | Earlier / new variance, ms² | Whole-field lowercase calls per sample |
+|---|---|---|---|---|
+| Russian | 34.854 / 48.262 / 58.715 | 5.242 / 6.822 / 7.906 | 30.450 / 0.590 | 95,000 → 0 |
+| English | 3.624 / 10.005 / 18.057 | 1.845 / 2.763 / 16.299 | 8.099 / 3.579 | 95,000 → 0 |
+| Mixed Unicode | 24.809 / 44.113 / 47.740 | 13.573 / 31.158 / 36.635 | 42.946 / 34.139 | 97,500 → 12,500 |
+
+Use Rust 1.101.0 in a clean directory for the executable.
+
+```sh
+rustc --edition 2024 -O --test crates/desktop/src/model/dialog_search.rs -o /tmp/oblique-dialog-search
+for trial in 1 2 3
+do
+    taskset -c 4 /tmp/oblique-dialog-search --ignored --nocapture --test-threads=1
+done
+```
+
+The matcher keeps no normalized copy per dialog. It uses standard string
+lowercasing when context, expansion or repeated prefixes require it.
+Long inputs and repeated prefixes can still take longer. This probe excludes
+painting, account handling, query normalization and remote search. It
+establishes neither process RAM savings nor a comparison against MawGram.
