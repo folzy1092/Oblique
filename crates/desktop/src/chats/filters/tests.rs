@@ -169,10 +169,12 @@ fn ordinary_row_release_after_same_frame_change_never_targets_old_coordinates() 
         m.commands.clear();
         let original = (m.primary, m.secondary);
         let peer = PeerId(2);
+        m.dialogs[1].title = "Order A".into();
+        m.dialogs[2].title = "Order B".into();
         let id = chat_keys::row_id(m.scope, peer);
         let frame = |m: &mut Model, events| draw(&ctx, m, vec2(1440., 840.), events);
         frame(&mut m, vec![]);
-        frame(&mut m, vec![]);
+        let initial = frame(&mut m, vec![]);
         let pos = ctx
             .read_response(id)
             .expect("ordinary row visible")
@@ -183,6 +185,25 @@ fn ordinary_row_release_after_same_frame_change_never_targets_old_coordinates() 
             .unwrap()
             .interact_rect
             .center();
+        let painted_y = |frame: &FullOutput, title: &str| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|s| {
+                    let egui::Shape::Text(t) = &s.shape else {
+                        return None;
+                    };
+                    let r = crate::text_layout_bounds(t);
+                    (t.galley.text() == title
+                        && (r.center().y - pos.y).abs() < 150.
+                        && s.clip_rect.expand(1.).contains_rect(r))
+                    .then_some(r.center().y)
+                })
+                .expect("ordinary list title painted")
+        };
+        let old_y = painted_y(&initial, "Order A");
+        let moved_y = painted_y(&initial, "Order B");
+        assert!(old_y < moved_y);
         let click = |pressed| {
             vec![
                 Event::PointerMoved(pos),
@@ -221,18 +242,20 @@ fn ordinary_row_release_after_same_frame_change_never_targets_old_coordinates() 
         if later_move {
             release.push(Event::PointerMoved(moved_to));
         }
-        frame(&mut m, release);
+        let out = frame(&mut m, release);
         assert_eq!((m.primary, m.secondary), original);
         assert!(!Popup::is_any_open(&ctx));
         assert!(m.commands.is_empty());
         assert!(m.timelines.values().all(|t| t.passive));
         if let Change::Promote = change {
+            assert!(m.indices[&PeerId(3)] < m.indices[&peer]);
+            // read_response outside a pass can still expose preceding-pass
+            // hit geometry. Assert the positions actually painted this pass.
+            assert!((painted_y(&out, "Order A") - moved_y).abs() < 1.);
+            assert!((painted_y(&out, "Order B") - old_y).abs() < 1.);
+            frame(&mut m, vec![]);
             let new = ctx.read_response(id).unwrap().interact_rect;
-            assert!(
-                !new.contains(pos),
-                "fixture must truly move the pressed row"
-            );
-            assert!(new.contains(moved_to));
+            assert!(!new.contains(pos) && new.contains(moved_to));
             // A subsequent explicit click on the moved row is still valid.
             let pos = new.center();
             for pressed in [true, false] {

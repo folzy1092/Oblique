@@ -176,6 +176,7 @@ mod tests {
             admin: Box::default(),
             personal: None,
             defaults: None,
+            community: false,
         };
         assert!(!may_copy(group, Some(&GroupInfo::Active(details.clone()))));
         details.protected = false;
