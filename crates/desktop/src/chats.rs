@@ -458,6 +458,10 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     }
     let custom = m.folders.custom(m.scope);
     if custom {
+        if m.folders.mute_expired() {
+            m.refilter();
+        }
+        m.folders.schedule_mute_refresh(ui.ctx());
         crate::folder_view::loaded_hint(
             ui,
             m.folders.unknown,

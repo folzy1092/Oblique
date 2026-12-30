@@ -509,3 +509,55 @@ fn lab_ordered_fixture_is_scoped_and_keeps_pin_order() {
         vec![PeerId(7), PeerId(2)]
     );
 }
+
+#[test]
+fn explicit_standard_navigation_during_refresh_does_not_restore_old_folder() {
+    let a = scope(1, 1);
+    let mut book = FolderBook::default();
+    book.activate(a);
+    let initial = book.begin(a).unwrap();
+    book.complete(
+        initial,
+        Ok(project(vec![e::DialogFilter::Filter(filter(2))])),
+    );
+    book.choose(a, TabId::Folder(2));
+    let refresh = book.begin(a).unwrap();
+    assert!(book.tabs(a).is_empty());
+    book.choose_standard(a);
+    assert!(book.complete(
+        refresh,
+        Ok(project(vec![e::DialogFilter::Filter(filter(2))]))
+    ));
+    assert_eq!(book.selected(a), Some(TabId::All));
+    assert!(!book.filters_muted(a));
+    assert!(book.choose(a, TabId::Folder(2)));
+    assert!(book.filters_muted(a));
+}
+
+#[cfg(feature = "lab")]
+#[test]
+fn lab_rule_folder_respects_effective_mute() {
+    let set = lab_rule_folder(Rules {
+        contacts: true,
+        exclude_muted: true,
+        ..Default::default()
+    });
+    let row = facts(7, Kind::Contact);
+    assert_eq!(
+        set.select(
+            TabId::Folder(2),
+            &[DialogFacts {
+                muted: Some(true),
+                ..row
+            }]
+        )
+        .unwrap()
+        .peers
+        .len(),
+        0
+    );
+    assert_eq!(
+        set.select(TabId::Folder(2), &[row]).unwrap().peers,
+        vec![PeerId(7)]
+    );
+}

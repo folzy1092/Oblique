@@ -132,3 +132,50 @@ async fn offline_and_wrong_account_cannot_fetch_folders() {
     ));
     assert!(events.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn malformed_folder_reply_is_scoped_and_account_remains_authorized() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let malformed = e::messages::DialogFilters::Filters(t::messages::DialogFilters {
+        tags_enabled: false,
+        filters: vec![e::DialogFilter::Default, e::DialogFilter::Default],
+    })
+    .to_bytes();
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![
+            (f::messages::GetDialogFilters::CONSTRUCTOR_ID, Ok(malformed)),
+            (
+                f::messages::GetDialogFilters::CONSTRUCTOR_ID,
+                Ok(vec![0; 4]),
+            ),
+            (f::messages::GetDialogFilters::CONSTRUCTOR_ID, Ok(filters())),
+        ]),
+    )
+    .await;
+    let scope = Scope {
+        account: AccountId(2),
+        generation: 1,
+    };
+    let mut book = FolderBook::default();
+    book.activate(scope);
+    for _ in 0..2 {
+        let request = book.begin(scope).unwrap();
+        c.command(Command::Folders { ticket: request })
+            .await
+            .unwrap();
+        assert_eq!(c.auth, Auth::Authorized);
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Folders { ticket, result: Err(Failure::Protocol), .. }) if ticket == request)
+        );
+    }
+    let request = book.begin(scope).unwrap();
+    c.command(Command::Folders { ticket: request })
+        .await
+        .unwrap();
+    assert_eq!(c.auth, Auth::Authorized);
+    assert!(
+        matches!(events.try_recv(), Ok(Event::Folders { ticket, result: Ok(_), .. }) if ticket == request)
+    );
+    assert!(events.try_recv().is_err());
+}

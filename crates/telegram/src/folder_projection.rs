@@ -497,6 +497,13 @@ impl FolderBook {
         }
     }
 
+    pub fn filters_muted(&self, scope: Scope) -> bool {
+        let Some(TabId::Folder(id)) = self.selected(scope) else {
+            return false;
+        };
+        self.tabs(scope).iter().any(|tab| matches!(tab, Tab::Folder(folder) if folder.id == id && folder.rules.exclude_muted))
+    }
+
     pub fn is_pinned(&self, scope: Scope, peer: PeerId) -> bool {
         let Some(TabId::Folder(id)) = self.selected(scope) else {
             return false;
@@ -569,6 +576,14 @@ impl FolderBook {
             return &[];
         }
         self.snapshot.as_ref().map_or(&[], FolderSet::tabs)
+    }
+
+    /// Leaving a custom folder for the ordinary/archive navigation is an
+    /// explicit user choice even while a refresh has no visible snapshot.
+    pub fn choose_standard(&mut self, scope: Scope) {
+        if self.active == Some(scope) && self.status != LoadStatus::Inactive {
+            self.selected = Some(TabId::All);
+        }
     }
 
     pub fn choose(&mut self, scope: Scope, id: TabId) -> bool {
@@ -795,6 +810,24 @@ pub fn lab_ordered_folder(pins: &[PeerId]) -> FolderSet {
                 include: HashSet::new(),
                 exclude: HashSet::new(),
                 rules: Rules::default(),
+            })),
+        ],
+    }
+}
+
+#[cfg(feature = "lab")]
+pub fn lab_rule_folder(rules: Rules) -> FolderSet {
+    FolderSet {
+        tabs: vec![
+            Tab::All,
+            Tab::Folder(Box::new(Folder {
+                id: 2,
+                title: "Тестовая папка".into(),
+                pinned: vec![],
+                pin_rank: HashMap::new(),
+                include: HashSet::new(),
+                exclude: HashSet::new(),
+                rules,
             })),
         ],
     }

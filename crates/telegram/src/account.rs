@@ -682,17 +682,28 @@ impl<'a> Connected<'a> {
                     .owner()?
                     .map(PeerId)
                     .ok_or(Failure::Identity)?;
-                let response = self
+                // A malformed/unsupported folder definition is a scoped
+                // read failure, not a reason to discard an authorized account.
+                let result = match self
                     .wire
-                    .invoke(&crate::folder_projection::request())
-                    .await?;
-                let result = crate::folder_projection::FolderSet::from_tl(response, own)
-                    .map_err(|_| Failure::Protocol)?;
-                self.folders_requested = true;
+                    .checked(&crate::folder_projection::request())
+                    .await
+                {
+                    Ok(response) => crate::folder_projection::FolderSet::from_tl(response, own)
+                        .map_err(|_| Failure::Protocol),
+                    Err(error @ (Failure::Protocol | Failure::Unsupported)) => Err(error),
+                    Err(error) => return Err(error),
+                };
+                let metadata = if result.is_ok() {
+                    self.folders_requested = true;
+                    self.folder_metadata.snapshot()
+                } else {
+                    Vec::new()
+                };
                 Event::Folders {
                     ticket,
-                    result: Ok(result),
-                    metadata: self.folder_metadata.snapshot(),
+                    result,
+                    metadata,
                 }
             }
             Command::History {

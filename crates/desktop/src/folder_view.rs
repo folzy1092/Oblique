@@ -3,12 +3,13 @@
 //! request correlation, dialog metadata and the existing chat-list rendering.
 
 use eframe::egui::{ScrollArea, Ui};
+use oblique_telegram::dialog_mute::{MuteState, UnixTime};
 use oblique_telegram::folder_projection::{
     DialogFacts, DialogMetadata, FolderBook, Kind, LoadStatus, MAX_DIALOGS, Tab, TabId, Visible,
 };
 use oblique_telegram::{Dialog, GroupInfo, GroupKind, PeerId, Scope};
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -43,6 +44,7 @@ pub(crate) struct FolderState {
     metadata: HashMap<PeerId, DialogMetadata>,
     pub unknown: usize,
     pub limited: bool,
+    mute_deadline: Option<i64>,
 }
 
 impl FolderState {
@@ -51,6 +53,7 @@ impl FolderState {
         self.metadata = HashMap::new();
         self.unknown = 0;
         self.limited = false;
+        self.mute_deadline = None;
     }
 
     pub fn custom(&self, scope: Scope) -> bool {
@@ -66,17 +69,41 @@ impl FolderState {
     }
 
     pub fn project(&mut self, scope: Scope, dialogs: &[Dialog]) -> Option<Visible> {
+        self.project_at(scope, dialogs, current_time())
+    }
+
+    fn mute_expired_at(&self, now: Option<UnixTime>) -> bool {
+        self.mute_deadline
+            .zip(now)
+            .is_some_and(|(deadline, now)| now.seconds() >= deadline)
+    }
+
+    pub fn mute_expired(&self) -> bool {
+        self.mute_expired_at(current_time())
+    }
+
+    pub fn schedule_mute_refresh(&self, ctx: &eframe::egui::Context) {
+        if let Some((deadline, now)) = self.mute_deadline.zip(current_time()) {
+            let delay = u64::try_from(deadline.saturating_sub(now.seconds())).unwrap_or_default();
+            ctx.request_repaint_after(Duration::from_secs(delay));
+        }
+    }
+
+    fn project_at(
+        &mut self,
+        scope: Scope,
+        dialogs: &[Dialog],
+        now: Option<UnixTime>,
+    ) -> Option<Visible> {
         self.unknown = 0;
         self.limited = false;
+        self.mute_deadline = None;
         if dialogs.len() > MAX_DIALOGS {
             self.limited = true;
             return None;
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_secs()).ok())
-            .and_then(|n| oblique_telegram::dialog_mute::UnixTime::new(n).ok());
+        let mut next_expiry = None;
+        let track_mute = self.book.filters_muted(scope);
         let facts: Vec<_> = dialogs
             .iter()
             .map(|d| {
@@ -90,7 +117,14 @@ impl FolderState {
                     Some(_) => Kind::Unknown,
                     None => metadata.map_or(Kind::Unknown, |m| m.kind),
                 };
-                let muted = now.and_then(|now| d.mute.effective(None, now).is_muted());
+                let state = now.map(|now| d.mute.effective(None, now));
+                // Hidden muted rows still have a deadline. An ordinary badge
+                // can only request a repaint for rows already visible.
+                if track_mute && let Some(MuteState::MutedUntil(at)) = state {
+                    next_expiry =
+                        Some(next_expiry.map_or(at.seconds(), |old: i64| old.min(at.seconds())));
+                }
+                let muted = state.and_then(MuteState::is_muted);
                 let read = if d.unread > 0 || d.unread_mark == Some(true) {
                     Some(false)
                 } else if d.unread_mark == Some(false) {
@@ -108,6 +142,7 @@ impl FolderState {
                 }
             })
             .collect();
+        self.mute_deadline = next_expiry;
         match self.book.visible(scope, &facts)? {
             Ok(visible) => {
                 self.unknown = visible.unknown;
@@ -119,6 +154,14 @@ impl FolderState {
             }
         }
     }
+}
+
+fn current_time() -> Option<UnixTime> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .and_then(|n| UnixTime::new(n).ok())
 }
 
 /// Draw above the existing dialog list. A selection does not open a chat or
@@ -251,5 +294,103 @@ mod tests {
         assert!(book.activate(b));
         assert!(surface(&book, a) == Surface::Hidden);
         assert!(surface(&book, b) == Surface::Refresh);
+    }
+    #[cfg(feature = "lab")]
+    #[test]
+    fn hidden_temporarily_muted_dialog_reappears_at_exact_deadline() {
+        use oblique_telegram::{
+            dialog_mute::{DialogMute, MuteSetting},
+            folder_projection::{Rules, lab_rule_folder},
+        };
+        let scope = Scope {
+            account: AccountId(1),
+            generation: 1,
+        };
+        let mut model = crate::model::Model::new(scope);
+        crate::model::fixture::load(&mut model, 2, 20);
+        let mut dialog = model.dialogs[0].clone();
+        dialog.group = None;
+        dialog.archived = false;
+        let peer = dialog.peer;
+        dialog.mute = DialogMute::Explicit(MuteSetting::Until(UnixTime::new(101).unwrap()));
+        let mut folders = FolderState::default();
+        folders.book.activate(scope);
+        let ticket = folders.book.begin(scope).unwrap();
+        folders.book.complete(
+            ticket,
+            Ok(lab_rule_folder(Rules {
+                contacts: true,
+                exclude_muted: true,
+                ..Default::default()
+            })),
+        );
+        folders.book.choose(scope, TabId::Folder(2));
+        folders.update(vec![DialogMetadata {
+            peer,
+            kind: Kind::Contact,
+            has_unread_mention: Some(false),
+        }]);
+        let now = |sec| Some(UnixTime::new(sec).unwrap());
+        assert!(
+            folders
+                .project_at(scope, std::slice::from_ref(&dialog), now(100))
+                .unwrap()
+                .peers
+                .is_empty()
+        );
+        assert!(!folders.mute_expired_at(now(100)));
+        assert!(folders.mute_expired_at(now(101)));
+        assert_eq!(
+            folders
+                .project_at(scope, &[dialog], now(101))
+                .unwrap()
+                .peers,
+            vec![peer]
+        );
+        assert!(!folders.mute_expired_at(now(101)));
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn archive_selection_during_folder_refresh_stays_archive_on_reply() {
+        use oblique_telegram::{Command, Event, folder_projection::lab_ordered_folder};
+        let scope = Scope {
+            account: AccountId(1),
+            generation: 1,
+        };
+        let mut model = crate::model::Model::new(scope);
+        crate::model::fixture::load(&mut model, 2, 20);
+        model.folders.book.activate(scope);
+        let first = model.folders.book.begin(scope).unwrap();
+        let first_peer = model.dialogs[0].peer;
+        model
+            .folders
+            .book
+            .complete(first, Ok(lab_ordered_folder(&[first_peer])));
+        model.folder_action(Action::Choose(scope, TabId::Folder(2)));
+        assert!(model.folders.custom(scope));
+        model.commands.clear();
+        model.folder_action(Action::Refresh(scope));
+        let refresh = model
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                Command::Folders { ticket } => Some(*ticket),
+                _ => None,
+            })
+            .unwrap();
+        model.select_folder(true);
+        assert!(model.archived);
+        model.ingest(
+            scope,
+            Event::Folders {
+                ticket: refresh,
+                result: Ok(lab_ordered_folder(&[first_peer])),
+                metadata: vec![],
+            },
+        );
+        assert!(model.archived);
+        assert!(!model.folders.custom(scope));
+        assert_eq!(model.folders.book.selected(scope), Some(TabId::All));
     }
 }

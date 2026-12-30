@@ -406,9 +406,7 @@ impl Model {
         }
     }
     pub fn select_folder(&mut self, archived: bool) {
-        self.folders
-            .book
-            .choose(self.scope, oblique_telegram::folder_projection::TabId::All);
+        self.folders.book.choose_standard(self.scope);
         self.resume.cancel();
         self.dialog_anchor = None;
         self.archived = archived;
