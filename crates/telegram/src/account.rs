@@ -49,6 +49,7 @@ struct Connected<'a> {
     unread_marks: crate::unread_mark::Loaded,
     typing: crate::typing::Ingress,
     reactions: crate::reaction_counts::Watches,
+    poll_watch: Option<(i64, std::sync::Weak<()>)>,
     restrictions: chats::PrivateRestrictions,
     calls: crate::calls::Monitor,
     targets: Targets,
@@ -383,6 +384,7 @@ impl<'a> Connected<'a> {
             unread_marks: Default::default(),
             typing: Default::default(),
             reactions: Default::default(),
+            poll_watch: None,
             restrictions: Default::default(),
             calls: Default::default(),
             targets: Targets::default(),
@@ -650,6 +652,10 @@ impl<'a> Connected<'a> {
                     return Err(Failure::Stale);
                 }
                 let result = crate::polls::open(&self.wire, scope, peer, id, ticket).await;
+                self.poll_watch = result
+                    .as_ref()
+                    .ok()
+                    .map(|view| (view.poll_id(), ticket.clone()));
                 Event::PollViewed { request, result }
             }
             Command::VotePoll {
@@ -1119,7 +1125,18 @@ impl<'a> Connected<'a> {
                     continue;
                 }
                 MessagePoll(u) => {
-                    if u.poll_id != 0 {
+                    if self
+                        .poll_watch
+                        .as_ref()
+                        .is_some_and(|(_, ticket)| ticket.strong_count() == 0)
+                    {
+                        self.poll_watch = None;
+                    }
+                    if self
+                        .poll_watch
+                        .as_ref()
+                        .is_some_and(|(poll, _)| *poll == u.poll_id)
+                    {
                         self.account
                             .emit(Event::PollChanged { poll: u.poll_id })
                             .await?;
