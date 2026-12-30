@@ -1205,7 +1205,10 @@ impl Model {
                     self.refilter();
                 }
             }
-            Event::HistoryReset { peer } => self.reset_history(peer),
+            Event::HistoryReset { peer } => {
+                crate::chats::poll::history_reset(self, peer);
+                self.reset_history(peer);
+            }
             Event::History { peer, .. } | Event::Search { peer, .. }
                 if self.group_unavailable(peer) => {}
             Event::Message(ref message) if self.group_unavailable(message.peer) => (),
