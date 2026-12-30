@@ -48,6 +48,46 @@ jobs:
           cargo test --workspace --locked
           cargo test --workspace --locked --all-features
 
+  check-windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare disposable private test directory
+        shell: pwsh
+        run: |
+          $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $dir = Join-Path $env:RUNNER_TEMP ("oblique-tests-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+          $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+          $acl.SetOwner($user)
+          $acl.SetAccessRuleProtection($true, $false)
+          $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+            $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+          $acl.AddAccessRule($rule)
+          Set-Acl -LiteralPath $dir -AclObject $acl -ErrorAction Stop
+          foreach ($key in @('TMP', 'TEMP', 'TMPDIR')) {
+            "$key=$dir" >> $env:GITHUB_ENV
+          }
+      - name: Verify native MSVC toolchain
+        shell: bash
+        run: |
+          rustc -vV
+          rustc -vV | tr -d '\r' | grep -Fx 'host: x86_64-pc-windows-msvc'
+          cargo fmt --all -- --check
+      - name: Lint production and feature combinations
+        shell: bash
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Test default and lab builds
+        shell: bash
+        run: |
+          cargo test --workspace --locked
+          cargo test --workspace --locked --all-features
+
   supply-chain:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
