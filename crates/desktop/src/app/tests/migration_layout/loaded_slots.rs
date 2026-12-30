@@ -105,6 +105,7 @@ fn page(peer: PeerId) -> tg::Event {
         archived: false,
         more: peer == PANES[0],
         dialogs: vec![tg::Dialog {
+            unread_mark: None,
             mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
             group: None,
             peer,

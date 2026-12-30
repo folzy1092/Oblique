@@ -31,8 +31,8 @@ fn second(wall: SystemTime) -> i32 {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Stamp {
-    date: i32,
-    live: bool,
+    pub(crate) date: i32,
+    pub(crate) live: bool,
 }
 
 impl Stamp {

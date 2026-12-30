@@ -46,6 +46,7 @@ struct Connected<'a> {
     cursors: [Cursor; 2],
     groups: crate::groups::Loaded,
     mutes: crate::mute::Loaded,
+    unread_marks: crate::unread_mark::Loaded,
     typing: crate::typing::Ingress,
     reactions: crate::reaction_counts::Watches,
     restrictions: chats::PrivateRestrictions,
@@ -358,6 +359,7 @@ impl<'a> Connected<'a> {
             cursors: Default::default(),
             groups: Default::default(),
             mutes: Default::default(),
+            unread_marks: Default::default(),
             typing: Default::default(),
             reactions: Default::default(),
             restrictions: Default::default(),
@@ -406,6 +408,7 @@ impl<'a> Connected<'a> {
             self.cursors = Default::default();
             self.groups = Default::default();
             self.mutes = Default::default();
+            self.unread_marks = Default::default();
             self.typing = Default::default();
             self.reactions = Default::default();
             self.restrictions = Default::default();
@@ -569,10 +572,11 @@ impl<'a> Connected<'a> {
                 self.cursors[index] = next;
                 self.mutes.watch(&mut dialogs, received);
                 if let Some(event) = self.groups.watch(&dialogs) {
-                    self.mutes
-                        .groups(&event, crate::mute::Stamp::uncertain(SystemTime::now()));
-                    self.account.emit(event).await?;
+                    self.group_update(event, crate::mute::Stamp::uncertain(SystemTime::now()))
+                        .await?;
                 }
+                self.unread_marks
+                    .watch(&mut dialogs, crate::mute::Stamp::uncertain(received));
                 Event::Dialogs {
                     archived,
                     dialogs,
@@ -809,9 +813,8 @@ impl<'a> Connected<'a> {
         // Hide stale previews, search hits, editors and export selections
         // before any rows from this response become actionable in the UI.
         if let Some(event) = self.groups.restrict_page(peer, &page.chats) {
-            self.mutes
-                .groups(&event, crate::mute::Stamp::uncertain(SystemTime::now()));
-            self.account.emit(event).await?;
+            self.group_update(event, crate::mute::Stamp::uncertain(SystemTime::now()))
+                .await?;
         }
         self.deleted(Some(peer), std::mem::take(&mut page.revoked))
             .await?;
@@ -839,6 +842,16 @@ impl<'a> Connected<'a> {
         Ok(())
     }
 
+    async fn group_update(
+        &mut self,
+        event: Event,
+        stamp: crate::mute::Stamp,
+    ) -> Result<(), Failure> {
+        self.mutes.groups(&event, stamp);
+        self.unread_marks.groups(&event, stamp);
+        self.account.emit(event).await
+    }
+
     async fn batch(
         &mut self,
         mut batch: UpdateAndPeers,
@@ -856,10 +869,12 @@ impl<'a> Connected<'a> {
             self.account.emit(event).await?;
         }
         if let Some(event) = self.groups.changes(&batch, owner) {
-            self.mutes.groups(&event, stamp);
-            self.account.emit(event).await?;
+            self.group_update(event, stamp).await?;
         }
         for event in self.mutes.changes(&batch, stamp) {
+            self.account.emit(event).await?;
+        }
+        for event in self.unread_marks.changes(&batch, stamp) {
             self.account.emit(event).await?;
         }
         // A live packet can contain conflicting projections of the same

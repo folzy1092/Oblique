@@ -22,6 +22,7 @@ pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 mod session;
 mod shot;
 mod typing;
+mod unread_mark;
 mod vault;
 mod wire;
 
@@ -317,6 +318,12 @@ pub enum Event {
         peer: PeerId,
         mute: dialog_mute::DialogMute,
     },
+    /// Manual server mark for an existing dialog. None removes an
+    /// unconfirmed hint. This never changes counters or read receipts.
+    DialogUnreadMark {
+        peer: PeerId,
+        marked: Option<bool>,
+    },
     DialogPinned {
         peer: PeerId,
         pinned: bool,
@@ -456,6 +463,8 @@ pub struct Dialog {
     pub top_message: MessageId,
     pub read_inbox_max_id: MessageId,
     pub unread: u32,
+    /// Manual server mark, independent of unread count and inbox position.
+    pub unread_mark: Option<bool>,
     pub pinned: bool,
     pub mute: dialog_mute::DialogMute,
     pub archived: bool,

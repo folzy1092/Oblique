@@ -25,6 +25,7 @@ mod roster;
 mod setup;
 mod theme;
 mod typing_state;
+pub mod unread_badge;
 mod updates;
 mod view;
 mod wizard;

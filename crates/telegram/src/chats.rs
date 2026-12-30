@@ -336,12 +336,15 @@ pub(crate) async fn dialogs(
         }
         let mute = crate::mute::project(&dialog.notify_settings);
         let Some(Identity { title, group }) = titles.remove(&peer) else {
-            // Keep the first row and pagination anchors, but two conflicting
-            // overrides in this folder's page cannot establish a mute hint.
-            if let Some(row) = result.iter_mut().find(|row| row.peer == peer)
-                && row.mute != mute
-            {
-                row.mute = crate::dialog_mute::DialogMute::Unknown;
+            // Keep the first row and pagination anchors. Conflicting copies
+            // invalidate only the corresponding hint in this folder's page.
+            if let Some(row) = result.iter_mut().find(|row| row.peer == peer) {
+                if row.mute != mute {
+                    row.mute = crate::dialog_mute::DialogMute::Unknown;
+                }
+                if row.unread_mark != Some(dialog.unread_mark) {
+                    row.unread_mark = None;
+                }
             }
             continue;
         };
@@ -358,6 +361,8 @@ pub(crate) async fn dialogs(
             } else {
                 preview
             },
+            unread_mark: (!matches!(group.as_deref(), Some(GroupInfo::Unavailable)))
+                .then_some(dialog.unread_mark),
             group,
             top_message: MessageId(dialog.top_message),
             read_inbox_max_id: MessageId(dialog.read_inbox_max_id),

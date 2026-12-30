@@ -230,11 +230,24 @@ pub enum DialogFilter {
     Pinned,
 }
 
+fn has_unread(dialog: &Dialog) -> bool {
+    crate::unread_badge::is_unread(dialog.unread, dialog.unread_mark)
+}
+
+pub(crate) fn unread_label(dialog: &Dialog, disable_rounding: bool) -> Option<String> {
+    use crate::unread_badge::{UnreadBadge, badge};
+    match badge(dialog.unread, dialog.unread_mark, disable_rounding) {
+        UnreadBadge::Hidden => None,
+        UnreadBadge::Dot => Some(String::new()),
+        UnreadBadge::Count(label) => Some(label),
+    }
+}
+
 impl DialogFilter {
     fn matches(self, dialog: &Dialog, archived: bool, query: &str) -> bool {
         let included = match self {
             Self::All => true,
-            Self::Unread => dialog.unread != 0,
+            Self::Unread => has_unread(dialog),
             Self::Pinned => dialog.pinned,
         };
         included
@@ -515,6 +528,7 @@ impl Model {
                 dialog.group.as_deref(),
                 Some(oblique_telegram::GroupInfo::Unavailable)
             ) {
+                dialog.unread_mark = None;
                 dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
             }
             pinned |= dialog.pinned;
@@ -738,6 +752,7 @@ impl Model {
     }
     pub fn read_failed(&self, peer: PeerId) -> bool {
         self.reads.get(&peer).is_some_and(|r| r.failed)
+            && self.dialog(peer).is_some_and(|d| d.unread > 0)
     }
 
     // Only the focused view calls this, with its last visible incoming row.
@@ -746,9 +761,11 @@ impl Model {
         if self.auth != Auth::Authorized
             || (self.primary != Some(peer) && self.secondary != Some(peer))
             || self.timelines.get(&peer).is_none_or(|t| t.passive)
-            || self
-                .dialog(peer)
-                .is_none_or(|d| through.0 <= d.read_inbox_max_id.0)
+            || self.dialog(peer).is_none_or(|d| {
+                // A stale cursor and changes to a manual mark cannot on
+                // their own establish that any message needs a receipt.
+                through.0 <= d.read_inbox_max_id.0 || d.unread == 0
+            })
             || self.reads.get(&peer).is_some_and(|r| !r.failed || !retry)
         {
             return;
@@ -779,7 +796,7 @@ impl Model {
         if through.0 < previous {
             return;
         }
-        let was_unread = dialog.unread != 0;
+        let was_unread = has_unread(dialog);
         dialog.read_inbox_max_id = through;
         if let Some(count) = unread {
             dialog.unread = count;
@@ -808,7 +825,7 @@ impl Model {
                 .count();
             dialog.unread -= read as u32;
         }
-        if self.dialog_filter == DialogFilter::Unread && was_unread != (dialog.unread != 0) {
+        if self.dialog_filter == DialogFilter::Unread && was_unread != has_unread(dialog) {
             self.refresh_filter_row(index);
         }
         if self
@@ -1078,7 +1095,9 @@ impl Model {
                         refilter = true;
                     }
                     if matches!(*info, oblique_telegram::GroupInfo::Unavailable) {
+                        dialog.unread_mark = None;
                         dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
+                        refilter |= self.dialog_filter == DialogFilter::Unread;
                         // A forbidden peer revokes the local history and any
                         // attachment selection. Keep the user's own draft.
                         if let Some(timeline) = self.timelines.get_mut(&peer) {
@@ -1098,7 +1117,9 @@ impl Model {
                     }
                     dialog.group = Some(info);
                 }
-                if refilter && !self.filter.is_empty() {
+                if refilter
+                    && (!self.filter.is_empty() || self.dialog_filter == DialogFilter::Unread)
+                {
                     self.refilter();
                 }
             }
@@ -1127,6 +1148,20 @@ impl Model {
                 request,
                 error,
             } => self.find_failed(peer, request, error),
+            Event::DialogUnreadMark { peer, marked } => {
+                if let Some(&index) = self.indices.get(&peer)
+                    && !self.group_unavailable(peer)
+                {
+                    let dialog = &mut self.dialogs[index];
+                    let was_unread = has_unread(dialog);
+                    dialog.unread_mark = marked;
+                    if self.dialog_filter == DialogFilter::Unread
+                        && was_unread != has_unread(dialog)
+                    {
+                        self.refresh_filter_row(index);
+                    }
+                }
+            }
             Event::DialogMute { peer, mute } => {
                 if let Some(&i) = self.indices.get(&peer)
                     && !self.group_unavailable(peer)
@@ -1289,6 +1324,7 @@ pub mod fixture {
         ];
         let (archive, inbox): (Vec<_>, Vec<_>) = (0..dialogs)
             .map(|i| Dialog {
+                unread_mark: None,
                 mute: if i == 1 {
                     oblique_telegram::dialog_mute::DialogMute::Explicit(
                         oblique_telegram::dialog_mute::MuteSetting::Forever,
@@ -1390,6 +1426,7 @@ mod tests {
             archived,
             dialogs: range
                 .map(|id| Dialog {
+                    unread_mark: None,
                     mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
                     group: None,
                     peer: PeerId(id),
@@ -1710,6 +1747,137 @@ mod tests {
         assert_eq!(m.dialog_filter(), DialogFilter::Pinned);
         m.ingest(m.scope, Event::Auth(Auth::Offline));
         assert_eq!(m.dialog_filter(), DialogFilter::All);
+    }
+
+    #[test]
+    fn manual_mark_with_no_unread_messages_does_not_trigger_a_read_receipt() {
+        let mut m = setup();
+        let peer = PeerId(1);
+        m.timelines.get_mut(&peer).unwrap().passive = false;
+        m.ingest(
+            scope(),
+            Event::DialogUnreadMark {
+                peer,
+                marked: Some(true),
+            },
+        );
+        for marked in [Some(true), None, Some(true), Some(false)] {
+            m.ingest(scope(), Event::DialogUnreadMark { peer, marked });
+            m.request_read(peer, MessageId(99), false);
+            assert!(m.commands.is_empty());
+        }
+        m.ingest(
+            scope(),
+            Event::Inbox {
+                peer,
+                through: MessageId(98),
+                unread: 1,
+            },
+        );
+        m.request_read(peer, MessageId(99), false);
+        assert!(matches!(
+            m.commands.as_slice(),
+            [Command::Read {
+                through: MessageId(99),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn no_retry_control_at_zero_and_no_automatic_retry_on_a_new_unread() {
+        let mut m = setup();
+        let peer = PeerId(1);
+        let inbox = |id, unread| Event::Inbox {
+            peer,
+            through: MessageId(id),
+            unread,
+        };
+        m.ingest(scope(), inbox(95, 1));
+        m.request_read(peer, MessageId(100), false);
+        let command = m.commands.pop().unwrap();
+        m.ingest(
+            scope(),
+            command
+                .failure_scope()
+                .failed(oblique_telegram::Failure::Busy),
+        );
+        assert!(m.read_failed(peer));
+        m.ingest(scope(), inbox(99, 0));
+        m.ingest(
+            scope(),
+            Event::DialogUnreadMark {
+                peer,
+                marked: Some(true),
+            },
+        );
+        assert!(!m.read_failed(peer));
+        m.request_read(peer, MessageId(100), true);
+        assert!(m.commands.is_empty());
+        m.ingest(scope(), inbox(99, 1));
+        assert!(m.read_failed(peer));
+        m.request_read(peer, MessageId(100), false);
+        assert!(m.commands.is_empty());
+        m.request_read(peer, MessageId(100), true);
+        assert_eq!(m.commands.len(), 1);
+    }
+
+    #[test]
+    fn manual_mark_changes_only_the_local_badge_and_filter_for_the_matching_scope() {
+        let mut m = setup();
+        let peer = PeerId(4);
+        let index = m.indices[&peer];
+        let stamp = m.dialogs[index].read_inbox_max_id;
+        let event = |marked| Event::DialogUnreadMark { peer, marked };
+        m.set_dialog_filter(DialogFilter::Unread);
+        let original = m.filtered.clone();
+        let stale = Scope {
+            generation: 7,
+            ..scope()
+        };
+        m.ingest(stale, event(Some(true)));
+        assert_eq!(m.filtered, original);
+        for _ in 0..2 {
+            m.ingest(scope(), event(Some(true)));
+        }
+        assert_eq!(m.filtered.len(), original.len() + 1);
+        assert!(m.filtered.contains(&index));
+        assert_eq!(m.dialogs[index].unread, 0);
+        assert_eq!(m.dialogs[index].read_inbox_max_id, stamp);
+        assert_eq!(unread_label(&m.dialogs[index], false).as_deref(), Some(""));
+        m.filter = "КИРИЛЛ".into();
+        m.edit_filter();
+        assert_eq!(m.filtered, [index]);
+        let inbox = |unread| Event::Inbox {
+            peer,
+            through: MessageId(1),
+            unread,
+        };
+        m.ingest(scope(), inbox(1000));
+        assert_eq!(
+            unread_label(&m.dialogs[index], false).as_deref(),
+            Some("999+")
+        );
+        assert_eq!(
+            unread_label(&m.dialogs[index], true).as_deref(),
+            Some("1000")
+        );
+        m.ingest(scope(), event(Some(false)));
+        assert_eq!(m.filtered, [index]);
+        m.ingest(scope(), event(Some(true)));
+        m.ingest(scope(), inbox(0));
+        assert_eq!(m.filtered, [index]);
+        m.ingest(scope(), event(None));
+        assert!(m.filtered.is_empty());
+        assert_eq!(unread_label(&m.dialogs[index], false), None);
+        m.filter = "нет совпадения".into();
+        m.edit_filter();
+        m.ingest(scope(), event(Some(true)));
+        assert!(m.filtered.is_empty());
+        assert!(m.commands.is_empty());
+        m.ingest(scope(), Event::Auth(Auth::Offline));
+        m.ingest(scope(), event(Some(true)));
+        assert!(m.dialogs.is_empty());
     }
 
     #[test]

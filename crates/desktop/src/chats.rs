@@ -17,6 +17,7 @@ mod reaction_counts;
 pub(crate) mod schedule;
 pub(crate) mod shot;
 pub(crate) mod typing;
+mod unread_mark;
 
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
@@ -599,31 +600,6 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         avatar(ui, center, radius, d.peer, &d.title, p);
                         center.x + radius + 11.
                     };
-                    let mut right = r.right() - 10.;
-                    if d.unread > 0 {
-                        let label = if d.unread >= 1000 && !s.theme.disable_number_rounding {
-                            "999+".into()
-                        } else {
-                            d.unread.to_string()
-                        };
-                        let galley = ui.painter().layout_no_wrap(
-                            label,
-                            FontId::proportional(12.),
-                            p.on_primary,
-                        );
-                        let width = (14. + galley.size().x).max(22.);
-                        let badge = Rect::from_center_size(
-                            pos2(right - width * 0.5, center.y + 10.),
-                            vec2(width, 22.),
-                        );
-                        ui.painter().rect_filled(badge, 11, p.primary);
-                        ui.painter().galley(
-                            badge.center() - galley.size() * 0.5,
-                            galley,
-                            p.on_primary,
-                        );
-                        right -= width + 6.;
-                    }
                     if d.pinned {
                         ui.painter().circle_filled(
                             pos2(r.right() - 19., center.y - 11.),
@@ -633,15 +609,22 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     }
                     let mut painter = ui.painter_at(Rect::from_min_max(
                         pos2(x, r.top()),
-                        pos2(right, r.bottom()),
+                        pos2(r.right() - 10., r.bottom()),
                     ));
-                    let preview_clip = painter.clip_rect();
+                    let mut preview_clip = painter.clip_rect();
                     if ui.is_rect_visible(r)
                         && let Some(until) = mutes
                             .now()
                             .and_then(|now| m.dialog_muted_until(d.peer, now))
                     {
                         mutes.paint(ui, &response, d.pinned, p.muted, until, &mut painter);
+                    }
+                    if let Some(label) =
+                        crate::model::unread_label(d, s.theme.disable_number_rounding)
+                    {
+                        let right = unread_mark::paint(ui, &response, &p, label);
+                        preview_clip.max.x = preview_clip.max.x.min(right);
+                        painter.shrink_clip_rect(preview_clip);
                     }
                     painter.text(
                         pos2(x, center.y - 10.),
