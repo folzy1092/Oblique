@@ -6,6 +6,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use super::{AccountSession, Id, MAX_PEERS, PeerInfo, Snapshot, VaultError, checked_id};
 use crate::{PeerId, Vault};
 
+#[cfg(test)]
+mod tests;
+
 // Match desktop dialog and timeline limits and the durable outbox capacity.
 const DIALOGS: usize = 100_000;
 const OPEN: usize = 12;
@@ -17,6 +20,7 @@ pub(super) struct Retention {
     // becomes a loaded dialog, rather than searching the queue for each row.
     ordinary: VecDeque<Id>,
     visible: VecDeque<Id>,
+    channels: VecDeque<Id>,
     // None while resident in the snapshot. Only an overflow dialog owns
     // a PeerInfo here; never keep two versions of an access reference.
     dialogs: HashMap<Id, Option<PeerInfo>>,
@@ -26,6 +30,12 @@ pub(super) struct Retention {
     // successful checkpoint. Never serialized or larger than the peer map.
     unsaved: HashSet<Id>,
     pub(super) revision: u64,
+}
+
+// A channel cursor may still be in MessageBoxes until the next flush.
+// Match Session::peer_ref rather than consulting only the saved positions.
+fn recoverable(peer: &PeerInfo) -> bool {
+    matches!(peer, PeerInfo::Channel { auth: Some(_), .. })
 }
 
 impl Retention {
@@ -54,10 +64,21 @@ impl Retention {
         owner == Some(id) || self.pending.contains(&id) || self.open.contains(&id)
     }
 
-    fn victim(&mut self, owner: Option<Id>, incoming: Id) -> Option<Id> {
+    fn victim(
+        &mut self,
+        peers: &HashMap<Id, PeerInfo>,
+        owner: Option<Id>,
+        incoming: Id,
+        channel: bool,
+    ) -> Option<Id> {
+        // Classify each resident at most once per queue, including after a
+        // v1 restore or a min channel acquiring a reference. Never walk the
+        // channel queue for every participant in a large batch.
         for _ in 0..self.ordinary.len() {
             let id = self.ordinary.pop_front()?;
-            if self.dialogs.contains_key(&id) {
+            if peers.get(&id).is_some_and(recoverable) {
+                self.channels.push_back(id);
+            } else if self.dialogs.contains_key(&id) {
                 self.visible.push_back(id);
             } else if self.required(owner, id) {
                 self.ordinary.push_back(id);
@@ -65,15 +86,30 @@ impl Retention {
                 return Some(id);
             }
         }
-        // Only the owner, pending recipients or active histories may move a
-        // displayed dialog out of the on-disk set. It stays usable in memory.
-        if self.required(owner, incoming) {
+        // An ordinary displayed dialog remains usable in memory when a
+        // channel or required peer needs a place in the disk snapshot.
+        let required = self.required(owner, incoming);
+        if required || channel {
             for _ in 0..self.visible.len() {
                 let id = self.visible.pop_front()?;
+                if peers.get(&id).is_some_and(recoverable) {
+                    self.channels.push_back(id);
+                } else if !self.required(owner, id) {
+                    return Some(id);
+                } else {
+                    self.visible.push_back(id);
+                }
+            }
+        }
+        // Only mandatory references may displace a usable channel when
+        // all 40,000 slots are otherwise protected.
+        if required {
+            for _ in 0..self.channels.len() {
+                let id = self.channels.pop_front()?;
                 if !self.required(owner, id) {
                     return Some(id);
                 }
-                self.visible.push_back(id);
+                self.channels.push_back(id);
             }
         }
         None
@@ -87,7 +123,7 @@ impl Retention {
         peer: PeerInfo,
     ) {
         if peers.len() == MAX_PEERS {
-            let Some(victim) = self.victim(owner, id) else {
+            let Some(victim) = self.victim(peers, owner, id, recoverable(&peer)) else {
                 // All entries protected. Skip incidental participants without
                 // turning cache pressure into a vault error or a disconnect.
                 if let Some(slot) = self.dialogs.get_mut(&id) {
@@ -121,10 +157,11 @@ impl Retention {
             if !old.extend_info(&peer) {
                 return Err(VaultError::Corrupt);
             }
+            let promote = owner == Some(id) || recoverable(old);
             if old.auth() != previous && peers.contains_key(&id) {
                 self.changed(id);
             }
-            if owner == Some(id) {
+            if promote {
                 self.promote(peers, owner, id);
             }
         } else {

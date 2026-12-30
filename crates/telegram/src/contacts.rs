@@ -62,7 +62,8 @@ pub(crate) async fn load(wire: &Wire) -> Result<(Vec<Contact>, References), Fail
         // never look like a confirmed empty one, nor cost the connection.
         e::contacts::Contacts::NotModified => return Err(Failure::Unsupported),
     };
-    if reply.contacts.len() > MAX_CONTACTS {
+    // One record per contact, and the owner's own.
+    if reply.contacts.len() > MAX_CONTACTS || reply.users.len() > MAX_CONTACTS + 1 {
         return Err(Failure::Unsupported);
     }
     let owner = wire.session.owner()?;
