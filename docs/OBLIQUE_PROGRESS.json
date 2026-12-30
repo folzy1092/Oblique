@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "base_sha": "995e3f84f2af57c442decc750114d39d7455e304",
-  "observed_at": "2026-12-30T22:54:01Z",
+  "observed_at": "2026-12-30T22:50:32Z",
   "method": "docs/RUST_PORT.md 20-scenario rubric (0–4); owner removed active-auth transfer #12. Equal weights; actual merged main only. This is expert implementation estimate, not lines of Rust or formal acceptance. Core subset 01–10,15,16,18,19. Update only with reviewed evidence for a new main milestone, preserve stable IDs and never infer from PR count.",
   "scenarios": [
     {
