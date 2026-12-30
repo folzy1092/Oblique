@@ -107,9 +107,6 @@ impl Tags {
             0
         };
         let start = 10 + len as u64 + footer;
-        if start > HEADER_BYTES {
-            return Err(Failure::TooLarge);
-        }
         if start + 4 > size {
             return Err(Failure::Format);
         }
@@ -121,12 +118,63 @@ impl Tags {
             return Err(Failure::Format);
         }
         if matches!(header[3], 3 | 4) && header[5] == 0 {
-            file.seek(SeekFrom::Start(10))?;
-            let mut bytes = vec![0; len];
-            file.read_exact(&mut bytes)?;
-            self.id3(header[3], &bytes);
+            if start <= HEADER_BYTES {
+                file.seek(SeekFrom::Start(10))?;
+                let mut bytes = vec![0; len];
+                file.read_exact(&mut bytes)?;
+                self.id3(header[3], &bytes);
+            } else {
+                // The tag may contain large embedded art. Read only bounded
+                // supported display frames, seeking over all other payloads.
+                self.large_id3(file, header[3], 10 + len as u64)?;
+            }
         }
         Ok(start)
+    }
+
+    fn large_id3(&mut self, file: &mut File, version: u8, end: u64) -> Result<(), Failure> {
+        use std::io::{Seek, SeekFrom};
+        let mut retained = Vec::new();
+        let mut pos = 10u64;
+        for _ in 0..256 {
+            if pos + 10 > end {
+                break;
+            }
+            file.seek(SeekFrom::Start(pos))?;
+            let mut frame = [0; 10];
+            file.read_exact(&mut frame)?;
+            let len = if version == 4 {
+                let Some(n) = syncsafe(&frame[4..8]) else {
+                    break;
+                };
+                n
+            } else {
+                u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize
+            };
+            if len == 0 || pos + 10 + len as u64 > end {
+                break;
+            }
+            let limit = match &frame[..4] {
+                b"TPE1" | b"TIT2" => 1025,
+                b"USLT" => 65537,
+                // Do not read oversized art. The decoder additionally checks
+                // the image payload, MIME-independent format and allocation.
+                b"APIC" => 1024 * 1024 + 1024,
+                _ => 0,
+            };
+            if frame[9] == 0
+                && len <= limit
+                && retained.len() + 10 + len <= HEADER_BYTES as usize - 256 * 10
+            {
+                retained.extend(frame);
+                let start = retained.len();
+                retained.resize(start + len, 0);
+                file.read_exact(&mut retained[start..])?;
+            }
+            pos += 10 + len as u64;
+        }
+        self.id3(version, &retained);
+        Ok(())
     }
 
     fn id3(&mut self, version: u8, mut bytes: &[u8]) {
