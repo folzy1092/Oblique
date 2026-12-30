@@ -5,23 +5,28 @@ use crate::{Error, Format, Metadata, Permission};
 use oblique_migration::plugin::{MAX_MANIFEST_BYTES, MAX_SOURCE_BYTES};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, str::Lines};
+use std::{borrow::Cow, collections::BTreeSet, str::Lines};
 
 const MAX_LIST: usize = 64;
+
+/// JSON escapes need an owned copy. Every check applies to the decoded text.
+#[derive(Deserialize)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Strings<'a> {
-    One(&'a str),
-    Many(Vec<&'a str>),
+    #[serde(borrow)]
+    One(Text<'a>),
+    Many(Vec<Text<'a>>),
 }
 
-impl<'a> Strings<'a> {
-    fn items(self) -> Result<Vec<&'a str>, Error> {
-        let items = match self {
-            Self::One("") => vec![],
-            Self::One(text) => text.split(',').take(MAX_LIST + 1).map(str::trim).collect(),
-            Self::Many(items) => items,
+impl Strings<'_> {
+    fn items(&self) -> Result<Vec<&str>, Error> {
+        let items: Vec<_> = match self {
+            Self::One(Text(text)) if text.is_empty() => vec![],
+            Self::One(Text(text)) => text.split(',').take(MAX_LIST + 1).map(str::trim).collect(),
+            Self::Many(items) => items.iter().map(|item| item.0.as_ref()).collect(),
         };
         if items.len() > MAX_LIST || items.iter().any(|s| s.is_empty() || s.len() > 256) {
             return Err(Error::Limit);
@@ -29,7 +34,7 @@ impl<'a> Strings<'a> {
         Ok(items)
     }
 
-    fn permissions(self) -> Result<Vec<Permission>, Error> {
+    fn permissions(&self) -> Result<Vec<Permission>, Error> {
         let mut result = vec![];
         for key in self.items()? {
             let permission = match key {
@@ -57,28 +62,28 @@ impl<'a> Strings<'a> {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fields<'a> {
-    #[serde(alias = "__id__")]
-    id: Option<&'a str>,
-    #[serde(alias = "__name__")]
-    name: Option<&'a str>,
-    #[serde(alias = "__version__")]
-    version: Option<&'a str>,
-    #[serde(alias = "__sdk_version__")]
-    sdk_version: Option<&'a str>,
+    #[serde(alias = "__id__", borrow)]
+    id: Option<Text<'a>>,
+    #[serde(alias = "__name__", borrow)]
+    name: Option<Text<'a>>,
+    #[serde(alias = "__version__", borrow)]
+    version: Option<Text<'a>>,
+    #[serde(alias = "__sdk_version__", borrow)]
+    sdk_version: Option<Text<'a>>,
     #[serde(alias = "__requirements__", borrow)]
     requirements: Option<Strings<'a>>,
     #[serde(alias = "__permissions__", borrow)]
     permissions: Option<Strings<'a>>,
-    #[serde(rename = "description", alias = "__description__")]
-    _description: Option<&'a str>,
-    #[serde(rename = "author", alias = "__author__")]
-    _author: Option<&'a str>,
-    #[serde(rename = "app_version", alias = "__app_version__")]
-    _app_version: Option<&'a str>,
-    #[serde(rename = "min_version", alias = "__min_version__")]
-    _min_version: Option<&'a str>,
-    #[serde(rename = "icon", alias = "__icon__")]
-    _icon: Option<&'a str>,
+    #[serde(rename = "description", alias = "__description__", borrow)]
+    _description: Option<Text<'a>>,
+    #[serde(rename = "author", alias = "__author__", borrow)]
+    _author: Option<Text<'a>>,
+    #[serde(rename = "app_version", alias = "__app_version__", borrow)]
+    _app_version: Option<Text<'a>>,
+    #[serde(rename = "min_version", alias = "__min_version__", borrow)]
+    _min_version: Option<Text<'a>>,
+    #[serde(rename = "icon", alias = "__icon__", borrow)]
+    _icon: Option<Text<'a>>,
     #[serde(rename = "desktop", alias = "__desktop__")]
     _desktop: Option<bool>,
 }
@@ -104,10 +109,10 @@ fn end(input: &str) -> Result<(), Error> {
     }
 }
 
-fn single(input: &str) -> Result<&str, Error> {
+fn single(input: &str) -> Result<Text<'_>, Error> {
     let (value, tail) = literal(input)?;
     end(tail)?;
-    Ok(value)
+    Ok(Text(Cow::Borrowed(value)))
 }
 
 fn strings<'a>(input: &'a str, lines: &mut Lines<'a>) -> Result<Strings<'a>, Error> {
@@ -135,7 +140,7 @@ fn strings<'a>(input: &'a str, lines: &mut Lines<'a>) -> Result<Strings<'a>, Err
                 return Err(Error::Limit);
             }
             let (item, tail) = literal(rest)?;
-            items.push(item);
+            items.push(Text(Cow::Borrowed(item)));
             rest = tail;
             needs_comma = true;
         }
@@ -235,7 +240,7 @@ pub(crate) fn parse(format: Format, bytes: &[u8], generation: [u8; 16]) -> Resul
     } else {
         declarations(text)?
     };
-    let id = fields.id.ok_or(Error::Manifest)?;
+    let id = fields.id.as_ref().ok_or(Error::Manifest)?.0.as_ref();
     if !(2..=32).contains(&id.len())
         || !id.as_bytes()[0].is_ascii_alphabetic()
         || !id
@@ -244,7 +249,7 @@ pub(crate) fn parse(format: Format, bytes: &[u8], generation: [u8; 16]) -> Resul
     {
         return Err(Error::Manifest);
     }
-    let name = fields.name.unwrap_or(id).trim();
+    let name = fields.name.as_ref().map_or(id, |name| &name.0).trim();
     if !(1..=80).contains(&name.chars().count())
         || !name
             .chars()
@@ -256,14 +261,19 @@ pub(crate) fn parse(format: Format, bytes: &[u8], generation: [u8; 16]) -> Resul
     Ok(Metadata {
         id: id.to_owned(),
         name: name.to_owned(),
-        version: version(fields.version.unwrap_or(default_version))?,
-        sdk_version: fields.sdk_version.map(version).transpose()?,
+        version: version(fields.version.as_ref().map_or(default_version, |v| &v.0))?,
+        sdk_version: fields.sdk_version.map(|v| version(&v.0)).transpose()?,
         requests_dependencies: fields
             .requirements
+            .as_ref()
             .map(Strings::items)
             .transpose()?
             .is_some_and(|v| !v.is_empty()),
-        permissions: fields.permissions.map(Strings::permissions).transpose()?,
+        permissions: fields
+            .permissions
+            .as_ref()
+            .map(Strings::permissions)
+            .transpose()?,
         format,
         bytes: bytes.len(),
         digest: Sha256::digest(bytes).into(),

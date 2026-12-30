@@ -139,6 +139,47 @@ fn explicit_elyx_json_only() {
 }
 
 #[test]
+fn json_escapes_are_decoded_before_every_check() {
+    let parse = |json: &str| manifest::parse(Format::ElyxMetadata, json.as_bytes(), [1; 16]);
+    // Python's json.dump writes other alphabets this way by default.
+    let m = parse(
+        r#"{"\u0069d":"de\u006do","name":"\u041f\u0440\u0438\u043c\u0435\u0440",
+            "version":"1\u002e2","description":"First line\nSecond \"line\"",
+            "requirements":["a\u002db"],"permissions":["\u0075i","net\u0077ork"]}"#,
+    )
+    .unwrap();
+    assert_eq!((m.id.as_str(), m.name.as_str()), ("demo", "Пример"));
+    assert_eq!(m.version, "1.2");
+    assert!(m.requests_dependencies);
+    assert_eq!(
+        m.permissions,
+        Some(vec![Permission::Ui, Permission::Network])
+    );
+    let list = parse(r#"{"id":"demo","permissions":"ui\u002cfiles"}"#).unwrap();
+    assert_eq!(
+        list.permissions,
+        Some(vec![Permission::Ui, Permission::Files])
+    );
+    for unsafe_text in [
+        r#"{"id":"demo","name":"a\u202eb"}"#,
+        r#"{"id":"demo","name":"a\u0000b"}"#,
+        r#"{"id":"demo","name":"a\nb"}"#,
+        r#"{"id":"demo","name":"\u200b"}"#,
+        r#"{"id":"demo","name":"\ud800"}"#,
+        r#"{"id":"d\u002e\u002e\u002fo"}"#,
+        r#"{"id":"\u0434emo"}"#,
+        r#"{"id":"demo","version":"1\u0020"}"#,
+        r#"{"id":"demo","\u0069d":"other"}"#,
+        r#"{"id":"demo","__\u0069d__":"other"}"#,
+        r#"{"id":"demo","requirements":["\u0020",""]}"#,
+    ] {
+        assert!(parse(unsafe_text).is_err(), "{unsafe_text}");
+    }
+    let long = format!(r#"{{"id":"demo","name":"{}"}}"#, r"\u0430".repeat(81));
+    assert!(parse(&long).is_err());
+}
+
+#[test]
 fn only_one_selected_legacy_child_or_standalone_file() {
     let (_dir, root) = sandbox();
     let folder = root.join("tdata/plugins");
