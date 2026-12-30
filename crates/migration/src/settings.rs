@@ -120,6 +120,11 @@ impl Value {
                             }
                         }
                         "" | "ghost" | "ai" => (),
+                        // maw_side_rail.cpp::ActiveIds ignores an ID it does
+                        // not know. Its preset reader accepts this alphabet.
+                        _ if name
+                            .bytes()
+                            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_')) => {}
                         _ => return Err(Error::InvalidSetting),
                     }
                 }
@@ -158,6 +163,14 @@ pub struct Skipped {
     pub local: u32,
     pub restricted: u32,
     pub other: u32,
+    /// Known settings whose value the pinned reader would also refuse. Older
+    /// records never contain them and keep their exact bytes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub invalid: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl Skipped {
@@ -209,6 +222,7 @@ impl Skipped {
             self.local,
             self.restricted,
             self.other,
+            self.invalid,
         ]
         .into_iter()
         .map(u64::from)
@@ -224,8 +238,12 @@ pub(crate) struct Counts {
 }
 
 impl Preferences {
+    /// An Oblique export is checksummed and must be exact. MawGram drops one
+    /// invalid value and keeps the rest (maw_presets_store.cpp::Sanitize), so
+    /// a single bad field must not hide every other choice. It is counted.
     pub(crate) fn parse<'a>(
         fields: impl IntoIterator<Item = (String, &'a RawValue)>,
+        exact: bool,
         counts: &mut Counts,
     ) -> Result<Self, Error> {
         let mut map = BTreeMap::new();
@@ -236,29 +254,39 @@ impl Preferences {
                 counts.skipped.record(&key);
                 continue;
             };
-            if raw.get().len() > 1024 {
-                return Err(Error::InvalidSetting);
-            }
-            let value: Value =
-                serde_json::from_str(raw.get()).map_err(|_| Error::InvalidSetting)?;
-            // These numbers identify distinct actions, not a magnitude. An
-            // unknown negative action must not become a reply on a double click.
-            let (safe, adjusted) = match (known, &value) {
-                ("maw_studio_bg_style", Value::Number(n)) if !(-1..=6).contains(n) => {
-                    (Value::Number(0), true)
+            let (safe, adjusted) = match Self::value(known, spec, raw) {
+                Ok(result) => result,
+                Err(error) if exact => return Err(error),
+                Err(_) => {
+                    counts.skipped.invalid += 1;
+                    continue;
                 }
-                ("double_click_incoming" | "double_click_outgoing", Value::Number(n))
-                    if !(0..=5).contains(n) =>
-                {
-                    (Value::Number(5), true)
-                }
-                _ => value.checked(spec)?,
             };
             counts.accepted += 1;
             counts.adjusted += usize::from(adjusted);
             map.insert(known.to_owned(), safe);
         }
         Ok(Self(map))
+    }
+
+    fn value(known: &str, spec: Rule, raw: &RawValue) -> Result<(Value, bool), Error> {
+        if raw.get().len() > 1024 {
+            return Err(Error::InvalidSetting);
+        }
+        let value: Value = serde_json::from_str(raw.get()).map_err(|_| Error::InvalidSetting)?;
+        // These numbers identify distinct actions, not a magnitude. An
+        // unknown negative action must not become a reply on a double click.
+        match (known, &value) {
+            ("maw_studio_bg_style", Value::Number(n)) if !(-1..=6).contains(n) => {
+                Ok((Value::Number(0), true))
+            }
+            ("double_click_incoming" | "double_click_outgoing", Value::Number(n))
+                if !(0..=5).contains(n) =>
+            {
+                Ok((Value::Number(5), true))
+            }
+            _ => value.checked(spec),
+        }
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
@@ -499,7 +527,8 @@ mod tests {
             let mut counts = Counts::default();
             let raw = RawValue::from_string(id.to_string()).unwrap();
             let key = "maw_studio_bg_style";
-            let prefs = Preferences::parse([(key.to_owned(), raw.as_ref())], &mut counts).unwrap();
+            let prefs =
+                Preferences::parse([(key.to_owned(), raw.as_ref())], true, &mut counts).unwrap();
             let valid = (-1..=6).contains(&id);
             assert_eq!(prefs.integer(key), Some(if valid { id } else { 0 }));
             assert_eq!((counts.accepted, counts.adjusted), (1, usize::from(!valid)));
@@ -512,8 +541,8 @@ mod tests {
             for number in [i32::MIN, -1, 0, 1, 2, 3, 4, 5, 6, i32::MAX] {
                 let mut counts = Counts::default();
                 let raw = RawValue::from_string(number.to_string()).unwrap();
-                let prefs =
-                    Preferences::parse([(key.to_owned(), raw.as_ref())], &mut counts).unwrap();
+                let prefs = Preferences::parse([(key.to_owned(), raw.as_ref())], true, &mut counts)
+                    .unwrap();
                 let unknown = !(0..=5).contains(&number);
                 assert_eq!(prefs.integer(key), Some(if unknown { 5 } else { number }));
                 assert_eq!(

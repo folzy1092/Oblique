@@ -283,6 +283,17 @@ fn lock_error(error: TryLockError) -> Error {
     }
 }
 
+/// Files that Finder and Explorer add to any folder a user opens. They hold
+/// view settings only. Ignore a plain file by name, never open or remove it.
+pub(crate) fn folder_metadata(dir: &Dir, name: &OsStr) -> bool {
+    [".DS_Store", "desktop.ini", "Thumbs.db"]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+        && dir
+            .symlink_metadata(name)
+            .is_ok_and(|meta| meta.is_file() && !is_link(&meta))
+}
+
 pub(crate) const JOURNAL_LOCK: &str = "oblique-migration-v1.lock";
 
 pub(crate) fn journal_lock(
@@ -295,8 +306,10 @@ pub(crate) fn journal_lock(
         Ok((file, meta)) if meta.len() == 0 => file,
         Ok(_) => return Err(Error::ProfileConflict),
         Err(Error::Missing) => {
-            if dir.entries()?.next().transpose()?.is_some() {
-                return Err(Error::ProfileConflict);
+            for entry in dir.entries()? {
+                if !folder_metadata(dir, &entry?.file_name()) {
+                    return Err(Error::ProfileConflict);
+                }
             }
             if !create {
                 return Ok(None);

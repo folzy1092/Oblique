@@ -775,6 +775,17 @@ impl Wizard {
                         review::display_fields(ui, display);
                     });
                 }
+                if let Some(skipped) = s.skipped_by_class
+                    && skipped.invalid > 0
+                {
+                    ui.colored_label(
+                        p.danger,
+                        format!(
+                            "Отброшено значений неверного типа — {}. Остальные параметры прочитаны.",
+                            skipped.invalid
+                        ),
+                    );
+                }
                 if let Some(skipped) = s.skipped_by_class {
                     ui.collapsing("Какие настройки пропущены", |ui| {
                         for (count, label) in [
@@ -795,6 +806,7 @@ impl Wizard {
                                 "Исключённые функции и их прежние варианты",
                             ),
                             (skipped.other, "Прочие неподдерживаемые параметры"),
+                            (skipped.invalid, "Известные параметры с неверным значением"),
                         ] {
                             if count > 0 {
                                 ui.label(format!("{count} · {label}"));
@@ -1195,6 +1207,14 @@ impl Wizard {
                             Some(review.first_layout)
                         };
                         Self::undo_effects(ui, active, p, effects, layout);
+                        if unlocked && let Some(result) = active.undo_result() {
+                            ui.collapsing(
+                                "Что изменится после отката",
+                                |ui| {
+                                    compare(ui, active, &result);
+                                },
+                            );
+                        }
                     }
                 }
                 if p.action(ui, "Подтвердить откат", true).clicked() {

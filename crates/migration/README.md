@@ -70,6 +70,13 @@ All source paths below are relative to Telegram/SourceFiles in that revision.
   The wizard uses `Preferences::explicit_differences` for the stored
   overrides and compares the projected UI separately. The lower-level
   `Preferences::differences` applies MawGram defaults on both sides.
+  A known MawGram setting with a value of the wrong type or range is dropped
+  on its own and counted, as in `maw_presets_store.cpp::Sanitize`. The other
+  settings stay available and the preview shows the count before confirming.
+  An unknown but well-formed side rail ID is skipped the same way as in
+  `maw_side_rail.cpp::ActiveIds` and counts as an adjustment. A file whose
+  known settings are all invalid is refused. A `.obliquepreset` is an exact
+  checksummed export, so one invalid value still refuses the whole file.
   Unknown and excluded values are left in the source. New reports retain
   counts only, grouped by plugin, connection, local, restricted and other
   fields. Earlier journals still show their aggregate count. The reader
@@ -88,6 +95,11 @@ All source paths below are relative to Telegram/SourceFiles in that revision.
   authorization deleted them.
 
 ## Transaction and recovery
+
+Finder and Explorer can add `.DS_Store`, `desktop.ini` or `Thumbs.db` to any
+folder a user opens. The journal ignores plain files with those names. It
+never opens or removes them. A link or a directory with such a name and any
+other unexpected entry still mean `Error::ProfileConflict`.
 
 Preview is read-only. The worker compares source directory and file identities
 and SHA-256 again under shared locks at commit and immediately before publication.
@@ -162,11 +174,17 @@ inputs, count differences and inputs shorter than their minimum v3 encoding
 already identify an overlay. Neither this marker nor the account list
 enters a portable export.
 
-Older readers cannot read a record with the new marker. Keep profiles
+Older readers cannot read a record with the new marker or with a nonzero
+count of invalid values. Keep profiles
 separate across development builds. An older unmarked record that is
 indistinguishable from a full v3 selection retains the original full-layout
 undo behavior. Check the preview before confirming. Never edit the journal
 to remove the marker.
+
+An undo restores the checkpoint taken before the import. MawGram presets
+have no light or dark choice, so undoing one keeps the theme selected by
+hand after it. A v3 file does choose the theme and its undo restores it.
+The dialog lists the resulting changes before confirmation.
 
 ### Publication and rollback
 

@@ -139,7 +139,7 @@ pub(crate) fn parse(
     if !root.is_empty() {
         return Err(Error::UnsupportedSchema);
     }
-    let prefs = Preferences::parse(source::raw_object(settings)?, counts)?;
+    let prefs = Preferences::parse(source::raw_object(settings)?, true, counts)?;
     Ok((roster, prefs))
 }
 

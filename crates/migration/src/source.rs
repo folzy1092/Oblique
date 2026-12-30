@@ -205,13 +205,13 @@ impl Source {
                         if name.is_empty() || name.encode_utf16().count() > 128 {
                             return Err(Error::Malformed);
                         }
-                        let prefs = Preferences::parse(raw_object(payload)?, &mut counts)?;
+                        let prefs = Preferences::parse(raw_object(payload)?, false, &mut counts)?;
                         if prefs.len() != 0 {
                             collection.push(prefs);
                         }
                     }
                 }
-                Preferences::parse(root, &mut counts)?
+                Preferences::parse(root, false, &mut counts)?
             }
             Kind::Preset { portable, .. } => {
                 let (set, native, extra) = parse_preset(root, *portable, &mut counts)?;
@@ -227,7 +227,11 @@ impl Source {
             }
         };
         if counts.accepted == 0 {
-            return Err(Error::NoSettings);
+            return Err(if counts.skipped.invalid > 0 {
+                Error::InvalidSetting
+            } else {
+                Error::NoSettings
+            });
         }
         // A portable export always replaces the reviewed main set. Its
         // default layer and the merge policy are independent choices.
@@ -394,7 +398,7 @@ fn parse_preset(
         None
     };
     let settings = take(&mut root, "settings")?;
-    let prefs = Preferences::parse(raw_object(settings)?, counts)?;
+    let prefs = Preferences::parse(raw_object(settings)?, portable, counts)?;
     if portable {
         let digest = take(&mut root, "sha256")?;
         if !root.is_empty()
