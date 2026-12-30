@@ -5,7 +5,8 @@ use super::{Route, active_window, may_copy, shot};
 use crate::model::Model;
 use eframe::egui;
 use oblique_telegram::{
-    Failure, GroupAction, GroupInfo, GroupKind, Message, MessageId, PeerId, Scope, TextKind,
+    Command, Failure, GroupAction, GroupInfo, GroupKind, Message, MessageId, PeerId, Scope,
+    TextKind,
 };
 use std::{
     sync::Arc,
@@ -35,6 +36,7 @@ impl Drop for PendingLink {
 pub(crate) fn panel_allowed(m: &Model, peer: PeerId) -> bool {
     if !may_copy(m, peer)
         || m.forward.is_some()
+        || m.poll.is_some()
         || m.shot.is_some()
         || m.change.is_some()
         || m.save_document.is_some()
@@ -101,11 +103,17 @@ pub(crate) fn input_allowed(input: &egui::InputState) -> bool {
     input.raw.viewport_id == egui::ViewportId::ROOT
         && active_window(input)
         && input.viewport().focused != Some(false)
-        && !input
-            .raw
-            .events
-            .iter()
-            .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+        && !input.raw.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::WindowFocused(false)
+                    | egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+            )
+        })
         && !input.viewport().close_requested()
         && !input.key_pressed(egui::Key::Escape)
 }
@@ -135,7 +143,25 @@ pub(crate) fn begin(ctx: &egui::Context, m: &mut Model, peer: PeerId, id: Messag
 }
 
 pub(crate) fn cancel(m: &mut Model) {
-    m.message_link = None;
+    if let Some(pending) = m.message_link.take() {
+        m.commands.retain(|c| !matches!(c, Command::CopyMessageLink { request, .. } if *request == pending.request));
+    }
+}
+
+/// A recovered history interval can contain the same visible row. Old
+/// consent cannot survive its replacement, even if the text is unchanged.
+pub(crate) fn history_reset(m: &mut Model, peer: Option<PeerId>) {
+    let affected = |p| peer.is_none_or(|target| target == p);
+    if m.message_link
+        .as_ref()
+        .is_some_and(|p| affected(p.source.peer))
+    {
+        cancel(m);
+    }
+    m.commands.retain(|c| match c {
+        Command::CopyMessageLink { source, .. } => !affected(source.peer),
+        _ => true,
+    });
 }
 
 pub(crate) fn revoke(m: &mut Model) {
@@ -528,5 +554,105 @@ mod tests {
         finished(&mut m, request, Err(Failure::Denied));
         assert!(m.error && m.message_link.is_none());
         assert!(!copied(&frame(&ctx, &mut m, true)));
+    }
+
+    #[test]
+    fn history_reset_revokes_matching_consent_and_preserves_unrelated_commands() {
+        let mut m = model();
+        let ctx = egui::Context::default();
+        let request = start(&ctx, &mut m);
+        let weak = Arc::downgrade(&m.message_link.as_ref().unwrap().ticket);
+        history_reset(&mut m, Some(PeerId(77)));
+        assert!(m.message_link.is_some());
+        assert!(
+            m.commands
+                .iter()
+                .any(|c| matches!(c, Command::CopyMessageLink { request: q, .. } if *q == request))
+        );
+        m.commands.push(Command::Dialogs { archived: true });
+        finished(&mut m, request, Ok(link()));
+        m.ingest(m.scope, Event::HistoryReset { peer: Some(PEER) });
+        assert!(m.message_link.is_none());
+        assert!(weak.upgrade().is_none());
+        assert!(
+            !m.commands
+                .iter()
+                .any(|c| matches!(c, Command::CopyMessageLink { .. }))
+        );
+        assert!(
+            m.commands
+                .iter()
+                .any(|c| matches!(c, Command::Dialogs { archived: true }))
+        );
+        finished(&mut m, request, Ok(link()));
+        assert!(!copied(&frame(&ctx, &mut m, true)));
+    }
+
+    #[test]
+    fn poll_in_other_pane_revokes_ready_link_without_canceling_poll() {
+        let mut m = model();
+        let other = PeerId(7);
+        let scope = m.scope;
+        m.ingest(
+            scope,
+            Event::Dialogs {
+                archived: false,
+                dialogs: vec![Dialog {
+                    group: None,
+                    peer: other,
+                    title: "Synthetic contact".into(),
+                    preview: String::new(),
+                    top_message: ID,
+                    read_inbox_max_id: ID,
+                    unread: 0,
+                    unread_mark: None,
+                    pinned: false,
+                    mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
+                    archived: false,
+                }],
+                more: false,
+            },
+        );
+        m.split_pick = true;
+        m.open(other);
+        m.commands.clear();
+        fixture::history(
+            &mut m,
+            other,
+            None,
+            vec![Message {
+                peer: other,
+                id: ID,
+                text: "Synthetic poll".into(),
+                text_kind: TextKind::Poll,
+                outgoing: false,
+                date: 123,
+                edited: false,
+                document: None,
+            }],
+        );
+        assert_eq!(m.primary, Some(PEER));
+        assert_eq!(m.secondary, Some(other));
+        let ctx = egui::Context::default();
+        let request = start(&ctx, &mut m);
+        let weak = Arc::downgrade(&m.message_link.as_ref().unwrap().ticket);
+        finished(&mut m, request, Ok(link()));
+        crate::chats::poll::begin(&mut m, other, ID);
+        assert!(m.poll.is_some());
+        assert!(!panel_allowed(&m, PEER));
+        assert!(!copied(&frame(&ctx, &mut m, true)));
+        assert!(m.message_link.is_none());
+        assert!(weak.upgrade().is_none());
+        assert!(m.poll.is_some());
+        assert!(
+            !m.commands
+                .iter()
+                .any(|c| matches!(c, Command::CopyMessageLink { .. }))
+        );
+        assert!(
+            m.commands
+                .iter()
+                .any(|c| matches!(c, Command::OpenPoll { peer, .. } if *peer == other))
+        );
     }
 }

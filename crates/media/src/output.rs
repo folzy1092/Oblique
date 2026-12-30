@@ -18,6 +18,11 @@ use crate::{
     decode::{Decoder, Mp3Analysis},
 };
 
+mod progress;
+mod resample;
+use progress::Progress;
+use resample::Resampler;
+
 type Frame = [f32; 2];
 const CAPACITY: usize = 16384;
 const REFILL: Duration = Duration::from_millis(12);
@@ -103,8 +108,7 @@ struct Sink<'a> {
     clock: Arc<Clock>,
     writer: Producer<Frame>,
     stream: audio::Stream,
-    last_count: u64,
-    last_change: Instant,
+    progress: Progress,
     rate: u32,
     // Keep about 125 ms queued, capped to the fixed capacity at high rates.
     spare: usize,
@@ -140,8 +144,7 @@ impl<'a> Sink<'a> {
             clock,
             writer,
             stream,
-            last_count: 0,
-            last_change: Instant::now(),
+            progress: Progress::new(format.sample_rate, format.channels),
             rate: format.sample_rate,
             start,
             spare: CAPACITY.saturating_sub(format.sample_rate as usize / 8),
@@ -150,13 +153,19 @@ impl<'a> Sink<'a> {
 
     fn poll(&mut self) -> Result<(), Failure> {
         self.control.check(self.ticket)?;
+        let format = self.stream.format();
+        let consumed = self.clock.consumed.load(Ordering::Acquire);
+        let advanced = self.progress.poll(
+            Instant::now(),
+            consumed,
+            format.sample_rate,
+            format.channels,
+            self.writer.is_abandoned(),
+        )?;
         self.clock
             .channels
-            .store(self.stream.format().channels as u8, Ordering::Release);
-        let consumed = self.clock.consumed.load(Ordering::Acquire);
-        if consumed != self.last_count {
-            self.last_change = Instant::now();
-            self.last_count = consumed;
+            .store(format.channels as u8, Ordering::Release);
+        if advanced {
             let elapsed = consumed * 1000 / u64::from(self.rate);
             let latency = self.stream.latency().unwrap_or_default().as_millis() as u64;
             let mut state = self.control.lock();
@@ -165,9 +174,6 @@ impl<'a> Sink<'a> {
             let position = (self.start + elapsed.saturating_sub(latency))
                 .min(state.duration.unwrap_or(u64::MAX));
             state.position = state.position.max(position);
-        } else if self.writer.is_abandoned() || self.last_change.elapsed() >= Duration::from_secs(2)
-        {
-            return Err(Failure::Device);
         }
         self.control.wait(self.ticket, REFILL)
     }
@@ -190,45 +196,19 @@ impl<'a> Sink<'a> {
             self.ticket,
             tail.min(Duration::from_secs(2)) + Duration::from_millis(24),
         )?;
+        // The last callback can drain the entire ring between polls.
+        // Device loss during the tail must not auto-advance the queue.
+        let format = self.stream.format();
+        self.progress.check_device(
+            format.sample_rate,
+            format.channels,
+            self.writer.is_abandoned(),
+        )?;
         let mut state = self.control.lock();
         self.control.check(self.ticket)?;
         // The device clock may be resampled and the seek already rounded to a
         // source frame. Once output drains, report the exact source position.
         state.position = end_ms;
-        Ok(())
-    }
-}
-
-// Non-native device rate only. Preserve phase across codec packet boundaries.
-// Native-rate output bypasses this conversion completely.
-struct Resampler {
-    last: Option<Frame>,
-    phase: u32,
-    source: u32,
-    target: u32,
-}
-
-impl Resampler {
-    fn feed(
-        &mut self,
-        next: Frame,
-        mut emit: impl FnMut(Frame) -> Result<(), Failure>,
-    ) -> Result<(), Failure> {
-        if self.source == self.target {
-            return emit(next);
-        }
-        let Some(prev) = self.last.replace(next) else {
-            return Ok(());
-        };
-        while self.phase < self.target {
-            let t = self.phase as f32 / self.target as f32;
-            emit([
-                prev[0] + t * (next[0] - prev[0]),
-                prev[1] + t * (next[1] - prev[1]),
-            ])?;
-            self.phase += self.source;
-        }
-        self.phase -= self.target;
         Ok(())
     }
 }
@@ -277,16 +257,19 @@ pub(crate) fn play(
     // Do not retain write exclusion for the entire track.
     drop(analysis);
     let mut sink = Sink::new(control, backend, ticket, rate, start)?;
-    let mut converter = Resampler {
-        last: None,
-        phase: 0,
-        source: rate,
-        target: sink.rate,
-    };
+    control.check(ticket)?;
+    let mut converter = Resampler::new(rate, sink.rate);
     loop {
-        control.check(ticket)?;
-        for sample in block.chunks_exact(channels) {
-            converter.feed([sample[0], sample[channels - 1]], |frame| sink.push(frame))?;
+        // A slow source may leave the device without any frames to play.
+        // Only count time spent waiting for queued frames to be consumed.
+        if sink.writer.slots() == CAPACITY {
+            sink.progress.idle();
+        }
+        for frames in block.chunks(1024 * channels) {
+            control.check(ticket)?;
+            for sample in frames.chunks_exact(channels) {
+                converter.feed([sample[0], sample[channels - 1]], |frame| sink.push(frame))?;
+            }
         }
         let Some(next) = decoder.next()? else { break };
         block = next;
@@ -294,9 +277,8 @@ pub(crate) fn play(
     if !decoder.eof_matches_timeline() {
         control.lock().invalidate_analysis(ticket);
     }
-    if let Some(last) = converter.last {
-        converter.feed(last, |frame| sink.push(frame))?;
-    }
+    control.check(ticket)?;
+    converter.finish(|frame| sink.push(frame))?;
     sink.finish(decoder.position_ms())
 }
 
@@ -339,12 +321,7 @@ mod tests {
             (48000, 48000),
             (192000, 8000),
         ] {
-            let mut converter = Resampler {
-                last: None,
-                phase: 0,
-                source,
-                target,
-            };
+            let mut converter = Resampler::new(source, target);
             let mut count = 0;
             let mut accept = |frame: Frame| {
                 assert_eq!(frame, [0.125, -0.25]);
@@ -354,9 +331,7 @@ mod tests {
             for _ in 0..source {
                 converter.feed([0.125, -0.25], &mut accept).unwrap();
             }
-            if let Some(last) = converter.last {
-                converter.feed(last, accept).unwrap();
-            }
+            converter.finish(accept).unwrap();
             assert_eq!(count, target);
         }
     }

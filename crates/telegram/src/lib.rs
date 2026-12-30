@@ -16,10 +16,16 @@ mod mute;
 pub use calls::IncomingCall;
 pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
+mod message_link;
 mod outbox;
+// The independently tested contract includes unsupported types and future
+// adapters; this first vertical deliberately admits only ordinary polls.
+#[allow(dead_code)]
+mod poll_state;
+mod polls;
+pub use polls::PollView;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
-mod message_link;
 mod session;
 mod shot;
 mod typing;
@@ -220,6 +226,21 @@ pub enum Command {
         request: u64,
         around: MessageId,
     },
+    /// Explicit read of a currently selected poll row.
+    OpenPoll {
+        request: u64,
+        scope: Scope,
+        peer: PeerId,
+        id: MessageId,
+        ticket: std::sync::Weak<()>,
+    },
+    /// Explicit vote/retract against the exact displayed opaque snapshot.
+    VotePoll {
+        request: u64,
+        view: PollView,
+        indices: Vec<usize>,
+        ticket: std::sync::Weak<()>,
+    },
     /// The native view holds the only strong ticket until cancellation or completion.
     Download {
         document: Document,
@@ -312,6 +333,8 @@ pub enum Auth {
 }
 
 pub enum Event {
+    /// A delayed common difference is independent of foreground actions.
+    SyncDelayed(bool),
     Auth(Auth),
     /// A fresh login was accepted remotely but failed local verification.
     /// This attempt must not be reused, and may appear in Telegram Devices.
@@ -394,6 +417,17 @@ pub enum Event {
         error: Failure,
     },
     Message(Message),
+    /// The same difference also establishes a new incoming delivery. Keep
+    /// the final edited projection without displaying the original first.
+    RecoveredMessage(Message),
+    PollViewed {
+        request: u64,
+        result: Result<PollView, Failure>,
+    },
+    /// A live independent update invalidates an open poll snapshot only.
+    PollChanged {
+        poll: i64,
+    },
     /// Display only, scoped to a previously projected ordinary direct text.
     /// Empty counts revoke the display. They never authorize a reaction.
     ReactionCounts {
@@ -529,6 +563,8 @@ pub enum TextKind {
     /// The outbox received an ID but no authoritative message projection.
     /// Explicit mutations need server preflight. Shortcuts stay disabled.
     Acknowledged,
+    /// Explicitly opened ordinary poll, not plain text or a mutation target.
+    Poll,
     /// For example, a caption, rich text or a forwarded post.
     Other,
 }
@@ -722,6 +758,11 @@ impl Telegram {
         if scope != self.scope {
             return Err(Failure::Stale);
         }
+        if matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
+        {
+            return Err(Failure::Stale);
+        }
         command.validate()?;
         if self.commands.is_closed() {
             return Err(Failure::Stopped);
@@ -826,6 +867,7 @@ pub enum FailureScope {
     Forward(u64),
     MessageLink(u64),
     Shot(u64),
+    Poll(u64),
     Dialogs(bool),
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
@@ -839,6 +881,10 @@ impl FailureScope {
         match self {
             Self::General => Event::Failed(error),
             Self::Forward(request) => Event::Forwarded {
+                request,
+                result: Err(error),
+            },
+            Self::Poll(request) => Event::PollViewed {
                 request,
                 result: Err(error),
             },
@@ -896,6 +942,9 @@ impl Command {
             Self::Forward { request, .. } => FailureScope::Forward(request),
             Self::CopyMessageLink { request, .. } => FailureScope::MessageLink(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
+            Self::OpenPoll { request, .. } | Self::VotePoll { request, .. } => {
+                FailureScope::Poll(request)
+            }
             Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
                 FailureScope::Search(peer, request)
             }
@@ -936,6 +985,15 @@ impl Command {
                 request, source, ..
             } => *request > 0 && message_link::valid(source),
             Self::CheckShot { rows, request, .. } => *request > 0 && shot::valid(rows),
+            Self::OpenPoll {
+                request, peer, id, ..
+            } => *request > 0 && peer.0 != 0 && id.0 > 0,
+            Self::VotePoll {
+                request,
+                view,
+                indices,
+                ..
+            } => *request > 0 && view.valid_selection(indices),
             Self::Send {
                 text,
                 reply_to,
