@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "base_sha": "0bc558296fdbfd807cf76af71a5ed91ccb4b0e11",
-  "observed_at": "2026-12-30T22:32:10Z",
+  "base_sha": "995e3f84f2af57c442decc750114d39d7455e304",
+  "observed_at": "2026-12-30T22:50:32Z",
   "method": "docs/RUST_PORT.md 20-scenario rubric (0–4); owner removed active-auth transfer #12. Equal weights; actual merged main only. This is expert implementation estimate, not lines of Rust or formal acceptance. Core subset 01–10,15,16,18,19. Update only with reviewed evidence for a new main milestone, preserve stable IDs and never infer from PR count.",
   "scenarios": [
     {
@@ -32,7 +32,7 @@
       "id": 5,
       "title": "Поиск и переход",
       "score": 3,
-      "evidence": "#25 0fd4058: поиск, контекст без read, scoped pending/retry; CI 52836033387."
+      "evidence": "#25 0fd4058: поиск, контекст без read, scoped pending/retry. #37 995e3f84: отдельный экран контактов и навигация, Tab на контакте без чата исправлен; точный PR CI52849673084 зеленый, общий main после слияния еще проверяется. Живой сценарий отдельно."
     },
     {
       "id": 6,
