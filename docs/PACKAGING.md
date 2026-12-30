@@ -92,6 +92,10 @@ installed. Verify real cross-version upgrades, interrupted installs, rollback,
 permissions, high-DPI input and native display behaviour before any release.
 
 [Checks](../.github/workflows/ci.yml) runs on pull requests and manual dispatch.
+Pull requests use `macos-26` for Rust checks. When a job expires in the
+hosted Apple Silicon queue, a manual run can select the other arm64 image
+(`macos-15` or `macos-26`). The runtime architecture check applies to both.
+Record the new run ID and ensure it tested the intended commit.
 [Native packages](../.github/workflows/native.yml) is manual on the project's
 main branch. Select one platform from the table or `all`. Only the selected
 build directory is uploaded as a three-day Actions artifact. Anyone with
