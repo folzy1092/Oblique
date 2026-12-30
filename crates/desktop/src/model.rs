@@ -15,7 +15,9 @@ pub(crate) mod dialog_search;
 mod draft_versions;
 mod history;
 mod history_reset;
+mod paired_drafts;
 mod reaction_counts;
+mod reconnect;
 mod retention;
 #[cfg(test)]
 mod scaling;
@@ -57,8 +59,20 @@ pub struct Sending {
     request: u64,
     text: String,
     reply: Option<MessageId>,
+    was_reply: bool,
+    restored_reply: bool,
+    // IME text in the otherwise blank field is not a committed replacement.
+    pub(crate) preedit: zeroize::Zeroizing<String>,
     replaced: bool,
     persistent: bool,
+}
+
+impl Sending {
+    // The active editor can already hold a different draft by this point.
+    pub(crate) fn preparing_preview(&self) -> Option<&str> {
+        (self.persistent && !crate::paste_guard::looks_like_secret(&self.text))
+            .then_some(self.text.as_str())
+    }
 }
 
 impl Drop for Sending {
@@ -335,11 +349,14 @@ pub struct Model {
     pub draft_changed: bool,
     pub replies: HashMap<PeerId, MessageId>,
     pub pending: Vec<Pending>,
+    pub sync_delayed: bool,
     pub notice: Option<String>,
     pub error: bool,
     pub pages: [DialogPage; 2],
     pub commands: Vec<Command>,
     send_options: HashMap<PeerId, SendOptions>,
+    reconnect: reconnect::Reconnect,
+    pairs: paired_drafts::Pairs,
     pub send_requested: HashMap<PeerId, Sending>,
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
     reads: HashMap<PeerId, Reading>,
@@ -387,11 +404,14 @@ impl Model {
             draft_changed: false,
             replies: HashMap::new(),
             pending: vec![],
+            sync_delayed: false,
             notice: None,
             error: false,
             pages: Default::default(),
             commands: vec![],
             send_options: HashMap::new(),
+            reconnect: Default::default(),
+            pairs: Default::default(),
             send_requested: HashMap::new(),
             draft_versions: HashMap::new(),
             reads: HashMap::new(),
@@ -575,6 +595,7 @@ impl Model {
             ) {
                 dialog.unread_mark = None;
                 dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
+                self.replies.remove(&dialog.peer);
             }
             pinned |= dialog.pinned;
             self.indices.insert(dialog.peer, self.dialogs.len());
@@ -701,6 +722,7 @@ impl Model {
         if self.send_options(peer) == options {
             return;
         }
+        self.cover_choices(peer);
         if self.guard.pending.as_ref().is_some_and(|p| p.peer == peer) {
             self.guard.pending = None;
         }
@@ -731,6 +753,9 @@ impl Model {
         {
             return;
         }
+        if !self.pair_allows_send(peer) || !self.check_restored_send(peer) {
+            return;
+        }
         if self.needs_warning(peer) {
             self.guard.pending = Some(crate::paste_guard::Prompt::new(self, peer, force_silent));
         } else {
@@ -740,6 +765,8 @@ impl Model {
     pub fn confirm_send(&mut self) {
         if let Some(prompt) = self.guard.pending.take()
             && prompt.current(self)
+            && self.pair_allows_send(prompt.peer)
+            && self.check_restored_send(prompt.peer)
         {
             self.enqueue_send(prompt.peer, prompt.force_silent);
         }
@@ -762,6 +789,9 @@ impl Model {
         // A volatile edit can cover an unrelated safe draft. Only a
         // persistent submission can retire a durable draft and its cursor.
         let persistent = !self.guard.transient(peer);
+        if selected != SendOptions::default() || reply_to.is_some() {
+            self.cover_choices(peer);
+        }
         let draft = persistent.then(|| {
             (
                 self.mark_submission(peer, request),
@@ -776,6 +806,9 @@ impl Model {
                 request,
                 text: text.clone(),
                 reply: reply_to,
+                was_reply: reply_to.is_some(),
+                restored_reply: self.reconnect.take_review(peer),
+                preedit: Default::default(),
                 replaced: false,
                 persistent,
             },
@@ -801,17 +834,11 @@ impl Model {
         })
     }
 
-    pub(crate) fn composer_edited(&mut self, peer: PeerId, was_transient: bool) {
+    pub(crate) fn composer_edited(&mut self, peer: PeerId) {
         if let Some(submitted) = self.send_requested.get_mut(&peer) {
-            // A temporary edit can cover the original saved draft. Once that
-            // draft is replaced, retyping its text cannot reinstate it.
-            let covered = (was_transient || self.guard.transient(peer))
-                && self.drafts.get(&peer.0) == Some(&submitted.text);
-            // A select-all replacement can produce identical bytes and cursor
-            // in one edit. The durable handoff retires the old generation, so
-            // the replacement still needs its own autosave.
-            self.draft_changed |= submitted.persistent && !submitted.replaced && !covered;
-            submitted.replaced |= !covered;
+            // The first persistent text stays in drafts until staging. Its
+            // identity is independent of the bytes typed into the next field.
+            submitted.replaced = !submitted.persistent || self.resume.view.second(peer).is_some();
         }
     }
     pub fn read_failed(&self, peer: PeerId) -> bool {
@@ -951,18 +978,15 @@ impl Model {
             {
                 return;
             }
-            if !submitted.replaced {
-                let current = self.awaiting_submission(peer);
-                if submitted.persistent && (current || self.drafts.get(&peer.0) == Some(&text)) {
-                    self.drafts.remove(&peer.0);
-                    self.resume.view.set_cursor(peer, None);
-                    self.draft_changed = true;
+            if submitted.persistent {
+                if self.drafts.get(&peer.0) == Some(&text) {
+                    self.retire_sent_draft(peer);
                 }
+            } else if !submitted.replaced {
+                let current = self.awaiting_submission(peer);
                 if current {
                     self.guard.forget(peer);
-                    if !submitted.persistent
-                        && let Some(t) = self.timelines.get_mut(&peer)
-                    {
+                    if let Some(t) = self.timelines.get_mut(&peer) {
                         // The editor still holds the transient text's selection.
                         t.restore_cursor = self.resume.view.cursor(peer).or_else(|| {
                             self.drafts.get(&peer.0).map(|draft| draft.chars().count())
@@ -1000,13 +1024,18 @@ impl Model {
             Event::PollChanged { poll } => crate::chats::poll::changed(self, poll),
             Event::Auth(auth) => {
                 if auth != Auth::Authorized {
+                    self.sync_delayed = false;
                     crate::chats::forward::cancel(self);
                     crate::chats::poll::cancel(self);
                     self.shot = None;
                     self.typing.clear();
                     self.incoming_call = None;
                     self.settle_consumed(None);
+                    self.suspend_pairs(auth);
+                    self.suspend_choices(auth);
                     self.suspend_view();
+                } else if self.auth != Auth::Authorized {
+                    self.restore_choices();
                 }
                 self.auth = auth;
                 self.qr = None;
@@ -1069,6 +1098,9 @@ impl Model {
                     self.incoming_call = hint.filter(|h| !h.remaining().is_zero());
                 }
                 return;
+            }
+            Event::SyncDelayed(delayed) => {
+                self.sync_delayed = delayed && self.auth == Auth::Authorized;
             }
             Event::Failed(err) => self.fail_action(crate::errors::network(err)),
             Event::LoginFailed(err) => self.fail_action(format!(
@@ -1147,26 +1179,8 @@ impl Model {
                     .is_some_and(|s| s.request == request)
                 {
                     self.settle_consumed(Some(peer));
-                    let restore = self.awaiting_submission(peer) && !self.group_unavailable(peer);
-                    if let Some(submitted) = self.send_requested.remove(&peer)
-                        && restore
-                    {
-                        if let Some(reply) = submitted.reply {
-                            self.replies.entry(peer).or_insert(reply);
-                        }
-                        if submitted.selected != SendOptions::default() {
-                            self.send_options.entry(peer).or_insert(submitted.selected);
-                        }
-                        if let Some(t) = self.timelines.get_mut(&peer) {
-                            let saved = if submitted.persistent {
-                                self.resume.view.cursor(peer)
-                            } else {
-                                // The saved cursor belongs to the underlying safe draft.
-                                None
-                            };
-                            t.restore_cursor =
-                                saved.or_else(|| Some(submitted.text.chars().count()));
-                        }
+                    if let Some(submitted) = self.send_requested.remove(&peer) {
+                        self.restore_submission(peer, submitted);
                     }
                     self.network_error(error);
                 } else if self
@@ -1210,7 +1224,12 @@ impl Model {
                                 ..Default::default()
                             };
                         }
-                        self.replies.remove(&peer);
+                        if self.replies.remove(&peer).is_some()
+                            && self.resume.view.second(peer).is_some()
+                        {
+                            self.reconnect.require_reply(peer);
+                        }
+                        self.pairs.revoke(Some(peer), None);
                         if let Some(submitted) = self.send_requested.get_mut(&peer) {
                             submitted.reply = None;
                         }
@@ -1240,6 +1259,13 @@ impl Model {
                 }
             }
             Event::HistoryReset { peer } => {
+                self.pairs.revoke(peer, None);
+                for &p in self.replies.keys() {
+                    if peer.is_none_or(|target| target == p) && self.resume.view.second(p).is_some()
+                    {
+                        self.reconnect.require_reply(p);
+                    }
+                }
                 crate::chats::poll::history_reset(self, peer);
                 self.reset_history(peer);
             }
@@ -1343,7 +1369,24 @@ impl Model {
                     }
                 }
             }
-            Event::Deleted { peer, ids } => self.deleted(peer, ids),
+            Event::Deleted { peer, ids } => {
+                self.pairs.revoke(peer, Some(&ids));
+                let active: Vec<_> = self
+                    .replies
+                    .keys()
+                    .copied()
+                    .filter(|p| {
+                        peer.is_none_or(|target| target == *p)
+                            && self.resume.view.second(*p).is_some()
+                    })
+                    .collect();
+                self.deleted(peer, ids);
+                for p in active {
+                    if !self.replies.contains_key(&p) {
+                        self.reconnect.require_reply(p);
+                    }
+                }
+            }
             Event::Pending {
                 options,
                 request,
@@ -1618,6 +1661,24 @@ mod tests {
         fixture::load(&mut m, 10, 100);
         m
     }
+    #[test]
+    fn sync_warning_survives_other_notices_but_not_disconnection() {
+        let mut m = setup();
+        m.notice = Some("pending".into());
+        m.ingest(scope(), Event::SyncDelayed(true));
+        assert!(m.sync_delayed);
+        assert_eq!(m.notice.as_deref(), Some("pending"));
+        m.ingest(scope(), Event::SyncDelayed(false));
+        assert!(!m.sync_delayed);
+        assert_eq!(m.notice.as_deref(), Some("pending"));
+        m.ingest(scope(), Event::SyncDelayed(true));
+        m.ingest(scope(), Event::Auth(Auth::Offline));
+        assert!(!m.sync_delayed);
+        m.ingest(scope(), Event::SyncDelayed(true));
+        m.ingest(scope(), Event::Auth(Auth::Authorized));
+        assert!(!m.sync_delayed);
+    }
+
     fn page(archived: bool, range: std::ops::RangeInclusive<i64>, more: bool) -> Event {
         Event::Dialogs {
             archived,
