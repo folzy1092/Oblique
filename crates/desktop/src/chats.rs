@@ -13,6 +13,7 @@ mod inactive;
 pub(crate) mod indicators;
 mod markers;
 mod pending;
+pub(crate) mod poll;
 mod reaction_counts;
 pub(crate) mod schedule;
 pub(crate) mod shot;
@@ -881,6 +882,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut last = None;
     let mut reply = None;
     let mut clicked = None;
+    let mut open_poll = None;
     let mut save = None;
     let mut forward_id = None;
     let mut snapshot = None;
@@ -1057,7 +1059,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             );
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(
-                    if message.document.is_some() {
+                    if message.document.is_some()
+                        || message.text_kind == oblique_telegram::TextKind::Poll
+                    {
                         egui::Role::Button
                     } else {
                         egui::Role::Label
@@ -1079,6 +1083,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 && response.clicked()
             {
                 save = Some(file.clone());
+            }
+            if can_copy
+                && message.text_kind == oblique_telegram::TextKind::Poll
+                && response.clicked()
+            {
+                open_poll = Some(message.id);
             }
             response.context_menu(|ui| {
                 if let Some(file) = &message.document
@@ -1129,7 +1139,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     ui.close();
                 }
             });
-            if response.clicked_by(egui::PointerButton::Primary) {
+            if response.clicked_by(egui::PointerButton::Primary)
+                && message.text_kind != oblique_telegram::TextKind::Poll
+            {
                 clicked = Some((index, response));
             }
             bubbles::shape(message, upper.joined, edge.joined, p.bubble_radius, theme).paint(
@@ -1162,6 +1174,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     if let Some(id) = reply {
         m.replies.insert(peer, id);
+    }
+    if let Some(id) = open_poll {
+        poll::begin(m, peer, id);
     }
     if let Some((index, response)) = clicked {
         double_click::handle(m, peer, index, &response, theme);
@@ -1743,6 +1758,7 @@ pub fn render(
     details::modal(ui.ctx(), m, p, split);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split);
+    poll::show(ui.ctx(), m, split);
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
     }
