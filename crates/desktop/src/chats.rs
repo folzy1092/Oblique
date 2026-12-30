@@ -551,46 +551,64 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                             d.title.as_str(),
                         )
                     });
-                    if response.clicked() {
-                        picked = Some((d.peer, response.clicked_by(egui::PointerButton::Primary)));
+                    // egui resolves pointer clicks using the preceding frame's
+                    // rectangles. A promotion/filter/archive update may move this
+                    // peer before the current release is rendered. Keep keyboard
+                    // and accessibility activation separate from pointer hit tests.
+                    let pointer = response.clicked_by(egui::PointerButton::Primary);
+                    let released_here = response
+                        .interact_pointer_pos()
+                        .is_some_and(|pos| response.interact_rect.contains(pos));
+                    if response.clicked() && (!pointer || released_here) {
+                        picked = Some((d.peer, pointer));
                     }
-                    response.context_menu(|ui| {
-                        if ui
-                            .button(if d.pinned {
-                                "Открепить"
-                            } else {
-                                "Закрепить"
-                            })
-                            .clicked()
-                        {
-                            m.commands.push(Command::PinDialog {
-                                peer: d.peer,
-                                pinned: !d.pinned,
-                            });
-                            ui.close();
-                        }
-                        if ui
-                            .button(if d.archived {
-                                "Вернуть из архива"
-                            } else {
-                                "В архив"
-                            })
-                            .clicked()
-                        {
-                            m.commands.push(Command::Archive {
-                                peer: d.peer,
-                                archived: !d.archived,
-                            });
-                            ui.close();
-                        }
-                        let alongside = ui.button("Открыть рядом");
-                        if alongside.clicked() {
-                            m.split_pick = true;
-                            picked =
-                                Some((d.peer, alongside.clicked_by(egui::PointerButton::Primary)));
-                            ui.close();
-                        }
-                    });
+                    if response.secondary_clicked() && !released_here {
+                        // Do not open or retain a menu for the old row rectangle.
+                        egui::Popup::close_id(
+                            ui.ctx(),
+                            egui::Popup::default_response_id(&response),
+                        );
+                    } else {
+                        response.context_menu(|ui| {
+                            if ui
+                                .button(if d.pinned {
+                                    "Открепить"
+                                } else {
+                                    "Закрепить"
+                                })
+                                .clicked()
+                            {
+                                m.commands.push(Command::PinDialog {
+                                    peer: d.peer,
+                                    pinned: !d.pinned,
+                                });
+                                ui.close();
+                            }
+                            if ui
+                                .button(if d.archived {
+                                    "Вернуть из архива"
+                                } else {
+                                    "В архив"
+                                })
+                                .clicked()
+                            {
+                                m.commands.push(Command::Archive {
+                                    peer: d.peer,
+                                    archived: !d.archived,
+                                });
+                                ui.close();
+                            }
+                            let alongside = ui.button("Открыть рядом");
+                            if alongside.clicked() {
+                                m.split_pick = true;
+                                picked = Some((
+                                    d.peer,
+                                    alongside.clicked_by(egui::PointerButton::Primary),
+                                ));
+                                ui.close();
+                            }
+                        });
+                    }
                     if selected || response.hovered() || response.has_focus() {
                         ui.painter().rect_filled(
                             r,
@@ -1664,6 +1682,7 @@ pub fn render(
     crate::attachment::status(ui, m);
     let w = ui.available_width();
     let compact = w < 790.;
+    m.apply_dialog_order();
     let keys = chat_keys::handle(ui.ctx(), m, compact);
     let mut route = None;
     if s.quick && !compact {
@@ -1691,20 +1710,28 @@ pub fn render(
                                     .take(2)
                                     .collect()
                             };
+                            let fill = if Some(d.peer) == m.primary {
+                                p.selected
+                            } else {
+                                p.panel
+                            };
+                            let id = egui::Id::unique(("quick-chat", m.scope, d.peer));
+                            let scope = egui::UiBuilder::new().scope_id(id);
+                            let button = Button::new(title).corner_radius(15).fill(fill);
                             let response = ui
-                                .add(Button::new(title).corner_radius(15).fill(
-                                    if Some(d.peer) == m.primary {
-                                        p.selected
-                                    } else {
-                                        p.panel
-                                    },
-                                ))
+                                .scope_builder(scope, |ui| ui.add(button))
+                                .inner
                                 .on_hover_text(&d.title);
+                            // Hit testing used last frame's rectangles. A live
+                            // reorder can also happen on the release frame.
                             if response.clicked() {
-                                pick = Some((
-                                    d.peer,
-                                    response.clicked_by(egui::PointerButton::Primary),
-                                ));
+                                let pointer = response.clicked_by(egui::PointerButton::Primary);
+                                let released_here = response
+                                    .interact_pointer_pos()
+                                    .is_some_and(|pos| response.interact_rect.contains(pos));
+                                if !pointer || released_here {
+                                    pick = Some((d.peer, pointer));
+                                }
                             }
                         }
                     });
