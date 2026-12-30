@@ -22,6 +22,11 @@ pub struct Checkpoint {
     layout: Option<[bool; 2]>,
     #[serde(default = "crate::paste_guard::default_enabled")]
     paste_guard: bool,
+    // The import left the light or dark choice as it was, which is always so
+    // for a MawGram preset. Its undo must not take back a theme selected by
+    // hand after it. Older records omit this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keep_night: bool,
 }
 
 impl Settings {
@@ -34,6 +39,7 @@ impl Settings {
             quick: self.quick,
             layout: Some([self.compact, self.profile]),
             paste_guard: self.paste_guard,
+            keep_night: false,
         }
     }
 
@@ -49,15 +55,21 @@ impl Settings {
         for profile in history {
             let profile = profile?;
             let id = profile.selection_digest()?;
-            if let Some((after, display, sparse)) = next {
-                let mut prior = Settings::default();
-                prior.restore_import(Some(&profile));
-                undo.push(prior.first_checkpoint(Some(id), after, display, sparse));
+            let mut prior = Settings::default();
+            prior.restore_import(Some(&profile));
+            let night = prior.theme.night;
+            if let Some((after, display, sparse, selected)) = next {
+                let mut step = prior.first_checkpoint(Some(id), after, display, sparse);
+                step.keep_night = night == selected;
+                undo.push(step);
             }
-            next = Some((id, profile.display(), profile.inherits_display()));
+            next = Some((id, profile.display(), profile.inherits_display(), night));
         }
-        if let Some((after, display, _)) = next {
-            undo.push(Settings::default().first_checkpoint(None, after, display, false));
+        if let Some((after, display, _, selected)) = next {
+            let initial = Settings::default();
+            let mut step = initial.first_checkpoint(None, after, display, false);
+            step.keep_night = initial.theme.night == selected;
+            undo.push(step);
         }
         undo.reverse();
         self.import_undo = undo;
@@ -97,9 +109,46 @@ impl Settings {
     }
 
     pub fn undo_effects(&self) -> Option<(Theme, bool)> {
+        self.undo_result()
+            .map(|result| (result.theme, result.paste_guard))
+    }
+
+    /// What the last checkpoint would leave on screen. For review only.
+    pub fn undo_result(&self) -> Option<Settings> {
+        let mut result = Settings {
+            theme: self.theme,
+            wallpaper: self.wallpaper,
+            compact: self.compact,
+            quick: self.quick,
+            profile: self.profile,
+            paste_guard: self.paste_guard,
+            ..Default::default()
+        };
+        result.restore_checkpoint(self.import_undo.last()?);
+        Some(result)
+    }
+
+    /// The theme that a manual choice after the import keeps through its undo.
+    pub fn undo_keeps_night(&self) -> Option<Option<bool>> {
         self.import_undo
             .last()
-            .map(|step| (step.theme, step.paste_guard))
+            .filter(|step| step.keep_night && step.theme.night != self.theme.night)
+            .map(|_| self.theme.night)
+    }
+
+    fn restore_checkpoint(&mut self, step: &Checkpoint) {
+        let night = self.theme.night;
+        self.theme = step.theme;
+        if step.keep_night {
+            self.theme.night = night;
+        }
+        self.wallpaper = step.wallpaper;
+        self.quick = step.quick;
+        if let Some([compact, profile]) = step.layout {
+            self.compact = compact;
+            self.profile = profile;
+        }
+        self.paste_guard = step.paste_guard;
     }
 
     pub fn can_finish_undo(&self, selected: Option<[u8; 32]>) -> bool {
@@ -112,14 +161,7 @@ impl Settings {
         if self.can_finish_undo(selected)
             && let Some(step) = self.import_undo.pop()
         {
-            self.theme = step.theme;
-            self.wallpaper = step.wallpaper;
-            self.quick = step.quick;
-            if let Some([compact, profile]) = step.layout {
-                self.compact = compact;
-                self.profile = profile;
-            }
-            self.paste_guard = step.paste_guard;
+            self.restore_checkpoint(&step);
             return true;
         }
         false
@@ -179,7 +221,15 @@ impl Settings {
             }
             self.import_undo.push(step);
         }
+        let night = self.theme.night;
         self.preview_change(current, sparse, unlocked);
+        if unlocked
+            && !undo
+            && after.is_some()
+            && let Some(step) = self.import_undo.last_mut()
+        {
+            step.keep_night = night == self.theme.night;
+        }
         true
     }
 
@@ -925,5 +975,59 @@ mod tests {
         let previous = rollback(&dest).unwrap();
         restored.apply_change(Some(&selected), previous.as_ref(), true, None, true);
         assert_eq!(serde_json::to_vec(&restored).unwrap(), original);
+    }
+
+    #[test]
+    fn undo_keeps_a_theme_picked_after_a_preset_that_could_not_change_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&temp).unwrap();
+        let input = root.join("accent.mawpreset");
+        let dst = root.join("import");
+        let run = AtomicBool::new(false);
+        fs::write(
+            &input,
+            r##"{"format":"mawgram-preset-v1","settings":{"maw_accent_color":"#865311"}}"##,
+        )
+        .unwrap();
+        let plan = preview_preset(&input)
+            .unwrap()
+            .review_against(None)
+            .unwrap();
+        let now = plan.commit(&dst, &run).unwrap();
+        for first_vault in [false, true] {
+            let mut s = Settings::default();
+            if first_vault {
+                s.restore_import(Some(&now));
+                s.prepare_first_undo(&mut [Ok(now.clone())].into_iter())
+                    .unwrap();
+            } else {
+                assert!(s.apply_change(None, Some(&now), false, plan.sparse_overrides(), true));
+            }
+            s.theme.night = Some(true);
+            let mut s: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+            let reviewed = s.undo_result().unwrap();
+            assert!(s.apply_change(Some(&now), None, true, None, true));
+            assert!(!reviewed.appearance_differs(&s));
+            assert_eq!(s.theme.night, Some(true));
+            assert_eq!(s.theme.accent, Theme::default().accent);
+        }
+
+        // A full v3 snapshot does choose the theme, so its undo restores it.
+        let mut dark = Settings::default();
+        dark.theme.night = Some(true);
+        let file = root.join("dark.obliquepreset");
+        oblique_migration::export_settings_to(&dark.appearance_profile(None).unwrap(), &file)
+            .unwrap();
+        let plan = preview_preset(&file)
+            .unwrap()
+            .review_against(Some(&now))
+            .unwrap();
+        let full = plan.commit(&dst, &run).unwrap();
+        let mut s = Settings::default();
+        s.theme.night = Some(false);
+        assert!(s.apply_change(Some(&now), Some(&full), false, None, true));
+        assert_eq!(s.theme.night, Some(true));
+        assert!(s.apply_change(Some(&full), Some(&now), true, None, true));
+        assert_eq!(s.theme.night, Some(false));
     }
 }

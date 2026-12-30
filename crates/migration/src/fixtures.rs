@@ -124,6 +124,8 @@ impl Plan {
             input: self.input.clone(),
             sparse: self.sparse.clone(),
             selection: self.selection.clone(),
+            invalid: self.invalid.clone(),
+            invalid_saved: self.invalid_saved.clone(),
         })
     }
 }
@@ -139,7 +141,7 @@ pub(crate) fn parse(
     if !root.is_empty() {
         return Err(Error::UnsupportedSchema);
     }
-    let prefs = Preferences::parse(source::raw_object(settings)?, counts)?;
+    let prefs = Preferences::parse(source::raw_object(settings)?, true, counts)?;
     Ok((roster, prefs))
 }
 
