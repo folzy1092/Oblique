@@ -192,3 +192,49 @@ lowercasing when context, expansion or repeated prefixes require it.
 Long inputs and repeated prefixes can still take longer. This probe excludes
 painting, account handling, query normalization and remote search. It
 establishes neither process RAM savings nor a comparison against MawGram.
+
+## Chat row heights and scroll anchors
+
+The [height index](crates/desktop/src/heights.rs) stores joined one-line
+messages in bit sets. The previous index (`8cb0c71`) looked up corrections in
+hash tables. The first page index (`10a7d9d`) solved two correctness issues.
+Growing from 1,048,577 to 1,048,578 rows had lost a correction on the
+previous tail. With 65,535 rows at 303 points, the next short row had an
+extent of −214 points. Accumulation in `f64` now preserves the 40-point
+extent. At very large offsets, the final `f32` UI coordinate can still
+round two positions to the same value.
+
+The integrated implementation (`292d3fe`) switches to a fixed table when
+a 1,024-row page exceeds 256 individual corrections. It switches back at
+128. This keeps the common case sparse and avoids shifting hundreds of row
+records for each edit in a dense page. Run the index regression suite with
+
+```sh
+cargo test --locked --offline -p oblique heights::tests
+```
+
+Median thread CPU time in ms on a shared Linux x86_64 guest using Rust
+1.101.0, optimized standalone modules, 100,000 synthetic message heights,
+six balanced blocks with two samples per implementation in each. The
+modules saw the same heights and produced matching results on these
+timing workloads. Replays used 2,048 windows of 18 rows each.
+
+| Workload | 8cb0c71 | 10a7d9d | 292d3fe |
+|---|---:|---:|---:|
+| Grouped one-line messages, build | 30.927 | 3.586 | 3.405 |
+| Grouped one-line messages, replay | 26.239 | 4.334 | 3.027 |
+| Mixed lengths, replay | 29.177 | 3.503 | 4.524 |
+| Tall messages, reverse traversal | 88.451 | 91.067 | 16.148 |
+| Dense pages, 12,544 edits near page starts | 11.046 | 28.432 | 0.779 |
+| Eight distant jumps | 0.0786 | 0.0232 | 0.0227 |
+| Alternating senders, prefix trim | 0.0011 | 0.0012 | 0.0013 |
+
+The dense variant gives up some of the intermediate version's gains for
+mixed replays and sparse tail reads. The alternating-sender trim difference
+is near timer overhead. Allocator requests retained by the fully measured
+index went from 105,584 to 28,992 bytes for the grouped messages and from
+4,456,480 to 477,968 bytes for the tall case. Sparse access to the latest
+256 rows plus eight distant windows increased retained bytes from 2,904
+to 3,456. Reverse insertion can involve rebuilding the allocated page index.
+These are Rust microbenchmarks. The process, renderer, text layout, disk,
+network and MawGram are outside the measurement. Device acceptance remains open.

@@ -93,6 +93,11 @@ Oblique сохраняет черновик и закрывает прежнее
 | Активные сеансы, ключи, аккаунты и личные чаты | Доступ к этим данным старого клиента отсутствует. Синтетический сценарий работает отдельно |
 | Плагины | Можно выбрать один файл для проверки описания. Сохранение отключённой копии в зашифрованном карантине требует отдельного согласия |
 
+Если в файле `.mawpreset` выбран пятиугольник или шестиугольник, мастер
+покажет обе формы для сравнения. Oblique применит выбранный многоугольник.
+MawGram 0.7.0 при чтении этого файла выбирает «Солнце». На наборы из
+`exd_presets.json` это ограничение не распространяется.
+
 В [таблице совместимости][matrix] собраны ключи и форматы.
 При экспорте основного набора в `.obliquepreset` Oblique сохраняет, какие
 стандартные значения использовать для пропущенных полей. Файлы v1 используют
@@ -216,6 +221,9 @@ and leaves the next account offline until you connect it.
 Keep your existing installation and data intact. The [importer][migration]
 accepts a selected version 0.7.0 test folder containing `extera.json` and
 optional `exd_presets.json`, a `.mawpreset` or an `.obliquepreset`.
+A portable `.mawpreset` with a pentagon or hexagon gets a visual
+comparison in the preview. Oblique keeps the polygon. The 0.7.0 file
+reader selects Sun. Both clients use the polygon for a locally saved set.
 Check the preview before committing. Undo restores the preceding Oblique
 import. Once unlocked, the wizard can export either the last imported main
 set or the current appearance, including manual edits. The new v3 display file
