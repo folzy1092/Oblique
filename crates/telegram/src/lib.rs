@@ -248,8 +248,18 @@ pub enum Command {
         /// Supplied by the native composer only. Never persisted in the journal.
         draft: Option<(oblique_store::DraftMark, oblique_store::PruneDrafts)>,
     },
+    /// Read the original revision after an unsuccessful edit. No replacement
+    /// text or write is part of this request.
+    CheckEdit {
+        request: u64,
+        peer: PeerId,
+        id: MessageId,
+        expected: String,
+        ticket: std::sync::Weak<()>,
+    },
     /// Edit one own plain-text message. Capture the original at edit start.
     Edit {
+        request: u64,
         peer: PeerId,
         id: MessageId,
         expected: String,
@@ -348,6 +358,17 @@ pub enum Event {
     },
     HistoryFailed {
         peer: PeerId,
+        request: u64,
+        error: Failure,
+    },
+    EditChecked {
+        peer: PeerId,
+        id: MessageId,
+        request: u64,
+    },
+    EditFailed {
+        peer: PeerId,
+        id: MessageId,
         request: u64,
         error: Failure,
     },
@@ -785,6 +806,7 @@ pub enum FailureScope {
     Shot(u64),
     Dialogs(bool),
     History(PeerId, u64),
+    Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
@@ -804,6 +826,12 @@ impl FailureScope {
             },
             Self::History(peer, request) => Event::HistoryFailed {
                 peer,
+                request,
+                error,
+            },
+            Self::Edit(peer, id, request) => Event::EditFailed {
+                peer,
+                id,
                 request,
                 error,
             },
@@ -833,6 +861,12 @@ impl Command {
         match *self {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
+            Self::Edit {
+                peer, id, request, ..
+            }
+            | Self::CheckEdit {
+                peer, id, request, ..
+            } => FailureScope::Edit(peer, id, request),
             Self::Forward { request, .. } => FailureScope::Forward(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
             Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
@@ -882,8 +916,24 @@ impl Command {
                 valid_text(text) && reply_to.is_none_or(|id| id.0 > 0)
             }
             Self::Edit {
-                id, expected, text, ..
-            } => id.0 > 0 && valid_text(expected) && valid_text(text) && text != expected,
+                request,
+                id,
+                expected,
+                text,
+                ..
+            } => {
+                *request > 0
+                    && id.0 > 0
+                    && valid_text(expected)
+                    && valid_text(text)
+                    && text != expected
+            }
+            Self::CheckEdit {
+                request,
+                id,
+                expected,
+                ..
+            } => *request > 0 && id.0 > 0 && valid_text(expected),
             Self::DeleteForMe { id, expected, .. } => id.0 > 0 && valid_text(expected),
             Self::History {
                 request, before, ..
@@ -910,6 +960,9 @@ impl Drop for Command {
             | Self::SubmitCode(value)
             | Self::SubmitPassword(value)
             | Self::Search { query: value, .. }
+            | Self::CheckEdit {
+                expected: value, ..
+            }
             | Self::DeleteForMe {
                 expected: value, ..
             }
