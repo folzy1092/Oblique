@@ -1,0 +1,535 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Authoritative read-only Telegram folder snapshot. The user sees only
+//! currently loaded dialogs, never a claim that the complete list is loaded.
+//!
+//! The TL variant mapping and explicit-filter precedence are adapted from
+//! Oxigram, commit 4c0445b14c6d3fb0b205690aef258637c3e23508:
+//! core/src/chats.rs and native/src/folders.rs.
+//!
+//! MIT License
+//! Copyright (c) 2026 Timon2306
+//! Permission is hereby granted, free of charge, to any person obtaining a copy
+//! of this software and associated documentation files (the "Software"), to deal
+//! in the Software without restriction, including without limitation the rights
+//! to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//! copies of the Software, and to permit persons to whom the Software is
+//! furnished to do so, subject to the following conditions:
+//! The above copyright notice and this permission notice shall be included in all
+//! copies or substantial portions of the Software.
+//! THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//! IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//! FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//! AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//! LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//! SOFTWARE.
+
+use crate::{PeerId, Scope};
+use grammers_client::tl::{enums as e, functions as f};
+use grammers_session::types::PeerId as Id;
+use std::collections::{HashMap, HashSet};
+
+pub const MAX_FOLDERS: usize = 100;
+pub const MAX_REFS: usize = 20_000;
+pub const MAX_DIALOGS: usize = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TabId {
+    All,
+    Folder(i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invalid {
+    Budget,
+    Malformed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rules {
+    pub contacts: bool,
+    pub non_contacts: bool,
+    pub bots: bool,
+    pub groups: bool,
+    pub channels: bool,
+    pub exclude_archived: bool,
+    pub exclude_muted: bool,
+    pub exclude_read: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Contact,
+    NonContact,
+    Bot,
+    Group,
+    Channel,
+    Unknown,
+}
+
+impl Kind {
+    /// Bot classification has precedence; incomplete/min records stay unknown.
+    pub fn user(bot: Option<bool>, contact: Option<bool>) -> Self {
+        match (bot, contact) {
+            (Some(true), _) => Self::Bot,
+            (Some(false), Some(true)) => Self::Contact,
+            (Some(false), Some(false)) => Self::NonContact,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Each field must be derived from authoritative, current account metadata.
+/// A missing entity or incomplete/min record isn't a negative fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogFacts {
+    pub peer: PeerId,
+    pub kind: Kind,
+    pub archived: Option<bool>,
+    pub muted: Option<bool>,
+    pub read: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Membership {
+    Included,
+    Excluded,
+    Unknown,
+}
+
+pub struct Folder {
+    id: i32,
+    title: String,
+    pinned: Vec<PeerId>,
+    pin_rank: HashMap<PeerId, usize>,
+    include: HashSet<PeerId>,
+    exclude: HashSet<PeerId>,
+    rules: Rules,
+}
+
+impl Folder {
+    pub fn id(&self) -> i32 {
+        self.id
+    }
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+    pub fn pinned(&self) -> &[PeerId] {
+        &self.pinned
+    }
+
+    pub fn membership(&self, facts: DialogFacts) -> Membership {
+        use Membership::*;
+        if self.exclude.contains(&facts.peer) {
+            return Excluded;
+        }
+        if self.pin_rank.contains_key(&facts.peer) || self.include.contains(&facts.peer) {
+            return Included;
+        }
+        let r = self.rules;
+        let exclusions = [
+            (r.exclude_archived, facts.archived),
+            (r.exclude_muted, facts.muted),
+            (r.exclude_read, facts.read),
+        ];
+        if exclusions
+            .iter()
+            .any(|&(enabled, known)| enabled && known == Some(true))
+        {
+            return Excluded;
+        }
+        let allowed = match facts.kind {
+            Kind::Contact => r.contacts,
+            Kind::NonContact => r.non_contacts,
+            Kind::Bot => r.bots,
+            Kind::Group => r.groups,
+            Kind::Channel => r.channels,
+            Kind::Unknown => {
+                if !(r.contacts || r.non_contacts || r.bots || r.groups || r.channels) {
+                    return Excluded;
+                }
+                return Unknown;
+            }
+        };
+        if !allowed {
+            return Excluded;
+        }
+        if exclusions
+            .iter()
+            .any(|&(enabled, known)| enabled && known.is_none())
+        {
+            return Unknown;
+        }
+        Included
+    }
+}
+
+fn input_id(peer: &e::InputPeer, own: PeerId) -> Result<PeerId, Invalid> {
+    use e::InputPeer as I;
+    let id = match peer {
+        I::PeerSelf => return Ok(own),
+        I::User(p) if p.user_id > 0 => Id::user(p.user_id),
+        I::UserFromMessage(p) if p.user_id > 0 => Id::user(p.user_id),
+        I::Chat(p) if p.chat_id > 0 => Id::chat(p.chat_id),
+        I::Channel(p)
+            if p.channel_id > 0 && p.channel_id.checked_add(1_000_000_000_000).is_some() =>
+        {
+            Id::channel(p.channel_id)
+        }
+        I::ChannelFromMessage(p)
+            if p.channel_id > 0 && p.channel_id.checked_add(1_000_000_000_000).is_some() =>
+        {
+            Id::channel(p.channel_id)
+        }
+        _ => return Err(Invalid::Malformed),
+    };
+    id.and_then(Id::bot_api_dialog_id)
+        .map(PeerId)
+        .ok_or(Invalid::Malformed)
+}
+
+fn title(raw: e::TextWithEntities) -> Result<String, Invalid> {
+    let e::TextWithEntities::Entities(value) = raw;
+    if value.text.len() > 4096 {
+        return Err(Invalid::Budget);
+    }
+    let clean: String = value
+        .text
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(120)
+        .collect();
+    if clean.trim().is_empty() {
+        return Err(Invalid::Malformed);
+    }
+    Ok(clean.trim().to_owned())
+}
+
+fn peers(raw: &[e::InputPeer], own: PeerId, budget: &mut usize) -> Result<Vec<PeerId>, Invalid> {
+    *budget = budget
+        .checked_add(raw.len())
+        .filter(|n| *n <= MAX_REFS)
+        .ok_or(Invalid::Budget)?;
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for p in raw {
+        let id = input_id(p, own)?;
+        if seen.insert(id) {
+            result.push(id);
+        }
+    }
+    Ok(result)
+}
+
+pub enum Tab {
+    All,
+    Folder(Box<Folder>),
+}
+
+impl Tab {
+    pub fn id(&self) -> TabId {
+        match self {
+            Self::All => TabId::All,
+            Self::Folder(f) => TabId::Folder(f.id()),
+        }
+    }
+}
+
+pub struct FolderSet {
+    tabs: Vec<Tab>,
+}
+
+impl FolderSet {
+    /// This official method returns a complete filter snapshot, not pages.
+    /// No use of peer access hashes or invite links outside this projection.
+    pub fn from_tl(response: e::messages::DialogFilters, own: PeerId) -> Result<Self, Invalid> {
+        if own.0 <= 0 || Id::user(own.0).is_none() {
+            return Err(Invalid::Malformed);
+        }
+        let e::messages::DialogFilters::Filters(found) = response;
+        if found.filters.len() > MAX_FOLDERS {
+            return Err(Invalid::Budget);
+        }
+        let mut tabs = Vec::new();
+        let mut seen = HashSet::new();
+        let mut budget = 0;
+        for raw in found.filters {
+            let (id, name, pins, include, exclude, rules) = match raw {
+                e::DialogFilter::Default => {
+                    if !seen.insert(TabId::All) {
+                        return Err(Invalid::Malformed);
+                    }
+                    tabs.push(Tab::All);
+                    continue;
+                }
+                e::DialogFilter::Filter(f) => (
+                    f.id,
+                    f.title,
+                    f.pinned_peers,
+                    f.include_peers,
+                    f.exclude_peers,
+                    Rules {
+                        contacts: f.contacts,
+                        non_contacts: f.non_contacts,
+                        bots: f.bots,
+                        groups: f.groups,
+                        channels: f.broadcasts,
+                        exclude_archived: f.exclude_archived,
+                        exclude_muted: f.exclude_muted,
+                        exclude_read: f.exclude_read,
+                    },
+                ),
+                e::DialogFilter::Chatlist(f) => (
+                    f.id,
+                    f.title,
+                    f.pinned_peers,
+                    f.include_peers,
+                    Vec::new(),
+                    Rules::default(),
+                ),
+            };
+            if id <= 0 || !seen.insert(TabId::Folder(id)) {
+                return Err(Invalid::Malformed);
+            }
+            let name = title(name)?;
+            let pinned = peers(&pins, own, &mut budget)?;
+            let include = peers(&include, own, &mut budget)?.into_iter().collect();
+            let exclude = peers(&exclude, own, &mut budget)?.into_iter().collect();
+            let pin_rank = pinned.iter().enumerate().map(|(i, p)| (*p, i)).collect();
+            tabs.push(Tab::Folder(Box::new(Folder {
+                id,
+                title: name,
+                pinned,
+                pin_rank,
+                include,
+                exclude,
+                rules,
+            })));
+        }
+        if !seen.contains(&TabId::All) {
+            tabs.insert(0, Tab::All);
+        }
+        Ok(Self { tabs })
+    }
+
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    /// Stable loaded-dialog projection: manual pins first in folder order,
+    /// then included rows in their existing authoritative dialog order.
+    /// Unknown facts are withheld and counted, never coerced to non-contact.
+    pub fn select(&self, tab: TabId, loaded: &[DialogFacts]) -> Result<Visible, Invalid> {
+        if loaded.len() > MAX_DIALOGS {
+            return Err(Invalid::Budget);
+        }
+        let selected = self
+            .tabs
+            .iter()
+            .find(|t| t.id() == tab)
+            .ok_or(Invalid::Malformed)?;
+        let mut seen = HashSet::new();
+        let mut ranked = Vec::new();
+        let mut unknown = 0;
+        for facts in loaded {
+            if !seen.insert(facts.peer) {
+                return Err(Invalid::Malformed);
+            }
+            if facts.peer.0 == 0 || Id::from_bot_api_dialog_id(facts.peer.0).is_none() {
+                return Err(Invalid::Malformed);
+            }
+            let (member, rank) = match selected {
+                Tab::All => (
+                    match facts.archived {
+                        Some(false) => Membership::Included,
+                        Some(true) => Membership::Excluded,
+                        None => Membership::Unknown,
+                    },
+                    usize::MAX,
+                ),
+                Tab::Folder(f) => (
+                    f.membership(*facts),
+                    f.pin_rank.get(&facts.peer).copied().unwrap_or(usize::MAX),
+                ),
+            };
+            match member {
+                Membership::Included => ranked.push((rank, facts.peer)),
+                Membership::Unknown => unknown += 1,
+                Membership::Excluded => {}
+            }
+        }
+        ranked.sort_by_key(|(rank, _)| *rank);
+        Ok(Visible {
+            peers: ranked.into_iter().map(|(_, p)| p).collect(),
+            unknown,
+        })
+    }
+}
+
+/// A subset of loaded dialogs, not server totals.
+pub struct Visible {
+    pub peers: Vec<PeerId>,
+    pub unknown: usize,
+}
+
+/// Keep authentication, timeout and server permission in the existing worker.
+/// Adapters invoke this only for an explicitly active authenticated account.
+pub fn request() -> f::messages::GetDialogFilters {
+    f::messages::GetDialogFilters {}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    scope: Scope,
+    request: u64,
+}
+
+impl Ticket {
+    pub fn scope(self) -> Scope {
+        self.scope
+    }
+    pub fn request_id(self) -> u64 {
+        self.request
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoadStatus {
+    #[default]
+    Inactive,
+    Idle,
+    Loading,
+    Ready,
+    Failed,
+}
+
+#[derive(Default)]
+pub struct FolderBook {
+    active: Option<Scope>,
+    max_generation: u64,
+    request: u64,
+    pending: Option<Ticket>,
+    snapshot: Option<FolderSet>,
+    selected: Option<TabId>,
+    status: LoadStatus,
+}
+
+impl FolderBook {
+    /// Scope generations are monotonically increasing in Oblique; reject ABA
+    /// and stale account switches rather than showing old rows.
+    pub fn activate(&mut self, scope: Scope) -> bool {
+        if self.active == Some(scope) {
+            return true;
+        }
+        if !(1..=100).contains(&scope.account.0) || scope.generation <= self.max_generation {
+            return false;
+        }
+        self.deactivate();
+        self.active = Some(scope);
+        self.max_generation = scope.generation;
+        self.status = LoadStatus::Idle;
+        true
+    }
+
+    pub fn deactivate(&mut self) {
+        self.active = None;
+        self.pending = None;
+        self.snapshot = None;
+        self.selected = None;
+        self.status = LoadStatus::Inactive;
+    }
+
+    pub fn begin(&mut self, scope: Scope) -> Option<Ticket> {
+        if self.active != Some(scope) {
+            return None;
+        }
+        let next = self.request.checked_add(1)?;
+        let ticket = Ticket {
+            scope,
+            request: next,
+        };
+        self.request = next;
+        self.pending = Some(ticket);
+        self.snapshot = None;
+        self.status = LoadStatus::Loading;
+        Some(ticket)
+    }
+
+    pub fn complete(&mut self, ticket: Ticket, snapshot: Result<FolderSet, Invalid>) -> bool {
+        if self.active != Some(ticket.scope) || self.pending != Some(ticket) {
+            return false;
+        }
+        self.pending = None;
+        match snapshot {
+            Ok(set) => {
+                if !self
+                    .selected
+                    .is_some_and(|id| set.tabs().iter().any(|t| t.id() == id))
+                {
+                    self.selected = Some(TabId::All);
+                }
+                self.snapshot = Some(set);
+                self.status = LoadStatus::Ready;
+            }
+            Err(_) => {
+                self.snapshot = None;
+                self.selected = None;
+                self.status = LoadStatus::Failed;
+            }
+        }
+        true
+    }
+
+    pub fn cancel(&mut self, ticket: Ticket) -> bool {
+        if self.active != Some(ticket.scope) || self.pending != Some(ticket) {
+            return false;
+        }
+        self.pending = None;
+        self.snapshot = None;
+        self.selected = None;
+        self.status = LoadStatus::Idle;
+        true
+    }
+
+    pub fn status(&self, scope: Scope) -> LoadStatus {
+        if self.active == Some(scope) {
+            self.status
+        } else {
+            LoadStatus::Inactive
+        }
+    }
+
+    pub fn tabs(&self, scope: Scope) -> &[Tab] {
+        if self.active != Some(scope) {
+            return &[];
+        }
+        self.snapshot.as_ref().map_or(&[], FolderSet::tabs)
+    }
+
+    pub fn choose(&mut self, scope: Scope, id: TabId) -> bool {
+        if !self.tabs(scope).iter().any(|t| t.id() == id) {
+            return false;
+        }
+        self.selected = Some(id);
+        true
+    }
+
+    pub fn selected(&self, scope: Scope) -> Option<TabId> {
+        if self.active == Some(scope) && self.status == LoadStatus::Ready {
+            self.selected
+        } else {
+            None
+        }
+    }
+
+    pub fn visible(
+        &self,
+        scope: Scope,
+        loaded: &[DialogFacts],
+    ) -> Option<Result<Visible, Invalid>> {
+        let selected = self.selected(scope)?;
+        Some(self.snapshot.as_ref()?.select(selected, loaded))
+    }
+}
