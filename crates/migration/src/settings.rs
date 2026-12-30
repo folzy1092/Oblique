@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -235,6 +235,16 @@ pub(crate) struct Counts {
     pub(crate) accepted: usize,
     pub(crate) skipped: Skipped,
     pub(crate) adjusted: usize,
+    /// Names from RULES for the review only, never recorded in the journal.
+    pub(crate) invalid: BTreeSet<&'static str>,
+}
+
+/// Qt reads 20.0 and 2e1 as the integer 20. A fraction or a number outside
+/// the range has no faithful integer, so it stays invalid.
+fn whole(raw: &RawValue) -> Option<i32> {
+    let number: f64 = serde_json::from_str(raw.get()).ok()?;
+    let value = number as i32;
+    (f64::from(value) == number).then_some(value)
 }
 
 impl Preferences {
@@ -254,11 +264,12 @@ impl Preferences {
                 counts.skipped.record(&key);
                 continue;
             };
-            let (safe, adjusted) = match Self::value(known, spec, raw) {
+            let (safe, adjusted) = match Self::value(known, spec, exact, raw) {
                 Ok(result) => result,
                 Err(error) if exact => return Err(error),
                 Err(_) => {
                     counts.skipped.invalid += 1;
+                    counts.invalid.insert(known);
                     continue;
                 }
             };
@@ -269,11 +280,23 @@ impl Preferences {
         Ok(Self(map))
     }
 
-    fn value(known: &str, spec: Rule, raw: &RawValue) -> Result<(Value, bool), Error> {
+    fn value(known: &str, spec: Rule, exact: bool, raw: &RawValue) -> Result<(Value, bool), Error> {
         if raw.get().len() > 1024 {
             return Err(Error::InvalidSetting);
         }
-        let value: Value = serde_json::from_str(raw.get()).map_err(|_| Error::InvalidSetting)?;
+        let value = match serde_json::from_str(raw.get()) {
+            // Sanitize lowercases a list of items before checking it.
+            Ok(Value::Text(text)) if !exact && matches!(spec, Rule::Rail(_)) => {
+                let lower = Value::Text(text.to_ascii_lowercase());
+                let changed = lower != Value::Text(text);
+                return lower
+                    .checked(spec)
+                    .map(|(value, adjusted)| (value, adjusted || changed));
+            }
+            Ok(value) => value,
+            Err(_) if exact => return Err(Error::InvalidSetting),
+            Err(_) => Value::Number(whole(raw).ok_or(Error::InvalidSetting)?),
+        };
         // These numbers identify distinct actions, not a magnitude. An
         // unknown negative action must not become a reply on a double click.
         match (known, &value) {

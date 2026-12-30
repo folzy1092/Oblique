@@ -272,6 +272,7 @@ impl Source {
             sparse: overlay.then(|| profile.preferences.clone()),
             input: crate::Input::Files(self, snapshot),
             selection: crate::Selection::Unspecified,
+            invalid: counts.invalid.into_iter().collect(),
             profile,
         })
     }

@@ -55,6 +55,18 @@ fn one_invalid_value_is_counted_and_every_other_choice_survives() {
     assert_eq!(summary.presets, 1);
     assert_eq!(plan.profile().bool("maw_glass"), Some(true));
     assert_eq!(plan.profile().integer("maw_avatar_shape"), Some(3));
+    // The review names each dropped setting once, never a value or a set.
+    assert_eq!(
+        plan.invalid_settings(),
+        [
+            "cats_size",
+            "maw_accent_color",
+            "maw_anim_fps",
+            "maw_glass",
+            "maw_glass_radius",
+            "md3"
+        ]
+    );
     let set = plan.profile().preferences();
     for key in [
         "maw_glass_radius",
@@ -129,13 +141,41 @@ fn unknown_rail_ids_are_ignored_like_the_reference_consumer() {
 }
 
 #[test]
+fn whole_numbers_and_letter_case_follow_the_reference_reader() {
+    let (_dir, root) = root();
+    let read = |key: &str, value: &str| {
+        let body = format!(r#"{{"md3":true,"{key}":{value}}}"#);
+        preview_preset(&preset(&root, &body)).unwrap()
+    };
+    for (value, expected) in [("20.0", 20), ("2e1", 20), ("20", 20)] {
+        let plan = read("maw_glass_radius", value);
+        assert_eq!(plan.profile().integer("maw_glass_radius"), Some(expected));
+        assert!(plan.invalid_settings().is_empty());
+    }
+    let disabled = read("double_click_incoming", "5.0");
+    assert_eq!(disabled.profile().integer("double_click_incoming"), Some(5));
+    for value in ["20.5", "4294967296", "1e300", "\"20\"", "true"] {
+        let plan = read("maw_glass_radius", value);
+        assert_eq!(plan.invalid_settings(), ["maw_glass_radius"], "{value}");
+    }
+    let plan = read("maw_rail_items", r#""Chats, SETTINGS""#);
+    assert_eq!(rail(plan.profile().preferences()), ["chats", "settings"]);
+    assert_eq!(plan.summary().adjusted, 1);
+}
+
+#[test]
 fn a_checksummed_export_stays_exact() {
     let (_dir, root) = root();
     let plan = preview_preset(&preset(&root, r#"{"maw_glass":true,"md3":true}"#)).unwrap();
     let file = root.join("saved.obliquepreset");
     export_settings_to(plan.profile(), &file).unwrap();
     let text = fs::read_to_string(&file).unwrap();
-    for bad in [r#""md3":1"#, r#""md3":"true""#, r#""md3":null"#] {
+    for bad in [
+        r#""md3":1"#,
+        r#""md3":1.0"#,
+        r#""md3":"true""#,
+        r#""md3":null"#,
+    ] {
         let changed = text.replace(r#""md3":true"#, bad);
         assert_ne!(changed, text);
         fs::write(&file, changed).unwrap();

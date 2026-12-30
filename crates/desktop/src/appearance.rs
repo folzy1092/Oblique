@@ -22,8 +22,9 @@ pub struct Checkpoint {
     layout: Option<[bool; 2]>,
     #[serde(default = "crate::paste_guard::default_enabled")]
     paste_guard: bool,
-    // MawGram presets have no light or dark choice. An undo of one must not
-    // take back a theme selected by hand after it. Older records omit this.
+    // The import left the light or dark choice as it was, which is always so
+    // for a MawGram preset. Its undo must not take back a theme selected by
+    // hand after it. Older records omit this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     keep_night: bool,
 }
@@ -125,6 +126,14 @@ impl Settings {
         };
         result.restore_checkpoint(self.import_undo.last()?);
         Some(result)
+    }
+
+    /// The theme that a manual choice after the import keeps through its undo.
+    pub fn undo_keeps_night(&self) -> Option<Option<bool>> {
+        self.import_undo
+            .last()
+            .filter(|step| step.keep_night && step.theme.night != self.theme.night)
+            .map(|_| self.theme.night)
     }
 
     fn restore_checkpoint(&mut self, step: &Checkpoint) {
