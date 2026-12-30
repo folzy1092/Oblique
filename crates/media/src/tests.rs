@@ -193,7 +193,7 @@ fn reorder_repeat_and_shuffle_preserve_identity_and_history() {
     let mut q = Queue::default();
     q.add((1..=5).map(|i| root.join(format!("{i}.wav"))).collect())
         .unwrap();
-    q.shift(3, -1);
+    q.swap(3, 2);
     assert_eq!(q.current, Some(1));
     assert!(q.advance(false));
     assert_eq!(q.current, Some(3));
@@ -298,6 +298,39 @@ fn queue_controls_shuffle_priority_survives_back_and_skips_removed_rows() {
     q.repeat = queue::Repeat::All;
     assert!(q.advance(true));
     assert_ne!(q.current, Some(1));
+    q.play_next(1);
+    q.add((5..=64).map(|i| root.join(format!("{i}.wav"))).collect())
+        .unwrap();
+    q.swap(1, 5);
+    assert_eq!(q.up_next(), Some(1));
+    assert!(q.advance(true));
+    assert_eq!(q.current, Some(1));
+}
+
+fn queue_frame(ctx: &egui::Context, p: &mut Player, events: Vec<Event>) -> egui::FullOutput {
+    let mut output = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(288., 650.))),
+            events,
+            focused: true,
+            ..Default::default()
+        },
+        |ui| p.ui(ui),
+    );
+    output.textures_delta.clear();
+    output
+}
+
+fn queue_key(key: Key, modifiers: Modifiers) -> Vec<Event> {
+    [true, false]
+        .map(|pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        })
+        .to_vec()
 }
 
 #[test]
@@ -317,16 +350,7 @@ fn queue_controls_search_and_shortcuts_respect_focus_and_visible_names() {
     }
     let ctx = egui::Context::default();
     let draw = |p: &mut Player, events: Vec<Event>| {
-        let output = ctx.run_ui(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(348., 650.))),
-                events,
-                focused: true,
-                ..Default::default()
-            },
-            |ui| p.ui(ui),
-        );
-        output
+        queue_frame(&ctx, p, events)
             .shapes
             .into_iter()
             .filter_map(|s| match s.shape {
@@ -335,29 +359,21 @@ fn queue_controls_search_and_shortcuts_respect_focus_and_visible_names() {
             })
             .collect::<Vec<_>>()
     };
-    let press = |key, modifiers| {
-        [true, false]
-            .map(|pressed| Event::Key {
-                key,
-                physical_key: None,
-                pressed,
-                repeat: false,
-                modifiers,
-            })
-            .to_vec()
-    };
-    draw(&mut p, press(Key::R, Modifiers::NONE));
-    draw(&mut p, press(Key::S, Modifiers::NONE));
-    draw(&mut p, press(Key::R, Modifiers::ALT));
+    draw(&mut p, queue_key(Key::R, Modifiers::NONE));
+    draw(&mut p, queue_key(Key::S, Modifiers::NONE));
+    draw(&mut p, queue_key(Key::R, Modifiers::ALT));
     assert_eq!(p.control.lock().queue.repeat, queue::Repeat::All);
     assert!(p.control.lock().queue.shuffle);
-    draw(&mut p, press(Key::F, Modifiers::COMMAND | Modifiers::CTRL));
+    draw(
+        &mut p,
+        queue_key(Key::F, Modifiers::COMMAND | Modifiers::CTRL),
+    );
     let visible = draw(&mut p, vec![Event::Text("берёза".into())]);
     assert_eq!(p.queue_query, "берёза");
     assert!(visible.iter().any(|text| text == "БЕРЁЗА.wav"));
     assert!(!visible.iter().any(|text| text == "ignored.wav"));
-    draw(&mut p, press(Key::R, Modifiers::NONE));
-    draw(&mut p, press(Key::S, Modifiers::NONE));
+    draw(&mut p, queue_key(Key::R, Modifiers::NONE));
+    draw(&mut p, queue_key(Key::S, Modifiers::NONE));
     let empty = draw(&mut p, vec![Event::Text("xyz".into())]);
     assert!(
         empty
@@ -385,18 +401,11 @@ fn queue_controls_filtered_pointer_edit_preserves_the_hidden_rows() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let mut draw = |events| {
-        ctx.run_ui(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(288., 620.))),
-                events,
-                ..Default::default()
-            },
-            |ui| p.ui(ui),
-        )
-        .platform_output
-        .accesskit_update
-        .unwrap()
-        .nodes
+        queue_frame(&ctx, &mut p, events)
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
     };
     draw(vec![]);
     let nodes = draw(vec![]);
@@ -407,8 +416,8 @@ fn queue_controls_filtered_pointer_edit_preserves_the_hidden_rows() {
             .map(|(_, n)| n)
     };
     assert!(find("Очистить").unwrap().is_disabled());
-    assert!(find("Поднять").is_none());
-    assert!(find("Опустить").is_none());
+    assert!(find("Поднять").unwrap().is_disabled());
+    assert!(find("Опустить").unwrap().is_disabled());
     let bounds = find("Поставить следующей").unwrap().bounds().unwrap();
     let pos = egui::pos2(
         ((bounds.x0 + bounds.x1) * 0.5) as f32,
@@ -427,6 +436,81 @@ fn queue_controls_filtered_pointer_edit_preserves_the_hidden_rows() {
     assert_eq!(state.queue.up_next(), Some(3));
     assert_eq!(state.queue.items[2].id, 2);
     assert_eq!(state.revision, 0);
+    assert!(p.worker.is_none());
+}
+
+#[test]
+fn queue_controls_reorder_visible_neighbors_and_keep_keyboard_focus() {
+    use egui::accesskit::{Action as AccessAction, ActionRequest, TreeId};
+    let (_dir, root) = sandbox();
+    let mut p = Player::default();
+    p.add(vec![
+        root.join("hit-a.wav"),
+        root.join("hidden.wav"),
+        root.join("hit-b.wav"),
+    ]);
+    {
+        let mut state = p.control.lock();
+        assert!(state.queue.select(2));
+        state.status = Status::Playing;
+        state.position = 1234;
+    }
+    let order = |p: &Player| {
+        p.control
+            .lock()
+            .queue
+            .items
+            .iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>()
+    };
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    p.queue_query = "hit-".into();
+    let draw = |p: &mut Player, events| {
+        queue_frame(&ctx, p, events)
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+    };
+    draw(&mut p, vec![]);
+    let nodes = draw(&mut p, vec![]);
+    let focus = nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("hit-a.wav"))
+        .unwrap()
+        .0;
+    draw(
+        &mut p,
+        vec![Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::Focus,
+            target_tree: TreeId::ROOT,
+            target_node: focus,
+            data: None,
+        })],
+    );
+    draw(&mut p, queue_key(Key::ArrowDown, Modifiers::ALT));
+    assert_eq!(order(&p), [3, 2, 1]);
+    assert_eq!(p.control.lock().queue.up_next(), Some(1));
+    draw(&mut p, queue_key(Key::ArrowUp, Modifiers::ALT));
+    assert_eq!(order(&p), [1, 2, 3]);
+    p.queue_query = "  ".into();
+    let nodes = draw(&mut p, queue_key(Key::ArrowDown, Modifiers::ALT));
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("Очистить") && !n.is_disabled())
+    );
+    assert_eq!(order(&p), [2, 1, 3]);
+    let mut state = p.control.lock();
+    assert_eq!(state.queue.current, Some(2));
+    assert_eq!(
+        (state.status, state.position, state.revision),
+        (Status::Playing, 1234, 0)
+    );
+    assert!(state.queue.previous());
+    assert_eq!(state.queue.current, Some(1));
     assert!(p.worker.is_none());
 }
 
