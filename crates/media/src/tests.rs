@@ -580,8 +580,12 @@ fn wait(player: &Player, test: impl Fn(&State) -> bool) -> State {
     }
 }
 
+// The mock device writes to a process-wide capture buffer.
+static CAPTURE_TEST: Mutex<()> = Mutex::new(());
+
 #[test]
 fn playback_pause_seek_resume_and_auto_advance_without_ui_polling() {
+    let _capture = CAPTURE_TEST.lock().unwrap();
     let (_dir, root) = sandbox();
     let one = root.join("one.wav");
     let two = root.join("two.wav");
@@ -637,6 +641,54 @@ fn playback_pause_seek_resume_and_auto_advance_without_ui_polling() {
     oxideav_sysaudio::mock::take_captured();
     thread::sleep(Duration::from_millis(25));
     assert!(oxideav_sysaudio::mock::take_captured().is_empty());
+}
+
+#[test]
+fn playback_mp3_uses_physical_duration_for_live_seek_and_finish() {
+    let _capture = CAPTURE_TEST.lock().unwrap();
+    let (_dir, root) = sandbox();
+    let path = root.join("variable-rate.mp3");
+    // Generate mono Layer III frames with zero spectral coefficients and no
+    // Xing header. Switching bitrate after the initial frames biases the
+    // demuxer's former estimate in either direction.
+    let frame = |index: u8, kbps: usize| {
+        let mut bytes = vec![0; 144_000 * kbps / 44_100];
+        bytes[..4].copy_from_slice(&[0xff, 0xfb, index << 4, 0xc0]);
+        bytes
+    };
+    let high = frame(14, 320);
+    let low = frame(1, 32);
+    // 98 MPEG frames of 1152 samples at 44.1 kHz are exactly 2560 ms.
+    let duration = 2560;
+    for (first, rest, requested, target) in [
+        (&high, &low, 2301, 2301),
+        (&low, &high, duration + 1000, duration - 1),
+    ] {
+        let mut bytes = first.repeat(20);
+        bytes.extend(rest.repeat(78));
+        fs::write(&path, bytes).unwrap();
+        let mut p = Player::default();
+        p.backend = Backend::Capture;
+        p.add(vec![path.clone()]);
+        p.apply(Action::Play);
+        let opened = wait(&p, |s| s.status != Status::Loading);
+        assert_eq!(opened.status, Status::Playing);
+        assert_eq!(opened.duration, Some(duration));
+        assert!(opened.position < duration);
+
+        p.apply(Action::Pause);
+        assert_eq!(p.control.check(opened.revision), Err(Failure::Cancelled));
+        p.apply(Action::Seek(1, requested));
+        assert_eq!(p.control.lock().position, target);
+        p.apply(Action::Play);
+        let end = wait(&p, |s| !s.status.active());
+        assert_eq!(
+            (end.status, end.position, end.duration),
+            (Status::Finished, duration, Some(duration))
+        );
+        drop(p);
+        oxideav_sysaudio::mock::take_captured();
+    }
 }
 
 #[test]
