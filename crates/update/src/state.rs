@@ -231,24 +231,26 @@ fn sha256(bytes: &[u8]) -> Digest {
 }
 
 fn read_receipt(dir: &Dir, name: &str) -> Result<Vec<u8>, Error> {
-    files::read_small(files::private_file(dir, name)?, SIGNATURE_LEN + MAX_JSON)
-        .map_err(|_| Error::State)
+    read_private(files::private_file(dir, name)?)
+}
+
+fn read_private(file: File) -> Result<Vec<u8>, Error> {
+    files::read_small(file, SIGNATURE_LEN + MAX_JSON).map_err(|_| Error::State)
 }
 
 /// An empty TEMP may not even have its access list. It holds nothing to read
 /// or to lose, and its digest never matches a receipt that has a payload.
 fn read_unfinished(dir: &Dir) -> Result<Vec<u8>, Error> {
-    files::check_leftover(dir, TEMP)?;
-    if dir.symlink_metadata(TEMP)?.len() == 0 {
-        return Ok(Vec::new());
+    match files::leftover(dir, TEMP)? {
+        Some(file) => read_private(file),
+        None => Ok(Vec::new()),
     }
-    read_receipt(dir, TEMP)
 }
 
 /// Remove TEMP last, so a second interruption leaves the same known state.
 fn remove_uncommitted(dir: &Dir, payload: bool, step: &mut impl FnMut(Step)) -> Result<(), Error> {
     if payload {
-        files::check_leftover(dir, PAYLOAD)?;
+        files::leftover(dir, PAYLOAD)?;
         dir.remove_file(PAYLOAD)?;
         files::sync_dir(dir)?;
         step(Step::PayloadRemoved);
@@ -257,6 +259,7 @@ fn remove_uncommitted(dir: &Dir, payload: bool, step: &mut impl FnMut(Step)) -> 
         // refused its access list. Without TEMP it would block updates.
         return Err(Error::State);
     }
+    files::leftover(dir, TEMP)?;
     dir.remove_file(TEMP)?;
     files::sync_dir(dir)
 }

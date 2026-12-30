@@ -180,14 +180,15 @@ pub(super) fn private_file(dir: &Dir, name: &str) -> Result<File, Error> {
 
 /// Whether a file of an unfinished copy may be removed. Creation can fail
 /// after the file exists but before it has its access list. It is then still
-/// empty. Keep anything else that is not an ordinary private file.
-pub(super) fn check_leftover(dir: &Dir, name: &str) -> Result<(), Error> {
+/// empty and gives no handle to read. Keep anything else that is not an
+/// ordinary private file.
+pub(super) fn leftover(dir: &Dir, name: &str) -> Result<Option<File>, Error> {
     let meta = dir.symlink_metadata(name)?;
     ordinary(&meta)?;
     if meta.is_file() && meta.len() == 0 {
-        return Ok(());
+        return Ok(None);
     }
-    private_file(dir, name).map(drop)
+    private_file(dir, name).map(Some)
 }
 
 pub(super) fn create(dir: &Dir, name: &str) -> Result<File, Error> {

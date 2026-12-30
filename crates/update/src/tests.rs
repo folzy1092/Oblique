@@ -631,7 +631,12 @@ fn an_unreadable_empty_receipt_does_not_block_a_later_release() {
     leave(b"other");
     assert_eq!(f.verify().err(), Some(Error::UnsafePath));
     assert_eq!(fs::read(&path).unwrap(), b"other");
-    // Nor is an empty folder or a link to an empty file.
+    // Nor is an empty folder, a link to an empty file or a socket, which has
+    // no length here either. Windows reports none for folders and links.
+    fs::remove_file(&path).unwrap();
+    let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    assert_eq!(f.verify().err(), Some(Error::UnsafePath));
+    drop(socket);
     fs::remove_file(&path).unwrap();
     let other = f.dir.parent().unwrap().join("other");
     fs::write(&other, b"").unwrap();
