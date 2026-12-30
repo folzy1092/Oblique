@@ -134,6 +134,17 @@ impl Queue {
             self.current = self.items.get(index).or(self.items.last()).map(|i| i.id);
             self.unplayed.retain(|&i| Some(i) != self.current);
         }
+        // Either removing the current row or an intervening history row can
+        // expose the selected track at the history tail. Back must not replay it.
+        self.trim_current_history();
+    }
+
+    fn trim_current_history(&mut self) {
+        if let Some(current) = self.current {
+            while self.history.back() == Some(&current) {
+                self.history.pop_back();
+            }
+        }
     }
 
     fn refill(&mut self) {
@@ -218,7 +229,10 @@ impl Queue {
     }
 
     pub fn can_previous(&self) -> bool {
-        !self.history.is_empty()
+        self.history
+            .iter()
+            .rev()
+            .any(|&id| Some(id) != self.current)
             || (!self.shuffle
                 && self.items.len() > 1
                 && (self.repeat == Repeat::All
@@ -226,6 +240,7 @@ impl Queue {
     }
 
     pub fn previous(&mut self) -> bool {
+        self.trim_current_history();
         if !self.can_previous() {
             return false;
         }
@@ -240,6 +255,211 @@ impl Queue {
         } else if let Some(index) = self.current.and_then(|id| self.index(id)) {
             self.current = Some(self.items[(index + self.items.len() - 1) % self.items.len()].id);
         }
+        // Adjacent history entries may have become equal when their
+        // intervening track was removed. Preserve older nonadjacent visits.
+        self.trim_current_history();
         true
+    }
+}
+
+#[cfg(test)]
+mod shuffle_history_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn queue(n: usize) -> Queue {
+        let mut q = Queue::default();
+        q.add(
+            (1..=n)
+                .map(|i| std::env::temp_dir().join(format!("queue-{i}.wav")))
+                .collect(),
+        )
+        .unwrap();
+        q
+    }
+
+    fn assert_invariants(q: &Queue) {
+        let ids = q.items.iter().map(|item| item.id).collect::<HashSet<_>>();
+        assert_eq!(ids.len(), q.items.len());
+        assert_eq!(q.current.is_none(), ids.is_empty());
+        assert!(q.current.is_none_or(|id| ids.contains(&id)));
+        assert!(q.history.iter().all(|id| ids.contains(id)));
+        assert!(
+            q.unplayed
+                .iter()
+                .all(|id| ids.contains(id) && Some(*id) != q.current)
+        );
+        assert_eq!(
+            q.unplayed.iter().copied().collect::<HashSet<_>>().len(),
+            q.unplayed.len()
+        );
+        assert!(q.shuffle || q.unplayed.is_empty());
+        if let Some(current) = q.current {
+            assert_ne!(
+                q.history.back().copied(),
+                Some(current),
+                "Previous restarts current"
+            );
+            assert_ne!(q.up_next(), Some(current), "Next restarts current");
+        }
+        assert!(q.history.len() <= LIMIT);
+    }
+
+    #[test]
+    fn removing_current_in_shuffle_never_offers_current_as_next() {
+        // Independent review CR-P5, base 0b5e096: go 1 -> 3 -> 2, delete 2.
+        let mut q = queue(4);
+        q.toggle_shuffle();
+        assert!(q.select(3));
+        assert!(q.select(2));
+        q.remove(2);
+        assert_eq!(q.current, Some(3));
+        assert!(q.previous());
+        assert_eq!(
+            q.current,
+            Some(1),
+            "Previous must skip replacement in history"
+        );
+        assert_eq!(q.up_next(), Some(3));
+        assert!(q.advance(false));
+        assert_eq!(q.current, Some(3));
+        assert_invariants(&q);
+    }
+
+    #[test]
+    fn removal_of_noncurrent_can_expose_current_at_history_tail() {
+        let mut q = queue(3);
+        q.toggle_shuffle();
+        assert!(q.select(2));
+        assert!(q.select(1));
+        q.remove(2);
+        assert_eq!(q.current, Some(1));
+        assert!(!q.can_previous());
+        assert!(!q.previous());
+        assert_eq!(q.current, Some(1));
+        assert_eq!(q.up_next(), Some(3));
+        assert_invariants(&q);
+    }
+
+    #[test]
+    fn removing_intervening_track_does_not_create_two_back_steps_to_same_row() {
+        let mut q = queue(4);
+        q.toggle_shuffle();
+        for id in [2, 1, 3] {
+            assert!(q.select(id));
+        }
+        q.remove(2); // history [1, 2, 1] now has adjacent identical rows.
+        assert!(q.previous());
+        assert_eq!(q.current, Some(1));
+        assert!(!q.can_previous());
+        assert!(!q.previous());
+        assert_eq!(q.up_next(), Some(3));
+        assert_invariants(&q);
+    }
+
+    #[test]
+    fn older_nonadjacent_occurrences_and_forward_step_are_retained() {
+        let mut q = queue(4);
+        q.toggle_shuffle();
+        for id in [3, 1, 3, 2] {
+            assert!(q.select(id));
+        }
+        q.remove(2);
+        assert_eq!(q.current, Some(3));
+        assert_eq!(q.history.iter().copied().collect::<Vec<_>>(), [1, 3, 1]);
+        for id in [1, 3, 1] {
+            assert!(q.previous());
+            assert_eq!(q.current, Some(id));
+            assert_invariants(&q);
+        }
+        assert!(!q.can_previous());
+        assert_eq!(q.up_next(), Some(3));
+        assert!(q.advance(false));
+        assert_eq!(q.current, Some(3));
+    }
+
+    #[test]
+    fn repeat_empty_and_single_remaining_track_keep_existing_behavior() {
+        let mut q = queue(2);
+        q.toggle_shuffle();
+        assert!(q.select(2));
+        q.remove(2); // last row removed, the previous row becomes current.
+        assert_eq!(q.current, Some(1));
+        assert!(!q.can_previous());
+        assert!(!q.previous());
+        assert!(!q.advance(false));
+        q.repeat = Repeat::All;
+        assert!(q.advance(true));
+        assert!(!q.advance(false));
+        q.repeat = Repeat::One;
+        assert!(q.advance(true));
+        assert!(!q.advance(false));
+        q.remove(1);
+        assert!(!q.can_previous());
+        assert!(!q.advance(true));
+        assert_invariants(&q);
+        q.add(vec![std::env::temp_dir().join("new.wav")]).unwrap();
+        assert_eq!(q.current, Some(3));
+        assert!(!q.previous());
+        assert_invariants(&q);
+    }
+
+    #[test]
+    fn synthetic_queue_sequences_keep_navigation_and_membership_consistent() {
+        fastrand::seed(0x5ca7_2026); // Also seed the queue's own shuffle draws.
+        let mut rng = fastrand::Rng::with_seed(0x5ca7_2026);
+        let mut q = queue(5);
+        for _ in 0..2000 {
+            let len = q.items.len();
+            let id = (len > 0).then(|| q.items[rng.usize(..len)].id);
+            match rng.u8(..10) {
+                0 if len < 25 => q.add(vec![std::env::temp_dir().join("more.wav")]).unwrap(),
+                1 => {
+                    if let Some(id) = id {
+                        q.remove(id);
+                    }
+                }
+                2 => {
+                    if let Some(id) = id {
+                        assert!(q.select(id));
+                    }
+                }
+                3 => {
+                    if let Some(id) = id {
+                        q.play_next(id);
+                    }
+                }
+                4 => {
+                    let from = q.current;
+                    if q.previous() {
+                        assert_ne!(q.current, from);
+                    }
+                }
+                5 => {
+                    let from = q.current;
+                    if q.advance(false) {
+                        assert_ne!(q.current, from);
+                    }
+                }
+                6 => q.toggle_shuffle(),
+                7 => q.cycle(),
+                8 => {
+                    if let Some(id) = id {
+                        q.swap(id, q.items[rng.usize(..len)].id);
+                    }
+                }
+                9 => {
+                    q.advance(true);
+                }
+                _ => {}
+            }
+            assert_invariants(&q);
+        }
+        // Also cover the normal visible filename search and selected row.
+        let q = queue(3);
+        let selected = q.selected().unwrap();
+        assert_eq!(selected.name, "queue-1.wav");
+        assert!(selected.path.ends_with("queue-1.wav"));
+        assert_eq!(q.matching_indices("queue-2"), Some(vec![1]));
     }
 }
