@@ -3,6 +3,8 @@
 //! loaded page contains (OB-CONTACT-03), after MawGram 0.7.0
 //! data/data_histories.cpp. The row is the one the chat list would show.
 use grammers_client::tl::{enums as e, functions as f, types as t};
+use grammers_session::Session;
+use grammers_session::types::PeerInfo;
 use grammers_session::updates::MessageBoxes;
 
 use crate::contacts::References;
@@ -34,7 +36,8 @@ pub(crate) async fn load(
     // The reply's `state` is newer than the updates received so far. Taking it
     // would silently skip them, so only getDifference may move that cursor.
     let e::messages::PeerDialogs::Dialogs(reply) = wire.invoke(&request).await?;
-    let page = only(peer, reply).ok_or(Failure::Unsupported)?;
+    let owner = wire.session.owner()?;
+    let page = only(peer, owner, reply).ok_or(Failure::Unsupported)?;
     let archived = match &page.dialogs[..] {
         [e::Dialog::Dialog(dialog)] => match dialog.folder_id {
             None | Some(0) => false,
@@ -51,14 +54,32 @@ pub(crate) async fn load(
         rows => rows?.0,
     };
     let dialog = rows.pop().ok_or(Failure::Unsupported)?;
-    // Without a usable reference the chat could be shown but never read.
-    chats::resolve(wire, peer).await?;
+    // Without a usable reference the chat could be shown but never read. An
+    // incomplete person brings none, so keep the one which has just worked.
+    match chats::resolve(wire, peer).await {
+        Err(Failure::UnknownPeer) => {
+            let person = PeerInfo::User {
+                id: peer.0,
+                auth: Some(reference.auth),
+                bot: None,
+                is_self: None,
+            };
+            wire.session.cache_peer(person).await?;
+        }
+        known => {
+            known?;
+        }
+    }
     Ok(dialog)
 }
 
 /// Exactly the requested chat, its last message and its person. A forwarded or
 /// linked message also names other peers, which this request must not cache.
-fn only(peer: PeerId, reply: t::messages::PeerDialogs) -> Option<t::messages::Dialogs> {
+fn only(
+    peer: PeerId,
+    owner: Option<i64>,
+    reply: t::messages::PeerDialogs,
+) -> Option<t::messages::Dialogs> {
     let t::messages::PeerDialogs {
         dialogs,
         messages,
@@ -81,7 +102,11 @@ fn only(peer: PeerId, reply: t::messages::PeerDialogs) -> Option<t::messages::Di
         return None;
     }
     users.retain(|user| user.id() == peer.0);
-    (users.len() == 1).then_some(t::messages::Dialogs {
+    let [e::User::User(person)] = &users[..] else {
+        return None;
+    };
+    // The session would take a second owner for a damaged record.
+    (!person.is_self || owner == Some(peer.0)).then_some(t::messages::Dialogs {
         dialogs,
         messages,
         chats: Vec::new(),

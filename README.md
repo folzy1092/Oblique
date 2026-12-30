@@ -168,8 +168,11 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 чат, где можно написать первое сообщение. При ошибке на странице появится
 её причина и кнопка «Повторить». Сам Oblique запрос не повторяет.
 
-Oblique не читает адресную книгу компьютера и не сохраняет контакты на диск.
-Время последнего посещения, добавление и удаление контактов пока недоступны.
+Oblique не читает адресную книгу компьютера и не сохраняет список контактов на
+диск. Если вы запросили чат с контактом, его ID и ключ доступа без имени
+останутся в файле сеанса, как для любого загруженного чата, даже если вы затем
+выбрали другой. Время последнего посещения, добавление и удаление контактов
+пока недоступны.
 
 ## Быстрое переключение аккаунтов
 
@@ -368,8 +371,10 @@ loaded part of the list does not contain that chat, Oblique asks Telegram for
 this one chat and puts it after the loaded ones. Without any messages yet, an
 empty chat opens for the first one. A failure is explained on the page and
 repeated only on request. Oblique never reads the computer's address book and
-keeps the contacts in memory only. Last seen times, adding and removing are not
-available.
+keeps the contact list in memory only. Once you ask for a contact's chat, that
+person's ID and access key, without the name, stay in the session file as for
+any loaded chat, even if you then choose another one. Last seen times, adding
+and removing are not available.
 
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded

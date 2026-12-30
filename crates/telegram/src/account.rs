@@ -497,6 +497,7 @@ impl<'a> Connected<'a> {
             self.reads = ReadBarrier::default();
             self.targets = Targets::default();
             self.cursors = Default::default();
+            self.contacts = Default::default();
             self.groups = Default::default();
             self.mutes = Default::default();
             self.unread_marks = Default::default();
