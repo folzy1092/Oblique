@@ -10,7 +10,7 @@ mod call_control;
 use call_control::*;
 use std::ffi::{c_int, c_uint};
 use std::ptr::{NonNull, null};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 const WIDTH: usize = 256;
 const COMMITMENT: &str = "0a88e149b3be6625faaded54f89b2b409e2222fccd07535c720c7131c5f47d7a";
@@ -30,6 +30,68 @@ const B: Scope = Scope {
 };
 const CALL: i64 = 77;
 static HEAP_LOCK: Mutex<()> = Mutex::new(());
+static HEAP_FIRST_REJECTION: OnceLock<HeapDiagnostic> = OnceLock::new();
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HeapDiagnostic {
+    major: c_uint,
+    minor: c_uint,
+    patch: c_uint,
+    initialized_before: c_int,
+    init_result: c_int,
+    initialized_after: c_int,
+    cleanup_result: c_int,
+    initialized_after_cleanup: c_int,
+    working_set_query: c_int,
+    working_set_min: usize,
+    working_set_max: usize,
+    working_set_error: u32,
+}
+
+impl HeapDiagnostic {
+    fn accepted(self) -> bool {
+        (self.major, self.minor, self.patch) == (3, 5, 10)
+            && self.initialized_before == 0
+            && self.init_result == 1
+            && self.initialized_after == 1
+    }
+
+    fn reason(self) -> &'static str {
+        if (self.major, self.minor, self.patch) != (3, 5, 10) {
+            "version_mismatch"
+        } else if self.initialized_before != 0 {
+            "preexisting_heap"
+        } else if self.init_result == 2 {
+            "reduced_protection"
+        } else if self.init_result == 0 {
+            "init_failed"
+        } else if self.init_result != 1 || self.initialized_after != 1 {
+            "inconsistent_initialization"
+        } else {
+            "unexpected_contract_failure"
+        }
+    }
+
+    fn summary(self) -> String {
+        format!(
+            "reason={} openssl={}.{}.{} preinitialized={} init_result={} initialized_after={} cleanup_result={} initialized_after_cleanup={} working_set_query={} working_set_min_bytes={} working_set_max_bytes={} working_set_error={}",
+            self.reason(),
+            self.major,
+            self.minor,
+            self.patch,
+            self.initialized_before,
+            self.init_result,
+            self.initialized_after,
+            self.cleanup_result,
+            self.initialized_after_cleanup,
+            self.working_set_query,
+            self.working_set_min,
+            self.working_set_max,
+            self.working_set_error
+        )
+    }
+}
 
 #[repr(C)]
 struct CSecret {
@@ -41,9 +103,10 @@ struct CKey {
 }
 
 #[link(name = "call_dh_openssl_probe", kind = "static")]
-#[link(name = "crypto")]
+#[cfg_attr(target_env = "msvc", link(name = "libcrypto"))]
+#[cfg_attr(not(target_env = "msvc"), link(name = "crypto"))]
 unsafe extern "C" {
-    fn probe_heap_begin() -> c_int;
+    fn probe_heap_begin(report: *mut HeapDiagnostic) -> c_int;
     fn probe_heap_end() -> c_int;
     fn probe_heap_used() -> usize;
     fn probe_public_prime(output: *mut u8);
@@ -79,12 +142,29 @@ struct Heap {
 }
 impl Heap {
     fn new() -> Self {
-        let guard = HEAP_LOCK.lock().expect("synthetic heap lock");
-        // SAFETY: this test process has no other OpenSSL heap initializer.
-        assert!(
-            unsafe { probe_heap_begin() } == 1,
-            "exact secure heap unavailable"
-        );
+        let guard = HEAP_LOCK
+            .lock()
+            .expect("blocked by earlier secure heap operation panic");
+        if let Some(report) = HEAP_FIRST_REJECTION.get() {
+            // No second attempt and no secrets after a strict capability rejection.
+            drop(guard);
+            panic!(
+                "blocked by earlier secure heap rejection: {}",
+                report.summary()
+            );
+        }
+        let mut report = HeapDiagnostic::default();
+        // SAFETY: same aligned C ABI, and this process owns the heap initializer.
+        let result = unsafe { probe_heap_begin(&mut report) };
+        if result != 1 || !report.accepted() {
+            // Only a success result can indicate an owned live heap here.
+            if result == 1 {
+                let _ = unsafe { probe_heap_end() };
+            }
+            let _ = HEAP_FIRST_REJECTION.set(report);
+            drop(guard); // capability failure does not poison the mutex
+            panic!("exact secure heap unavailable: {}", report.summary());
+        }
         Self {
             _guard: guard,
             active: true,
