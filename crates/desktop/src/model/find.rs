@@ -237,6 +237,7 @@ mod tests {
     const PEER: PeerId = PeerId(7);
     fn row(id: i32) -> Message {
         Message {
+            byline: Default::default(),
             peer: PEER,
             id: MessageId(id),
             text: format!("Текст {id}"),

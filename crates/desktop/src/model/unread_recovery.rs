@@ -299,6 +299,7 @@ pub(super) mod tests {
             edited: false,
             date: id,
             document: None,
+            byline: Default::default(),
         }
     }
 
