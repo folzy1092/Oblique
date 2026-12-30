@@ -104,6 +104,7 @@ enum Action {
     Toggle,
     Seek(Id, u64),
     Select(Id),
+    PlayNext(Id),
     Next,
     Previous,
     Remove(Id),
@@ -161,6 +162,10 @@ impl State {
             }
             Action::Shift(id, delta) => {
                 self.queue.shift(id, delta);
+                return false;
+            }
+            Action::PlayNext(id) => {
+                self.queue.play_next(id);
                 return false;
             }
             Action::Repeat => {
@@ -285,6 +290,7 @@ pub struct Player {
     cover: Option<(Arc<Tags>, egui::TextureHandle)>,
     scrub: Option<(Id, u64)>,
     picker: Option<ui::Picker>,
+    queue_query: String,
 }
 
 impl Player {
@@ -307,6 +313,9 @@ impl Player {
         let mut state = self.control.lock();
         if !state.apply(action) {
             return;
+        }
+        if state.queue.items.is_empty() {
+            self.queue_query.clear();
         }
         self.scrub = None;
         self.control.invalidate(&mut state);

@@ -227,6 +227,209 @@ fn reorder_repeat_and_shuffle_preserve_identity_and_history() {
     assert!(q.items.iter().all(|item| !order[3..].contains(&item.id)));
 }
 
+#[test]
+fn queue_controls_move_next_without_restarting_or_losing_history() {
+    let (_dir, root) = sandbox();
+    let mut state = State::default();
+    state
+        .queue
+        .add(
+            ["zero.wav", "one.wav", "two.wav", "three.wav", "four.wav"]
+                .map(|name| root.join(name))
+                .into(),
+        )
+        .unwrap();
+    assert!(state.queue.select(3));
+    state.status = Status::Playing;
+    state.position = 1234;
+    let order = |s: &State| s.queue.items.iter().map(|item| item.id).collect::<Vec<_>>();
+    // Both sides of the cursor, a stale row, and the current row itself.
+    for (id, expected) in [
+        (1, [2, 3, 1, 4, 5]),
+        (5, [2, 3, 5, 1, 4]),
+        (3, [2, 3, 5, 1, 4]),
+        (99, [2, 3, 5, 1, 4]),
+    ] {
+        assert!(!state.apply(Action::PlayNext(id)));
+        assert_eq!(order(&state), expected);
+        assert_eq!(
+            (state.queue.current, state.status, state.position),
+            (Some(3), Status::Playing, 1234)
+        );
+    }
+    assert_eq!(state.queue.up_next(), Some(5));
+    state.queue.repeat = queue::Repeat::One;
+    assert!(state.queue.advance(true));
+    assert_eq!(state.queue.current, Some(3));
+    assert!(state.apply(Action::Next));
+    assert_eq!(state.queue.current, Some(5));
+    assert!(state.apply(Action::Previous));
+    assert_eq!(state.queue.current, Some(3));
+    assert!(state.apply(Action::Previous));
+    assert_eq!(state.queue.current, Some(1));
+}
+
+#[test]
+fn queue_controls_shuffle_priority_survives_back_and_skips_removed_rows() {
+    let (_dir, root) = sandbox();
+    let mut q = Queue::default();
+    q.add((1..=4).map(|i| root.join(format!("{i}.wav"))).collect())
+        .unwrap();
+    q.toggle_shuffle();
+    q.play_next(2);
+    q.play_next(4);
+    q.play_next(4);
+    assert_eq!(q.up_next(), Some(4));
+    assert!(q.advance(true));
+    assert_eq!(q.current, Some(4));
+    assert!(q.previous());
+    assert_eq!(q.up_next(), Some(4));
+    q.remove(4);
+    assert_eq!(q.up_next(), Some(2));
+    assert!(q.advance(true));
+    assert_eq!(q.up_next(), Some(3));
+    assert!(q.advance(true));
+    assert!(!q.can_advance());
+    // Requesting a played track makes it eligible exactly once.
+    q.play_next(1);
+    assert!(q.advance(true));
+    assert_eq!(q.current, Some(1));
+    assert!(!q.advance(true));
+    q.repeat = queue::Repeat::All;
+    assert!(q.advance(true));
+    assert_ne!(q.current, Some(1));
+}
+
+#[test]
+fn queue_controls_search_and_shortcuts_respect_focus_and_visible_names() {
+    let (_dir, root) = sandbox();
+    let mut p = Player::default();
+    p.add(vec![
+        root.join("first.wav"),
+        root.join("private-folder").join("ignored.wav"),
+        root.join("БЕРЁЗА.wav"),
+    ]);
+    {
+        let state = p.control.lock();
+        assert_eq!(state.queue.matching_indices("  "), None);
+        assert_eq!(state.queue.matching_indices("private-folder"), Some(vec![]));
+        assert_eq!(state.queue.matching_indices(" берёза "), Some(vec![2]));
+    }
+    let ctx = egui::Context::default();
+    let draw = |p: &mut Player, events: Vec<Event>| {
+        let output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(348., 650.))),
+                events,
+                focused: true,
+                ..Default::default()
+            },
+            |ui| p.ui(ui),
+        );
+        output
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let press = |key, modifiers| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .to_vec()
+    };
+    draw(&mut p, press(Key::R, Modifiers::NONE));
+    draw(&mut p, press(Key::S, Modifiers::NONE));
+    draw(&mut p, press(Key::R, Modifiers::ALT));
+    assert_eq!(p.control.lock().queue.repeat, queue::Repeat::All);
+    assert!(p.control.lock().queue.shuffle);
+    draw(&mut p, press(Key::F, Modifiers::COMMAND | Modifiers::CTRL));
+    let visible = draw(&mut p, vec![Event::Text("берёза".into())]);
+    assert_eq!(p.queue_query, "берёза");
+    assert!(visible.iter().any(|text| text == "БЕРЁЗА.wav"));
+    assert!(!visible.iter().any(|text| text == "ignored.wav"));
+    draw(&mut p, press(Key::R, Modifiers::NONE));
+    draw(&mut p, press(Key::S, Modifiers::NONE));
+    let empty = draw(&mut p, vec![Event::Text("xyz".into())]);
+    assert!(
+        empty
+            .iter()
+            .any(|text| text == "В очереди ничего не найдено")
+    );
+    assert_eq!(p.control.lock().queue.repeat, queue::Repeat::All);
+    assert!(p.control.lock().queue.shuffle);
+    assert_eq!(p.control.lock().queue.current, Some(1));
+    assert!(p.worker.is_none());
+    p.apply(Action::Clear);
+    assert!(p.queue_query.is_empty());
+}
+
+#[test]
+fn queue_controls_filtered_pointer_edit_preserves_the_hidden_rows() {
+    let (_dir, root) = sandbox();
+    let mut p = Player::default();
+    p.add(vec![
+        root.join("first.wav"),
+        root.join("middle.wav"),
+        root.join("last.wav"),
+    ]);
+    p.queue_query = "last".into();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut draw = |events| {
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(288., 620.))),
+                events,
+                ..Default::default()
+            },
+            |ui| p.ui(ui),
+        )
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+    };
+    draw(vec![]);
+    let nodes = draw(vec![]);
+    let find = |name: &str| {
+        nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(name))
+            .map(|(_, n)| n)
+    };
+    assert!(find("Очистить").unwrap().is_disabled());
+    assert!(find("Поднять").is_none());
+    assert!(find("Опустить").is_none());
+    let bounds = find("Поставить следующей").unwrap().bounds().unwrap();
+    let pos = egui::pos2(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    );
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    draw(vec![Event::PointerMoved(pos), button(true)]);
+    draw(vec![button(false)]);
+    let state = p.control.lock();
+    assert_eq!(state.queue.current, Some(1));
+    assert_eq!(state.queue.up_next(), Some(3));
+    assert_eq!(state.queue.items[2].id, 2);
+    assert_eq!(state.revision, 0);
+    assert!(p.worker.is_none());
+}
+
 fn wait(player: &Player, test: impl Fn(&State) -> bool) -> State {
     let start = Instant::now();
     loop {
