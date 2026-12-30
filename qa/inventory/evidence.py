@@ -93,14 +93,19 @@ def progress(features, project):
            "crates/desktop/src/navigation.rs", "ordered compatible shortcuts, app defaults and native undo")
     record("RPC.api.contacts.getContacts", "crates/telegram/src/contacts.rs",
            "read-only list in memory, search and opening a chat, scripted replies, no live acceptance")
+    record("RPC.api.contacts.resolveUsername", "crates/telegram/src/people_search.rs",
+           "one exact name on request, people and bots can be opened, scripted replies, no live acceptance")
+    record("RPC.api.contacts.addContact RPC.api.contacts.deleteContacts",
+           "crates/telegram/src/contact_edit.rs",
+           "one confirmed person at a time, no note or phone number, scripted replies, no live acceptance")
     record("RPC.api.messages.getPeerDialogs", "crates/telegram/src/peer_dialog.rs",
-           "one private chat opened from contacts, no folders or batches, scripted replies, no live acceptance")
+           "one private chat opened from contacts or a name search, no folders or batches, scripted replies, no live acceptance")
     record("RPC.api.messages.forwardMessages", "crates/telegram/src/forward.rs",
            "one attributed plain text forward after rechecking both direct chats, scripted replies only")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",
            "explicit UTF-8 saves or PNG and JPEG previews up to 256 KiB, no CDN or resume")
     record("RPC.api.users.getFullUser", "crates/telegram/src/documents.rs",
-           "direct chat protection checks for documents, message snapshots and forwarding, synthetic replies")
+           "direct chat protection checks for documents, message snapshots and forwarding, contact changes, synthetic replies")
     record("RPC.api.updates.getDifference RPC.api.updates.getChannelDifference",
            "crates/telegram/src/account.rs", "gap recovery requests, live synchronization unverified")
     record("RPC.api.auth.logOut", "crates/telegram/src/account.rs", "explicit logout, live verification pending")

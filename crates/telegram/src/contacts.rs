@@ -22,17 +22,35 @@ pub struct Contact {
 /// so the saved session does not know them. Lives as long as the connection and
 /// never reaches the session file. Intentionally no Debug.
 #[derive(Default)]
-pub(crate) struct References(HashMap<i64, PeerRef>);
+pub(crate) struct References {
+    listed: HashMap<i64, PeerRef>,
+    /// Only the last person found by a public name, who need not be a contact.
+    found: Option<(PeerId, PeerRef)>,
+}
 
 impl References {
     pub(crate) fn get(&self, peer: PeerId) -> Option<PeerRef> {
-        self.0.get(&peer.0).copied()
+        let listed = self.listed.get(&peer.0).copied();
+        listed.or_else(|| self.found.filter(|(id, _)| *id == peer).map(|(_, r)| r))
+    }
+
+    /// A newer list replaces the older one, but not the person found meanwhile.
+    pub(crate) fn refresh(&mut self, newer: Self) {
+        self.listed = newer.listed;
+    }
+
+    pub(crate) fn find(&mut self, peer: PeerId, reference: PeerRef) {
+        self.found = Some((peer, reference));
+    }
+
+    pub(crate) fn add(&mut self, peer: PeerId, reference: PeerRef) {
+        self.listed.insert(peer.0, reference);
     }
 }
 
 /// `None` hides an account Telegram reports as deleted. MawGram still lists it
 /// under a stub name, but nothing can be done with such a contact here.
-fn label(user: e::User) -> (i64, Option<String>) {
+pub(crate) fn label(user: e::User) -> (i64, Option<String>) {
     match user {
         e::User::Empty(user) => (user.id, None),
         e::User::User(user) => {
@@ -89,7 +107,7 @@ pub(crate) async fn load(wire: &Wire) -> Result<(Vec<Contact>, References), Fail
                 .insert(contact.user_id, None)
                 .unwrap_or_else(|| Some(String::new()))?;
             if let Some(reference) = known.remove(&contact.user_id) {
-                references.0.insert(contact.user_id, reference);
+                references.listed.insert(contact.user_id, reference);
             }
             Some(Contact {
                 peer: PeerId(contact.user_id),

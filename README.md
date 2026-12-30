@@ -367,9 +367,20 @@ contacts, with a search by name. Choosing a contact opens its chat. If the
 loaded part of the list does not contain that chat, Oblique asks Telegram for
 this one chat and puts it after the loaded ones. Without any messages yet, an
 empty chat opens for the first one. A failure is explained on the page and
-repeated only on request. Oblique never reads the computer's address book and
-keeps the contacts in memory only. Last seen times, adding and removing are not
-available.
+repeated only on request.
+
+The same field finds somebody by an exact public name: `@name`, `name` or a
+`t.me/name` link. Nothing typed leaves the computer until the search button is
+pressed. A person or a bot can then be opened as a chat. Groups and channels are
+only named, because opening them this way is not available yet. A person found
+this way, or the other side of an open private chat, can be added to contacts.
+The window shows the names, which can be changed. If your privacy settings hide
+your phone number from this person, it offers to show the number, and this choice
+is off at first. The cross in a contact's row or the Delete key removes one
+contact after a confirmation, and the chat stays. An unconfirmed change is never
+repeated by itself: Oblique calls the result unknown and offers to load the list
+again. Oblique never reads the computer's address book and keeps the contacts in
+memory only. Last seen times and adding by phone number are not available.
 
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded

@@ -379,6 +379,7 @@ impl App {
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
+            self.model.revoke_contact_change();
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
@@ -564,6 +565,7 @@ impl App {
         self.model.typing.clear();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
+        self.model.revoke_contact_change();
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -718,12 +720,17 @@ impl App {
                     crate::attachment::fixture::deliver(&mut self.model, document, ticket);
                 }
                 Command::Contacts { request } => {
-                    let contacts = crate::model::fixture::contacts(&self.model);
+                    let contacts = crate::contacts::lab::contacts(&self.model);
                     self.model
                         .ingest(scope, tg::Event::Contacts { request, contacts });
                 }
+                Command::Person { request, ref ask } => {
+                    let result = Ok(crate::contacts::lab::answer(&mut self.model, ask));
+                    self.model
+                        .ingest(scope, tg::Event::Person { request, result });
+                }
                 Command::PeerDialog { request, peer } => {
-                    let dialog = crate::model::fixture::contact_dialog(peer);
+                    let dialog = crate::contacts::lab::dialog(&self.model, peer);
                     self.model
                         .ingest(scope, tg::Event::PeerDialog { request, dialog });
                 }
@@ -2118,6 +2125,7 @@ impl eframe::App for App {
                         });
                 });
         }
+        crate::contacts::window::show(&ctx, &mut self.model, p);
         crate::attachment::revoke_if_stale(&mut self.model);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {

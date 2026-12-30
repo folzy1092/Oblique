@@ -201,6 +201,45 @@ fn docked_panel_renders_only_returned_rights_in_each_style() {
 }
 
 #[test]
+fn only_a_private_chat_offers_a_contact_change_and_drawing_asks_nothing() {
+    let size = vec2(1440., 960.);
+    let mut s = Settings::default();
+    let add = "Добавить в контакты";
+    let mut group = model(false);
+    let ctx = Context::default();
+    draw(&ctx, &mut group, &mut s, size, vec![]);
+    let output = draw(&ctx, &mut group, &mut s, size, vec![]);
+    assert!(position(&output, "Загружено сообщений").is_some());
+    assert!(position(&output, add).is_none());
+
+    let mut m = Model::new(group.scope);
+    crate::model::fixture::load(&mut m, 2, 3);
+    let ctx = Context::default();
+    draw_with_actions(&ctx, &mut m, &mut s, size, vec![]);
+    m.commands.clear();
+    let output = draw(&ctx, &mut m, &mut s, size, vec![]);
+    let pos = position(&output, add).unwrap();
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let press = vec![Event::PointerMoved(pos), button(true)];
+    draw(&ctx, &mut m, &mut s, size, press);
+    draw_with_actions(&ctx, &mut m, &mut s, size, vec![button(false)]);
+    // The names for the window, and nothing which changes the account.
+    use oblique_telegram::{Command, people_search::Ask};
+    assert!(matches!(
+        m.commands[..],
+        [Command::Person {
+            ask: Ask::Card(PeerId(1)),
+            ..
+        }]
+    ));
+}
+
+#[test]
 fn compact_and_split_titles_open_the_matching_modal_and_escape_restores_focus() {
     for (split, size, title, peer, label) in [
         (

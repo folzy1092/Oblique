@@ -584,6 +584,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::History(..)
                     | crate::FailureScope::Contacts(..)
                     | crate::FailureScope::PeerDialog(..)
+                    | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }
@@ -775,8 +776,15 @@ impl<'a> Connected<'a> {
             }
             Command::Contacts { request } => {
                 let (contacts, references) = crate::contacts::load(&self.wire).await?;
-                self.contacts = references;
+                self.contacts.refresh(references);
                 Event::Contacts { request, contacts }
+            }
+            Command::Person { request, ref ask } => {
+                let answer = crate::people_search::answer(&self.wire, &mut self.contacts, ask);
+                Event::Person {
+                    request,
+                    result: Ok(answer.await?),
+                }
             }
             Command::PeerDialog { request, peer } => {
                 let mut dialog = crate::peer_dialog::load(&self.wire, &self.contacts, peer).await?;

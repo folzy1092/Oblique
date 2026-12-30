@@ -8,6 +8,7 @@ mod actions;
 mod auth;
 mod calls;
 mod chats;
+pub mod contact_edit;
 pub mod contact_projection;
 mod contacts;
 pub mod dialog_mute;
@@ -21,6 +22,7 @@ pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 mod outbox;
 mod peer_dialog;
+pub mod people_search;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 mod session;
@@ -210,6 +212,11 @@ pub enum Command {
     Contacts {
         request: u64,
     },
+    /// Find somebody by an exact public name, or add or remove one contact.
+    Person {
+        request: u64,
+        ask: people_search::Ask,
+    },
     /// Find one private chat which no loaded page contains.
     PeerDialog {
         request: u64,
@@ -345,6 +352,11 @@ pub enum Event {
     ContactsFailed {
         request: u64,
         error: Failure,
+    },
+    /// The only answer to this request about a person.
+    Person {
+        request: u64,
+        result: Result<people_search::Answer, Failure>,
     },
     /// One row outside the pages. It never moves their continuation points.
     PeerDialog {
@@ -848,6 +860,7 @@ pub enum FailureScope {
     Dialogs(bool),
     Contacts(u64),
     PeerDialog(u64),
+    Person(u64),
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
@@ -886,6 +899,10 @@ impl FailureScope {
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
             Self::Contacts(request) => Event::ContactsFailed { request, error },
             Self::PeerDialog(request) => Event::PeerDialogFailed { request, error },
+            Self::Person(request) => Event::Person {
+                request,
+                result: Err(error),
+            },
             Self::Send(peer, request) => Event::SendFailed {
                 peer,
                 request,
@@ -907,6 +924,7 @@ impl Command {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
             Self::Contacts { request } => FailureScope::Contacts(request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
+            Self::Person { request, .. } => FailureScope::Person(request),
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {
                 peer, id, request, ..
@@ -937,6 +955,7 @@ impl Command {
             }
             Self::SubmitCode(code) => (1..=128).contains(&code.len()) && !code.trim().is_empty(),
             Self::PeerDialog { request, peer } => *request > 0 && peer.0 > 0,
+            Self::Person { request, ask } => *request > 0 && ask.valid(),
             Self::SubmitPassword(pass) => (1..=1024).contains(&pass.len()),
             Self::Search { query, before, .. } => {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()

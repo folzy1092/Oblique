@@ -633,12 +633,16 @@ impl Model {
         // Worker loss can arrive as Offline followed by a generic failure.
         // Keep the advice visible until the user dismisses the notice.
         let mut message = message.into();
-        let warning = crate::chats::forward::UNCERTAIN;
-        if self.notice.as_deref().is_some_and(|s| s.ends_with(warning))
-            && !message.ends_with(warning)
-        {
-            message.push(' ');
-            message.push_str(warning);
+        for warning in [
+            crate::chats::forward::UNCERTAIN,
+            contacts::people::UNCERTAIN,
+        ] {
+            if self.notice.as_deref().is_some_and(|s| s.ends_with(warning))
+                && !message.ends_with(warning)
+            {
+                message.push(' ');
+                message.push_str(warning);
+            }
         }
         self.notice = Some(message);
     }
@@ -990,7 +994,7 @@ impl Model {
                     }
                 } else {
                     self.pages = Default::default();
-                    self.contacts.suspend();
+                    self.suspend_contacts();
                     self.change = None;
                     self.details = None;
                     self.guard = Default::default();
@@ -1069,6 +1073,10 @@ impl Model {
             {
                 self.network_error(error)
             }
+            Event::Person {
+                result: Err(error), ..
+            } if self.auth == Auth::Offline => self.fail_action(crate::errors::network(error)),
+            Event::Person { request, result } => self.person_answered(request, result),
             Event::ContactsFailed { request, error } => self.contacts.failed(request, error),
             Event::PeerDialog { request, dialog } => self.found_dialog(request, dialog),
             Event::PeerDialogFailed { request, error } => self.lookup_failed(request, error),

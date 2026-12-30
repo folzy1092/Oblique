@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The drawn search, windows and buttons. Synthetic people only.
+use super::*;
+use oblique_telegram::Contact;
+use oblique_telegram::contact_edit::{Card, Change, Outcome, Standing};
+use oblique_telegram::people_search::{Answer, Ask, Found, FoundKind};
+
+const VERA: PeerId = PeerId(700_001);
+const FIND: &str = "Найти @vera_test1 в Telegram";
+
+fn found(kind: FoundKind) -> Found {
+    Found {
+        peer: VERA,
+        kind,
+        name: "Вера Тест".into(),
+        username: "vera_test1".into(),
+        listed: false,
+    }
+}
+
+fn card() -> Card {
+    Card {
+        peer: VERA,
+        standing: Standing::Stranger,
+        first: "Вера".into(),
+        last: "Тест".into(),
+        asks_phone: true,
+    }
+}
+
+impl Page {
+    /// The page with the five fixture contacts.
+    fn listed() -> Self {
+        let mut page = Self::new();
+        page.frame(vec![]);
+        page.answer();
+        page.frame(vec![]);
+        page
+    }
+
+    fn texts(&mut self) -> Vec<(String, Pos2)> {
+        self.frame(vec![]);
+        self.frame(vec![]).0
+    }
+
+    fn press(&mut self, text: &str) -> Option<Choice> {
+        let texts = self.texts();
+        self.click(at(&texts, text))
+    }
+
+    fn key(&mut self, key: Key) -> Option<Choice> {
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let choice = self.frame(vec![event(true)]).1;
+        self.frame(vec![event(false)]);
+        self.frame(vec![]);
+        choice
+    }
+
+    fn type_name(&mut self, text: &str) {
+        let field = self.field();
+        self.ctx.memory_mut(|memory| memory.request_focus(field));
+        self.frame(vec![]);
+        self.frame(vec![Event::Text(text.into())]);
+    }
+
+    /// Longer than a double click takes.
+    fn later(&mut self) {
+        for _ in 0..60 {
+            self.frame(vec![]);
+        }
+    }
+
+    fn field(&self) -> egui::Id {
+        egui::Id::unique(("contact-search", self.m.scope))
+    }
+
+    fn row(&self, peer: PeerId) -> egui::Id {
+        egui::Id::unique(("contact", self.m.scope, peer))
+    }
+
+    fn focused(&self) -> Option<egui::Id> {
+        self.ctx.memory(|memory| memory.focused())
+    }
+
+    fn reply(&mut self, answer: Result<Answer, Failure>) -> Command {
+        assert_eq!(self.m.commands.len(), 1, "expected one request");
+        let command = self.m.commands.pop().unwrap();
+        let Command::Person { request, .. } = command else {
+            panic!("expected a request about a person");
+        };
+        let event = Telegram::Person {
+            request,
+            result: answer,
+        };
+        self.m.ingest(self.m.scope, event);
+        command
+    }
+
+    fn find(&mut self, answer: Result<Answer, Failure>) {
+        self.type_name("@vera_test1");
+        self.press(FIND);
+        self.reply(answer);
+    }
+
+    /// The form of a found person, waiting for the user.
+    fn form() -> Self {
+        let mut page = Self::listed();
+        page.find(Ok(Answer::Found(Some(found(FoundKind::Person)))));
+        page.press(ADD);
+        let texts = page.texts();
+        assert!(has(&texts, "Загружаем сведения…"));
+        page.reply(Ok(Answer::Card(card())));
+        page.frame(vec![]);
+        page.frame(vec![]);
+        page
+    }
+
+    /// Names, roles and states which a screen reader gets.
+    fn nodes(&mut self) -> Vec<egui::accesskit::Node> {
+        self.ctx.enable_accesskit();
+        self.frame(vec![]);
+        let out = self.output(vec![]).0;
+        let update = out.platform_output.accesskit_update.unwrap();
+        update.nodes.into_iter().map(|(_, node)| node).collect()
+    }
+}
+
+fn shown(texts: &[(String, Pos2)], part: &str) -> bool {
+    texts.iter().any(|(text, _)| text.contains(part))
+}
+
+#[test]
+fn the_search_waits_for_its_button_and_names_what_was_found() {
+    let mut page = Page::listed();
+    page.type_name("@vera_test1");
+    let texts = page.texts();
+    assert!(has(&texts, FIND));
+    page.key(Key::Enter);
+    assert!(page.m.commands.is_empty(), "typing and Enter ask nothing");
+    page.press(FIND);
+    let texts = page.texts();
+    assert!(has(&texts, "Ищем @vera_test1…") && !has(&texts, FIND));
+    page.reply(Ok(Answer::Found(Some(found(FoundKind::Person)))));
+    let texts = page.texts();
+    assert!(has(&texts, "Вера Тест") && has(&texts, "@vera_test1 · человек"));
+    assert!(has(&texts, ADD));
+    let choice = page.press("Открыть чат");
+    assert!(matches!(choice, Some(Choice::Open(VERA))));
+}
+
+#[test]
+fn each_kind_offers_only_what_really_works() {
+    for (kind, label, open, add) in [
+        (FoundKind::Person, "человек", true, true),
+        (FoundKind::Bot, "бот", true, false),
+        (FoundKind::Group, "группа", false, false),
+        (FoundKind::Channel, "канал", false, false),
+        (FoundKind::Own, "это вы", false, false),
+    ] {
+        let mut page = Page::listed();
+        page.find(Ok(Answer::Found(Some(found(kind)))));
+        let texts = page.texts();
+        assert!(has(&texts, &format!("@vera_test1 · {label}")));
+        assert_eq!(has(&texts, "Открыть чат"), open, "{label}");
+        assert_eq!(has(&texts, ADD), add, "{label}");
+        let group = matches!(kind, FoundKind::Group | FoundKind::Channel);
+        assert_eq!(shown(&texts, "пока нельзя открыть"), group, "{label}");
+    }
+    let mut page = Page::listed();
+    let listed = Found {
+        listed: true,
+        ..found(FoundKind::Person)
+    };
+    page.find(Ok(Answer::Found(Some(listed))));
+    let texts = page.texts();
+    assert!(has(&texts, "Уже в ваших контактах.") && !has(&texts, ADD));
+}
+
+#[test]
+fn nobody_refusals_and_impossible_names_are_explained() {
+    let mut page = Page::listed();
+    page.find(Ok(Answer::Found(None)));
+    let texts = page.texts();
+    assert!(has(&texts, "Имя пользователя @vera_test1 не найдено."));
+
+    let mut page = Page::listed();
+    page.find(Err(Failure::FloodWait(30)));
+    let texts = page.texts();
+    let reason = crate::errors::network(Failure::FloodWait(30));
+    assert!(shown(&texts, &reason) && page.m.commands.is_empty());
+    page.press("Повторить поиск");
+    assert_eq!(page.m.commands.len(), 1);
+
+    let mut page = Page::listed();
+    page.type_name("@вера");
+    let texts = page.texts();
+    assert!(shown(&texts, "латинских букв") && !shown(&texts, "Найти @"));
+}
+
+#[test]
+fn an_empty_list_still_finds_people() {
+    let mut page = Page::new();
+    page.frame(vec![]);
+    let Some(Command::Contacts { request }) = page.m.commands.pop() else {
+        panic!("expected the list");
+    };
+    let contacts = vec![];
+    page.m
+        .ingest(page.m.scope, Telegram::Contacts { request, contacts });
+    let texts = page.texts();
+    assert!(has(&texts, "В этом аккаунте нет контактов."));
+    page.type_name("@vera_test1");
+    assert!(has(&page.texts(), FIND));
+}
+
+#[test]
+fn a_person_is_added_once_and_only_by_the_button() {
+    let mut page = Page::form();
+    let texts = page.texts();
+    let share = "Показывать этому человеку мой номер телефона";
+    for text in ["Новый контакт", "Имя", "Фамилия", "Вера", "Тест", share]
+    {
+        assert!(has(&texts, text), "{text}");
+    }
+    let window = egui::Id::unique(("contact-window", page.m.scope, VERA));
+    assert_eq!(page.focused(), Some(window.with("first")));
+    // Enter walks through the fields to the button, but sends nothing.
+    page.key(Key::Enter);
+    assert_eq!(page.focused(), Some(window.with("last")));
+    page.key(Key::Enter);
+    assert!(page.m.commands.is_empty());
+    let button = page.focused();
+    assert!(button.is_some() && button != Some(window.with("last")));
+    // The second press changes nothing in the window which already waits.
+    page.key(Key::Enter);
+    page.key(Key::Enter);
+    let texts = page.texts();
+    assert!(!has(&texts, "Добавить"));
+    let done = Outcome::Done(Contact {
+        peer: VERA,
+        name: "Вера Тест".into(),
+    });
+    let command = page.reply(Ok(Answer::Changed(done)));
+    let Command::Person {
+        ask: Ask::Change { peer, change, .. },
+        ..
+    } = &command
+    else {
+        panic!("expected a change");
+    };
+    assert_eq!(*peer, VERA);
+    assert!(matches!(
+        change,
+        Change::Add { first, last, share_phone: false }
+            if first.as_str() == "Вера" && last.as_str() == "Тест"
+    ));
+    let texts = page.texts();
+    assert!(!has(&texts, "Новый контакт"));
+    assert!(has(&texts, "Уже в ваших контактах."));
+    assert_eq!(page.focused(), Some(page.field()));
+    page.m.contacts.query.clear();
+    assert!(has(&page.texts(), "Вера Тест"));
+}
+
+#[test]
+fn a_double_click_sends_one_change_and_the_ticked_number() {
+    let mut page = Page::form();
+    page.press("Показывать этому человеку мой номер телефона");
+    let texts = page.texts();
+    let button = at(&texts, "Добавить");
+    let press = |pressed| Event::PointerButton {
+        pos: button,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    page.frame(vec![Event::PointerMoved(button)]);
+    page.later();
+    page.frame(vec![press(true), press(false), press(true), press(false)]);
+    page.click(button);
+    page.click(pos2(4., 4.));
+    page.key(Key::Escape);
+    assert_eq!(page.m.commands.len(), 1);
+    let texts = page.texts();
+    assert!(has(&texts, ADDING) && shown(&texts, "не отменит запрос"));
+    // The page below shows the same progress and offers no second change.
+    assert!(!has(&texts, ADD));
+    let command = page.reply(Ok(Answer::Changed(Outcome::Unknown)));
+    assert!(matches!(
+        &command,
+        Command::Person {
+            ask: Ask::Change {
+                change: Change::Add {
+                    share_phone: true,
+                    ..
+                },
+                ..
+            },
+            ..
+        }
+    ));
+    let texts = page.texts();
+    assert!(has(&texts, "Результат неизвестен") && !has(&texts, "Добавить"));
+    page.key(Key::Escape);
+    let texts = page.texts();
+    assert!(has(&texts, UNSURE) && page.m.commands.is_empty());
+    page.press(REFRESH);
+    page.answer();
+    assert!(!has(&page.texts(), UNSURE));
+}
+
+#[test]
+fn without_the_choice_the_window_says_what_decides_about_the_number() {
+    let mut page = Page::listed();
+    page.find(Ok(Answer::Found(Some(found(FoundKind::Person)))));
+    page.press(ADD);
+    let card = Card {
+        asks_phone: false,
+        ..card()
+    };
+    page.reply(Ok(Answer::Card(card)));
+    page.frame(vec![]);
+    let texts = page.texts();
+    // The window has its full height at once and does not move any more.
+    let button = at(&texts, "Добавить");
+    page.later();
+    assert_eq!(at(&page.texts(), "Добавить"), button);
+    assert!(shown(&texts, "зависит от настроек конфиденциальности"));
+    assert!(!shown(&texts, "Показывать этому человеку"));
+}
+
+#[test]
+fn delete_on_a_row_asks_first_and_the_focus_returns() {
+    let mut page = Page::listed();
+    let peer = PeerId(2);
+    let row = page.row(peer);
+    page.ctx.memory_mut(|memory| memory.request_focus(row));
+    assert!(shown(&page.texts(), "Delete удалит из контактов"));
+    page.key(Key::Delete);
+    let texts = page.texts();
+    assert!(has(&texts, "Удалить из контактов?"));
+    assert!(shown(&texts, "«Елена»") && shown(&texts, "Чат с этим человеком останется"));
+    // «Отмена» has the focus, so a stray Enter or Space changes nothing.
+    assert_ne!(page.focused(), Some(row));
+    page.key(Key::Enter);
+    assert!(!has(&page.texts(), "Удалить из контактов?"));
+    assert!(page.m.commands.is_empty());
+    assert_eq!(page.focused(), Some(row));
+    page.key(Key::Delete);
+    page.key(Key::Escape);
+    assert_eq!(page.focused(), Some(row));
+
+    page.key(Key::Delete);
+    page.press("Удалить");
+    let texts = page.texts();
+    assert!(has(&texts, REMOVING));
+    let done = Outcome::Done(Contact {
+        peer,
+        name: "Елена".into(),
+    });
+    let command = page.reply(Ok(Answer::Changed(done)));
+    assert!(matches!(
+        &command,
+        Command::Person {
+            ask: Ask::Change {
+                peer: PeerId(2),
+                change: Change::Remove,
+                ..
+            },
+            ..
+        }
+    ));
+    let texts = page.texts();
+    assert!(!has(&texts, "Елена") && has(&texts, "Кирилл"));
+    // The row is gone, so the search field takes the focus.
+    assert_eq!(page.focused(), Some(page.field()));
+}
+
+#[test]
+fn the_cross_of_a_row_opens_the_window_and_not_the_chat() {
+    let mut page = Page::listed();
+    let texts = page.texts();
+    let cross = pos2(page.size.x - 86. - SIDE / 2., at(&texts, "Елена").y);
+    assert!(page.click(cross).is_none());
+    let texts = page.texts();
+    assert!(has(&texts, "Удалить из контактов?") && shown(&texts, "«Елена»"));
+    page.press("Отмена");
+    assert!(page.m.commands.is_empty());
+    assert!(matches!(page.press("Елена"), Some(Choice::Open(PeerId(2)))));
+}
+
+/// The button of the chat's details can lie right under the new window.
+#[test]
+fn the_click_which_opens_a_window_never_confirms_it() {
+    let mut page = Page::listed();
+    let field = page.field();
+    let opener = page.row(PeerId(2));
+    page.m.begin_removing(PeerId(2), opener, field);
+    let texts = page.texts();
+    let button = at(&texts, "Удалить");
+    page.m.close_contact_window();
+    page.texts();
+    let press = |pressed| Event::PointerButton {
+        pos: button,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    page.frame(vec![Event::PointerMoved(button)]);
+    page.frame(vec![press(true)]);
+    page.frame(vec![press(false)]);
+    page.m.commands.clear();
+    page.m.begin_removing(PeerId(2), opener, field);
+    page.texts();
+    page.frame(vec![press(true)]);
+    page.frame(vec![press(false)]);
+    assert!(page.m.commands.is_empty());
+    assert!(has(&page.texts(), "Удалить из контактов?"));
+    // The same place accepts a click of its own.
+    page.later();
+    page.click(button);
+    assert_eq!(page.m.commands.len(), 1);
+}
+
+#[test]
+fn a_refused_change_stays_in_the_window_with_its_reason() {
+    let mut page = Page::form();
+    page.press("Добавить");
+    page.reply(Err(Failure::FloodWait(30)));
+    let texts = page.texts();
+    let reason = crate::errors::network(Failure::FloodWait(30));
+    assert!(shown(&texts, "Контакт не добавлен.") && shown(&texts, &reason));
+    assert!(has(&texts, "Вера") && has(&texts, "Добавить"));
+    assert!(page.m.commands.is_empty());
+}
+
+#[test]
+fn a_screen_reader_gets_the_names_and_the_state() {
+    use egui::accesskit::{Role, Toggled};
+    let mut page = Page::listed();
+    let nodes = page.nodes();
+    let label = format!("{REMOVE}: Елена");
+    assert!(nodes.iter().any(|n| n.label() == Some(&label)));
+    let mut page = Page::form();
+    let nodes = page.nodes();
+    let fields = nodes
+        .iter()
+        .filter(|n| n.role() == Role::TextInput && !n.labelled_by().is_empty());
+    assert_eq!(fields.count(), 2);
+    let share = nodes
+        .iter()
+        .find(|n| n.role() == Role::CheckBox)
+        .expect("no choice about the number");
+    assert_eq!(share.toggled(), Some(Toggled::False));
+}
+
+#[test]
+fn every_window_fits_a_narrow_and_low_screen() {
+    let long = "Константинопольская ".repeat(3);
+    for size in [vec2(420., 480.), vec2(320., 360.)] {
+        for step in 0..4 {
+            let mut page = match step {
+                0 => Page::form(),
+                1 => {
+                    let mut page = Page::form();
+                    page.press("Добавить");
+                    page.reply(Err(Failure::Denied));
+                    page
+                }
+                2 => {
+                    let mut page = Page::form();
+                    page.press("Добавить");
+                    page.reply(Ok(Answer::Changed(Outcome::Unknown)));
+                    page
+                }
+                _ => {
+                    let mut page = Page::listed();
+                    let row = page.row(PeerId(2));
+                    page.ctx.memory_mut(|memory| memory.request_focus(row));
+                    page.frame(vec![]);
+                    page.key(Key::Delete);
+                    page
+                }
+            };
+            // A long name must not push the buttons out.
+            let mut window = page.m.contacts.people.take_window().unwrap();
+            if step < 3 {
+                window.name = zeroize::Zeroizing::new(long.clone());
+            }
+            page.m.contacts.people.put_window(window);
+            page.size = size;
+            page.texts();
+            let texts = page.texts();
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let buttons: &[&str] = match step {
+                0 | 1 => &["Отмена", "Добавить", "Новый контакт"],
+                2 => &["Закрыть", "Обновить список контактов"],
+                _ => &["Отмена", "Удалить", "Удалить из контактов?"],
+            };
+            for button in buttons {
+                assert!(
+                    screen.contains(at(&texts, button)),
+                    "{button} at {size:?}, step {step}"
+                );
+            }
+        }
+    }
+}
