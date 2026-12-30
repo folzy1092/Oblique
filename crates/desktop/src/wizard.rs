@@ -319,7 +319,7 @@ enum Step {
     UndoReview(Box<UndoReview>),
     Undone(Option<Profile>),
     Source,
-    Preview(Plan),
+    Preview(Box<Plan>),
     Finished(
         Option<Profile>,
         Option<mig::Preferences>,
@@ -601,7 +601,7 @@ impl Wizard {
             }
             plan.review_against(current.as_ref())?
                 .inspect_storage(&destination)
-                .map(Step::Preview)
+                .map(|plan| Step::Preview(Box::new(plan)))
         });
     }
 
@@ -628,7 +628,7 @@ impl Wizard {
             profile
                 .preview_saved_preset(index, reapply)?
                 .inspect_storage(&destination)
-                .map(Step::Preview)
+                .map(|plan| Step::Preview(Box::new(plan)))
         });
     }
 
@@ -655,7 +655,7 @@ impl Wizard {
                 self.undo = Some(review);
             }
             Ok(Step::Preview(plan)) if !self.cancel.load(Ordering::Acquire) => {
-                self.plan = Some(plan)
+                self.plan = Some(*plan)
             }
             Ok(Step::Finished(profile, patch, predecessor)) => {
                 self.status = Some(
