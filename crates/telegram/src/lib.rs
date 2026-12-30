@@ -10,6 +10,7 @@ mod calls;
 mod chats;
 pub mod dialog_mute;
 mod documents;
+pub mod folder_projection;
 mod forward;
 mod groups;
 mod mute;
@@ -204,6 +205,10 @@ pub enum Command {
     Dialogs {
         archived: bool,
     },
+    /// Read-only custom folders for the active authenticated scope.
+    Folders {
+        ticket: folder_projection::Ticket,
+    },
     /// Read what chats without their own mute setting inherit.
     NotifyDefaults,
     History {
@@ -322,6 +327,13 @@ pub enum Event {
         dialogs: Vec<Dialog>,
         more: bool,
     },
+    Folders {
+        ticket: folder_projection::Ticket,
+        result: Result<folder_projection::FolderSet, Failure>,
+        metadata: Vec<folder_projection::DialogMetadata>,
+    },
+    FolderMetadata(Vec<folder_projection::DialogMetadata>),
+    FoldersInvalidated,
     /// Membership and permissions for dialogs already loaded by this generation.
     Groups(Vec<(PeerId, Arc<GroupInfo>)>),
     DialogsFailed {
@@ -720,6 +732,9 @@ impl Telegram {
             return Err(Failure::Stale);
         }
         command.validate()?;
+        if matches!(&command, Command::Folders { ticket } if ticket.scope() != scope) {
+            return Err(Failure::Stale);
+        }
         if self.commands.is_closed() {
             return Err(Failure::Stopped);
         }
@@ -823,6 +838,7 @@ pub enum FailureScope {
     Forward(u64),
     Shot(u64),
     Dialogs(bool),
+    Folders(folder_projection::Ticket),
     NotifyDefaults,
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
@@ -860,6 +876,11 @@ impl FailureScope {
                 error,
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
+            Self::Folders(ticket) => Event::Folders {
+                ticket,
+                result: Err(error),
+                metadata: vec![],
+            },
             Self::NotifyDefaults => Event::NotifyDefaultsFailed,
             Self::Send(peer, request) => Event::SendFailed {
                 peer,
@@ -880,6 +901,7 @@ impl Command {
     pub fn failure_scope(&self) -> FailureScope {
         match *self {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
+            Self::Folders { ticket } => FailureScope::Folders(ticket),
             Self::NotifyDefaults => FailureScope::NotifyDefaults,
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {
@@ -915,6 +937,7 @@ impl Command {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
             }
             Self::SearchContext { around, .. } => around.0 > 0,
+            Self::Folders { ticket } => ticket.request_id() > 0,
             Self::Forward {
                 request,
                 source,

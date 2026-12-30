@@ -302,6 +302,7 @@ pub struct Model {
     dialog_filter: DialogFilter,
     dialog_anchor: Option<DialogAnchor>,
     pub archived: bool,
+    pub(crate) folders: crate::folder_view::FolderState,
     pub filtered: Vec<usize>,
     pub timelines: HashMap<PeerId, Timeline>,
     timeline_order: VecDeque<PeerId>,
@@ -355,6 +356,7 @@ impl Model {
             dialog_filter: DialogFilter::All,
             dialog_anchor: None,
             archived: false,
+            folders: Default::default(),
             filtered: vec![],
             timelines: HashMap::new(),
             timeline_order: VecDeque::new(),
@@ -438,6 +440,7 @@ impl Model {
         }
     }
     pub fn select_folder(&mut self, archived: bool) {
+        self.folders.book.choose_standard(self.scope);
         self.resume.cancel();
         self.dialog_anchor = None;
         self.archived = archived;
@@ -452,7 +455,8 @@ impl Model {
     }
     pub fn prefetch_dialogs(&mut self, visible_end: usize) {
         // A sparse local view must not walk the entire account.
-        if self.page() == DialogPage::More
+        if !self.folders.custom(self.scope)
+            && self.page() == DialogPage::More
             && self.dialog_filter == DialogFilter::All
             && self.filter.trim().is_empty()
             && !self.filtered.is_empty()
@@ -495,10 +499,79 @@ impl Model {
             return None;
         }
         let index = self.indices.get(&anchor.peer)?;
-        let row = self.filtered.binary_search(index).ok()?;
+        let row = self.filtered_position(*index)?;
         Some(row as f32 * stride + anchor.within)
     }
+    pub(crate) fn filtered_position(&self, index: usize) -> Option<usize> {
+        if self.folders.custom(self.scope) {
+            self.filtered.iter().position(|&i| i == index)
+        } else {
+            self.filtered.binary_search(&index).ok()
+        }
+    }
+
+    pub(crate) fn folder_action(&mut self, action: crate::folder_view::Action) {
+        use crate::folder_view::Action;
+        if self.auth != Auth::Authorized {
+            return;
+        }
+        match action {
+            Action::Refresh(scope) if scope == self.scope => {
+                if let Some(ticket) = self.folders.book.begin(scope) {
+                    self.dialog_anchor = None;
+                    self.commands.push(Command::Folders { ticket });
+                    self.refilter();
+                }
+            }
+            Action::Choose(scope, id) if scope == self.scope => {
+                if self.folders.book.choose(scope, id) {
+                    self.archived = false;
+                    self.dialog_anchor = None;
+                    self.refilter();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Explicit archive page load; never traverse all pages for a sparse folder.
+    pub(crate) fn request_folder_archive(&mut self) {
+        if self.auth == Auth::Authorized
+            && self.folders.custom(self.scope)
+            && !matches!(self.pages[1], DialogPage::Loading | DialogPage::End)
+        {
+            self.pages[1] = DialogPage::Loading;
+            self.commands.push(Command::Dialogs { archived: true });
+        }
+    }
+
+    pub(crate) fn custom_folder_pinned(&self, peer: PeerId) -> bool {
+        if self.folders.custom(self.scope) {
+            self.folders.book.is_pinned(self.scope, peer)
+        } else {
+            self.dialog(peer).is_some_and(|d| d.pinned)
+        }
+    }
+
+    /// Network events can arrive in a large batch. Only a visible custom
+    /// folder rebuilds once before navigation/rendering; explicit user actions
+    /// still call refilter synchronously.
+    pub(crate) fn prepare_folder_frame(&mut self) {
+        if self.folders.custom(self.scope) && (self.folders.dirty || self.folders.mute_expired()) {
+            self.refilter();
+        }
+    }
+
+    fn refilter_after_event(&mut self) {
+        if self.folders.custom(self.scope) {
+            self.folders.dirty = true;
+        } else {
+            self.refilter();
+        }
+    }
+
     pub fn refilter(&mut self) {
+        self.folders.dirty = false;
         self.reset_filter(self.filter.trim().to_lowercase());
     }
     // Only the query changed. Compare the normalized strings because adding
@@ -508,7 +581,9 @@ impl Model {
         if q == self.filter_lower {
             return;
         }
-        if q.starts_with(&self.filter_lower) {
+        if self.folders.custom(self.scope) {
+            self.reset_filter(q);
+        } else if q.starts_with(&self.filter_lower) {
             self.dialog_anchor = None;
             self.filtered.retain(|&i| {
                 self.dialog_filter
@@ -529,6 +604,34 @@ impl Model {
         self.extend_filter(0);
     }
     fn extend_filter(&mut self, start: usize) {
+        if self.folders.custom(self.scope) {
+            self.filtered.clear();
+            if let Some(visible) =
+                self.folders
+                    .project(self.scope, &self.dialogs, self.notify_defaults)
+            {
+                for peer in visible.peers {
+                    if let Some(&i) = self.indices.get(&peer) {
+                        let dialog = &self.dialogs[i];
+                        let local = if self.dialog_filter == DialogFilter::Pinned {
+                            self.folders.book.is_pinned(self.scope, peer)
+                                && DialogFilter::All.matches(
+                                    dialog,
+                                    dialog.archived,
+                                    &self.filter_lower,
+                                )
+                        } else {
+                            self.dialog_filter
+                                .matches(dialog, dialog.archived, &self.filter_lower)
+                        };
+                        if local {
+                            self.filtered.push(i);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         self.filtered.extend(
             self.dialogs
                 .iter()
@@ -544,6 +647,10 @@ impl Model {
     // Preview changes and read receipts only affect one row. Keep indices
     // ordered for binary search by keyboard navigation and live updates.
     fn refresh_filter_row(&mut self, index: usize) {
+        if self.folders.custom(self.scope) {
+            self.folders.dirty = true;
+            return;
+        }
         let matches =
             self.dialog_filter
                 .matches(&self.dialogs[index], self.archived, &self.filter_lower);
@@ -588,6 +695,8 @@ impl Model {
         };
         if pinned {
             self.reorder();
+        } else if self.folders.custom(self.scope) {
+            self.folders.dirty = true;
         } else if archived == self.archived {
             self.extend_filter(start);
         }
@@ -597,7 +706,10 @@ impl Model {
         for (i, dialog) in self.dialogs.iter().enumerate() {
             self.indices.insert(dialog.peer, i);
         }
-        self.refilter();
+        if self.folders.custom(self.scope) {
+            self.filtered.clear();
+        }
+        self.refilter_after_event();
     }
     pub fn open(&mut self, peer: PeerId) {
         if !self.indices.contains_key(&peer) {
@@ -888,7 +1000,9 @@ impl Model {
                 .count();
             dialog.unread -= read as u32;
         }
-        if self.dialog_filter == DialogFilter::Unread && was_unread != has_unread(dialog) {
+        if self.folders.custom(self.scope)
+            || (self.dialog_filter == DialogFilter::Unread && was_unread != has_unread(dialog))
+        {
             self.refresh_filter_row(index);
         }
         if self
@@ -923,7 +1037,10 @@ impl Model {
             {
                 dialog.preview = text_prefix(&m.text, 256).to_owned();
             }
-            if !self.filter_lower.is_empty() || self.dialog_filter == DialogFilter::Unread {
+            if self.folders.custom(self.scope)
+                || !self.filter_lower.is_empty()
+                || self.dialog_filter == DialogFilter::Unread
+            {
                 self.refresh_filter_row(index);
             }
         }
@@ -1002,11 +1119,13 @@ impl Model {
                 self.auth = auth;
                 self.qr = None;
                 if auth == Auth::Authorized {
+                    self.folders.book.activate(self.scope);
                     if self.page() == DialogPage::Initial {
                         self.request_dialogs();
                     }
                 } else {
                     self.pages = Default::default();
+                    self.folders.clear(self.scope);
                     self.change = None;
                     self.details = None;
                     self.guard = Default::default();
@@ -1036,6 +1155,7 @@ impl Model {
                 }
             }
             Event::Qr(image) => {
+                self.folders.clear(self.scope);
                 crate::chats::forward::cancel(self);
                 self.shot = None;
                 self.incoming_call = None;
@@ -1175,6 +1295,31 @@ impl Model {
                 dialogs,
                 more,
             } => self.append_dialogs(archived, dialogs, more),
+            Event::Folders {
+                ticket,
+                result,
+                metadata,
+            } => {
+                if self.folders.book.complete(
+                    ticket,
+                    result.map_err(|_| oblique_telegram::folder_projection::Invalid::Malformed),
+                ) {
+                    self.folders.update(metadata);
+                    self.dialog_anchor = None;
+                    self.refilter_after_event();
+                }
+            }
+            Event::FolderMetadata(metadata) => {
+                self.folders.update(metadata);
+                if self.folders.custom(self.scope) {
+                    self.folders.dirty = true;
+                }
+            }
+            Event::FoldersInvalidated => {
+                self.folders.book.invalidate(self.scope);
+                self.dialog_anchor = None;
+                self.refilter();
+            }
             Event::NotifyDefaults(defaults) => {
                 let known = |d: NotifyDefaults| [d.users, d.groups, d.channels];
                 // An update may only say that a value is no longer certain.
@@ -1182,7 +1327,11 @@ impl Model {
                 if lost.any(|(old, new)| old.is_some() && new.is_none()) {
                     self.notify_asked = false;
                 }
+                let changed = self.notify_defaults != defaults;
                 self.notify_defaults = defaults;
+                if changed && self.folders.custom(self.scope) {
+                    self.folders.dirty = true;
+                }
             }
             // The marks stay as they are. The next connection asks again.
             Event::NotifyDefaultsFailed => (),
@@ -1226,10 +1375,11 @@ impl Model {
                     }
                     dialog.group = Some(info);
                 }
-                if refilter
-                    && (!self.filter.is_empty() || self.dialog_filter == DialogFilter::Unread)
+                if self.folders.custom(self.scope)
+                    || (refilter
+                        && (!self.filter.is_empty() || self.dialog_filter == DialogFilter::Unread))
                 {
-                    self.refilter();
+                    self.refilter_after_event();
                 }
             }
             Event::HistoryReset { peer } => self.reset_history(peer),
@@ -1270,8 +1420,9 @@ impl Model {
                     let dialog = &mut self.dialogs[index];
                     let was_unread = has_unread(dialog);
                     dialog.unread_mark = marked;
-                    if self.dialog_filter == DialogFilter::Unread
-                        && was_unread != has_unread(dialog)
+                    if self.folders.custom(self.scope)
+                        || (self.dialog_filter == DialogFilter::Unread
+                            && was_unread != has_unread(dialog))
                     {
                         self.refresh_filter_row(index);
                     }
@@ -1282,6 +1433,9 @@ impl Model {
                     && !self.group_unavailable(peer)
                 {
                     self.dialogs[i].mute = mute;
+                    if self.folders.custom(self.scope) {
+                        self.folders.dirty = true;
+                    }
                 }
             }
             Event::DialogPinned { peer, pinned } => {
@@ -1333,7 +1487,12 @@ impl Model {
                     }
                 }
             }
-            Event::Deleted { peer, ids } => self.deleted(peer, ids),
+            Event::Deleted { peer, ids } => {
+                self.deleted(peer, ids);
+                if self.folders.custom(self.scope) {
+                    self.folders.dirty = true;
+                }
+            }
             Event::Pending {
                 options,
                 request,

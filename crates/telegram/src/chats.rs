@@ -9,6 +9,7 @@ use grammers_session::types::{PeerId as Id, PeerInfo, PeerKind, PeerRef};
 use grammers_session::updates::{MessageBoxes, UpdatesLike};
 
 use crate::actions::Targets;
+use crate::folder_projection::{DialogMetadata, Kind};
 use crate::outbox::Intent;
 use crate::session::{channel_id, chat_id};
 use crate::wire::Wire;
@@ -174,12 +175,23 @@ pub(crate) async fn cache(
 struct Identity {
     title: String,
     group: Option<Arc<GroupInfo>>,
+    kind: Kind,
 }
 
 fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> {
-    let mut result = HashMap::with_capacity(users.len() + chats.len());
+    let mut result: HashMap<PeerId, Identity> = HashMap::with_capacity(users.len() + chats.len());
     for user in users {
         if let e::User::User(user) = user {
+            let mut kind = if user.min {
+                Kind::Unknown
+            } else {
+                Kind::user(Some(user.bot), Some(user.contact))
+            };
+            if let Some(previous) = result.get(&PeerId(user.id))
+                && previous.kind != kind
+            {
+                kind = Kind::Unknown;
+            }
             let name = [
                 user.first_name.unwrap_or_default(),
                 user.last_name.unwrap_or_default(),
@@ -195,6 +207,7 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
                 Identity {
                     title: label,
                     group: None,
+                    kind,
                 },
             );
         }
@@ -227,6 +240,7 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
             Identity {
                 title: label,
                 group,
+                kind: Kind::Unknown,
             },
         );
     }
@@ -280,16 +294,29 @@ pub(crate) fn project(
     }))
 }
 
+// Existing page-level tests retain the original two-field contract. The
+// production worker consumes the same projection plus folder metadata.
+#[cfg(test)]
 pub(crate) async fn dialogs(
     wire: &Wire,
     archived: bool,
     cursor: Cursor,
     boxes: &mut MessageBoxes,
 ) -> Result<(Vec<Dialog>, Cursor), Failure> {
+    let (rows, next, _) = dialogs_with_metadata(wire, archived, cursor, boxes).await?;
+    Ok((rows, next))
+}
+
+pub(crate) async fn dialogs_with_metadata(
+    wire: &Wire,
+    archived: bool,
+    cursor: Cursor,
+    boxes: &mut MessageBoxes,
+) -> Result<(Vec<Dialog>, Cursor, Vec<DialogMetadata>), Failure> {
     let (offset_peer, offset_id, offset_date) = match cursor {
         Cursor::Start | Cursor::Unpinned => (e::InputPeer::Empty, 0, 0),
         Cursor::After { peer, id, date } => (peer.into(), id, date),
-        Cursor::End => return Ok((Vec::new(), Cursor::End)),
+        Cursor::End => return Ok((Vec::new(), Cursor::End, Vec::new())),
     };
     let folder = i32::from(archived);
     let reply = wire
@@ -334,6 +361,7 @@ pub(crate) async fn dialogs(
         latest.insert(key, (date, preview));
     }
     let mut result: Vec<Dialog> = Vec::with_capacity(dialogs.len());
+    let mut folder_metadata: Vec<DialogMetadata> = Vec::with_capacity(dialogs.len());
     let mut anchors = Vec::new();
     for dialog in dialogs {
         let e::Dialog::Dialog(dialog) = dialog else {
@@ -355,7 +383,9 @@ pub(crate) async fn dialogs(
             anchors.push((peer, dialog.top_message, date));
         }
         let mute = crate::mute::project(&dialog.notify_settings);
-        let Some(Identity { title, group }) = titles.remove(&peer) else {
+        let mention =
+            (dialog.unread_mentions_count >= 0).then_some(dialog.unread_mentions_count > 0);
+        let Some(Identity { title, group, kind }) = titles.remove(&peer) else {
             // Keep the first row and pagination anchors. Conflicting copies
             // invalidate only the corresponding hint in this folder's page.
             if let Some(row) = result.iter_mut().find(|row| row.peer == peer) {
@@ -365,6 +395,17 @@ pub(crate) async fn dialogs(
                 if row.unread_mark != Some(dialog.unread_mark) {
                     row.unread_mark = None;
                 }
+                if let Some(meta) = folder_metadata.iter_mut().find(|meta| meta.peer == peer) {
+                    if meta.has_unread_mention != mention {
+                        meta.has_unread_mention = None;
+                    }
+                    if meta
+                        .activity
+                        .is_some_and(|(id, _)| id != dialog.top_message)
+                    {
+                        meta.activity = None;
+                    }
+                }
             }
             continue;
         };
@@ -373,6 +414,12 @@ pub(crate) async fn dialogs(
         {
             boxes.try_set_channel_state(c.channel_id, pts);
         }
+        folder_metadata.push(DialogMetadata {
+            peer,
+            kind,
+            has_unread_mention: mention,
+            activity: (dialog.top_message > 0 && date > 0).then_some((dialog.top_message, date)),
+        });
         result.push(Dialog {
             peer,
             title,
@@ -415,7 +462,107 @@ pub(crate) async fn dialogs(
         }
         break;
     }
-    Ok((result, next))
+    Ok((result, next, folder_metadata))
+}
+
+/// Read-only recovery of folder metadata for existing loaded peer references.
+/// Never cache raw message bodies, access hashes, new peers, or server state.
+pub(crate) async fn refresh_folder_metadata(
+    wire: &Wire,
+    requested: &[PeerId],
+) -> Result<Vec<DialogMetadata>, Failure> {
+    if requested.len() > 32 {
+        return Err(Failure::Input);
+    }
+    let mut peers = Vec::new();
+    let mut allowed = std::collections::HashSet::new();
+    for &peer in requested {
+        if allowed.contains(&peer) {
+            continue;
+        }
+        match resolve(wire, peer).await {
+            Ok(reference) => {
+                peers.push(
+                    t::InputDialogPeer {
+                        peer: reference.into(),
+                    }
+                    .into(),
+                );
+                allowed.insert(peer);
+            }
+            Err(Failure::UnknownPeer) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if peers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let data: t::messages::PeerDialogs = wire
+        .checked(&f::messages::GetPeerDialogs { peers })
+        .await?
+        .into();
+    if data.dialogs.len() > allowed.len()
+        || data.users.len() > 1000
+        || data.chats.len() > 1000
+        || data.messages.len() > 1000
+    {
+        return Err(Failure::Protocol);
+    }
+    let mut kinds = HashMap::new();
+    for user in data.users {
+        if let e::User::User(user) = user
+            && !user.min
+            && allowed.contains(&PeerId(user.id))
+        {
+            let kind = Kind::user(Some(user.bot), Some(user.contact));
+            kinds
+                .entry(PeerId(user.id))
+                .and_modify(|previous| {
+                    if *previous != kind {
+                        *previous = Kind::Unknown;
+                    }
+                })
+                .or_insert(kind);
+        }
+    }
+    let mut dates = HashMap::new();
+    for message in data.messages {
+        let (peer, id, date) = match message {
+            e::Message::Message(m) => (peer_id(&m.peer_id)?, m.id, m.date),
+            e::Message::Service(m) => (peer_id(&m.peer_id)?, m.id, m.date),
+            _ => continue,
+        };
+        if allowed.contains(&peer) && id > 0 && date > 0 {
+            dates
+                .entry((peer, id))
+                .and_modify(|prior| {
+                    if *prior != Some(date) {
+                        *prior = None;
+                    }
+                })
+                .or_insert(Some(date));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for raw in data.dialogs {
+        let e::Dialog::Dialog(dialog) = raw else {
+            return Err(Failure::Protocol);
+        };
+        let peer = peer_id(&dialog.peer)?;
+        if !allowed.contains(&peer) || !seen.insert(peer) || dialog.top_message < 0 {
+            return Err(Failure::Protocol);
+        }
+        let date = dates.get(&(peer, dialog.top_message)).copied().flatten();
+        rows.push(DialogMetadata {
+            peer,
+            kind: kinds.get(&peer).copied().unwrap_or(Kind::Unknown),
+            has_unread_mention: (dialog.unread_mentions_count >= 0)
+                .then_some(dialog.unread_mentions_count > 0),
+            activity: date.map(|date| (dialog.top_message, date)),
+        });
+    }
+    Ok(rows)
 }
 
 pub(crate) enum PageRequest {
