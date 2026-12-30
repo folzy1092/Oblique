@@ -90,6 +90,11 @@ impl Settings {
         // Fail closed if an old vault contains an unrepresentable value.
         let mut check = Settings::default();
         check.restore_import(Some(&snapshot));
+        // Settings saved before the contact page kept that button as unknown.
+        // Reading it back as a real one loses nothing.
+        if !t.navigation.lists_contacts() {
+            check.theme.navigation.forget_contacts();
+        }
         if self.appearance_differs(&check) {
             return Err(Error::InvalidSetting);
         }
@@ -241,7 +246,7 @@ mod tests {
         assert_eq!(source.appearance_profile(Some(&first)).unwrap(), first);
         // A profile that never came from MawGram names only its own buttons.
         let native = Settings::default().appearance_profile(None).unwrap();
-        assert_eq!(rail(&native, false), ["chats", "archive"]);
+        assert_eq!(rail(&native, false), ["chats", "contacts", "archive"]);
         assert_eq!(rail(&native, true), ["settings"]);
         assert_eq!(
             Settings::default().appearance_profile(Some(&native)),

@@ -622,6 +622,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Read(..)
                     | crate::FailureScope::Edit(..)
                     | crate::FailureScope::History(..)
+                    | crate::FailureScope::Contacts(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }
@@ -848,6 +849,10 @@ impl<'a> Connected<'a> {
                     messages,
                 }
             }
+            Command::Contacts { request } => Event::Contacts {
+                request,
+                contacts: crate::contacts::load(&self.wire).await?,
+            },
             Command::Forward {
                 request,
                 ref source,
