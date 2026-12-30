@@ -342,7 +342,16 @@ pub(crate) async fn dialogs(
     Ok((result, next))
 }
 
+pub(crate) enum PageRequest {
+    History(Option<MessageId>),
+    Matches {
+        before: Option<MessageId>,
+        query: String,
+    },
+    Around(MessageId),
+}
 pub(crate) struct HistoryPage {
+    pub next: Option<MessageId>,
     pub messages: Vec<Message>,
     pub revoked: Vec<i32>,
     pub chats: Vec<e::Chat>,
@@ -352,13 +361,19 @@ pub(crate) async fn history(
     wire: &Wire,
     targets: &mut Targets,
     peer: PeerId,
-    before: Option<MessageId>,
-    query: Option<String>,
+    page: PageRequest,
 ) -> Result<HistoryPage, Failure> {
     let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
     let input = resolve(wire, peer).await?;
-    let offset_id = before.map_or(0, |id| id.0);
-    let response = if let Some(query) = query {
+    let offset_id = match &page {
+        PageRequest::History(before) | PageRequest::Matches { before, .. } => {
+            before.map_or(0, |id| id.0)
+        }
+        PageRequest::Around(id) => id.0,
+    };
+    let searching = matches!(page, PageRequest::Matches { .. });
+    let window = matches!(page, PageRequest::Around(_));
+    let response = if let PageRequest::Matches { query, .. } = page {
         wire.invoke(&f::messages::Search {
             peer: input.into(),
             q: query,
@@ -382,8 +397,8 @@ pub(crate) async fn history(
             peer: input.into(),
             offset_id,
             offset_date: 0,
-            add_offset: 0,
-            limit: PAGE,
+            add_offset: if window { -11 } else { 0 },
+            limit: if window { 21 } else { PAGE },
             max_id: 0,
             min_id: 0,
             hash: 0,
@@ -400,12 +415,22 @@ pub(crate) async fn history(
         return Err(Failure::Protocol);
     }
     cache(wire, &users, &chats).await?;
+    // Advance over a full page even if projection omits every result.
+    let full = searching && messages.len() >= PAGE as usize;
+    let mut next: Option<MessageId> = None;
     let mut result = Vec::with_capacity(messages.len());
     let mut revoked = Vec::new();
     for raw in messages {
         if let e::Message::Message(m) = &raw {
             if peer_id(&m.peer_id)? != peer {
                 return Err(Failure::Protocol);
+            }
+            if full
+                && m.id > 0
+                && (offset_id == 0 || m.id < offset_id)
+                && next.is_none_or(|n| m.id < n.0)
+            {
+                next = Some(MessageId(m.id));
             }
             if restricted(m) && m.id > 0 {
                 revoked.push(m.id);
@@ -426,7 +451,11 @@ pub(crate) async fn history(
         revoked.dedup();
         result.retain(|m| revoked.binary_search(&m.id.0).is_err());
     }
+    if searching && offset_id != 0 {
+        result.retain(|row| row.id.0 < offset_id);
+    }
     Ok(HistoryPage {
+        next,
         messages: result,
         revoked,
         chats,

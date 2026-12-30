@@ -141,6 +141,8 @@ async fn protected_pages_revoke_copy_and_conflicting_rows_before_history_or_sear
         );
         c.command(Command::Search {
             peer,
+            request: 1,
+            before: None,
             query: "test".into(),
         })
         .await

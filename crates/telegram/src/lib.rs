@@ -159,7 +159,15 @@ pub enum Command {
     },
     Search {
         peer: PeerId,
+        request: u64,
+        before: Option<MessageId>,
         query: String,
+    },
+    /// A bounded, read-only window. Its rows must not advance the history cursor.
+    SearchContext {
+        peer: PeerId,
+        request: u64,
+        around: MessageId,
     },
     /// The native view holds the only strong ticket until cancellation or completion.
     Download {
@@ -254,7 +262,14 @@ pub enum Event {
     },
     Search {
         peer: PeerId,
+        request: u64,
+        next: Option<MessageId>,
         messages: Vec<Message>,
+    },
+    SearchFailed {
+        peer: PeerId,
+        request: u64,
+        error: Failure,
     },
     Message(Message),
     Downloaded {
@@ -635,6 +650,7 @@ fn valid_text(text: &str) -> bool {
 pub enum FailureScope {
     General,
     Dialogs(bool),
+    Search(PeerId, u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
 }
@@ -643,6 +659,11 @@ impl FailureScope {
     pub fn failed(self, error: Failure) -> Event {
         match self {
             Self::General => Event::Failed(error),
+            Self::Search(peer, request) => Event::SearchFailed {
+                peer,
+                request,
+                error,
+            },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
             Self::Send(peer, request) => Event::SendFailed {
                 peer,
@@ -663,6 +684,9 @@ impl Command {
     pub fn failure_scope(&self) -> FailureScope {
         match *self {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
+            Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
+                FailureScope::Search(peer, request)
+            }
             Self::Send { peer, request, .. } => FailureScope::Send(peer, request),
             Self::Read {
                 peer,
@@ -681,7 +705,10 @@ impl Command {
             }
             Self::SubmitCode(code) => (1..=128).contains(&code.len()) && !code.trim().is_empty(),
             Self::SubmitPassword(pass) => (1..=1024).contains(&pass.len()),
-            Self::Search { query, .. } => query.len() <= 1024 && !query.trim().is_empty(),
+            Self::Search { query, before, .. } => {
+                before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
+            }
+            Self::SearchContext { around, .. } => around.0 > 0,
             Self::Send { text, reply_to, .. } => {
                 valid_text(text) && reply_to.is_none_or(|id| id.0 > 0)
             }

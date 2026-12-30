@@ -469,7 +469,9 @@ impl<'a> Connected<'a> {
                 // Only scoped receipts identify a particular old request.
                 // A generic error could dismiss an unrelated new dialog.
                 match scope {
-                    crate::FailureScope::Send(..) | crate::FailureScope::Read(..) => {
+                    crate::FailureScope::Send(..)
+                    | crate::FailureScope::Read(..)
+                    | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }
                     _ => Ok(()),
@@ -552,17 +554,48 @@ impl<'a> Connected<'a> {
             }
             Command::History { peer, before } => Event::History {
                 peer,
-                messages: self.history(peer, before, None).await?,
+                messages: self
+                    .history(peer, chats::PageRequest::History(before))
+                    .await?
+                    .0,
             },
             Command::Search {
                 peer,
+                request,
+                before,
                 ref mut query,
-            } => Event::Search {
+            } => {
+                let (messages, next) = self
+                    .history(
+                        peer,
+                        chats::PageRequest::Matches {
+                            before,
+                            query: std::mem::take(query),
+                        },
+                    )
+                    .await?;
+                Event::Search {
+                    peer,
+                    request,
+                    next,
+                    messages,
+                }
+            }
+            Command::SearchContext {
                 peer,
-                messages: self
-                    .history(peer, None, Some(std::mem::take(query)))
-                    .await?,
-            },
+                request,
+                around,
+            } => {
+                let (messages, next) = self
+                    .history(peer, chats::PageRequest::Around(around))
+                    .await?;
+                Event::Search {
+                    peer,
+                    request,
+                    next,
+                    messages,
+                }
+            }
             Command::Download {
                 ref document,
                 ref ticket,
@@ -672,10 +705,9 @@ impl<'a> Connected<'a> {
     async fn history(
         &mut self,
         peer: PeerId,
-        before: Option<MessageId>,
-        query: Option<String>,
-    ) -> Result<Vec<crate::Message>, Failure> {
-        let page = chats::history(&self.wire, &mut self.targets, peer, before, query).await?;
+        request: chats::PageRequest,
+    ) -> Result<(Vec<crate::Message>, Option<MessageId>), Failure> {
+        let page = chats::history(&self.wire, &mut self.targets, peer, request).await?;
         // Hide stale previews, search hits, editors and export selections
         // before any rows from this response become actionable in the UI.
         if let Some(event) = self.groups.restrict_page(peer, &page.chats) {
@@ -683,9 +715,9 @@ impl<'a> Connected<'a> {
         }
         self.deleted(Some(peer), page.revoked).await?;
         if self.groups.unavailable(peer) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
-        Ok(page.messages)
+        Ok((page.messages, page.next))
     }
 
     async fn logout(mut self) -> Result<(), Failure> {
