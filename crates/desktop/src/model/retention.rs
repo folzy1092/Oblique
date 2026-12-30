@@ -105,6 +105,7 @@ impl Model {
                 break;
             };
             let peer = self.timeline_order.remove(index).unwrap();
+            self.remember_unread(peer);
             self.timelines.remove(&peer);
         }
 

@@ -1,10 +1,11 @@
 //! Only local, user-authored drafts and numeric view positions go to the vault.
 //! The live model, conversation contents and pending commands never serialize.
 use crate::model::Model;
-use crate::profile::Drafts;
+use crate::profile::{Drafts, MAX_DRAFT_BYTES, MAX_DRAFT_PEERS};
 use oblique_telegram::{Auth, MessageId, PeerId, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use zeroize::Zeroize;
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,25 +30,131 @@ pub struct View {
     secondary: Option<Pane>,
     // egui cursor positions are Unicode scalar indices, not UTF-8 byte offsets.
     cursors: HashMap<i64, usize>,
+    // The draft map still holds the revision owned by the outbox writer.
+    // New input and its independent cursor live here until that handoff.
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        deserialize_with = "read_pairs"
+    )]
+    pairs: HashMap<i64, Second>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Second {
+    text: String,
+    cursor: Option<usize>,
+}
+
+impl Drop for Second {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+fn read_pairs<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<HashMap<i64, Second>, D::Error> {
+    // A duplicated peer is ambiguous. Collecting directly into a HashMap
+    // would silently discard one of the drafts before validation.
+    struct Pairs;
+    impl<'de> serde::de::Visitor<'de> for Pairs {
+        type Value = HashMap<i64, Second>;
+
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("nonempty draft pairs")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut source: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut pairs = HashMap::new();
+            while let Some((id, pair)) = source.next_entry()? {
+                if pairs.len() == MAX_DRAFT_PEERS || pairs.insert(id, pair).is_some() {
+                    return Err(serde::de::Error::custom("invalid draft pairs"));
+                }
+            }
+            if pairs.is_empty() {
+                return Err(serde::de::Error::custom("empty draft pairs"));
+            }
+            Ok(pairs)
+        }
+    }
+    input.deserialize_map(Pairs)
 }
 
 impl View {
+    pub(crate) fn draft_version(&self) -> u8 {
+        if self.pairs.is_empty() { 1 } else { 2 }
+    }
+
     pub fn valid(&self, drafts: &Drafts) -> bool {
         self.primary.is_none_or(Pane::valid)
             && self.secondary.is_none_or(|other| {
                 other.valid() && self.primary.is_some_and(|main| main.peer != other.peer)
             })
-            && self.cursors.len() <= 4096
+            && self.pairs.len() <= MAX_DRAFT_PEERS
+            && self.pairs.iter().all(|(peer, second)| {
+                *peer != 0
+                    && drafts.get(peer).is_some_and(|text| !text.is_empty())
+                    && !second.text.is_empty()
+                    && second.text.len() <= MAX_DRAFT_BYTES
+                    && second
+                        .cursor
+                        .is_none_or(|i| i <= second.text.chars().count())
+            })
+            && self.cursors.len() <= MAX_DRAFT_PEERS
             && self.cursors.iter().all(|(peer, &index)| {
                 drafts
                     .get(peer)
                     .is_some_and(|text| !text.is_empty() && index <= text.chars().count())
             })
     }
+
+    pub(crate) fn second(&self, peer: PeerId) -> Option<&str> {
+        self.pairs.get(&peer.0).map(|p| p.text.as_str())
+    }
+
+    pub(crate) fn set_second(&mut self, peer: PeerId, text: String) {
+        if text.is_empty() {
+            self.drop_second(peer);
+            return;
+        }
+        let second = self.pairs.entry(peer.0).or_default();
+        second.cursor = second.cursor.map(|i| i.min(text.chars().count()));
+        second.text.zeroize();
+        second.text = text;
+    }
+
+    pub(crate) fn drop_second(&mut self, peer: PeerId) {
+        self.pairs.remove(&peer.0);
+    }
+
+    /// Retire the submitted revision, including its cursor. Any newer
+    /// draft becomes the sole remaining text, even if its bytes are equal.
+    pub(crate) fn promote_second(&mut self, peer: PeerId, drafts: &mut Drafts) {
+        if let Some(mut text) = drafts.remove(&peer.0) {
+            text.zeroize();
+        }
+        self.cursors.remove(&peer.0);
+        if let Some(mut second) = self.pairs.remove(&peer.0) {
+            drafts.insert(peer.0, std::mem::take(&mut second.text));
+            self.set_cursor(peer, second.cursor);
+        }
+    }
+
     pub fn cursor(&self, peer: PeerId) -> Option<usize> {
+        if let Some(second) = self.pairs.get(&peer.0) {
+            return second.cursor;
+        }
         self.cursors.get(&peer.0).copied()
     }
     pub fn set_cursor(&mut self, peer: PeerId, index: Option<usize>) -> bool {
+        if let Some(second) = self.pairs.get_mut(&peer.0) {
+            return std::mem::replace(&mut second.cursor, index) != index;
+        }
         match index {
             Some(index) => self.cursors.insert(peer.0, index) != Some(index),
             None => self.cursors.remove(&peer.0).is_some(),
@@ -201,6 +308,7 @@ mod tests {
                 anchor: Some((MessageId(21), 0.)),
             }),
             cursors: HashMap::from([(1, 2)]),
+            pairs: Default::default(),
         }
     }
     fn dialog(m: &mut Model, id: i64) {
