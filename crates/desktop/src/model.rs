@@ -11,6 +11,7 @@ mod find;
 pub(crate) use find::Find;
 pub(crate) mod dialog_search;
 mod draft_versions;
+mod reaction_counts;
 mod retention;
 #[cfg(test)]
 mod scaling;
@@ -77,6 +78,7 @@ pub struct Pending {
 #[derive(Default)]
 pub struct Timeline {
     pub rows: VecDeque<Message>,
+    reactions: HashMap<MessageId, oblique_telegram::ReactionCounts>,
     // Only confirmed history pages advance the cursor. Live edits can arrive first.
     pub before: Option<MessageId>,
     // Sum of retained String capacities, maintained at the row mutation sites.
@@ -191,6 +193,9 @@ impl Timeline {
         self.shared_revision = self.shared_revision.wrapping_add(1);
         match self.rows.binary_search_by_key(&m.id.0, |row| row.id.0) {
             Ok(index) => {
+                // A fresh projection supersedes the whole row. Its optional
+                // aggregates can arrive separately or be omitted altogether.
+                self.reactions.remove(&m.id);
                 self.text_bytes -= self.rows[index].text.capacity();
                 self.rows[index] = m;
             }
@@ -1134,6 +1139,18 @@ impl Model {
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
                     t.remove_matches(|r| r.id == m.id);
                     t.live(m);
+                }
+            }
+            Event::ReactionCounts { peer, id, counts } => {
+                if let Some(t) = self.reaction_timeline(peer) {
+                    t.set_reaction_counts(id, counts);
+                }
+            }
+            Event::PageReactionCounts { peer, rows } => {
+                if let Some(t) = self.reaction_timeline(peer) {
+                    for (id, counts) in rows {
+                        t.set_reaction_counts(id, counts);
+                    }
                 }
             }
             Event::Deleted { peer, ids } => self.deleted(peer, ids),

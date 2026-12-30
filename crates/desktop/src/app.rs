@@ -1859,27 +1859,50 @@ impl eframe::App for App {
             }
             if self.model.offline_fixture
                 && let Some(peer) = self.model.primary
-                && ctx.input(|i| {
-                    chats::active_window(i)
-                        && i.events.iter().any(|e| {
-                            matches!(e, egui::Event::Key {
-                        key: Key::F9, pressed:true, repeat:false, modifiers, ..
-                    } if modifiers.is_none())
-                        })
-                })
                 && ctx.memory(|m| m.top_modal_layer().is_none())
                 && !egui::Popup::is_any_open(&ctx)
             {
-                let observed = Instant::now();
-                let active = self.model.typing.remaining(peer, observed).is_none();
-                self.model.ingest(
-                    self.model.scope,
-                    tg::Event::Typing {
-                        peer,
-                        active,
-                        observed,
-                    },
-                );
+                let pressed = |key| {
+                    ctx.input(|i| {
+                        chats::active_window(i)
+                            && i.events.iter().any(|e| {
+                                matches!(e, egui::Event::Key {
+                                key: actual, pressed: true, repeat: false, modifiers, ..
+                            } if *actual == key && modifiers.is_none())
+                            })
+                    })
+                };
+                if pressed(Key::F9) {
+                    let observed = Instant::now();
+                    let active = self.model.typing.remaining(peer, observed).is_none();
+                    self.model.ingest(
+                        self.model.scope,
+                        tg::Event::Typing {
+                            peer,
+                            active,
+                            observed,
+                        },
+                    );
+                }
+                if pressed(Key::F10)
+                    && let Some(t) = self.model.timelines.get(&peer)
+                    && let Some(id) = t
+                        .rows
+                        .iter()
+                        .rev()
+                        .find(|row| row.text_kind == tg::TextKind::Plain && row.document.is_none())
+                        .map(|row| row.id)
+                {
+                    let counts = if t.reaction_counts(id).is_empty() {
+                        vec![("👍", 2), ("🔥", 1)]
+                    } else {
+                        Vec::new()
+                    };
+                    self.model.ingest(
+                        self.model.scope,
+                        tg::Event::ReactionCounts { peer, id, counts },
+                    );
+                }
             }
         }
         let p = self
@@ -3497,6 +3520,42 @@ mod tests {
         assert!(shown(lab.draw(vec![key(false, true)])));
         assert!(shown(lab.draw(vec![key(true, true), key(false, false)])));
         assert!(!shown(lab.draw(vec![key(false, true)])));
+        assert!(lab.app.model.commands.is_empty() && lab.app.client.is_none());
+    }
+
+    #[test]
+    fn lab_counts_key_toggles_last_text_without_submitting_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("lab"), false);
+        crate::model::fixture::load(&mut lab.app.model, 3, 10);
+        lab.app.go(Page::Chats);
+        let key = |repeat, pressed, modifiers| Event::Key {
+            key: egui::Key::F10,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers,
+        };
+        let empty = |lab: &Lab| {
+            lab.app.model.timelines[&tg::PeerId(1)]
+                .reaction_counts(tg::MessageId(10))
+                .is_empty()
+        };
+        lab.draw(vec![]);
+        lab.draw(vec![
+            key(false, true, egui::Modifiers::CTRL),
+            key(false, false, egui::Modifiers::CTRL),
+        ]);
+        assert!(empty(&lab));
+        lab.draw(vec![key(false, true, Default::default())]);
+        assert!(!empty(&lab));
+        lab.draw(vec![
+            key(true, true, Default::default()),
+            key(false, false, Default::default()),
+        ]);
+        assert!(!empty(&lab));
+        lab.draw(vec![key(false, true, Default::default())]);
+        assert!(empty(&lab));
         assert!(lab.app.model.commands.is_empty() && lab.app.client.is_none());
     }
 

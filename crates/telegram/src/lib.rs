@@ -15,6 +15,8 @@ pub use calls::IncomingCall;
 pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 mod outbox;
+mod reaction_counts;
+pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 mod session;
 mod shot;
 mod typing;
@@ -332,6 +334,18 @@ pub enum Event {
         error: Failure,
     },
     Message(Message),
+    /// Display only, scoped to a previously projected ordinary direct text.
+    /// Empty counts revoke the display. They never authorize a reaction.
+    ReactionCounts {
+        peer: PeerId,
+        id: MessageId,
+        counts: ReactionCounts,
+    },
+    /// Replacements after a history page or a batch, including evictions.
+    PageReactionCounts {
+        peer: PeerId,
+        rows: Vec<(MessageId, ReactionCounts)>,
+    },
     /// Transient private-chat activity, in queue order. Observed already
     /// accounts for the outer packet's age. A cancel wins time ties.
     /// Expire after six seconds from this instant even if Cancel is lost.

@@ -46,6 +46,8 @@ struct Connected<'a> {
     cursors: [Cursor; 2],
     groups: crate::groups::Loaded,
     typing: crate::typing::Ingress,
+    reactions: crate::reaction_counts::Watches,
+    restrictions: chats::PrivateRestrictions,
     calls: crate::calls::Monitor,
     targets: Targets,
     last_sync: Instant,
@@ -355,6 +357,8 @@ impl<'a> Connected<'a> {
             cursors: Default::default(),
             groups: Default::default(),
             typing: Default::default(),
+            reactions: Default::default(),
+            restrictions: Default::default(),
             calls: Default::default(),
             targets: Targets::default(),
             last_sync: Instant::now(),
@@ -400,6 +404,8 @@ impl<'a> Connected<'a> {
             self.cursors = Default::default();
             self.groups = Default::default();
             self.typing = Default::default();
+            self.reactions = Default::default();
+            self.restrictions = Default::default();
             self.calls = Default::default();
         }
         if state != Auth::Code {
@@ -491,7 +497,7 @@ impl<'a> Connected<'a> {
                 let observed = self
                     .typing
                     .observed(&update, Instant::now(), SystemTime::now());
-                chats::check_socket_update(&update)?;
+                chats::check_socket_update(&update, &mut self.restrictions)?;
                 if let Ok(batch) = self.boxes.process_updates(*update) {
                     self.batch(batch, observed).await?;
                 }
@@ -565,20 +571,29 @@ impl<'a> Connected<'a> {
                     more: next != Cursor::End,
                 }
             }
-            Command::History { peer, before } => Event::History {
-                peer,
-                messages: self
+            Command::History { peer, before } => {
+                let page = self
                     .history(peer, chats::PageRequest::History(before))
-                    .await?
-                    .0,
-            },
+                    .await?;
+                let changes = self.reactions.history(peer, &page.messages, page.reactions);
+                self.account
+                    .emit(Event::History {
+                        peer,
+                        messages: page.messages,
+                    })
+                    .await?;
+                for event in changes.events(true) {
+                    self.account.emit(event).await?;
+                }
+                return Ok(());
+            }
             Command::Search {
                 peer,
                 request,
                 before,
                 ref mut query,
             } => {
-                let (messages, next) = self
+                let chats::HistoryPage { messages, next, .. } = self
                     .history(
                         peer,
                         chats::PageRequest::Matches {
@@ -599,7 +614,7 @@ impl<'a> Connected<'a> {
                 request,
                 around,
             } => {
-                let (messages, next) = self
+                let chats::HistoryPage { messages, next, .. } = self
                     .history(peer, chats::PageRequest::Around(around))
                     .await?;
                 Event::Search {
@@ -765,18 +780,37 @@ impl<'a> Connected<'a> {
         &mut self,
         peer: PeerId,
         request: chats::PageRequest,
-    ) -> Result<(Vec<crate::Message>, Option<MessageId>), Failure> {
-        let page = chats::history(&self.wire, &mut self.targets, peer, request).await?;
+    ) -> Result<chats::HistoryPage, Failure> {
+        let result = chats::history(
+            &self.wire,
+            &mut self.targets,
+            &mut self.typing,
+            peer,
+            request,
+        )
+        .await;
+        // Any page can invalidate other watches, even when the response
+        // fails validation or the bounded peer filter saturates.
+        let mut denied = crate::reaction_counts::Changes::default();
+        self.reactions
+            .retain(|p| self.typing.allows(p.0), &mut denied);
+        for event in denied.events(true) {
+            self.account.emit(event).await?;
+        }
+        let mut page = result?;
         // Hide stale previews, search hits, editors and export selections
         // before any rows from this response become actionable in the UI.
         if let Some(event) = self.groups.restrict_page(peer, &page.chats) {
             self.account.emit(event).await?;
         }
-        self.deleted(Some(peer), page.revoked).await?;
+        self.deleted(Some(peer), std::mem::take(&mut page.revoked))
+            .await?;
         if self.groups.unavailable(peer) {
-            return Ok((Vec::new(), None));
+            page.messages.clear();
+            page.next = None;
+            page.reactions = None;
         }
-        Ok((page.messages, page.next))
+        Ok(page)
     }
 
     async fn logout(mut self) -> Result<(), Failure> {
@@ -813,6 +847,38 @@ impl<'a> Connected<'a> {
         if let Some(event) = self.groups.changes(&batch, owner) {
             self.account.emit(event).await?;
         }
+        // A live packet can contain conflicting projections of the same
+        // private message. Revoke before emitting anything from either copy:
+        // the UI may render between two channel sends. Do not retain text.
+        let mut blocked = std::collections::BTreeMap::<i64, Vec<i32>>::new();
+        for (update, _) in &batch.0 {
+            if let Some((user, m, _)) = chats::direct_message(update)
+                && (chats::restricted(m) || self.restrictions.contains_key(&(user, m.id)))
+            {
+                let peer = chats::peer_id(&m.peer_id)?;
+                blocked.entry(peer.0).or_default().push(m.id);
+            }
+        }
+        for (&peer, ids) in &mut blocked {
+            ids.sort_unstable();
+            ids.dedup();
+            self.deleted(Some(PeerId(peer)), ids.clone()).await?;
+        }
+        let mut counts = crate::reaction_counts::Changes::default();
+        self.reactions
+            .retain(|p| self.typing.allows(p.0), &mut counts);
+        // Clear all displayed aggregates together under pressure. A flood of
+        // separate one-row updates must not consume the whole output queue.
+        let room = self.account.events.capacity() > self.account.events.max_capacity() / 2;
+        if !room
+            && batch
+                .0
+                .iter()
+                .any(|(u, _)| matches!(u, e::Update::MessageReactions(_)))
+        {
+            self.reactions.clear_shown(&mut counts);
+        }
+        let date = observed.filter(|_| room).map(|(date, _)| date);
         for (update, _) in batch.0 {
             use e::Update::*;
             let editing = matches!(update, EditMessage(_) | EditChannelMessage(_));
@@ -821,6 +887,10 @@ impl<'a> Connected<'a> {
                 NewChannelMessage(u) => u.message,
                 EditMessage(u) => u.message,
                 EditChannelMessage(u) => u.message,
+                MessageReactions(u) => {
+                    self.reactions.update(u, date, &mut counts);
+                    continue;
+                }
                 UserTyping(u) => {
                     if let Some((_, at)) = observed
                         && self.typing.allows(u.user_id)
@@ -873,6 +943,7 @@ impl<'a> Connected<'a> {
                     continue;
                 }
                 DeleteMessages(u) => {
+                    counts.deleted(&u.messages);
                     self.deleted(None, u.messages).await?;
                     continue;
                 }
@@ -889,6 +960,14 @@ impl<'a> Connected<'a> {
                 }
                 _ => continue,
             };
+            if !blocked.is_empty()
+                && let (Some(e::Peer::User(user)), id) = chats::row_key(&raw)
+                && blocked
+                    .get(&user.user_id)
+                    .is_some_and(|ids| ids.binary_search(&id).is_ok())
+            {
+                continue;
+            }
             self.targets.observe(&raw, owner)?;
             let document = self
                 .targets
@@ -901,11 +980,22 @@ impl<'a> Connected<'a> {
                 // Revoke a previously visible projection without retaining
                 // restricted content or sending a deletion to Telegram.
                 let (peer, id) = chats::row_key(&raw);
+                if matches!(peer, Some(e::Peer::User(_))) {
+                    counts.deleted(&[id]);
+                }
                 self.deleted(peer.map(chats::peer_id).transpose()?, vec![id])
                     .await?;
-            } else if let Some(message) = chats::project(raw, document)? {
-                self.account.emit(Event::Message(message)).await?;
+            } else {
+                let snapshot = crate::reaction_counts::snapshot(&raw, owner);
+                if let Some(message) = chats::project(raw, document)? {
+                    self.reactions
+                        .message(&message, snapshot, date, &mut counts);
+                    self.account.emit(Event::Message(message)).await?;
+                }
             }
+        }
+        for event in counts.events(false) {
+            self.account.emit(event).await?;
         }
         self.dirty = true;
         Ok(())
@@ -934,6 +1024,7 @@ impl<'a> Connected<'a> {
             return Err(Failure::Protocol);
         }
         self.targets.deleted(peer, &messages);
+        self.reactions.deleted(peer, &messages);
         self.account
             .emit(Event::Deleted {
                 peer,
@@ -944,9 +1035,13 @@ impl<'a> Connected<'a> {
 
     async fn flush(&mut self) -> Result<(), Failure> {
         if self.dirty && self.auth == Auth::Authorized {
+            let state = self.boxes.session_state();
+            // The common checkpoint excludes private updates still buffered
+            // behind a gap. A delayed duplicate must keep the original policy.
+            self.restrictions.retain(|_, pts| *pts > state.pts);
             self.wire
                 .session
-                .set_update_state(UpdateState::All(self.boxes.session_state()))
+                .set_update_state(UpdateState::All(state))
                 .await?;
             self.wire.session.checkpoint(self.account.vault.as_ref())?;
             self.dirty = false;
