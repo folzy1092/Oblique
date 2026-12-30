@@ -333,6 +333,29 @@ fn only_the_confirmed_message_completes_a_sent_row() {
     assert_eq!(names.sent(&reply(m.clone()), peer, id, OWNER), None);
     assert_eq!(names.sent(&e::Updates::TooLong, peer, id, OWNER), None);
 
+    // Two copies of one message must agree before they date the row.
+    let copies = |dates: [i32; 2]| {
+        let message = |date| {
+            let mut m = m.clone();
+            m.date = date;
+            e::Update::from(t::UpdateNewMessage {
+                message: m.into(),
+                pts: 1,
+                pts_count: 1,
+            })
+        };
+        let e::Updates::Updates(mut u) = reply(m.clone()) else {
+            unreachable!()
+        };
+        u.updates = dates.map(message).into();
+        e::Updates::from(u)
+    };
+    assert_eq!(names.sent(&copies([123, 124]), peer, id, OWNER), None);
+    assert_eq!(names.sent(&copies([0, 123]), peer, id, OWNER), None);
+    assert_eq!(names.sent(&copies([123, 0]), peer, id, OWNER), None);
+    let same = names.sent(&copies([123, 123]), peer, id, OWNER).unwrap();
+    assert_eq!(same, (123, byline.clone()));
+
     // The short reply has a date and joins an ordinary outgoing row.
     let mut short = vec![0; 4];
     for value in [7i32, 1, 1, 456] {

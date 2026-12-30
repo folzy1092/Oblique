@@ -117,6 +117,7 @@ impl Names {
     }
 
     /// The server's date and the author of a message that this reply confirms.
+    /// Nothing when copies of the message disagree. The send stays confirmed.
     pub(crate) fn sent(
         &mut self,
         reply: &e::Updates,
@@ -140,21 +141,21 @@ impl Names {
             _ => return None,
         };
         self.learn(users, chats);
-        updates.iter().find_map(|update| {
+        let mut copies = updates.iter().filter_map(|update| {
             let raw = match update {
                 e::Update::NewMessage(u) => &u.message,
                 e::Update::NewChannelMessage(u) => &u.message,
                 _ => return None,
             };
             match raw {
-                e::Message::Message(m)
-                    if m.id == id.0 && m.date > 0 && peer_id(&m.peer_id) == Ok(peer) =>
-                {
+                e::Message::Message(m) if m.id == id.0 && peer_id(&m.peer_id) == Ok(peer) => {
                     Some((m.date, self.byline(raw, owner)))
                 }
                 _ => None,
             }
-        })
+        });
+        let sent = copies.next()?;
+        (sent.0 > 0 && copies.all(|copy| copy == sent)).then_some(sent)
     }
 
     pub(crate) fn byline(&self, raw: &e::Message, owner: i64) -> Byline {
