@@ -21,6 +21,10 @@ use crate::{AuthStatus, Error, Profile, Selection, check_cancel, paths};
 pub(crate) const MAX_ENTRY: u64 = 1024 * 1024;
 pub(crate) const OVERHEAD: u64 = 64 * 1024;
 const MAX_REVISIONS: u32 = 1024;
+// A rollback is itself an immutable append. Keep room for every possible
+// predecessor of a full v1 journal, plus interrupted undo stages. This
+// reserve cannot be spent on a new import or increase the live chain depth.
+const LAST_UNDO: u32 = MAX_REVISIONS * 2 + 32;
 const VERSION: u8 = 1;
 
 pub(crate) fn estimate(profile: &Profile) -> Result<u64, Error> {
@@ -98,7 +102,7 @@ fn sequence(text: &str) -> Result<u32, Error> {
     }
     text.parse()
         .ok()
-        .filter(|n| (1..=MAX_REVISIONS).contains(n))
+        .filter(|n| (1..=LAST_UNDO).contains(n))
         .ok_or(Error::CorruptJournal)
 }
 
@@ -171,6 +175,7 @@ impl Journal {
         if serde_json::to_vec(&record).map_err(|_| Error::CorruptJournal)? != *file.data
             || record.version != VERSION
             || record.revision != revision
+            || (revision > MAX_REVISIONS && record.undo.is_some_and(|id| id >= MAX_REVISIONS))
             || record
                 .undo
                 .is_some_and(|undo| undo >= revision || !self.published.contains_key(&undo))
@@ -222,6 +227,9 @@ impl Journal {
         let Some(profile) = &selected.record.profile else {
             return Ok(None);
         };
+        if self.next > LAST_UNDO {
+            return Err(Error::StorageLimit);
+        }
         let previous = selected
             .record
             .undo
@@ -255,7 +263,7 @@ impl Journal {
         before_publish: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
         check_cancel(cancel)?;
-        if self.next > MAX_REVISIONS {
+        if self.next > LAST_UNDO {
             return Err(Error::StorageLimit);
         }
         let bytes = serde_json::to_vec(record).map_err(|_| Error::Malformed)?;
@@ -355,6 +363,9 @@ pub(crate) fn commit(
     {
         return Err(Error::ProfileConflict);
     }
+    if journal.next > MAX_REVISIONS {
+        return Err(Error::StorageLimit);
+    }
     let record = Record {
         version: VERSION,
         revision: journal.next,
@@ -373,6 +384,108 @@ pub fn reopen(destination: &Path) -> Result<Option<Profile>, Error> {
         return Ok(None);
     };
     Ok(journal.latest()?.and_then(|r| r.record.profile))
+}
+
+// An absent directory, an explicit undo to an empty selection and a new
+// import containing identical preferences all need different treatment.
+// Keep file identities in memory only. A fresh forward import points at
+// its direct predecessor, an undo inherits its target's own predecessor.
+#[derive(PartialEq, Eq)]
+pub struct PublishedUndo {
+    directory: paths::Identity,
+    lock: paths::Identity,
+    source: Revision,
+    target: Option<Revision>,
+    publication: Revision,
+}
+
+impl Journal {
+    fn recovery(
+        &self,
+        applied: [u8; 32],
+        publication: Revision,
+    ) -> Result<Option<Box<PublishedUndo>>, Error> {
+        let Some((&id, _)) = self.published.iter().rev().nth(1) else {
+            return Ok(None);
+        };
+        if publication.record.undo == Some(id) {
+            return Ok(None);
+        }
+        let source = self.read(id)?;
+        let Some(profile) = &source.record.profile else {
+            return Ok(None);
+        };
+        if profile.selection_digest()? != applied || source.record.auth != publication.record.auth {
+            return Ok(None);
+        }
+        let target = source
+            .record
+            .undo
+            .map(|n| self.previous(n, profile))
+            .transpose()?;
+        if publication.record.profile.as_ref()
+            != target.as_ref().and_then(|r| r.record.profile.as_ref())
+            || publication.record.undo != target.as_ref().and_then(|r| r.record.undo)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(PublishedUndo {
+            directory: paths::identity(&self.dir.dir_metadata()?),
+            lock: paths::identity(&cap_std::fs::Metadata::from_file(&self.lock)?),
+            source,
+            target,
+            publication,
+        })))
+    }
+}
+
+/// Refresh the report only after acquiring the encrypted vault. A different
+/// process may have changed both records while this window was locked.
+pub fn reopen_for_vault(
+    destination: &Path,
+    applied: Option<[u8; 32]>,
+) -> Result<(Option<Profile>, Option<Box<PublishedUndo>>), Error> {
+    let Some(journal) = Journal::open(destination, Access::Read)? else {
+        return Ok((None, None));
+    };
+    let Some(publication) = journal.latest()? else {
+        return Ok((None, None));
+    };
+    if let Some(applied) = applied
+        && publication
+            .record
+            .profile
+            .as_ref()
+            .map(Profile::selection_digest)
+            .transpose()?
+            != Some(applied)
+    {
+        let selected = publication.record.profile.clone();
+        return Ok((selected, journal.recovery(applied, publication)?));
+    }
+    Ok((publication.record.profile, None))
+}
+
+impl PublishedUndo {
+    /// Revalidate the exact records shown on unlock and hold the journal
+    /// read lock until the ordered vault writer confirms durable storage.
+    pub fn finish<T>(
+        &self,
+        destination: &Path,
+        applied: [u8; 32],
+        cancel: &AtomicBool,
+        save: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        check_cancel(cancel)?;
+        let journal = Journal::open(destination, Access::Read)?.ok_or(Error::ProfileConflict)?;
+        let publication = journal.latest()?.ok_or(Error::ProfileConflict)?;
+        if journal.recovery(applied, publication)?.as_deref() != Some(self) {
+            return Err(Error::ProfileConflict);
+        }
+        journal.check_binding(destination)?;
+        check_cancel(cancel)?;
+        save()
+    }
 }
 
 /// Keep the selected non-secret snapshot stable until a separate vault has
@@ -777,6 +890,114 @@ mod tests {
         let marker = |raw: &str| format!("commit-{revision:08}-{:x}", Sha256::digest(raw));
         fs::write(path, &modified).unwrap();
         fs::rename(dst.join(marker(&original)), dst.join(marker(&modified))).unwrap();
+    }
+
+    #[test]
+    fn recovery_requires_an_actual_published_undo_and_the_reviewed_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = temporary_root(&dir);
+        let dst = root.join("dest");
+        let a = trial(&root, true);
+        let b = trial(&root, false);
+        let applied = b.selection_digest().unwrap();
+        let cancel = AtomicBool::new(false);
+        let read = || reopen_for_vault(&dst, Some(applied)).unwrap();
+        let (absent, proof) = read();
+        assert!(absent.is_none() && proof.is_none() && !dst.exists());
+        commit(&dst, &a, || Ok(())).unwrap();
+        commit(&dst, &b, || Ok(())).unwrap();
+        assert!(read().1.is_none());
+        // B -> A through a fresh import looks exactly like an undo by
+        // value, but it has a different predecessor. Never restore from it.
+        commit(&dst, &a, || Ok(())).unwrap();
+        assert!(read().1.is_none());
+        rollback_if(&dst, &a, &cancel).unwrap();
+        rollback_if(&dst, &b, &cancel).unwrap();
+        let (selected, proof) = read();
+        assert_eq!(selected.as_ref(), Some(&a));
+        let proof = proof.unwrap();
+        let no_write = || -> Result<(), Error> { panic!("stale recovery wrote settings") };
+        assert_eq!(
+            proof.finish(&dst, applied, &AtomicBool::new(true), no_write),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(
+            proof.finish(&dst, a.selection_digest().unwrap(), &cancel, no_write),
+            Err(Error::ProfileConflict)
+        );
+        proof
+            .finish(&dst, applied, &cancel, || {
+                assert_eq!(commit(&dst, &b, || Ok(())), Err(Error::Busy));
+                Ok(())
+            })
+            .unwrap();
+        // Recreate the same pair in a later revision while UI is open.
+        commit(&dst, &b, || Ok(())).unwrap();
+        rollback_if(&dst, &b, &cancel).unwrap();
+        assert!(read().1.is_some());
+        assert_eq!(
+            proof.finish(&dst, applied, &cancel, no_write),
+            Err(Error::ProfileConflict)
+        );
+        rollback_if(&dst, &a, &cancel).unwrap();
+        let (empty, proof) = read();
+        assert!(empty.is_none() && proof.is_none());
+        let (empty, proof) = reopen_for_vault(&dst, Some(a.selection_digest().unwrap())).unwrap();
+        assert!(empty.is_none() && proof.is_some());
+    }
+
+    #[test]
+    fn a_full_import_journal_keeps_undo_capacity_across_interrupt_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = temporary_root(&dir);
+        let dst = root.join("dest");
+        let on = trial(&root, true);
+        let off = trial(&root, false);
+        commit(&dst, &on, || Ok(())).unwrap();
+        // An unpublished stage is immutable and consumes a number. Jump to
+        // the final regular number without thousands of synchronous writes.
+        fs::write(dst.join(payload(MAX_REVISIONS - 1)), b"stale").unwrap();
+        commit(&dst, &off, || Ok(())).unwrap();
+        assert_eq!(commit(&dst, &on, || Ok(())), Err(Error::StorageLimit));
+        assert_eq!(commit(&dst, &off, || Ok(())).unwrap(), off);
+        let cancel = AtomicBool::new(false);
+        let review = preview_undo(&dst, &off).unwrap();
+        assert_eq!(review.previous(), Some(&on));
+        assert_eq!(
+            review.commit_when(&dst, &cancel, || Err(Error::Cancelled)),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(reopen(&dst).unwrap().as_ref(), Some(&off));
+        fs::write(dst.join(payload(MAX_REVISIONS + 1)), b"interrupted").unwrap();
+        let restored = preview_undo(&dst, &off)
+            .unwrap()
+            .commit_when(&dst, &cancel, || Ok(()))
+            .unwrap();
+        assert_eq!(restored.as_ref(), Some(&on));
+        assert_eq!(reopen(&dst).unwrap(), restored);
+        assert_eq!(commit(&dst, &off, || Ok(())), Err(Error::StorageLimit));
+        assert_eq!(rollback_if(&dst, &on, &cancel).unwrap(), None);
+        assert_eq!(reopen(&dst).unwrap(), None);
+        assert_eq!(
+            fs::read(dst.join(payload(MAX_REVISIONS + 1))).unwrap(),
+            b"interrupted"
+        );
+    }
+
+    #[test]
+    fn exhausted_undo_reserve_is_reported_before_offering_a_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = temporary_root(&dir);
+        let dst = root.join("dest");
+        let on = trial(&root, true);
+        commit(&dst, &on, || Ok(())).unwrap();
+        fs::write(dst.join(payload(LAST_UNDO)), b"stale").unwrap();
+        assert_eq!(preview_undo(&dst, &on).unwrap_err(), Error::StorageLimit);
+        assert_eq!(reopen(&dst).unwrap(), Some(on));
+        assert_eq!(
+            sequence(&format!("{:08}", LAST_UNDO + 1)),
+            Err(Error::CorruptJournal)
+        );
     }
 
     #[test]

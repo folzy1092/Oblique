@@ -5,7 +5,11 @@ use oblique_telegram::{self as tg, Credentials, Network, Scope, Telegram};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, mpsc};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::thread;
 use zeroize::Zeroizing;
 
@@ -166,6 +170,11 @@ enum Request {
         mpsc::Sender<Result<crate::roster::Snapshot, Error>>,
     ),
     Save(Record, Zeroizing<Vec<u8>>),
+    Restore(
+        Zeroizing<Vec<u8>>,
+        Arc<AtomicBool>,
+        mpsc::Sender<Result<(), oblique_migration::Error>>,
+    ),
     Read(Scope),
     Prepare(Box<Settings>, bool),
     #[cfg(all(test, feature = "lab"))]
@@ -234,6 +243,16 @@ impl Local {
                             if result.send(data.local_status(&slots)).is_ok() {
                                 ctx.request_repaint();
                             }
+                            continue;
+                        }
+                        Request::Restore(bytes, cancel, reply) => {
+                            let result = if cancel.load(Ordering::Acquire) {
+                                Err(oblique_migration::Error::Cancelled)
+                            } else {
+                                data.write(Record::Preferences, &bytes)
+                                    .map_err(|_| oblique_migration::Error::CheckAfterRestart)
+                            };
+                            let _ = reply.send(result);
                             continue;
                         }
                         Request::Save(record, bytes) => {
@@ -322,6 +341,32 @@ impl Local {
             return Err(Error::Invalid);
         }
         self.save(Record::Preferences, settings)
+    }
+    /// Called on the migration worker while the journal read lock is held.
+    /// A queued write alone is not confirmation. Do not publish the restored
+    /// settings to the UI until the same writer as all earlier saves responds.
+    pub fn restorer(
+        &self,
+    ) -> impl FnOnce(&Settings, Arc<AtomicBool>) -> Result<(), oblique_migration::Error> + Send + 'static
+    {
+        use oblique_migration::Error as MigrationError;
+        let queue = self.queue.clone();
+        move |settings, cancel| {
+            if !settings.valid() {
+                return Err(MigrationError::ProfileConflict);
+            }
+            let bytes = Zeroizing::new(
+                serde_json::to_vec(settings).map_err(|_| MigrationError::Malformed)?,
+            );
+            if bytes.len() > 8 * 1024 * 1024 {
+                return Err(MigrationError::TooLarge);
+            }
+            let (tx, rx) = mpsc::channel();
+            queue
+                .try_send(Request::Restore(bytes, cancel, tx))
+                .map_err(|_| MigrationError::Io)?;
+            rx.recv().map_err(|_| MigrationError::CheckAfterRestart)?
+        }
     }
     pub fn drafts(&self, slot: u64, drafts: &Drafts, view: &View) -> Result<(), Error> {
         let nonempty: HashMap<_, _> = drafts.iter().filter(|(_, v)| !v.is_empty()).collect();

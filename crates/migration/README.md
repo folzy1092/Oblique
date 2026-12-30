@@ -117,7 +117,13 @@ before publication drops only the staging file. A crashed writer may leave
 an incomplete record that readers ignore. `Error::CheckAfterRestart` means
 publication may have succeeded and callers should first call `reopen`.
 `rollback` appends the preceding revision or restores an empty selection.
-The bound is 1,024 revision numbers, each up to 1 MiB. This journal holds
+New imports stop after 1,024 revision numbers, each up to 1 MiB. Undo
+can use another 1,024 numbers, plus 32 for interrupted stages. This covers
+even a full journal written before the reserve existed. Unpublished stages
+also count against these finite limits. When the reserve is exhausted the
+preview refuses the operation. Free space is still checked on each write.
+Builds predating this reserve cannot read numbers above 1,024. Do not edit
+or remove journal files to switch versions. This journal holds
 only reviewed public preferences and optional synthetic test data. It is
 not an encrypted vault and cannot store real sessions or real draft text.
 
@@ -247,5 +253,12 @@ remove an unpaired import from the report without resetting existing settings.
 Repeat a reviewed import to apply it to the vault. When a previous encrypted
 checkpoint matches an interrupted rollback, choose
 **Завершить прерванный откат** to restore appearance and send warnings.
-This operation never changes account sessions. Check the warning settings
+Unlock refreshes the report under the vault lock. Recovery requires the
+actual undo publication, the applied source and its matching predecessor.
+An absent journal is not proof of a rollback to an empty selection. A new
+import of identical values does not qualify either. The worker validates
+the file identities again and holds the journal read lock until the vault
+writer confirms the restored preferences. Cancellation is checked before
+the writer starts the transaction. This operation never changes account
+sessions. Check the warning settings
 before connecting. A damaged journal cannot authorize restoration.

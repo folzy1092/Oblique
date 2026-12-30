@@ -63,7 +63,7 @@ fn forget_inputs(ctx: &egui::Context) {
 }
 type JobResult = Result<Completion, String>;
 enum Completion {
-    Unlocked(Local, Settings),
+    Unlocked(Local, Settings, Box<UnlockReport>),
     Connected(Telegram),
     Switched(Box<profile::Selection>),
     SwitchCancelled,
@@ -71,6 +71,14 @@ enum Completion {
     Report,
     Locked,
 }
+
+type UnlockReport = Result<
+    (
+        Option<oblique_migration::Profile>,
+        Option<Box<oblique_migration::PublishedUndo>>,
+    ),
+    oblique_migration::Error,
+>;
 
 pub struct App {
     startup: Startup,
@@ -542,6 +550,9 @@ impl App {
         self.protect_on_error(ctx, action);
     }
     fn retry_write(&mut self, ctx: &egui::Context) {
+        if self.wizard.busy() {
+            return;
+        }
         let Some(local) = &mut self.local else { return };
         self.save_error = local.recover(ctx).is_err();
         if self.save_error {
@@ -771,7 +782,8 @@ impl App {
                 self.job = None;
                 self.switch_ticket = None;
                 match res {
-                    Ok(Completion::Unlocked(local, prefs)) => {
+                    Ok(Completion::Unlocked(local, prefs, report)) => {
+                        self.wizard.refresh(*report);
                         self.local = Some(local);
                         self.settings = prefs;
                         self.pass_exists = true;
@@ -902,21 +914,14 @@ impl App {
             self.report_picker = None;
         }
         self.updates.poll(self.page == Page::About);
-        if !self.save_error
-            && let Some(deadline) = self.save_at
-        {
-            let now = Instant::now();
-            if now >= deadline {
-                self.save();
-            } else {
-                ctx.request_repaint_after(deadline - now);
-            }
-        }
-        if let Some(wizard::Action::Changed {
+        let result = self.wizard.poll();
+        if let Some(wizard::Action::Restored(settings)) = result {
+            self.settings = *settings;
+        } else if let Some(wizard::Action::Changed {
             previous,
             undo,
             patch,
-        }) = self.wizard.poll()
+        }) = result
         {
             let profile = self.wizard.current.as_ref();
             let restored = self.settings.apply_change(
@@ -946,6 +951,19 @@ impl App {
                 self.save();
             } else {
                 self.dirty(ctx);
+            }
+        }
+        // Until the wizard reply is consumed the UI may still hold the
+        // previous checkpoint, even after a successful durable restore.
+        if !self.save_error
+            && !self.wizard.busy()
+            && let Some(deadline) = self.save_at
+        {
+            let now = Instant::now();
+            if now >= deadline {
+                self.save();
+            } else {
+                ctx.request_repaint_after(deadline - now);
             }
         }
         self.advance_protection(ctx);
@@ -1071,6 +1089,12 @@ impl App {
                 .changed();
             dirty |= ui
                 .checkbox(
+                    &mut self.settings.theme.unified_background,
+                    "Единый фон в режиме стекла",
+                )
+                .changed();
+            dirty |= ui
+                .checkbox(
                     &mut self.settings.theme.glass_border,
                     "Обводка стеклянных панелей и сообщений",
                 )
@@ -1091,6 +1115,9 @@ impl App {
             .checkbox(&mut self.settings.profile, "Сведения о чате справа")
             .changed();
         dirty |= self.settings.theme.navigation.edit(ui);
+        if !self.settings.theme.atmospheric_background() && self.settings.wallpaper.is_active() {
+            ui.weak("Выбранные обои сохранятся. В чате они видны в режиме MD3 Expressive и в режиме стекла с единым фоном.");
+        }
         dirty |= self.wallpaper.settings_ui(
             ui,
             &mut self.settings.wallpaper,
@@ -1148,6 +1175,9 @@ impl App {
                     "Значок вместо подписи «изм.»",
                 )
                 .changed();
+        });
+        ui.collapsing("Двойной щелчок по сообщению", |ui| {
+            dirty |= self.settings.theme.double_click_controls(ui);
         });
         ui.collapsing("Панели и анимация", |ui| {
             dirty |= ui
@@ -1466,7 +1496,11 @@ impl App {
                         open(initial)
                     };
                     let (local, prefs) = result.map_err(crate::errors::storage)?;
-                    Ok(Completion::Unlocked(local, prefs))
+                    let report = oblique_migration::reopen_for_vault(
+                        &destination,
+                        prefs.applied_selection(),
+                    );
+                    Ok(Completion::Unlocked(local, prefs, Box::new(report)))
                 });
             }
         }
@@ -1586,11 +1620,16 @@ impl App {
                     &self.settings,
                     !self.pass_exists && !self.startup.lab,
                 );
-                if let Some(wizard::Action::FinishUndo(selected)) = action
-                    && self.local.is_some()
-                    && self.settings.finish_undo(selected)
+                if let Some(wizard::Action::FinishUndo) = action
+                    && !self.save_error
+                    && let Some(local) = self.local.as_ref()
                 {
-                    self.save();
+                    self.wizard.finish_undo(
+                        ui.ctx(),
+                        self.startup.root.join("import"),
+                        &self.settings,
+                        local.restorer(),
+                    );
                 } else if let Some(wizard::Action::Return { proceed }) = action {
                     if !proceed {
                         self.back();
@@ -1754,13 +1793,16 @@ impl eframe::App for App {
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(if self.model.error { p.danger } else { p.text }, notice);
                         if ui
-                            .button(if self.save_error {
-                                "Повторить запись"
-                            } else if self.read_error {
-                                "Повторить чтение"
-                            } else {
-                                "Закрыть"
-                            })
+                            .add_enabled(
+                                !self.save_error || !self.wizard.busy(),
+                                egui::Button::new(if self.save_error {
+                                    "Повторить запись"
+                                } else if self.read_error {
+                                    "Повторить чтение"
+                                } else {
+                                    "Закрыть"
+                                }),
+                            )
                             .clicked()
                         {
                             self.model.notice = None;
@@ -2588,6 +2630,94 @@ mod tests {
         for (record, bytes) in records {
             assert_eq!(local.store.read(record).unwrap().unwrap().as_slice(), bytes);
         }
+        local.finish();
+    }
+
+    #[test]
+    fn stale_locked_window_refreshes_seven_slots_and_rejects_a_replaced_undo() {
+        use std::sync::atomic::AtomicBool;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = crate::lab_dir(&tmp).unwrap();
+        let root = base.join("profile");
+        let dest = root.join("import");
+        let pass = "disposable test material";
+        let settings: Settings =
+            serde_json::from_str(include_str!("../../../qa/seven-oblique.json")).unwrap();
+        let (instance, mut prefs) = Local::unlock(
+            &root,
+            Zeroizing::new(pass.into()),
+            true,
+            settings,
+            Default::default(),
+        )
+        .unwrap();
+        let mut stale = Lab::new(root.clone(), false);
+        assert!(stale.app.wizard.current.is_none());
+        let source = base.join("sample.mawpreset");
+        std::fs::write(
+            &source,
+            br#"{"format":"mawgram-preset-v1","settings":{"exd_paste_guard":false}}"#,
+        )
+        .unwrap();
+        let plan = oblique_migration::preview_preset(&source)
+            .unwrap()
+            .review_against(None)
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let current = plan.commit(&dest, &cancel).unwrap();
+        assert!(prefs.apply_change(None, Some(&current), false, plan.sparse_overrides(), true));
+        assert!(!prefs.paste_guard);
+        instance.settings(&prefs).unwrap();
+        instance.finish();
+
+        let unlock = |window: &mut Lab| {
+            window.app.startup.lab = false;
+            window.app.entry.push_str(pass);
+            window.click("Разблокировать");
+            let start = Instant::now();
+            while window.app.job.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                thread::sleep(Duration::from_millis(10));
+                window.app.poll(&window.ctx);
+            }
+            assert_eq!(window.app.page, Page::Login);
+            assert_eq!(window.app.settings.active, 7);
+            assert_eq!(window.app.settings.slots, [1, 4, 2, 7, 6, 5, 3]);
+            assert!(window.app.client.is_none() && window.app.model.commands.is_empty());
+        };
+        unlock(&mut stale);
+        assert_eq!(stale.app.wizard.current.as_ref(), Some(&current));
+        assert!(!stale.app.wizard.mismatch(&stale.app.settings));
+        stale.app.local.take().unwrap().finish();
+        drop(stale);
+
+        let mut second = Lab::new(root.clone(), false);
+        assert!(
+            oblique_migration::rollback_if(&dest, &current, &cancel)
+                .unwrap()
+                .is_none()
+        );
+        unlock(&mut second);
+        assert!(second.app.wizard.current.is_none());
+        second.click("Проверить перенос");
+        // The displayed empty selection is now obsolete.
+        plan.commit(&dest, &cancel).unwrap();
+        second.click("Завершить прерванный откат");
+        assert!(!second.app.settings.paste_guard);
+        assert_eq!(second.app.settings.import_undo.len(), 1);
+        let local = second.app.local.take().unwrap();
+        let mut different = prefs.clone();
+        different.paste_guard = true;
+        assert_eq!(
+            local.restorer()(&different, Arc::new(AtomicBool::new(true))),
+            Err(oblique_migration::Error::Cancelled)
+        );
+        let stored = local
+            .store
+            .read(oblique_store::Record::Preferences)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.as_slice(), serde_json::to_vec(&prefs).unwrap());
         local.finish();
     }
 

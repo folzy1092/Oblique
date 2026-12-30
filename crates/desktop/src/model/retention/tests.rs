@@ -40,6 +40,7 @@ fn row(peer: PeerId, id: i32, bytes: usize) -> Message {
         id: MessageId(id),
         text,
         outgoing: false,
+        text_kind: oblique_telegram::TextKind::Plain,
         edited: false,
         date: id,
         document: None,

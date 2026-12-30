@@ -2,7 +2,7 @@
 //! a second check against Telegram before attempting the write.
 use crate::{chats::indicators, model::Model, theme::Palette};
 use eframe::egui::{self, Button, TextEdit};
-use oblique_telegram::{Auth, Command, Message, MessageId, PeerId, Scope};
+use oblique_telegram::{Auth, Command, Message, MessageId, PeerId, Scope, TextKind};
 use zeroize::Zeroize;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,12 +26,18 @@ pub struct Change {
 }
 
 impl Change {
+    // The worker remembers durably acknowledged sends and performs a fresh
+    // peer, author, content and text check before any edit or deletion.
+    pub fn eligible(row: &Message, operation: Operation) -> bool {
+        row.outgoing
+            && matches!(row.text_kind, TextKind::Plain | TextKind::Acknowledged)
+            && row.document.is_none()
+            && row.id.0 > 0
+            && (operation != Operation::Delete || row.peer.0 > -1_000_000_000_000)
+    }
+
     pub fn new(scope: Scope, row: &Message, operation: Operation) -> Option<Self> {
-        if !row.outgoing
-            || row.document.is_some()
-            || row.id.0 <= 0
-            || (operation == Operation::Delete && row.peer.0 <= -1_000_000_000_000)
-        {
+        if !Self::eligible(row, operation) {
             return None;
         }
         Some(Self {
@@ -68,8 +74,7 @@ impl Change {
             .binary_search_by_key(&self.id.0, |m| m.id.0)
             .is_ok_and(|i| {
                 let row = &t.rows[i];
-                row.outgoing
-                    && row.document.is_none()
+                Self::eligible(row, self.operation)
                     && row.peer == self.peer
                     && row.text == self.expected
             })
@@ -464,6 +469,35 @@ mod tests {
             matches!(update.command(&m).as_ref(), Some(Command::Edit {text, expected, ..}) if text == "replacement" && expected == &row.text)
         );
         assert!(m.drafts.is_empty() && !m.guard.transient(peer));
+    }
+
+    #[test]
+    fn a_caption_or_rich_revision_invalidates_a_pending_mutation_even_for_identical_text() {
+        let mut model = Model::new(Scope {
+            account: AccountId(1),
+            generation: 1,
+        });
+        crate::model::fixture::load(&mut model, 4, 20);
+        let mut row = model.timelines[&PeerId(1)].rows[1].clone();
+        for kind in [TextKind::Plain, TextKind::Acknowledged] {
+            row.text_kind = kind;
+            model.ingest(model.scope, Event::Message(row.clone()));
+            let mut changes = [Operation::Edit, Operation::Replace, Operation::Delete]
+                .map(|op| Change::new(model.scope, &row, op).unwrap());
+            for change in &mut changes {
+                if let Some(text) = &mut change.replacement {
+                    *text = "new text".into();
+                }
+                assert!(change.command(&model).is_some());
+            }
+            row.text_kind = TextKind::Other;
+            model.ingest(model.scope, Event::Message(row.clone()));
+            for change in &mut changes {
+                assert!(Change::new(model.scope, &row, change.operation).is_none());
+                assert!(!change.current(&model));
+                assert!(change.command(&model).is_none());
+            }
+        }
     }
 
     #[test]

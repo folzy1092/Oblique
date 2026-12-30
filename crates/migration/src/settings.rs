@@ -178,7 +178,16 @@ impl Preferences {
             }
             let value: Value =
                 serde_json::from_str(raw.get()).map_err(|_| Error::InvalidSetting)?;
-            let (safe, adjusted) = value.checked(spec)?;
+            // These numbers identify distinct actions, not a magnitude. An
+            // unknown negative action must not become a reply on a double click.
+            let (safe, adjusted) = match (known, &value) {
+                ("double_click_incoming" | "double_click_outgoing", Value::Number(n))
+                    if !(0..=5).contains(n) =>
+                {
+                    (Value::Number(5), true)
+                }
+                _ => value.checked(spec)?,
+            };
             counts.accepted += 1;
             counts.adjusted += usize::from(adjusted);
             map.insert(known.to_owned(), safe);
@@ -335,6 +344,25 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unknown_gestures_cannot_enable_an_action() {
+        for key in ["double_click_incoming", "double_click_outgoing"] {
+            for number in [i32::MIN, -1, 0, 1, 2, 3, 4, 5, 6, i32::MAX] {
+                let mut counts = Counts::default();
+                let raw = RawValue::from_string(number.to_string()).unwrap();
+                let prefs =
+                    Preferences::parse([(key.to_owned(), raw.as_ref())], &mut counts).unwrap();
+                let unknown = !(0..=5).contains(&number);
+                assert_eq!(prefs.integer(key), Some(if unknown { 5 } else { number }));
+                assert_eq!(
+                    (counts.accepted, counts.adjusted),
+                    (1, usize::from(unknown))
+                );
+                prefs.validate().unwrap();
+            }
+        }
+    }
+
     #[test]
     fn rules_are_unique_and_defaults_round_trip() {
         assert!(RULES.windows(2).all(|pair| pair[0].0 < pair[1].0));

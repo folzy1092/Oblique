@@ -326,11 +326,24 @@ pub struct Dialog {
     pub archived: bool,
 }
 
+/// What is known about the text attached to a timeline row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextKind {
+    /// Projected from an ordinary, unformatted and unprotected message.
+    Plain,
+    /// The outbox received an ID but no authoritative message projection.
+    /// Explicit mutations need server preflight. Shortcuts stay disabled.
+    Acknowledged,
+    /// For example, a caption, rich text or a forwarded post.
+    Other,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Message {
     pub peer: PeerId,
     pub id: MessageId,
     pub text: String,
+    pub text_kind: TextKind,
     pub outgoing: bool,
     pub date: i32,
     pub edited: bool,

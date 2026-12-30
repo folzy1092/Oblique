@@ -20,6 +20,7 @@ fn message(peer: PeerId, id: i32) -> Message {
         document: None,
         date: 1_800_000_000 + id,
         outgoing: id % 4 == 0,
+        text_kind: oblique_telegram::TextKind::Plain,
         edited: false,
     }
 }

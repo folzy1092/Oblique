@@ -1,5 +1,6 @@
 mod calls;
 mod details;
+mod double_click;
 pub(crate) mod indicators;
 mod markers;
 mod pending;
@@ -778,7 +779,7 @@ pub(crate) fn may_copy(m: &Model, peer: PeerId) -> bool {
             .is_some_and(|d| d.peer == peer && markers::may_copy(peer, d.group.as_deref()))
 }
 
-fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
+fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::theme::Theme) {
     if m.group_unavailable(peer) {
         ui.centered_and_justified(|ui| {
             ui.colored_label(p.danger, "Доступ к сообщениям ограничен");
@@ -877,6 +878,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
     }
     let mut last = None;
     let mut reply = None;
+    let mut clicked = None;
     let mut save = None;
     let width = ui.available_width();
     let bubble_width = (width * 0.81).clamp(150., 670.);
@@ -1004,9 +1006,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                     reply = Some(message.id);
                     ui.close();
                 }
-                if message.outgoing
-                    && message.document.is_none()
-                    && ui.button("Изменить…").clicked()
+                if Change::eligible(message, Operation::Edit) && ui.button("Изменить…").clicked()
                 {
                     let op = if can_copy {
                         Operation::Edit
@@ -1016,9 +1016,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                     m.change = Change::new(m.scope, message, op);
                     ui.close();
                 }
-                if message.outgoing
-                    && message.document.is_none()
-                    && message.peer.0 > -1_000_000_000_000
+                if Change::eligible(message, Operation::Delete)
                     && ui.button("Удалить у меня…").clicked()
                 {
                     m.change = Change::new(m.scope, message, Operation::Delete);
@@ -1030,6 +1028,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                     ui.close();
                 }
             });
+            if response.clicked_by(egui::PointerButton::Primary) {
+                clicked = Some((index, response));
+            }
             ui.painter().rect(
                 bubble,
                 p.bubble,
@@ -1057,6 +1058,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
     });
     if let Some(id) = reply {
         m.replies.insert(peer, id);
+    }
+    if let Some((index, response)) = clicked {
+        double_click::handle(m, peer, index, &response, theme);
     }
     if let Some(id) = last
         && ui.ctx().input(|i| i.focused)
@@ -1300,15 +1304,22 @@ fn pane(
     egui::CentralPanel::default()
         .frame(Frame::new().fill(p.surface).inner_margin(6))
         .show(ui, |ui| {
+            // Pass a disabled effect to release any cached textures and stop
+            // the frame clock while keeping the user's saved choice intact.
+            let wallpaper = if s.theme.atmospheric_background() {
+                s.wallpaper
+            } else {
+                Default::default()
+            };
             style.wallpaper.paint(
                 ui,
                 ui.max_rect(),
-                &s.wallpaper,
+                &wallpaper,
                 s.theme.accent,
                 p.dark,
                 p.motion,
             );
-            history(ui, m, peer, p);
+            history(ui, m, peer, p, s.theme);
         });
     route
 }

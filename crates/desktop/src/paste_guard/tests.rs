@@ -228,6 +228,95 @@ fn approval_is_single_use_and_bound_to_revision_reply_chat_and_scope() {
     assert!(m.composer(B).is_empty());
 }
 
+fn stage_last_send(m: &mut Model) {
+    let command = m.commands.pop().unwrap();
+    let Command::Send {
+        peer,
+        request,
+        ref text,
+        ..
+    } = command
+    else {
+        panic!("expected a send");
+    };
+    m.ingest(
+        m.scope,
+        Event::Pending {
+            peer,
+            request: Some(request),
+            random_id: peer.0,
+            text: text.clone(),
+        },
+    );
+}
+
+#[test]
+fn pending_preserves_retyped_draft_cursor_and_reply_across_disconnect() {
+    let ctx = Context::default();
+    let mut m = model();
+    for peer in [A, B] {
+        m.update_composer(&ctx, peer, "Да 🌕".into());
+        m.replies.insert(peer, MessageId(2));
+        m.request_send(peer);
+    }
+    m.update_composer(&ctx, A, String::new());
+    m.update_composer(&ctx, A, "Да 🌕".into());
+    m.resume.view.set_cursor(A, Some(3));
+    stage_last_send(&mut m);
+    stage_last_send(&mut m);
+    assert!(m.send_requested.is_empty());
+    assert_eq!(m.pending.len(), 2);
+    assert!(m.composer(B).is_empty() && !m.replies.contains_key(&B));
+    assert_eq!(m.replies.get(&A), Some(&MessageId(2)));
+    m.ingest(m.scope, Event::Auth(Auth::Offline));
+    assert_eq!(m.resume.drafts(&m.drafts)[&A.0], "Да 🌕");
+    assert_eq!(m.resume.view.cursor(A), Some(3));
+    m.ingest(m.scope, Event::Auth(Auth::Authorized));
+    assert_eq!(m.composer(A), "Да 🌕");
+}
+
+#[test]
+fn pending_consumes_only_the_original_draft_under_a_transient_edit() {
+    let ctx = Context::default();
+    let mut m = model();
+    for peer in [A, B] {
+        m.update_composer(&ctx, peer, "safe".into());
+        m.request_send(peer);
+        if peer == B {
+            m.update_composer(&ctx, peer, "another draft".into());
+            m.update_composer(&ctx, peer, "safe".into());
+        }
+        m.resume.view.set_cursor(peer, Some(2));
+        m.update_composer(&ctx, peer, "pin=0000".into());
+        m.update_composer(&ctx, peer, "pin=1111".into());
+        stage_last_send(&mut m);
+        assert_eq!(m.composer(peer), "pin=1111");
+    }
+    assert!(m.send_requested.is_empty());
+    assert!(!m.drafts.contains_key(&A.0));
+    assert_eq!(m.resume.view.cursor(A), None);
+    assert_eq!(m.drafts[&B.0], "safe");
+    assert_eq!(m.resume.view.cursor(B), Some(2));
+}
+
+#[test]
+fn pending_never_discards_a_retyped_transient_edit_or_its_safe_draft() {
+    let ctx = Context::default();
+    let mut m = model();
+    m.update_composer(&ctx, A, "safe".into());
+    m.update_composer(&ctx, A, "pin=0000".into());
+    m.request_send(A);
+    m.confirm_send();
+    m.update_composer(&ctx, A, "pin=1111".into());
+    m.update_composer(&ctx, A, "pin=0000".into());
+    stage_last_send(&mut m);
+    assert!(m.send_requested.is_empty());
+    assert_eq!(m.composer(A), "pin=0000");
+    assert!(m.needs_warning(A));
+    m.ingest(m.scope, Event::Auth(Auth::Offline));
+    assert_eq!(m.resume.drafts(&m.drafts)[&A.0], "safe");
+}
+
 #[test]
 fn volatile_text_never_enters_draft_or_resume_when_warnings_are_off() {
     let ctx = Context::default();

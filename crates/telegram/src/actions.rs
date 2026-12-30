@@ -37,7 +37,14 @@ fn own_message(m: &t::Message, owner: i64) -> bool {
 }
 
 fn own_plain(m: &t::Message, owner: i64) -> bool {
-    own_message(m, owner)
+    own_message(m, owner) && plain_text(m)
+}
+
+/// A visible string may be a caption or a rich/paid post. Do not infer
+/// eligibility for local shortcuts from the rendered text alone. Mutations
+/// additionally require the verified author and a fresh server-side lookup.
+pub(crate) fn plain_text(m: &t::Message) -> bool {
+    !m.post
         && !m.legacy
         && !m.pinned
         && !m.paid_suggested_post_stars

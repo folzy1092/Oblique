@@ -272,6 +272,7 @@ fn revocation_evicts_only_this_scopes_preview_and_timeline_and_preserves_drafts(
         text: "Local preview".into(),
         outgoing: false,
         date: 1234,
+        text_kind: oblique_telegram::TextKind::Plain,
         edited: false,
         document: None,
     };
@@ -438,6 +439,7 @@ fn search_selection_can_only_reach_the_clipboards_while_copy_is_allowed() {
                     text: BODY.into(),
                     outgoing: false,
                     date: 1234,
+                    text_kind: oblique_telegram::TextKind::Plain,
                     edited: false,
                     document: None,
                 }],
@@ -510,6 +512,7 @@ fn jump_to_search_result_is_passive_scoped_and_keeps_history_contiguous() {
             text: format!("Строка {n}"),
             outgoing: false,
             date: 1_750_000_000 + n,
+            text_kind: oblique_telegram::TextKind::Plain,
             edited: false,
             document: None,
         })

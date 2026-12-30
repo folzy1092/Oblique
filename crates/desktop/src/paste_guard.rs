@@ -122,6 +122,7 @@ impl Model {
                 self.draft_changed = true;
             }
         }
+        self.composer_edited(peer, previous);
         if previous != self.guard.transient(peer) {
             ctx.request_repaint();
         }

@@ -31,6 +31,10 @@ def progress(features, project):
            "crates/desktop/src/theme.rs", "local motion policy and optional glass border, device parity pending")
     record("CFG.chars_counter CFG.edited_icon", "crates/desktop/src/chats.rs",
            "composer and edit markers, sparse settings restore, device parity pending")
+    record("CFG.double_click_incoming CFG.double_click_outgoing", "crates/desktop/src/chats/double_click.rs",
+           "plain text gestures only, reactions and forwarding unavailable")
+    record("CFG.maw_glass_unified_bg", "crates/desktop/src/chats.rs",
+           "mode and unified-background gating of Studio wallpaper, paired GPU measurements pending")
     record("MOD.exd_md3 MOD.maw_glass PAGE.Appearance", "crates/desktop/src/theme.rs",
            "4 modes, synthetic light and dark frames")
     record("UI.split-third UI.split-quick MOD.maw_quick_chats_bar MOD.maw_side_rail",

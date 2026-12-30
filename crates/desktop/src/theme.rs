@@ -26,6 +26,52 @@ impl Mode {
     }
 }
 
+/// MawGram 005e8da8, HistoryInner::exteraDoubleAction. Preserve inactive
+/// choices across a native save, including Edit on incoming messages.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DoubleClick {
+    #[default]
+    Reply,
+    Reaction,
+    Edit,
+    Copy,
+    Forward,
+    Disabled,
+}
+
+impl DoubleClick {
+    pub fn from_legacy(value: i32) -> Self {
+        match value {
+            0 => Self::Reply,
+            1 => Self::Reaction,
+            2 => Self::Edit,
+            3 => Self::Copy,
+            4 => Self::Forward,
+            _ => Self::Disabled,
+        }
+    }
+
+    pub fn available(self, outgoing: bool) -> bool {
+        match self {
+            Self::Reply | Self::Copy | Self::Disabled => true,
+            Self::Edit => outgoing,
+            Self::Reaction | Self::Forward => false,
+        }
+    }
+
+    pub fn label(self, outgoing: bool) -> &'static str {
+        match self {
+            Self::Reply => "Ответить",
+            Self::Edit if outgoing => "Изменить",
+            Self::Copy => "Копировать",
+            Self::Disabled => "Отключено",
+            Self::Edit => "Правка входящих недоступна",
+            Self::Reaction => "Реакция недоступна",
+            Self::Forward => "Пересылка недоступна",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Theme {
@@ -35,6 +81,7 @@ pub struct Theme {
     pub opacity: u8,
     pub radius: u8,
     pub glass_border: bool,
+    pub unified_background: bool,
     pub animations: bool,
     pub intensity: u8,
     pub speed: u8,
@@ -47,6 +94,8 @@ pub struct Theme {
     pub seconds: bool,
     pub chars_counter: bool,
     pub edited_icon: bool,
+    pub double_click_incoming: DoubleClick,
+    pub double_click_outgoing: DoubleClick,
     pub quick_names: bool,
     pub compact_rail: bool,
     pub navigation: crate::navigation::Navigation,
@@ -61,6 +110,7 @@ impl Default for Theme {
             opacity: 78,
             radius: 18,
             glass_border: false,
+            unified_background: true,
             animations: true,
             intensity: 2,
             speed: 100,
@@ -72,6 +122,8 @@ impl Default for Theme {
             seconds: false,
             chars_counter: true,
             edited_icon: true,
+            double_click_incoming: DoubleClick::Reply,
+            double_click_outgoing: DoubleClick::Reply,
             quick_names: true,
             compact_rail: false,
             navigation: Default::default(),
@@ -151,6 +203,51 @@ fn hsl(h: f32, s: f32, l: f32) -> Color {
     Color::from_rgb(c(0.), c(8.), c(4.))
 }
 impl Theme {
+    /// MawGram 0.7.0 MawGlass::ShouldUseAtmosphericWallpaper.
+    pub fn atmospheric_background(self) -> bool {
+        self.mode == Mode::Expressive || (self.mode == Mode::Glass && self.unified_background)
+    }
+
+    pub fn double_click(self, outgoing: bool) -> DoubleClick {
+        if outgoing {
+            self.double_click_outgoing
+        } else {
+            self.double_click_incoming
+        }
+    }
+
+    pub fn double_click_controls(&mut self, ui: &mut egui::Ui) -> bool {
+        let before = *self;
+        for (title, outgoing, choice) in [
+            ("Входящие сообщения", false, &mut self.double_click_incoming),
+            ("Исходящие сообщения", true, &mut self.double_click_outgoing),
+        ] {
+            ui.strong(title);
+            ui.horizontal_wrapped(|ui| {
+                for action in [
+                    DoubleClick::Reply,
+                    DoubleClick::Edit,
+                    DoubleClick::Copy,
+                    DoubleClick::Disabled,
+                ] {
+                    if action.available(outgoing) {
+                        let label = action.label(outgoing);
+                        ui.selectable_value(choice, action, label)
+                            .accessible_name(format!("{title} · {label}"));
+                    }
+                }
+            });
+            if !choice.available(outgoing) {
+                ui.weak(format!(
+                    "{}. Двойной щелчок ничего не сделает.",
+                    choice.label(outgoing)
+                ));
+            }
+        }
+        ui.weak("Двойной щелчок действует только на обычные текстовые сообщения в чатах, где разрешено копирование. Команда «Копировать» помещает текст в системный буфер обмена.");
+        before != *self
+    }
+
     pub fn motion_enabled(self) -> bool {
         self.animations && self.intensity > 0
     }
@@ -385,23 +482,18 @@ impl Palette {
 mod tests {
     use super::*;
 
-    #[test]
-    fn motion_controls_reenable_zero_intensity_and_keep_hover_choices() {
+    fn click_control(
+        controls: fn(&mut Theme, &mut egui::Ui) -> bool,
+    ) -> impl Fn(&mut Theme, &str) -> bool {
         let ctx = egui::Context::default();
-        let mut theme = Theme {
-            intensity: 0,
-            speed: 145,
-            motion: false,
-            ..Default::default()
-        };
-        let click = |theme: &mut Theme, label: &str| {
+        move |theme: &mut Theme, label: &str| {
             let mut draw = |events| {
                 let mut changed = false;
                 let input = egui::RawInput {
                     events,
                     ..Default::default()
                 };
-                let frame = ctx.run_ui(input, |ui| changed |= theme.motion_controls(ui));
+                let frame = ctx.run_ui(input, |ui| changed |= controls(theme, ui));
                 let center = frame
                     .shapes
                     .iter()
@@ -424,6 +516,61 @@ mod tests {
             };
             draw(vec![egui::Event::PointerMoved(pos), button(true)]);
             draw(vec![button(false)]).1
+        }
+    }
+
+    #[test]
+    fn double_click_accessible_names_identify_the_message_direction() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let frame = ctx.run_ui(Default::default(), |ui| {
+            assert!(!Theme::default().double_click_controls(ui));
+        });
+        let nodes = &frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes;
+        let named = |name: &str| nodes.iter().any(|(_, node)| node.label() == Some(name));
+        for title in ["Входящие сообщения", "Исходящие сообщения"]
+        {
+            for label in ["Ответить", "Копировать", "Отключено"] {
+                assert!(named(&format!("{title} · {label}")));
+            }
+        }
+        assert!(named("Исходящие сообщения · Изменить"));
+        assert!(!named("Входящие сообщения · Изменить"));
+        frame.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn double_click_controls_keep_each_direction_independent() {
+        let click = click_control(Theme::double_click_controls);
+        let mut theme: Theme = serde_json::from_str("{}").unwrap();
+        assert_eq!(theme.double_click(false), DoubleClick::Reply);
+        assert_eq!(theme.double_click(true), DoubleClick::Reply);
+        theme.double_click_incoming = DoubleClick::Reaction;
+        theme.double_click_outgoing = DoubleClick::Forward;
+        assert!(click(&mut theme, "Копировать"));
+        assert_eq!(theme.double_click(false), DoubleClick::Copy);
+        assert_eq!(theme.double_click(true), DoubleClick::Forward);
+        assert!(click(&mut theme, "Изменить"));
+        assert_eq!(theme.double_click(true), DoubleClick::Edit);
+        assert!(!click(&mut theme, "Изменить"));
+        assert!(click(&mut theme, "Отключено"));
+        assert_eq!(theme.double_click(false), DoubleClick::Disabled);
+        assert_eq!(theme.double_click(true), DoubleClick::Edit);
+    }
+
+    #[test]
+    fn motion_controls_reenable_zero_intensity_and_keep_hover_choices() {
+        let click = click_control(Theme::motion_controls);
+        let mut theme = Theme {
+            intensity: 0,
+            speed: 145,
+            motion: false,
+            ..Default::default()
         };
         assert!(click(&mut theme, "Анимации"));
         assert!(theme.motion_enabled() && theme.intensity == 2 && !theme.motion);

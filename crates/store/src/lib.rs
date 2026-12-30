@@ -133,6 +133,12 @@ fn checked_directory(root: &Path, create: bool) -> Result<Dir, (&'static str, Op
             {
                 dir.create_dir_with(name, &builder)
                     .map_err(failed("create component"))?;
+                // The later profile rename syncs only the leaf. Persist each
+                // new directory entry in its parent before descending.
+                #[cfg(unix)]
+                dir.open(".")
+                    .and_then(|parent| parent.sync_all())
+                    .map_err(failed("sync component parent"))?;
             }
             let meta = dir
                 .symlink_metadata(name)

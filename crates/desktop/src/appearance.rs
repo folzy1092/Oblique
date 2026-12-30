@@ -64,10 +64,10 @@ impl Settings {
         self.import_undo.last().map(|step| step.after)
     }
 
-    pub fn undo_effects(&self) -> Option<(Mode, bool)> {
+    pub fn undo_effects(&self) -> Option<(Theme, bool)> {
         self.import_undo
             .last()
-            .map(|step| (step.theme.mode, step.paste_guard))
+            .map(|step| (step.theme, step.paste_guard))
     }
 
     pub fn can_finish_undo(&self, selected: Option<[u8; 32]>) -> bool {
@@ -205,6 +205,7 @@ impl Settings {
             t.panel_opacity = next.panel_opacity;
         }
         t.glass_border = flag("maw_glass_border", t.glass_border);
+        t.unified_background = flag("maw_glass_unified_bg", t.unified_background);
         t.animations = flag("maw_anim_enabled", t.animations);
         t.motion = flag("maw_anim_hover", t.motion);
         if has("maw_anim_intensity") {
@@ -221,6 +222,12 @@ impl Settings {
         t.seconds = flag("time_with_seconds", t.seconds);
         t.chars_counter = flag("chars_counter", t.chars_counter);
         t.edited_icon = flag("edited_icon", t.edited_icon);
+        if has("double_click_incoming") {
+            t.double_click_incoming = next.double_click_incoming;
+        }
+        if has("double_click_outgoing") {
+            t.double_click_outgoing = next.double_click_outgoing;
+        }
         t.quick_names = flag("maw_quick_bar_show_names", t.quick_names);
         t.navigation.read(set, true);
         t.compact_rail = flag("maw_rail_compact", t.compact_rail);
@@ -257,8 +264,131 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::DoubleClick;
     use oblique_migration::{preview_preset, reopen, rollback};
     use std::{fs, sync::atomic::AtomicBool};
+
+    #[test]
+    fn double_click_choices_survive_import_sparse_overrides_restart_and_undo() {
+        use DoubleClick::{Copy, Disabled, Edit, Forward, Reaction, Reply};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&temp).unwrap();
+        let dest = root.join("selection");
+        let input = root.join("gestures.mawpreset");
+        let mut active = Settings::default();
+        active.theme.double_click_outgoing = Disabled;
+        let original = serde_json::to_vec(&active).unwrap();
+        let choices = |t: Theme| (t.double_click_incoming, t.double_click_outgoing);
+        let mut previous = None;
+        let mut expected_undo = Vec::new();
+        for (flags, expected) in [
+            (r#"{"double_click_incoming":3}"#, (Copy, Disabled)),
+            (r#"{"double_click_outgoing":2}"#, (Copy, Edit)),
+            (
+                r#"{"double_click_incoming":1,"double_click_outgoing":4}"#,
+                (Reaction, Forward),
+            ),
+            (
+                r#"{"double_click_incoming":0,"double_click_outgoing":5}"#,
+                (Reply, Disabled),
+            ),
+        ] {
+            fs::write(
+                &input,
+                format!(r#"{{"format":"mawgram-preset-v1","settings":{flags}}}"#),
+            )
+            .unwrap();
+            let plan = preview_preset(&input)
+                .unwrap()
+                .review_against(previous.as_ref())
+                .unwrap();
+            let current = plan.commit(&dest, &AtomicBool::new(false)).unwrap();
+            expected_undo.push(choices(active.theme));
+            let mut preview = active.clone();
+            preview.preview_change(Some(&current), plan.sparse_overrides(), true);
+            assert_eq!(choices(preview.theme), expected);
+            assert!(active.apply_change(
+                previous.as_ref(),
+                Some(&current),
+                false,
+                plan.sparse_overrides(),
+                true
+            ));
+            active = serde_json::from_slice(&serde_json::to_vec(&active).unwrap()).unwrap();
+            assert_eq!(choices(active.theme), expected);
+            previous = reopen(&dest).unwrap();
+            let mut cold = Settings::default();
+            cold.restore_import(previous.as_ref());
+            let imported = choices(wizard::imported(&current));
+            assert_eq!(choices(cold.theme), imported);
+            // The journal has no access to the vault's pre-existing local choice.
+            assert_eq!(
+                imported,
+                if expected_undo.len() == 1 {
+                    (Copy, Reply)
+                } else {
+                    expected
+                }
+            );
+        }
+        for expected in expected_undo.into_iter().rev() {
+            let prior = rollback(&dest).unwrap();
+            assert_eq!(choices(active.undo_effects().unwrap().0), expected);
+            assert!(active.apply_change(previous.as_ref(), prior.as_ref(), true, None, true));
+            assert_eq!(choices(active.theme), expected);
+            previous = prior;
+        }
+        assert_eq!(serde_json::to_vec(&active).unwrap(), original);
+    }
+
+    #[test]
+    fn wallpaper_follows_the_mode_without_discarding_the_saved_effect() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&temp).unwrap();
+        let source = root.join("wallpaper.mawpreset");
+        let dst = root.join("selection");
+        let mut prefs = Settings::default();
+        let mut previous = None;
+        for (options, visible) in [
+            (r#"{"maw_glass":true,"maw_studio_bg_style":3}"#, true),
+            (r#"{"maw_glass_unified_bg":false}"#, false),
+            (
+                r#"{"maw_glass":false,"md3":true,"maw_base_md3":false}"#,
+                true,
+            ),
+            (r#"{"maw_base_md3":true}"#, false),
+            (r#"{"md3":false,"maw_glass_unified_bg":true}"#, false),
+            (r#"{"maw_glass":true}"#, true),
+        ] {
+            let data = format!(r#"{{"format":"mawgram-preset-v1","settings":{options}}}"#);
+            fs::write(&source, &data).unwrap();
+            let plan = preview_preset(&source)
+                .unwrap()
+                .review_against(previous.as_ref())
+                .unwrap();
+            let current = plan.commit(&dst, &AtomicBool::new(false)).unwrap();
+            assert!(prefs.apply_change(
+                previous.as_ref(),
+                Some(&current),
+                false,
+                plan.sparse_overrides(),
+                true
+            ));
+            prefs = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+            assert_eq!(prefs.theme.atmospheric_background(), visible);
+            assert_eq!(wizard::imported(&current).atmospheric_background(), visible);
+            assert_eq!(prefs.wallpaper.style(), 3);
+            previous = Some(current);
+        }
+        for visible in [false, false, true, false, true] {
+            let prior = rollback(&dst).unwrap();
+            assert!(prefs.apply_change(previous.as_ref(), prior.as_ref(), true, None, true));
+            assert_eq!(prefs.theme.atmospheric_background(), visible);
+            assert_eq!(prefs.wallpaper.style(), 3);
+            previous = prior;
+        }
+    }
 
     #[test]
     fn motion_choices_survive_sparse_changes_restart_and_undo_independently() {
@@ -377,7 +507,12 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         let mut current = reopen(&dest).unwrap();
         for guard in [true, false] {
-            assert_eq!(settings.undo_effects(), Some((Mode::Classic, guard)));
+            assert_eq!(
+                settings
+                    .undo_effects()
+                    .map(|(theme, guard)| (theme.mode, guard)),
+                Some((Mode::Classic, guard))
+            );
             let prior = rollback(&dest).unwrap();
             assert!(settings.apply_change(current.as_ref(), prior.as_ref(), true, None, true));
             assert_eq!(settings.paste_guard, guard);

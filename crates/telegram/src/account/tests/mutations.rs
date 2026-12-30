@@ -182,6 +182,19 @@ async fn unsupported_or_unobserved_messages_fail_before_any_rpc() {
             _ => m.pinned = true,
         }
         c.targets.observe(&own().into(), 5).unwrap();
+        let projected = chats::project(m.clone().into(), None).unwrap();
+        if matches!(variant, 2 | 3 | 9) {
+            assert!(projected.is_none());
+        } else {
+            // Both incoming and outgoing plain text can use local
+            // shortcuts. Author checks remain independent for mutations.
+            let expected = if variant < 2 {
+                crate::TextKind::Plain
+            } else {
+                crate::TextKind::Other
+            };
+            assert_eq!(projected.unwrap().text_kind, expected);
+        }
         c.targets.observe(&m.into(), 5).unwrap();
         assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
         assert_eq!(c.command(delete(PEER, "test")).await, Err(Failure::Changed));
@@ -274,6 +287,33 @@ async fn authoritative_recheck_rejects_cross_peer_stale_and_ambiguous_rows() {
         }
     }
     assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn an_acknowledged_send_still_needs_an_authoritative_plain_text_check() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    for command in [edit(PEER), delete(PEER, "test")] {
+        let mut caption = own();
+        caption.media = Some(e::MessageMedia::Empty);
+        let (rpc, calls) = trace(vec![(
+            f::messages::GetMessages::CONSTRUCTOR_ID,
+            Ok(rows(vec![caption])),
+        )]);
+        let mut c = authorized_fixture(&a, rpc).await;
+        let random_id = c.outbox.stage(PEER, "test".into(), None).unwrap();
+        c.ack(random_id, ID).await.unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::Sent {
+                peer: PEER,
+                id: ID,
+                ..
+            })
+        ));
+        assert_eq!(c.command(command).await, Err(Failure::Changed));
+        assert_eq!(calls.borrow().len(), 1);
+        assert!(events.try_recv().is_err());
+    }
 }
 
 #[tokio::test]

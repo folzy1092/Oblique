@@ -109,6 +109,7 @@ mod tests {
             text: String::new(),
             date: seconds,
             outgoing: false,
+            text_kind: oblique_telegram::TextKind::Plain,
             edited: false,
             document: None,
         }

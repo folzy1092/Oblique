@@ -42,6 +42,7 @@ pub struct Sending {
     request: u64,
     text: String,
     reply: Option<MessageId>,
+    replaced: bool,
 }
 
 struct Reading {
@@ -469,6 +470,7 @@ impl Model {
                 request,
                 text: text.clone(),
                 reply: reply_to,
+                replaced: false,
             },
         );
         self.commands.push(Command::Send {
@@ -477,6 +479,15 @@ impl Model {
             text,
             reply_to,
         });
+    }
+    pub(crate) fn composer_edited(&mut self, peer: PeerId, was_transient: bool) {
+        if let Some(submitted) = self.send_requested.get_mut(&peer) {
+            // A temporary edit can cover the original saved draft. Once that
+            // draft is replaced, retyping its text cannot reinstate it.
+            let covered = (was_transient || self.guard.transient(peer))
+                && self.drafts.get(&peer.0) == Some(&submitted.text);
+            submitted.replaced |= !covered;
+        }
     }
     pub fn read_failed(&self, peer: PeerId) -> bool {
         self.reads.get(&peer).is_some_and(|r| r.failed)
@@ -603,16 +614,18 @@ impl Model {
             if submitted.request != request || submitted.text != text {
                 return;
             }
-            let current = self.composer(peer) == text;
-            if current || self.drafts.get(&peer.0) == Some(&text) {
-                self.drafts.remove(&peer.0);
-                self.resume.view.set_cursor(peer, None);
-                self.draft_changed = true;
-            }
-            if current {
-                self.guard.forget(peer);
-                if self.replies.get(&peer).copied() == submitted.reply {
-                    self.replies.remove(&peer);
+            if !submitted.replaced {
+                let current = self.composer(peer) == text;
+                if current || self.drafts.get(&peer.0) == Some(&text) {
+                    self.drafts.remove(&peer.0);
+                    self.resume.view.set_cursor(peer, None);
+                    self.draft_changed = true;
+                }
+                if current {
+                    self.guard.forget(peer);
+                    if self.replies.get(&peer).copied() == submitted.reply {
+                        self.replies.remove(&peer);
+                    }
                 }
             }
             self.send_requested.remove(&peer);
@@ -868,6 +881,7 @@ impl Model {
                         text: sent.text,
                         outgoing: true,
                         date: 0,
+                        text_kind: oblique_telegram::TextKind::Acknowledged,
                         edited: false,
                     };
                     // A live projection at the same ID may already include an edit.
@@ -985,6 +999,7 @@ pub mod fixture {
                 text: words[(i + peer.0 as usize) % words.len()].into(),
                 date: 1_800_000_000 + (i as i32) * 45,
                 outgoing: i % 5 == 1 || i % 5 == 2,
+                text_kind: oblique_telegram::TextKind::Plain,
                 edited: i % 17 == 5,
             })
             .collect();

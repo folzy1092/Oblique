@@ -1,7 +1,8 @@
 //! Local-only import. The wizard does not have a transport or vault handle.
+mod coverage;
 use crate::picker::Picker;
 use crate::profile::Settings;
-use crate::theme::{Mode, Palette, Theme};
+use crate::theme::{DoubleClick, Mode, Palette, Theme};
 use eframe::egui::{self, RichText};
 use oblique_migration::{self as mig, MawGramVersion, Plan, Profile, Style, Summary};
 use std::{
@@ -36,6 +37,26 @@ fn appearance(active: &Settings) -> Settings {
     }
 }
 
+// Show clipboard changes even when the detailed comparison is collapsed.
+fn gesture_changes(ui: &mut egui::Ui, active: Theme, preview: Theme) {
+    let mut copy = false;
+    for (direction, outgoing) in [("Входящие", false), ("Исходящие", true)] {
+        let before = active.double_click(outgoing);
+        let after = preview.double_click(outgoing);
+        if before != after {
+            ui.label(format!(
+                "{direction} · двойной щелчок  {} → {}",
+                before.label(outgoing),
+                after.label(outgoing)
+            ));
+            copy |= after == DoubleClick::Copy;
+        }
+    }
+    if copy {
+        ui.weak("При двойном щелчке текст сообщения попадёт в системный буфер обмена, если копирование разрешено.");
+    }
+}
+
 fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
     ui.label(format!(
         "Стиль  {} → {}",
@@ -52,6 +73,11 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
         active.theme.shape, preview.theme.shape
     ));
     for (label, current, projected) in [
+        (
+            "Единый фон в режиме стекла",
+            active.theme.unified_background,
+            preview.theme.unified_background,
+        ),
         (
             "Обводка в режиме стекла",
             active.theme.glass_border,
@@ -136,7 +162,7 @@ fn saved_values(ui: &mut egui::Ui, set: &mig::Preferences) {
 struct UndoReview {
     plan: mig::UndoPlan,
     target: Option<[u8; 32]>,
-    first_appearance: (Mode, bool),
+    first_appearance: (Theme, bool),
 }
 impl UndoReview {
     fn read(destination: &std::path::Path, current: &Profile) -> Result<Box<Self>, mig::Error> {
@@ -149,10 +175,10 @@ impl UndoReview {
         Ok(Box::new(Self {
             plan,
             target,
-            first_appearance: (settings.theme.mode, settings.paste_guard),
+            first_appearance: (settings.theme, settings.paste_guard),
         }))
     }
-    fn effects(&self, active: &Settings, unlocked: bool, mismatch: bool) -> Option<(Mode, bool)> {
+    fn effects(&self, active: &Settings, unlocked: bool, mismatch: bool) -> Option<(Theme, bool)> {
         if !unlocked {
             Some(self.first_appearance)
         } else if !mismatch && active.can_finish_undo(self.target) {
@@ -164,6 +190,7 @@ impl UndoReview {
 }
 
 enum Step {
+    Restored(Box<Settings>),
     UndoReview(Box<UndoReview>),
     Undone(Option<Profile>),
     Source,
@@ -183,6 +210,7 @@ pub struct Wizard {
     pub current: Option<Profile>,
     selected: Option<[u8; 32]>,
     valid_selection: bool,
+    recovery: Option<Arc<mig::PublishedUndo>>,
     rx: Option<Receiver<Response>>,
     cancel: Arc<AtomicBool>,
     status: Option<String>,
@@ -194,7 +222,8 @@ pub struct Wizard {
 }
 
 pub enum Action {
-    FinishUndo(Option<[u8; 32]>),
+    FinishUndo,
+    Restored(Box<Settings>),
     Return {
         proceed: bool,
     },
@@ -233,6 +262,7 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         radius: profile.integer("maw_glass_radius").unwrap_or(18) as u8,
         panel_opacity: profile.integer("maw_glass_opacity").unwrap_or(42) as u8,
         glass_border: profile.bool("maw_glass_border").unwrap_or(false),
+        unified_background: profile.bool("maw_glass_unified_bg").unwrap_or(true),
         animations: profile.bool("maw_anim_enabled").unwrap_or(true),
         intensity: profile.integer("maw_anim_intensity").unwrap_or(2) as u8,
         speed: profile.integer("maw_anim_speed").unwrap_or(100) as u8,
@@ -242,6 +272,12 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         seconds: profile.bool("time_with_seconds").unwrap_or(true),
         chars_counter: profile.bool("chars_counter").unwrap_or(true),
         edited_icon: profile.bool("edited_icon").unwrap_or(true),
+        double_click_incoming: DoubleClick::from_legacy(
+            profile.integer("double_click_incoming").unwrap_or(0),
+        ),
+        double_click_outgoing: DoubleClick::from_legacy(
+            profile.integer("double_click_outgoing").unwrap_or(0),
+        ),
         hide_avatars: profile.bool("maw_hide_chatlist_avatars").unwrap_or(false),
         navigation: crate::navigation::Navigation::from_legacy(profile),
         compact_rail: profile.bool("maw_rail_compact").unwrap_or(false),
@@ -266,9 +302,47 @@ fn check_first_run(destination: &std::path::Path, first: bool) -> Result<(), mig
 
 impl Wizard {
     pub fn select(&mut self, profile: Option<Profile>) -> Option<Profile> {
+        self.recovery = None;
         self.selected = profile.as_ref().and_then(|p| p.selection_digest().ok());
         self.valid_selection = profile.is_none() || self.selected.is_some();
         std::mem::replace(&mut self.current, profile)
+    }
+    pub fn refresh(
+        &mut self,
+        result: Result<(Option<Profile>, Option<Box<mig::PublishedUndo>>), mig::Error>,
+    ) {
+        *self = Self::default();
+        match result {
+            Ok((current, recovery)) => {
+                self.select(current);
+                self.recovery = recovery.map(Arc::from);
+            }
+            Err(err) => self.status = Some(crate::errors::migration(err)),
+        }
+    }
+    pub fn finish_undo(
+        &mut self,
+        ctx: &egui::Context,
+        destination: PathBuf,
+        active: &Settings,
+        save: impl FnOnce(&Settings, Arc<AtomicBool>) -> Result<(), mig::Error> + Send + 'static,
+    ) {
+        let Some(applied) = active.applied_selection() else {
+            return;
+        };
+        let Some(proof) = self.recovery.clone() else {
+            return;
+        };
+        let mut next = Box::new(active.clone());
+        if !next.finish_undo(self.selected) {
+            return;
+        }
+        self.run(ctx, move |cancel| {
+            proof.finish(&destination, applied, &cancel, || {
+                save(&next, cancel.clone())
+            })?;
+            Ok(Step::Restored(next))
+        });
     }
     pub fn mismatch(&self, active: &crate::profile::Settings) -> bool {
         !self.valid_selection || active.applied_selection() != self.selected
@@ -410,6 +484,12 @@ impl Wizard {
             other => other,
         };
         match response {
+            Ok(Step::Restored(settings)) => {
+                self.recovery = None;
+                self.status =
+                    Some("Прерванный откат завершён. Настройки сохранены в профиле.".into());
+                return Some(Action::Restored(settings));
+            }
             Ok(Step::UndoReview(review)) if !self.cancel.load(Ordering::Acquire) => {
                 self.undo = Some(review);
             }
@@ -444,6 +524,7 @@ impl Wizard {
             Ok(Step::Saved) => self.status = Some("Файл настроек сохранён.".into()),
             Ok(_) => (),
             Err(mig::Error::ProfileConflict) => {
+                self.recovery = None;
                 self.undo = None;
                 self.status = Some("Профиль изменился или несовместим. Перезапустите Oblique и проверьте набор перед повторной попыткой.".into());
             }
@@ -544,14 +625,15 @@ impl Wizard {
         ui: &mut egui::Ui,
         active: &Settings,
         p: Palette,
-        effects: Option<(Mode, bool)>,
+        effects: Option<(Theme, bool)>,
     ) {
-        if let Some((mode, warnings)) = effects {
+        if let Some((theme, warnings)) = effects {
             ui.label(format!(
                 "После отката — {}, проверка перед отправкой {}",
-                mode.name(),
+                theme.mode.name(),
                 state(warnings)
             ));
+            gesture_changes(ui, active.theme, theme);
             if active.paste_guard && !warnings {
                 ui.colored_label(
                     p.danger,
@@ -661,16 +743,17 @@ impl Wizard {
                 "Отчёт о переносе расходится с сохранёнными настройками.",
             );
             if self.valid_selection
+                && self.recovery.is_some()
                 && active.can_finish_undo(self.selected)
                 && self.plan.is_none()
                 && self.undo.is_none()
             {
-                ui.label("Можно восстановить оформление и проверку перед отправкой по резервной копии в этом профиле.");
+                ui.label("Можно восстановить оформление, действия в чате и проверку перед отправкой по резервной копии в этом профиле.");
                 Self::undo_effects(ui, active, p, active.undo_effects());
                 if p.action(ui, "Завершить прерванный откат", true).clicked()
                 {
                     self.status = None;
-                    return Some(Action::FinishUndo(self.selected));
+                    return Some(Action::FinishUndo);
                 }
             } else if self.valid_selection {
                 ui.label("Проверьте и повторите импорт, чтобы применить его.");
@@ -685,7 +768,8 @@ impl Wizard {
                 preview.preview_change(Some(plan.profile()), plan.sparse_overrides(), unlocked);
             }
             Self::summary(ui, plan.summary(), preview.theme.mode, p);
-            ui.label("Профиль сохранит проверенные значения. Клиент применит часть настроек оформления и защиты сообщений.");
+            ui.label("Профиль сохранит проверенные значения. Клиент применит часть настроек оформления, чатов и защиты сообщений.");
+            gesture_changes(ui, active.theme, preview.theme);
             if active.paste_guard && !preview.paste_guard {
                 ui.colored_label(
                     p.danger,
@@ -697,12 +781,18 @@ impl Wizard {
                 compare(ui, active, &preview);
                 if let Some(set) = plan.sparse_overrides() {
                     ui.collapsing("Все параметры набора", |ui| {
+                        coverage::explain(ui, set);
                         saved_values(ui, set)
                     });
                 }
             } else {
                 ui.collapsing("Сравнить перед переносом", |ui| {
                     compare(ui, active, &preview);
+                    coverage::explain(
+                        ui,
+                        plan.sparse_overrides()
+                            .unwrap_or_else(|| plan.profile().preferences()),
+                    );
                     let base = mig::Preferences::default();
                     let prior = self
                         .current
@@ -795,7 +885,7 @@ impl Wizard {
                     ui.label("Вернуть предыдущий набор настроек Oblique? Подключённые сеансы останутся на месте.");
                     if !lab {
                         if unlocked {
-                            ui.label("Обои, тема, быстрые чаты и предупреждения вернутся к сохранённому состоянию.");
+                            ui.label("Обои, тема, быстрые чаты, действия в чате и предупреждения вернутся к сохранённому состоянию.");
                         }
                         Self::undo_effects(ui, active, p, effects);
                     }
@@ -872,6 +962,14 @@ impl Wizard {
                 }));
                 return None;
             }
+            if !lab {
+                ui.collapsing(
+                    "Какие настройки основного набора поддерживаются",
+                    |ui| {
+                        coverage::explain(ui, profile.preferences());
+                    },
+                );
+            }
         }
         ui.add_space(6.);
         #[cfg(feature = "lab")]
@@ -927,6 +1025,41 @@ impl Wizard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn double_click_preview_discloses_clipboard_and_inactive_choices_before_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&tmp).unwrap();
+        let source = root.join("actions.mawpreset");
+        std::fs::write(
+            &source,
+            br#"{"format":"mawgram-preset-v1","settings":{"double_click_incoming":3,"double_click_outgoing":4}}"#,
+        ).unwrap();
+        let mut wizard = Wizard {
+            plan: Some(mig::preview_preset(&source).unwrap()),
+            ..Default::default()
+        };
+        let active = Settings::default();
+        let palette = active.theme.palette(false);
+        let frame = egui::Context::default().run_ui(Default::default(), |ui| {
+            assert!(
+                wizard
+                    .render(ui, palette, root.join("selection"), false, &active, true)
+                    .is_none()
+            );
+        });
+        let shown = |text: &str| {
+            frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(text)))
+        };
+        assert!(shown("Ответить → Копировать"));
+        assert!(shown("системный буфер обмена"));
+        assert!(shown("Ответить → Пересылка недоступна"));
+        assert!(!root.join("selection").exists());
+        frame.drop_without_applying_deltas();
+    }
 
     #[test]
     fn leaving_waits_for_publication_then_forgets_only_transient_consent() {

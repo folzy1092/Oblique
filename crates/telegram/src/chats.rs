@@ -210,6 +210,11 @@ pub(crate) fn project(
     Ok(Some(Message {
         peer: peer_id(&message.peer_id)?,
         id: MessageId(message.id),
+        text_kind: if document.is_none() && crate::actions::plain_text(&message) {
+            crate::TextKind::Plain
+        } else {
+            crate::TextKind::Other
+        },
         text: message.message,
         document,
         outgoing: message.out,
