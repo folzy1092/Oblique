@@ -111,7 +111,7 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
                 || mods == Modifiers::MAC_CMD.plus(Modifiers::COMMAND))
     };
     let pressed = ctx.input_mut(|input| {
-        let mut blocked = overlay || !input.focused || owner.is_some();
+        let mut blocked = overlay || !crate::chats::active_window(input) || owner.is_some();
         let mut pressed = None;
         for (i, event) in input.events.iter().enumerate() {
             match event {
@@ -129,6 +129,8 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
                 }
                 Event::Text(_)
                 | Event::Paste(_)
+                | Event::PasteImage(_)
+                | Event::MiddleClickPaste { .. }
                 | Event::Cut
                 | Event::PointerButton { .. }
                 | Event::MouseWheel { .. } => blocked = true,

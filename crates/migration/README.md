@@ -33,9 +33,13 @@ All source paths below are relative to Telegram/SourceFiles in that revision.
   rename relative to the directory. None of these paths replaces a file.
 * `src/rules.rs` defines 222 typed preferences. The rules are derived from
   MawGram's defaults, preset schema and actual UI consumers, with stricter
-  navigation and color validation. Values remain inert until an Oblique
+  navigation and color validation. Unrecognised double-click or Studio
+  effect IDs are adjusted to disabled, avoiding accidental actions or
+  unrelated effects. Values remain inert until an Oblique
   consumer implements them. A successful import does not guarantee a UI
-  control exists. Use `Preferences::differences` before confirmation.
+  control exists. The preview and reopened report distinguish explicit
+  supported choices from settings retained without applying them.
+  Use `Preferences::differences` before confirmation.
   Unknown and excluded values are left in the source. New reports retain
   counts only, grouped by plugin, connection, local, restricted and other
   fields. Earlier journals still show their aggregate count. The reader

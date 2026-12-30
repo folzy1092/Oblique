@@ -76,6 +76,13 @@ impl DoubleClick {
 #[serde(default, deny_unknown_fields)]
 pub struct Theme {
     pub mode: Mode,
+    // A preset can change any one of three independent flags. Glass masks
+    // MD3 and Base, and the Telegram mode masks Base. The visible mode alone
+    // cannot reconstruct the other choices when a subsequent patch unmasks them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub masked_md3_off: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub masked_base: bool,
     pub accent: [u8; 3],
     pub night: Option<bool>,
     pub opacity: u8,
@@ -105,6 +112,8 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             mode: Mode::Expressive,
+            masked_md3_off: false,
+            masked_base: false,
             accent: [166, 151, 156],
             night: None,
             opacity: 78,
@@ -203,6 +212,45 @@ fn hsl(h: f32, s: f32, l: f32) -> Color {
     Color::from_rgb(c(0.), c(8.), c(4.))
 }
 impl Theme {
+    pub fn style_flags(self) -> (bool, bool, bool) {
+        let glass = self.mode == Mode::Glass;
+        let md3 = match self.mode {
+            Mode::Glass => !self.masked_md3_off,
+            Mode::Classic => false,
+            _ => true,
+        };
+        let base = match self.mode {
+            Mode::Glass | Mode::Classic => self.masked_base,
+            Mode::Base => true,
+            Mode::Expressive => false,
+        };
+        (glass, md3, base)
+    }
+
+    pub fn set_style_flags(&mut self, glass: bool, md3: bool, base: bool) {
+        self.mode = if glass {
+            Mode::Glass
+        } else if !md3 {
+            Mode::Classic
+        } else if base {
+            Mode::Base
+        } else {
+            Mode::Expressive
+        };
+        self.masked_md3_off = glass && !md3;
+        self.masked_base = (glass || !md3) && base;
+    }
+
+    // Explicit native selections set all three flags, as in MawGram's
+    // style picker. An unrelated sparse preset must leave them alone.
+    pub fn select_mode(&mut self, mode: Mode) {
+        self.set_style_flags(
+            mode == Mode::Glass,
+            mode != Mode::Classic,
+            mode == Mode::Base,
+        );
+    }
+
     /// MawGram 0.7.0 MawGlass::ShouldUseAtmosphericWallpaper.
     pub fn atmospheric_background(self) -> bool {
         self.mode == Mode::Expressive || (self.mode == Mode::Glass && self.unified_background)

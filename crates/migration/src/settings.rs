@@ -181,6 +181,9 @@ impl Preferences {
             // These numbers identify distinct actions, not a magnitude. An
             // unknown negative action must not become a reply on a double click.
             let (safe, adjusted) = match (known, &value) {
+                ("maw_studio_bg_style", Value::Number(n)) if !(-1..=6).contains(n) => {
+                    (Value::Number(0), true)
+                }
                 ("double_click_incoming" | "double_click_outgoing", Value::Number(n))
                     if !(0..=5).contains(n) =>
                 {
@@ -344,6 +347,19 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_wallpaper_ids_never_select_a_random_or_unrelated_effect() {
+        for id in [i32::MIN, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, i32::MAX] {
+            let mut counts = Counts::default();
+            let raw = RawValue::from_string(id.to_string()).unwrap();
+            let key = "maw_studio_bg_style";
+            let prefs = Preferences::parse([(key.to_owned(), raw.as_ref())], &mut counts).unwrap();
+            let valid = (-1..=6).contains(&id);
+            assert_eq!(prefs.integer(key), Some(if valid { id } else { 0 }));
+            assert_eq!((counts.accepted, counts.adjusted), (1, usize::from(!valid)));
+        }
+    }
+
     #[test]
     fn unknown_gestures_cannot_enable_an_action() {
         for key in ["double_click_incoming", "double_click_outgoing"] {

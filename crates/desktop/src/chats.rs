@@ -1,6 +1,8 @@
 mod calls;
 mod details;
 mod double_click;
+#[cfg(test)]
+mod inactive;
 pub(crate) mod indicators;
 mod markers;
 mod pending;
@@ -100,12 +102,7 @@ impl HoverTransition {
 fn hover(ui: &Ui, response: &egui::Response, style: Option<Hover>, base_ms: f32) -> f32 {
     let id = response.id.with("hover");
     let target = response.hovered();
-    let (now, active) = ui.input(|i| {
-        (
-            i.time,
-            i.focused && !i.viewport().minimized.unwrap_or(false),
-        )
-    });
+    let (now, active) = ui.input(|i| (i.time, active_window(i)));
     let Some(style) = style.filter(|_| active && ui.is_rect_visible(response.rect)) else {
         ui.data_mut(|data| data.remove::<HoverTransition>(id));
         return f32::from(target);
@@ -845,7 +842,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     if t.passive
         && ui.rect_contains_pointer(ui.available_rect_before_wrap())
         && ui.input(|i| {
-            i.focused
+            active_window(i)
                 && (i.pointer.any_pressed()
                     || i.events
                         .iter()
@@ -1063,7 +1060,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         double_click::handle(m, peer, index, &response, theme);
     }
     if let Some(id) = last
-        && ui.ctx().input(|i| i.focused)
+        && ui.ctx().input(active_window)
     {
         m.request_read(peer, id, retry);
     }
@@ -1252,7 +1249,9 @@ fn pane(
                                 state.clear_undoer();
                             }
                             if let Some(t) = m.timelines.get_mut(&peer) {
-                                if response.clicked() || response.changed() {
+                                if (response.clicked() || response.changed())
+                                    && ui.input(active_window)
+                                {
                                     t.passive = false;
                                     t.restore_cursor = None;
                                 }
@@ -1278,7 +1277,7 @@ fn pane(
                                     .map(|range| range.primary.index.0);
                                 m.draft_changed |= m.resume.view.set_cursor(peer, index);
                             }
-                            if response.changed() {
+                            if response.changed() && ui.input(active_window) {
                                 let id = ui.scope_id().with(("typing", m.scope, peer));
                                 let now = ui.input(|i| i.time);
                                 if ui.data(|d| d.get_temp::<f64>(id).is_none_or(|t| now - t > 4.)) {
@@ -1324,6 +1323,10 @@ fn pane(
     route
 }
 
+pub(crate) fn active_window(input: &egui::InputState) -> bool {
+    input.focused && input.viewport().visible() != Some(false)
+}
+
 pub fn render(
     ui: &mut Ui,
     m: &mut Model,
@@ -1331,8 +1334,30 @@ pub fn render(
     p: Palette,
     wallpaper: &mut oblique_wallpaper::Wallpaper,
 ) -> Option<Route> {
+    // The editor can keep its widget focus after the window loses focus.
+    // Discard late clipboard deliveries before shortcut handling and either
+    // split pane. Space and Enter can also activate a focused button.
+    // Leave focus, key releases, IME state and accessibility events intact.
+    let active = ui.input_mut(|input| {
+        if active_window(input) {
+            return true;
+        }
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Paste(_)
+                    | egui::Event::PasteImage(_)
+                    | egui::Event::MiddleClickPaste { .. }
+                    | egui::Event::Text(_)
+                    | egui::Event::Key { pressed: true, .. }
+            )
+        });
+        false
+    });
     m.guard.enabled = s.paste_guard;
-    if m.primary.is_none() || !s.paste_guard {
+    if !active || m.primary.is_none() || !s.paste_guard {
         m.guard.pending = None;
     }
     calls::notice(ui, m, p);

@@ -35,7 +35,7 @@ pub(super) fn handle(m: &mut Model, peer: PeerId, index: usize, response: &Respo
         || m.guard.pending.is_some()
         || m.details.is_some()
         || m.split_pick
-        || !ctx.input(|i| i.focused)
+        || !ctx.input(super::active_window)
         || ctx.memory(|mem| mem.top_modal_layer().is_some())
         || egui::Popup::is_any_open(ctx)
         || !response
@@ -111,6 +111,7 @@ mod tests {
         ctx: Context,
         model: Model,
         settings: Settings,
+        occluded: bool,
     }
 
     impl Chat {
@@ -129,6 +130,7 @@ mod tests {
                 ctx: Context::default(),
                 model,
                 settings,
+                occluded: false,
             }
         }
 
@@ -140,26 +142,29 @@ mod tests {
             } else {
                 470.
             };
-            let mut frame = self.ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 680.))),
-                    focused: true,
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    let p = self.settings.theme.palette(false);
-                    p.apply(ui);
-                    chats::render(
-                        ui,
-                        &mut self.model,
-                        &mut self.settings,
-                        p,
-                        &mut Default::default(),
-                    );
-                    crate::actions::confirm(ui.ctx(), &mut self.model, p);
-                },
-            );
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 680.))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .occluded = Some(self.occluded);
+            let mut frame = self.ctx.run_ui(input, |ui| {
+                let p = self.settings.theme.palette(false);
+                p.apply(ui);
+                chats::render(
+                    ui,
+                    &mut self.model,
+                    &mut self.settings,
+                    p,
+                    &mut Default::default(),
+                );
+                crate::actions::confirm(ui.ctx(), &mut self.model, p);
+            });
             frame.textures_delta.clear();
             assert!(self.model.commands.is_empty());
             assert!(self.model.send_requested.is_empty());
@@ -227,6 +232,16 @@ mod tests {
             assert!(self.model.replies.is_empty() && self.model.change.is_none());
             pos
         }
+    }
+
+    #[test]
+    fn hidden_second_click_cannot_copy_or_mark_messages_read() {
+        let mut chat = Chat::new(DoubleClick::Copy, DoubleClick::Disabled);
+        let pos = chat.first_click(0);
+        chat.model.dialogs[0].read_inbox_max_id = MessageId(0);
+        chat.occluded = true;
+        assert!(chat.click(pos).is_empty());
+        assert!(chat.model.commands.is_empty());
     }
 
     #[test]

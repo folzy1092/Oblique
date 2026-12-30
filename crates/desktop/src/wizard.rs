@@ -257,6 +257,9 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
     };
     Theme {
         mode,
+        masked_md3_off: mode == Mode::Glass && profile.bool("md3") == Some(false),
+        masked_base: matches!(mode, Mode::Glass | Mode::Classic)
+            && profile.bool("maw_base_md3") == Some(true),
         accent: profile.accent(),
         opacity: profile.integer("maw_glass_bubble_opacity").unwrap_or(54) as u8,
         radius: profile.integer("maw_glass_radius").unwrap_or(18) as u8,

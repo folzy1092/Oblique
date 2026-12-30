@@ -1030,9 +1030,14 @@ impl App {
         let mut dirty = false;
         ui.horizontal_wrapped(|ui| {
             for mode in Mode::ALL {
-                dirty |= ui
-                    .selectable_value(&mut self.settings.theme.mode, mode, mode.name())
-                    .changed();
+                if ui
+                    .selectable_label(self.settings.theme.mode == mode, mode.name())
+                    .clicked()
+                {
+                    let before = self.settings.theme;
+                    self.settings.theme.select_mode(mode);
+                    dirty |= before != self.settings.theme;
+                }
             }
         });
         ui.horizontal(|ui| {
@@ -1732,7 +1737,7 @@ impl eframe::App for App {
                 .zip(Mode::ALL)
             {
                 if ctx.input(|i| i.key_pressed(key)) {
-                    self.settings.theme.mode = mode;
+                    self.settings.theme.select_mode(mode);
                 }
             }
             if ctx.input(|i| i.key_pressed(Key::F5)) {

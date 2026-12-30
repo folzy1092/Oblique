@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Overlay sparse MawGram presets on the actual active appearance. Keep the
 //! previous native choices with the encrypted preferences, never the export.
-use crate::{
-    profile::Settings,
-    theme::{Mode, Theme},
-    wizard,
-};
+use crate::{profile::Settings, theme::Theme, wizard};
 use oblique_migration::{Preferences, Profile};
 use serde::{Deserialize, Serialize};
 
@@ -180,18 +176,12 @@ impl Settings {
         };
         let t = &mut self.theme;
         let next = wizard::from_preferences(set);
-        let glass = flag("maw_glass", t.mode == Mode::Glass);
-        let md3 = flag("md3", t.mode != Mode::Classic);
-        let base = flag("maw_base_md3", t.mode == Mode::Base);
-        t.mode = if glass {
-            Mode::Glass
-        } else if !md3 {
-            Mode::Classic
-        } else if base {
-            Mode::Base
-        } else {
-            Mode::Expressive
-        };
+        let (glass, md3, base) = t.style_flags();
+        t.set_style_flags(
+            flag("maw_glass", glass),
+            flag("md3", md3),
+            flag("maw_base_md3", base),
+        );
         if has("maw_accent_color") {
             t.accent = next.accent;
         }
@@ -264,7 +254,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::DoubleClick;
+    use crate::theme::{DoubleClick, Mode};
     use oblique_migration::{preview_preset, reopen, rollback};
     use std::{fs, sync::atomic::AtomicBool};
 
@@ -560,6 +550,87 @@ mod tests {
             "earlier native send warnings were lost"
         );
         assert_eq!(serde_json::to_vec(&settings).unwrap(), original);
+    }
+
+    #[test]
+    fn every_masked_theme_flag_survives_native_reopen_unmask_and_undo() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&temp).unwrap();
+        let input = root.join("layers.mawpreset");
+        let preview = |flags: serde_json::Value, previous: Option<&Profile>| {
+            let preset = serde_json::json!({"format":"mawgram-preset-v1", "settings": flags});
+            fs::write(&input, preset.to_string()).unwrap();
+            preview_preset(&input)
+                .unwrap()
+                .review_against(previous)
+                .unwrap()
+        };
+        for bits in 0..8 {
+            let glass = bits & 1 != 0;
+            let md3 = bits & 2 != 0;
+            let base = bits & 4 != 0;
+            let all = serde_json::json!({"maw_glass":glass,"md3":md3,"maw_base_md3":base});
+            let plan = preview(all, None);
+            let mut initial = Settings::default();
+            assert!(initial.apply_change(
+                None,
+                Some(plan.profile()),
+                false,
+                plan.sparse_overrides(),
+                true
+            ));
+            let checkpoint = serde_json::to_vec(&initial).unwrap();
+            assert_eq!(initial.theme.style_flags(), (glass, md3, base));
+            assert_eq!(
+                wizard::imported(plan.profile()).style_flags(),
+                (glass, md3, base)
+            );
+            for key in ["md3", "maw_glass", "maw_base_md3"] {
+                for value in [false, true] {
+                    let second = preview(serde_json::json!({(key):value}), Some(plan.profile()));
+                    let mut active: Settings = serde_json::from_slice(&checkpoint).unwrap();
+                    let expected = wizard::imported(second.profile());
+                    let mut before = active.clone();
+                    before.preview_change(Some(second.profile()), second.sparse_overrides(), true);
+                    assert_eq!(before.theme.style_flags(), expected.style_flags());
+                    assert!(active.apply_change(
+                        Some(plan.profile()),
+                        Some(second.profile()),
+                        false,
+                        second.sparse_overrides(),
+                        true
+                    ));
+                    assert!(active.theme == before.theme);
+                    assert_eq!(active.theme.mode, expected.mode);
+                    assert_eq!(
+                        active.theme.atmospheric_background(),
+                        expected.atmospheric_background()
+                    );
+                    if second.profile() != plan.profile() {
+                        assert!(active.apply_change(
+                            Some(second.profile()),
+                            Some(plan.profile()),
+                            true,
+                            None,
+                            true
+                        ));
+                    }
+                    assert_eq!(serde_json::to_vec(&active).unwrap(), checkpoint);
+                }
+            }
+            for mode in Mode::ALL {
+                let mut choice = initial.theme;
+                choice.select_mode(mode);
+                assert_eq!(
+                    choice.style_flags(),
+                    (
+                        mode == Mode::Glass,
+                        mode != Mode::Classic,
+                        mode == Mode::Base
+                    )
+                );
+            }
+        }
     }
 
     #[test]
