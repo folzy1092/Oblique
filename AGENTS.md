@@ -45,6 +45,38 @@ as the single source of truth for task ownership, handoffs and current work.
   Then claim an unowned chapter and implement its checked requirements.
   Equal-quality independent review is required for its own work as well.
 
+
+## Scope and evidence-driven execution
+
+- The newest explicit owner request defines scope, priorities and release
+  authority. An audit, explanation or plan is read-only unless implementation
+  is explicitly requested. Do not revive historical tasks merely because
+  they remain in a file. State limitations honestly; never claim an agent,
+  test, commit or device check ran when it did not.
+- Before a multi-step assignment, read the full applicable specification.
+  Verify Git root, branch, HEAD, fetched base, divergence, local changes
+  and concurrent worktrees. Maintain one durable checklist of unique IDs:
+  dependencies, expected user-visible result, status, file/SHA, actual
+  checks and remaining evidence. A placeholder, isolated component or test
+  file is not a completed user path. Do not count partial items as accepted.
+- Before interruption, handoff or context compression, save the current
+  base, open IDs, exact checks and blockers; after resuming, reread the
+  checklist and new owner decisions. Do not redo completed work absent new
+  evidence. Keep historical and current policy distinct.
+- Work on the highest-priority unblocked requirements. Avoid polishing one
+  area while equally important chapters stand idle; redistribute independent
+  work during build queues. After two failed attempts, preserve reproduction
+  and a distinct next hypothesis, then continue independent work. Repeat
+  unchanged tests only for a stated reason, such as integration, dependency
+  changes or an intermittent failure.
+- Before pushing, inspect the diff and automatic build/publication effects.
+  Use targeted checks while developing, followed by full relevant checks on
+  integrated code. Keep unapproved experiments isolated; never disable CI.
+  Documentation-only [skip ci] is permitted only under the journal agreement.
+  Verify exact source SHA and artifact provenance before an owner-approved
+  release. Record code, synthetic checks, exact CI, native/device acceptance
+  and actual availability separately.
+
 ## Before editing
 
 - Identify the [requirement](SCOPE.tsv), [gate](PLAN.md) and expected
@@ -61,6 +93,35 @@ as the single source of truth for task ownership, handoffs and current work.
   [native performance harness](docs/NATIVE_PERF.md) reads the worktree's
   `target/<triple>/release/`.
   Never replace or rebuild a binary while another run is using it.
+
+
+## Visual parity and native evidence
+
+- Use the pinned MawGram reference, approved captures and existing Oblique
+  components, not a reconstruction from memory. Before a substantial redesign,
+  compare current and proposed native screens at matched size, scale, theme
+  and state; preserve recognizable geometry, hierarchy, product icons and
+  keyboard actions. Reuse shared components/tokens. Keep settings independent,
+  do not silently remove or relocate actions, and do not add redundant controls
+  with only one available choice.
+- Verify affected scenarios on Windows x64 and macOS arm64, including normal
+  and compact windows, scale, long translations, dark/light and the available
+  reference styles, empty/loading/error states, keyboard focus, non-hover
+  access, dismissal and reduced motion. Log intentional platform differences
+  and missing native evidence; do not claim parity from common Rust source.
+  Use synthetic profiles and redact private information from captures.
+- For motion changes, write expected direction, duration, synchronized
+  elements and settling before testing. Record the full real-speed gesture
+  with rest before and after; inspect timestamped frames and relevant regions.
+  Use actual timestamps rather than frame indices or resampled frame rates.
+  Compare repeated captures before attributing stalls to the application, and
+  cite frame/time ranges and revision in findings. Passing model tests and a
+  static screenshot do not establish native animation or physical frame pacing.
+- Keep changing text readable in motion: lay out its new size at its anchor,
+  animate position or crossfade rather than stretching glyphs. Inspect
+  intermediate frames for clipping, layout jumps, flashes, focus loss,
+  doubled rendering or rewrapping. If recording or physical measurement is
+  unavailable, keep the affected visual acceptance open.
 
 ## Test safely
 
