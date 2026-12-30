@@ -518,6 +518,8 @@ pub enum Event {
         id: MessageId,
     },
     Aborted(i64),
+    /// An explicit mutation failed. Reconnecting does not retry the action.
+    ActionFailed(Failure),
     Failed(Failure),
 }
 
@@ -869,6 +871,7 @@ fn valid_text(text: &str) -> bool {
 #[derive(Clone, Copy)]
 pub enum FailureScope {
     General,
+    Action,
     Forward(u64),
     Shot(u64),
     Poll(u64),
@@ -885,6 +888,7 @@ impl FailureScope {
     pub fn failed(self, error: Failure) -> Event {
         match self {
             Self::General => Event::Failed(error),
+            Self::Action => Event::ActionFailed(error),
             Self::Forward(request) => Event::Forwarded {
                 request,
                 result: Err(error),
@@ -935,6 +939,11 @@ impl Command {
         match *self {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
             Self::Contacts { request } => FailureScope::Contacts(request),
+            Self::Retry(_)
+            | Self::Abort(_)
+            | Self::Archive { .. }
+            | Self::PinDialog { .. }
+            | Self::DeleteForMe { .. } => FailureScope::Action,
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {
                 peer, id, request, ..

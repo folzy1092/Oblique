@@ -4,6 +4,45 @@ use super::{Auth, Command, Message, MessageId, Model, PeerId, Timeline};
 use oblique_telegram::Failure;
 
 impl Timeline {
+    // At most eight 50-row pages per restored pane, one request in flight.
+    // The existing paging button can resume a longer walk on demand.
+    pub(crate) fn restore_anchor(&mut self, anchor: Option<(MessageId, f32)>) {
+        self.passive = true;
+        self.anchor = anchor;
+        self.restore = anchor.is_some();
+        self.restoring_saved = self.restore;
+        self.visible_while_restoring = None;
+        if self.loading && self.seeking_anchor() {
+            self.history_followups = 7;
+        }
+    }
+
+    pub(crate) fn seeking_anchor(&self) -> bool {
+        self.passive
+            && self.restore
+            && !self.end
+            && self
+                .anchor
+                .is_some_and(|(id, _)| self.before.is_none_or(|first| id.0 < first.0))
+    }
+
+    pub(crate) fn cancel_saved_anchor(&mut self) {
+        // The target may have arrived just before this frame's input.
+        // Keep ordinary loaded anchors used for layout and manual paging.
+        if std::mem::take(&mut self.restoring_saved) {
+            self.history_followups = 0;
+            // Prepending a page changes the meaning of the old pixel offset.
+            // Rebase the input on the row visible in the previous frame.
+            self.anchor = self.visible_while_restoring;
+            self.restore = self.anchor.is_some();
+        }
+    }
+
+    pub(crate) fn activate_history(&mut self) {
+        self.cancel_saved_anchor();
+        self.passive = false;
+    }
+
     pub(super) fn begin_history(&mut self, peer: PeerId, sequence: &mut u64) -> Command {
         *sequence += 1;
         self.history_request = *sequence;
@@ -71,6 +110,7 @@ impl Model {
         if !t.finish_request(request) {
             return;
         }
+        let seeking = t.seeking_anchor();
         let refreshing = t.before.is_none() && self.live_heads.contains_key(&peer);
         t.refreshing_head = false;
         // A filtered-out head must not borrow a visible older row, or even
@@ -90,7 +130,21 @@ impl Model {
         let empty = messages.is_empty();
         t.page(peer, messages);
         let active = self.primary == Some(peer) || self.secondary == Some(peer);
-        if empty && !t.end && active && t.history_followups > 0 {
+        // A page may contain text while the saved row is still older. Stop
+        // once the raw cursor passes it, including deleted or hidden rows.
+        let continue_paging = if seeking { t.seeking_anchor() } else { empty };
+        if seeking
+            && !continue_paging
+            && let Some((id, _)) = t.anchor
+            && let Err(i) = t.rows.binary_search_by_key(&id.0, |row| row.id.0)
+        {
+            t.anchor = t
+                .rows
+                .get(i)
+                .or_else(|| t.rows.back())
+                .map(|row| (row.id, 0.));
+        }
+        if continue_paging && !t.end && active && t.history_followups > 0 {
             t.history_followups -= 1;
             self.commands
                 .push(t.begin_history(peer, &mut self.next_history_request));
