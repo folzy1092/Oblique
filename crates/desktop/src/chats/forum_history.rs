@@ -115,7 +115,7 @@ impl HistoryPanel {
             None => self.pager.fail(key),
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "lab"))]
     pub(crate) fn fixture_rows(&self) -> &[oblique_telegram::forum_history::Row] {
         self.pager.rows()
     }
