@@ -341,6 +341,11 @@ pub enum Event {
         next: Option<MessageId>,
         messages: Vec<Message>,
     },
+    /// The server skipped updates. The affected timelines are no longer
+    /// continuous. None covers the account, Some names one channel.
+    HistoryReset {
+        peer: Option<PeerId>,
+    },
     HistoryFailed {
         peer: PeerId,
         request: u64,

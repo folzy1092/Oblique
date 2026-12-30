@@ -1204,6 +1204,17 @@ impl<'a> Connected<'a> {
         }
     }
 
+    async fn reset_history(&mut self, peer: Option<PeerId>) -> Result<(), Failure> {
+        self.targets.reset_history(peer);
+        if peer.is_none() {
+            // Aggregates are scoped to private dialogs. Keep access exclusions
+            // and protected-message records until ordinary validation clears them.
+            self.reactions = Default::default();
+        }
+        // Never advance the checkpoint if the view cannot receive the reset.
+        self.account.emit(Event::HistoryReset { peer }).await
+    }
+
     async fn recover(&mut self) -> Result<(), Failure> {
         let batch = if let Some(request) = self.boxes.get_difference()
             && self
@@ -1218,6 +1229,12 @@ impl<'a> Connected<'a> {
                     chats::check_update_peers(&d.other_updates)?
                 }
                 e::updates::Difference::Slice(d) => chats::check_update_peers(&d.other_updates)?,
+                e::updates::Difference::TooLong(d) => {
+                    if d.pts <= request.pts {
+                        return Err(Failure::Protocol);
+                    }
+                    self.reset_history(None).await?;
+                }
                 _ => (),
             }
             self.boxes.apply_difference(response)
@@ -1254,11 +1271,26 @@ impl<'a> Connected<'a> {
                             let e::Dialog::Dialog(dialog) = &d.dialog else {
                                 return Err(Failure::Protocol);
                             };
-                            if dialog.pts.is_none_or(|pts| pts <= 0)
-                                || Some(chats::peer_id(&dialog.peer)?.0) != id.bot_api_dialog_id()
+                            let peer = chats::peer_id(&dialog.peer)?;
+                            if dialog.pts.is_none_or(|pts| pts <= 0 || pts < request.pts)
+                                || Some(peer.0) != id.bot_api_dialog_id()
+                                || dialog.read_inbox_max_id < 0
+                                || dialog.unread_count < 0
                             {
                                 return Err(Failure::Protocol);
                             }
+                            // A partial reply without progress would cause an
+                            // unbounded series of resets and history reloads.
+                            if !d.r#final && dialog.pts == Some(request.pts) {
+                                self.boxes.end_channel_difference(
+                                    PrematureEndReason::TemporaryServerIssues,
+                                );
+                                self.next_difference = Instant::now() + Duration::from_millis(250);
+                                return Ok(());
+                            }
+                            self.reset_history(Some(peer)).await?;
+                            self.inbox(peer, dialog.read_inbox_max_id, dialog.unread_count)
+                                .await?;
                         }
                         _ => (),
                     }

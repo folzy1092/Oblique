@@ -312,3 +312,126 @@ async fn pending_disconnect_has_priority_over_an_expired_timer() {
     }
     assert!(attempt().await);
 }
+
+#[tokio::test]
+async fn skipped_updates_reset_only_the_affected_histories() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![(
+            f::updates::GetDifference::CONSTRUCTOR_ID,
+            Ok(
+                e::updates::Difference::TooLong(t::updates::DifferenceTooLong { pts: 90_000 })
+                    .to_bytes(),
+            ),
+        )]),
+    )
+    .await;
+    c.process(Input::Update(Box::new(UpdatesLike::Updates(
+        e::Updates::TooLong,
+    ))))
+    .await
+    .unwrap();
+    c.process(Input::Deadline).await.unwrap();
+    assert_eq!(c.boxes.session_state().pts, 90_000);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::HistoryReset { peer: None })
+    ));
+    assert!(events.try_recv().is_err());
+    drop(c);
+
+    let too_long = e::updates::ChannelDifference::TooLong(t::updates::ChannelDifferenceTooLong {
+        r#final: true,
+        timeout: None,
+        dialog: t::Dialog {
+            peer: t::PeerChannel {
+                channel_id: CHANNEL,
+            }
+            .into(),
+            top_message: 9000,
+            pinned: false,
+            unread_mark: false,
+            view_forum_as_messages: false,
+            read_inbox_max_id: 1,
+            read_outbox_max_id: 0,
+            unread_count: 400,
+            unread_mentions_count: 0,
+            unread_reactions_count: 0,
+            unread_poll_votes_count: 0,
+            notify_settings: t::PeerNotifySettings::from_bytes(&[0; 4]).unwrap().into(),
+            pts: Some(9500),
+            draft: None,
+            folder_id: None,
+            ttl_period: None,
+        }
+        .into(),
+        messages: vec![],
+        chats: vec![],
+        users: vec![],
+    });
+    let mut stalled = too_long.clone();
+    let e::updates::ChannelDifference::TooLong(partial) = &mut stalled else {
+        unreachable!()
+    };
+    partial.r#final = false;
+    let e::Dialog::Dialog(row) = &mut partial.dialog else {
+        unreachable!()
+    };
+    row.pts = Some(500);
+    let mut waiting = channel_fixture(
+        &a,
+        scripted(vec![(
+            f::updates::GetChannelDifference::CONSTRUCTOR_ID,
+            Ok(stalled.to_bytes()),
+        )]),
+    )
+    .await;
+    waiting.process(Input::Deadline).await.unwrap();
+    assert!(events.try_recv().is_err());
+    assert!(waiting.boxes.get_channel_difference().is_none());
+    assert_eq!(waiting.auth, Auth::Authorized);
+    drop(waiting);
+
+    let mut c = channel_fixture(
+        &a,
+        scripted(vec![(
+            f::updates::GetChannelDifference::CONSTRUCTOR_ID,
+            Ok(too_long.to_bytes()),
+        )]),
+    )
+    .await;
+    c.process(Input::Deadline).await.unwrap();
+    let expected = PeerId(channel_id(CHANNEL).unwrap().bot_api_dialog_id().unwrap());
+    assert!(matches!(events.try_recv(),Ok(Event::HistoryReset {peer:Some(id)}) if id==expected));
+    assert!(
+        matches!(events.try_recv(),Ok(Event::Inbox {peer,through:MessageId(1),unread:400}) if peer==expected)
+    );
+    assert!(events.try_recv().is_err());
+    assert_eq!(c.auth, Auth::Authorized);
+}
+
+#[tokio::test]
+async fn invalid_difference_does_not_reset_the_view_or_rewind_the_checkpoint() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![(
+            f::updates::GetDifference::CONSTRUCTOR_ID,
+            Ok(
+                e::updates::Difference::TooLong(t::updates::DifferenceTooLong { pts: 1 })
+                    .to_bytes(),
+            ),
+        )]),
+    )
+    .await;
+    c.process(Input::Update(Box::new(UpdatesLike::Updates(
+        e::Updates::TooLong,
+    ))))
+    .await
+    .unwrap();
+    let previous = c.boxes.session_state().pts;
+    assert_eq!(c.process(Input::Deadline).await, Err(Failure::Protocol));
+    assert_eq!(c.boxes.session_state().pts, previous);
+    assert!(events.try_recv().is_err());
+}

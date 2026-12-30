@@ -12,6 +12,7 @@ pub(crate) use find::Find;
 pub(crate) mod dialog_search;
 mod draft_versions;
 mod history;
+mod history_reset;
 mod reaction_counts;
 mod retention;
 #[cfg(test)]
@@ -93,6 +94,9 @@ pub struct Timeline {
     pub at_bottom: bool,
     pub restore: bool,
     pub loading: bool,
+    // A different scroll area after a gap must not inherit egui's old offset.
+    pub(crate) history_epoch: u64,
+    refreshing_head: bool,
     history_request: u64,
     history_followups: u8,
     pub end: bool,
@@ -316,6 +320,7 @@ pub struct Model {
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
     reads: HashMap<PeerId, Reading>,
     next_history_request: u64,
+    next_history_epoch: u64,
     next_request: u64,
 }
 
@@ -363,6 +368,7 @@ impl Model {
             draft_versions: HashMap::new(),
             reads: HashMap::new(),
             next_history_request: 0,
+            next_history_epoch: 0,
             next_request: 0,
         }
     }
@@ -580,12 +586,19 @@ impl Model {
         }
         self.split_pick = false;
         let unavailable = self.group_unavailable(peer);
-        let t = self.timelines.entry(peer).or_insert_with(|| Timeline {
-            restore_cursor: self.resume.view.cursor(peer),
-            ..Default::default()
+        let t = self.timelines.entry(peer).or_insert_with(|| {
+            // After a gap even an evicted pane may have a cached scroll offset.
+            if self.next_history_epoch != 0 {
+                self.next_history_epoch += 1;
+            }
+            Timeline {
+                history_epoch: self.next_history_epoch,
+                restore_cursor: self.resume.view.cursor(peer),
+                ..Default::default()
+            }
         });
         t.passive = false;
-        if !unavailable && t.rows.is_empty() {
+        if !unavailable && (t.rows.is_empty() || t.refreshing_head) {
             self.request_history(peer);
         }
         self.timeline_order.retain(|&id| id != peer);
@@ -1159,6 +1172,7 @@ impl Model {
                     self.refilter();
                 }
             }
+            Event::HistoryReset { peer } => self.reset_history(peer),
             Event::History { peer, .. } | Event::Search { peer, .. }
                 if self.group_unavailable(peer) => {}
             Event::Message(ref message) if self.group_unavailable(message.peer) => (),
