@@ -36,6 +36,7 @@ enum Page {
     Player,
     SignOut,
     Accounts,
+    Contacts,
     About,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -714,6 +715,11 @@ impl App {
                     ref ticket,
                 } => {
                     crate::attachment::fixture::deliver(&mut self.model, document, ticket);
+                }
+                Command::Contacts { request } => {
+                    let contacts = crate::model::fixture::contacts(&self.model);
+                    self.model
+                        .ingest(scope, tg::Event::Contacts { request, contacts });
                 }
                 Command::History { peer, .. } => {
                     crate::model::fixture::populate(&mut self.model, peer, 35)
@@ -1788,6 +1794,16 @@ impl App {
                 }
             }
             Page::Accounts => self.accounts(ui, p),
+            Page::Contacts => {
+                use crate::contacts::Choice;
+                match crate::contacts::show(ui, &mut self.model, p) {
+                    Some(Choice::Open(peer)) if self.model.open_contact(peer) => {
+                        self.go(Page::Chats);
+                    }
+                    Some(Choice::Back) => self.back(),
+                    _ => (),
+                }
+            }
             Page::Login => self.login(ui, p),
             Page::Settings => self.settings(ui, p),
             Page::About => self.about(ui, p),
@@ -1950,7 +1966,12 @@ impl eframe::App for App {
         p.apply(ui);
         if matches!(
             self.page,
-            Page::Settings | Page::About | Page::Accounts | Page::Player | Page::SignOut
+            Page::Settings
+                | Page::About
+                | Page::Accounts
+                | Page::Contacts
+                | Page::Player
+                | Page::SignOut
         ) && self.model.change.is_none()
             && self.job.is_none()
             && !self.wizard.busy()
@@ -2040,6 +2061,7 @@ impl eframe::App for App {
             match action {
                 Some(chats::Route::Player) => self.go(Page::Player),
                 Some(chats::Route::Accounts) => self.go(Page::Accounts),
+                Some(chats::Route::Contacts) => self.go(Page::Contacts),
                 Some(chats::Route::Settings) => self.go(Page::Settings),
                 Some(chats::Route::Save) => self.dirty(&ctx),
                 None => (),
@@ -2058,6 +2080,8 @@ impl eframe::App for App {
                         Page::Unlock if self.setup.is_some() => 575.,
                         Page::Unlock | Page::Login => 385.,
                         Page::About => 370.,
+                        // The list takes the whole height by itself.
+                        Page::Contacts => ui.available_height(),
                         _ => 740.,
                     };
                     let offset = ((ui.available_height() - target) * 0.44).max(12.);
@@ -2123,6 +2147,7 @@ mod tests {
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
 
     mod account_keys;
+    mod contacts;
     mod login;
     mod migration_layout;
     mod network;

@@ -158,6 +158,16 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 Если есть новые сообщения, вместо точки отображается их количество.
 В автономном стенде пример с точкой есть у диалога «Кирилл».
 
+## Контакты
+
+Кнопка с адресной книгой на боковой панели открывает контакты текущего
+аккаунта Telegram. Список загружается при первом открытии, есть поиск по
+имени. Нажмите на контакт, чтобы перейти в его чат. Если чат ещё не загружен
+в список диалогов, под именем будет пометка, и открыть его пока нельзя.
+
+Oblique не читает адресную книгу компьютера и не сохраняет контакты на диск.
+Время последнего посещения, добавление и удаление контактов пока недоступны.
+
 ## Быстрое переключение аккаунтов
 
 В «Настройках» можно включить клавиши **Cmd+1…9** на macOS или
@@ -363,6 +373,11 @@ The lab disables networking and uses a disposable directory. Use
 and rollback. Use `--lab` for the chat fixture and F1–F4 to change styles.
 Distribution builds reject lab flags. Standard builds run with
 `cargo run --locked -p oblique`.
+
+The address book button in the side rail lists this account's Telegram
+contacts, with a search by name. A contact opens its chat once that chat is in
+the loaded list. Oblique never reads the computer's address book and keeps the
+contacts in memory only. Last seen times, adding and removing are not available.
 
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded
