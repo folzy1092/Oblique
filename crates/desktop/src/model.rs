@@ -19,6 +19,8 @@ mod round2;
 #[cfg(test)]
 mod round2_read;
 #[cfg(test)]
+mod round2_reconnect;
+#[cfg(test)]
 mod scaling;
 #[cfg(test)]
 mod type_ahead;

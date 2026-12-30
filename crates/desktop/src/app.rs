@@ -2095,6 +2095,7 @@ mod tests {
     mod login;
     mod migration_layout;
     mod network;
+    mod round2_pages;
 
     struct Lab {
         ctx: egui::Context,
