@@ -8,9 +8,11 @@ mod actions;
 mod auth;
 mod calls;
 mod chats;
+pub mod dialog_mute;
 mod documents;
 mod forward;
 mod groups;
+mod mute;
 pub use calls::IncomingCall;
 pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
@@ -310,6 +312,11 @@ pub enum Event {
         archived: bool,
         error: Failure,
     },
+    /// Presentation only. Never changes notification delivery or send options.
+    DialogMute {
+        peer: PeerId,
+        mute: dialog_mute::DialogMute,
+    },
     DialogPinned {
         peer: PeerId,
         pinned: bool,
@@ -450,6 +457,7 @@ pub struct Dialog {
     pub read_inbox_max_id: MessageId,
     pub unread: u32,
     pub pinned: bool,
+    pub mute: dialog_mute::DialogMute,
     pub archived: bool,
 }
 

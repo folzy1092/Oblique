@@ -313,7 +313,7 @@ pub(crate) async fn dialogs(
         };
         latest.insert(key, (date, preview));
     }
-    let mut result = Vec::with_capacity(dialogs.len());
+    let mut result: Vec<Dialog> = Vec::with_capacity(dialogs.len());
     let mut anchors = Vec::new();
     for dialog in dialogs {
         let e::Dialog::Dialog(dialog) = dialog else {
@@ -334,7 +334,15 @@ pub(crate) async fn dialogs(
         if !last && !dialog.pinned && dialog.top_message > 0 && date > 0 {
             anchors.push((peer, dialog.top_message, date));
         }
+        let mute = crate::mute::project(&dialog.notify_settings);
         let Some(Identity { title, group }) = titles.remove(&peer) else {
+            // Keep the first row and pagination anchors, but two conflicting
+            // overrides in this folder's page cannot establish a mute hint.
+            if let Some(row) = result.iter_mut().find(|row| row.peer == peer)
+                && row.mute != mute
+            {
+                row.mute = crate::dialog_mute::DialogMute::Unknown;
+            }
             continue;
         };
         if let (e::Peer::Channel(c), Some(pts)) = (&dialog.peer, dialog.pts)
@@ -355,6 +363,7 @@ pub(crate) async fn dialogs(
             read_inbox_max_id: MessageId(dialog.read_inbox_max_id),
             unread: u32::try_from(dialog.unread_count).map_err(|_| Failure::Protocol)?,
             pinned: dialog.pinned,
+            mute,
             archived,
         });
     }

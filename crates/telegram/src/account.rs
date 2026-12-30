@@ -45,6 +45,7 @@ struct Connected<'a> {
     boxes: MessageBoxes,
     cursors: [Cursor; 2],
     groups: crate::groups::Loaded,
+    mutes: crate::mute::Loaded,
     typing: crate::typing::Ingress,
     reactions: crate::reaction_counts::Watches,
     restrictions: chats::PrivateRestrictions,
@@ -356,6 +357,7 @@ impl<'a> Connected<'a> {
             boxes: MessageBoxes::new(),
             cursors: Default::default(),
             groups: Default::default(),
+            mutes: Default::default(),
             typing: Default::default(),
             reactions: Default::default(),
             restrictions: Default::default(),
@@ -403,6 +405,7 @@ impl<'a> Connected<'a> {
             self.targets = Targets::default();
             self.cursors = Default::default();
             self.groups = Default::default();
+            self.mutes = Default::default();
             self.typing = Default::default();
             self.reactions = Default::default();
             self.restrictions = Default::default();
@@ -494,12 +497,13 @@ impl<'a> Connected<'a> {
             }
             Input::Update(update) if self.auth == Auth::Authorized => {
                 // Stamp live activity before sorting, caching or waiting for the UI.
-                let observed = self
-                    .typing
-                    .observed(&update, Instant::now(), SystemTime::now());
+                let now = Instant::now();
+                let wall = SystemTime::now();
+                let observed = self.typing.observed(&update, now, wall);
+                let stamp = crate::mute::Stamp::live(&update, wall);
                 chats::check_socket_update(&update, &mut self.restrictions)?;
                 if let Ok(batch) = self.boxes.process_updates(*update) {
-                    self.batch(batch, observed).await?;
+                    self.batch(batch, observed, stamp).await?;
                 }
                 Ok(())
             }
@@ -555,14 +559,18 @@ impl<'a> Connected<'a> {
             Command::Dialogs { archived } => {
                 let index = usize::from(archived);
                 let cursor = self.cursors[index];
-                let (dialogs, next) =
+                let (mut dialogs, next) =
                     chats::dialogs(&self.wire, archived, cursor, &mut self.boxes).await?;
+                let received = SystemTime::now();
                 if cursor != Cursor::End {
                     self.dirty = true;
                     self.flush().await?;
                 }
                 self.cursors[index] = next;
+                self.mutes.watch(&mut dialogs, received);
                 if let Some(event) = self.groups.watch(&dialogs) {
+                    self.mutes
+                        .groups(&event, crate::mute::Stamp::uncertain(SystemTime::now()));
                     self.account.emit(event).await?;
                 }
                 Event::Dialogs {
@@ -801,6 +809,8 @@ impl<'a> Connected<'a> {
         // Hide stale previews, search hits, editors and export selections
         // before any rows from this response become actionable in the UI.
         if let Some(event) = self.groups.restrict_page(peer, &page.chats) {
+            self.mutes
+                .groups(&event, crate::mute::Stamp::uncertain(SystemTime::now()));
             self.account.emit(event).await?;
         }
         self.deleted(Some(peer), std::mem::take(&mut page.revoked))
@@ -833,6 +843,7 @@ impl<'a> Connected<'a> {
         &mut self,
         mut batch: UpdateAndPeers,
         observed: Option<(i32, Instant)>,
+        stamp: crate::mute::Stamp,
     ) -> Result<(), Failure> {
         let (updates, users, chats) = &batch;
         if updates.len() > 10_000 || users.len() > 10_000 {
@@ -845,6 +856,10 @@ impl<'a> Connected<'a> {
             self.account.emit(event).await?;
         }
         if let Some(event) = self.groups.changes(&batch, owner) {
+            self.mutes.groups(&event, stamp);
+            self.account.emit(event).await?;
+        }
+        for event in self.mutes.changes(&batch, stamp) {
             self.account.emit(event).await?;
         }
         // A live packet can contain conflicting projections of the same
@@ -1115,7 +1130,12 @@ impl<'a> Connected<'a> {
         };
         self.next_difference = Instant::now() + Duration::from_millis(250);
         // Recovery can replay old updates. Never restart typing from a difference.
-        self.batch(batch, None).await
+        self.batch(
+            batch,
+            None,
+            crate::mute::Stamp::uncertain(SystemTime::now()),
+        )
+        .await
     }
 }
 
