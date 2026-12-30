@@ -1490,6 +1490,13 @@ impl Model {
                 date,
                 byline,
             } => {
+                // The verified acknowledgement can be the latest dialog head
+                // even when its timeline is absent. Coalesce this date into
+                // ordering before the next frame, without creating any row.
+                if let Some(&index) = self.indices.get(&peer) {
+                    self.dialog_order
+                        .confirm_ack_date(&self.dialogs[index], id, date);
+                }
                 // Complete only the row that `Sent` created. A projection that
                 // came first has its own date and may include an edit.
                 if let Some(t) = self.timelines.get_mut(&peer)

@@ -31,19 +31,10 @@ impl Order {
             return;
         }
         if row.id == dialog.top_message {
-            // A confirmed send initially lacks the server timestamp. Only
-            // the first matching outgoing projection may supply it.
-            if row.outgoing
-                && row.date > 0
-                && row.text_kind != TextKind::Acknowledged
-                && let Some(head) = self.heads.get_mut(&row.peer)
-                && head.id == row.id
-                && head.acknowledged
-            {
-                self.sequence += 1;
-                head.revision = self.sequence;
-                head.date = row.date;
-                head.acknowledged = false;
+            // A confirmed send initially lacks the server timestamp. Its
+            // first matching authoritative SentAt or projection supplies it.
+            if row.outgoing && row.text_kind != TextKind::Acknowledged {
+                self.confirm_ack_date(dialog, row.id, row.date);
             }
             return;
         }
@@ -62,6 +53,28 @@ impl Order {
                 acknowledged: row.outgoing && row.text_kind == TextKind::Acknowledged,
             },
         );
+    }
+
+    /// The acknowledged top can exist without a loaded timeline. Do not
+    /// order stale, pinned or revoked heads, or accept a second timestamp.
+    pub(super) fn confirm_ack_date(&mut self, dialog: &Dialog, id: MessageId, date: i32) {
+        if date <= 0
+            || id.0 <= 0
+            || dialog.top_message != id
+            || dialog.pinned
+            || matches!(dialog.group.as_deref(), Some(GroupInfo::Unavailable))
+        {
+            return;
+        }
+        if let Some(head) = self.heads.get_mut(&dialog.peer)
+            && head.id == id
+            && head.acknowledged
+        {
+            self.sequence += 1;
+            head.revision = self.sequence;
+            head.date = date;
+            head.acknowledged = false;
+        }
     }
 
     pub(super) fn reset(&mut self, peer: Option<PeerId>) {

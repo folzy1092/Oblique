@@ -175,6 +175,69 @@ fn only_a_matching_unscheduled_ack_with_a_new_top_moves_the_peer() {
 }
 
 #[test]
+fn sent_at_orders_matching_ack_once_without_requiring_a_timeline() {
+    for loaded in [false, true] {
+        for separate in [false, true] {
+            let mut m = model();
+            let peer = PeerId(7);
+            let id = MessageId(7);
+            if loaded {
+                crate::chat_keys::open_passive(&mut m, peer);
+                fixture::populate(&mut m, peer, 3);
+                crate::chat_keys::open_passive(&mut m, PeerId(1));
+                m.commands.clear();
+            }
+            assert_eq!(m.timelines.contains_key(&peer), loaded);
+            let sent_at = |peer, id, date| Event::SentAt {
+                peer,
+                id,
+                date,
+                byline: Default::default(),
+            };
+            m.ingest(m.scope, Event::Message(row(4, 8, 300)));
+            m.ingest(
+                m.scope,
+                Event::Pending {
+                    peer,
+                    random_id: 17,
+                    request: None,
+                    text: "ответ".into(),
+                    options: Default::default(),
+                },
+            );
+            m.ingest(
+                m.scope,
+                Event::Sent {
+                    peer,
+                    random_id: 17,
+                    id,
+                },
+            );
+            if separate {
+                m.apply_dialog_order();
+                order(&m, &[1, 7, 4, 2, 3, 5, 6]);
+            }
+            // Neither another peer/id nor a nonpositive date resolves the ack.
+            m.ingest(m.scope, sent_at(PeerId(6), id, 900));
+            m.ingest(m.scope, sent_at(peer, MessageId(8), 900));
+            m.ingest(m.scope, sent_at(peer, id, 0));
+            m.ingest(m.scope, sent_at(peer, id, 100));
+            m.apply_dialog_order();
+            order(&m, &[1, 4, 7, 2, 3, 5, 6]);
+            // Later conflicting receipts and projections never redate this ack.
+            m.ingest(m.scope, sent_at(peer, id, 500));
+            let mut delivered = row(peer.0, id.0, 700);
+            delivered.outgoing = true;
+            m.ingest(m.scope, Event::Message(delivered));
+            m.apply_dialog_order();
+            order(&m, &[1, 4, 7, 2, 3, 5, 6]);
+            assert_eq!(m.timelines.contains_key(&peer), loaded);
+            assert!(m.commands.is_empty());
+        }
+    }
+}
+
+#[test]
 fn archive_activity_stays_in_its_folder_and_offline_discards_unapplied_moves() {
     let mut m = model();
     for peer in [2, 4, 6] {
