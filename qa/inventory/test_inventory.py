@@ -55,6 +55,18 @@ class InventoryTests(unittest.TestCase):
             if r["id"].startswith("RPC."):
                 self.assertEqual(r["source_visibility"], "lexical native reference")
 
+    def test_rpc_evidence_for_named_consumers(self):
+        # Only compare explicitly mapped consumers with existing legacy references.
+        # A generated binding alone does not establish implementation or acceptance.
+        rows = {r["id"]: r for r in read("PARITY_MATRIX.tsv")}
+        for rpc in read("crates/telegram/TL.tsv"):
+            key = "RPC.api." + rpc["symbol"]
+            if rpc["kind"] != "rpc" or rpc["consumer"] == "binding only" or key not in rows:
+                continue
+            with self.subTest(rpc=key):
+                self.assertIn("crates/telegram/src/" + rpc["consumer"] + " — ", rows[key]["stand"])
+                self.assertIn(rows[key]["status"], (IN_PROGRESS, BLOCKED))
+
     def test_reject_drift(self):
         with self.assertRaises(ValueError):
             parse_default('u"arbitrary unreviewed string"_q')

@@ -44,7 +44,8 @@ def progress(features, project):
            "RPC.api.auth.importLoginToken RPC.api.auth.exportLoginToken RPC.api.users.getUsers "
            "RPC.api.updates.getState", "crates/telegram/src/auth.rs", "offline inspection only")
     record("RPC.api.messages.getDialogs RPC.api.messages.getHistory RPC.api.messages.search "
-           "RPC.api.messages.readHistory RPC.api.channels.readHistory RPC.api.messages.sendMessage",
+           "RPC.api.messages.readHistory RPC.api.channels.readHistory RPC.api.messages.sendMessage "
+           "RPC.api.messages.setTyping",
            "crates/telegram/src/chats.rs", "transport code, no live acceptance")
     record("RPC.api.channels.getMessages RPC.api.messages.getMessages RPC.api.messages.editMessage "
            "RPC.api.messages.deleteMessages RPC.api.messages.toggleDialogPin RPC.api.folders.editPeerFolders",
@@ -54,6 +55,10 @@ def progress(features, project):
            "crates/desktop/src/navigation.rs", "ordered compatible shortcuts, app defaults and native undo")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",
            "bounded explicit UTF-8 document download, no CDN or resume")
+    record("RPC.api.users.getFullUser", "crates/telegram/src/documents.rs",
+           "privacy recheck for text downloads only, synthetic replies")
+    record("RPC.api.updates.getDifference RPC.api.updates.getChannelDifference",
+           "crates/telegram/src/account.rs", "gap recovery requests, live synchronization unverified")
     record("RPC.api.auth.logOut", "crates/telegram/src/account.rs", "explicit logout, live verification pending")
     record("RPC.api.account.getPassword RPC.api.auth.checkPassword", "crates/telegram/src/wire.rs",
            "delegated sign-in flow, no live account verification")
