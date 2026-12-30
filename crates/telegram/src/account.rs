@@ -29,8 +29,16 @@ pub(crate) struct Account {
     credentials: Credentials,
     network: Network,
     events: mpsc::Sender<Event>,
+    // Restoring a socket for the same session preserves its unresolved gap.
+    common_retry: std::cell::Cell<Option<CommonRetry>>,
     pub(crate) login: LoginControl,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+#[derive(Clone, Copy)]
+struct CommonRetry {
+    failures: u32,
+    at: Instant,
 }
 
 // Reset events and commands cross two independent FIFOs. A read may
@@ -112,6 +120,7 @@ impl Account {
             credentials,
             network,
             events,
+            common_retry: Default::default(),
             login: LoginControl::new(),
             wake: None,
         }
@@ -434,6 +443,13 @@ impl<'a> Connected<'a> {
         }
     }
 
+    fn common_ready_at(&self) -> Option<Instant> {
+        self.wire
+            .limits
+            .ready_at(f::updates::GetDifference::CONSTRUCTOR_ID)
+            .max(self.account.common_retry.get().map(|retry| retry.at))
+    }
+
     fn difference_deadline(&mut self) -> Instant {
         // Grammers 0.12 can return its ordinary idle deadline even when
         // restore or a socket gap has already made a request available.
@@ -443,7 +459,7 @@ impl<'a> Connected<'a> {
         let common = self
             .boxes
             .get_difference()
-            .map(|_| due(f::updates::GetDifference::CONSTRUCTOR_ID));
+            .map(|_| self.common_ready_at().unwrap_or(now).max(now));
         let channel = self
             .boxes
             .get_channel_difference()
@@ -538,6 +554,11 @@ impl<'a> Connected<'a> {
         self.wire
             .session
             .publish(self.account.vault.as_ref(), owner)?;
+        if self.verifying_login {
+            // A new login starts from its own getState cursor. Only the local
+            // retry belongs to the old gap. Server waits still apply.
+            self.account.common_retry.set(None);
+        }
         self.verifying_login = false;
         self.boxes = MessageBoxes::load(state);
         self.transition(Auth::Authorized).await?;
@@ -1284,13 +1305,23 @@ impl<'a> Connected<'a> {
 
     async fn recover(&mut self) -> Result<(), Failure> {
         let batch = if let Some(request) = self.boxes.get_difference()
-            && self
-                .wire
-                .limits
-                .check(f::updates::GetDifference::CONSTRUCTOR_ID, None)
-                .is_ok()
+            && self.common_ready_at().is_none_or(|at| Instant::now() >= at)
         {
-            let response = self.wire.invoke(&request).await?;
+            let response = match self.wire.invoke(&request).await {
+                // A refusal of this read does not invalidate the socket or
+                // advance pts. Wait in next() so commands, channel recovery
+                // and disconnect remain available during the delay.
+                Err(RpcFailure::Other(Failure::Server | Failure::Denied)) => {
+                    let retry = &self.account.common_retry;
+                    let failures = retry.get().map_or(0, |r| r.failures);
+                    retry.set(Some(CommonRetry {
+                        failures: failures.saturating_add(1),
+                        at: Instant::now() + reconnect_delay(failures),
+                    }));
+                    return Ok(());
+                }
+                other => other?,
+            };
             match &response {
                 e::updates::Difference::Difference(d) => {
                     chats::check_update_peers(&d.other_updates)?
@@ -1304,7 +1335,9 @@ impl<'a> Connected<'a> {
                 }
                 _ => (),
             }
-            self.boxes.apply_difference(response)
+            let batch = self.boxes.apply_difference(response);
+            self.account.common_retry.set(None);
+            batch
         } else if let Some(mut request) = self.boxes.get_channel_difference() {
             let e::InputChannel::Channel(channel) = &request.channel else {
                 return Err(Failure::Protocol);
