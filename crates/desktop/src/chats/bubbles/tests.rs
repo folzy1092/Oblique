@@ -349,3 +349,49 @@ fn clearing_an_unread_heading_keeps_the_first_visible_message() {
     assert_eq!(t.anchor, Some((MessageId(25), 39.)));
     assert!(!t.restore && t.passive && m.commands.is_empty());
 }
+
+#[test]
+fn promoting_wide_split_history_preserves_its_independent_anchor() {
+    let mut m = grouped_history();
+    let other = PeerId(2);
+    m.split_pick = true;
+    m.open(other);
+    fixture::populate(&mut m, other, 100);
+    m.commands.clear();
+    let anchor = Some((MessageId(40), 3.));
+    let t = m.timelines.get_mut(&other).unwrap();
+    t.passive = true;
+    t.anchor = anchor;
+    t.restore = true;
+    let ctx = Context::default();
+    let mut settings = Settings {
+        profile: false,
+        ..Default::default()
+    };
+    let mut draw = |m: &mut Model| {
+        for _ in 0..4 {
+            let frame = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1920., 800.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let p = settings.theme.palette(false);
+                    p.apply(ui);
+                    chats::render(ui, m, &mut settings, p, &mut Default::default());
+                },
+            );
+            frame.drop_without_applying_deltas();
+        }
+        let t = &m.timelines[&other];
+        assert_eq!(t.anchor, anchor);
+        assert!(t.passive && !t.restore && m.commands.is_empty());
+    };
+    draw(&mut m);
+    assert!(m.timelines[&PEER].at_bottom);
+    // Same transition as the primary pane's Back button. Both before and
+    // after the move, this history is wider than the maximum bubble width.
+    m.primary = m.secondary.take();
+    draw(&mut m);
+}

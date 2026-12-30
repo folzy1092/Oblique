@@ -975,10 +975,13 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             let header = markers.show(ui, base + vec2(0., top), upper.title);
             let inset = header.ceil() + if upper.joined { 0. } else { heights::TOP };
             let height = inset + size.y + heights::BOTTOM;
-            if t.heights.measure(index, height) {
+            let changed = t.heights.measure(index, height);
+            if changed {
                 ui.ctx().request_repaint();
             }
-            if index == start && !t.restore {
+            // Retry only on a real measurement change. At large coordinates
+            // a rounded difference of row tops can differ by a whole point.
+            if changed && index == start && !t.restore {
                 // A cold restore can reveal a much taller row. Removing an
                 // unread heading can also shrink a live anchor below its offset.
                 let offset = viewport.min.y - top;
@@ -993,7 +996,6 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 if let Some(offset) = desired {
                     t.anchor = Some((message.id, offset));
                     t.restore = true;
-                    ui.ctx().request_repaint();
                 }
             }
             let x = if message.outgoing {
@@ -1007,7 +1009,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if !bubble.intersect(visible).is_positive() {
                 continue;
             }
-            if !message.outgoing {
+            // A correcting pass can briefly expose a later message. Only
+            // acknowledge rows once the requested position has settled.
+            if !message.outgoing && !t.restore {
                 last = Some(message.id);
             }
             let response = ui.interact(
@@ -1373,13 +1377,18 @@ fn pane(
                 p.dark,
                 p.motion,
             );
-            history(
-                ui,
-                m,
-                peer,
-                p.over_wallpaper(wallpaper.is_active()),
-                s.theme,
-            );
+            // Keep one scroll state per conversation when a split pane
+            // moves into the primary panel at the same bubble width.
+            let id = egui::Id::unique(("history-pane", m.scope, peer));
+            ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| {
+                history(
+                    ui,
+                    m,
+                    peer,
+                    p.over_wallpaper(wallpaper.is_active()),
+                    s.theme,
+                );
+            });
         });
     route
 }
