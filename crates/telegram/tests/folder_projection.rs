@@ -57,6 +57,7 @@ fn facts(id: i64, kind: Kind) -> DialogFacts {
         archived: Some(false),
         muted: Some(false),
         read: Some(false),
+        has_unread_mention: Some(false),
     }
 }
 fn project(filters: Vec<e::DialogFilter>) -> FolderSet {
@@ -365,4 +366,72 @@ fn refresh_preserves_selected_folder_only_if_still_authoritative() {
     assert!(book.complete(removed, Ok(project(Vec::new()))));
     assert_eq!(book.selected(scope), Some(TabId::All));
     assert!(!book.choose(scope, TabId::Folder(2)));
+}
+
+#[test]
+fn mention_exceptions_and_community_are_not_replaced_by_simple_type_flags() {
+    let mut raw = filter(2);
+    raw.exclude_archived = false;
+    raw.include_peers = vec![peer(9)];
+    let set = project(vec![e::DialogFilter::Filter(raw)]);
+    let row = folder(&set, 2);
+    let known = facts(8, Kind::Contact);
+    let mention = DialogFacts {
+        muted: Some(true),
+        read: Some(true),
+        has_unread_mention: Some(true),
+        ..known
+    };
+    assert_eq!(row.membership(mention), Membership::Included);
+    assert_eq!(
+        row.membership(DialogFacts {
+            archived: Some(true),
+            ..mention
+        }),
+        Membership::Excluded
+    );
+    assert_eq!(
+        row.membership(DialogFacts {
+            archived: None,
+            ..mention
+        }),
+        Membership::Unknown
+    );
+    assert_eq!(
+        row.membership(DialogFacts {
+            has_unread_mention: None,
+            ..mention
+        }),
+        Membership::Unknown
+    );
+    assert_eq!(
+        row.membership(DialogFacts {
+            muted: Some(false),
+            ..mention
+        }),
+        Membership::Included
+    );
+    assert_eq!(
+        row.membership(DialogFacts {
+            muted: None,
+            ..mention
+        }),
+        Membership::Included
+    );
+    assert_eq!(
+        row.membership(DialogFacts {
+            muted: Some(false),
+            has_unread_mention: None,
+            ..mention
+        }),
+        Membership::Unknown
+    );
+    assert_eq!(
+        row.membership(facts(8, Kind::Community)),
+        Membership::Excluded
+    );
+    assert_eq!(
+        row.membership(facts(9, Kind::Community)),
+        Membership::Included
+    );
 }
