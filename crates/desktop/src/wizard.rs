@@ -226,6 +226,7 @@ struct UndoReview {
     plan: mig::UndoPlan,
     target: Option<[u8; 32]>,
     first_appearance: (Theme, bool),
+    first_layout: [bool; 2],
 }
 impl UndoReview {
     fn read(destination: &std::path::Path, current: &Profile) -> Result<Box<Self>, mig::Error> {
@@ -239,6 +240,7 @@ impl UndoReview {
             plan,
             target,
             first_appearance: (settings.theme, settings.paste_guard),
+            first_layout: [settings.compact, settings.profile],
         }))
     }
     fn effects(&self, active: &Settings, unlocked: bool, mismatch: bool) -> Option<(Theme, bool)> {
@@ -754,6 +756,7 @@ impl Wizard {
         active: &Settings,
         p: Palette,
         effects: Option<(Theme, bool)>,
+        layout: Option<[bool; 2]>,
     ) {
         if let Some((theme, warnings)) = effects {
             ui.label(format!(
@@ -761,6 +764,20 @@ impl Wizard {
                 theme.mode.name(),
                 state(warnings)
             ));
+            if let Some([compact, profile]) = layout {
+                if compact != active.compact {
+                    ui.label(format!(
+                        "Компактный список после отката — {}",
+                        state(compact)
+                    ));
+                }
+                if profile != active.profile {
+                    ui.label(format!(
+                        "Сведения о чате справа после отката — {}",
+                        state(profile)
+                    ));
+                }
+            }
             gesture_changes(ui, active.theme, theme);
             if active.paste_guard && !warnings {
                 ui.colored_label(
@@ -927,7 +944,7 @@ impl Wizard {
             );
             if recovering {
                 ui.label("Можно восстановить оформление, действия в чате и проверку перед отправкой по резервной копии в этом профиле.");
-                Self::undo_effects(ui, active, p, active.undo_effects());
+                Self::undo_effects(ui, active, p, active.undo_effects(), active.undo_layout());
                 if p.action(ui, "Завершить прерванный откат", true).clicked()
                 {
                     self.status = None;
@@ -1103,7 +1120,12 @@ impl Wizard {
                         if unlocked {
                             ui.label("Обои, тема, быстрые чаты, действия в чате и предупреждения вернутся к сохранённому состоянию.");
                         }
-                        Self::undo_effects(ui, active, p, effects);
+                        let layout = if unlocked {
+                            active.undo_layout()
+                        } else {
+                            Some(review.first_layout)
+                        };
+                        Self::undo_effects(ui, active, p, effects, layout);
                     }
                 }
                 if p.action(ui, "Подтвердить откат", true).clicked() {

@@ -188,6 +188,28 @@ fn identical_v3_file_keeps_manual_edits_but_allows_retry_after_a_missed_vault_wr
     assert!(!w.active.appearance_differs(&source));
     assert!(!w.wizard.mismatch(&w.active));
     assert_eq!(w.active.import_undo.len(), 1);
+    // At minimum width the review must disclose actual layout losses
+    // before confirmation. Dismissing it leaves both choices intact.
+    w.click("Откатить перенос");
+    assert!(w.wait().is_none());
+    let mut preview = w.text();
+    for _ in 0..5 {
+        if preview.contains("Подтвердить откат") {
+            break;
+        }
+        w.scroll_down();
+        preview.push_str(&w.text());
+    }
+    assert!(
+        preview.contains("Компактный список после отката — выкл."),
+        "{preview}"
+    );
+    assert!(
+        preview.contains("Сведения о чате справа после отката — вкл."),
+        "{preview}"
+    );
+    w.click("Оставить как есть");
+    assert!(w.active.compact && !w.active.profile);
     assert!(
         mig::rollback_if(&dest, &current, &AtomicBool::new(false))
             .unwrap()

@@ -90,6 +90,10 @@ impl Settings {
         self.import_undo.last().map(|step| step.after)
     }
 
+    pub fn undo_layout(&self) -> Option<[bool; 2]> {
+        self.import_undo.last().and_then(|step| step.layout)
+    }
+
     pub fn undo_effects(&self) -> Option<(Theme, bool)> {
         self.import_undo
             .last()
