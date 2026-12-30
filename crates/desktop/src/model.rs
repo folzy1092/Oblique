@@ -229,7 +229,14 @@ impl Timeline {
                 // aggregates can arrive separately or be omitted altogether.
                 self.reactions.remove(&m.id);
                 self.text_bytes -= self.rows[index].text.capacity();
-                self.rows[index] = m;
+                let old = std::mem::replace(&mut self.rows[index], m);
+                let row = &mut self.rows[index].byline;
+                // An update can omit the users that the page described.
+                if row.group == old.byline.group
+                    && row.author.as_ref().is_some_and(|a| a.name.is_empty())
+                {
+                    row.author = old.byline.author;
+                }
             }
             Err(index) => {
                 let anchor = self.anchor_index();
@@ -1540,6 +1547,7 @@ impl Model {
                         date: 0,
                         text_kind: oblique_telegram::TextKind::Acknowledged,
                         edited: false,
+                        byline: Default::default(),
                     };
                     // A live projection at the same ID may already include an edit.
                     if self.dialog(peer).is_some_and(|d| d.top_message.0 < id.0) {
@@ -1551,6 +1559,24 @@ impl Model {
                     {
                         t.live(message);
                     }
+                }
+            }
+            Event::SentAt {
+                peer,
+                id,
+                date,
+                byline,
+            } => {
+                // Complete only the row that `Sent` created. A projection that
+                // came first has its own date and may include an edit.
+                if let Some(t) = self.timelines.get_mut(&peer)
+                    && let Ok(index) = t.rows.binary_search_by_key(&id.0, |m| m.id.0)
+                    && let row = &mut t.rows[index]
+                    && row.text_kind == oblique_telegram::TextKind::Acknowledged
+                    && row.date == 0
+                {
+                    row.date = date;
+                    row.byline = byline;
                 }
             }
             Event::Aborted(id) => self.pending.retain(|p| p.id != id),
@@ -1753,6 +1779,10 @@ pub mod fixture {
                 outgoing: i % 5 == 1 || i % 5 == 2,
                 text_kind: oblique_telegram::TextKind::Plain,
                 edited: i % 17 == 5,
+                byline: oblique_telegram::Byline {
+                    group: 1 + u64::from(i % 5 == 1 || i % 5 == 2),
+                    ..Default::default()
+                },
             })
             .collect();
         history(model, peer, None, messages);

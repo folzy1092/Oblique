@@ -6,6 +6,7 @@
 mod account;
 mod actions;
 mod auth;
+mod authors;
 mod calls;
 mod chats;
 pub mod contact_projection;
@@ -34,6 +35,7 @@ mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 mod session;
 mod shot;
+mod transfer_plan;
 mod typing;
 mod unread_mark;
 mod vault;
@@ -532,6 +534,14 @@ pub enum Event {
         random_id: i64,
         id: MessageId,
     },
+    /// The server's date for a message that `Sent` announced. It arrives only
+    /// if the reply contained it. Never overwrite a complete row with this.
+    SentAt {
+        peer: PeerId,
+        id: MessageId,
+        date: i32,
+        byline: Byline,
+    },
     Aborted(i64),
     Failed(Failure),
 }
@@ -599,6 +609,37 @@ pub struct Message {
     pub date: i32,
     pub edited: bool,
     pub document: Option<Document>,
+    pub byline: Byline,
+}
+
+/// The name to show above a group of rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Author {
+    /// Empty if the server did not describe this author.
+    pub name: Arc<str>,
+    /// One of the seven standard name colors.
+    pub color: u8,
+}
+
+/// What ends a bubble. Only text leaves room for its tail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowEnd {
+    #[default]
+    Text,
+    /// A picture or a video below its caption.
+    Media,
+    /// Inline buttons of a bot, which also end a group.
+    Buttons,
+}
+
+/// Who a row belongs to. For drawing only, never an address for a request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Byline {
+    /// Neighbours with the same key form one group. Zero never joins.
+    pub group: u64,
+    /// Absent where MawGram shows no name, such as in a direct chat.
+    pub author: Option<Author>,
+    pub end: RowEnd,
 }
 
 /// Closed set of errors. Raw RPC messages, OS errors and exception contents

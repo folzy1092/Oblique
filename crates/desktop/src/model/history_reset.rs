@@ -15,7 +15,15 @@ impl Timeline {
                 && self.rows[i].document.is_none()
                 && row.document.is_none()
             {
-                *row = self.rows[i].clone();
+                let mut live = self.rows[i].clone();
+                // The edit may have come without its author's name.
+                if live.byline.group == row.byline.group
+                    && let Some(author) = &live.byline.author
+                    && author.name.is_empty()
+                {
+                    live.byline.author = row.byline.author.take();
+                }
+                *row = live;
             }
         }
     }
