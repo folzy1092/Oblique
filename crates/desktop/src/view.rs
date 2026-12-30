@@ -594,11 +594,13 @@ mod tests {
     }
 
     fn deliver(m: &mut Model, rows: &[oblique_telegram::Message], from: usize) {
-        let [Command::History {
-            peer: PeerId(1),
-            request,
-            before,
-        }] = m.commands.as_slice()
+        let [
+            Command::History {
+                peer: PeerId(1),
+                request,
+                before,
+            },
+        ] = m.commands.as_slice()
         else {
             panic!("expected exactly one history request");
         };
