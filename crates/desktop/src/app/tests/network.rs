@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+
+const DIRECT: &str = "Напрямую";
+const PROXY: &str = "Через SOCKS5";
+const ADDRESS: &str = "192.0.2.27:1080";
+const CONNECT: &str = "Подключиться к Telegram";
+const EMPTY: &str = "Место свободно. Вход не выполнен.";
+
+fn text(lab: &mut Lab) -> String {
+    lab.draw(vec![])
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn check_route(lab: &mut Lab, route: &str) {
+    let labels = text(lab);
+    assert!(
+        labels.contains("Сеть") && labels.contains(route),
+        "{labels}"
+    );
+    assert!(!labels.contains(if route == DIRECT { PROXY } else { DIRECT }));
+}
+
+#[test]
+fn idle_and_restore_rejected_workers_keep_their_route_until_slot_switch() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = crate::lab_dir(&temp).unwrap();
+    for (name, route, socks5) in [
+        ("direct", DIRECT, None),
+        ("proxy", PROXY, Some(ADDRESS.parse().unwrap())),
+    ] {
+        let mut lab = slot_lab(&base.join(name), true);
+        lab.viewport.y = 2400.;
+        lab.app.settings.proxy = socks5;
+        lab.app.settings.use_ipv6 = socks5.is_some();
+        if socks5.is_some() {
+            lab.app.proxy = ADDRESS.to_owned();
+        }
+        let scope = lab.app.model.scope;
+        // Start a real idle worker with synthetic material. No Connect,
+        // Reauthorize, platform credentials or transport is needed.
+        let mut client = Telegram::with_profile(
+            scope,
+            lab.app.local.as_ref().unwrap().store.clone(),
+            tg::Credentials::new(1, "0".repeat(32)).unwrap(),
+            Network {
+                ipv6: lab.app.settings.use_ipv6,
+                socks5,
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let initial = loop {
+            if let Some(event) = client.poll_scoped(scope).unwrap() {
+                break event;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        };
+        assert!(matches!(initial, tg::Event::Auth(Auth::Offline)));
+        lab.app.client = Some(client);
+        for auth in [Auth::Offline, Auth::RestoreRejected, Auth::Authorized] {
+            lab.app.model.auth = auth;
+            if auth != Auth::Authorized {
+                lab.app.go(Page::Login);
+                lab.wait_for_labels("Повторить подключение", &[(CONNECT, 0)]);
+                check_route(&mut lab, route);
+            }
+            lab.app.go(Page::Settings);
+            check_route(&mut lab, route);
+            let labels = text(&mut lab);
+            for control in [
+                "IPv6",
+                "Сохранить",
+                "Отменить правку",
+                "IP:порт или [IPv6]:порт",
+                "Прокси SOCKS5",
+                ADDRESS,
+            ] {
+                assert!(!labels.lines().any(|s| s == control), "{control}");
+            }
+            assert!(lab.app.client.is_some() && lab.app.model.commands.is_empty());
+        }
+        lab.app.switch(&lab.ctx, 7);
+        wait_for_slot(&mut lab);
+        assert_eq!(lab.app.settings.active, 7);
+        assert!(lab.app.client.is_none());
+        assert_eq!(saved_slot(&lab).proxy, socks5);
+        assert_eq!(saved_slot(&lab).use_ipv6, socks5.is_some());
+        lab.wait_for_labels(EMPTY, &[(CONNECT, 1)]);
+        check_route(&mut lab, route);
+        lab.app.go(Page::Settings);
+        lab.wait_for_labels("IPv6", &[("Сохранить", 1), ("Прокси SOCKS5", 1)]);
+        lab.app.local.take().unwrap().finish();
+    }
+}
+
+#[test]
+fn pending_proxy_edits_block_connect_until_discarded_or_saved() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::lab_dir(&temp).unwrap().join("route");
+    let mut lab = slot_lab(&root, true);
+    lab.viewport.y = 2400.;
+    lab.wait_for_labels(EMPTY, &[(CONNECT, 1)]);
+    check_route(&mut lab, DIRECT);
+    lab.app.go(Page::Settings);
+    check_route(&mut lab, DIRECT);
+    lab.click("IPv6");
+    assert!(lab.app.settings.use_ipv6);
+    lab.app.proxy = ADDRESS.to_owned();
+    lab.click("Готово");
+    lab.wait_for_labels(EMPTY, &[(CONNECT, 0)]);
+    assert_eq!(lab.app.settings.proxy, None);
+    lab.app.go(Page::Settings);
+    lab.click("Отменить правку");
+    assert!(lab.app.proxy.is_empty());
+    lab.click("Готово");
+    lab.wait_for_labels(EMPTY, &[(CONNECT, 1)]);
+    lab.app.go(Page::Settings);
+    lab.app.proxy = ADDRESS.to_owned();
+    lab.click("Сохранить");
+    let endpoint = Some(ADDRESS.parse().unwrap());
+    assert_eq!(lab.app.settings.proxy, endpoint);
+    check_route(&mut lab, PROXY);
+    lab.click("Готово");
+    lab.wait_for_labels(EMPTY, &[(CONNECT, 1)]);
+    check_route(&mut lab, PROXY);
+    lab.app.go(Page::Settings);
+    lab.app.proxy.clear();
+    lab.click("Готово");
+    lab.wait_for_labels(EMPTY, &[(CONNECT, 0)]);
+    lab.app.go(Page::Settings);
+    lab.click("Отменить правку");
+    assert_eq!(lab.app.proxy, ADDRESS);
+    assert_eq!(lab.app.settings.proxy, endpoint);
+    lab.app.proxy.clear();
+    lab.click("Сохранить");
+    assert_eq!(lab.app.settings.proxy, None);
+    lab.click("Готово");
+    lab.wait_for_labels(EMPTY, &[(CONNECT, 1)]);
+    check_route(&mut lab, DIRECT);
+    assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
+    lab.app.local.take().unwrap().finish();
+}
+
+#[test]
+fn invalid_port_blocks_connect_and_unlock_restores_only_the_saved_ipv6_route() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::lab_dir(&temp).unwrap().join("ipv6");
+    let mut lab = slot_lab(&root, true);
+    lab.viewport.y = 2400.;
+    lab.app.go(Page::Settings);
+    lab.wait_for_labels(
+        "IPv6",
+        &[("IP:порт или [IPv6]:порт", 1), ("Прокси SOCKS5", 1)],
+    );
+    lab.click("IPv6");
+    let address = "[2001:db8::1]:1080";
+    let endpoint = Some(address.parse().unwrap());
+    lab.app.proxy = address.to_owned();
+    lab.click("Сохранить");
+    assert_eq!(lab.app.settings.proxy, endpoint);
+    lab.app.proxy = "[2001:db8::1]:0".into();
+    lab.click("Сохранить");
+    assert_eq!(
+        lab.app.model.notice.as_deref(),
+        Some("Проверьте адрес и порт SOCKS5.")
+    );
+    assert_eq!(lab.app.settings.proxy, endpoint);
+    lab.click("Готово");
+    lab.wait_for_labels(EMPTY, &[(CONNECT, 0)]);
+    lab.app.lock(&lab.ctx);
+    wait_for_slot(&mut lab);
+    assert_eq!(lab.app.page, Page::Unlock);
+    assert!(lab.app.proxy.is_empty() && lab.app.local.is_none());
+    // Use the real unlock completion to repopulate the editor from the vault.
+    *lab.app.entry = "synthetic-local-pass".into();
+    lab.click("Разблокировать");
+    wait_for_slot(&mut lab);
+    assert_eq!(lab.app.page, Page::Login);
+    let saved = saved_slot(&lab);
+    assert_eq!(saved.proxy, endpoint);
+    assert!(saved.use_ipv6);
+    assert_eq!(lab.app.settings.proxy, endpoint);
+    assert!(lab.app.settings.use_ipv6);
+    assert_eq!(lab.app.proxy, address);
+    lab.wait_for_labels(EMPTY, &[(CONNECT, 1)]);
+    check_route(&mut lab, PROXY);
+    lab.app.go(Page::Settings);
+    lab.wait_for_labels("IPv6", &[(address, 1), ("Отменить правку", 0)]);
+    check_route(&mut lab, PROXY);
+    assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
+    lab.app.local.take().unwrap().finish();
+}

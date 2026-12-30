@@ -18,6 +18,7 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 mod account_keys;
+mod network;
 
 #[cfg(feature = "lab")]
 #[path = "captures.rs"]
@@ -636,7 +637,7 @@ impl App {
         });
     }
     fn connect(&mut self, ctx: &egui::Context) {
-        if self.startup.lab || self.client.is_some() || self.job.is_some() {
+        if self.startup.lab || self.client.is_some() || self.job.is_some() || self.proxy_edited() {
             return;
         }
         let Some(local) = &self.local else { return };
@@ -806,11 +807,7 @@ impl App {
                         self.local = Some(local);
                         self.settings = prefs;
                         self.pass_exists = true;
-                        self.proxy = self
-                            .settings
-                            .proxy
-                            .map(|p| p.to_string())
-                            .unwrap_or_default();
+                        self.reset_proxy_input();
                         self.activate(self.settings.active);
                     }
                     Ok(Completion::Connected(client)) => {
@@ -1272,31 +1269,7 @@ impl App {
                     Ok(Completion::Plugins(Box::new(action.perform(store))))
                 });
             }
-            ui.strong("Сеть");
-            ui.label("Настройки применятся при следующем подключении.");
-            dirty |= ui.checkbox(&mut self.settings.use_ipv6, "IPv6").changed();
-            ui.horizontal(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut self.proxy)
-                        .hint_text("SOCKS5  IP:порт")
-                        .char_limit(96),
-                );
-                if ui.button("Сохранить").clicked() {
-                    if self.proxy.is_empty() {
-                        self.settings.proxy = None;
-                        dirty = true;
-                    } else if let Ok(address) = self.proxy.parse::<std::net::SocketAddr>()
-                        && address.port() != 0
-                        && !address.ip().is_multicast()
-                        && !address.ip().is_unspecified()
-                    {
-                        self.settings.proxy = Some(address);
-                        dirty = true;
-                    } else {
-                        self.model.fail("Проверьте адрес и порт SOCKS5.");
-                    }
-                }
-            });
+            dirty |= self.network_controls(ui);
         }
         if dirty {
             self.dirty(ui.ctx());
@@ -1358,7 +1331,19 @@ impl App {
                 });
             }
             ui.weak("Действующие сеансы останутся в прежнем клиенте. Для подключения нужны параметры API Oblique в системном хранилище.");
-            if self.model.auth == Auth::RestoreRejected && self.client.is_some() {
+            let pending_proxy = self.proxy_edited();
+            if pending_proxy {
+                ui.colored_label(
+                    p.danger,
+                    "Сохраните или отмените правку прокси в настройках сети.",
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    ui.weak("Сеть");
+                    ui.label(self.route_label());
+                });
+            }
+            if !pending_proxy && self.model.auth == Auth::RestoreRejected && self.client.is_some() {
                 ui.push_id(("new-login", self.model.scope.generation), |ui| {
                     ui.collapsing("Войти заново в тот же аккаунт", |ui| {
                         ui.label("Telegram отклонил сохранённый сеанс Oblique. Новый вход заменит его только после проверки прежнего владельца. Черновики и очередь отправки сохранятся.");
@@ -1370,7 +1355,7 @@ impl App {
                 });
             }
             let unavailable = matches!(status, Some(Known(MissingOwner) | Failed));
-            if !unavailable {
+            if !unavailable && !pending_proxy {
                 ui.add_enabled_ui(!matches!(status, Some(Waiting)), |ui| {
                     if self.client.is_none() {
                         if p.action(ui, "Подключиться к Telegram", true).clicked() {
@@ -2024,6 +2009,7 @@ mod tests {
 
     mod account_keys;
     mod migration_layout;
+    mod network;
 
     struct Lab {
         ctx: egui::Context,
