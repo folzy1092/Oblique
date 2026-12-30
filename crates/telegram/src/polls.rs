@@ -588,7 +588,9 @@ pub(crate) async fn vote(
     }
     .map_err(|_| Failure::Denied)?;
     let input = chats::resolve(wire, fresh.peer).await?;
-    active(ticket).await?;
+    // The final rights proof follows peer resolution, not the earlier read.
+    // No further await between its terminal scope/ticket check and dispatch.
+    rights(wire, fresh.peer, fresh.owner, ticket).await?;
     if wire.session.owner()? != Some(fresh.owner) {
         return Err(Failure::Stale);
     }
