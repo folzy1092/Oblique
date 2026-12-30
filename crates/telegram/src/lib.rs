@@ -16,10 +16,12 @@ mod documents;
 mod forward;
 mod groups;
 mod mute;
+mod notify_defaults;
 pub use calls::IncomingCall;
 pub use contacts::Contact;
 pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
+pub use notify_defaults::NotifyDefaults;
 mod outbox;
 // The independently tested contract includes unsupported types and future
 // adapters; this first vertical deliberately admits only ordinary polls.
@@ -213,6 +215,8 @@ pub enum Command {
     Dialogs {
         archived: bool,
     },
+    /// Read what chats without their own mute setting inherit.
+    NotifyDefaults,
     /// Read the account's own contact list once. Changes nothing on the server.
     Contacts {
         request: u64,
@@ -356,6 +360,10 @@ pub enum Event {
         archived: bool,
         error: Failure,
     },
+    /// Presentation only, like `DialogMute`. Replaces all three categories.
+    NotifyDefaults(NotifyDefaults),
+    /// The user did not ask for them. Only the end of a session needs a message.
+    NotifyDefaultsFailed(Failure),
     /// The complete confirmed list, only in answer to this request.
     Contacts {
         request: u64,
@@ -914,6 +922,7 @@ pub enum FailureScope {
     Shot(u64),
     Poll(u64),
     Dialogs(bool),
+    NotifyDefaults,
     Contacts(u64),
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
@@ -955,6 +964,7 @@ impl FailureScope {
                 error,
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
+            Self::NotifyDefaults => Event::NotifyDefaultsFailed(error),
             Self::Contacts(request) => Event::ContactsFailed { request, error },
             Self::Send(peer, request) => Event::SendFailed {
                 peer,
@@ -975,6 +985,7 @@ impl Command {
     pub fn failure_scope(&self) -> FailureScope {
         match *self {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
+            Self::NotifyDefaults => FailureScope::NotifyDefaults,
             Self::Contacts { request } => FailureScope::Contacts(request),
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {

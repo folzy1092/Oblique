@@ -15,6 +15,7 @@ fn active(kind: GroupKind) -> Arc<GroupInfo> {
         admin: Box::new([]),
         personal: None,
         defaults: None,
+        community: false,
     })
     .into()
 }

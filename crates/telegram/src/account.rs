@@ -91,6 +91,7 @@ struct Connected<'a> {
     cursors: [Cursor; 2],
     groups: crate::groups::Loaded,
     mutes: crate::mute::Loaded,
+    notify_defaults: crate::notify_defaults::Loaded,
     unread_marks: crate::unread_mark::Loaded,
     typing: crate::typing::Ingress,
     reactions: crate::reaction_counts::Watches,
@@ -444,6 +445,7 @@ impl<'a> Connected<'a> {
             cursors: Default::default(),
             groups: Default::default(),
             mutes: Default::default(),
+            notify_defaults: Default::default(),
             unread_marks: Default::default(),
             typing: Default::default(),
             reactions: Default::default(),
@@ -529,6 +531,7 @@ impl<'a> Connected<'a> {
             self.cursors = Default::default();
             self.groups = Default::default();
             self.mutes = Default::default();
+            self.notify_defaults = Default::default();
             self.unread_marks = Default::default();
             self.typing = Default::default();
             self.reactions = Default::default();
@@ -782,6 +785,21 @@ impl<'a> Connected<'a> {
                     archived,
                     dialogs,
                     more: next != Cursor::End,
+                }
+            }
+            Command::NotifyDefaults => {
+                match self.notify_defaults.load(&self.wire, &self.mutes).await {
+                    Ok(event) => event,
+                    // Nobody asked for this request, so its trouble must not take
+                    // the account offline. A later command finds a dead connection.
+                    Err(
+                        error @ (Failure::Server
+                        | Failure::Timeout
+                        | Failure::Protocol
+                        | Failure::Offline
+                        | Failure::Proxy),
+                    ) => Event::NotifyDefaultsFailed(error),
+                    Err(error) => return Err(error),
                 }
             }
             Command::History {
@@ -1140,6 +1158,9 @@ impl<'a> Connected<'a> {
             self.group_update(event, stamp).await?;
         }
         for event in self.mutes.changes(&batch, stamp) {
+            self.account.emit(event).await?;
+        }
+        if let Some(event) = self.notify_defaults.changes(&batch, stamp) {
             self.account.emit(event).await?;
         }
         for event in self.unread_marks.changes(&batch, stamp) {
