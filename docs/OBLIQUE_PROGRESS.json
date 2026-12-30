@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "base_sha": "e9c7fd981c6e0ea92e8f36ba39a99c4a12b88fdb",
-  "observed_at": "2026-12-30T21:21:00Z",
+  "base_sha": "6a17d4d02f9cb885388cf4671472936339c83796",
+  "observed_at": "2026-12-30T21:28:11.745Z",
   "method": "docs/RUST_PORT.md 20-scenario rubric (0–4); owner removed active-auth transfer #12. Equal weights; actual merged main only. This is expert implementation estimate, not lines of Rust or formal acceptance. Core subset 01–10,15,16,18,19. Update only with reviewed evidence for a new main milestone, preserve stable IDs and never infer from PR count.",
   "scenarios": [
     {
@@ -116,7 +116,7 @@
       "id": 20,
       "title": "Подписанный выпуск и обновление",
       "score": 1,
-      "evidence": "Сборочные пакеты и проверка квитанций на стенде; публичный подписанный цикл отсутствует."
+      "evidence": "Пакеты разработки, проверка квитанций и восстановление незавершенной пустой копии (#36 a8b45a79 → 6a17d4d0, CI 52837701701 зеленый); полный подписанный выпуск и откат не подтверждены."
     }
   ],
   "audit_note": "Two independent merged-only reviews on e9c7fd98: conservative 31/76 (40.8%), second 32/76 (42.1%); core 21/56 versus 22/56. Chosen lower total rubric calibration pending complete acceptance. Differences: 04/06/09; no 4 without physical/live evidence. Not an ETA."
