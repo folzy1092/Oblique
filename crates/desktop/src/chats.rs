@@ -411,7 +411,11 @@ fn rail(ui: &mut Ui, m: &mut Model, p: Palette, s: &mut Settings) -> Option<Rout
             for action in bottom.into_iter().rev().flatten() {
                 item(ui, action);
             }
-            p.streamer.on() && icon(ui, Glyph::Veil, "Выключить режим стримера", true, p).clicked()
+            // Without room it would lie over another button and take its clicks.
+            // The settings page has the same switch.
+            p.streamer.on()
+                && ui.available_height() >= 36.
+                && icon(ui, Glyph::Veil, "Выключить режим стримера", true, p).clicked()
         });
         if reveal.inner {
             s.theme.streamer.turn_off();
@@ -1137,18 +1141,24 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 });
             }
             if let Some(file) = &message.document
+                && !hide.text
                 && response.clicked()
             {
                 save = Some(file.clone());
             }
             response.context_menu(|ui| {
+                const VEILED: &str = "Сообщения этого чата скрыты режимом стримера.";
                 if let Some(file) = &message.document
                     && ui
-                        .button(if file.kind() == oblique_telegram::DocumentKind::Text {
-                            "Сохранить текстовый файл…"
-                        } else {
-                            "Посмотреть изображение"
-                        })
+                        .add_enabled(
+                            !hide.text,
+                            Button::new(if file.kind() == oblique_telegram::DocumentKind::Text {
+                                "Сохранить текстовый файл…"
+                            } else {
+                                "Посмотреть изображение"
+                            }),
+                        )
+                        .on_disabled_hover_text(VEILED)
                         .clicked()
                 {
                     save = Some(file.clone());
@@ -1183,7 +1193,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     && shot::candidate(message)
                     && ui
                         .add_enabled(!hide.text, Button::new("Снимок сообщения…"))
-                        .on_disabled_hover_text("Сообщения этого чата скрыты режимом стримера.")
+                        .on_disabled_hover_text(VEILED)
                         .clicked()
                 {
                     snapshot = Some(message.id);
@@ -1807,7 +1817,7 @@ pub fn render(
             });
     }
     let mut route = pane(ui, m, peer, false, &mut style, s, split).or(route);
-    crate::attachment::show_preview(ui.ctx(), m, split);
+    crate::attachment::show_preview(ui.ctx(), m, split, p.streamer);
     details::modal(ui.ctx(), m, p, split);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split, p.streamer);

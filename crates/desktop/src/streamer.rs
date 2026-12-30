@@ -281,11 +281,10 @@ impl Streamer {
     }
 
     /// For the names of authors inside a group. Their type is not known there,
-    /// so one hidden type of personal account or channel hides them all.
+    /// and an anonymous administrator writes as the group itself, so one hidden
+    /// type hides them all.
     pub fn authors(self) -> bool {
-        self.on()
-            && (self.switch(FULL)
-                || self.switch(EVERYWHERE) && self.switch((PRIVATE | BOTS | CHANNELS) & NAMES))
+        self.on() && (self.switch(FULL) || self.switch(EVERYWHERE) && self.switch(NAMES))
     }
 
     /// Ask the system to leave the window out of screenshots and recordings.

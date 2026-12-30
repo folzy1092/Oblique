@@ -8,6 +8,8 @@ use crate::{
 use eframe::egui::{Context, RawInput, Shape};
 use oblique_telegram::{AccountId, MessageId, Scope};
 
+mod screen;
+
 const PEER: PeerId = PeerId(1);
 
 fn with(bits: u32) -> Streamer {
@@ -73,7 +75,23 @@ fn an_uncertain_kind_of_chat_is_hidden_when_either_kind_is() {
     for info in [GroupInfo::Partial, GroupInfo::Left, GroupInfo::Unavailable] {
         assert!(mode.list(PeerId(-7), Some(&info)).all());
     }
+    let known = |kind| {
+        GroupInfo::Active(oblique_telegram::GroupDetails {
+            kind,
+            members: None,
+            role: None,
+            protected: false,
+            admin: Box::new([]),
+            personal: None,
+            defaults: None,
+        })
+    };
+    assert!(mode.list(PeerId(-7), Some(&known(GroupKind::Group))).all());
+    let channel = mode.list(PeerId(-7), Some(&known(GroupKind::Broadcast)));
+    assert!(channel.text && !channel.name && !channel.avatar);
     mode.set(GROUPS, false);
+    let group = mode.list(PeerId(-7), Some(&known(GroupKind::Supergroup)));
+    assert_eq!(group, Hide::default());
     assert_eq!(
         mode.list(PeerId(-7), None),
         Hide {
@@ -340,6 +358,13 @@ fn a_preset_changes_only_its_own_choices_and_undo_never_reveals_later_ones() {
         assert_eq!(active.theme.streamer, with(MODE | EVERYWHERE));
         assert_eq!(shown, active.theme.streamer);
     }
+    // A set about something else must not end a mode which is already on.
+    let plan = plan(r#""maw_glass_radius":12"#);
+    let mut active = Settings::default();
+    active.theme.streamer.set(MODE | EVERYWHERE, true);
+    let sparse = plan.sparse_overrides();
+    assert!(active.apply_change(None, Some(plan.profile()), false, sparse, true));
+    assert_eq!(active.theme.streamer, with(MODE | EVERYWHERE));
 }
 
 #[test]
@@ -356,4 +381,47 @@ fn every_switch_survives_an_export_and_a_full_import() {
         restored.restore_import(Some(&profile));
         assert_eq!(restored.theme.streamer, source.theme.streamer, "{key}");
     }
+}
+
+/// Two imports and a cold start. The journal is replayed before the first save.
+#[test]
+fn undo_after_a_replayed_journal_keeps_later_choices() {
+    use oblique_migration::{MawGramVersion, preview_mawgram, preview_preset};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::lab_dir(&tmp).unwrap();
+    let (tdata, imports) = (root.join("tdata"), root.join("import"));
+    std::fs::create_dir(&tdata).unwrap();
+    std::fs::write(
+        tdata.join("extera.json"),
+        r#"{"streamer_mode":true,"streamer_everywhere":true}"#,
+    )
+    .unwrap();
+    let keep = std::sync::atomic::AtomicBool::new(false);
+    let plan = preview_mawgram(&tdata, MawGramVersion::V0_7_0).unwrap();
+    let plan = plan.review_against(None).unwrap();
+    let first = plan.commit(&imports, &keep).unwrap();
+    let preset = root.join("next.mawpreset");
+    std::fs::write(
+        &preset,
+        r#"{"format":"mawgram-preset-v1","settings":{"streamer_everywhere":false}}"#,
+    )
+    .unwrap();
+    let plan = preview_preset(&preset).unwrap();
+    let plan = plan.review_against(Some(&first)).unwrap();
+    let second = plan.commit(&imports, &keep).unwrap();
+
+    let mut s = Settings::default();
+    assert!(s.apply_change(None, Some(&second), false, None, false));
+    let mut history = vec![Ok(second.clone()), Ok(first.clone())].into_iter();
+    s.prepare_first_undo(&mut history).unwrap();
+    assert!(s.theme.streamer.on() && !s.theme.streamer.switch(EVERYWHERE));
+    s.theme.streamer.set(PRIVATE & TEXTS, false);
+    assert!(s.apply_change(Some(&second), Some(&first), true, None, true));
+    assert!(s.theme.streamer.on() && s.theme.streamer.switch(EVERYWHERE));
+    assert!(!s.theme.streamer.switch(PRIVATE & TEXTS));
+    let shown = s.undo_result().unwrap().theme.streamer;
+    assert!(s.theme.streamer.reveals(shown));
+    assert!(s.apply_change(Some(&first), None, true, None, true));
+    assert_eq!(s.theme.streamer, shown);
+    assert!(!shown.on() && !shown.switch(PRIVATE & TEXTS));
 }

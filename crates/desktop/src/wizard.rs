@@ -1598,6 +1598,46 @@ mod tests {
     }
 
     #[test]
+    fn a_change_which_hides_less_is_announced_before_import_and_undo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&tmp).unwrap();
+        let source = root.join("streamer.mawpreset");
+        std::fs::write(
+            &source,
+            br#"{"format":"mawgram-preset-v1","settings":{"streamer_mode":false}}"#,
+        )
+        .unwrap();
+        for on in [false, true] {
+            let mut active = Settings::default();
+            active.theme.streamer = (u32::from(active.theme.streamer) | u32::from(on)).into();
+            assert_eq!(active.theme.streamer.on(), on);
+            let mut wizard = Wizard {
+                plan: Some(mig::preview_preset(&source).unwrap()),
+                ..Default::default()
+            };
+            let palette = active.theme.palette(false);
+            let frame = egui::Context::default().run_ui(Default::default(), |ui| {
+                wizard.render(ui, palette, root.join("selection"), false, &active, true);
+                Wizard::undo_effects(
+                    ui,
+                    &active,
+                    palette,
+                    Some((Settings::default().theme, false)),
+                    None,
+                );
+            });
+            for text in ["После переноса режим", "После отката режим"]
+            {
+                let shown = frame.shapes.iter().any(
+                    |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(text)),
+                );
+                assert_eq!(shown, on, "{text}");
+            }
+            frame.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
     fn leaving_waits_for_publication_then_forgets_only_transient_consent() {
         let tmp = tempfile::tempdir().unwrap();
         let source = crate::lab_dir(&tmp).unwrap().join("sample.mawpreset");

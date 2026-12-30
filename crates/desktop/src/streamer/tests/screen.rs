@@ -1,0 +1,355 @@
+//! Every place that shows a chat, drawn with everything hidden.
+use super::*;
+use crate::actions::{Change, Operation};
+use crate::chat_keys;
+use eframe::egui::{Event, PointerButton, Vec2, accesskit::Role};
+use oblique_telegram::{Author, Byline, Event as Telegram, GroupDetails};
+
+const GROUP: PeerId = PeerId(-1_000_000_000_003);
+const CHANNEL: PeerId = PeerId(-1_000_000_000_004);
+
+struct Screen {
+    ctx: Context,
+    m: Model,
+    s: Settings,
+    size: Vec2,
+    time: f64,
+    /// Readable texts of the last frame, painted and for screen readers.
+    text: Vec<String>,
+    buttons: Vec<(String, Rect)>,
+    saved: bool,
+}
+
+fn group(kind: GroupKind) -> std::sync::Arc<GroupInfo> {
+    GroupInfo::Active(GroupDetails {
+        kind,
+        members: Some(7),
+        role: None,
+        protected: false,
+        admin: Box::new([]),
+        personal: None,
+        defaults: None,
+    })
+    .into()
+}
+
+impl Screen {
+    fn new(bits: u32) -> Self {
+        let mut m = Model::new(Scope {
+            account: AccountId(1),
+            generation: 1,
+        });
+        fixture::load(&mut m, 6, 0);
+        let mut dialogs = std::mem::take(&mut m.dialogs);
+        dialogs[2].peer = GROUP;
+        dialogs[2].group = Some(group(GroupKind::Supergroup));
+        dialogs[3].peer = CHANNEL;
+        dialogs[3].group = Some(group(GroupKind::Broadcast));
+        for (i, d) in dialogs.iter_mut().enumerate() {
+            d.title = format!("Имя-секрет-{i}");
+            d.preview = format!("Превью-секрет-{i}");
+        }
+        m.indices.clear();
+        m.filtered.clear();
+        let more = false;
+        m.ingest(
+            m.scope,
+            Telegram::Dialogs {
+                archived: false,
+                dialogs,
+                more,
+            },
+        );
+        for peer in [PEER, GROUP, CHANNEL] {
+            m.open(peer);
+            fixture::populate(&mut m, peer, 4);
+            let t = m.timelines.get_mut(&peer).unwrap();
+            t.passive = true;
+            for row in &mut t.rows {
+                row.text = format!("Текст-секрет {}", row.id.0);
+                if peer != PEER {
+                    row.byline = Byline {
+                        group: 9,
+                        author: Some(Author {
+                            name: "Автор-секрет".into(),
+                            color: 1,
+                        }),
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+        m.primary = Some(PEER);
+        m.secondary = None;
+        m.drafts.insert(GROUP.0, "Черновик-секрет".into());
+        m.commands.clear();
+        let mut s = Settings {
+            quick: true,
+            profile: true,
+            ..Default::default()
+        };
+        s.theme.streamer.set(bits, true);
+        Self {
+            ctx: Context::default(),
+            m,
+            s,
+            size: vec2(1180., 760.),
+            time: 10.,
+            text: vec![],
+            buttons: vec![],
+            saved: false,
+        }
+    }
+
+    fn draw(&mut self, events: Vec<Event>) {
+        self.ctx.enable_accesskit();
+        // Long enough for a tooltip after two frames.
+        self.time += 0.4;
+        let input = RawInput {
+            focused: true,
+            time: Some(self.time),
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            ..Default::default()
+        };
+        let p = self.s.theme.palette(false);
+        let (ctx, m, s) = (self.ctx.clone(), &mut self.m, &mut self.s);
+        let mut saved = false;
+        let out = ctx.run_ui(input, |ui| {
+            p.apply(ui);
+            let route = chats::render(ui, m, s, p, &mut Default::default());
+            saved |= matches!(route, Some(chats::Route::Save));
+            crate::actions::confirm(&ctx, m, p);
+        });
+        self.saved |= saved;
+        self.text.clear();
+        for clipped in &out.shapes {
+            if let Shape::Text(t) = &clipped.shape {
+                self.text.push(t.galley.text().to_owned());
+            }
+        }
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        self.buttons.clear();
+        for (_, node) in &tree.nodes {
+            for text in [node.label(), node.value(), node.description()] {
+                self.text.extend(text.map(str::to_owned));
+            }
+            if node.role() == Role::Button
+                && let Some(b) = node.bounds()
+            {
+                self.buttons.push((
+                    node.label().unwrap_or_default().to_owned(),
+                    Rect::from_min_max(
+                        Pos2::new(b.x0 as f32, b.y0 as f32),
+                        Pos2::new(b.x1 as f32, b.y1 as f32),
+                    ),
+                ));
+            }
+        }
+        out.drop_without_applying_deltas();
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..3 {
+            self.draw(vec![]);
+        }
+    }
+
+    fn click(&mut self, label: &str) {
+        let button = self.buttons.iter().find(|(text, _)| text == label);
+        let (_, rect) = button.unwrap_or_else(|| panic!("no button {label}"));
+        let pos = rect.center();
+        let press = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        self.draw(vec![Event::PointerMoved(pos), press(true)]);
+        self.draw(vec![press(false)]);
+        self.draw(vec![]);
+    }
+
+    fn secrets(&self) -> Vec<&String> {
+        // "И" is the letter on the avatar of every chat here.
+        let secret = |t: &&String| t.contains("секрет") || *t == "И";
+        self.text.iter().filter(secret).collect()
+    }
+}
+
+type Setup = fn(&mut Screen);
+
+/// The name, what to open, and a text which proves that it is open.
+const PLACES: [(&str, Setup); 12] = [
+    ("chat", |_| ()),
+    ("list without names in the quick row", |x| {
+        x.s.theme.quick_names = false;
+        x.s.compact = true;
+    }),
+    ("narrow list", |x| {
+        x.size = vec2(500., 600.);
+        x.m.primary = None;
+    }),
+    ("group", |x| {
+        // What the user types stays visible in the field itself.
+        x.m.drafts.remove(&GROUP.0);
+        x.m.primary = Some(GROUP);
+    }),
+    ("channel", |x| x.m.primary = Some(CHANNEL)),
+    ("split", |x| {
+        x.size = vec2(1500., 760.);
+        x.m.drafts.remove(&GROUP.0);
+        x.m.secondary = Some(GROUP);
+    }),
+    ("search", |x| {
+        chat_keys::show_search(&x.ctx, x.m.scope, PEER, true);
+        let t = x.m.timelines.get_mut(&PEER).unwrap();
+        t.results = t.rows.iter().cloned().collect();
+        t.search.shown = true;
+    }),
+    ("details", |x| {
+        x.size = vec2(700., 700.);
+        x.m.details = Some((PEER, eframe::egui::Id::unique("screen")));
+    }),
+    ("forward", |x| {
+        chats::forward::begin(&mut x.m, PEER, MessageId(1));
+        assert!(x.m.forward.is_some());
+    }),
+    ("pending", |x| {
+        x.m.ingest(
+            x.m.scope,
+            Telegram::Pending {
+                options: Default::default(),
+                request: None,
+                peer: PEER,
+                random_id: 1,
+                text: "Очередь-секрет".into(),
+            },
+        );
+    }),
+    ("delete", |x| change(x, Operation::Delete)),
+    ("replace", |x| change(x, Operation::Replace)),
+];
+
+fn change(x: &mut Screen, operation: Operation) {
+    let rows = &x.m.timelines[&PEER].rows;
+    let row = rows.iter().find(|row| row.outgoing).unwrap().clone();
+    x.m.change = Change::new(x.m.scope, &row, operation);
+    assert!(x.m.change.is_some());
+}
+
+#[test]
+fn no_place_shows_a_hidden_chat() {
+    for (name, setup) in PLACES {
+        // Without the mode every place shows more than the bare chat does, or
+        // the check below would prove nothing.
+        let mut x = Screen::new(0);
+        setup(&mut x);
+        x.settle();
+        assert!(!x.secrets().is_empty(), "{name} is not on the screen");
+        for bits in [MODE | EVERYWHERE | CHANNELS, MODE | FULL] {
+            let mut x = Screen::new(bits);
+            setup(&mut x);
+            x.settle();
+            assert!(x.secrets().is_empty(), "{name}: {:?}", x.secrets());
+        }
+    }
+}
+
+#[test]
+fn hints_under_the_pointer_show_nothing_hidden() {
+    let mut x = Screen::new(MODE | FULL);
+    x.settle();
+    for (label, rect) in x.buttons.clone() {
+        x.draw(vec![Event::PointerMoved(rect.center())]);
+        x.settle();
+        assert!(x.secrets().is_empty(), "{label}: {:?}", x.secrets());
+    }
+}
+
+#[test]
+fn an_anonymous_administrator_does_not_give_the_group_away() {
+    // Groups are hidden, people are not. Such an author is the group itself.
+    let mut x = Screen::new(MODE | EVERYWHERE);
+    x.s.theme.streamer.set((PRIVATE | BOTS) & NAMES, false);
+    x.m.primary = Some(GROUP);
+    let title = x.m.dialog(GROUP).unwrap().title.clone();
+    for row in &mut x.m.timelines.get_mut(&GROUP).unwrap().rows {
+        row.byline.author.as_mut().unwrap().name = title.as_str().into();
+    }
+    x.settle();
+    assert!(!x.text.iter().any(|t| t.contains(&title)), "{:?}", x.text);
+}
+
+#[test]
+fn the_forward_confirmation_hides_both_chats() {
+    let mut x = Screen::new(MODE | FULL);
+    chats::forward::begin(&mut x.m, PEER, MessageId(1));
+    x.settle();
+    let target = x.buttons.iter().find(|(text, _)| text.starts_with("2 · "));
+    let target = target.expect("a chat to forward to").0.clone();
+    x.click(&target);
+    assert!(x.text.iter().any(|t| t.contains("ID 2")), "{:?}", x.text);
+    assert!(x.secrets().is_empty(), "{:?}", x.secrets());
+}
+
+#[test]
+fn the_rail_button_ends_the_mode_once_and_never_covers_another() {
+    const END: &str = "Выключить режим стримера";
+    let mut x = Screen::new(MODE | EVERYWHERE);
+    x.settle();
+    x.click(END);
+    assert!(x.saved && !x.s.theme.streamer.on());
+    assert!(x.s.theme.streamer.switch(EVERYWHERE));
+    assert!(!x.buttons.iter().any(|(text, _)| text == END));
+
+    x.s.theme.streamer.set(MODE, true);
+    x.m.primary = None;
+    let mut shown = [false; 2];
+    for height in (250..=600).step_by(10) {
+        x.size = vec2(420., height as f32);
+        x.settle();
+        let end = x.buttons.iter().find(|(text, _)| text == END);
+        shown[usize::from(end.is_some())] = true;
+        let Some((_, end)) = end else { continue };
+        for (text, rect) in x.buttons.iter().filter(|(text, _)| text != END) {
+            let common = rect.intersect(*end);
+            assert!(!common.is_positive(), "{height}: {text}");
+        }
+    }
+    assert_eq!(shown, [true; 2]);
+}
+
+#[cfg(feature = "lab")]
+#[test]
+fn a_hidden_picture_opens_neither_by_a_click_nor_after_the_mode_is_turned_on() {
+    let mut x = Screen::new(MODE | FULL);
+    crate::attachment::fixture::install(&mut x.m, PEER);
+    x.settle();
+    x.click("Скрытое сообщение");
+    assert!(x.m.save_document.is_none() && x.m.commands.is_empty());
+
+    x.s.theme.streamer.set(MODE, false);
+    x.settle();
+    let row = &x.m.timelines[&PEER].rows;
+    let caption = row.iter().rfind(|r| r.document.is_some()).unwrap();
+    let caption = caption.text.clone();
+    let label = x.buttons.iter().find(|(text, _)| text.contains(&caption));
+    let label = label.expect("the picture is visible").0.clone();
+    x.click(&label);
+    let asked = x.m.commands.pop().expect("a visible picture must open");
+    let oblique_telegram::Command::Download { document, ticket } = &asked else {
+        panic!("not a download")
+    };
+    crate::attachment::fixture::deliver(&mut x.m, document, ticket);
+    x.s.theme.streamer.set(MODE, true);
+    for _ in 0..200 {
+        x.draw(vec![]);
+        assert!(!x.text.iter().any(|t| t.contains("320 × 180")));
+        if x.m.save_document.is_none() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the picture is still waiting to be shown");
+}
