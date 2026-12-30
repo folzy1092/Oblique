@@ -2250,7 +2250,7 @@ mod tests {
     #[test]
     fn deferred_account_change_revokes_topic_lease_before_the_save_barrier() {
         let temp = tempfile::tempdir().unwrap();
-        let mut lab = Lab::new(temp.path().join("forum-defer"), false);
+        let mut lab = Lab::new(crate::lab_dir(&temp).unwrap().join("forum-defer"), false);
         for action in [AfterSave::Switch(2), AfterSave::Add(3)] {
             let lease = chats::forum_topics::lab::pending_for_test(&mut lab.app.model);
             lab.app.save_error = true; // Leave the old model in place to observe revocation.
@@ -2262,7 +2262,7 @@ mod tests {
     #[test]
     fn forum_lab_runs_through_the_real_details_modal_without_a_connection() {
         let temp = tempfile::tempdir().unwrap();
-        let mut lab = Lab::new(temp.path().join("forum-ui"), false);
+        let mut lab = Lab::new(crate::lab_dir(&temp).unwrap().join("forum-ui"), false);
         lab.app.model.offline_fixture = true;
         lab.app.model.auth = Auth::Authorized;
         lab.app.page = Page::Chats;
