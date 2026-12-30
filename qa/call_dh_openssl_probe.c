@@ -13,6 +13,12 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 enum { WIDTH = 256, DIGEST = 32 };
 static const unsigned char public_prime[WIDTH] = {
@@ -43,13 +49,53 @@ typedef struct probe_key {
 } probe_key;
 
 /* No actual private values, prime, endpoint or digest output to logs. */
-int probe_heap_begin(void) {
-    if (OPENSSL_version_major() != 3 || OPENSSL_version_minor() != 5 ||
-        OPENSSL_version_patch() != 10 || CRYPTO_secure_malloc_initialized())
+typedef struct probe_heap_diagnostic {
+    unsigned int major, minor, patch;
+    int initialized_before;
+    int init_result;
+    int initialized_after;
+    int cleanup_result;
+    int initialized_after_cleanup;
+    int working_set_query; /* -1 failure, 0 not Windows, 1 success */
+    size_t working_set_min, working_set_max;
+    uint32_t working_set_error;
+} probe_heap_diagnostic;
+
+int probe_heap_begin(probe_heap_diagnostic *report) {
+    if (!report) return 0;
+    memset(report, 0, sizeof(*report));
+    report->major = OPENSSL_version_major();
+    report->minor = OPENSSL_version_minor();
+    report->patch = OPENSSL_version_patch();
+    report->initialized_before = CRYPTO_secure_malloc_initialized();
+    report->initialized_after = report->initialized_before;
+    report->init_result = -1; /* not attempted */
+    report->cleanup_result = -1;
+    report->initialized_after_cleanup = -1;
+#ifdef _WIN32
+    /* Read current-process limits only. They are NOT the exact available
+     * VirtualLock quota and do not identify which guard/lock failed. */
+    SIZE_T minimum = 0, maximum = 0;
+    if (GetProcessWorkingSetSize(GetCurrentProcess(), &minimum, &maximum)) {
+        report->working_set_query = 1;
+        report->working_set_min = minimum;
+        report->working_set_max = maximum;
+    } else {
+        report->working_set_query = -1;
+        report->working_set_error = (uint32_t)GetLastError();
+    }
+#endif
+    if (report->major != 3 || report->minor != 5 || report->patch != 10 ||
+        report->initialized_before)
         return 0;
-    int r = CRYPTO_secure_malloc_init(1u << 20, 32);
-    if (r != 1 || !CRYPTO_secure_malloc_initialized()) {
-        if (CRYPTO_secure_malloc_initialized()) (void)CRYPTO_secure_malloc_done();
+    /* Same strict 1 MiB heap and 32-byte minimum allocation as before. */
+    report->init_result = CRYPTO_secure_malloc_init(1u << 20, 32);
+    report->initialized_after = CRYPTO_secure_malloc_initialized();
+    if (report->init_result != 1 || report->initialized_after != 1) {
+        if (report->initialized_after) {
+            report->cleanup_result = CRYPTO_secure_malloc_done();
+            report->initialized_after_cleanup = CRYPTO_secure_malloc_initialized();
+        }
         return 0;
     }
     return 1;
