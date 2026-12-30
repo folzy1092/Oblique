@@ -284,6 +284,7 @@ pub(crate) fn project(
         outgoing: message.out,
         date: message.date,
         edited: message.edit_date.is_some() && !message.edit_hide,
+        byline: Default::default(),
     }))
 }
 
@@ -535,6 +536,7 @@ pub(crate) async fn history(
         }
     }
     cache(wire, &users, &chats).await?;
+    targets.names.learn(&users, &chats);
     // Keep only aggregate snapshots until the normal projection, revocation
     // and deduplication steps determine which rows actually reach the UI.
     let reactions = if regular && peer.0 > 0 && peer.0 != owner && hints.allows(peer.0) {
@@ -589,7 +591,9 @@ pub(crate) async fn history(
         }
         targets.observe(&raw, owner)?;
         let document = targets.documents.get(&raw, wire.session.home_dc_id()?);
-        if let Some(message) = project(raw, document)? {
+        let byline = targets.names.byline(&raw, owner);
+        if let Some(mut message) = project(raw, document)? {
+            message.byline = byline;
             result.push(message);
         }
     }
@@ -675,7 +679,12 @@ fn reply(id: MessageId) -> e::InputReplyTo {
     .into()
 }
 
-pub(crate) async fn send(wire: &Wire, item: &Intent) -> Result<MessageId, Failure> {
+/// Returns the confirmed ID, and the date and author if the reply has them.
+pub(crate) async fn send(
+    wire: &Wire,
+    item: &Intent,
+    names: &mut crate::authors::Names,
+) -> Result<(MessageId, Option<(i32, crate::Byline)>), Failure> {
     let reference = resolve(wire, item.peer).await?;
     // The intent may have waited for a connection, a UI slot or an explicit retry.
     item.options.check_schedule()?;
@@ -705,19 +714,24 @@ pub(crate) async fn send(wire: &Wire, item: &Intent) -> Result<MessageId, Failur
             rich_message: None,
         })
         .await?;
-    acknowledgement(response, item.random_id)
+    let id = acknowledgement(&response, item.random_id)?;
+    // The server has accepted the message. Nothing below may turn that into
+    // a failure, which would leave the intent waiting for another attempt.
+    let owner = wire.session.owner().ok().flatten();
+    let sent = owner.and_then(|owner| names.sent(&response, item.peer, id, owner));
+    Ok((id, sent))
 }
 
-fn acknowledgement(response: tl::enums::Updates, random_id: i64) -> Result<MessageId, Failure> {
-    let find = |update: e::Update| match update {
+fn acknowledgement(response: &tl::enums::Updates, random_id: i64) -> Result<MessageId, Failure> {
+    let find = |update: &e::Update| match update {
         e::Update::MessageId(ack) if ack.random_id == random_id => Some(ack.id),
         _ => None,
     };
     match response {
         e::Updates::UpdateShortSentMessage(m) => Some(m.id),
-        e::Updates::UpdateShort(u) => find(u.update),
-        e::Updates::Updates(u) => u.updates.into_iter().find_map(find),
-        e::Updates::Combined(u) => u.updates.into_iter().find_map(find),
+        e::Updates::UpdateShort(u) => find(&u.update),
+        e::Updates::Updates(u) => u.updates.iter().find_map(find),
+        e::Updates::Combined(u) => u.updates.iter().find_map(find),
         _ => None,
     }
     .filter(|id| *id > 0)
@@ -741,10 +755,10 @@ mod tests {
                 date: 1,
             })
         };
-        assert_eq!(acknowledgement(ack(), 29), Ok(MessageId(7)));
-        assert_eq!(acknowledgement(ack(), 30), Err(Failure::Unconfirmed));
+        assert_eq!(acknowledgement(&ack(), 29), Ok(MessageId(7)));
+        assert_eq!(acknowledgement(&ack(), 30), Err(Failure::Unconfirmed));
         assert_eq!(
-            acknowledgement(e::Updates::TooLong, 29),
+            acknowledgement(&e::Updates::TooLong, 29),
             Err(Failure::Unconfirmed)
         );
     }

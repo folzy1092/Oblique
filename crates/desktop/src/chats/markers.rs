@@ -120,6 +120,7 @@ mod tests {
 
     fn row(id: i32, seconds: i32) -> Message {
         Message {
+            byline: Default::default(),
             peer: PeerId(1),
             id: MessageId(id),
             text: String::new(),
