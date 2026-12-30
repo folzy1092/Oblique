@@ -15,6 +15,10 @@ mod history;
 mod reaction_counts;
 mod retention;
 #[cfg(test)]
+mod round2;
+#[cfg(test)]
+mod round2_read;
+#[cfg(test)]
 mod scaling;
 #[cfg(test)]
 mod type_ahead;
@@ -2000,6 +2004,58 @@ mod tests {
         assert_eq!(m.filtered, [i]);
         m.ingest(m.scope, update(103, 0));
         assert!(m.filtered.is_empty() && m.commands.is_empty());
+    }
+
+    // The event orders come from round2_more m2 and m3.
+    #[test]
+    fn round2_missed_messages_and_a_read_receipt_give_the_server_count() {
+        let peer = PeerId(1);
+        let run = |events: Vec<(i32, Option<u32>)>| {
+            let mut m = setup();
+            let mut row = m.timelines[&peer].rows[0].clone();
+            row.outgoing = false;
+            // Everything through 110 is read here, no unread messages.
+            m.ingest(
+                m.scope,
+                Event::Inbox {
+                    peer,
+                    through: MessageId(110),
+                    unread: 0,
+                },
+            );
+            let i = m.indices[&peer];
+            m.dialogs[i].top_message = MessageId(110);
+            for (id, unread) in events {
+                let event = match unread {
+                    Some(unread) => Event::Inbox {
+                        peer,
+                        through: MessageId(id),
+                        unread,
+                    },
+                    None => {
+                        row.id = MessageId(id);
+                        Event::Message(row.clone())
+                    }
+                };
+                m.ingest(m.scope, event);
+            }
+            m.dialog(peer).unwrap().unread
+        };
+        let new: Vec<_> = (111..=115).map(|id| (id, None)).collect();
+        // m3 order: receipt first. The server says 2 are unread.
+        let mut partial = vec![(113, Some(2))];
+        partial.extend(new.clone());
+        let first = run(partial);
+        // tdesktop order: messages first.
+        let mut last = new.clone();
+        last.push((113, Some(2)));
+        // m2: all five were read on the phone, the receipt is dropped.
+        println!(
+            "receipt first {first}, receipt last {}, receipt lost {}",
+            run(last),
+            run(new)
+        );
+        assert_eq!(first, 2);
     }
 
     #[test]

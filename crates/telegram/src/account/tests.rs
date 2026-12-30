@@ -1004,6 +1004,8 @@ mod peer_cache;
 mod preflight;
 mod qr_time;
 mod reaction_counts;
+mod round2;
+mod round2_more;
 mod shot;
 mod sync_recovery;
 mod typing;
