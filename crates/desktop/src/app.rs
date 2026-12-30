@@ -2483,13 +2483,36 @@ mod tests {
         let after = lab.draw(vec![]);
         assert!(visible(&after, text));
         assert!(!visible(&after, archived));
-        // A later manual upward scroll must not snap back to the accepted history.
-        reveal(&mut lab, "По последним данным Telegram", false);
+        // At the original height the header and the body can both fit. Use a
+        // genuinely constrained viewport for the no-repeat check and send a
+        // real wheel event even if the header is already visible.
+        lab.viewport = vec2(740., 480.);
+        lab.draw(vec![]);
+        let mut scrolled_away = false;
+        for _ in 0..12 {
+            lab.draw(vec![
+                Event::PointerMoved(Pos2::new(lab.viewport.x / 2., lab.viewport.y / 2.)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., 200.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                },
+            ]);
+            let top = lab.draw(vec![]);
+            if visible(&top, "По последним данным Telegram") && !visible(&top, text) {
+                scrolled_away = true;
+                break;
+            }
+        }
+        assert!(scrolled_away, "manual scroll must actually leave history out of view");
         for _ in 0..4 {
             let top = lab.draw(vec![]);
             assert!(visible(&top, "По последним данным Telegram"));
             assert!(!visible(&top, text));
         }
+        lab.viewport = vec2(740., 800.);
         click_visible(&mut lab, "Закрыть историю", true);
         assert!(lab.app.model.forum_history.fixture_rows().is_empty());
         assert!(!visible(&lab.draw(vec![]), text));
@@ -2543,13 +2566,15 @@ mod tests {
             let scope = lab.app.model.scope;
             lab.app.settings.theme.streamer = Streamer::from(bits);
             // Apply the actual production pre-ingress gate with normal focused input.
-            let _ = lab.ctx.run_ui(
-                RawInput {
-                    focused: true,
-                    ..Default::default()
-                },
-                |_| lab.app.poll(&lab.ctx),
-            );
+            lab.ctx
+                .run_ui(
+                    RawInput {
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |_| lab.app.poll(&lab.ctx),
+                )
+                .drop_without_applying_deltas();
             assert_eq!(pending.ticket.upgrade().is_none(), hidden);
             lab.app.model.ingest(
                 scope,
