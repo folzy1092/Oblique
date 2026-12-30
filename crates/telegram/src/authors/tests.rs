@@ -154,8 +154,8 @@ fn saved_messages_group_by_the_source_of_a_forward() {
     let own = saved(&|f| f.from_id = Some(user(OWNER)));
     assert!(own.author.is_none() && note.author.is_none());
     assert_ne!(own.group, note.group);
-    // Without any source there is nothing to compare.
-    assert_eq!(saved(&|_| ()).group, 0);
+    // Without any source the original falls back to the message's sender.
+    assert_eq!(saved(&|_| ()), own);
 }
 
 #[test]
@@ -171,6 +171,11 @@ fn an_ordinary_forward_belongs_to_whoever_forwarded_it() {
     forward.imported = true;
     m.fwd_from = Some(forward.into());
     assert_ne!(row(&names, &m).group, plain.group);
+    // The title of an anonymous importer says nothing about the old author.
+    m.from_id = None;
+    let imported = row(&names, &m);
+    m.post_author = Some("Редактор".into());
+    assert_eq!(row(&names, &m), imported);
 }
 
 #[test]
@@ -241,6 +246,17 @@ fn names_are_bounded_and_a_reduced_record_keeps_the_known_name() {
         assert!(names.0.len() <= LIMIT);
         assert_eq!(&*names.author(PeerId(start)).name, "x");
     }
+    // At the limit, news about known people drops nobody.
+    let mut names = Names::default();
+    let all: Vec<_> = (0..LIMIT as i64)
+        .map(|id| person(id + 1, "x", ""))
+        .collect();
+    names.learn(&all, &[]);
+    names.learn(&[person(1, "Новое имя", "")], &[]);
+    assert_eq!(names.0.len(), LIMIT);
+    assert_eq!(&*names.author(PeerId(1)).name, "Новое имя");
+    names.learn(&[person(LIMIT as i64 + 1, "x", "")], &[]);
+    assert_eq!(names.0.len(), 1);
 }
 
 #[test]
@@ -335,13 +351,20 @@ fn a_channel_decides_whether_its_posts_show_the_administrator() {
     assert_eq!(name(&plain), Some("Канал"));
     assert!(plain.group != 0 && row(&names, &signed) == plain);
 
-    // A reduced record keeps the known setting, a full one replaces it.
-    let mut reduced = channel(9, "Канал", false);
-    reduced.min = true;
-    names.learn(&[], &[reduced.into()]);
-    assert_eq!(name(&row(&names, &post(Some(6)))), Some("Анна"));
-    names.learn(&[], &[channel(9, "Канал", false).into()]);
-    assert_eq!(name(&row(&names, &post(Some(6)))), Some("Канал"));
+    // The original reads this setting from reduced records as well.
+    for (id, profiles, shown) in [
+        (9, false, "Канал"),
+        (9, true, "Анна"),
+        (10, true, "Анна"),
+        (10, false, "Канал"),
+    ] {
+        let mut reduced = channel(id, "Канал", profiles);
+        reduced.min = true;
+        names.learn(&[], &[reduced.into()]);
+        let mut m = post(Some(6));
+        m.peer_id = supergroup(id);
+        assert_eq!(name(&row(&names, &m)), Some(shown), "{id} {profiles}");
+    }
 }
 
 #[test]
@@ -439,5 +462,14 @@ fn hidden_senders_take_their_color_from_the_checksum_of_the_name() {
         ("👋", 5),
     ] {
         assert_eq!(hidden_color(name), color, "{name}");
+        let mut forward = header();
+        forward.from_name = Some(name.to_owned());
+        forward.imported = true;
+        let mut m = text(supergroup(9));
+        m.from_id = Some(user(6));
+        m.fwd_from = Some(forward.into());
+        if !name.is_empty() {
+            assert_eq!(row(&Names::default(), &m).author.unwrap().color, color);
+        }
     }
 }
