@@ -2,7 +2,7 @@
 //! Read-only folder tab surface. The integration owns the account worker,
 //! request correlation, dialog metadata and the existing chat-list rendering.
 
-use egui::{ScrollArea, Ui};
+use eframe::egui::{ScrollArea, Ui};
 use oblique_telegram::Scope;
 use oblique_telegram::folder_projection::{FolderBook, LoadStatus, Tab, TabId};
 
