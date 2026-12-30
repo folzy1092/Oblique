@@ -1003,6 +1003,7 @@ mod mute;
 mod notify_defaults;
 mod paging;
 mod peer_cache;
+mod polls;
 mod preflight;
 mod qr_time;
 mod reaction_counts;
