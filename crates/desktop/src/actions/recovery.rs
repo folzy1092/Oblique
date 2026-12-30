@@ -130,6 +130,104 @@ fn edit_keeps_the_entire_text_on_refusal_and_never_resubmits_automatically() {
 }
 
 #[test]
+fn timeout_warning_survives_rechecks_and_manual_retry_in_a_small_window() {
+    for error in [Failure::Timeout, Failure::Unconfirmed] {
+        let ctx = Context::default();
+        let mut m = editing();
+        click(&ctx, &mut m, SAVE);
+        let failure = m.commands.pop().unwrap().failure_scope().failed(error);
+        m.ingest(m.scope, failure);
+        for check_again in [true, false] {
+            assert!(draw(&ctx, &mut m, vec![], LATE_WRITE).is_some());
+            assert!(draw(&ctx, &mut m, vec![], "Новый текст").is_some());
+            assert!(m.commands.is_empty());
+            click(&ctx, &mut m, CHECK);
+            assert!(draw(&ctx, &mut m, vec![], LATE_WRITE).is_some());
+            let check = m.commands.pop().unwrap();
+            let Command::CheckEdit {
+                request, peer, id, ..
+            } = check
+            else {
+                panic!()
+            };
+            if check_again {
+                m.ingest(m.scope, check.failure_scope().failed(Failure::Busy));
+            } else {
+                m.ingest(m.scope, Event::EditChecked { request, peer, id });
+            }
+        }
+        assert!(draw(&ctx, &mut m, vec![], LATE_WRITE).is_some());
+        assert!(
+            draw(
+                &ctx,
+                &mut m,
+                vec![],
+                "На момент проверки текст совпал с исходным."
+            )
+            .is_some()
+        );
+        assert!(draw(&ctx, &mut m, vec![], "Новый текст").is_some());
+        click(&ctx, &mut m, SAVE);
+        assert!(m.commands.is_empty());
+        click(&ctx, &mut m, "Я подтверждаю повторное сохранение");
+        assert!(m.commands.is_empty());
+        click(&ctx, &mut m, SAVE);
+        assert!(
+            matches!(m.commands.as_slice(), [Command::Edit { text, .. }] if text == "Новый текст")
+        );
+        assert!(draw(&ctx, &mut m, vec![], LATE_WRITE).is_some());
+        let failure = m
+            .commands
+            .pop()
+            .unwrap()
+            .failure_scope()
+            .failed(Failure::Denied);
+        m.ingest(m.scope, failure);
+        assert!(draw(&ctx, &mut m, vec![], LATE_WRITE).is_some());
+        click(&ctx, &mut m, "Отмена");
+        assert!(m.change.is_none() && m.commands.is_empty());
+        assert_eq!(m.notice.as_deref(), Some(LATE_WRITE));
+    }
+}
+
+#[test]
+fn delayed_write_after_a_matching_read_revokes_the_retry() {
+    let ctx = Context::default();
+    let mut m = editing();
+    let failure = submit(&mut m).failed(Failure::Timeout);
+    m.ingest(m.scope, failure);
+    click(&ctx, &mut m, CHECK);
+    let Command::CheckEdit {
+        request, peer, id, ..
+    } = m.commands.pop().unwrap()
+    else {
+        panic!()
+    };
+    m.ingest(m.scope, Event::EditChecked { request, peer, id });
+    click(&ctx, &mut m, "Я подтверждаю повторное сохранение");
+    let mut ack = m.timelines[&A].rows[1].clone();
+    ack.text = "Новый текст".into();
+    ack.edited = true;
+    m.ingest(m.scope, Event::Message(ack));
+    assert!(m.change.is_none() && m.commands.is_empty());
+}
+
+#[test]
+fn read_timeout_alone_is_not_an_uncertain_write() {
+    let ctx = Context::default();
+    let mut m = editing();
+    let refused = submit(&mut m).failed(Failure::Denied);
+    m.ingest(m.scope, refused);
+    let timeout = submit(&mut m).failed(Failure::Timeout);
+    m.ingest(m.scope, timeout);
+    draw(&ctx, &mut m, vec![], "");
+    assert!(draw(&ctx, &mut m, vec![], LATE_WRITE).is_none());
+    assert!(draw(&ctx, &mut m, vec![], CHECK).is_some());
+    assert!(draw(&ctx, &mut m, vec![], SAVE).is_none());
+    assert!(m.commands.is_empty());
+}
+
+#[test]
 fn edit_failure_matches_only_the_active_submission_and_cancel_prevents_reopening() {
     let ctx = Context::default();
     let mut m = editing();

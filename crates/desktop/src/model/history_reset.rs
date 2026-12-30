@@ -73,12 +73,14 @@ impl Model {
         self.next_history_epoch += 1;
         if let Some(p) = peer {
             let i = self.indices[&p];
+            self.live_heads.insert(p, false);
             self.dialogs[i].preview.clear();
             if !self.filter_lower.is_empty() {
                 self.refresh_filter_row(i);
             }
         } else {
             for dialog in &mut self.dialogs {
+                self.live_heads.insert(dialog.peer, false);
                 dialog.preview.clear();
             }
             if !self.filter_lower.is_empty() {
@@ -125,34 +127,35 @@ impl Model {
 
     // A snapshot is not a new incoming message. Update the preview and the
     // known head only, without deriving any read or unread count from IDs.
-    pub(super) fn refresh_preview(&mut self, peer: PeerId, live_head: Option<MessageId>) {
-        let Some(&index) = self.indices.get(&peer) else {
+    pub(super) fn refresh_preview(&mut self, peer: PeerId, head: MessageId, visible: bool) {
+        let Some(live) = self.live_heads.remove(&peer) else {
             return;
         };
-        let Some(latest) = self.timelines[&peer].rows.back() else {
-            return;
-        };
+        let index = self.indices[&peer];
         let dialog = &mut self.dialogs[index];
-        // Use the same revision as the merged timeline when both versions
-        // were available. Keep a live preview received during eviction: the
-        // original row was unavailable for comparison in that case.
-        if latest.id.0 < dialog.top_message.0
-            || (latest.id == dialog.top_message
-                && live_head != Some(latest.id)
-                && !dialog.preview.is_empty())
-        {
+        // The pre-gap top was only an unread-count watermark. It may have
+        // been deleted, even leaving the dialog empty. Protect a newer live
+        // head regardless of whether its timeline was since evicted.
+        if live && head.0 < dialog.top_message.0 {
             return;
         }
-        dialog.top_message = latest.id;
-        if !dialog
-            .group
-            .as_deref()
-            .is_some_and(oblique_telegram::GroupInfo::hide_preview)
+        dialog.top_message = head;
+        dialog.preview.clear();
+        // The worker emits history before processing updates queued during
+        // its RPC. At equal IDs use the merged row: a preview from an evicted
+        // pane predates this request and cannot reconstruct a full revision.
+        if visible
+            && !dialog
+                .group
+                .as_deref()
+                .is_some_and(oblique_telegram::GroupInfo::hide_preview)
+            && let Some(latest) = self.timelines[&peer].rows.back()
+            && latest.id == head
         {
-            dialog.preview = text_prefix(&latest.text, 256).to_owned();
-            if !self.filter_lower.is_empty() {
-                self.refresh_filter_row(index);
-            }
+            dialog.preview.push_str(text_prefix(&latest.text, 256));
+        }
+        if !self.filter_lower.is_empty() {
+            self.refresh_filter_row(index);
         }
     }
 }

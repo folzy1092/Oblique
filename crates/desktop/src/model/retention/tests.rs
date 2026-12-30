@@ -293,6 +293,7 @@ fn failed_action_keeps_the_older_page_attached_during_cache_pressure() {
         Event::History {
             peer,
             request,
+            head: None,
             next: Some(MessageId(401)),
             messages: (401..=450).map(|id| row(peer, id, 20)).collect(),
         },

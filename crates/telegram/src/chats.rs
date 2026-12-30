@@ -427,6 +427,7 @@ pub(crate) enum PageRequest {
     Around(MessageId),
 }
 pub(crate) struct HistoryPage {
+    pub head: Option<MessageId>,
     pub next: Option<MessageId>,
     pub messages: Vec<Message>,
     pub reactions: Option<crate::reaction_counts::Page>,
@@ -485,6 +486,11 @@ pub(crate) async fn history(
         })
         .await?
     };
+    let at_head = match &response {
+        e::messages::Messages::Slice(m) => m.offset_id_offset.unwrap_or(0) == 0,
+        e::messages::Messages::ChannelMessages(m) => m.offset_id_offset.unwrap_or(0) == 0,
+        _ => true,
+    };
     let (messages, users, chats, total) = match response {
         e::messages::Messages::Messages(m) => (m.messages, m.users, m.chats, None),
         e::messages::Messages::Slice(m) => {
@@ -532,6 +538,23 @@ pub(crate) async fn history(
     // History and search both advance by raw IDs, including omitted media,
     // service messages and protected rows. A context window never paginates.
     let len = messages.len() as i32;
+    // Projection can remove every row. Only a complete, unshifted empty
+    // response proves that the previous head no longer exists.
+    let head = if regular && offset_id == 0 && at_head {
+        match (len, total) {
+            (0, None | Some((0, false))) => Some(MessageId(0)),
+            (0, _) | (_, Some((_, true))) => None,
+            (_, Some((count, _))) if count < len => None,
+            _ => messages
+                .iter()
+                .map(|m| row_key(m).1)
+                .max()
+                .filter(|id| *id > 0)
+                .map(MessageId),
+        }
+    } else {
+        None
+    };
     let more = if regular {
         total.map_or(len >= PAGE, |(count, inexact)| inexact || count > len)
     } else {
@@ -578,6 +601,7 @@ pub(crate) async fn history(
         next = None;
     }
     Ok(HistoryPage {
+        head,
         next,
         messages: result,
         reactions,

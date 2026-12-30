@@ -155,6 +155,7 @@ async fn edit_deadline_reports_only_that_request_and_never_replays_the_write() {
         restored.recv().await.unwrap();
         tx.send(Dispatch {
             observed: 1,
+            history_seen: 0,
             command: Command::History {
                 peer: PEER,
                 request: 1,
@@ -174,6 +175,7 @@ async fn edit_deadline_reports_only_that_request_and_never_replays_the_write() {
         ] {
             tx.send(Dispatch {
                 observed,
+                history_seen: 0,
                 command: edit(PEER),
             })
             .await

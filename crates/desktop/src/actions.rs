@@ -6,6 +6,8 @@ use oblique_telegram::{Auth, Command, Failure, Message, MessageId, PeerId, Scope
 use std::sync::Arc;
 use zeroize::Zeroize;
 
+const LATE_WRITE: &str = "Результат правки неизвестен. Проверка и повтор не отменяют прежний запрос. Telegram может выполнить его позже.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Edit,
@@ -32,6 +34,8 @@ pub struct Change {
     fresh: bool,
     sensitive: bool,
     confirmed: bool,
+    // A read sees a snapshot. Even a matching one cannot settle a timed-out write.
+    unconfirmed_write: bool,
     state: EditState,
 }
 
@@ -64,6 +68,7 @@ impl Change {
             fresh: true,
             sensitive: false,
             confirmed: false,
+            unconfirmed_write: false,
             state: EditState::Ready,
         })
     }
@@ -175,6 +180,11 @@ pub(crate) fn edit_failed(
         m.network_error(error);
         return;
     }
+    if matches!(change.state, EditState::Saving(_))
+        && matches!(error, Failure::Timeout | Failure::Unconfirmed)
+    {
+        change.unconfirmed_write = true;
+    }
     change.state = EditState::Rejected(error);
     change.confirmed = false;
     change.fresh = true;
@@ -230,6 +240,11 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
             let title = crate::model::short_line(&chat.title, 60);
             ui.label(format!("Аккаунт №{} · {title}", change.scope.account.0));
         }
+        let warning_top = ui.cursor().top();
+        if change.unconfirmed_write {
+            ui.colored_label(p.danger, LATE_WRITE);
+        }
+        let late_warning_height = ui.cursor().top() - warning_top;
         if change.pending().is_some() {
             let saving = matches!(change.state, EditState::Saving(_));
             ui.horizontal(|ui| {
@@ -247,17 +262,19 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
         let rejected = matches!(change.state, EditState::Rejected(_));
         let verified = matches!(change.state, EditState::Verified);
         if let EditState::Rejected(error) = change.state {
-            let message = match error {
-                Failure::Timeout | Failure::Unconfirmed => "Результат неизвестен. Проверьте сообщение перед повтором.".into(),
-                _ => crate::errors::network(error),
-            };
-            ui.label(message);
+            if matches!(error, Failure::Timeout | Failure::Unconfirmed) {
+                if !change.unconfirmed_write {
+                    ui.label("Проверка не завершена. Проверьте сообщение ещё раз.");
+                }
+            } else {
+                ui.label(crate::errors::network(error));
+            }
         } else if verified {
-            ui.label("Исходное сообщение не изменилось.");
+            ui.label("На момент проверки текст совпал с исходным.");
         }
         // Keep warnings, confirmation and actions outside both scroll areas.
         // A character limit alone cannot bound the height of a multiline preview.
-        let warning_height = match change.state {
+        let warning_height = late_warning_height + match change.state {
             EditState::Verified => 72.,
             EditState::Rejected(_) => 48.,
             _ => 0.,
@@ -341,7 +358,9 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
     });
     if ok || cancel || (change.pending().is_none() && result.should_close()) {
         forget();
-        if cancel && matches!(change.state, EditState::Saving(_)) {
+        if !ok && change.unconfirmed_write {
+            m.notice = Some(LATE_WRITE.into());
+        } else if cancel && matches!(change.state, EditState::Saving(_)) {
             m.notice = Some("Результат правки неизвестен. Проверьте сообщение в чате.".into());
         }
         if ok && let Some(command) = change.command(m) {
@@ -366,12 +385,14 @@ mod tests {
     #[test]
     fn long_multiline_content_keeps_actions_and_warnings_visible_in_small_window() {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 480.));
-        for (operation, rejection) in [
-            (Operation::Delete, None),
-            (Operation::Replace, None),
-            (Operation::Edit, None),
-            (Operation::Replace, Some(Failure::Timeout)),
-            (Operation::Edit, Some(Failure::Timeout)),
+        for (operation, state) in [
+            (Operation::Delete, EditState::Ready),
+            (Operation::Replace, EditState::Ready),
+            (Operation::Edit, EditState::Ready),
+            (Operation::Replace, EditState::Rejected(Failure::Timeout)),
+            (Operation::Edit, EditState::Rejected(Failure::Timeout)),
+            (Operation::Replace, EditState::Verified),
+            (Operation::Edit, EditState::Verified),
         ] {
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
@@ -387,13 +408,14 @@ mod tests {
             let original = row.text.clone();
             m.change = Change::new(m.scope, row, operation);
             let editing = operation != Operation::Delete;
+            let rejected = matches!(state, EditState::Rejected(_));
+            let uncertain = !matches!(state, EditState::Ready);
             if editing {
                 let change = m.change.as_mut().unwrap();
                 change.replacement = Some(format!("{}{}", "\n".repeat(90), "👋".repeat(2049)));
                 change.sensitive = true;
-                if let Some(error) = rejection {
-                    change.state = EditState::Rejected(error);
-                }
+                change.unconfirmed_write = uncertain;
+                change.state = state;
             }
             let p = crate::theme::Theme::default().palette(false);
             let mut render = || {
@@ -461,7 +483,10 @@ mod tests {
                     "Сообщение может содержать пароль или ключ. Все участники чата увидят изменения.",
                 );
                 assert!(visible("−92").bottom() < cancel.top());
-                if rejection.is_some() {
+                if uncertain {
+                    visible(LATE_WRITE);
+                }
+                if rejected {
                     button("Проверить сообщение", false)
                 } else {
                     visible("Я проверил чат и хочу сохранить изменения");
