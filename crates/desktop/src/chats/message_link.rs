@@ -138,10 +138,7 @@ pub(crate) fn begin(
     id: MessageId,
     streamer: crate::streamer::Streamer,
 ) {
-    if !ctx.input(input_allowed)
-        || !privacy_allowed(m, peer, streamer)
-        || !available(m, peer, id)
-    {
+    if !ctx.input(input_allowed) || !privacy_allowed(m, peer, streamer) || !available(m, peer, id) {
         return;
     }
     let Some(source) = candidate(m, peer, id).cloned() else {
@@ -550,7 +547,14 @@ mod tests {
                     ui.ctx()
                         .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                 }
-                show(ui.ctx(), &mut m, false, allowed, route.as_ref(), Default::default());
+                show(
+                    ui.ctx(),
+                    &mut m,
+                    false,
+                    allowed,
+                    route.as_ref(),
+                    Default::default(),
+                );
             });
             assert!(!copied(&output), "{reason}");
             assert!(m.message_link.is_none());
@@ -772,7 +776,6 @@ mod tests {
             }
         }
     }
-
 
     #[test]
     fn hidden_category_during_event_batch_revokes_old_link_even_if_allowed_again() {
