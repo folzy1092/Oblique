@@ -60,6 +60,8 @@ as the single source of truth for task ownership, handoffs and current work.
   Equal-quality independent review is required for its own work as well.
 
 
+**Worker capacity reporting.** In each meaningful bridge update, and at least every 15–30 minutes while actively working, publish a machine-readable current-wave count: `AGENTS total=N active=N completed=N blocked=N`. Use actual unique launched workers only; categories are mutually exclusive and sum to total (use `?` for truly unknown, not invented numbers). Do not combine lifetime counts, separate projects or model guesses. Include active chapter IDs, exact source/PR, evidence and next free work. When an independent worker finishes, claim the next genuinely free useful task, while other branches await CI. Assign independent coding and review roles as capacity permits, but never fabricate activity or duplicate ownership. The coordinator's local dashboard consumes the count; preserve the one shared bridge and do not write empty heartbeat commits.
+
 ## Scope and evidence-driven execution
 
 - The newest explicit owner request defines scope, priorities and release

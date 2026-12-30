@@ -615,6 +615,69 @@ fn an_unreadable_leftover_does_not_block_a_later_release() {
 }
 
 #[test]
+fn an_empty_file_with_another_name_is_not_a_leftover() {
+    for (at, name) in [
+        (state::Step::ReceiptCreated, TEMP),
+        (state::Step::PayloadCreated, state::PAYLOAD),
+    ] {
+        let f = Fixture::new(Platform::WINDOWS);
+        f.interrupt(at);
+        let path = f.dir.join(name);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        let other = f.dir.parent().unwrap().join("other");
+        fs::hard_link(&path, &other).unwrap();
+        let result = f.verify().and_then(|update| update.stage());
+        assert_eq!(result, Err(Error::UnsafePath));
+        assert!(path.exists() && other.exists());
+        fs::remove_file(&other).unwrap();
+        f.verify().unwrap().stage().unwrap();
+        assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+    }
+}
+
+/// Like the payload above, but the creation failed one step earlier.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_empty_receipt_does_not_block_a_later_release() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(Platform::WINDOWS);
+    f.interrupt(state::Step::ReceiptCreated);
+    let path = f.dir.join(TEMP);
+    let kept = f.names();
+    let leave = |bytes: &[u8]| {
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    };
+    // Content under foreign permissions is not a failed creation.
+    leave(b"other");
+    assert_eq!(f.verify().err(), Some(Error::UnsafePath));
+    assert_eq!(fs::read(&path).unwrap(), b"other");
+    // Nor is an empty folder, a link to an empty file or a socket, which has
+    // no length here either. Windows reports none for folders and links.
+    fs::remove_file(&path).unwrap();
+    let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    assert_eq!(f.verify().err(), Some(Error::UnsafePath));
+    drop(socket);
+    fs::remove_file(&path).unwrap();
+    let other = f.dir.parent().unwrap().join("other");
+    fs::write(&other, b"").unwrap();
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    assert_eq!(f.verify().err(), Some(Error::UnsafePath));
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(f.verify().err(), Some(Error::UnsafePath));
+    fs::remove_dir(&path).unwrap();
+    // It cannot vouch for a payload either.
+    leave(b"");
+    f.write_private(state::PAYLOAD, &f.data);
+    assert_eq!(f.verify().err(), Some(Error::State));
+    fs::remove_file(f.dir.join(state::PAYLOAD)).unwrap();
+    assert_eq!(f.names(), kept);
+    f.verify().unwrap().stage().unwrap();
+    assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+}
+
+#[test]
 fn a_first_copy_signed_by_a_retired_key_does_not_block_updates() {
     let mut f = Fixture::new(Platform::MAC_ARM);
     f.interrupt(state::Step::PayloadSaved);

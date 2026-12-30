@@ -230,6 +230,7 @@ impl App {
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
+            crate::chats::poll::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
         }
@@ -326,8 +327,10 @@ impl App {
             .as_ref()
             .and_then(|p| p.fixture_view((slot - 1) as u8));
         let peer = tg::PeerId(view.map_or(1, |v| i64::from(v.dialog)));
-        crate::model::fixture::load_at(&mut self.model, 10_000, 100_000, peer);
-        if view.is_none() {
+        if view.is_some() {
+            crate::model::fixture::load_at(&mut self.model, 10_000, 100_000, peer);
+        } else {
+            crate::model::fixture::demo(&mut self.model, 10_000, 100_000);
             self.model.ingest(
                 self.model.scope,
                 tg::Event::DialogUnreadMark {
@@ -377,6 +380,7 @@ impl App {
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
+            crate::chats::poll::cancel(&mut self.model);
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
@@ -562,6 +566,7 @@ impl App {
         self.model.typing.clear();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
+        crate::chats::poll::cancel(&mut self.model);
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -2084,6 +2089,7 @@ impl eframe::App for App {
                 });
         }
         crate::attachment::revoke_if_stale(&mut self.model);
+        crate::chats::poll::revoke(&mut self.model);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);
