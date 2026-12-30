@@ -42,7 +42,7 @@ impl Panel {
             return;
         }
         let Ok(request) =
-            REQUEST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            REQUEST.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         else {
             self.error = Some("Опрос недоступен.");
             return;
