@@ -2,7 +2,7 @@
 //! The Telegram worker captures one immutable route, including all retries.
 //! Editing is available before its creation and after joined shutdown.
 use super::App;
-use eframe::egui::{TextEdit, Ui};
+use eframe::egui::{self, TextEdit, Ui};
 use std::net::SocketAddr;
 use zeroize::Zeroize;
 
@@ -15,11 +15,19 @@ impl App {
         }
     }
 
-    pub(super) fn proxy_edited(&self) -> bool {
-        match self.settings.proxy {
-            Some(saved) => self.proxy.parse::<SocketAddr>() != Ok(saved),
-            None => !self.proxy.is_empty(),
+    fn proxy_input(&self) -> Result<Option<SocketAddr>, ()> {
+        if self.proxy.is_empty() {
+            return Ok(None);
         }
+        let address = self.proxy.parse::<SocketAddr>().map_err(|_| ())?;
+        if address.port() == 0 || address.ip().is_multicast() || address.ip().is_unspecified() {
+            return Err(());
+        }
+        Ok(Some(address))
+    }
+
+    pub(super) fn proxy_edited(&self) -> bool {
+        self.proxy_input() != Ok(self.settings.proxy)
     }
 
     pub(super) fn reset_proxy_input(&mut self) {
@@ -46,24 +54,29 @@ impl App {
                 .hint_text("IP:порт или [IPv6]:порт")
                 .char_limit(96),
         );
-        ui.weak("Чтобы подключаться напрямую, очистите поле и сохраните.");
+        // Validation belongs to this draft. A model-wide failure would
+        // outlive cancellation and overwrite unrelated notices.
+        let draft = self.proxy_input();
+        if draft.is_err() {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                "Проверьте адрес и порт SOCKS5.",
+            );
+        } else {
+            ui.weak("Чтобы подключаться напрямую, очистите поле и сохраните.");
+        }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Сохранить").clicked() {
-                if self.proxy.is_empty() {
-                    changed |= self.settings.proxy.take().is_some();
-                } else if let Ok(address) = self.proxy.parse::<SocketAddr>()
-                    && address.port() != 0
-                    && !address.ip().is_multicast()
-                    && !address.ip().is_unspecified()
-                {
-                    changed |= self.settings.proxy != Some(address);
-                    self.settings.proxy = Some(address);
-                    self.reset_proxy_input();
-                } else {
-                    self.model.fail("Проверьте адрес и порт SOCKS5.");
-                }
+            if ui
+                .add_enabled(draft.is_ok(), egui::Button::new("Сохранить"))
+                .clicked()
+                && let Ok(address) = draft
+            {
+                changed |= self.settings.proxy != address;
+                self.settings.proxy = address;
+                self.reset_proxy_input();
             }
-            if self.proxy_edited() && ui.button("Отменить правку").clicked() {
+            if draft != Ok(self.settings.proxy) && ui.button("Отменить правку").clicked()
+            {
                 self.reset_proxy_input();
             }
         });

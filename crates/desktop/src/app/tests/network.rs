@@ -170,10 +170,7 @@ fn invalid_port_blocks_connect_and_unlock_restores_only_the_saved_ipv6_route() {
     assert_eq!(lab.app.settings.proxy, endpoint);
     lab.app.proxy = "[2001:db8::1]:0".into();
     lab.click("Сохранить");
-    assert_eq!(
-        lab.app.model.notice.as_deref(),
-        Some("Проверьте адрес и порт SOCKS5.")
-    );
+    assert!(text(&mut lab).contains("Проверьте адрес и порт SOCKS5."));
     assert_eq!(lab.app.settings.proxy, endpoint);
     lab.click("Готово");
     lab.wait_for_labels(EMPTY, &[(CONNECT, 0)]);
@@ -197,6 +194,68 @@ fn invalid_port_blocks_connect_and_unlock_restores_only_the_saved_ipv6_route() {
     lab.app.go(Page::Settings);
     lab.wait_for_labels("IPv6", &[(address, 1), ("Отменить правку", 0)]);
     check_route(&mut lab, PROXY);
+    assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
+    lab.app.local.take().unwrap().finish();
+}
+
+#[test]
+fn cancelling_or_correcting_an_invalid_route_leaves_no_stale_error_on_connect() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::lab_dir(&temp).unwrap().join("invalid-edit");
+    let mut lab = slot_lab(&root, true);
+    lab.viewport.y = 2400.;
+    lab.app.go(Page::Settings);
+    lab.app.proxy = ADDRESS.into();
+    lab.click("Сохранить");
+    let initial = Some(ADDRESS.parse().unwrap());
+    for invalid in [
+        "192.0.2.27:0",
+        "192.0.2.27:65536",
+        "0.0.0.0:1080",
+        "[ff02::1]:1080",
+        "invalid",
+    ] {
+        lab.app.proxy = invalid.into();
+        lab.click("Сохранить");
+        assert!(text(&mut lab).contains("Проверьте адрес и порт SOCKS5."));
+        assert_eq!(lab.app.settings.proxy, initial);
+        lab.click("Отменить правку");
+        lab.click("Готово");
+        lab.wait_for_labels(
+            EMPTY,
+            &[
+                (CONNECT, 1),
+                (PROXY, 1),
+                ("Проверьте адрес и порт SOCKS5.", 0),
+            ],
+        );
+        assert_eq!(lab.app.proxy, ADDRESS);
+        lab.app.go(Page::Settings);
+    }
+
+    // Local form validation must not overwrite an unrelated error, even
+    // if the operator corrects and saves without pressing Cancel first.
+    let unrelated = "Не удалось сохранить настройки.";
+    lab.app.model.fail(unrelated);
+    lab.app.proxy = "[::]:1080".into();
+    lab.click("Сохранить");
+    assert_eq!(lab.app.model.notice.as_deref(), Some(unrelated));
+    assert!(text(&mut lab).contains("Проверьте адрес и порт SOCKS5."));
+    lab.app.proxy = "192.0.2.27:1081".into();
+    lab.click("Сохранить");
+    assert_eq!(
+        lab.app.settings.proxy,
+        Some("192.0.2.27:1081".parse().unwrap())
+    );
+    lab.click("Готово");
+    lab.wait_for_labels(
+        EMPTY,
+        &[
+            (CONNECT, 1),
+            (unrelated, 1),
+            ("Проверьте адрес и порт SOCKS5.", 0),
+        ],
+    );
     assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
     lab.app.local.take().unwrap().finish();
 }
