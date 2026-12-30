@@ -178,7 +178,7 @@ impl Overview {
                     "Записи сеансов Oblique  {saved} из {}",
                     slots.len()
                 ));
-                ui.weak("Действительность сеанса проверит Telegram при подключении. Сеансы MawGram сюда не входят.");
+                ui.weak("Действительность сеанса проверит Telegram при подключении. Сеансы прежнего клиента сюда не входят.");
                 if let Some(slot) = next_free(snapshot, active)
                     && ui
                         .button(format!("Перейти к свободному месту №{slot}"))

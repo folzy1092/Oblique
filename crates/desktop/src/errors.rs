@@ -50,12 +50,12 @@ pub fn storage(error: oblique_store::Error) -> String {
 pub fn migration(error: oblique_migration::Error) -> String {
     use oblique_migration::Error::*;
     match error {
-        UnsupportedSource => "Выберите поддерживаемую папку MawGram или файл настроек.",
-        UnsupportedSchema => "Выберите настройки MawGram 0.7.0, пресет MawGram v1 или файл Oblique v1 либо v2.",
+        UnsupportedSource => "Выберите папку tdata с extera.json или файл настроек.",
+        UnsupportedSchema => "Выберите extera.json версии 0.7.0, пресет .mawpreset v1 или файл Oblique v1 либо v2.",
         UnsafePath => "Выберите отдельную локальную папку без ссылок и точек повторной обработки.",
         Missing => "Папка или файл не найден. Выберите папку tdata с extera.json или экспортированный пресет.",
         Permission => "Проверьте доступ к исходным файлам и права на личную папку Oblique.",
-        Busy => "Файл занят. Полностью закройте MawGram и повторите попытку.",
+        Busy => "Файл занят. Полностью закройте прежний клиент и повторите попытку.",
         TooLarge => "Файл превышает допустимый размер или слишком сложен для импорта.",
         Malformed => "Файл настроек повреждён. Сохраните оригинал и экспортируйте пресет заново.",
         InvalidSetting => "Один из параметров имеет неверный тип или значение.",

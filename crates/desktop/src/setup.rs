@@ -18,7 +18,7 @@ impl Default for Setup {
 impl Setup {
     pub fn show(&mut self, ui: &mut Ui) {
         ui.strong("Новые места для аккаунтов");
-        ui.label("Количество и порядок в MawGram неизвестны. Выберите, сколько аккаунтов подключить вручную и с какого начать. Каждому нужен отдельный вход в Telegram.");
+        ui.label("Количество и порядок аккаунтов в прежнем клиенте неизвестны. Выберите, сколько аккаунтов подключить вручную и с какого начать. Каждому нужен отдельный вход в Telegram.");
         ui.horizontal_wrapped(|ui| {
             ui.label("Количество");
             if ui.selectable_label(self.count == 1, "Один").clicked() {

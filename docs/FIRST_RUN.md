@@ -25,7 +25,7 @@
 1. Распакуйте [first-run.mawpreset](../qa/first-run.mawpreset) из папки
    `qa` соответствующего архива исходников в обычную локальную папку.
    Файл содержит четыре параметра оформления.
-2. Выберите «Перенести из MawGram» → «Оставить всё в MawGram». Мастер
+2. Выберите «Открыть мастер переноса» → «Оставить всё как есть». Мастер
    вернётся к первому экрану без выбора файлов. Снова откройте мастер,
    выберите «Перенести только настройки» → «Открыть файл пресета». Укажите
    распакованный файл. Ожидаются стиль **baseMD3**, 4 принятых параметра,
@@ -42,7 +42,7 @@
 4. В «Настройках» проверьте **baseMD3**. Не меняйте оформление вручную,
    так как откат отменит и эти изменения. Закройте Oblique, запустите снова
    и разблокируйте той же фразой. Проверьте номер 7 и **baseMD3**.
-5. В «Настройках» выберите «Перенос из MawGram» → «Откатить перенос» →
+5. В «Настройках» выберите «Перенос настроек» → «Откатить перенос» →
    проверьте будущий стиль и предупреждения → «Подтвердить откат».
    Дождитесь сообщения «Перенос отменён».
    Перезапустите и разблокируйте Oblique. Снова проверьте «Место №7».
@@ -50,7 +50,7 @@
    Нажмите «Назад».
    В «Настройках» ожидается **MD3E**. Убедитесь, что файл пресета не изменился.
 
-Для возврата к MawGram закройте Oblique и откройте прежнее приложение.
+Для возврата закройте Oblique и откройте прежнее приложение.
 Не удаляйте профили. Сообщите только версию ОС, модель процессора, формат
 пакета, SHA сборки и первый шаг, где результат разошёлся с ожидаемым.
 Не прикладывайте значения ключей, фразы, коды, снимки экрана с данными
@@ -71,7 +71,7 @@ Gatekeeper may reject this ad-hoc build. The platform paths are listed above.
 1. Extract [qa/first-run.mawpreset](../qa/first-run.mawpreset) from the matching
    source archive to a local folder. Never select personal files or `tdata`.
    Leave **Подключиться к Telegram** untouched throughout this test.
-2. Choose **Перенести из MawGram** → **Оставить всё в MawGram**. Expect the
+2. Choose **Открыть мастер переноса** → **Оставить всё как есть**. Expect the
    welcome screen without a file picker. Open the wizard again and choose
    **Перенести только настройки** → **Открыть файл пресета** and select the
    file. Expect **baseMD3**, 4 accepted, 0 skipped and 0 adjusted.
@@ -86,7 +86,7 @@ Gatekeeper may reject this ad-hoc build. The platform paths are listed above.
 4. Check **baseMD3** in **Настройки**. Leave the appearance unchanged
    because rollback also undoes manual appearance changes. Close, reopen
    and unlock with the same passphrase. Verify slot 7 and **baseMD3**.
-5. In **Настройки**, choose **Перенос из MawGram** → **Откатить перенос** →
+5. In **Настройки**, choose **Перенос настроек** → **Откатить перенос** →
    review the restored style and warning setting → **Подтвердить откат**. Wait for **Перенос отменён**. Close, reopen and
    unlock. Verify **Место №7**. Open **Аккаунты**, check that there are zero
    records out of seven and that slot 7 shows **Выбрано**. Choose **Назад**.

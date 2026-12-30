@@ -15,7 +15,7 @@ use std::{
 type Check<T> = Result<T, &'static str>;
 const TIMEOUT: Duration = Duration::from_secs(20);
 const LAB: &str = "Синтетический стенд   •   сеть отключена";
-const OPEN: &str = "Перенести из MawGram";
+const OPEN: &str = "Открыть мастер переноса";
 const FIXTURE: &str = "Тестовый профиль • 7 аккаунтов";
 
 #[derive(Clone, Copy)]

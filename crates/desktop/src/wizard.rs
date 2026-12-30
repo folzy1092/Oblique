@@ -517,7 +517,7 @@ impl Wizard {
             Ok(Step::Finished(profile, patch)) => {
                 self.status = Some(
                     if profile.is_none() {
-                        "Перенос отменён. Настройки MawGram остались на месте."
+                        "Перенос отменён. Исходные настройки остались на месте."
                     } else if undo {
                         "Восстановлен предыдущий набор настроек Oblique."
                     } else if profile
@@ -617,7 +617,7 @@ impl Wizard {
                             ),
                             (
                                 skipped.local,
-                                "Локальные файлы и списки чатов. Оставлены в MawGram",
+                                "Локальные файлы и списки чатов. Оставлены в прежнем клиенте",
                             ),
                             (
                                 skipped.restricted,
@@ -685,10 +685,10 @@ impl Wizard {
             .as_ref()
             .is_some_and(|plan| plan.summary().loaded_preset().is_some());
         if saved {
-            ui.heading("Проверка набора MawGram");
+            ui.heading("Проверка набора настроек");
             ui.weak("Набор уже сохранён в Oblique. Исходная папка не нужна. Сеансы Telegram останутся без изменений.");
         } else {
-            let title = "Перенести из MawGram";
+            let title = "Открыть мастер переноса";
             if self.plan.is_none() && self.picker.is_none() && !self.busy() && self.undo.is_none() {
                 let mut back = false;
                 ui.horizontal_wrapped(|ui| {
@@ -719,13 +719,13 @@ impl Wizard {
                     ui.label(RichText::new(info).color(p.primary));
                 }
                 ui.colored_label(p.danger, "Перенос без повторного входа недоступен");
-                ui.label("Oblique не может продолжить сеансы MawGram 0.7.0. Если важно сохранить вход во все аккаунты, оставьте их в MawGram.");
-                ui.weak("Для проверки совместимости не требуется открывать папку MawGram или подключаться к Telegram.");
-                if p.action(ui, "Оставить всё в MawGram", true).clicked() {
+                ui.label("Oblique не может продолжить сеансы из версии 0.7.0. Если важно сохранить вход во все аккаунты, оставьте их в прежнем клиенте.");
+                ui.weak("Для проверки совместимости не требуется открывать папку tdata или подключаться к Telegram.");
+                if p.action(ui, "Оставить всё как есть", true).clicked() {
                     return Some(Action::Return { proceed: false });
                 }
                 ui.separator();
-                ui.label("Можно отдельно перенести оформление, проверенные настройки и пресеты. Аккаунты, чаты и черновики останутся в MawGram. Вход по QR или телефону создаст новый сеанс для каждого аккаунта.");
+                ui.label("Можно отдельно перенести оформление, проверенные настройки и пресеты. Аккаунты, чаты и черновики останутся в прежнем клиенте. Вход по QR или телефону создаст новый сеанс для каждого аккаунта.");
                 if p.action(ui, "Перенести только настройки", false).clicked()
                 {
                     self.settings_only = true;
@@ -736,14 +736,14 @@ impl Wizard {
             ui.label(RichText::new("Только локальные настройки и пресеты версии 0.7.0. Исходные файлы останутся без изменений.").color(p.muted));
             ui.add_space(4.);
             if first || lab {
-                ui.label(RichText::new("Для каждого аккаунта потребуется новый вход в Telegram. Старый сеанс останется в MawGram.").color(p.danger));
+                ui.label(RichText::new("Для каждого аккаунта потребуется новый вход в Telegram. Старый сеанс останется в прежнем клиенте.").color(p.danger));
             } else {
-                ui.label("Сеансы и порядок аккаунтов в Oblique сохранятся. Авторизации из MawGram не переносятся.");
+                ui.label("Сеансы и порядок аккаунтов в Oblique сохранятся. Авторизации из других клиентов не переносятся.");
             }
-            ui.collapsing("Что останется в MawGram", |ui| {
+            ui.collapsing("Что останется в прежнем клиенте", |ui| {
                 ui.label("Аккаунты и их порядок, локальные черновики, медиа и загрузки не копируются. Сохраните исходную папку.");
                 ui.label("Плагины и их разрешения не переносятся. Пароли, ключи и данные кошелька не нужны для этого шага.");
-                ui.label("Блокировка приложения и облачный пароль Telegram действуют отдельно. Для возврата закройте Oblique и откройте MawGram.");
+                ui.label("Блокировка приложения и облачный пароль Telegram действуют отдельно. Для возврата закройте Oblique и откройте прежний клиент.");
             });
         }
         if let Some(info) = &self.status {
@@ -811,7 +811,7 @@ impl Wizard {
                 if plan.profile().uses_native_defaults() {
                     ui.label("Файл заменит основной набор. Для отсутствующих параметров будут использованы стандартные настройки Oblique.");
                 } else {
-                    ui.label("Файл v1 заменит основной набор. Для отсутствующих параметров будут использованы стандартные настройки MawGram. Проверьте оформление перед переносом.");
+                    ui.label("Файл v1 заменит основной набор. Для отсутствующих параметров будут использованы стандартные настройки версии 0.7.0. Проверьте оформление перед переносом.");
                 }
             }
             gesture_changes(ui, active.theme, preview.theme);
@@ -851,9 +851,9 @@ impl Wizard {
                         if previous.uses_native_defaults() != plan.profile().uses_native_defaults()
                         {
                             ui.label(if plan.profile().uses_native_defaults() {
-                                "Стандартные значения изменятся с MawGram на Oblique."
+                                "Стандартные значения изменятся с версии 0.7.0 на Oblique."
                             } else {
-                                "Стандартные значения изменятся с Oblique на MawGram."
+                                "Стандартные значения изменятся с Oblique на версию 0.7.0."
                             });
                         }
                         ui.weak("Изменённые, добавленные и удалённые параметры основного набора.");
@@ -962,7 +962,7 @@ impl Wizard {
                 return None;
             }
             if !lab && !profile.presets().is_empty() {
-                ui.strong("Наборы MawGram");
+                ui.strong("Наборы настроек");
                 ui.weak("Названия не перенесены. Выберите набор для сравнения.");
                 let mut selected = None;
                 egui::ScrollArea::vertical()
@@ -1055,14 +1055,14 @@ impl Wizard {
         if !lab {
             ui.checkbox(
                 &mut self.confirmed_closed,
-                "Я проверил версию MawGram 0.7.0 и закрыл приложение",
+                "Я проверил версию приложения (0.7.0) и закрыл приложение",
             );
             ui.add_enabled_ui(self.confirmed_closed, |ui| {
                 if p.action(ui, "Выбрать папку tdata", true).clicked() {
                     self.confirmed_closed = false;
                     self.picker = Some(Picker::new(&ctx, async {
                         let folder = rfd::AsyncFileDialog::new()
-                            .set_title("MawGram 0.7.0 • tdata")
+                            .set_title("Папка tdata • версия 0.7.0")
                             .pick_folder()
                             .await?;
                         Some(Selection::Folder(folder.path().to_owned()))
@@ -1073,7 +1073,7 @@ impl Wizard {
                 self.confirmed_closed = false;
                 self.picker = Some(Picker::new(&ctx, async {
                     let file = rfd::AsyncFileDialog::new()
-                        .add_filter("MawGram", &["mawpreset", "obliquepreset"])
+                        .add_filter("Пресеты", &["mawpreset", "obliquepreset"])
                         .pick_file()
                         .await?;
                     Some(Selection::Preset(file.path().to_owned()))

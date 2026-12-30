@@ -997,12 +997,10 @@ impl App {
             "Версия {} • GPL-3.0-or-later",
             env!("CARGO_PKG_VERSION")
         ));
-        ui.label("Независимый неофициальный клиент на базе Telegram API.");
+        ui.label("Независимый неофициальный клиент Telegram на Rust для Windows и macOS.");
         ui.strong("Авторы и сопровождающие");
         ui.label("@matveykurtov и @cocainemodel");
-        ui.label(
-            "На основе опыта Telegram Desktop Authors, MawGram, exDesktop, exteraGram и AyuGram.",
-        );
+        ui.label("Сведения об авторах сторонних компонентов см. в THIRD_PARTY_NOTICES.md.");
         ui.label("github.com/folzy1092/Oblique");
         ui.label("Лицензия и уведомления включены в исходный код и сборку.");
         if let Some(picker) = &mut self.report_picker {
@@ -1248,11 +1246,11 @@ impl App {
                 .is_some_and(|p| !p.presets().is_empty())
         {
             if self.client.is_none() {
-                if p.action(ui, "Наборы MawGram", false).clicked() {
+                if p.action(ui, "Наборы настроек", false).clicked() {
                     self.go(Page::Wizard);
                 }
             } else {
-                ui.weak("Наборы MawGram доступны в мастере переноса до подключения к Telegram.");
+                ui.weak("Наборы настроек доступны в мастере переноса до подключения к Telegram.");
             }
         }
         if !self.startup.lab {
@@ -1302,7 +1300,8 @@ impl App {
         if p.action(ui, "Готово", true).clicked() {
             self.back();
         }
-        if self.client.is_none() && p.action(ui, "Перенос из MawGram", false).clicked() {
+        if self.client.is_none() && p.action(ui, "Перенос настроек", false).clicked()
+        {
             self.go(Page::Wizard);
         }
         if p.action(ui, "О программе", false).clicked() {
@@ -1354,7 +1353,7 @@ impl App {
                     Waiting => "Проверяем локальную запись Oblique…",
                 });
             }
-            ui.weak("Сеансы MawGram остаются в MawGram. Для подключения нужны параметры API Oblique в системном хранилище.");
+            ui.weak("Действующие сеансы останутся в прежнем клиенте. Для подключения нужны параметры API Oblique в системном хранилище.");
             if self.model.auth == Auth::RestoreRejected && self.client.is_some() {
                 ui.push_id(("new-login", self.model.scope.generation), |ui| {
                     ui.collapsing("Войти заново в тот же аккаунт", |ui| {
@@ -1633,7 +1632,7 @@ impl App {
             && !self.wizard.busy()
         {
             ui.heading(if self.page == Page::Wizard {
-                "Перенос из MawGram"
+                "Перенос настроек"
             } else {
                 "Аккаунты"
             });
@@ -1667,7 +1666,7 @@ impl App {
                 let label = if self.wizard.current.is_some() {
                     "Открыть отчёт о переносе"
                 } else {
-                    "Перенести из MawGram"
+                    "Открыть мастер переноса"
                 };
                 if p.action(ui, label, true).clicked() {
                     self.go(Page::Wizard);
@@ -2173,7 +2172,7 @@ mod tests {
         lab.app.pass_exists = true;
         lab.app.settings = settings;
         lab.app.go(Page::Settings);
-        lab.click("Наборы MawGram");
+        lab.click("Наборы настроек");
         assert_eq!(lab.app.page, Page::Wizard);
         lab.click("Посмотреть набор №2");
         let preview = lab.draw(vec![]);
@@ -2485,7 +2484,7 @@ mod tests {
         let source = base.join("sample.mawpreset");
         let mut first = Lab::new(root.clone(), false);
         first.app.startup.lab = false;
-        first.click("Перенести из MawGram");
+        first.click("Открыть мастер переноса");
         for flags in [
             r#"{"md3":false,"maw_glass":true,"maw_opt_static_md3e":true}"#,
             r#"{"maw_glass":false,"maw_opt_static_md3e":false}"#,
@@ -2514,7 +2513,7 @@ mod tests {
         let mut app = Lab::new(root.clone(), false);
         app.app.startup.lab = false;
         for accept_then_back in [false, true, false] {
-            app.click("Перенести из MawGram");
+            app.click("Открыть мастер переноса");
             let out = app.draw(vec![]);
             let visible = |label: &str| {
                 out.shapes.iter().any(|s| {
@@ -2531,7 +2530,7 @@ mod tests {
                     Shape::Text(text) if text.galley.text() == "Открыть файл пресета")));
                 app.click("Назад");
             } else {
-                app.click("Оставить всё в MawGram");
+                app.click("Оставить всё как есть");
             }
             assert_eq!(app.app.page, Page::Welcome);
             assert!(app.app.client.is_none() && app.app.model.commands.is_empty());
@@ -3886,7 +3885,7 @@ mod tests {
             assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
         };
         let mut lab = Lab::new(root.clone(), false);
-        lab.click("Перенести из MawGram");
+        lab.click("Открыть мастер переноса");
         lab.click("Тестовый профиль • 7 аккаунтов");
         lab.click("Отменить");
         assert!(!root.join("import").exists());

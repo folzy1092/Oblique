@@ -1,12 +1,12 @@
 # Oblique
 
-Независимый неофициальный клиент Telegram на Rust. Авторы порта и
+Мы разрабатываем Oblique на Rust для Windows и macOS. Это независимый неофициальный клиент Telegram. Авторы и
 сопровождающие — **@matveykurtov и @cocainemodel**. Лицензия GPL-3.0-or-later.
 [English](#english) · [План][plan] · [Объём и проверки][scope]
 · [Сборка][packaging] · [Защита данных][security]
 · [Лицензии](#license-and-attribution)
 
-**Альфа-версия для изолированного тестирования.** Сохраните MawGram и его
+**Альфа-версия для изолированного тестирования.** Сохраните прежний клиент и его
 профиль. Подключение семи действующих сеансов без повторного входа
 заблокировано. Не используйте личные данные, не копируйте файлы авторизации
 и не запускайте оба приложения с одним профилем.
@@ -34,9 +34,9 @@ Oblique откроет экран разблокировки.
   длиной от 12 символов и нажмите «Создать локальный профиль». Без подключения
   доступны «Настройки», «Аккаунты», «Локальный плеер» и «Заблокировать».
   Для доступа к чатам нужна авторизация.
-* **Перенос и откат.** Начните с «Перенести из MawGram» по
+* **Перенос и откат.** Начните с «Открыть мастер переноса» по
   [инструкции с тестовым пресетом][first-run]. Для проверки семи
-  пустых мест не нужны MawGram, данные Telegram или ключи API.
+  пустых мест не нужны прежний клиент, данные Telegram или ключи API.
 
 ## Стенд из исходного кода
 
@@ -49,7 +49,7 @@ x64 и инструменты MSVC. Установите Git, rustup и сред
 cargo run --locked -p oblique --features lab -- --lab-wizard
 ```
 
-1. Нажмите «Перенести из MawGram» и выберите «Тестовый профиль • 7 аккаунтов».
+1. Нажмите «Открыть мастер переноса» и выберите «Тестовый профиль • 7 аккаунтов».
    Изучите список перед записью. Для проверки отмены нажмите «Отменить» и
    снова выберите тестовый профиль.
 2. Нажмите «Перенести настройки», затем «Продолжить». В стенде активен
@@ -69,7 +69,7 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 
 | Вход | Текущее поведение |
 |---|---|
-| Выбранная тестовая папка `tdata` MawGram 0.7.0 | Чтение только `extera.json` и необязательного `exd_presets.json` после подтверждения закрытия MawGram |
+| Выбранная тестовая папка `tdata` версии 0.7.0 | Чтение только `extera.json` и необязательного `exd_presets.json` после подтверждения закрытия приложения |
 | Файл `.mawpreset` или `.obliquepreset` | Проверка формата, предварительный отчёт, сохранение совместимых параметров, возможность отката |
 | Активные сеансы, ключи, аккаунты и личные чаты | Доступ к этим данным старого клиента отсутствует. Синтетический сценарий работает отдельно |
 | Плагины | Можно выбрать один файл для проверки описания. Сохранение отключённой копии в зашифрованном карантине требует отдельного согласия |
@@ -77,7 +77,7 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 В [таблице совместимости][matrix] собраны ключи и форматы.
 При экспорте основного набора в `.obliquepreset` Oblique сохраняет, какие
 стандартные значения использовать для пропущенных полей. Файлы v1 используют
-стандартные настройки MawGram, v2 — Oblique. В старых файлах v1 исходный
+стандартные настройки версии 0.7.0, v2 — Oblique. В старых файлах v1 исходный
 выбор мог быть утрачен. Сверьте оформление в предпросмотре. Если перенесены
 только сохранённые наборы, для экспорта сначала примените нужный набор.
 
@@ -89,8 +89,8 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 отдельная команда. Реакции, пересылка и правка входящих сообщений при таком
 выборе остаются отключёнными. Число сохранённых параметров в мастере может превышать
 число видимых изменений. Откат восстанавливает предыдущую версию локального
-импорта. Для возвращения к прежнему клиенту закройте Oblique и откройте
-сохранённый MawGram. Не удаляйте профили, если мастер просит проверить
+импорта. Чтобы вернуться, закройте Oblique и откройте
+прежнее приложение. Не удаляйте профили, если мастер просит проверить
 состояние после сбоя.
 
 ## Проверка сообщений
@@ -112,7 +112,7 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
   Этих значений нет в пакете. Не отправляйте их в отчётах, чатах или CI.
 * Локальная фраза разблокирует хранилище Oblique. Код входа, QR и пароль
   двухэтапной проверки относятся к Telegram. У движка нет поддерживаемого
-  способа открыть авторизацию Qt из MawGram. Вход через QR или телефон
+  способа открыть сеанс из профиля Qt. Вход через QR или телефон
   создаёт новый сеанс. Проверки транспорта здесь используют локальные ответы.
 * При ошибках сети проверьте доступность соединения, IPv6 и адрес SOCKS5 в
   настройках. Изменения сети применяются при следующем подключении.
@@ -131,7 +131,7 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 ## English
 
 Oblique is an independent, unofficial Telegram client in development for
-Apple Silicon macOS (arm64, including M5) and Windows x64. Rust port authors
+Apple Silicon macOS (arm64, including M5) and Windows x64. The client is written in Rust. Authors
 and maintainers are **@matveykurtov and @cocainemodel**. The UI currently uses
 Russian. Use only synthetic profiles in an isolated OS account.
 
@@ -151,9 +151,9 @@ of the following tests. An existing profile opens the unlock screen.
   at least 12 characters twice and select **Создать локальный профиль**.
   Settings, empty account slots, the local player and locking work offline.
   Chat access requires authorization.
-* **Import and rollback.** Start with **Перенести из MawGram** and follow
+* **Import and rollback.** Start with **Открыть мастер переноса** and follow
   the [installer checklist][first-run-en] to check seven empty
-  slots without a Telegram account, project credentials or MawGram.
+  slots without a Telegram account, project credentials or a previous installation.
 
 For the separate lab, install Git, rustup and the [native build tools][packaging]. Run
 `cargo run --locked -p oblique --features lab -- --lab-wizard` from a clean
@@ -166,13 +166,13 @@ Distribution builds reject lab flags. Standard builds run with
 `cargo run --locked -p oblique`.
 
 Keep your existing installation and data intact. The [importer][migration]
-accepts a selected MawGram 0.7.0 test folder containing `extera.json` and
+accepts a selected version 0.7.0 test folder containing `extera.json` and
 optional `exd_presets.json`, a `.mawpreset` or an `.obliquepreset`.
 Check the preview before committing. Undo restores the preceding Oblique
 import. **Live authorization transfer is blocked.** The backend has no safe
 supported reader for existing Qt sessions. Account rosters, messages, media
 and drafts in migration tests are generated. Never place Oblique in a real
-profile or copy authorization files. To return to MawGram, close Oblique and
+profile or copy authorization files. To switch back, close Oblique and
 use the unchanged original installation.
 
 The [transport][transport] needs the project's own API identity
@@ -194,11 +194,9 @@ There is no owner signature, Apple notarization or public release.
 · [Third-party notices](THIRD_PARTY_NOTICES.md)
 · [Reference revision][baseline] · [Design decisions][decisions]
 
-В исходниках [лицензия MawGram][maw-license] лежит в `docs/LICENSE.MawGram`,
-в пакете — в `LICENSE.MawGram` рядом с этим README.
+[Лицензия стороннего кода][maw-license] включена в исходники и сборку.
 
-The [original MawGram license][maw-license] is in `docs/LICENSE.MawGram`
-in the source tree and `LICENSE.MawGram` beside the packaged README.
+The [upstream license][maw-license] ships with the source and the app.
 On Windows these notices are beside `oblique.exe`. On macOS look in
 `Oblique.app/Contents/Resources/Notices/`.
 
