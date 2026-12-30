@@ -23,6 +23,40 @@ pub(crate) const AUDIO: &[&str] = &["wav", "mp3", "flac"];
 pub(crate) const MAX_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const HEADER_BYTES: u64 = 2 * 1024 * 1024;
 
+#[cfg(windows)]
+pub(crate) use oblique_windows_shell::{MediaFileRead, MediaFileVersion};
+
+// Other filesystems keep the full decoder pass until a version that can
+// detect concurrent writes and mapped updates is available for them.
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct MediaFileVersion;
+
+#[cfg(not(windows))]
+pub(crate) struct MediaFileRead;
+
+#[cfg(not(windows))]
+impl MediaFileRead {
+    pub fn open(_: &File, _: u64) -> Option<Self> {
+        None
+    }
+
+    pub fn version(&self) -> MediaFileVersion {
+        MediaFileVersion
+    }
+
+    pub fn stable(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for MediaFileRead {
+    fn drop(&mut self) {
+        // Match the explicit guard-release contract; open never acquires a handle here.
+    }
+}
+
 fn hidden_char(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
@@ -248,6 +282,8 @@ pub(crate) struct Source {
     position: u64,
     read_bytes: u64,
     pub streaming: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub physical_reads: Arc<AtomicU64>,
     ticket: u64,
     active: Arc<AtomicU64>,
 }
@@ -275,6 +311,8 @@ impl Source {
             position: 0,
             read_bytes: 0,
             streaming: Default::default(),
+            #[cfg(test)]
+            physical_reads: Default::default(),
             ticket,
             active,
         })
@@ -311,7 +349,10 @@ impl Read for Source {
             buf[..n].copy_from_slice(&self.prefix[start..start + n]);
             n
         } else {
-            self.file.read(&mut buf[..count])?
+            let n = self.file.read(&mut buf[..count])?;
+            #[cfg(test)]
+            self.physical_reads.fetch_add(n as u64, Ordering::Relaxed);
+            n
         };
         if read == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());

@@ -3,9 +3,11 @@
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod media_file_version;
 mod permissions;
 mod publication;
 mod space;
+pub use media_file_version::{MediaFileRead, MediaFileVersion};
 #[cfg(feature = "lab")]
 pub use permissions::check_private as lab_require_private;
 pub use permissions::{require_local_drive, require_private};

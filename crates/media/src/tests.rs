@@ -678,6 +678,10 @@ fn playback_mp3_uses_physical_duration_for_live_seek_and_finish() {
 
         p.apply(Action::Pause);
         assert_eq!(p.control.check(opened.revision), Err(Failure::Cancelled));
+        assert_eq!(
+            p.control.lock().analysis.is_some(),
+            opened.analysis.is_some()
+        );
         p.apply(Action::Seek(1, requested));
         assert_eq!(p.control.lock().position, target);
         p.apply(Action::Play);
@@ -686,6 +690,8 @@ fn playback_mp3_uses_physical_duration_for_live_seek_and_finish() {
             (end.status, end.position, end.duration),
             (Status::Finished, duration, Some(duration))
         );
+        p.apply(Action::Stop);
+        assert!(p.control.lock().analysis.is_none());
         drop(p);
         oxideav_sysaudio::mock::take_captured();
     }

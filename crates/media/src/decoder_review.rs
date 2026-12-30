@@ -197,3 +197,245 @@ fn review_cancelled_cached_packet_and_signal_change_fail() {
     std::fs::write(&path, data).unwrap();
     assert_eq!(decoded(&path, 0), Err(Failure::Format));
 }
+
+fn accept_first(d: &mut Decoder) -> Option<Mp3Analysis> {
+    let analysis = d.analysis.take();
+    assert!(d.next().unwrap().is_some());
+    analysis.map(|(entry, guard)| {
+        assert!(guard.stable(), "first PCM must match the held file version");
+        entry
+    })
+}
+
+#[test]
+fn timeline_reopens_same_size_edit_and_replacement_with_exact_duration() {
+    let longer = silence(1, 32).repeat(196);
+    let shorter = silence(5, 64).repeat(98);
+    assert_eq!(longer.len(), shorter.len());
+    let (_dir, path) = fixture(&longer);
+    let open = |path: &Path, seek, previous| {
+        Decoder::open_with_analysis(path, seek, 0, Arc::default(), previous)
+    };
+
+    let mut original = open(&path, 0, None).unwrap();
+    assert_eq!(original.duration_ms, Some(5120));
+    let previous = accept_first(&mut original);
+    drop(original);
+    #[cfg(not(windows))]
+    assert!(previous.is_none(), "unsupported platforms must rescan");
+    let mut repeated = open(&path, 5000, previous).unwrap();
+    assert_eq!(repeated.duration_ms, Some(5120));
+    assert_eq!(
+        repeated.cache_hit,
+        previous.is_some(),
+        "positive cache hit or explicit fallback"
+    );
+    if previous.is_none() {
+        eprintln!("media cache unsupported on this filesystem; full scan verified");
+    }
+    let _ = accept_first(&mut repeated);
+    drop(repeated);
+    assert!(matches!(open(&path, 5120, previous), Err(Failure::Seek)));
+
+    let old_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, &shorter).unwrap();
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+    assert!(matches!(open(&path, 5000, previous), Err(Failure::Seek)));
+    let mut edited = open(&path, 0, previous).unwrap();
+    assert_eq!(edited.duration_ms, Some(2560));
+    assert!(
+        !edited.cache_hit,
+        "same-size file edit must not reuse duration"
+    );
+    let edited_entry = accept_first(&mut edited);
+    drop(edited);
+
+    let renamed = path.with_file_name("renamed.mp3");
+    std::fs::rename(&path, &renamed).unwrap();
+    std::fs::write(&path, &longer).unwrap();
+    assert_eq!(
+        open(&renamed, 0, edited_entry).unwrap().duration_ms,
+        Some(2560)
+    );
+    let replacement = open(&path, 5000, edited_entry).unwrap();
+    assert!(!replacement.cache_hit);
+    assert_eq!(replacement.duration_ms, Some(5120));
+    drop(replacement);
+    std::fs::hard_link(&renamed, path.with_file_name("linked.mp3")).unwrap();
+    assert!(matches!(
+        open(&renamed, 0, edited_entry),
+        Err(Failure::Path)
+    ));
+}
+
+#[test]
+fn timeline_exact_eof_disagreement_is_observable() {
+    let (_dir, path) = fixture(&silence(9, 128).repeat(20));
+    let mut d = Decoder::open(&path, 0, 0, Arc::default()).unwrap();
+    d.timeline_frames = d.timeline_frames.map(|n| n + 1);
+    while d.next().unwrap().is_some() {}
+    assert!(d.physical_reads.load(Ordering::Relaxed) > 0);
+    assert!(
+        !d.eof_matches_timeline(),
+        "one PCM frame, even within rounding, must invalidate the cache"
+    );
+    d.timeline_frames = Some(d.frame_count);
+    assert!(d.eof_matches_timeline());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn stale_failure_never_invalidates_a_later_accepted_analysis() {
+    let mut state = crate::State {
+        analysis: Some(Mp3Analysis {
+            version: MediaFileVersion,
+            frames: 123,
+        }),
+        analysis_owner: 8,
+        ..Default::default()
+    };
+    state.invalidate_analysis(7);
+    assert!(state.analysis.is_some());
+    state.invalidate_analysis(8);
+    assert!(state.analysis.is_none());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Windows fixed NTFS USN cache capability and release A/B; no audio device"]
+fn cache_hit_pair_release_windows() {
+    use std::{
+        hash::{DefaultHasher, Hash, Hasher},
+        time::{Duration, Instant},
+    };
+    fn pcm_hash(samples: &[f32]) -> u64 {
+        let mut h = DefaultHasher::new();
+        samples.iter().for_each(|s| s.to_bits().hash(&mut h));
+        h.finish()
+    }
+    struct Probe {
+        elapsed: Duration,
+        bytes: u64,
+        digest: u64,
+        frames: u64,
+        hit: bool,
+        accepted: Option<Mp3Analysis>,
+    }
+    fn probe(path: &Path, seek: u64, previous: Option<Mp3Analysis>) -> Probe {
+        let before = Instant::now();
+        let mut d = Decoder::open_with_analysis(path, seek, 0, Arc::default(), previous).unwrap();
+        let physical = d.physical_reads.clone();
+        let hit = d.cache_hit;
+        let frames = d.timeline_frames.unwrap();
+        let candidate = d.analysis.take();
+        let pcm = d.next().unwrap().unwrap();
+        let accepted = candidate.map(|(entry, guard)| {
+            assert!(guard.stable(), "NTFS version changed before first PCM");
+            entry
+        });
+        let elapsed = before.elapsed();
+        Probe {
+            elapsed,
+            bytes: physical.load(Ordering::Relaxed),
+            digest: pcm_hash(pcm),
+            frames,
+            hit,
+            accepted,
+        }
+    }
+    fn drain(path: &Path, seek: u64, previous: Option<Mp3Analysis>) -> (u64, u64) {
+        let mut d = Decoder::open_with_analysis(path, seek, 0, Arc::default(), previous).unwrap();
+        let mut analysis = d.analysis.take();
+        let mut h = DefaultHasher::new();
+        let mut n = 0;
+        while let Some(pcm) = d.next().unwrap() {
+            if let Some((_, guard)) = analysis.take() {
+                assert!(guard.stable());
+                // Match production: release before draining the track.
+                drop(guard);
+            }
+            pcm.iter().for_each(|s| s.to_bits().hash(&mut h));
+            n += pcm.len() as u64;
+        }
+        assert!(d.eof_matches_timeline());
+        (n, h.finish())
+    }
+    fn stats(mut times: Vec<Duration>) -> (Duration, Duration) {
+        times.sort_unstable();
+        (
+            times[times.len() / 2],
+            times[(times.len() * 95).div_ceil(100) - 1],
+        )
+    }
+    let cbr = silence(9, 128).repeat(6000);
+    let mut vbr = silence(14, 320).repeat(1000);
+    vbr.extend(silence(1, 32).repeat(5000));
+    for (name, data) in [("CBR", cbr), ("VBR", vbr)] {
+        let (_dir, path) = fixture(&data);
+        let seed = probe(&path, 0, None);
+        let entry = seed.accepted.expect("CAPABILITY UNAVAILABLE: fixed local NTFS + deny-write + USN required; no speedup claimed");
+        let duration = (seed.frames * 1000).div_ceil(44_100);
+        assert!(!seed.hit);
+        for seek in [0, duration / 2, duration * 9 / 10] {
+            let mut cold = Vec::new();
+            let mut hot = Vec::new();
+            let mut cold_bytes = Vec::new();
+            let mut hot_bytes = Vec::new();
+            let mut wins = 0;
+            for i in 0..20 {
+                let (a, b) = if i % 2 == 0 {
+                    (probe(&path, seek, None), probe(&path, seek, Some(entry)))
+                } else {
+                    let b = probe(&path, seek, Some(entry));
+                    (probe(&path, seek, None), b)
+                };
+                assert!(
+                    !a.hit && b.hit && a.accepted.is_some() && b.accepted.is_some(),
+                    "cache hit must be real in every pair"
+                );
+                assert_eq!(
+                    (a.digest, a.frames),
+                    (b.digest, b.frames),
+                    "first PCM and exact duration changed"
+                );
+                assert!(
+                    b.bytes < a.bytes,
+                    "cache hit did not reduce compressed source bytes"
+                );
+                wins += usize::from(b.elapsed < a.elapsed);
+                cold.push(a.elapsed);
+                hot.push(b.elapsed);
+                cold_bytes.push(a.bytes);
+                hot_bytes.push(b.bytes);
+            }
+            let a = drain(&path, seek, None);
+            let b = drain(&path, seek, Some(entry));
+            assert_eq!(a, b, "complete PCM sample count/digest must match");
+            assert_eq!(a.0, seed.frames - seek * 44_100 / 1000);
+            let (cm, cp) = stats(cold);
+            let (hm, hp) = stats(hot);
+            println!(
+                "CACHE_AB {name} seek_ms={seek} pairs=20 hits=20 wins={wins} cold_median_us={} cold_p95_us={} warm_median_us={} warm_p95_us={} cold_bytes={:?} warm_bytes={:?} samples={} digest={:016x}",
+                cm.as_micros(),
+                cp.as_micros(),
+                hm.as_micros(),
+                hp.as_micros(),
+                cold_bytes,
+                hot_bytes,
+                a.0,
+                a.1
+            );
+        }
+        for prior in [None, Some(entry)] {
+            assert!(matches!(
+                Decoder::open_with_analysis(&path, duration, 0, Arc::default(), prior),
+                Err(Failure::Seek)
+            ));
+        }
+    }
+}
