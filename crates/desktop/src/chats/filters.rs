@@ -12,6 +12,8 @@ impl DialogFilter {
             Self::All => "Все",
             Self::Unread => "Непрочитанные",
             Self::Pinned => "Закреплённые",
+            Self::Groups => "Группы",
+            Self::Channels => "Каналы",
         }
     }
 
@@ -19,6 +21,7 @@ impl DialogFilter {
     fn caption(self, available: f32) -> (&'static str, f32) {
         match self {
             Self::All => (self.title(), 58.),
+            Self::Groups | Self::Channels => (self.title(), 88.),
             Self::Unread if available < 240. => ("Непроч.", 88.),
             Self::Pinned if available < 240. => ("Закреп.", 88.),
             _ => (self.title(), 142.),
@@ -34,6 +37,8 @@ pub(super) fn empty(m: &Model) -> Option<&'static str> {
         DialogFilter::All => None,
         DialogFilter::Unread => Some("Среди загруженных чатов нет непрочитанных"),
         DialogFilter::Pinned => Some("Среди загруженных чатов нет закреплённых"),
+        DialogFilter::Groups => Some("Среди загруженных чатов нет групп"),
+        DialogFilter::Channels => Some("Среди загруженных чатов нет каналов"),
     }
 }
 
@@ -97,6 +102,8 @@ pub(super) fn search(ui: &mut Ui, m: &mut Model, p: Palette, search_id: egui::Id
                 DialogFilter::All,
                 DialogFilter::Unread,
                 DialogFilter::Pinned,
+                DialogFilter::Groups,
+                DialogFilter::Channels,
             ] {
                 let row = ui.selectable_label(current == filter, filter.title());
                 if button.clicked() && current == filter {

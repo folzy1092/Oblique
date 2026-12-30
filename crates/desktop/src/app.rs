@@ -113,6 +113,7 @@ pub struct App {
     save_at: Option<Instant>,
     save_error: bool,
     draft_writes: usize,
+    latest_draft_scope: Option<Scope>,
     pending: Option<AfterSave>,
     protection: Option<AfterSave>,
     switch_ticket: Option<Arc<()>>,
@@ -122,7 +123,7 @@ pub struct App {
     joining: bool,
     logo: egui::TextureHandle,
     #[cfg(feature = "lab")]
-    lab_drafts: std::collections::HashMap<u64, profile::Drafts>,
+    lab_drafts: std::collections::HashMap<u64, (profile::Drafts, crate::view::View)>,
 }
 
 impl App {
@@ -184,6 +185,7 @@ impl App {
             save_at: None,
             save_error: false,
             draft_writes: 0,
+            latest_draft_scope: None,
             pending: None,
             protection: None,
             switch_ticket: None,
@@ -230,6 +232,7 @@ impl App {
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
+            crate::chats::poll::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
         }
@@ -281,6 +284,7 @@ impl App {
                     versions,
                 )?;
                 self.draft_writes += 1;
+                self.latest_draft_scope = Some(self.model.scope);
             }
             Ok(())
         });
@@ -316,8 +320,9 @@ impl App {
     #[cfg(feature = "lab")]
     fn lab_select(&mut self, slot: u64) {
         if self.model.drafts_ready {
-            self.lab_drafts
-                .insert(self.settings.active, std::mem::take(&mut self.model.drafts));
+            let drafts = std::mem::take(&mut self.model.drafts);
+            let view = std::mem::take(&mut self.model.resume.view);
+            self.lab_drafts.insert(self.settings.active, (drafts, view));
         }
         self.activate(slot);
         let view = self
@@ -326,8 +331,10 @@ impl App {
             .as_ref()
             .and_then(|p| p.fixture_view((slot - 1) as u8));
         let peer = tg::PeerId(view.map_or(1, |v| i64::from(v.dialog)));
-        crate::model::fixture::load_at(&mut self.model, 10_000, 100_000, peer);
-        if view.is_none() {
+        if view.is_some() {
+            crate::model::fixture::load_at(&mut self.model, 10_000, 100_000, peer);
+        } else {
+            crate::model::fixture::demo(&mut self.model, 10_000, 100_000);
             self.model.ingest(
                 self.model.scope,
                 tg::Event::DialogUnreadMark {
@@ -351,8 +358,12 @@ impl App {
                 self.model.notice=Some("Стенд • для этого аккаунта смоделирована ошибка подключения. Черновик доступен.".into());
             }
         }
-        if let Some(drafts) = restored {
+        if let Some((drafts, view)) = restored {
             self.model.drafts = drafts;
+            self.model.resume.view = view;
+            for (&peer, timeline) in &mut self.model.timelines {
+                timeline.restore_cursor = self.model.resume.view.cursor(peer);
+            }
         }
         self.go(Page::Chats);
     }
@@ -377,6 +388,7 @@ impl App {
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
+            crate::chats::poll::cancel(&mut self.model);
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
@@ -562,6 +574,7 @@ impl App {
         self.model.typing.clear();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
+        crate::chats::poll::cancel(&mut self.model);
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -729,6 +742,7 @@ impl App {
                         users: Some(tg::dialog_mute::MuteSetting::Audible),
                         groups: Some(tg::dialog_mute::MuteSetting::Forever),
                         channels: Some(tg::dialog_mute::MuteSetting::Forever),
+                        owner: None,
                     }),
                 ),
                 Command::History { peer, .. } => {
@@ -969,6 +983,7 @@ impl App {
                         self.read_error |= !self.model.drafts_ready;
                         self.model.draft_changed |= self.draft_writes != 0;
                         self.draft_writes = 0;
+                        self.latest_draft_scope = None;
                         self.model
                             .fail("Запись профиля прервана. Повторите сохранение.");
                         saved = saved.or_else(|| self.pending.take());
@@ -976,7 +991,23 @@ impl App {
                     }
                 };
                 match reply {
-                    Reply::DraftSaved => self.draft_writes = self.draft_writes.saturating_sub(1),
+                    Reply::DraftSaved => {
+                        // The writer is FIFO. A receipt for an older pair must
+                        // never unblock a second send ahead of its own save.
+                        self.draft_writes = self.draft_writes.saturating_sub(1);
+                        if self.draft_writes == 0
+                            && self.latest_draft_scope.take() == Some(self.model.scope)
+                            && !self.model.draft_changed
+                        {
+                            if self.save_error {
+                                // An explicit retry needs a new draft receipt,
+                                // even when only the preferences write failed.
+                                self.model.draft_changed = true;
+                            } else {
+                                self.model.confirm_saved_pairs();
+                            }
+                        }
+                    }
                     Reply::Drafts(scope, drafts, view) if scope == self.model.scope => {
                         self.read_error = false;
                         self.model.stage_view(scope, drafts, view);
@@ -1985,6 +2016,16 @@ impl eframe::App for App {
                     });
                 });
         }
+        if self.model.sync_delayed {
+            egui::Panel::top("sync-delayed")
+                .frame(Frame::new().fill(p.high).inner_margin(8))
+                .show(ui, |ui| {
+                    ui.colored_label(
+                        p.danger,
+                        "Синхронизация задерживается. Часть сообщений может отсутствовать.",
+                    );
+                });
+        }
         if let Some(notice) = self.model.notice.clone().or_else(|| {
             (self.save_error || self.read_error).then(|| "Хранилище недоступно.".to_owned())
         }) {
@@ -2100,6 +2141,7 @@ impl eframe::App for App {
                 });
         }
         crate::attachment::revoke_if_stale(&mut self.model);
+        crate::chats::poll::revoke(&mut self.model);
         self.model.request_notify_defaults();
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
@@ -4297,6 +4339,104 @@ mod tests {
         assert!(lab.app.joining && lab.app.shield.is_none());
         assert_eq!(saved_slot(&lab).active, 1);
         lab.app.local.take().unwrap().finish();
+    }
+
+    #[test]
+    fn only_a_current_clean_save_allows_sending_the_promoted_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("paired"), false);
+        let (local, settings) = Local::unlock(
+            &lab.app.startup.root,
+            Zeroizing::new("synthetic-local-pass".into()),
+            true,
+            Settings::default(),
+            lab.ctx.clone(),
+        )
+        .unwrap();
+        lab.app.local = Some(local);
+        lab.app.settings = settings;
+        let peer = tg::PeerId(1);
+        let m = &mut lab.app.model;
+        crate::model::fixture::load(m, 1, 2);
+        m.offline_fixture = false;
+        m.update_composer(&lab.ctx, peer, "Первая".into());
+        m.request_send(peer);
+        let Some(Command::Send {
+            request,
+            ref text,
+            options,
+            ..
+        }) = m.commands.pop()
+        else {
+            panic!("expected the first submission")
+        };
+        m.update_composer(&lab.ctx, peer, "Вторая".into());
+        assert_eq!(m.resume.view.second(peer), Some("Вторая"));
+        assert!(lab.app.save());
+
+        let m = &mut lab.app.model;
+        m.ingest(
+            m.scope,
+            tg::Event::Pending {
+                peer,
+                request: Some(request),
+                text: text.clone(),
+                options,
+                random_id: 66,
+            },
+        );
+        assert_eq!(m.composer(peer), "Вторая");
+        assert!(m.draft_changed);
+        let drain = |lab: &mut Lab| {
+            let start = Instant::now();
+            while lab.app.draft_writes != 0 {
+                lab.app.poll(&lab.ctx);
+                assert!(start.elapsed() < Duration::from_secs(15));
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        drain(&mut lab);
+        lab.app.model.request_send(peer);
+        assert!(lab.app.model.commands.is_empty());
+        // A concurrent preferences error requires a fresh confirmation.
+        assert!(lab.app.save());
+        lab.app.save_error = true;
+        drain(&mut lab);
+        assert!(lab.app.model.draft_changed);
+        lab.app.model.request_send(peer);
+        assert!(lab.app.model.commands.is_empty());
+        lab.app.save_error = false;
+        assert!(lab.app.save());
+        drain(&mut lab);
+        assert!(!lab.app.save_error);
+        lab.app.model.request_send(peer);
+        assert!(
+            matches!(lab.app.model.commands.as_slice(), [Command::Send {text, ..}] if text == "Вторая")
+        );
+        lab.app.local.take().unwrap().finish();
+    }
+
+    #[test]
+    fn lab_slots_keep_both_drafts_and_independent_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("paired-slots"), false);
+        let peer = tg::PeerId(1);
+        let m = &mut lab.app.model;
+        crate::model::fixture::load(m, 1, 2);
+        m.drafts.insert(peer.0, "Первая".into());
+        m.resume.view.set_cursor(peer, Some(4));
+        m.resume.view.set_second(peer, "Вторая".into());
+        m.resume.view.set_cursor(peer, Some(2));
+        lab.app.lab_select(2);
+        assert!(lab.app.model.composer(peer).is_empty());
+        assert!(lab.app.model.resume.view.second(peer).is_none());
+        lab.app.lab_select(1);
+        let m = &mut lab.app.model;
+        assert_eq!(m.composer(peer), "Вторая");
+        assert_eq!(m.timelines[&peer].restore_cursor, Some(2));
+        m.resume.view.drop_second(peer);
+        assert_eq!(m.composer(peer), "Первая");
+        assert_eq!(m.resume.view.cursor(peer), Some(4));
     }
 
     #[test]

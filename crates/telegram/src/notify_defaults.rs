@@ -17,15 +17,21 @@ pub struct NotifyDefaults {
     pub users: Option<MuteSetting>,
     pub groups: Option<MuteSetting>,
     pub channels: Option<MuteSetting>,
+    /// The person who signed in, whose own chat is Saved Messages.
+    pub owner: Option<PeerId>,
 }
 
+/// Replies in production and in the test environment, Verification Codes.
+const SERVICE_CHATS: [PeerId; 3] = [PeerId(1271266957), PeerId(708513), PeerId(489000)];
+
 impl NotifyDefaults {
-    /// The category of one chat, as in `DefaultNotifyType`. A community has
-    /// settings of another kind, and an unavailable group has none.
+    /// The category of one chat, as in `DefaultNotifyType`. A community and
+    /// its chats first follow settings which are not read yet, and an
+    /// unavailable group has none.
     pub fn of(&self, peer: PeerId, group: Option<&GroupInfo>) -> Option<MuteSetting> {
         match group {
             None if peer.0 > 0 => self.users,
-            Some(GroupInfo::Active(group)) => match group.kind {
+            Some(GroupInfo::Active(group)) if !group.community => match group.kind {
                 GroupKind::Broadcast => self.channels,
                 GroupKind::Community => None,
                 _ => self.groups,
@@ -33,7 +39,16 @@ impl NotifyDefaults {
             _ => None,
         }
     }
+
+    /// MawGram never marks these chats as muted, whatever their setting is.
+    pub fn without_badge(&self, peer: PeerId) -> bool {
+        self.owner == Some(peer) || SERVICE_CHATS.contains(&peer)
+    }
 }
+
+/// Longer than a slow answer, much shorter than an ordinary request, because
+/// the user's next command waits for it.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// `Unknown` stands for a value that two sources contradict.
 fn project(settings: &e::PeerNotifySettings) -> DialogMute {
@@ -47,11 +62,14 @@ fn project(settings: &e::PeerNotifySettings) -> DialogMute {
 /// Three categories in the order of `NotifyDefaults`. Empty until the server
 /// has answered for all of them.
 #[derive(Default)]
-pub(crate) struct Loaded(Option<[(DialogMute, Stamp); 3]>);
+pub(crate) struct Loaded {
+    rows: Option<[(DialogMute, Stamp); 3]>,
+    owner: Option<PeerId>,
+}
 
 impl Loaded {
     fn event(&self) -> Event {
-        let [users, groups, channels] = match &self.0 {
+        let [users, groups, channels] = match &self.rows {
             Some(rows) => rows.each_ref().map(|(mute, _)| match mute {
                 DialogMute::Explicit(setting) => Some(*setting),
                 _ => None,
@@ -62,7 +80,16 @@ impl Loaded {
             users,
             groups,
             channels,
+            owner: self.owner,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn known(&self) -> [Option<MuteSetting>; 3] {
+        let Event::NotifyDefaults(d) = self.event() else {
+            unreachable!()
+        };
+        [d.users, d.groups, d.channels]
     }
 
     pub(crate) async fn load(&mut self, wire: &Wire) -> Result<Event, Failure> {
@@ -71,22 +98,28 @@ impl Loaded {
             wire.invoke(&request).await.map(|reply| project(&reply))
         };
         // Together they hold up the next command for one round trip, not three.
-        let (users, groups, channels) = tokio::try_join!(
-            ask(e::InputNotifyPeer::InputNotifyUsers),
-            ask(e::InputNotifyPeer::InputNotifyChats),
-            ask(e::InputNotifyPeer::InputNotifyBroadcasts),
-        )?;
+        let answers = async {
+            tokio::try_join!(
+                ask(e::InputNotifyPeer::InputNotifyUsers),
+                ask(e::InputNotifyPeer::InputNotifyChats),
+                ask(e::InputNotifyPeer::InputNotifyBroadcasts),
+            )
+        };
+        let (users, groups, channels) = tokio::time::timeout(PATIENCE, answers)
+            .await
+            .map_err(|_| Failure::Timeout)??;
         // The replies have no date. An update from the same second wins only
         // when it agrees, exactly as for a page of chats.
         let stamp = Stamp::uncertain(std::time::SystemTime::now());
-        self.0 = Some([users, groups, channels].map(|mute| (mute, stamp)));
+        self.rows = Some([users, groups, channels].map(|mute| (mute, stamp)));
+        self.owner = wire.session.owner()?.map(PeerId);
         Ok(self.event())
     }
 
     /// A later change on any device. Nothing before the first answer, which
     /// is newer than such an update anyway.
     pub(crate) fn changes(&mut self, batch: &UpdateAndPeers, stamp: Stamp) -> Option<Event> {
-        let rows = self.0.as_mut()?;
+        let rows = self.rows.as_mut()?;
         let before = rows.map(|(mute, _)| mute);
         for (update, _) in &batch.0 {
             let e::Update::NotifySettings(update) = update else {

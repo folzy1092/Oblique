@@ -570,6 +570,7 @@ mod tests {
             admin: Box::default(),
             personal: None,
             defaults: None,
+            community: false,
         };
         m.dialogs[0].peer = peer;
         m.dialogs[0].group = Some(GroupInfo::Active(info.clone()).into());

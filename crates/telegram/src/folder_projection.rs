@@ -660,6 +660,22 @@ impl MetadataCache {
         self.rows.values().copied().collect()
     }
 
+    /// A skipped history interval may contain a new top or unread mention.
+    /// Keep loaded peer identity, but no longer treat those old facts as known.
+    pub(crate) fn history_reset(&mut self, peer: Option<PeerId>) {
+        if let Some(peer) = peer {
+            if let Some(row) = self.rows.get_mut(&peer) {
+                row.has_unread_mention = None;
+                row.activity = None;
+            }
+        } else {
+            for row in self.rows.values_mut() {
+                row.has_unread_mention = None;
+                row.activity = None;
+            }
+        }
+    }
+
     /// One explicitly requested, fair batch of already-loaded unresolved or
     /// invalidated metadata. No automatic traversal and no new peer search.
     pub(crate) fn unknown_batch(&mut self) -> Vec<PeerId> {
@@ -956,5 +972,41 @@ pub fn lab_rule_folder(rules: Rules) -> FolderSet {
                 rules,
             })),
         ],
+    }
+}
+
+#[cfg(test)]
+mod history_gap_tests {
+    use super::*;
+    #[test]
+    fn history_gap_invalidates_only_loaded_scoped_facts_until_refresh() {
+        let a = PeerId(-1_000_000_000_007);
+        let b = PeerId(2);
+        let row = |peer| DialogMetadata {
+            peer,
+            kind: Kind::Contact,
+            has_unread_mention: Some(true),
+            activity: Some((20, 100)),
+        };
+        let mut cache = MetadataCache::default();
+        cache.page(vec![row(a), row(b)]);
+        cache.history_reset(Some(a));
+        assert!(cache.rows[&a].has_unread_mention.is_none());
+        assert!(cache.rows[&a].activity.is_none());
+        assert!(cache.rows[&b] == row(b));
+        assert_eq!(cache.unknown_batch(), vec![a]);
+        // A repeated initial page cannot manufacture fresh evidence.
+        assert!(cache.page(vec![row(a)]).is_empty());
+        assert!(cache.rows[&a].activity.is_none());
+        cache.refresh(&[a], vec![row(a)]);
+        assert!(cache.rows[&a] == row(a));
+        cache.history_reset(None);
+        assert!(
+            cache
+                .rows
+                .values()
+                .all(|r| r.activity.is_none() && r.has_unread_mention.is_none())
+        );
+        assert_eq!(cache.rows.len(), 2);
     }
 }

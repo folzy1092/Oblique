@@ -72,6 +72,30 @@ impl FolderState {
         }
     }
 
+    pub fn history_reset(&mut self, scope: Scope, peer: Option<PeerId>) {
+        if let Some(peer) = peer {
+            if let Some(row) = self.metadata.get_mut(&peer) {
+                row.has_unread_mention = None;
+                row.activity = None;
+                if self.custom(scope) {
+                    self.dirty = true;
+                }
+            }
+        } else {
+            for row in self.metadata.values_mut() {
+                row.has_unread_mention = None;
+                row.activity = None;
+            }
+            // A common gap can also hide edits to the folder definitions.
+            // Invalidate pending tickets, keep the explicit refresh affordance.
+            self.book.invalidate(scope);
+            self.unknown = 0;
+            self.limited = false;
+            self.mute_deadline = None;
+            self.dirty = false;
+        }
+    }
+
     pub fn project(
         &mut self,
         scope: Scope,
@@ -630,6 +654,41 @@ mod tests {
         assert_eq!(model.folders.rebuilds, before + 1);
         model.ingest(scope, Event::NotifyDefaults(audible));
         assert!(!model.folders.dirty);
+        // A different account or connection, even with the same peer ID,
+        // cannot change the confirmed category or trigger a projection.
+        for stale in [
+            Scope {
+                account: AccountId(2),
+                ..scope
+            },
+            Scope {
+                generation: 2,
+                ..scope
+            },
+        ] {
+            model.ingest(
+                stale,
+                Event::NotifyDefaults(NotifyDefaults {
+                    users: Some(MuteSetting::Forever),
+                    owner: Some(peer),
+                    ..Default::default()
+                }),
+            );
+            assert!(!model.folders.dirty);
+        }
+        model.ingest(
+            scope,
+            Event::NotifyDefaultsFailed(oblique_telegram::Failure::Busy),
+        );
+        assert!(!model.folders.dirty);
+        model.prepare_folder_frame();
+        assert_eq!(model.folders.rebuilds, before + 1);
+        assert!(
+            model
+                .filtered
+                .iter()
+                .any(|&i| model.dialogs[i].peer == peer)
+        );
         model.ingest(
             scope,
             Event::NotifyDefaults(NotifyDefaults {
@@ -644,5 +703,162 @@ mod tests {
                 .iter()
                 .any(|&i| model.dialogs[i].peer == peer)
         );
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn community_child_inherits_unknown_until_its_own_setting_is_known() {
+        use oblique_telegram::{
+            GroupDetails,
+            dialog_mute::{DialogMute, MuteSetting},
+            folder_projection::{Rules, lab_rule_folder},
+        };
+        let scope = Scope {
+            account: AccountId(1),
+            generation: 1,
+        };
+        let mut model = crate::model::Model::new(scope);
+        crate::model::fixture::load(&mut model, 2, 20);
+        let mut dialog = model.dialogs[0].clone();
+        dialog.archived = false;
+        dialog.mute = DialogMute::Inherit;
+        dialog.peer = PeerId(-1_000_000_000_007);
+        dialog.group = Some(
+            GroupInfo::Active(GroupDetails {
+                kind: GroupKind::Broadcast,
+                members: None,
+                role: None,
+                protected: false,
+                admin: Box::new([]),
+                personal: None,
+                defaults: None,
+                community: true,
+            })
+            .into(),
+        );
+        let peer = dialog.peer;
+        let mut folders = FolderState::default();
+        folders.book.activate(scope);
+        let ticket = folders.book.begin(scope).unwrap();
+        folders.book.complete(
+            ticket,
+            Ok(lab_rule_folder(Rules {
+                channels: true,
+                exclude_muted: true,
+                ..Default::default()
+            })),
+        );
+        folders.book.choose(scope, TabId::Folder(2));
+        let defaults = NotifyDefaults {
+            channels: Some(MuteSetting::Audible),
+            ..Default::default()
+        };
+        let now = Some(UnixTime::new(100).unwrap());
+        let visible = folders
+            .project_at(scope, std::slice::from_ref(&dialog), defaults, now)
+            .unwrap();
+        assert!(visible.peers.is_empty());
+        assert_eq!(visible.unknown, 1);
+        dialog.mute = DialogMute::Explicit(MuteSetting::Audible);
+        let visible = folders.project_at(scope, &[dialog], defaults, now).unwrap();
+        assert_eq!(visible.peers, vec![peer]);
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn scoped_history_gap_removes_only_unconfirmed_mentions_and_all_gap_revokes_tabs() {
+        use oblique_telegram::{
+            Command, Event,
+            dialog_mute::{DialogMute, MuteSetting},
+            folder_projection::{Rules, lab_rule_folder},
+        };
+        let scope = Scope {
+            account: AccountId(1),
+            generation: 1,
+        };
+        let mut model = crate::model::Model::new(scope);
+        crate::model::fixture::load(&mut model, 2, 20);
+        let peers: Vec<_> = model
+            .dialogs
+            .iter_mut()
+            .map(|d| {
+                d.group = None;
+                d.archived = false;
+                d.mute = DialogMute::Explicit(MuteSetting::Forever);
+                d.peer
+            })
+            .collect();
+        let data = |peer| DialogMetadata {
+            peer,
+            kind: Kind::Contact,
+            has_unread_mention: Some(true),
+            activity: Some((20, 100)),
+        };
+        model
+            .folders
+            .update(peers.iter().copied().map(data).collect());
+        let make = || {
+            lab_rule_folder(Rules {
+                contacts: true,
+                exclude_muted: true,
+                ..Default::default()
+            })
+        };
+        model.folders.book.activate(scope);
+        let ticket = model.folders.book.begin(scope).unwrap();
+        model.folders.book.complete(ticket, Ok(make()));
+        model.folder_action(Action::Choose(scope, TabId::Folder(2)));
+        assert_eq!(model.filtered.len(), 2);
+        let a = peers[0];
+        let b = peers[1];
+        let stale = Scope {
+            generation: 2,
+            ..scope
+        };
+        model.ingest(stale, Event::HistoryReset { peer: Some(a) });
+        assert!(!model.folders.dirty);
+        model.ingest(scope, Event::HistoryReset { peer: Some(a) });
+        assert!(model.folders.dirty);
+        model.prepare_folder_frame();
+        assert_eq!(
+            model
+                .filtered
+                .iter()
+                .map(|&i| model.dialogs[i].peer)
+                .collect::<Vec<_>>(),
+            vec![b]
+        );
+        assert!(model.folders.custom(scope));
+        assert!(model.folders.metadata[&a].activity.is_none());
+        assert!(model.folders.metadata[&b].activity.is_some());
+
+        let pending = model.folders.book.begin(scope).unwrap();
+        model.commands.clear();
+        model.ingest(scope, Event::HistoryReset { peer: None });
+        assert!(surface(&model.folders.book, scope) == Surface::Refresh);
+        assert!(!model.folders.custom(scope));
+        assert!(
+            model
+                .folders
+                .metadata
+                .values()
+                .all(|r| r.activity.is_none() && r.has_unread_mention.is_none())
+        );
+        assert!(
+            !model
+                .commands
+                .iter()
+                .any(|c| matches!(c, Command::Folders { .. }))
+        );
+        model.ingest(
+            scope,
+            Event::Folders {
+                ticket: pending,
+                result: Ok(make()),
+                metadata: vec![data(a), data(b)],
+            },
+        );
+        assert!(surface(&model.folders.book, scope) == Surface::Refresh);
+        assert!(model.folders.metadata[&a].activity.is_none());
     }
 }
