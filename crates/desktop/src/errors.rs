@@ -51,7 +51,7 @@ pub fn migration(error: oblique_migration::Error) -> String {
     use oblique_migration::Error::*;
     match error {
         UnsupportedSource => "Выберите поддерживаемую папку MawGram или файл настроек.",
-        UnsupportedSchema => "Поддерживаются настройки MawGram 0.7.0 и пресеты версии 1.",
+        UnsupportedSchema => "Выберите настройки MawGram 0.7.0, пресет MawGram v1 или файл Oblique v1 либо v2.",
         UnsafePath => "Выберите отдельную локальную папку без ссылок и точек повторной обработки.",
         Missing => "Папка или файл не найден. Выберите папку tdata с extera.json или экспортированный пресет.",
         Permission => "Проверьте доступ к исходным файлам и права на личную папку Oblique.",

@@ -98,6 +98,13 @@ fn typed_schema() {
         plan.profile().preferences().differences(&defaults).count(),
         0
     );
+    assert_eq!(
+        plan.profile()
+            .preferences()
+            .explicit_differences(&defaults)
+            .count(),
+        222
+    );
     let export = plan.profile().export_settings().unwrap();
     let path = lab.path("my.obliquepreset");
     fs::write(&path, &export).unwrap();
@@ -107,6 +114,77 @@ fn typed_schema() {
     adapted["settings"]["maw_glass"] = json!(false);
     fs::write(&path, adapted.to_string()).unwrap();
     assert_eq!(preview_preset(&path).unwrap_err(), Error::Checksum);
+}
+
+#[test]
+fn portable_files_keep_their_default_layer_without_becoming_an_overlay() {
+    let lab = Lab::new();
+    let v1 = br#"{"format":"oblique-preferences-v1","settings":{"maw_glass_radius":12},"sha256":"ca023a075594a45c18dd0cffcc58399bc4b2f2b9161f2182410c85027ab02bd8"}"#;
+    let v2 = br#"{"format":"oblique-native-preferences-v2","settings":{"maw_glass_radius":12},"sha256":"a5ee57c9b592f8ebb0dad14dc2679fbc0267b4b2729aced42eafd2e44ab41bc1"}"#;
+    let full = lab.legacy(r#"{"maw_glass_radius":12}"#);
+    let complete = preview_mawgram(&full, MawGramVersion::V0_7_0).unwrap();
+    let fragment = lab.preset(json!({"maw_glass_radius":12}));
+    let sparse = preview_preset(&fragment).unwrap();
+    assert!(!sparse.replaces_from_export() && !complete.replaces_from_export());
+    assert_eq!(complete.profile().export_settings().unwrap(), v1);
+    assert_eq!(sparse.profile().export_settings().unwrap(), v2);
+    let prior = lab.legacy(r##"{"maw_glass":true,"maw_accent_color":"#334455"}"##);
+    fs::write(prior.join("exd_presets.json"), br#"{"one":{"md3":false}}"#).unwrap();
+    let dst = lab.path("destination");
+    let before = preview_mawgram(&prior, MawGramVersion::V0_7_0)
+        .unwrap()
+        .commit(&dst, &GO)
+        .unwrap();
+    let path = lab.path("export.obliquepreset");
+    for (native, bytes) in [(false, &v1[..]), (true, &v2[..])] {
+        fs::write(&path, bytes).unwrap();
+        let plan = preview_preset(&path)
+            .unwrap()
+            .review_against(Some(&before))
+            .unwrap()
+            .inspect_storage(&dst)
+            .unwrap();
+        assert!(plan.sparse_overrides().is_none());
+        assert!(plan.replaces_from_export());
+        assert!(plan.profile().has_main_settings());
+        assert_eq!(plan.profile().uses_native_defaults(), native);
+        assert_eq!(
+            plan.profile()
+                .preferences()
+                .explicit_keys()
+                .collect::<Vec<_>>(),
+            ["maw_glass_radius"]
+        );
+        assert!(plan.profile().presets() == before.presets());
+        assert_eq!(
+            plan.commit(&dst, &AtomicBool::new(true)),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(reopen(&dst).unwrap().as_ref(), Some(&before));
+        let applied = plan.commit(&dst, &GO).unwrap();
+        let restored = reopen(&dst).unwrap().unwrap();
+        assert_eq!(restored, applied);
+        assert_eq!(restored.export_settings().unwrap(), bytes);
+        assert_eq!(rollback(&dst).unwrap().as_ref(), Some(&before));
+        let mut tampered: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        tampered["format"] = json!(if native {
+            "oblique-preferences-v1"
+        } else {
+            "oblique-native-preferences-v2"
+        });
+        fs::write(&path, tampered.to_string()).unwrap();
+        assert_eq!(preview_preset(&path).unwrap_err(), Error::Checksum);
+    }
+    fs::write(&fragment, v2).unwrap();
+    assert_eq!(
+        preview_preset(&fragment).unwrap_err(),
+        Error::UnsupportedSchema
+    );
+    let mut modified: serde_json::Value = serde_json::from_slice(v2).unwrap();
+    modified["settings"]["maw_glass_radius"] = json!(13);
+    fs::write(&path, modified.to_string()).unwrap();
+    assert_eq!(preview_preset(&path).unwrap_err(), Error::Checksum);
+    assert_eq!(reopen(&dst).unwrap(), Some(before));
 }
 
 #[test]

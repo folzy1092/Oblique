@@ -259,6 +259,139 @@ mod tests {
     use std::{fs, sync::atomic::AtomicBool};
 
     #[test]
+    fn portable_native_base_replaces_prior_appearance_across_vault_restart_and_undo() {
+        use crate::profile::Local;
+        use oblique_migration::{MawGramVersion, export_settings_to, preview_mawgram, rollback_if};
+        use zeroize::Zeroizing;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&temp).unwrap();
+        let vault = root.join("vault");
+        let dest = vault.join("import");
+        let cancel = AtomicBool::new(false);
+        let open = |create| {
+            Local::unlock(
+                &vault,
+                Zeroizing::new("synthetic portable appearance".into()),
+                create,
+                Settings {
+                    slots: vec![1, 4, 2, 7, 6, 5, 3],
+                    active: 7,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .unwrap()
+        };
+        let (mut local, mut active) = open(true);
+        let folder = root.join("tdata");
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            folder.join("extera.json"),
+            br##"{"maw_glass":false,"maw_base_md3":true,"maw_accent_color":"#865311",
+                "maw_studio_bg_style":5,"maw_studio_bg_fps":24,"double_click_incoming":5,
+                "double_click_outgoing":5,"chars_counter":false,"exd_paste_guard":false}"##,
+        )
+        .unwrap();
+        let prior = preview_mawgram(&folder, MawGramVersion::V0_7_0)
+            .unwrap()
+            .review_against(None)
+            .unwrap()
+            .commit(&dest, &cancel)
+            .unwrap();
+        assert!(active.apply_change(None, Some(&prior), false, None, true));
+        active.theme.night = Some(true);
+        local.settings(&active).unwrap();
+        let original = serde_json::to_vec(&active).unwrap();
+        let input = root.join("sample.mawpreset");
+        for (name, flags, style) in [
+            ("radius", r#"{"maw_glass_radius":12}"#, (false, true, false)),
+            (
+                "classic",
+                r#"{"md3":false,"maw_base_md3":true}"#,
+                (false, false, true),
+            ),
+            (
+                "glass",
+                r#"{"maw_glass":true,"md3":false,"maw_base_md3":true,
+                "maw_studio_bg_style":3,"maw_opt_static_md3e":true,"double_click_incoming":3,
+                "double_click_outgoing":2,"chars_counter":false,"exd_paste_guard":false}"#,
+                (true, false, true),
+            ),
+        ] {
+            fs::write(
+                &input,
+                format!(r#"{{"format":"mawgram-preset-v1","settings":{flags}}}"#),
+            )
+            .unwrap();
+            let source = preview_preset(&input)
+                .unwrap()
+                .review_against(None)
+                .unwrap();
+            let mut expected = Settings::default();
+            expected.preview_change(Some(source.profile()), source.sparse_overrides(), true);
+            assert_eq!(expected.theme.style_flags(), style);
+            if name == "glass" {
+                assert_eq!(expected.theme.double_click_incoming, DoubleClick::Copy);
+                assert_eq!(expected.theme.double_click_outgoing, DoubleClick::Edit);
+                assert_eq!(expected.wallpaper.style(), 3);
+                assert!(expected.wallpaper.still());
+                assert!(!expected.theme.chars_counter && !expected.paste_guard);
+            } else {
+                assert_eq!(expected.wallpaper.style(), 0);
+                assert!(expected.theme.chars_counter && expected.paste_guard);
+            }
+            let check = |s: &Settings| {
+                assert_eq!(s.theme.style_flags(), style, "{name}");
+                assert!(s.theme == expected.theme, "{name}");
+                assert_eq!(s.wallpaper, expected.wallpaper, "{name}");
+                assert_eq!(s.quick, expected.quick, "{name}");
+                assert_eq!(s.paste_guard, expected.paste_guard, "{name}");
+            };
+            let file = root.join(format!("{name}.obliquepreset"));
+            export_settings_to(source.profile(), &file).unwrap();
+            let plan = preview_preset(&file)
+                .unwrap()
+                .review_against(Some(&prior))
+                .unwrap();
+            assert!(plan.profile().uses_native_defaults());
+            assert!(plan.sparse_overrides().is_none());
+            assert!(plan.profile().preferences() == source.profile().preferences());
+            let mut preview = active.clone();
+            preview.preview_change(Some(plan.profile()), plan.sparse_overrides(), true);
+            check(&preview);
+            let current = plan.commit(&dest, &cancel).unwrap();
+            assert!(active.apply_change(
+                Some(&prior),
+                Some(&current),
+                false,
+                plan.sparse_overrides(),
+                true
+            ));
+            check(&active);
+            local.settings(&active).unwrap();
+            local.finish();
+            (local, active) = open(false);
+            check(&active);
+            assert_eq!(active.active, 7);
+            assert_eq!(active.slots, [1, 4, 2, 7, 6, 5, 3]);
+            let selected = reopen(&dest).unwrap().unwrap();
+            let mut first_run = Settings::default();
+            first_run.restore_import(Some(&selected));
+            check(&first_run);
+            let previous = rollback_if(&dest, &selected, &cancel).unwrap();
+            assert_eq!(previous.as_ref(), Some(&prior));
+            assert!(active.apply_change(Some(&selected), previous.as_ref(), true, None, true));
+            assert_eq!(serde_json::to_vec(&active).unwrap(), original);
+            local.settings(&active).unwrap();
+        }
+        local.finish();
+        let (local, restored) = open(false);
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), original);
+        local.finish();
+    }
+
+    #[test]
     fn double_click_choices_survive_import_sparse_overrides_restart_and_undo() {
         use DoubleClick::{Copy, Disabled, Edit, Forward, Reaction, Reply};
 

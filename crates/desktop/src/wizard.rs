@@ -807,6 +807,13 @@ impl Wizard {
                 plan.storage_estimate(),
             );
             ui.label("Профиль сохранит проверенные значения. Клиент применит часть настроек оформления, чатов и защиты сообщений.");
+            if plan.replaces_from_export() {
+                if plan.profile().uses_native_defaults() {
+                    ui.label("Файл заменит основной набор. Для отсутствующих параметров будут использованы стандартные настройки Oblique.");
+                } else {
+                    ui.label("Файл v1 заменит основной набор. Для отсутствующих параметров будут использованы стандартные настройки MawGram. Проверьте оформление перед переносом.");
+                }
+            }
             gesture_changes(ui, active.theme, preview.theme);
             if active.paste_guard && !preview.paste_guard {
                 ui.colored_label(
@@ -840,20 +847,26 @@ impl Wizard {
                     if plan.sparse_overrides().is_some() {
                         ui.label("В основном наборе изменятся только явно заданные параметры.");
                     }
-                    if self.current.is_none() {
-                        ui.weak(
-                            "Ниже указаны отличия файла от стандартных значений MawGram 0.7.0.",
-                        );
+                    if let Some(previous) = &self.current {
+                        if previous.uses_native_defaults() != plan.profile().uses_native_defaults()
+                        {
+                            ui.label(if plan.profile().uses_native_defaults() {
+                                "Стандартные значения изменятся с MawGram на Oblique."
+                            } else {
+                                "Стандартные значения изменятся с Oblique на MawGram."
+                            });
+                        }
+                        ui.weak("Изменённые, добавленные и удалённые параметры основного набора.");
                     } else {
-                        ui.weak("Ниже указаны отличия от предыдущего импортированного набора.");
+                        ui.weak("Параметры, заданные явно в основном наборе.");
                     }
                     let mut changed = false;
-                    for key in prior.differences(plan.profile().preferences()) {
+                    for key in prior.explicit_differences(plan.profile().preferences()) {
                         changed = true;
                         ui.monospace(key);
                     }
                     if !changed {
-                        ui.label("Отличий в основном наборе нет.");
+                        ui.label("Явно заданные параметры не изменятся.");
                     }
                 });
             }
@@ -994,7 +1007,12 @@ impl Wizard {
                 });
                 return None;
             }
-            if !lab && p.action(ui, "Экспортировать настройки", false).clicked()
+            if !lab && !profile.has_main_settings() {
+                ui.weak("Для экспорта сначала примените один из сохранённых наборов. Основной набор пока пуст.");
+            }
+            if !lab
+                && profile.has_main_settings()
+                && p.action(ui, "Экспортировать настройки", false).clicked()
             {
                 self.confirmed_closed = false;
                 self.picker = Some(Picker::new(&ctx, async {
@@ -1105,6 +1123,53 @@ mod tests {
         assert!(!shown("не открывал её"));
         assert!(!dst.exists());
         frame.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn collection_without_main_settings_explains_how_to_enable_export() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&tmp).unwrap();
+        let source = root.join("tdata");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("extera.json"), b"{}").unwrap();
+        std::fs::write(source.join("exd_presets.json"), br#"{"one":{"md3":false}}"#).unwrap();
+        let stored = mig::preview_mawgram(&source, MawGramVersion::V0_7_0)
+            .unwrap()
+            .profile()
+            .clone();
+        assert_eq!(stored.export_settings(), Err(mig::Error::NoSettings));
+        let loaded = stored
+            .preview_saved_preset(0, false)
+            .unwrap()
+            .profile()
+            .clone();
+        let active = Settings::default();
+        for (current, enabled) in [(stored, false), (loaded, true)] {
+            let mut wizard = Wizard::default();
+            wizard.select(Some(current));
+            let frame = egui::Context::default().run_ui(Default::default(), |ui| {
+                assert!(
+                    wizard
+                        .render(
+                            ui,
+                            active.theme.palette(false),
+                            root.join("import"),
+                            false,
+                            &active,
+                            true
+                        )
+                        .is_none()
+                );
+            });
+            let shown = |text: &str| {
+                frame.shapes.iter().any(
+                    |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(text)),
+                )
+            };
+            assert_eq!(shown("Экспортировать настройки"), enabled);
+            assert_eq!(shown("Для экспорта сначала примените"), !enabled);
+            frame.drop_without_applying_deltas();
+        }
     }
 
     #[test]

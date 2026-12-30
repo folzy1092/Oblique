@@ -212,10 +212,14 @@ impl Profile {
         })
     }
 
+    pub fn has_main_settings(&self) -> bool {
+        self.preferences.len() > 0
+    }
+
     /// Export the reviewed main preferences only. No account slots, identity,
     /// diagnostics, presets or paths are present in this interchange format.
     pub fn export_settings(&self) -> Result<Vec<u8>, Error> {
-        self.preferences.export()
+        self.preferences.export(self.native_base)
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -354,6 +358,12 @@ impl Plan {
         self.sparse.as_ref()
     }
 
+    /// Both Oblique interchange versions replace the reviewed main set.
+    /// A selected .mawpreset or an already saved preset is a sparse edit.
+    pub fn replaces_from_export(&self) -> bool {
+        matches!(&self.input, Input::Files(source, _) if source.is_preset() && !source.applies_explicit_only())
+    }
+
     pub fn summary(&self) -> &Summary {
         self.profile.summary()
     }
@@ -462,7 +472,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), Error> {
 pub enum Error {
     #[error("Choose the exact supported source or an exported MawGram preset.")]
     UnsupportedSource,
-    #[error("Only MawGram 0.7.0 settings and v1 presets are supported.")]
+    #[error("Choose MawGram 0.7.0 settings, a MawGram v1 preset or an Oblique v1/v2 export.")]
     UnsupportedSchema,
     #[error("Choose a separate local directory without links, aliases or parent traversal.")]
     UnsafePath,

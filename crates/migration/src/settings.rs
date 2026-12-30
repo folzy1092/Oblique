@@ -11,6 +11,9 @@ use crate::{
 };
 
 pub(crate) const PORTABLE: &str = "oblique-preferences-v1";
+/// V1 always meant a full set on top of MawGram's defaults. The choice
+/// cannot be recovered from old files which omitted all style switches.
+pub(crate) const PORTABLE_NATIVE: &str = "oblique-native-preferences-v2";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Style {
@@ -250,7 +253,17 @@ impl Preferences {
         self.0.contains_key(key)
     }
 
-    /// Only static, known key names are returned for a preview diff.
+    /// Compare the actual saved overrides without filling missing values.
+    /// An absent field and an explicit default differ when the default
+    /// layer changes or a user has already edited the native preference.
+    pub fn explicit_differences<'a>(
+        &'a self,
+        other: &'a Self,
+    ) -> impl Iterator<Item = &'static str> + 'a {
+        Self::supported_keys().filter(|key| self.0.get(*key) != other.0.get(*key))
+    }
+
+    /// Compare the values after applying MawGram defaults on both sides.
     pub fn differences<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'static str> + 'a {
         Self::supported_keys().filter(|key| {
             self.bool(key) != other.bool(key)
@@ -319,12 +332,20 @@ impl Preferences {
             .unwrap_or([0xA6, 0x97, 0x9C])
     }
 
-    pub(crate) fn digest(&self) -> Result<String, Error> {
+    pub(crate) fn portable_digest(&self, native: bool) -> Result<String, Error> {
         let bytes = serde_json::to_vec(self).map_err(|_| Error::Malformed)?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        let mut digest = Sha256::new();
+        if native {
+            // Include the interpretation in the integrity check. Keep the
+            // original byte sequence for every previously valid V1 file.
+            digest.update(PORTABLE_NATIVE.as_bytes());
+            digest.update([0]);
+        }
+        digest.update(bytes);
+        Ok(format!("{:x}", digest.finalize()))
     }
 
-    pub(crate) fn export(&self) -> Result<Vec<u8>, Error> {
+    pub(crate) fn export(&self, native: bool) -> Result<Vec<u8>, Error> {
         self.validate()?;
         if self.0.is_empty() {
             return Err(Error::NoSettings);
@@ -336,9 +357,9 @@ impl Preferences {
             sha256: String,
         }
         serde_json::to_vec(&Portable {
-            format: PORTABLE,
+            format: if native { PORTABLE_NATIVE } else { PORTABLE },
             settings: self,
-            sha256: self.digest()?,
+            sha256: self.portable_digest(native)?,
         })
         .map_err(|_| Error::Malformed)
     }

@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     AuthStatus, Error, Plan, Preferences, Profile, Summary, journal,
     paths::{self, Identity, Input},
-    settings::{Counts, PORTABLE, parse_rgb},
+    settings::{Counts, PORTABLE, PORTABLE_NATIVE, parse_rgb},
 };
 
 const MAX_CONFIG: u64 = 1024 * 1024;
@@ -181,6 +181,7 @@ impl Source {
         let (snapshot, inputs) = self.read()?;
         let mut counts = Counts::default();
         let mut collection = Vec::new();
+        let mut native_export = false;
         let root = parse_map(&inputs[0].data)?;
         #[cfg(feature = "fixtures")]
         let mut fixture = None;
@@ -211,7 +212,11 @@ impl Source {
                 }
                 Preferences::parse(root, &mut counts)?
             }
-            Kind::Preset { portable, .. } => parse_preset(root, *portable, &mut counts)?,
+            Kind::Preset { portable, .. } => {
+                let (set, native) = parse_preset(root, *portable, &mut counts)?;
+                native_export = native;
+                set
+            }
             #[cfg(feature = "fixtures")]
             Kind::Fixture => {
                 let (profile, prefs) = crate::fixtures::parse(root, &mut counts)?;
@@ -222,6 +227,9 @@ impl Source {
         if counts.accepted == 0 {
             return Err(Error::NoSettings);
         }
+        // A portable export always replaces the reviewed main set. Its
+        // default layer and the merge policy are independent choices.
+        let overlay = self.applies_explicit_only() || preferences.len() == 0;
         let mut profile = Profile {
             summary: Summary {
                 accounts: 0,
@@ -237,7 +245,7 @@ impl Source {
                 source_bytes: inputs.iter().map(|f| f.data.len() as u64).sum(),
                 required_bytes: 0,
             },
-            native_base: self.applies_explicit_only() || preferences.len() == 0,
+            native_base: native_export || overlay,
             preferences,
             presets: collection,
             #[cfg(feature = "fixtures")]
@@ -253,7 +261,7 @@ impl Source {
         profile.validate()?;
         Ok(Plan {
             storage: None,
-            sparse: profile.native_base.then(|| profile.preferences.clone()),
+            sparse: overlay.then(|| profile.preferences.clone()),
             input: crate::Input::Files(self, snapshot),
             selection: crate::Selection::Unspecified,
             profile,
@@ -347,10 +355,16 @@ fn parse_preset(
     mut root: RawMap<'_>,
     portable: bool,
     counts: &mut Counts,
-) -> Result<Preferences, Error> {
+) -> Result<(Preferences, bool), Error> {
+    let native = portable
+        && root.get("format").is_some_and(|value| {
+            serde_json::from_str::<&str>(value.get()).ok() == Some(PORTABLE_NATIVE)
+        });
     format_is(
         &mut root,
-        if portable {
+        if native {
+            PORTABLE_NATIVE
+        } else if portable {
             PORTABLE
         } else {
             "mawgram-preset-v1"
@@ -363,7 +377,8 @@ fn parse_preset(
         if !root.is_empty()
             || counts.skipped.total() != 0
             || counts.adjusted != 0
-            || serde_json::from_str::<&str>(digest.get()).ok() != Some(&prefs.digest()?)
+            || serde_json::from_str::<&str>(digest.get()).ok()
+                != Some(&prefs.portable_digest(native)?)
         {
             return Err(Error::Checksum);
         }
@@ -392,5 +407,5 @@ fn parse_preset(
             }
         }
     }
-    Ok(prefs)
+    Ok((prefs, native))
 }

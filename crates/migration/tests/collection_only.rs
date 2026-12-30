@@ -46,6 +46,49 @@ fn settings() -> (Value, Value) {
     (Value::Object(mapped), Value::Object(skipped))
 }
 
+#[test]
+fn portable_native_keeps_all_mapped_overrides_and_exports_no_skipped_data() {
+    use oblique_migration::{export_settings_to, preview_preset};
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    let root = dir.path().to_owned();
+    #[cfg(not(windows))]
+    let root = dir.path().canonicalize().unwrap();
+    let source = root.join("selected.mawpreset");
+    let target = root.join("portable.obliquepreset");
+    let (mapped, mut mixed) = settings();
+    mixed
+        .as_object_mut()
+        .unwrap()
+        .extend(mapped.as_object().unwrap().clone());
+    let input = json!({"format":"mawgram-preset-v1", "name":"metadata-canary", "settings":mixed});
+    let original = input.to_string();
+    fs::write(&source, &original).unwrap();
+    let first = preview_preset(&source).unwrap();
+    assert_eq!(
+        (first.summary().accepted, first.summary().skipped),
+        (222, 143)
+    );
+    export_settings_to(first.profile(), &target).unwrap();
+    let bytes = fs::read(&target).unwrap();
+    let object: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(object.as_object().unwrap().len(), 3);
+    assert_eq!(object["settings"], mapped);
+    assert!(!String::from_utf8_lossy(&bytes).contains("canary"));
+    let plan = preview_preset(&target)
+        .unwrap()
+        .review_against(None)
+        .unwrap();
+    assert!(plan.replaces_from_export() && plan.sparse_overrides().is_none());
+    assert_eq!((plan.summary().accepted, plan.summary().skipped), (222, 0));
+    let dst = root.join("import");
+    plan.commit(&dst, &AtomicBool::new(false)).unwrap();
+    let after = reopen(&dst).unwrap().unwrap();
+    assert!(after.uses_native_defaults());
+    assert_eq!(after.export_settings().unwrap(), bytes);
+    assert_eq!(fs::read_to_string(source).unwrap(), original);
+}
+
 // A byte comparison cannot detect reads through a symlink or transient writes.
 #[cfg(target_os = "linux")]
 fn watch_decoys(paths: &[&std::path::Path]) -> impl FnOnce() + use<> {

@@ -23,9 +23,16 @@ All source paths below are relative to Telegram/SourceFiles in that revision.
   app. `extera/exd_settings_sync.cpp` stores optional local settings collections
   in `exd_presets.json` (4 MiB and 64 presets). Retain each compatible settings
   set anonymously. No searches for other files, account hashes or OS profiles.
-* The Oblique interchange extension is `.obliquepreset`, format
-  `oblique-preferences-v1`. The SHA-256 covers canonical JSON of the explicit
-  settings object. This detects accidental corruption, and conveys no trust.
+* The Oblique interchange extension is `.obliquepreset`. Both versions
+  replace the main set and preserve saved sets. `oblique-preferences-v1`
+  continues to use MawGram defaults for missing keys. Its SHA-256 covers
+  the canonical JSON of the explicit settings. When the reviewed set uses
+  Oblique defaults, the writer uses `oblique-native-preferences-v2` instead.
+  The SHA-256 covers that exact ASCII tag, one zero byte and the same
+  canonical JSON. This detects accidental corruption and conveys no trust.
+  Older Oblique builds reject v2. A v1 file exported from sparse overrides
+  before this change cannot reveal which defaults were originally intended.
+  Review the preview or re-export the original set with the current build.
   Export omits accounts, source path, report and named presets.
   Use `export_settings_to` for exclusive creation. The selected file must
   be new and outside tdata. Windows publishes the checked stage using a
@@ -39,7 +46,9 @@ All source paths below are relative to Telegram/SourceFiles in that revision.
   consumer implements them. A successful import does not guarantee a UI
   control exists. The preview and reopened report distinguish explicit
   supported choices from settings retained without applying them.
-  Use `Preferences::differences` before confirmation.
+  The wizard uses `Preferences::explicit_differences` for the stored
+  overrides and compares the projected UI separately. The lower-level
+  `Preferences::differences` applies MawGram defaults on both sides.
   Unknown and excluded values are left in the source. New reports retain
   counts only, grouped by plugin, connection, local, restricted and other
   fields. Earlier journals still show their aggregate count. The reader
