@@ -2488,6 +2488,10 @@ mod tests {
         // real wheel event even if the header is already visible.
         lab.viewport = vec2(740., 480.);
         lab.draw(vec![]);
+        // First establish the body is visible in this same smaller viewport.
+        // The initial automatic reveal was already proven without wheel input.
+        reveal(&mut lab, text, true);
+        assert!(visible(&lab.draw(vec![]), text));
         let mut scrolled_away = false;
         for _ in 0..12 {
             lab.draw(vec![
