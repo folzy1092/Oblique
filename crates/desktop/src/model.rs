@@ -1,7 +1,8 @@
 //! Presentation state belongs to exactly one generation of one local account.
 use crate::profile::Drafts;
 use oblique_telegram::{
-    Auth, Command, Dialog, Event, Message, MessageId, PeerId, QrImage, Scope, SendOptions,
+    Auth, Command, Dialog, Event, Message, MessageId, NotifyDefaults, PeerId, QrImage, Scope,
+    SendOptions,
 };
 use std::collections::{HashMap, VecDeque};
 use zeroize::Zeroize;
@@ -289,6 +290,9 @@ pub struct Model {
     pub shot: Option<crate::chats::shot::Shot>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
+    /// What chats inherit, as far as this connection knows.
+    notify_defaults: NotifyDefaults,
+    notify_asked: bool,
     pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
@@ -340,6 +344,8 @@ impl Model {
             shot: None,
             auth: Auth::Offline,
             qr: None,
+            notify_defaults: Default::default(),
+            notify_asked: false,
             typing: Default::default(),
             incoming_call: None,
             dialogs: vec![],
@@ -379,15 +385,33 @@ impl Model {
     pub fn dialog(&self, peer: PeerId) -> Option<&Dialog> {
         self.indices.get(&peer).map(|&i| &self.dialogs[i])
     }
+    /// What this chat inherits when it has no mute setting of its own.
+    pub(crate) fn mute_default(
+        &self,
+        dialog: &Dialog,
+    ) -> Option<oblique_telegram::dialog_mute::MuteSetting> {
+        self.notify_defaults
+            .of(dialog.peer, dialog.group.as_deref())
+    }
+
+    /// Once per connection, after the first chats and what they asked for.
+    pub(crate) fn request_notify_defaults(&mut self) {
+        if self.auth == Auth::Authorized && !self.notify_asked && !self.dialogs.is_empty() {
+            self.notify_asked = true;
+            self.commands.push(Command::NotifyDefaults);
+        }
+    }
+
     /// Only confirmed mute policies get a badge. No category defaults are
-    /// assumed while the adapter has no verified category snapshot.
+    /// assumed until the server has named them.
     pub(crate) fn dialog_muted_until(&self, peer: PeerId, now: i64) -> Option<i64> {
         use oblique_telegram::dialog_mute::{MuteState, UnixTime};
         if self.auth != Auth::Authorized || self.group_unavailable(peer) {
             return None;
         }
         let dialog = self.dialog(peer)?;
-        match dialog.mute.effective(None, UnixTime::new(now).ok()?) {
+        let category = self.mute_default(dialog);
+        match dialog.mute.effective(category, UnixTime::new(now).ok()?) {
             MuteState::MutedForever => Some(i64::MAX),
             MuteState::MutedUntil(at) => Some(at.seconds()),
             MuteState::Audible | MuteState::Unknown => None,
@@ -1002,6 +1026,8 @@ impl Model {
                     self.primary = None;
                     self.secondary = None;
                     self.split_pick = false;
+                    self.notify_defaults = Default::default();
+                    self.notify_asked = false;
                     self.send_options = HashMap::new();
                     self.send_requested = HashMap::new();
                     self.reads = HashMap::new();
@@ -1149,6 +1175,17 @@ impl Model {
                 dialogs,
                 more,
             } => self.append_dialogs(archived, dialogs, more),
+            Event::NotifyDefaults(defaults) => {
+                let known = |d: NotifyDefaults| [d.users, d.groups, d.channels];
+                // An update may only say that a value is no longer certain.
+                let mut lost = known(self.notify_defaults).into_iter().zip(known(defaults));
+                if lost.any(|(old, new)| old.is_some() && new.is_none()) {
+                    self.notify_asked = false;
+                }
+                self.notify_defaults = defaults;
+            }
+            // The marks stay as they are. The next connection asks again.
+            Event::NotifyDefaultsFailed => (),
             Event::Groups(changes) => {
                 let mut refilter = false;
                 for (peer, info) in changes {
@@ -1629,6 +1666,82 @@ mod tests {
         m.ingest(scope(), Event::Auth(Auth::Offline));
         m.ingest(scope(), update(until));
         assert!(m.dialogs.is_empty());
+    }
+
+    #[test]
+    fn chats_without_their_own_setting_follow_the_account_wide_ones() {
+        use oblique_telegram::dialog_mute::{DialogMute, MuteSetting};
+        let mut m = Model::new(scope());
+        m.ingest(scope(), Event::Auth(Auth::Authorized));
+        m.commands.clear();
+        let asked = |m: &mut Model| {
+            m.request_notify_defaults();
+            let commands = std::mem::take(&mut m.commands);
+            let defaults = |c: &&Command| matches!(c, Command::NotifyDefaults);
+            commands.iter().filter(defaults).count()
+        };
+        assert_eq!(asked(&mut m), 0, "the list comes first");
+        m.ingest(scope(), page(false, 1..=4, true));
+        assert_eq!(asked(&mut m), 1);
+        m.ingest(scope(), page(false, 5..=8, false));
+        m.ingest(scope(), page(true, 9..=10, false));
+        assert_eq!(asked(&mut m), 0, "once per connection");
+
+        let set = |mute| Event::DialogMute {
+            peer: PeerId(3),
+            mute,
+        };
+        let defaults = |users| {
+            Event::NotifyDefaults(NotifyDefaults {
+                users,
+                ..Default::default()
+            })
+        };
+        let marked = |m: &Model| m.dialog_muted_until(PeerId(3), 50).is_some();
+        m.ingest(scope(), set(DialogMute::Inherit));
+        assert!(!marked(&m), "nothing is guessed before the answer");
+        m.ingest(scope(), defaults(Some(MuteSetting::Forever)));
+        assert!(marked(&m));
+        // The chat's own setting is stronger, an uncertain one says nothing.
+        for mute in [
+            DialogMute::Explicit(MuteSetting::Audible),
+            DialogMute::Unknown,
+        ] {
+            m.ingest(scope(), set(mute));
+            assert!(!marked(&m));
+        }
+        m.ingest(scope(), set(DialogMute::Inherit));
+        m.ingest(scope(), Event::NotifyDefaultsFailed);
+        assert!(marked(&m), "a refused refresh keeps the last answer");
+        let until = MuteSetting::from_protocol(1200).unwrap();
+        m.ingest(scope(), defaults(Some(until)));
+        assert_eq!(m.dialog_muted_until(PeerId(3), 1199), Some(1200));
+        assert_eq!(m.dialog_muted_until(PeerId(3), 1200), None);
+        assert_eq!(asked(&mut m), 0);
+
+        // Contradicting updates: unmark now, ask once, never in a loop.
+        m.ingest(scope(), defaults(None));
+        assert!(!marked(&m));
+        assert_eq!(asked(&mut m), 1);
+        m.ingest(scope(), defaults(None));
+        m.ingest(scope(), Event::NotifyDefaultsFailed);
+        assert_eq!(asked(&mut m), 0);
+
+        // Another account or connection knows nothing about it.
+        m.ingest(scope(), defaults(Some(MuteSetting::Forever)));
+        let other = Scope {
+            generation: 7,
+            ..scope()
+        };
+        m.ingest(other, defaults(Some(MuteSetting::Audible)));
+        assert!(marked(&m));
+        m.ingest(scope(), Event::Auth(Auth::Offline));
+        m.ingest(scope(), Event::Auth(Auth::Authorized));
+        assert_eq!(asked(&mut m), 0, "the list comes first");
+        m.ingest(scope(), page(false, 1..=4, false));
+        m.ingest(scope(), set(DialogMute::Inherit));
+        assert!(!marked(&m));
+        assert_eq!(asked(&mut m), 1);
     }
 
     #[test]

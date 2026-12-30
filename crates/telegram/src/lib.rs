@@ -13,9 +13,11 @@ mod documents;
 mod forward;
 mod groups;
 mod mute;
+mod notify_defaults;
 pub use calls::IncomingCall;
 pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
+pub use notify_defaults::NotifyDefaults;
 mod outbox;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
@@ -202,6 +204,8 @@ pub enum Command {
     Dialogs {
         archived: bool,
     },
+    /// Read what chats without their own mute setting inherit.
+    NotifyDefaults,
     History {
         peer: PeerId,
         request: u64,
@@ -324,6 +328,10 @@ pub enum Event {
         archived: bool,
         error: Failure,
     },
+    /// Presentation only, like `DialogMute`. Replaces all three categories.
+    NotifyDefaults(NotifyDefaults),
+    /// The user did not ask for them, so this needs no message.
+    NotifyDefaultsFailed,
     /// Presentation only. Never changes notification delivery or send options.
     DialogMute {
         peer: PeerId,
@@ -815,6 +823,7 @@ pub enum FailureScope {
     Forward(u64),
     Shot(u64),
     Dialogs(bool),
+    NotifyDefaults,
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
@@ -851,6 +860,7 @@ impl FailureScope {
                 error,
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
+            Self::NotifyDefaults => Event::NotifyDefaultsFailed,
             Self::Send(peer, request) => Event::SendFailed {
                 peer,
                 request,
@@ -870,6 +880,7 @@ impl Command {
     pub fn failure_scope(&self) -> FailureScope {
         match *self {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
+            Self::NotifyDefaults => FailureScope::NotifyDefaults,
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {
                 peer, id, request, ..
