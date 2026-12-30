@@ -118,7 +118,7 @@ async fn an_empty_list_is_an_answer_but_not_modified_and_refusals_are_not() {
     assert!(rows(&mut rx).is_empty());
 
     let (result, mut rx) = ask(reply_with(e::contacts::Contacts::NotModified)).await;
-    assert_eq!(result, Err(Failure::Protocol));
+    assert_eq!(result, Err(Failure::Unsupported));
     assert!(rx.try_recv().is_err());
 
     let (result, mut rx) = ask((
