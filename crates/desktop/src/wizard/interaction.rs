@@ -536,3 +536,46 @@ fn preset_polygon_preview_retains_the_exported_shape_and_only_warns_on_explicit_
         assert_eq!(usize::from(reopened.active.theme.shape), shape);
     }
 }
+
+#[test]
+fn saved_polygons_use_the_full_config_range_without_a_portable_file_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::lab_dir(&tmp).unwrap();
+    let source = root.join("tdata");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("extera.json"), b"{}").unwrap();
+    fs::write(
+        source.join("exd_presets.json"),
+        br#"{"one":{"maw_avatar_shape":8}}"#,
+    )
+    .unwrap();
+    let plan = mig::preview_mawgram(&source, MawGramVersion::V0_7_0)
+        .unwrap()
+        .review_against(None)
+        .unwrap();
+    plan.commit(&root.join("import"), &AtomicBool::new(false))
+        .unwrap();
+    let mut w = Window::open(&root, true);
+    let saved = w
+        .wizard
+        .current
+        .as_ref()
+        .unwrap()
+        .preview_saved_preset(0, false)
+        .unwrap();
+    assert_eq!(
+        saved
+            .sparse_overrides()
+            .unwrap()
+            .integer("maw_avatar_shape"),
+        Some(8)
+    );
+    w.wizard.plan = Some(saved);
+    let mut text = w.text();
+    for _ in 0..6 {
+        w.scroll_down();
+        text.push_str(&w.text());
+    }
+    assert!(text.contains("Шестиугольник"));
+    assert!(!text.contains("MawGram 0.7.0 · Солнце"));
+}

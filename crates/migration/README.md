@@ -20,6 +20,8 @@ All source paths below are relative to Telegram/SourceFiles in that revision.
   The 0.7.0 preset reader limits this field to 6 (Sun), even though
   `extera/maw_glass.cpp` supports 0 through 8. An inherited shape or a
   direct import of the main settings does not trigger this comparison.
+  Saved sets from `exd_presets.json` also use the full range in MawGram
+  (`extera/exd_settings_sync.cpp` calls `Config::importJson`).
 * Portable and installed builds share the working directory layout. The
   version-gated directory reader accepts an explicitly chosen `tdata` folder.
   `extera/extera_config.cpp` stores sparse overrides in `extera.json`

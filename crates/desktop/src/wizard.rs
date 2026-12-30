@@ -83,9 +83,7 @@ fn preset_avatar(ui: &mut egui::Ui, plan: &Plan, p: Palette) {
             ));
         });
     }
-    ui.weak(
-        "Oblique сохранит форму из файла. При применении такого пресета MawGram выбирает «Солнце».",
-    );
+    ui.weak("При импорте этого файла MawGram 0.7.0 выберет «Солнце».");
 }
 
 fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
@@ -1017,7 +1015,9 @@ impl Wizard {
                     ui.label("Файл v1 заменит основной набор. Для отсутствующих параметров будут использованы стандартные настройки версии 0.7.0. Проверьте оформление перед переносом.");
                 }
             }
-            preset_avatar(ui, plan, p);
+            if !saved {
+                preset_avatar(ui, plan, p);
+            }
             gesture_changes(ui, active.theme, preview.theme);
             if active.paste_guard && !preview.paste_guard {
                 ui.colored_label(
