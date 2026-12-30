@@ -192,6 +192,21 @@ def probe(exe, mesa):
             child.wait(timeout=10)
 
 
+def check_windows(exe, local, mesa):
+    check_profile(local, created=mesa)
+    success = probe(exe, mesa)
+    check_profile(local, created=True)
+    if not success:
+        return False
+    data = local / "folzy1092" / "Oblique" / "data"
+    original = data.stat()
+    require(probe(exe, mesa), "Failed to reopen the same empty profile")
+    check_profile(local, created=True)
+    require(os.path.samestat(original, data.stat()), "Restart replaced the private directory")
+    print("Restart preserved the same empty profile.")
+    return True
+
+
 def main():
     require(os.name == "nt" and eligible(os.environ), "Only the hosted Windows build can run this")
     require(sys.argv[1:] in ([], ["--mesa"]), "Unknown test mode")
@@ -206,10 +221,7 @@ def main():
                 src = Path(os.environ["RUNNER_TEMP"]) / "oblique-ci-gl" / library
                 (exe.parent / library).write_bytes(src.read_bytes())
         local = known_local_app_data()
-        check_profile(local, created=mesa)
-        success = probe(exe, mesa)
-        check_profile(local, created=True)
-        if not success:
+        if not check_windows(exe, local, mesa):
             print("::warning::Native window startup returned 1. Retrying with the pinned software driver.")
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
                 print("fallback=true", file=out)

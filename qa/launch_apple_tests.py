@@ -111,6 +111,20 @@ class LaunchTests(unittest.TestCase):
             child.kill.assert_called_once_with()
             self.assertEqual(child.wait.call_count, 2)
 
+    def test_restart_requires_the_same_private_directory_and_two_probes(self):
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(smoke, "launch_once") as start, patch.object(smoke, "verify_profile") as check:
+                work = Path(tmp)
+                home = work / "home"
+                check.side_effect = [work.stat(), (Path(tmp).parent if replaced else work).stat()]
+                if replaced:
+                    with self.assertRaisesRegex(smoke.StartupError, "replaced"):
+                        smoke.launch("binary", "probe", work)
+                else:
+                    smoke.launch("binary", "probe", work)
+                self.assertEqual([c.args for c in start.call_args_list], [("binary", "probe", work, home)] * 2)
+
     def test_timeout_does_not_leak_secrets_or_leave_a_child(self):
         with tempfile.TemporaryDirectory() as tmp, patch("subprocess.Popen") as popen, \
                 patch.dict(os.environ, {"GITHUB_TOKEN": "secret", "DYLD_INSERT_LIBRARIES": "unsafe"}), \

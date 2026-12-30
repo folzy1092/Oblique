@@ -75,7 +75,9 @@ earlier 4.4.0 dependency triggered RUSTSEC-2026-0724. Recheck every lock change.
   ordering. Replacements within one prerelease are allowed for dev testing.
   The portable package requires no installer and uses the same per-user
   Oblique data directory. Do not start both on one profile. The Actions-only
-  test checks installation, repair, removal and preservation of unrelated files.
+  test compares every installed file against the portable ZIP. It checks
+  repair of a missing README, removal of the application files, shortcut
+  and registry marker, and preservation of two unrelated files.
 * macOS verifies the CPU, library paths, local seal and mounted read-only DMG.
   The packager compares the ZIP and mounted app file by file, including modes.
   The [Apple Silicon review](reviews/apple-silicon.md) records the inspected
@@ -140,6 +142,12 @@ graphics driver. An early exit triggers a recorded warning and a retry with
 a fixed software OpenGL driver only in a temporary test directory. An
 unsuccessful host-driver launch remains an open compatibility issue even if
 software rendering succeeds. The archive contains no extra graphics driver.
+
+Each probe launches the same executable twice. Both windows must be
+visible, and the application data directory must remain empty and keep
+its identity. The macOS probe terminates its own child after observation.
+Windows closes the window and checks the exit code. A failed second
+launch fails the job.
 
 Both checks require a clean, disposable hosted machine. Neither enters a
 passphrase, opens the user's profile, or requests a Telegram connection.

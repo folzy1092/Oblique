@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Start only this job's Apple Silicon development ZIP on a disposable Actions Mac.
 
-This checks a first-launch window and private directory. It cannot certify Finder
+This checks launch, restart and a private directory. It cannot certify Finder
 or Gatekeeper behavior, contents of the window, or physical M5 compatibility.
 """
 
@@ -114,16 +114,21 @@ def observe(child, probe, work):
     raise StartupError("No stable window on the main display within 30 seconds")
 
 
-def launch(binary, probe, work):
-    home = work / "home"
-    home.mkdir(mode=0o700)
+def verify_profile(home):
+    profile = home / "Library/Application Support" / APP_ID
+    if not (profile.is_dir() and profile.resolve() == profile and
+            stat.S_IMODE(profile.stat().st_mode) == 0o700 and profile.stat().st_uid == os.getuid()):
+        raise StartupError("Missing private startup directory")
+    if any(profile.iterdir()):
+        raise StartupError("Unattended startup created profile contents")
+    return profile.stat()
+
+
+def launch_once(binary, probe, work, home):
     child = subprocess.Popen([binary], cwd=home, env=environment(home), **QUIET)
     try:
         observe(child, probe, work)
-        profile = home / "Library/Application Support" / APP_ID
-        if not (profile.is_dir() and profile.resolve() == profile and
-                stat.S_IMODE(profile.stat().st_mode) == 0o700 and profile.stat().st_uid == os.getuid()):
-            raise StartupError("Missing private startup directory")
+        verify_profile(home)
         if child.poll() is not None:
             raise StartupError("App exited before the end of the check")
     finally:
@@ -135,6 +140,16 @@ def launch(binary, probe, work):
                 child.kill()
                 child.wait(timeout=5)
                 raise StartupError("App failed to stop on SIGTERM") from None
+
+
+def launch(binary, probe, work):
+    home = work / "home"
+    home.mkdir(mode=0o700)
+    launch_once(binary, probe, work, home)
+    original = verify_profile(home)
+    launch_once(binary, probe, work, home)
+    if not os.path.samestat(original, verify_profile(home)):
+        raise StartupError("Restart replaced the private directory")
 
 
 def main():
@@ -156,7 +171,7 @@ def main():
             probe = work / "probe"
             subprocess.run(["/usr/bin/xcrun", "swiftc", ROOT / "qa/mac_launch.swift", "-o", probe],
                            timeout=120, **options)
-            stage = "first launch and window observation"
+            stage = "first launch, restart and window observation"
             launch(app / "Contents" / executable, probe, work)
         stage = "final ZIP comparison"
         require(digest(archive) == archive_hash, "ZIP changed during smoke test")
@@ -165,7 +180,7 @@ def main():
     except Exception:
         # Never forward application output, filenames or native tool diagnostics to Actions.
         sys.exit(f"Apple Silicon package smoke test failed during {stage}")
-    print(f"Apple Silicon app ZIP {archive_hash} opened a visible window on a fresh private profile")
+    print(f"Apple Silicon app ZIP {archive_hash} opened a visible window twice on the same empty private profile")
 
 
 if __name__ == "__main__":

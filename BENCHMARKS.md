@@ -30,6 +30,12 @@ every 257 rows. The test compares every field against the earlier Rust
 `Vec::append` path from `d5469a8`, then deletes 10,000 IDs per model and
 checks the complete surviving order. Run it separately from timing trials.
 
+The native development workflow runs this otherwise ignored test on each
+selected target before packaging. It checks for a complete synthetic run
+and records the row buffer sizes. These are allocation capacities for the
+two Rust implementations. Neither process memory nor a comparison against
+MawGram can be inferred from these numbers.
+
 ```sh
 cargo test --locked --release -p oblique --features lab model::scaling -- --include-ignored --nocapture --test-threads=1
 ```

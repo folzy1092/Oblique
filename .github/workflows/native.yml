@@ -59,6 +59,13 @@ jobs:
           python -B qa/launch_apple_tests.py
       - name: Test optimized workspace including isolated lab fixtures
         run: cargo test --workspace --locked --release --all-features
+      - name: Check seven independent paged histories against the reference buffer
+        run: |
+          set -eo pipefail
+          cargo test --workspace --locked --release --all-features model::scaling::seven_accounts_paged_history \
+            -- --exact --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/history-check.log"
+          grep -F 'models=7 page=50 prepends=13993' "$RUNNER_TEMP/history-check.log"
+          grep -F 'after_live_bytes=' "$RUNNER_TEMP/history-check.log"
       - name: Build, inspect and verify development packages with lab disabled
         id: bundle
         run: python packaging/build.py --platform ${{ matrix.platform }}

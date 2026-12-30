@@ -140,6 +140,22 @@ class WindowsLaunch(unittest.TestCase):
                 RuntimeError, "profile link"):
             launch.check_profile(self.root, False)
 
+    def test_restart_failure_cannot_trigger_driver_substitution(self):
+        data = self.root / "folzy1092/Oblique/data"
+        def sequence(*args):
+            if data.exists():
+                return False
+            data.mkdir(parents=True)
+            return True
+
+        with patch.object(launch, "probe", side_effect=sequence) as start:
+            with self.assertRaisesRegex(RuntimeError, "reopen"):
+                launch.check_windows("exe", self.root, False)
+            self.assertEqual(start.call_count, 2)
+        with patch.object(launch, "probe", return_value=True) as start:
+            self.assertTrue(launch.check_windows("exe", self.root, True))
+            self.assertEqual(start.call_count, 2)
+
     @patch("launch_windows.time.sleep")
     @patch("launch_windows.own_window", return_value=True)
     @patch("launch_windows.subprocess.Popen")
