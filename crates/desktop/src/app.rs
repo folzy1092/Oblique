@@ -1466,7 +1466,10 @@ impl App {
             "Открыть Oblique"
         });
         if create && let Some(setup) = self.setup.as_mut() {
-            setup.show(ui);
+            setup.show(ui, p);
+            if setup.editing() {
+                return;
+            }
         }
         ui.label(
             "Локальная парольная фраза защищает данные на этом устройстве. Никому её не сообщайте.",
@@ -1519,7 +1522,7 @@ impl App {
                 } else {
                     self.settings.clone()
                 };
-                if let Some(setup) = self.setup
+                if let Some(setup) = &self.setup
                     && (!create
                         || self.local.is_some()
                         || self.startup.lab
@@ -2997,6 +3000,128 @@ mod tests {
 
     #[test]
     fn new_vault_from_reviewed_preferences_prepares_only_empty_slots() {
+        check_new_vault(7, [1, 2, 3, 4, 5, 6, 7], |lab| {
+            lab.click("Семь");
+            lab.click("Последний");
+            lab.click("Назад");
+            assert_eq!(lab.app.page, Page::Wizard);
+            assert!(lab.app.setup.is_none());
+            assert_eq!(lab.app.settings.slots, [1]);
+            assert!(!lab.app.startup.root.join("profile.redb").exists());
+            lab.click("Назад");
+            assert_eq!(lab.app.page, Page::Welcome);
+            lab.click("Открыть отчёт о переносе");
+            lab.click("Продолжить");
+            lab.click("Семь");
+            lab.click("Последний");
+        });
+    }
+
+    #[test]
+    fn setup_count_edit_keeps_the_order_and_form_reachable_at_the_window_minimum() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&tmp).unwrap().join("empty");
+        let mut lab = Lab::new(root.clone(), false);
+        lab.app.startup.lab = false;
+        lab.app.setup = Some(Default::default());
+        lab.app.go(Page::Unlock);
+        lab.viewport = vec2(420., 480.);
+        let preview = |lab: &Lab| {
+            let mut settings = Settings::default();
+            assert!(lab.app.setup.as_ref().unwrap().initialize(&mut settings));
+            (settings.slots, settings.active)
+        };
+        assert_eq!(preview(&lab), (vec![1], 1));
+        lab.click("Два");
+        lab.click("№2");
+        lab.click("Изменить порядок");
+        lab.click("№1");
+        lab.click("Сохранить порядок");
+        lab.wait_for_labels("Порядок мест", &[("Создать локальный профиль", 0)]);
+        lab.click("№2");
+        lab.click("Сохранить порядок");
+        assert_eq!(preview(&lab), (vec![2, 1], 2));
+        lab.click("Последний");
+        assert_eq!(preview(&lab), (vec![2, 1], 1));
+        lab.click("№2");
+        lab.click("2");
+        lab.draw(vec![Event::Text("1".into())]);
+        assert_eq!(preview(&lab), (vec![2, 1], 2));
+        lab.draw(vec![Event::Text("00".into())]);
+        lab.draw(vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        lab.click("Последний");
+        let mut expected: Vec<u64> = (1..=100).collect();
+        expected.swap(0, 1);
+        assert_eq!(preview(&lab), (expected, 100));
+        jump_to_setup_phrase(&mut lab);
+        lab.click("Локальная фраза");
+        lab.draw(vec![Event::Text("discard on back".into())]);
+        lab.click("Повторите фразу");
+        lab.click("Назад");
+        assert_eq!(lab.app.page, Page::Wizard);
+        assert!(lab.app.entry.is_empty() && lab.app.setup.is_none());
+        assert!(!root.join("profile.redb").exists());
+    }
+
+    fn jump_to_setup_phrase(lab: &mut Lab) {
+        lab.click("К парольной фразе");
+        // Advance the synthetic clock past the scroll animation.
+        lab.draw_input(RawInput {
+            time: Some(lab.ctx.input(|i| i.time) + 1.),
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn setup_each_of_seven_starting_numbers_survives_reorder_and_cold_open_offline() {
+        // Every number moves. Treating the initial choice as a row index would
+        // select the wrong slot after the permutation in every case.
+        let order = [7, 5, 4, 3, 2, 1, 6];
+        for first in 1..=7 {
+            check_new_vault(first, order, |lab| {
+                lab.viewport = vec2(420., 480.);
+                lab.click("Семь");
+                lab.click(&format!("№{first}"));
+                lab.click("Изменить порядок");
+                lab.click("№2");
+                lab.click("№1");
+                lab.click("Отменить");
+                lab.wait_for_labels(
+                    &format!("Открыть место №{first}"),
+                    &[("Изменить порядок", 1)],
+                );
+                lab.click("Изменить порядок");
+                for (a, b) in [(1, 7), (2, 5), (3, 4), (6, 1)] {
+                    lab.click(&format!("№{a}"));
+                    lab.click(&format!("№{b}"));
+                }
+                lab.click("Сохранить порядок");
+                let displayed = lab
+                    .draw(vec![])
+                    .shapes
+                    .into_iter()
+                    .filter_map(|s| match s.shape {
+                        Shape::Text(t) => t.galley.text().strip_prefix('№')?.parse::<u64>().ok(),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(displayed, order);
+                lab.wait_for_labels(
+                    &format!("Открыть место №{first}"),
+                    &[("Изменить порядок", 1)],
+                );
+                jump_to_setup_phrase(lab);
+            });
+        }
+    }
+
+    fn check_new_vault(first: u64, order: [u64; 7], choose: impl FnOnce(&mut Lab)) {
         use oblique_store::Record;
         use std::sync::atomic::AtomicBool;
         let tmp = tempfile::tempdir().unwrap();
@@ -3030,25 +3155,27 @@ mod tests {
             assert!(lab.app.local.is_some());
             assert_eq!(lab.app.model.auth, Auth::Offline);
             assert_eq!(lab.app.page, Page::Login);
-            assert_eq!(lab.app.settings.slots, [1, 2, 3, 4, 5, 6, 7]);
-            assert_eq!(lab.app.settings.active, 7);
+            assert_eq!(lab.app.settings.slots, order);
+            assert_eq!(lab.app.settings.active, first);
+            assert_eq!(lab.app.model.scope.account, AccountId(first));
             assert_eq!(lab.app.settings.theme.accent, [48, 81, 124]);
             assert_eq!(lab.app.settings.theme.mode, Mode::Expressive);
             assert_eq!(
                 lab.app.settings.theme.opacity,
                 Settings::default().theme.opacity
             );
+            let title = format!("Место №{first}");
             lab.wait_for_labels(
                 "Место свободно. Вход не выполнен.",
-                &[("Место №7", 1), ("Аккаунт №7", 0)],
+                &[(&title, 1), (&format!("Аккаунт №{first}"), 0)],
             );
             lab.click("Аккаунты");
             lab.wait_for_labels(
                 "Записи сеансов Oblique  0 из 7",
                 &[("Вход не выполнен", 7), ("Выбрано", 1), ("Активный", 0)],
             );
-            lab.assert_selected_slot(7);
-            lab.click("Место №7");
+            lab.assert_selected_slot(first);
+            lab.click(&title);
             assert_eq!(lab.app.page, Page::Login);
             assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
             let local = lab.app.local.take().unwrap();
@@ -3067,29 +3194,24 @@ mod tests {
         let mut lab = new_app();
         lab.click("Открыть отчёт о переносе");
         lab.click("Продолжить");
-        lab.click("Семь");
-        lab.click("Последний");
-        lab.click("Назад");
-        assert_eq!(lab.app.page, Page::Wizard);
-        assert!(lab.app.setup.is_none());
+        choose(&mut lab);
         assert_eq!(lab.app.settings.slots, [1]);
+        assert_eq!(lab.app.settings.active, 1);
         assert!(!root.join("profile.redb").exists());
-        lab.click("Назад");
-        assert_eq!(lab.app.page, Page::Welcome);
-        lab.click("Открыть отчёт о переносе");
-        lab.click("Продолжить");
-        lab.click("Семь");
-        lab.click("Последний");
         let phrase = "disposable test material";
-        lab.app.entry.push_str(phrase);
-        lab.app.repeat.push_str(phrase);
+        for field in ["Локальная фраза", "Повторите фразу"] {
+            lab.click(field);
+            lab.draw(vec![Event::Text(phrase.into())]);
+        }
         lab.click("Создать локальный профиль");
+        lab.viewport = vec2(1340., 950.);
         wait_local(&mut lab);
         drop(lab);
         let mut reopened = new_app();
         assert_eq!(reopened.app.page, Page::Unlock);
         assert!(reopened.app.setup.is_none());
-        reopened.app.entry.push_str(phrase);
+        reopened.click("Локальная фраза");
+        reopened.draw(vec![Event::Text(phrase.into())]);
         reopened.click("Разблокировать");
         wait_local(&mut reopened);
         assert!(oblique_migration::reopen(&import).unwrap().as_ref() == Some(&current));

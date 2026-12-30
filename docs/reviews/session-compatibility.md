@@ -1,8 +1,21 @@
 # Можно ли сохранить семь авторизаций MawGram в Oblique
 
-**Решение для MIG-04 и MIG-12 — ЗАБЛОКИРОВАНО.** В проверенных публичных интерфейсах нет поддерживаемого способа открыть в независимом клиенте Oblique семь действующих авторизаций MawGram без повторного входа и без доступа к авторизационным данным. Этот вывод действует и для одного аккаунта. Старые сеансы можно оставить в MawGram. Для доступа из Oblique каждый выбранный аккаунт потребует отдельного входа.
+**MIG-04 и MIG-12 — ЗАБЛОКИРОВАНО.** В проверенных публичных интерфейсах
+нет поддерживаемого способа продолжить в Oblique даже одну авторизацию
+MawGram без нового входа и без доступа к данным авторизации. Если важно
+оставить все семь сеансов в MawGram без изменений, выберите в мастере
+«Оставить всё как есть». Для доступа к тем же семи аккаунтам из Oblique
+понадобятся семь отдельных входов.
 
-Проверены открытые спецификации и исходники. Исходные ревизии до исправлений в Oblique — MawGram `005e8da85278b1840fb67e38e31a21a6d253cd76` и Oblique `2bba33089dabfe9b959fc67a78d9525276dce21b`. В рамках этого обзора не открывались личные профили, файлы сеансов и `tdata`. Запросов к аккаунтам, авторизаций и отзывов сеансов не было.
+**Повторная сверка 30 декабря 2026 года.** Проверены [публичная схема
+Telegram](https://core.telegram.org/schema) и [журнал изменений до слоя 225](https://core.telegram.org/api/layers#layer-225),
+документация TDLib и grammers. На дату сверки версии
+[grammers-client](https://docs.rs/grammers-client/latest/grammers_client/client/struct.Client.html)
+и [grammers-session](https://docs.rs/grammers-session/latest/grammers_session/)
+на docs.rs совпали с [версиями Oblique](../../crates/telegram/Cargo.toml) — 0.12.0.
+Подписи кнопок сверены с [исходниками Oblique `420896d`](https://github.com/folzy1092/Oblique/tree/420896dcdb4754716bfe866a1ee0349b1c1e90b1).
+Эталон — [MawGram 0.7.0](../BASELINE.md). Личные профили, файлы сеансов и
+`tdata` не открывались. Запросов к аккаунтам, входов и отзывов сеансов не было.
 
 ## Какие возможности документированы
 
@@ -11,24 +24,37 @@
 | [Авторизация Telegram](https://core.telegram.org/api/auth) и [условия API, пп. 1.4, 2.1](https://core.telegram.org/api/terms) | Сервер связывает авторизацию с идентификатором ключа клиента. Приложение обязано иметь собственный API ID и действовать с ведома и согласия пользователя. | Параметры приложения, локальная фраза Oblique, порядковый номер слота и знание номера телефона сами по себе не дают доступ к чатам. |
 | [Экспорт Telegram Desktop](https://telegram.org/blog/export-and-more) и [раздел Sessions в Takeout](https://core.telegram.org/api/takeout#sessions) | В выгрузке возможен [список сеансов](https://core.telegram.org/method/account.getAuthorizations) с [описанием устройств и активности](https://core.telegram.org/constructor/authorization). См. [официальный экспорт JSON](https://github.com/telegramdesktop/tdesktop/blob/9c7a5c6e2981217889822d18931b10a25316fadd/Telegram/SourceFiles/export/output/export_output_json.cpp#L2915-L2950) и MawGram `Telegram/SourceFiles/export/output/export_output_json.cpp:2888–2925`. | Список описывает сеансы одного пользователя. Он не позволяет продолжить их или автоматически определить семь аккаунтов на компьютере. Для проверки не нужен экспорт пользовательских данных. |
 | [Authorization Transfer](https://core.telegram.org/api/datacenter#authorization-transfer), [auth.exportAuthorization](https://core.telegram.org/method/auth.exportAuthorization), [auth.importAuthorization](https://core.telegram.org/method/auth.importAuthorization) | Обслуживают доступ уже работающего клиента к другому дата-центру Telegram. | Не определяют передачу авторизации между приложениями. Аналогично [параллельные транспортные сессии](https://core.telegram.org/api/datacenter#parallel-sessions) предполагают уже имеющуюся авторизацию. Нарушение лимитов может вызвать [AUTH_KEY_DUPLICATED](https://core.telegram.org/api/errors#406-not-acceptable) и потерю доступа. |
-| [QR-вход](https://core.telegram.org/api/qr-login) и [auth.acceptLoginToken](https://core.telegram.org/method/auth.acceptLoginToken) | Пользователь сканирует и подтверждает код в приложении с активным входом. Telegram прямо описывает результат как **новый сеанс**. [auth.importLoginToken](https://core.telegram.org/method/auth.importLoginToken) обрабатывает смену дата-центра при этом входе. | Для семи разных аккаунтов требуется семь отдельных успешных входов. Сервер может потребовать облачный пароль. Одно подтверждение не распространяется на остальные аккаунты. |
-| [Вход по телефону](https://core.telegram.org/api/auth), [passkey](https://core.telegram.org/api/passkeys), [future auth tokens](https://core.telegram.org/api/auth#future-auth-tokens) | Способы входа. Telegram выбирает доступный канал доставки кода. Отдельные сценарии повторного входа полагаются на ранее сохранённые данные самого клиента. | Отсутствие SMS не доказывает сохранение старого сеанса. Passkey в рассмотренном интерфейсе Oblique не реализован. Обещать доступность SMS стороннему клиенту нельзя. |
-| [grammers 0.12.0](https://docs.rs/grammers-client/0.12.0/grammers_client/client/struct.Client.html#method.is_authorized), [Session](https://docs.rs/grammers-session/0.12.0/grammers_session/trait.Session.html), [SessionData](https://docs.rs/grammers-session/0.12.0/grammers_session/struct.SessionData.html) | Проверка авторизации текущего клиента и хранение состояния между запусками. Преобразование хранилищ ограничено реализациями интерфейса Session. | Публичный адаптер для продолжения авторизации Qt/MawGram не документирован. Собственное состояние Oblique позволяет возобновлять ранее подтверждённый вход в Oblique. |
-| [TDLib](https://core.telegram.org/tdlib/getting-started), [setTdlibParameters](https://core.telegram.org/tdlib/docs/classtd_1_1td__api_1_1set_tdlib_parameters.html) | Отдельная база TDLib и автомат состояний авторизации. [Запрос QR](https://core.telegram.org/tdlib/docs/classtd_1_1td__api_1_1request_qr_code_authentication.html) и [подтверждение QR](https://core.telegram.org/tdlib/docs/classtd_1_1td__api_1_1confirm_qr_code_authentication.html) создают сеанс. | Контракт открытия базы TDLib не устанавливает совместимость с Qt. Замена движка на TDLib не снимает блокировку. |
+| [QR-вход](https://core.telegram.org/api/qr-login) и [auth.acceptLoginToken](https://core.telegram.org/method/auth.acceptLoginToken) | Пользователь сканирует и подтверждает код в приложении с активным входом. Telegram прямо описывает результат как **новый сеанс**. [auth.importLoginToken](https://core.telegram.org/method/auth.importLoginToken) обрабатывает смену дата-центра при этом входе. | Одно подтверждение относится к одному аккаунту. [Список уже подключённых аккаунтов](https://core.telegram.org/method/auth.exportLoginToken) нужен для предотвращения повторного входа в тот же аккаунт. Сервер может потребовать облачный пароль. |
+| [Вход по телефону](https://core.telegram.org/api/auth) и [повторный вход](https://core.telegram.org/api/auth#future-auth-tokens) | Telegram выбирает доступный канал доставки кода. Отдельные сценарии повторного входа полагаются на ранее сохранённые данные самого клиента. | Отсутствие SMS не доказывает сохранение старого сеанса. Обещать доступность SMS стороннему клиенту нельзя. |
+| [Passkey для неофициальных клиентов](https://core.telegram.org/api/passkeys#passkeys-in-unofficial-telegram-apps) | В специальном разделе Telegram прямо указывает, что неофициальным приложениям эта возможность пока недоступна. | На passkey в Oblique рассчитывать нельзя. Даже в поддерживаемом клиенте это способ нового входа. |
+| [Log In With Telegram](https://core.telegram.org/bots/telegram-login#available-scopes) | Вход на сайт или в стороннее приложение. Среди разрешений перечислены идентификация, сведения профиля, телефон и сообщения от бота. | Эти разрешения не дают клиенту Telegram доступ к переписке пользователя. |
+| [grammers 0.12.0](https://docs.rs/grammers-client/0.12.0/grammers_client/client/struct.Client.html#method.is_authorized) и [Session](https://docs.rs/grammers-session/0.12.0/grammers_session/trait.Session.html) | Проверка авторизации текущего клиента и хранение его состояния между запусками. | Продолжение авторизации MawGram не документировано. Oblique может возобновлять ранее подтверждённый вход в самом Oblique. |
+| [TDLib](https://core.telegram.org/tdlib/getting-started), [setTdlibParameters](https://core.telegram.org/tdlib/docs/classtd_1_1td__api_1_1set_tdlib_parameters.html) | TDLib использует собственную базу. После [запроса QR](https://core.telegram.org/tdlib/docs/classtd_1_1td__api_1_1request_qr_code_authentication.html) успешное [подтверждение](https://core.telegram.org/tdlib/docs/classtd_1_1td__api_1_1confirm_qr_code_authentication.html) возвращает созданный сеанс. [getActiveSessions](https://core.telegram.org/tdlib/docs/classtd_1_1td__api_1_1get_active_sessions.html) перечисляет сеансы текущего пользователя. | Открытие профиля MawGram в TDLib не документировано. Замена движка на TDLib не снимает блокировку. |
 | [Официальный Rust-движок Telegram](https://github.com/TelegramMessenger/mtproto-engine/blob/21baadcd1cf22e088d8310c0d86767efb5abff77/README.md#L1-L6) | Два движка внутри TelegramCore на iOS и macOS используют общее состояние через MTContext. | Сохранение входа при таком переключении относится только к интеграции с тем же хранилищем TelegramCore. |
 
 ## Что делает мастер
 
-В MawGram [список аккаунтов и активный номер](https://github.com/folzy1092/MawGram/blob/005e8da85278b1840fb67e38e31a21a6d253cd76/Telegram/SourceFiles/storage/storage_domain.cpp#L616-L703)
-хранятся за границей защиты старого клиента. Их нельзя определить по
-количеству файлов или пресетов. При первом запуске выбор «Оставить всё
-в MawGram» доступен до выбора файлов. Этот путь не создаёт базу,
-не открывает проводник и не запускает подключение. Закрытие мастера
-сбрасывает согласие на отдельный перенос настроек.
+При первом запуске выберите «Открыть мастер переноса».
+[Мастер](../../crates/desktop/src/wizard.rs) покажет предупреждение
+«Перенос без повторного входа недоступен» **до выбора файлов**.
+
+* «Оставить всё как есть» возвращает на первый экран без создания базы,
+  выбора файлов или подключения к Telegram.
+* «Перенести только настройки» открывает выбор источника. Для
+  [проверки на тестовом пресете](../FIRST_RUN.md#перенос-и-откат) выберите
+  «Открыть файл пресета». Кнопка «Назад» до выбора файла возвращает на
+  первый экран. При повторном открытии мастер снова предложит выбор.
+
+При создании профиля выберите «Семь» и нужный начальный номер. Кнопка
+«Изменить порядок» позволяет поменять местами любые два номера. Если порядок
+стандартный, «Последний» выбирает №7. Все семь мест изначально пусты. В разделе «Аккаунты»
+ожидается «Записи сеансов Oblique  0 из 7». Этот счётчик относится только
+к локальным записям Oblique. [Состав и порядок аккаунтов MawGram](../../LEGACY_INVENTORY.md#установка-профили-состояние)
+по файлам настроек определить нельзя.
 
 | Данные | Результат |
 | --- | --- |
-| Сеансы MawGram, их порядок, активный аккаунт, местные чаты и черновики | Остаются в старом клиенте. Подтверждённых переносов авторизации 0 из 7. Количество исходных аккаунтов неизвестно |
+| Сеансы MawGram, порядок аккаунтов, активный аккаунт, локальные чаты и черновики | Остаются в старом клиенте. Подтверждённых переносов авторизации 0 из 7. Oblique не определяет число исходных аккаунтов |
 | Совместимые настройки 0.7.0 и пресеты | Отдельный выбор, просмотр изменений, отмена до записи, журнал и откат. [Границы и форматы](../../crates/migration/README.md) |
 | Новый профиль Oblique | От 1 до 100 пустых мест. Выбор семи и начального номера вручную. В разделе «Аккаунты» можно изменить порядок, сохранив активный номер |
 | Ранее созданные сеансы Oblique | Сохраняются в той же зашифрованной базе. В списке виден факт наличия записи. Доступ подтверждается при явном подключении |

@@ -39,6 +39,13 @@
    «Место №7» и «Место свободно. Вход не выполнен». Откройте «Аккаунты».
    Убедитесь, что видны семь мест, ноль записей сеансов и отметка «Выбрано»
    у места №7. Нажмите «Назад».
+
+   Для другого порядка при создании профиля выберите стартовый номер,
+   нажмите «Изменить порядок» и выберите пару номеров для обмена местами.
+   Повторите для остальных пар. «Отменить» сбрасывает перестановки,
+   «Сохранить порядок» возвращает к форме. Выбранный номер следует за
+   местом при перестановке. Кнопка «Последний» выбирает последнее место
+   в новом порядке. В узком окне ссылка «К парольной фразе» прокрутит форму.
 4. В «Настройках» проверьте **baseMD3**. Не меняйте оформление вручную,
    так как откат отменит и эти изменения. Закройте Oblique, запустите снова
    и разблокируйте той же фразой. Проверьте номер 7 и **baseMD3**.
@@ -83,6 +90,11 @@ Gatekeeper may reject this ad-hoc build. The platform paths are listed above.
    **Место №7** and **Место свободно. Вход не выполнен.** Open **Аккаунты**,
    check for seven slots, zero session records and **Выбрано** next to
    slot 7. Choose **Назад**.
+
+   To use a different starting slot, choose its number during setup.
+   **Изменить порядок** lets you swap pairs. **Отменить** discards the
+   swaps and **Сохранить порядок** accepts them. The chosen number remains
+   active when moved. **Последний** selects the final slot in display order.
 4. Check **baseMD3** in **Настройки**. Leave the appearance unchanged
    because rollback also undoes manual appearance changes. Close, reopen
    and unlock with the same passphrase. Verify slot 7 and **baseMD3**.

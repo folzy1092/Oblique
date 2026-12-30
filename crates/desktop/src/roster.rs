@@ -36,7 +36,7 @@ pub enum Choice {
     Back,
 }
 
-fn same_roster(before: &[u64], after: &[u64]) -> bool {
+pub(crate) fn same_roster(before: &[u64], after: &[u64]) -> bool {
     !before.is_empty()
         && before.len() <= 100
         && before.len() == after.len()
