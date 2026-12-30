@@ -22,8 +22,9 @@ preview. After explicit confirmation, `stage()` rechecks the open installer
 while copying, verifies the copy and clock, then publishes a signed receipt by
 rename under a file lock. The only staged payload has a fixed `.pending` name.
 The receipt is saved under the fixed `.incomplete` name before the copy
-begins. The length of the lock file records that a copy is in progress, so an
-interrupted copy is told from a committed one without comparing their bytes.
+begins. Before that, the lock file records its SHA-256, so only the payload of
+that very receipt can be taken for an interrupted copy. An installer with the
+same bytes or another signed receipt is never enough.
 No code downloads, extracts, mounts, launches or installs anything.
 
 After restart, `staged_version(dir)` checks the receipt and pending bytes.
@@ -82,7 +83,7 @@ Run `cargo test --locked --offline -p oblique-update` and repeat with
 private directories. The Linux test host exercises Windows x64 and Apple
 Silicon metadata. It cannot demonstrate native installer behavior.
 
-Local verification on x86_64 GNU/Linux with Rust 1.101.0 passed all 19 cases
+Local verification on x86_64 GNU/Linux with Rust 1.101.0 passed all 26 cases
 in both debug and release builds, plus `cargo fmt -p oblique-update -- --check`
 and `cargo clippy --locked --offline -p oblique-update --all-targets -- -D warnings`.
 Coverage includes signature and schema failures, clock bounds, both permitted

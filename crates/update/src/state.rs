@@ -3,19 +3,17 @@
 //! An uncommitted payload is never usable. Unexpected files block updates.
 //!
 //! The next receipt is saved as TEMP before the payload copy begins, and its
-//! rename to RECEIPT commits both. The length of LOCK records the phase, so
-//! that neither a file name nor its content decides who left a payload:
-//!
-//! - RECEIPT_SEEN: a missing RECEIPT is an error, not a first use.
-//! - COPYING: a copy began after the committed payload was gone. A payload
-//!   next to TEMP is its unfinished result and may be replaced.
+//! rename to RECEIPT commits both. Before TEMP appears, LOCK records its
+//! digest. A payload may be replaced only next to that very TEMP. If RECEIPT
+//! has the digest, the copy was published and only LOCK is out of date.
 
 use std::{
     fs::{File, TryLockError},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Seek, Write},
 };
 
 use cap_std::fs::Dir;
+use ring::digest::{SHA256, digest};
 
 use crate::{
     Error, Release, VerifiedUpdate, Verifier, check_bytes, files,
@@ -27,8 +25,6 @@ const LOCK: &str = "oblique-update-v1.lock";
 const RECEIPT: &str = "oblique-update-v1.receipt";
 const TEMP: &str = "oblique-update-v1.incomplete";
 pub(super) const PAYLOAD: &str = "oblique-update-v1.pending";
-const RECEIPT_SEEN: u64 = 1;
-const COPYING: u64 = 2;
 
 pub(super) enum Access {
     Preview,
@@ -42,6 +38,47 @@ pub(super) struct Snapshot {
     last: Option<Release>,
     pending: bool,
     interrupted: Option<Interrupted>,
+}
+
+type Digest = [u8; 32];
+
+/// The content of LOCK. Its length tells which parts are present, so a torn
+/// write can only damage the digest, and no file that needs it exists yet.
+#[derive(Clone, Copy)]
+struct Phase {
+    /// A missing RECEIPT is an error, not a first use.
+    committed: bool,
+    /// The receipt whose payload copy has begun.
+    copying: Option<Digest>,
+}
+
+impl Phase {
+    fn read(mut lock: &File) -> Result<Self, Error> {
+        let len = lock.metadata()?.len();
+        let copying = match len {
+            0 | 1 => None,
+            32 | 33 => {
+                let mut digest = Digest::default();
+                lock.rewind()?;
+                lock.read_exact(&mut digest)?;
+                Some(digest)
+            }
+            _ => return Err(Error::State),
+        };
+        Ok(Self {
+            committed: len % 2 == 1,
+            copying,
+        })
+    }
+
+    fn write(self, mut lock: &File) -> Result<(), Error> {
+        let digest = self.copying.as_ref().map_or(&[][..], |digest| digest);
+        lock.set_len(digest.len() as u64 + u64::from(self.committed))?;
+        lock.rewind()?;
+        lock.write_all(digest)?;
+        lock.sync_all()?;
+        Ok(())
+    }
 }
 
 /// Files left by a copy that never reached its commit point.
@@ -63,17 +100,20 @@ impl Snapshot {
 
     /// The receipt is published. A crash can leave the phase behind it.
     pub(super) fn mark_committed(&self, dir: &Dir) -> Result<(), Error> {
-        self.enter(dir, RECEIPT_SEEN)
+        self.enter(
+            dir,
+            Phase {
+                committed: true,
+                copying: None,
+            },
+        )
     }
 
     /// Every rename and removal so far must reach the disk before the phase
     /// that relies on it, and the phase before any later file.
-    fn enter(&self, dir: &Dir, phase: u64) -> Result<(), Error> {
+    fn enter(&self, dir: &Dir, phase: Phase) -> Result<(), Error> {
         files::sync_dir(dir)?;
-        let lock = self.lock.as_ref().ok_or(Error::State)?;
-        lock.set_len(phase)?;
-        lock.sync_all()?;
-        Ok(())
+        phase.write(self.lock.as_ref().ok_or(Error::State)?)
     }
 }
 
@@ -111,16 +151,14 @@ impl Verifier {
             TryLockError::WouldBlock => Error::Busy,
             TryLockError::Error(_) => Error::File,
         })?;
-        let phase = lock.metadata()?.len();
-        if phase > RECEIPT_SEEN | COPYING {
-            return Err(Error::State);
-        }
+        let phase = Phase::read(&lock)?;
         let mut state = Snapshot {
             lock: Some(lock),
             last: None,
             pending: false,
             interrupted: None,
         };
+        let mut published = None;
         let mut unfinished = None;
         for entry in dir.entries()? {
             match entry?.file_name().to_str() {
@@ -128,23 +166,22 @@ impl Verifier {
                 Some(RECEIPT) => {
                     // Expiry cannot erase the floor. Still authenticate the
                     // receipt and check its format and target.
-                    state.last = Some(self.receipt(&read_receipt(dir, RECEIPT)?)?);
+                    let bytes = read_receipt(dir, RECEIPT)?;
+                    state.last = Some(self.receipt(&bytes)?);
+                    published = Some(sha256(&bytes));
                 }
-                Some(TEMP) => unfinished = Some(read_receipt(dir, TEMP)?),
+                Some(TEMP) => unfinished = Some(sha256(&read_receipt(dir, TEMP)?)),
                 Some(PAYLOAD) => state.pending = true,
                 _ => return Err(Error::State),
             }
         }
-        if let Some(bytes) = unfinished {
-            if phase & COPYING == 0 {
-                return Err(Error::State);
-            }
-            // The payload starts only once a complete newer receipt is on
-            // disk. Before the first commit there is no floor to compare, and
-            // this build may no longer trust the key of the unfinished copy.
-            if state.pending
-                && let Some(last) = &state.last
-                && !follows(&self.receipt(&bytes)?, last)?
+        if unfinished.is_some() {
+            // The payload starts only once its complete receipt is on disk.
+            // Without a payload TEMP may be cut short, and nothing is at stake.
+            // The digest also covers a copy whose key is no longer trusted.
+            if phase.copying.is_none()
+                || phase.copying == published
+                || (state.pending && phase.copying != unfinished)
             {
                 return Err(Error::State);
             }
@@ -152,7 +189,7 @@ impl Verifier {
                 payload: std::mem::take(&mut state.pending),
             });
         }
-        if state.last.is_none() && (phase & RECEIPT_SEEN != 0 || state.pending) {
+        if state.last.is_none() && (phase.committed || state.pending) {
             return Err(Error::State);
         }
         Ok(state)
@@ -171,10 +208,14 @@ impl Verifier {
         if candidate <= self.installed {
             return Err(Error::Replay);
         }
-        if let Some(last) = &state.last
-            && !follows(next, last)?
-        {
-            return Err(Error::Replay);
+        if let Some(last) = &state.last {
+            let (floor, _) = version(&last.version).ok_or(Error::State)?;
+            if candidate <= floor
+                || next.sequence <= last.sequence
+                || next.issued_at < last.issued_at
+            {
+                return Err(Error::Replay);
+            }
         }
         if state.pending {
             return Err(Error::Pending);
@@ -183,11 +224,10 @@ impl Verifier {
     }
 }
 
-/// The version, the sequence and the issue time may only move forward.
-fn follows(next: &Release, last: &Release) -> Result<bool, Error> {
-    let (candidate, _) = version(&next.version).ok_or(Error::Metadata)?;
-    let (floor, _) = version(&last.version).ok_or(Error::State)?;
-    Ok(candidate > floor && next.sequence > last.sequence && next.issued_at >= last.issued_at)
+fn sha256(bytes: &[u8]) -> Digest {
+    let mut value = Digest::default();
+    value.copy_from_slice(digest(&SHA256, bytes).as_ref());
+    value
 }
 
 fn read_receipt(dir: &Dir, name: &str) -> Result<Vec<u8>, Error> {
@@ -214,6 +254,7 @@ fn remove_uncommitted(dir: &Dir, payload: bool, step: &mut impl FnMut(Step)) -> 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Step {
     PayloadRemoved,
+    CopyRecorded,
     ReceiptCreated,
     ReceiptSaved,
     PayloadCreated,
@@ -230,18 +271,20 @@ impl VerifiedUpdate {
         let state = self.verifier.snapshot(dir, Access::Commit)?;
         self.verifier.check_newer(&self.release, &state)?;
 
-        let seen = if state.last.is_some() {
-            RECEIPT_SEEN
-        } else {
-            0
-        };
-        state.enter(dir, seen | COPYING)?;
         // Only remove files of an unfinished transaction, this one or the one
         // recognized above. No input name or JSON field participates in any
         // write, rename or remove operation.
         if let Some(left) = state.interrupted {
             remove_uncommitted(dir, left.payload, &mut step)?;
         }
+        state.enter(
+            dir,
+            Phase {
+                committed: state.last.is_some(),
+                copying: Some(sha256(&self.receipt)),
+            },
+        )?;
+        step(Step::CopyRecorded);
         let mut temp = files::create(dir, TEMP)?;
         let mut created_payload = false;
         let publish = (|| {
