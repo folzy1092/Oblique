@@ -118,5 +118,6 @@
       "score": 1,
       "evidence": "Сборочные пакеты и проверка квитанций на стенде; публичный подписанный цикл отсутствует."
     }
-  ]
+  ],
+  "audit_note": "Two independent merged-only reviews on e9c7fd98: conservative 31/76 (40.8%), second 32/76 (42.1%); core 21/56 versus 22/56. Chosen lower total rubric calibration pending complete acceptance. Differences: 04/06/09; no 4 without physical/live evidence. Not an ETA."
 }
