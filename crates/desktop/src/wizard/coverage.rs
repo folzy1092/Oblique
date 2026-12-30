@@ -47,6 +47,9 @@ fn bound(key: &str) -> bool {
             | "double_click_incoming"
             | "double_click_outgoing"
             | "exd_paste_guard"
+            | "exd_shot_background"
+            | "exd_shot_hide_date"
+            | "exd_shot_theme"
     )
 }
 
@@ -107,7 +110,7 @@ mod tests {
         assert_eq!(count, Preferences::supported_keys().len());
         assert_eq!(
             Preferences::supported_keys().filter(|k| bound(k)).count(),
-            39
+            42
         );
     }
 }

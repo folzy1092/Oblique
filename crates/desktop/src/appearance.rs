@@ -331,6 +331,11 @@ impl Settings {
         t.navigation.read(set, true);
         t.compact_rail = flag("maw_rail_compact", t.compact_rail);
         t.rounded_selection = flag("md3_rounded_selection", t.rounded_selection);
+        t.shot.background = flag("exd_shot_background", t.shot.background);
+        t.shot.hide_date = flag("exd_shot_hide_date", t.shot.hide_date);
+        if has("exd_shot_theme") {
+            t.shot.theme = next.shot.theme;
+        }
         self.quick = flag("maw_quick_bar_enabled", self.quick);
         self.paste_guard = flag("exd_paste_guard", self.paste_guard);
         let old = self.wallpaper;

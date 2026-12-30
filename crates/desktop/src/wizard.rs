@@ -215,10 +215,24 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
             active.paste_guard,
             preview.paste_guard,
         ),
+        (
+            "Фон на снимке сообщений",
+            a.shot.background,
+            b.shot.background,
+        ),
+        (
+            "Время на снимке сообщений",
+            !a.shot.hide_date,
+            !b.shot.hide_date,
+        ),
     ] {
         if before != after {
             ui.label(format!("{label}  {} → {}", state(before), state(after)));
         }
+    }
+    let (before, after) = (a.shot.theme_label(), b.shot.theme_label());
+    if before != after {
+        ui.label(format!("Тема снимка  {before} → {after}"));
     }
     if a.mode == b.mode && a.style_flags() != b.style_flags() {
         ui.label("Различаются настройки MD3, скрытые текущим стилем.");
@@ -413,6 +427,11 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         compact_rail: profile.bool("maw_rail_compact").unwrap_or(false),
         quick_names: profile.bool("maw_quick_bar_show_names").unwrap_or(true),
         rounded_selection: profile.bool("md3_rounded_selection").unwrap_or(true),
+        shot: crate::chats::shot::Prefs {
+            theme: profile.integer("exd_shot_theme").unwrap_or(0) as u8,
+            background: profile.bool("exd_shot_background").unwrap_or(true),
+            hide_date: profile.bool("exd_shot_hide_date").unwrap_or(false),
+        },
         night: None,
     }
 }

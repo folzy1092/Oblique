@@ -395,6 +395,8 @@ def policy(key, mapped, visibility):
             reason = "MIG-06 · compatible shortcuts only, core actions remain accessible"
         elif key in {"double_click_incoming", "double_click_outgoing"}:
             reason = "UI-06 · direct text forwarding requires confirmation, unsupported reactions remain inert"
+        elif key in {"exd_shot_background", "exd_shot_hide_date", "exd_shot_theme"}:
+            reason = "F-03 · affects message snapshots, only one light and one dark palette"
         elif key == "exd_paste_guard":
             reason = "MIG-06 · imported choice controls local warnings and confirmation"
         if key in ORPHANS or key in REDIRECTS or key in ("wide_posts_group", "maw_live_wallpaper"):

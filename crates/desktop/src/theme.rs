@@ -119,6 +119,8 @@ pub struct Theme {
     pub compact_rail: bool,
     pub navigation: crate::navigation::Navigation,
     pub rounded_selection: bool,
+    #[serde(skip_serializing_if = "crate::chats::shot::Prefs::is_default")]
+    pub shot: crate::chats::shot::Prefs,
 }
 impl Default for Theme {
     fn default() -> Self {
@@ -154,6 +156,7 @@ impl Default for Theme {
             compact_rail: false,
             navigation: Default::default(),
             rounded_selection: true,
+            shot: Default::default(),
         }
     }
 }

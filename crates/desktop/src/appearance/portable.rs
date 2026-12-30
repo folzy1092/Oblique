@@ -44,6 +44,8 @@ impl Settings {
             ("md3_rounded_selection", t.rounded_selection),
             ("maw_quick_bar_enabled", self.quick),
             ("exd_paste_guard", self.paste_guard),
+            ("exd_shot_background", t.shot.background),
+            ("exd_shot_hide_date", t.shot.hide_date),
             ("maw_opt_static_md3e", wp.still()),
         ] {
             out.set_switch(key, enabled)?;
@@ -62,6 +64,7 @@ impl Settings {
             ("maw_studio_bg_style", wp.style().into()),
             ("maw_studio_bg_fps", wp.fps() as i32),
             ("maw_studio_bg_res", wp.resolution() as i32),
+            ("exd_shot_theme", t.shot.theme.into()),
         ] {
             out.set_number(key, value)?;
         }
@@ -127,7 +130,7 @@ mod tests {
     fn every_native_style_and_radius_survives_without_an_import_history() {
         let mut source = Settings::default();
         let original = source.appearance_profile(None).unwrap();
-        assert_eq!(original.preferences().explicit_keys().count(), 39);
+        assert_eq!(original.preferences().explicit_keys().count(), 42);
         for (mode, night, radius) in [
             (Mode::Classic, None, 3),
             (Mode::Base, Some(true), 7),

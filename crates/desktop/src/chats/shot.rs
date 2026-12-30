@@ -6,11 +6,92 @@ use super::{active_window, may_copy, message_clock};
 use crate::{message_shot as core, model::Model};
 use eframe::egui::{self, ColorImage, Context, TextureHandle};
 use oblique_telegram::{Failure, Message, MessageId, PeerId, Scope, TextKind};
+use serde::{Deserialize, Serialize};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
+
+/// Choices kept between snapshots, as in MawGram's exd_message_shot.cpp.
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Prefs {
+    /// MawGram's list: current, classic, day, tinted, night. The renderer has
+    /// one light and one dark palette. Keep the exact number for an export.
+    pub theme: u8,
+    pub background: bool,
+    pub hide_date: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            theme: 0,
+            background: true,
+            hide_date: false,
+        }
+    }
+}
+
+impl Prefs {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn dark(self) -> Option<bool> {
+        match self.theme {
+            1 | 2 => Some(false),
+            3 | 4 => Some(true),
+            _ => None,
+        }
+    }
+
+    pub fn theme_label(self) -> &'static str {
+        match self.dark() {
+            None => "как в приложении",
+            Some(false) => "светлая",
+            Some(true) => "тёмная",
+        }
+    }
+
+    fn options(self, app_dark: bool) -> core::Options {
+        core::Options {
+            theme: if self.dark().unwrap_or(app_dark) {
+                core::Theme::Dark
+            } else {
+                core::Theme::Light
+            },
+            transparent: !self.background,
+            hide_names: true,
+            hide_timestamps: self.hide_date,
+            ..Default::default()
+        }
+    }
+
+    /// Changes redraw the preview, so the copied image always matches it.
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Тема");
+            for (label, choice, theme) in [
+                ("Как в приложении", None, 0),
+                ("Светлая", Some(false), 2),
+                ("Тёмная", Some(true), 4),
+            ] {
+                let selected = self.dark() == choice;
+                if ui.selectable_label(selected, label).clicked() && !selected {
+                    self.theme = theme;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let mut transparent = !self.background;
+            ui.checkbox(&mut transparent, "Прозрачный фон");
+            self.background = !transparent;
+            ui.checkbox(&mut self.hide_date, "Без времени");
+        });
+    }
+}
 
 enum Stage {
     Checking {
@@ -28,7 +109,7 @@ pub(crate) struct Shot {
     scope: Scope,
     peer: PeerId,
     rows: Vec<Message>,
-    options: core::Options,
+    app_dark: bool,
     zone: jiff::tz::TimeZone,
     started: Instant,
     stage: Stage,
@@ -104,15 +185,7 @@ pub(crate) fn begin(m: &mut Model, peer: PeerId, id: MessageId, dark: bool) {
         started: Instant::now(),
         stage,
         zone,
-        options: core::Options {
-            theme: if dark {
-                core::Theme::Dark
-            } else {
-                core::Theme::Light
-            },
-            hide_names: true,
-            ..Default::default()
-        },
+        app_dark: dark,
     });
 }
 
@@ -127,7 +200,12 @@ impl Shot {
             })
     }
 
-    fn image(&self, ctx: &Context, m: &Model) -> Result<ColorImage, core::ShotError> {
+    fn image(
+        &self,
+        ctx: &Context,
+        m: &Model,
+        options: core::Options,
+    ) -> Result<ColorImage, core::ShotError> {
         if !self.current(m) {
             return Err(core::ShotError::UnauthorizedChat);
         }
@@ -161,7 +239,7 @@ impl Shot {
             messages: &rows,
             chat_access: core::ChatAccess::ConfirmedOrdinary,
         };
-        let pixels = core::render_preview(&selection, self.options, &mut raster::Raster::new(ctx))?;
+        let pixels = core::render_preview(&selection, options, &mut raster::Raster::new(ctx))?;
         let size = [pixels.width() as usize, pixels.height() as usize];
         let rgba = Zeroizing::new(pixels.into_rgba());
         Ok(ColorImage::from_rgba_unmultiplied(size, &rgba))
@@ -210,17 +288,19 @@ pub(crate) fn checked(m: &mut Model, request: u64, result: Result<(), Failure>) 
     }
 }
 
-pub(super) fn show(ctx: &Context, m: &mut Model, split: bool) {
+/// True when the user changed a choice that should be saved.
+pub(super) fn show(ctx: &Context, m: &mut Model, split: bool, prefs: &mut Prefs) -> bool {
     let Some(mut shot) = m.shot.take() else {
-        return;
+        return false;
     };
     if !ctx.input(active_window)
         || !shot.current(m)
         || (!split && m.secondary == Some(shot.peer))
         || ctx.input(|i| i.key_pressed(egui::Key::Escape))
     {
-        return;
+        return false;
     }
+    let before = *prefs;
     let dialog =
         egui::Modal::new(egui::Id::unique(("shot", shot.scope, shot.peer))).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 70.).clamp(240., 520.));
@@ -257,23 +337,8 @@ pub(super) fn show(ctx: &Context, m: &mut Model, split: bool) {
                         changed = true;
                     }
                 });
-                ui.horizontal_wrapped(|ui| {
-                    let mut dark = shot.options.theme == core::Theme::Dark;
-                    if ui.checkbox(&mut dark, "Тёмная тема").changed() {
-                        shot.options.theme = if dark {
-                            core::Theme::Dark
-                        } else {
-                            core::Theme::Light
-                        };
-                        changed = true;
-                    }
-                    changed |= ui
-                        .checkbox(&mut shot.options.transparent, "Прозрачный фон")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut shot.options.hide_timestamps, "Без времени")
-                        .changed();
-                });
+                prefs.controls(ui);
+                changed |= *prefs != before;
                 ui.weak("Без имён. Личные данные могут остаться в тексте.");
             } else {
                 ui.horizontal(|ui| {
@@ -290,35 +355,36 @@ pub(super) fn show(ctx: &Context, m: &mut Model, split: bool) {
             (close, copy, changed)
         });
     let (close, copy, changed) = dialog.inner;
+    let save = *prefs != before;
     if close || dialog.should_close() {
-        return;
+        return save;
     }
     if copy || changed {
         shot.started = Instant::now();
         shot.stage = checking(m, &shot.rows, copy);
         ctx.request_repaint();
     } else if let Stage::Approved { copy } = shot.stage {
-        let Ok(image) = shot.image(ctx, m) else {
+        let Ok(image) = shot.image(ctx, m, prefs.options(shot.app_dark)) else {
             m.error = true;
             m.notice = Some(
                 "Не удалось отрисовать снимок. Проверьте длину текста и доступность символов."
                     .into(),
             );
-            return;
+            return save;
         };
         if !shot.current(m) || shot.started.elapsed() >= Duration::from_secs(15) {
-            return;
+            return save;
         }
         let limit = ctx.input(|i| i.max_texture_side);
         if image.resolution().iter().any(|side| *side > limit) {
             m.error = true;
             m.notice =
                 Some("Снимок слишком большой для устройства. Выберите меньше текста.".into());
-            return;
+            return save;
         }
         if copy {
             ctx.copy_image(image);
-            return;
+            return save;
         }
         shot.stage =
             Stage::Preview(ctx.load_texture("message-shot", image, egui::TextureOptions::LINEAR));
@@ -326,6 +392,7 @@ pub(super) fn show(ctx: &Context, m: &mut Model, split: bool) {
     }
     ctx.request_repaint_after(Duration::from_secs(30).saturating_sub(shot.started.elapsed()));
     m.shot = Some(shot);
+    save
 }
 #[cfg(test)]
 mod tests;

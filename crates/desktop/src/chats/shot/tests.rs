@@ -25,7 +25,9 @@ fn frame(ctx: &Context, m: &mut Model) -> egui::FullOutput {
         )),
         ..Default::default()
     };
-    ctx.run_ui(input, |ui| show(ui.ctx(), m, false))
+    ctx.run_ui(input, |ui| {
+        show(ui.ctx(), m, false, &mut Prefs::default());
+    })
 }
 
 #[test]
@@ -101,7 +103,9 @@ fn tall_snapshot_exceeding_device_limit_is_never_uploaded() {
         ..Default::default()
     };
     Context::default()
-        .run_ui(input, |ui| show(ui.ctx(), &mut m, false))
+        .run_ui(input, |ui| {
+            show(ui.ctx(), &mut m, false, &mut Prefs::default());
+        })
         .drop_without_applying_deltas();
     assert!(m.shot.is_none() && m.error);
     assert!(m.notice.as_deref().unwrap().contains("слишком большой"));
@@ -145,7 +149,9 @@ fn change_deletion_lost_focus_and_lock_revoke_the_ticket() {
                         focused: false,
                         ..Default::default()
                     },
-                    |ui| show(ui.ctx(), &mut m, false),
+                    |ui| {
+                        show(ui.ctx(), &mut m, false, &mut Prefs::default());
+                    },
                 )
                 .drop_without_applying_deltas();
             }
@@ -155,4 +161,116 @@ fn change_deletion_lost_focus_and_lock_revoke_the_ticket() {
         checked(&mut m, 1, Ok(()));
         assert!(m.shot.is_none());
     }
+}
+
+#[test]
+fn legacy_theme_numbers_choose_a_palette_and_survive_other_changes() {
+    let dark = |theme, app| {
+        Prefs {
+            theme,
+            ..Default::default()
+        }
+        .options(app)
+        .theme
+            == core::Theme::Dark
+    };
+    // exd_message_shot.cpp::CollectThemes puts the current theme before
+    // window_themes_embedded.cpp::EmbeddedThemes: classic, day, tinted, night.
+    assert!(!dark(0, false) && dark(0, true));
+    for app in [false, true] {
+        assert_eq!(
+            [1, 2, 3, 4].map(|n| dark(n, app)),
+            [false, false, true, true]
+        );
+    }
+    let choice = Prefs {
+        theme: 3,
+        background: false,
+        hide_date: true,
+    };
+    let options = choice.options(false);
+    assert!(options.transparent && options.hide_timestamps && options.hide_names);
+    let bytes = serde_json::to_vec(&choice).unwrap();
+    assert!(serde_json::from_slice::<Prefs>(&bytes).unwrap() == choice);
+}
+
+#[test]
+fn a_saved_choice_changes_the_image_and_a_new_one_requires_another_check() {
+    use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let run = |m: &mut Model, prefs: &mut Prefs, events| {
+        let mut saved = false;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420., 640.),
+                )),
+                ..Default::default()
+            },
+            |ui| saved = show(ui.ctx(), m, false, prefs),
+        );
+        let nodes = output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .map(|u| u.nodes.clone())
+            .unwrap_or_default();
+        output.drop_without_applying_deltas();
+        (saved, nodes)
+    };
+    let node = |nodes: &[(NodeId, egui::accesskit::Node)], label: &str| {
+        nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .unwrap_or_else(|| panic!("{label}"))
+            .0
+    };
+    let click = |target| {
+        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: target,
+            data: None,
+        })]
+    };
+    let mut m = model();
+    let mut prefs = Prefs::default();
+    checked(&mut m, 1, Ok(()));
+    run(&mut m, &mut prefs, vec![]);
+    let (saved, nodes) = run(&mut m, &mut prefs, vec![]);
+    assert!(!saved);
+
+    // The transparent corner proves that the stored choice reached the image.
+    let corner = |m: &Model, prefs: Prefs| {
+        let shot = m.shot.as_ref().unwrap();
+        let mut alpha = 0;
+        ctx.run_ui(Default::default(), |ui| {
+            let image = shot.image(ui.ctx(), m, prefs.options(true)).unwrap();
+            alpha = image.pixels()[0].a();
+        })
+        .drop_without_applying_deltas();
+        alpha
+    };
+    assert_eq!(corner(&m, prefs), 255);
+
+    let requests = m.commands.len();
+    let (saved, _) = run(&mut m, &mut prefs, click(node(&nodes, "Прозрачный фон")));
+    assert!(saved && !prefs.background && prefs.theme == 0 && !prefs.hide_date);
+    assert!(matches!(
+        m.shot.as_ref().unwrap().stage,
+        Stage::Checking { copy: false, .. }
+    ));
+    assert_eq!(m.commands.len(), requests + 1);
+    assert_eq!(corner(&m, prefs), 0);
+
+    // The next snapshot starts with the same choice.
+    m.shot = None;
+    begin(&mut m, PeerId(1), MessageId(6), true);
+    checked(&mut m, 3, Ok(()));
+    run(&mut m, &mut prefs, vec![]);
+    assert!(!run(&mut m, &mut prefs, vec![]).0 && !prefs.background);
 }
