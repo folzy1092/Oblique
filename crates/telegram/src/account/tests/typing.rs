@@ -490,6 +490,7 @@ async fn incidental_min_record_does_not_disable_known_private_hints() {
     .await
     .unwrap();
     c.command(Command::History {
+        request: 1,
         peer: PeerId(6),
         before: None,
     })

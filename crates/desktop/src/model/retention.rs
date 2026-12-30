@@ -92,9 +92,8 @@ impl Model {
         {
             return;
         }
-        // Pending page requests have no independent response ID. Keep their
-        // timeline until completion, even during rapid navigation. A pending
-        // read also needs the original interval to compute the unread count.
+        // Keep pending timelines until completion, even during rapid navigation.
+        // A pending read needs the original interval to compute the unread count.
         // An unanswered reply can release rows before its target but must
         // retain the target until sending, cancellation or deletion.
         while self.timeline_order.len() > MAX_TIMELINES {

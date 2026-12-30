@@ -204,6 +204,7 @@ pub enum Command {
     },
     History {
         peer: PeerId,
+        request: u64,
         before: Option<MessageId>,
     },
     Search {
@@ -334,7 +335,16 @@ pub enum Event {
     },
     History {
         peer: PeerId,
+        request: u64,
+        /// Exclusive offset from the raw page. A filtered page can have
+        /// no visible messages and still lead to older history.
+        next: Option<MessageId>,
         messages: Vec<Message>,
+    },
+    HistoryFailed {
+        peer: PeerId,
+        request: u64,
+        error: Failure,
     },
     Search {
         peer: PeerId,
@@ -768,6 +778,7 @@ pub enum FailureScope {
     Forward(u64),
     Shot(u64),
     Dialogs(bool),
+    History(PeerId, u64),
     Search(PeerId, u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
@@ -784,6 +795,11 @@ impl FailureScope {
             Self::Shot(request) => Event::ShotChecked {
                 request,
                 result: Err(error),
+            },
+            Self::History(peer, request) => Event::HistoryFailed {
+                peer,
+                request,
+                error,
             },
             Self::Search(peer, request) => Event::SearchFailed {
                 peer,
@@ -810,6 +826,7 @@ impl Command {
     pub fn failure_scope(&self) -> FailureScope {
         match *self {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
+            Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Forward { request, .. } => FailureScope::Forward(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
             Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
@@ -862,7 +879,9 @@ impl Command {
                 id, expected, text, ..
             } => id.0 > 0 && valid_text(expected) && valid_text(text) && text != expected,
             Self::DeleteForMe { id, expected, .. } => id.0 > 0 && valid_text(expected),
-            Self::History { before, .. } => before.is_none_or(|id| id.0 > 0),
+            Self::History {
+                request, before, ..
+            } => *request > 0 && before.is_none_or(|id| id.0 > 0),
             Self::Read { through, .. } => through.0 > 0,
             Self::Retry(id) | Self::Abort(id) => *id != 0,
             _ => true,

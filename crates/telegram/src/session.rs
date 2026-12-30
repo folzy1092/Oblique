@@ -12,6 +12,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{AccountId, Failure, Record, Vault, VaultError};
 
+mod retention;
+
 const VERSION: u8 = 1;
 const MAX_PEERS: usize = 40_000;
 pub(crate) const MAX_RECORD: usize = 8 * 1024 * 1024;
@@ -25,6 +27,8 @@ struct Snapshot {
     home: i32,
     dcs: HashMap<i32, DcOption>,
     peers: HashMap<Id, PeerInfo>,
+    #[serde(skip)]
+    retention: retention::Retention,
     owner: Option<Id>,
     state: UpdatesState,
 }
@@ -71,6 +75,7 @@ impl Snapshot {
             home: session.home_dc,
             dcs: session.dc_options,
             peers: HashMap::new(),
+            retention: Default::default(),
             owner: None,
             state: session.updates_state,
         }
@@ -145,22 +150,14 @@ impl Snapshot {
             // An empty or min user in a later update must not undo a verified identity.
             return Ok(());
         }
-        if let Some(old) = self.peers.get_mut(&id) {
-            if !old.extend_info(&peer) {
-                return Err(VaultError::Corrupt);
-            }
-        } else if self.peers.len() < MAX_PEERS {
-            self.peers.insert(id, peer);
-        } else {
-            return Err(VaultError::Unavailable);
-        }
-        Ok(())
+        self.retention.cache(&mut self.peers, self.owner, id, peer)
     }
 }
 
 pub(crate) struct AccountSession(Mutex<Snapshot>);
 
 struct Checkpoint {
+    peer_revision: u64,
     account: AccountId,
     owner: i64,
     bytes: Zeroizing<Vec<u8>>,
@@ -181,8 +178,10 @@ impl AccountSession {
             if bytes.len() > MAX_RECORD {
                 return Err(VaultError::Corrupt);
             }
-            let data: Snapshot = serde_json::from_slice(&bytes).map_err(|_| VaultError::Corrupt)?;
+            let mut data: Snapshot =
+                serde_json::from_slice(&bytes).map_err(|_| VaultError::Corrupt)?;
             data.validate(account, api_id)?;
+            data.retention.restore(data.peers.keys().copied());
             data
         } else {
             Snapshot::new(account, api_id)
@@ -201,6 +200,7 @@ impl AccountSession {
     fn encode(&self) -> Result<Checkpoint, VaultError> {
         let data = self.lock()?;
         data.validate(data.account, data.api_id)?;
+        let peer_revision = data.retention.revision;
         let account = data.account;
         let owner = data
             .owner
@@ -212,6 +212,7 @@ impl AccountSession {
             return Err(VaultError::Unavailable);
         }
         Ok(Checkpoint {
+            peer_revision,
             account,
             owner,
             bytes,
@@ -225,12 +226,15 @@ impl AccountSession {
         if data.owner != verified || !vault.publish_session(data.account, verified, &data.bytes)? {
             return Err(Failure::Identity);
         }
+        self.lock()?.retention.committed(data.peer_revision);
         Ok(())
     }
 
     pub(crate) fn checkpoint(&self, vault: &dyn Vault) -> Result<(), VaultError> {
         let data = self.encode()?;
-        vault.commit(data.account, Record::Session, &data.bytes)
+        vault.commit(data.account, Record::Session, &data.bytes)?;
+        self.lock()?.retention.committed(data.peer_revision);
+        Ok(())
     }
 }
 
@@ -278,7 +282,11 @@ impl Session for AccountSession {
             } else {
                 peer
             };
-            Ok(data.peers.get(&id).cloned())
+            Ok(data
+                .peers
+                .get(&id)
+                .or_else(|| data.retention.dialog(id))
+                .cloned())
         })
     }
 

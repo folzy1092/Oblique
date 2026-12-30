@@ -809,19 +809,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let direct = can_copy && peer.0 > 0 && dialog.is_some_and(|d| d.group.is_none());
     let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
+    if m.timelines.get(&peer).is_some_and(|t| !t.loading && !t.end)
+        && ui.small_button("Предыдущие сообщения").clicked()
+    {
+        m.request_history(peer);
+    }
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
     if t.loading {
         ui.spinner();
-    }
-    if !t.loading && !t.end && ui.small_button("Предыдущие сообщения").clicked()
-    {
-        t.loading = true;
-        m.commands.push(Command::History {
-            peer,
-            before: t.before,
-        });
     }
     let highlight = egui::Id::unique(("found-row", m.scope, peer));
     let mut jump = None;
@@ -869,7 +866,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             id
         });
     if t.rows.is_empty() && !t.loading {
-        ui.label(RichText::new("Нет доступных текстовых сообщений").color(p.muted));
+        let empty = if t.end {
+            "Нет доступных текстовых сообщений"
+        } else {
+            "В загруженной части истории нет текста"
+        };
+        ui.label(RichText::new(empty).color(p.muted));
     }
     let mut last = None;
     let mut reply = None;

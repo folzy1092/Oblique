@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 pub(crate) enum RpcFailure {
     Migrate(i32),
     Password,
+    SlowMode(u32),
     Other(Failure),
 }
 
@@ -30,6 +32,7 @@ impl From<RpcFailure> for Failure {
     fn from(value: RpcFailure) -> Self {
         match value {
             RpcFailure::Migrate(_) | RpcFailure::Password => Self::Protocol,
+            RpcFailure::SlowMode(seconds) => Self::FloodWait(seconds),
             RpcFailure::Other(err) => err,
         }
     }
@@ -52,7 +55,10 @@ fn redact(err: InvocationError, proxy: bool) -> RpcFailure {
             Failure::Protocol
         }
         Rpc(e) if e.is("SESSION_PASSWORD_NEEDED") => return RpcFailure::Password,
-        Rpc(e) if e.code == 420 || e.is("SLOWMODE_WAIT") => {
+        Rpc(e) if e.is("SLOWMODE_WAIT") => {
+            return RpcFailure::SlowMode(e.value.unwrap_or(60).max(1));
+        }
+        Rpc(e) if e.code == 420 || e.is("FLOOD_WAIT") => {
             Failure::FloodWait(e.value.unwrap_or(60).max(1))
         }
         Rpc(e) if e.is("PHONE_CODE_EXPIRED") || e.is("AUTH_TOKEN_EXPIRED") => Failure::Expired,
@@ -115,6 +121,10 @@ enum Endpoint {
 
 pub(crate) struct Wire {
     pub(crate) session: Arc<AccountSession>,
+    pub(crate) limits: crate::outbox::Limits,
+    // A cached refusal is never a new server wait. Record only actual replies
+    // and the precise RPC that failed, even for commands with several requests.
+    refused: Cell<Option<(u32, bool)>>,
     endpoint: Endpoint,
     updates: mpsc::Receiver<UpdatesLike>,
     #[cfg(test)]
@@ -140,6 +150,8 @@ impl Wire {
         };
         Self {
             session,
+            limits: Default::default(),
+            refused: Cell::new(None),
             endpoint: Endpoint::Live(live),
             updates: pool.updates,
             #[cfg(test)]
@@ -149,22 +161,30 @@ impl Wire {
 
     #[cfg(test)]
     pub(crate) fn fixture(session: Arc<AccountSession>, script: Script) -> Self {
-        Self {
-            session,
-            endpoint: Endpoint::Fixture(script),
-            updates: mpsc::channel(1).1,
-            _keep_alive: None,
-        }
+        Self::fixture_with(session, script, mpsc::channel(1).1)
     }
 
     #[cfg(test)]
     pub(crate) fn fixture_active(session: Arc<AccountSession>, script: Script) -> Self {
         let (tx, updates) = mpsc::channel(1);
+        let mut wire = Self::fixture_with(session, script, updates);
+        wire._keep_alive = Some(tx);
+        wire
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_with(
+        session: Arc<AccountSession>,
+        script: Script,
+        updates: mpsc::Receiver<UpdatesLike>,
+    ) -> Self {
         Self {
             session,
+            limits: Default::default(),
+            refused: Cell::new(None),
             endpoint: Endpoint::Fixture(script),
             updates,
-            _keep_alive: Some(tx),
+            _keep_alive: None,
         }
     }
 
@@ -176,6 +196,8 @@ impl Wire {
         let (tx, updates) = mpsc::channel(1);
         Self {
             session,
+            limits: Default::default(),
+            refused: Cell::new(None),
             endpoint: Endpoint::Stalled(std::cell::RefCell::new(Some(started))),
             updates,
             _keep_alive: Some(tx),
@@ -186,7 +208,15 @@ impl Wire {
         self.updates.recv().await.ok_or(Failure::Offline)
     }
 
-    pub(crate) async fn invoke<R: tl::RemoteCall>(
+    pub(crate) fn take_wait(
+        &self,
+        destination: Option<crate::PeerId>,
+    ) -> Option<(u32, Option<crate::PeerId>)> {
+        let (method, slow) = self.refused.take()?;
+        Some((method, if slow { destination } else { None }))
+    }
+
+    pub(crate) async fn invoke<R: tl::RemoteCall + tl::Identifiable>(
         &self,
         request: &R,
     ) -> Result<R::Return, RpcFailure> {
@@ -196,7 +226,10 @@ impl Wire {
 
     // Generated TL readers discard unknown flag bits. On a content export
     // boundary, demand a lossless round trip before trusting the decoded flags.
-    pub(crate) async fn checked<R: tl::RemoteCall>(&self, request: &R) -> Result<R::Return, Failure>
+    pub(crate) async fn checked<R: tl::RemoteCall + tl::Identifiable>(
+        &self,
+        request: &R,
+    ) -> Result<R::Return, Failure>
     where
         R::Return: tl::Serializable,
     {
@@ -209,7 +242,14 @@ impl Wire {
         Ok(decoded)
     }
 
-    async fn raw<R: tl::RemoteCall>(&self, request: &R) -> Result<Zeroizing<Vec<u8>>, RpcFailure> {
+    async fn raw<R: tl::RemoteCall + tl::Identifiable>(
+        &self,
+        request: &R,
+    ) -> Result<Zeroizing<Vec<u8>>, RpcFailure> {
+        self.refused.set(None);
+        self.limits
+            .check(R::CONSTRUCTOR_ID, None)
+            .map_err(RpcFailure::Other)?;
         let body = match &self.endpoint {
             Endpoint::Live(live) => {
                 let dc = self
@@ -222,10 +262,10 @@ impl Wire {
                 )
                 .await
                 .map_err(|_| RpcFailure::Other(Failure::Timeout))?
-                .map_err(|err| redact(err, live.proxy))?
+                .map_err(|err| redact(err, live.proxy))
             }
             #[cfg(test)]
-            Endpoint::Fixture(script) => script(request.to_bytes())?,
+            Endpoint::Fixture(script) => script(request.to_bytes()),
             #[cfg(test)]
             Endpoint::Stalled(signal) => {
                 signal
@@ -237,7 +277,15 @@ impl Wire {
                 std::future::pending().await
             }
         };
-        Ok(Zeroizing::new(body))
+        if let Err(error @ (RpcFailure::Other(Failure::FloodWait(_)) | RpcFailure::SlowMode(_))) =
+            &body
+        {
+            self.refused.set(Some((
+                R::CONSTRUCTOR_ID,
+                matches!(error, RpcFailure::SlowMode(_)),
+            )));
+        }
+        body.map(Zeroizing::new)
     }
 
     pub(crate) async fn migrate(&self, dc: i32) -> Result<(), Failure> {
@@ -318,6 +366,10 @@ mod tests {
         assert_eq!(
             rpc(420, "FLOOD_WAIT", Some(86)),
             RpcFailure::Other(Failure::FloodWait(86))
+        );
+        assert_eq!(
+            rpc(420, "SLOWMODE_WAIT", Some(300)),
+            RpcFailure::SlowMode(300)
         );
         assert_eq!(
             rpc(303, "PHONE_MIGRATE", None),

@@ -126,6 +126,7 @@ async fn selected_captionless_file_uses_refreshed_reference_and_exact_user_scope
     });
     let mut c = authorized_fixture(&a, rpc).await;
     c.command(Command::History {
+        request: 1,
         peer: PeerId(6),
         before: None,
     })
