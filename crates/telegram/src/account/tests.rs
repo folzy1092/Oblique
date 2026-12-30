@@ -1022,6 +1022,7 @@ mod reaction_counts;
 mod recovery_backoff;
 mod recovery_isolation;
 mod sent_author;
+mod shared_history;
 mod shot;
 mod sync_recovery;
 mod typing;
