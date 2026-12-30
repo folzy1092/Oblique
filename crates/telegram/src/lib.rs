@@ -410,6 +410,9 @@ pub enum Event {
         error: Failure,
     },
     Message(Message),
+    /// The same difference also establishes a new incoming delivery. Keep
+    /// the final edited projection without displaying the original first.
+    RecoveredMessage(Message),
     PollViewed {
         request: u64,
         result: Result<PollView, Failure>,

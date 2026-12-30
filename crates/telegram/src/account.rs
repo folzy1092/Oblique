@@ -20,6 +20,8 @@ use crate::{
     Record, Vault,
 };
 
+mod channel_updates;
+mod common_updates;
 mod login;
 mod recovery;
 pub(crate) use login::LoginControl;
@@ -85,6 +87,7 @@ struct Connected<'a> {
     refresh: Option<Instant>,
     outbox: Outbox,
     boxes: MessageBoxes,
+    inboxes: channel_updates::Inboxes,
     cursors: [Cursor; 2],
     groups: crate::groups::Loaded,
     mutes: crate::mute::Loaded,
@@ -233,6 +236,7 @@ impl Account {
                 _ => crate::FailureScope::General,
             };
             let background = matches!(input, Ok(Input::Deadline | Input::Update(_)));
+            let authorized_command = was_authorized && matches!(input, Ok(Input::Command(_)));
             let mut in_flight = false;
             let result = match input {
                 Ok(Input::Command(Command::Connect)) if live.is_none() => {
@@ -362,7 +366,13 @@ impl Account {
                 let edit_timeout = authorized
                     && matches!(scope, crate::FailureScope::Edit(..))
                     && failure == Failure::Timeout;
+                // An RPC error reply for one request is not a broken socket.
+                // Keep the scoped failure (and any already staged intent).
+                // Restore, sign-in and background failures retain their policy.
+                let command_refused =
+                    authorized_command && authorized && !unconfirmed && failure == Failure::Server;
                 let transient = !edit_timeout
+                    && !command_refused
                     && matches!(
                         failure,
                         Failure::Offline | Failure::Timeout | Failure::Proxy | Failure::Server
@@ -430,6 +440,7 @@ impl<'a> Connected<'a> {
             refresh: None,
             outbox,
             boxes: MessageBoxes::new(),
+            inboxes: Default::default(),
             cursors: Default::default(),
             groups: Default::default(),
             mutes: Default::default(),
@@ -565,6 +576,7 @@ impl<'a> Connected<'a> {
             // A new login starts from its own getState cursor. Only the local
             // retry belongs to the old gap. Server waits still apply.
             self.account.common_retry.set(None);
+            self.mutes.observe_server(state.date, Instant::now());
         }
         self.verifying_login = false;
         self.recovery = Default::default();
@@ -616,15 +628,17 @@ impl<'a> Connected<'a> {
                     _ => Ok(()),
                 }
             }
-            Input::Update(update) if self.auth == Auth::Authorized => {
+            Input::Update(mut update) if self.auth == Auth::Authorized => {
                 // Stamp live activity before sorting, caching or waiting for the UI.
                 let now = Instant::now();
                 let wall = SystemTime::now();
                 let observed = self.typing.observed(&update, now, wall);
-                let stamp = crate::mute::Stamp::live(&update, wall);
+                let stamp = self.mutes.stamp(wall, now).live(&update);
                 chats::check_socket_update(&update, &mut self.restrictions)?;
+                channel_updates::socket(&self.boxes, &mut update, &mut self.inboxes)?;
                 if let Some(batch) = self.recovery.process(&mut self.boxes, *update)? {
-                    self.batch(batch, observed, stamp).await?;
+                    self.batch(batch, observed, stamp, None, Default::default())
+                        .await?;
                 }
                 Ok(())
             }
@@ -752,19 +766,17 @@ impl<'a> Connected<'a> {
                 let cursor = self.cursors[index];
                 let (mut dialogs, next) =
                     chats::dialogs(&self.wire, archived, cursor, &mut self.boxes).await?;
-                let received = SystemTime::now();
+                let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
                 if cursor != Cursor::End {
                     self.dirty = true;
                     self.flush().await?;
                 }
                 self.cursors[index] = next;
-                self.mutes.watch(&mut dialogs, received);
+                self.mutes.watch(&mut dialogs, stamp);
                 if let Some(event) = self.groups.watch(&dialogs) {
-                    self.group_update(event, crate::mute::Stamp::uncertain(SystemTime::now()))
-                        .await?;
+                    self.group_update(event, stamp).await?;
                 }
-                self.unread_marks
-                    .watch(&mut dialogs, crate::mute::Stamp::uncertain(received));
+                self.unread_marks.watch(&mut dialogs, stamp);
                 Event::Dialogs {
                     archived,
                     dialogs,
@@ -1044,7 +1056,7 @@ impl<'a> Connected<'a> {
         // Hide stale previews, search hits, editors and export selections
         // before any rows from this response become actionable in the UI.
         if let Some(event) = self.groups.restrict_page(peer, &page.chats) {
-            self.group_update(event, crate::mute::Stamp::uncertain(SystemTime::now()))
+            self.group_update(event, self.mutes.stamp(SystemTime::now(), Instant::now()))
                 .await?;
         }
         self.deleted(Some(peer), std::mem::take(&mut page.revoked))
@@ -1090,6 +1102,8 @@ impl<'a> Connected<'a> {
         mut batch: UpdateAndPeers,
         observed: Option<(i32, Instant)>,
         stamp: crate::mute::Stamp,
+        recovered: Option<i64>,
+        incoming: common_updates::NewIncoming,
     ) -> Result<(), Failure> {
         let (updates, users, chats) = &batch;
         if updates.len() > 10_000 || users.len() > 10_000 {
@@ -1142,8 +1156,17 @@ impl<'a> Connected<'a> {
             self.reactions.clear_shown(&mut counts);
         }
         let date = observed.filter(|_| room).map(|(date, _)| date);
-        for (update, _) in batch.0 {
+        let mut channel_reads = self
+            .inboxes
+            .take_ready(&self.boxes, &mut batch, recovered)?;
+        for (update, state) in batch.0 {
             use e::Update::*;
+            if let Some(channel) =
+                channel_updates::later_post(&channel_reads, &update, state.message_box)
+                && let Some(read) = channel_reads.remove(&channel)
+            {
+                self.channel_inbox(read).await?;
+            }
             let editing = matches!(update, EditMessage(_) | EditChannelMessage(_));
             let raw = match update {
                 NewMessage(u) => u.message,
@@ -1179,11 +1202,7 @@ impl<'a> Connected<'a> {
                     continue;
                 }
                 ReadChannelInbox(u) => {
-                    let peer = channel_id(u.channel_id)
-                        .and_then(Id::bot_api_dialog_id)
-                        .ok_or(Failure::Protocol)?;
-                    self.inbox(PeerId(peer), u.max_id, u.still_unread_count)
-                        .await?;
+                    self.channel_inbox(u).await?;
                     continue;
                 }
                 DialogPinned(u) => {
@@ -1255,7 +1274,10 @@ impl<'a> Connected<'a> {
                 .targets
                 .documents
                 .get(&raw, self.wire.session.home_dc_id()?);
-            if editing
+            let revoked_snapshot = matches!(&raw, e::Message::Message(m)
+                if (matches!(m.peer_id, e::Peer::Chat(_)) && chats::restricted(m))
+                    || (m.edit_date.is_some() && !matches!(m.peer_id, e::Peer::Channel(_))));
+            if (editing || revoked_snapshot)
                 && document.is_none()
                 && !matches!(&raw, e::Message::Message(m) if chats::visible(m))
             {
@@ -1272,15 +1294,35 @@ impl<'a> Connected<'a> {
                 if let Some(message) = chats::project(raw, document)? {
                     self.reactions
                         .message(&message, snapshot, date, &mut counts);
-                    self.account.emit(Event::Message(message)).await?;
+                    self.account
+                        .emit(if incoming.contains(&message) {
+                            Event::RecoveredMessage(message)
+                        } else {
+                            Event::Message(message)
+                        })
+                        .await?;
                 }
             }
+        }
+        for read in channel_reads.into_values() {
+            self.channel_inbox(read).await?;
         }
         for event in counts.events(false) {
             self.account.emit(event).await?;
         }
         self.dirty = true;
         Ok(())
+    }
+
+    async fn channel_inbox(
+        &self,
+        read: grammers_client::tl::types::UpdateReadChannelInbox,
+    ) -> Result<(), Failure> {
+        let peer = channel_id(read.channel_id)
+            .and_then(Id::bot_api_dialog_id)
+            .ok_or(Failure::Protocol)?;
+        self.inbox(PeerId(peer), read.max_id, read.still_unread_count)
+            .await
     }
 
     async fn inbox(&self, peer: PeerId, max_id: i32, unread: i32) -> Result<(), Failure> {
@@ -1370,10 +1412,12 @@ impl<'a> Connected<'a> {
     }
 
     async fn recover(&mut self) -> Result<(), Failure> {
-        let batch = if let Some(request) = self.boxes.get_difference()
+        let mut recovered = None;
+        let incoming;
+        let mut batch = if let Some(request) = self.boxes.get_difference()
             && self.common_ready_at().is_none_or(|at| Instant::now() >= at)
         {
-            let response = match self.wire.invoke(&request).await {
+            let mut response = match self.wire.invoke(&request).await {
                 // A refusal of this read does not invalidate the socket or
                 // advance pts. Wait in next() so commands, channel recovery
                 // and disconnect remain available during the delay.
@@ -1382,20 +1426,32 @@ impl<'a> Connected<'a> {
                 }
                 other => other?,
             };
-            match &response {
+            let seq = self.boxes.session_state().seq;
+            recovery::check_common(&request, seq, &mut response)?;
+            match &mut response {
                 e::updates::Difference::Difference(d) => {
-                    chats::check_update_peers(&d.other_updates)?
+                    channel_updates::check(&self.boxes, &mut d.other_updates)?;
+                    self.inboxes.capture(&self.boxes, &d.other_updates, 0)?;
+                    let e::updates::State::State(state) = &d.state;
+                    self.mutes.observe_server(state.date, Instant::now());
                 }
-                e::updates::Difference::Slice(d) => chats::check_update_peers(&d.other_updates)?,
+                e::updates::Difference::Empty(d) => {
+                    self.mutes.observe_server(d.date, Instant::now())
+                }
+                e::updates::Difference::Slice(d) => {
+                    channel_updates::check(&self.boxes, &mut d.other_updates)?;
+                    self.inboxes.capture(&self.boxes, &d.other_updates, 0)?;
+                }
                 e::updates::Difference::TooLong(d) => {
                     if d.pts <= request.pts {
                         return Err(Failure::Protocol);
                     }
                     self.reset_history(None).await?;
                 }
-                _ => (),
             }
             self.recovery.observe_difference(&response);
+            incoming = common_updates::NewIncoming::common(&response, request.pts);
+            common_updates::reconcile(&mut response)?;
             let batch = self.boxes.apply_difference(response);
             self.account.common_retry.set(None);
             self.recovery.denied = 0;
@@ -1412,6 +1468,7 @@ impl<'a> Connected<'a> {
             let channel = channel.channel_id;
             let id = channel_id(channel).ok_or(Failure::Protocol)?;
             let Some(reference) = self.wire.session.peer_ref(id).await? else {
+                self.inboxes.discard(channel);
                 self.recovery.finish(Some(channel));
                 self.boxes
                     .end_channel_difference(PrematureEndReason::Banned);
@@ -1439,40 +1496,51 @@ impl<'a> Connected<'a> {
                     if timeout.is_some_and(|s| s < 0) {
                         return Err(Failure::Protocol);
                     }
-                    match &response {
-                        e::updates::ChannelDifference::Difference(d) => {
-                            chats::check_update_peers(&d.other_updates)?;
-                        }
-                        e::updates::ChannelDifference::TooLong(d) => {
-                            let e::Dialog::Dialog(dialog) = &d.dialog else {
-                                return Err(Failure::Protocol);
-                            };
-                            let peer = chats::peer_id(&dialog.peer)?;
-                            if dialog.pts.is_none_or(|pts| pts <= 0 || pts < request.pts)
-                                || Some(peer.0) != id.bot_api_dialog_id()
-                                || dialog.read_inbox_max_id < 0
-                                || dialog.unread_count < 0
-                            {
-                                return Err(Failure::Protocol);
-                            }
-                            // A partial reply without progress would cause an
-                            // unbounded series of resets and history reloads.
-                            if !d.r#final && dialog.pts == Some(request.pts) {
-                                self.recovery.finish(Some(channel));
-                                self.boxes.end_channel_difference(
-                                    PrematureEndReason::TemporaryServerIssues,
-                                );
-                                self.next_difference = Instant::now() + Duration::from_millis(250);
-                                return Ok(());
-                            }
-                            self.reset_history(Some(peer)).await?;
-                            self.inbox(peer, dialog.read_inbox_max_id, dialog.unread_count)
-                                .await?;
-                        }
-                        _ => (),
+                    if channel_updates::stalled(&response, request.pts)? {
+                        self.recovery.finish(Some(channel));
+                        self.boxes
+                            .end_channel_difference(PrematureEndReason::TemporaryServerIssues);
+                        self.next_difference = Instant::now() + Duration::from_millis(250);
+                        return Ok(());
                     }
+                    if let e::updates::ChannelDifference::TooLong(d) = &response {
+                        let e::Dialog::Dialog(dialog) = &d.dialog else {
+                            return Err(Failure::Protocol);
+                        };
+                        let peer = chats::peer_id(&dialog.peer)?;
+                        let pts = dialog.pts.ok_or(Failure::Protocol)?;
+                        if pts <= 0
+                            || pts < request.pts
+                            || Some(peer.0) != id.bot_api_dialog_id()
+                            || dialog.read_inbox_max_id < 0
+                            || dialog.unread_count < 0
+                        {
+                            return Err(Failure::Protocol);
+                        }
+                        // A partial reply without progress would cause an
+                        // unbounded series of resets and history reloads.
+                        if !d.r#final && pts == request.pts {
+                            self.recovery.finish(Some(channel));
+                            self.boxes
+                                .end_channel_difference(PrematureEndReason::TemporaryServerIssues);
+                            self.next_difference = Instant::now() + Duration::from_millis(250);
+                            return Ok(());
+                        }
+                        self.reset_history(Some(peer)).await?;
+                        self.inboxes.reset(channel, pts);
+                        self.inbox(peer, dialog.read_inbox_max_id, dialog.unread_count)
+                            .await?;
+                    }
+                    recovered = Some(channel);
+                    incoming = common_updates::NewIncoming::channel(&response, request.pts);
                     self.recovery.observe_channel_difference(&response);
-                    self.boxes.apply_channel_difference(response)
+                    channel_updates::apply(
+                        &mut self.boxes,
+                        &mut self.inboxes,
+                        channel,
+                        request.pts,
+                        response,
+                    )?
                 }
                 Err(RpcFailure::Other(Failure::Server)) => {
                     self.recovery.finish(Some(channel));
@@ -1482,9 +1550,14 @@ impl<'a> Connected<'a> {
                     return Ok(());
                 }
                 Err(RpcFailure::Other(Failure::Denied)) => {
+                    // A refused RPC does not prove a permanent ban. Discard
+                    // the pending receipt, but keep the last proven cursor
+                    // for the next hint, including after a cold start.
+                    self.inboxes.discard(channel);
                     self.recovery.finish(Some(channel));
                     self.boxes
-                        .end_channel_difference(PrematureEndReason::Banned);
+                        .end_channel_difference(PrematureEndReason::TemporaryServerIssues);
+                    self.next_difference = Instant::now() + Duration::from_millis(250);
                     self.dirty = true;
                     return Ok(());
                 }
@@ -1494,11 +1567,14 @@ impl<'a> Connected<'a> {
             return Ok(());
         };
         self.next_difference = Instant::now() + Duration::from_millis(250);
+        channel_updates::order_inboxes(&mut batch)?;
         // Recovery can replay old updates. Never restart typing from a difference.
         self.batch(
             batch,
             None,
-            crate::mute::Stamp::uncertain(SystemTime::now()),
+            self.mutes.stamp(SystemTime::now(), Instant::now()),
+            recovered,
+            incoming,
         )
         .await
     }
