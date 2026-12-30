@@ -749,19 +749,17 @@ impl App {
                 Command::PinDialog { peer, pinned } => self
                     .model
                     .ingest(scope, tg::Event::DialogPinned { peer, pinned }),
-                Command::Search { peer, ref query } => {
-                    let query = query.to_lowercase();
-                    let messages = self.model.timelines[&peer]
-                        .rows
-                        .iter()
-                        .rev()
-                        .filter(|m| m.text.to_lowercase().contains(&query))
-                        .take(50)
-                        .cloned()
-                        .collect();
-                    self.model
-                        .ingest(scope, tg::Event::Search { peer, messages });
-                }
+                Command::Search {
+                    peer,
+                    request,
+                    ref query,
+                    before,
+                } => self.model.fixture_find(peer, request, Some(query), before),
+                Command::SearchContext {
+                    peer,
+                    request,
+                    around,
+                } => self.model.fixture_find(peer, request, None, Some(around)),
                 _ => (),
             }
             return;

@@ -5,6 +5,8 @@ use std::collections::{HashMap, VecDeque};
 use zeroize::Zeroize;
 
 mod deleted;
+mod find;
+pub(crate) use find::Find;
 mod dialog_search;
 mod draft_versions;
 mod retention;
@@ -84,6 +86,7 @@ pub struct Timeline {
     pub restore_cursor: Option<usize>,
     pub results: Vec<Message>,
     pub query: String,
+    pub(crate) search: find::Search,
     pub finding: bool,
 }
 
@@ -134,8 +137,8 @@ impl Timeline {
         }
         // A history page can reveal an edit to a previously unloaded hit.
         // Never offer a jump from stale text to a different revision.
-        self.results.retain(|hit| {
-            !incoming
+        self.remove_matches(|hit| {
+            incoming
                 .binary_search_by_key(&hit.id.0, |row| row.id.0)
                 .is_ok_and(|i| incoming[i].text != hit.text)
         });
@@ -538,7 +541,6 @@ impl Model {
         self.notice = Some(message.into());
         for t in self.timelines.values_mut() {
             t.loading = false;
-            t.finding = false;
         }
     }
     pub fn request_send(&mut self, peer: PeerId) {
@@ -951,12 +953,21 @@ impl Model {
                     t.page(peer, messages);
                 }
             }
-            Event::Search { peer, messages } => {
+            Event::Search {
+                peer,
+                request,
+                next,
+                messages,
+            } => {
                 if let Some(t) = self.timelines.get_mut(&peer) {
-                    t.results = messages.into_iter().filter(|m| m.peer == peer).collect();
-                    t.finding = false;
+                    t.search_page(peer, request, next, messages);
                 }
             }
+            Event::SearchFailed {
+                peer,
+                request,
+                error,
+            } => self.find_failed(peer, request, error),
             Event::DialogPinned { peer, pinned } => {
                 if let Some(&i) = self.indices.get(&peer) {
                     self.dialogs[i].pinned = pinned;
@@ -980,7 +991,7 @@ impl Model {
             Event::Message(m) => {
                 self.update_preview(&m);
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
-                    t.results.retain(|r| r.id != m.id);
+                    t.remove_matches(|r| r.id == m.id);
                     t.live(m);
                 }
             }

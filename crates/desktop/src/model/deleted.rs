@@ -55,7 +55,7 @@ impl Model {
         for (&id, timeline) in &mut self.timelines {
             if applies(id) {
                 timeline.remove_rows(&ids);
-                timeline.results.retain(|m| !deleted(&m.id));
+                timeline.remove_matches(|m| deleted(&m.id));
             }
         }
         // Reply targets outlive the cached history, just like drafts.

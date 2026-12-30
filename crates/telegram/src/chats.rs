@@ -405,33 +405,42 @@ pub(crate) async fn history(
         })
         .await?
     };
+    let partial = matches!(&response,e::messages::Messages::Slice(m) if m.count>m.messages.len() as i32)
+        || matches!(&response,e::messages::Messages::ChannelMessages(m) if m.count>m.messages.len() as i32);
     let (messages, users, chats) = match response {
         e::messages::Messages::Messages(m) => (m.messages, m.users, m.chats),
         e::messages::Messages::Slice(m) => (m.messages, m.users, m.chats),
         e::messages::Messages::ChannelMessages(m) => (m.messages, m.users, m.chats),
         e::messages::Messages::NotModified(_) => return Err(Failure::Protocol),
     };
-    if messages.len() > 100 {
+    if messages.len()
+        > if window {
+            21
+        } else if searching {
+            PAGE as usize
+        } else {
+            100
+        }
+    {
         return Err(Failure::Protocol);
     }
     cache(wire, &users, &chats).await?;
     // Advance over a full page even if projection omits every result.
-    let full = searching && messages.len() >= PAGE as usize;
+    let full = searching && (partial || messages.len() >= PAGE as usize);
     let mut next: Option<MessageId> = None;
     let mut result = Vec::with_capacity(messages.len());
     let mut revoked = Vec::new();
     for raw in messages {
+        let (source, id) = row_key(&raw);
+        if let Some(source) = source
+            && peer_id(source)? != peer
+        {
+            return Err(Failure::Protocol);
+        }
+        if full && id > 0 && (offset_id == 0 || id < offset_id) && next.is_none_or(|n| id < n.0) {
+            next = Some(MessageId(id));
+        }
         if let e::Message::Message(m) = &raw {
-            if peer_id(&m.peer_id)? != peer {
-                return Err(Failure::Protocol);
-            }
-            if full
-                && m.id > 0
-                && (offset_id == 0 || m.id < offset_id)
-                && next.is_none_or(|n| m.id < n.0)
-            {
-                next = Some(MessageId(m.id));
-            }
             if restricted(m) && m.id > 0 {
                 revoked.push(m.id);
                 continue;

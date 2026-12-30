@@ -21,6 +21,15 @@ fn forum() -> GroupDetails {
     }
 }
 
+fn start_search(m: &mut Model) -> u64 {
+    m.timelines.get_mut(&FIRST).unwrap().query = "test".into();
+    m.find(FIRST, crate::model::Find::First);
+    let oblique_telegram::Command::Search { request, .. } = m.commands.pop().unwrap() else {
+        panic!()
+    };
+    request
+}
+
 fn model(split: bool) -> Model {
     let mut m = Model::new(Scope {
         account: AccountId(1),
@@ -429,9 +438,12 @@ fn search_selection_can_only_reach_the_clipboards_while_copy_is_allowed() {
             m.scope,
             Network::Groups(vec![(FIRST, GroupInfo::Active(info).into())]),
         );
+        let request = start_search(&mut m);
         m.ingest(
             m.scope,
             Network::Search {
+                request,
+                next: None,
                 peer: FIRST,
                 messages: vec![oblique_telegram::Message {
                     peer: FIRST,
@@ -534,9 +546,12 @@ fn jump_to_search_result_is_passive_scoped_and_keeps_history_contiguous() {
     let mut frame =
         |model: &mut Model, events| draw(&ctx, model, &mut settings, vec2(620., 720.), events);
     for (row, active) in [(earlier, false), (found, true)] {
+        let request = start_search(&mut m);
         m.ingest(
             m.scope,
             Network::Search {
+                request,
+                next: None,
                 peer: FIRST,
                 messages: vec![row],
             },
@@ -560,6 +575,24 @@ fn jump_to_search_result_is_passive_scoped_and_keeps_history_contiguous() {
         if active {
             assert!(position(&output, "Строка 150").is_some());
             assert_eq!(timeline.anchor.map(|a| a.0), Some(MessageId(150)));
+        } else {
+            let Some(oblique_telegram::Command::SearchContext {
+                request, around, ..
+            }) = m.commands.pop()
+            else {
+                panic!()
+            };
+            assert_eq!(around, MessageId(9999));
+            m.ingest(
+                m.scope,
+                Network::Search {
+                    peer: FIRST,
+                    request,
+                    next: None,
+                    messages: vec![],
+                },
+            );
+            assert!(m.timelines[&FIRST].search.unavailable);
         }
     }
 }
