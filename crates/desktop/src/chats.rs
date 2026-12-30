@@ -1,6 +1,7 @@
 mod calls;
 mod details;
 mod double_click;
+mod filters;
 #[cfg(test)]
 mod inactive;
 pub(crate) mod indicators;
@@ -423,27 +424,15 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                 if icon(ui, Glyph::Search, "Найти диалог", false, p).clicked() {
                     ui.memory_mut(|mem| mem.request_focus(search_id));
                 }
-                let r = ui.add_sized(
-                    [ui.available_width() - 8., 34.],
-                    TextEdit::singleline(&mut m.filter)
-                        .id(search_id)
-                        .event_filter(chat_keys::EDIT_KEYS)
-                        .frame(Frame::NONE)
-                        .align(egui::Align2::LEFT_CENTER)
-                        .hint_text("Поиск")
-                        .char_limit(128),
-                );
-                if r.changed() {
-                    m.edit_filter();
-                }
+                filters::search(ui, m, p, search_id);
             });
         });
     if m.split_pick {
         ui.colored_label(p.primary, "Выберите второй чат");
     }
     if m.filtered.is_empty() && m.page() != DialogPage::Loading {
-        if !m.filter.trim().is_empty() {
-            ui.label("Среди загруженных чатов ничего не найдено");
+        if let Some(text) = filters::empty(m) {
+            ui.label(text);
         } else if m.page() == DialogPage::End {
             ui.label(if m.archived {
                 "В архиве нет чатов"
@@ -456,7 +445,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     ui.spacing_mut().item_spacing.y = 3.;
     let mut picked = None;
     let n = m.filtered.len();
-    let salt = ("dialogs", m.scope, m.archived);
+    let salt = ("dialogs", m.scope, m.archived, m.dialog_filter());
     let mut dialogs_scroll_area = ScrollArea::vertical();
     if let Some(row) = reveal {
         let top = row as f32 * (height + ui.spacing().item_spacing.y);

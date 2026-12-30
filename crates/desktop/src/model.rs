@@ -203,6 +203,30 @@ pub enum DialogPage {
     End,
 }
 
+/// A local view of the current folder. Never sent to the worker or saved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DialogFilter {
+    #[default]
+    All,
+    Unread,
+    Pinned,
+}
+
+impl DialogFilter {
+    fn matches(self, dialog: &Dialog, archived: bool, query: &str) -> bool {
+        let included = match self {
+            Self::All => true,
+            Self::Unread => dialog.unread != 0,
+            Self::Pinned => dialog.pinned,
+        };
+        included
+            && dialog.archived == archived
+            && (query.is_empty()
+                || dialog.title.to_lowercase().contains(query)
+                || dialog.preview.to_lowercase().contains(query))
+    }
+}
+
 pub struct Model {
     pub scope: Scope,
     #[cfg(feature = "lab")]
@@ -217,6 +241,7 @@ pub struct Model {
     pub indices: HashMap<PeerId, usize>,
     pub filter: String,
     filter_lower: String,
+    dialog_filter: DialogFilter,
     pub archived: bool,
     pub filtered: Vec<usize>,
     pub timelines: HashMap<PeerId, Timeline>,
@@ -257,6 +282,7 @@ impl Model {
             indices: HashMap::new(),
             filter: String::new(),
             filter_lower: String::new(),
+            dialog_filter: DialogFilter::All,
             archived: false,
             filtered: vec![],
             timelines: HashMap::new(),
@@ -316,12 +342,23 @@ impl Model {
         }
     }
     pub fn prefetch_dialogs(&mut self, visible_end: usize) {
-        // A local search with few hits must not walk the entire account.
+        // A sparse local view must not walk the entire account.
         if self.page() == DialogPage::More
+            && self.dialog_filter == DialogFilter::All
             && self.filter.trim().is_empty()
+            && !self.filtered.is_empty()
             && visible_end >= self.filtered.len().saturating_sub(5)
         {
             self.request_dialogs();
+        }
+    }
+    pub fn dialog_filter(&self) -> DialogFilter {
+        self.dialog_filter
+    }
+    pub fn set_dialog_filter(&mut self, filter: DialogFilter) {
+        if self.dialog_filter != filter {
+            self.dialog_filter = filter;
+            self.refilter();
         }
     }
     pub fn refilter(&mut self) {
@@ -335,8 +372,10 @@ impl Model {
             return;
         }
         if q.starts_with(&self.filter_lower) {
-            self.filtered
-                .retain(|&i| Self::matches(&self.dialogs[i], &q));
+            self.filtered.retain(|&i| {
+                self.dialog_filter
+                    .matches(&self.dialogs[i], self.archived, &q)
+            });
             self.filter_lower = q;
         } else {
             self.reset_filter(q);
@@ -347,9 +386,6 @@ impl Model {
         self.filtered.clear();
         self.extend_filter(0);
     }
-    fn matches(d: &Dialog, q: &str) -> bool {
-        q.is_empty() || d.title.to_lowercase().contains(q) || d.preview.to_lowercase().contains(q)
-    }
     fn extend_filter(&mut self, start: usize) {
         self.filtered.extend(
             self.dialogs
@@ -357,10 +393,25 @@ impl Model {
                 .enumerate()
                 .skip(start)
                 .filter(|(_, d)| {
-                    d.archived == self.archived && Self::matches(d, &self.filter_lower)
+                    self.dialog_filter
+                        .matches(d, self.archived, &self.filter_lower)
                 })
                 .map(|(i, _)| i),
         );
+    }
+    // Preview changes and read receipts only affect one row. Keep indices
+    // ordered for binary search by keyboard navigation and live updates.
+    fn refresh_filter_row(&mut self, index: usize) {
+        let matches =
+            self.dialog_filter
+                .matches(&self.dialogs[index], self.archived, &self.filter_lower);
+        match (matches, self.filtered.binary_search(&index)) {
+            (true, Err(at)) => self.filtered.insert(at, index),
+            (false, Ok(at)) => {
+                self.filtered.remove(at);
+            }
+            _ => (),
+        }
     }
     fn append_dialogs(&mut self, archived: bool, dialogs: Vec<Dialog>, more: bool) {
         const MAX_DIALOGS: usize = 100_000;
@@ -557,6 +608,7 @@ impl Model {
         if through.0 < previous {
             return;
         }
+        let was_unread = dialog.unread != 0;
         dialog.read_inbox_max_id = through;
         if let Some(count) = unread {
             dialog.unread = count;
@@ -584,6 +636,9 @@ impl Model {
                 .take(unread - later)
                 .count();
             dialog.unread -= read as u32;
+        }
+        if self.dialog_filter == DialogFilter::Unread && was_unread != (dialog.unread != 0) {
+            self.refresh_filter_row(index);
         }
         if self
             .reads
@@ -614,16 +669,8 @@ impl Model {
             {
                 dialog.preview = text_prefix(&m.text, 256).to_owned();
             }
-            if !self.filter_lower.is_empty() {
-                let matches =
-                    dialog.archived == self.archived && Self::matches(dialog, &self.filter_lower);
-                match (matches, self.filtered.binary_search(&index)) {
-                    (true, Err(at)) => self.filtered.insert(at, index),
-                    (false, Ok(at)) => {
-                        self.filtered.remove(at);
-                    }
-                    _ => (),
-                }
+            if !self.filter_lower.is_empty() || self.dialog_filter == DialogFilter::Unread {
+                self.refresh_filter_row(index);
             }
         }
     }
@@ -703,6 +750,7 @@ impl Model {
                     self.dialogs = Vec::new();
                     self.filter.zeroize();
                     self.filter_lower.zeroize();
+                    self.dialog_filter = DialogFilter::All;
                     self.filtered = Vec::new();
                     self.indices = HashMap::new();
                     self.timelines = HashMap::new();
@@ -1217,6 +1265,129 @@ mod tests {
         m.prefetch_dialogs(3);
         assert!(m.commands.is_empty());
         assert_eq!(m.page(), DialogPage::Manual);
+    }
+
+    #[test]
+    fn dialog_filter_combines_search_with_pins_folder_pages_and_scope() {
+        let mut m = Model::new(scope());
+        m.ingest(m.scope, Event::Auth(Auth::Authorized));
+        m.commands.clear();
+        m.ingest(m.scope, page(false, 1..=3, true));
+        m.ingest(m.scope, page(true, 10..=11, true));
+        let pin = |id, pinned| Event::DialogPinned {
+            peer: PeerId(id),
+            pinned,
+        };
+        m.ingest(m.scope, pin(10, true));
+        m.set_dialog_filter(DialogFilter::Pinned);
+        assert_eq!(m.filtered, [m.indices[&PeerId(2)]]);
+        m.filter = " DiAlog 1 ".into();
+        m.edit_filter();
+        m.prefetch_dialogs(1);
+        assert!(m.filtered.is_empty() && m.commands.is_empty());
+        let stale = Scope {
+            generation: 7,
+            ..m.scope
+        };
+        m.ingest(stale, pin(1, true));
+        assert!(m.filtered.is_empty());
+        m.ingest(m.scope, pin(1, true));
+        assert_eq!(m.filtered, [m.indices[&PeerId(1)]]);
+        m.select_folder(true);
+        assert_eq!(m.filtered, [m.indices[&PeerId(10)]]);
+        m.ingest(m.scope, pin(10, false));
+        m.filter.clear();
+        m.edit_filter();
+        m.prefetch_dialogs(1);
+        assert!(m.filtered.is_empty() && m.commands.is_empty());
+        m.request_dialogs();
+        m.request_dialogs();
+        assert!(matches!(
+            m.commands.as_slice(),
+            [Command::Dialogs { archived: true }]
+        ));
+        m.commands.clear();
+        m.ingest(m.scope, page(true, 12..=13, true));
+        m.prefetch_dialogs(1);
+        assert!(m.filtered.is_empty() && m.commands.is_empty());
+        m.ingest(m.scope, pin(12, true));
+        assert_eq!(m.filtered, [m.indices[&PeerId(12)]]);
+        m.ingest(
+            m.scope,
+            Event::Archived {
+                peer: PeerId(12),
+                archived: false,
+            },
+        );
+        assert!(m.filtered.is_empty());
+        m.select_folder(false);
+        assert_eq!(m.filtered, [m.indices[&PeerId(2)], m.indices[&PeerId(1)]]);
+        m.set_dialog_filter(DialogFilter::All);
+        assert_eq!(m.filtered.len(), 4);
+        assert!(m.commands.is_empty());
+        m.set_dialog_filter(DialogFilter::Pinned);
+        m.ingest(stale, Event::Auth(Auth::Offline));
+        assert_eq!(m.dialog_filter(), DialogFilter::Pinned);
+        m.ingest(m.scope, Event::Auth(Auth::Offline));
+        assert_eq!(m.dialog_filter(), DialogFilter::All);
+    }
+
+    #[test]
+    fn unread_filter_tracks_live_previews_and_only_confirmed_read_changes() {
+        let mut m = setup();
+        let peer = PeerId(1);
+        let i = m.indices[&peer];
+        m.set_dialog_filter(DialogFilter::Unread);
+        assert_eq!(m.filtered, [2, 5, 8]);
+        let mut row = m.timelines[&peer].rows[0].clone();
+        row.id = MessageId(101);
+        row.text = "Отчёт за март".into();
+        row.outgoing = true;
+        m.ingest(m.scope, Event::Message(row.clone()));
+        assert_eq!(m.filtered, [2, 5, 8]);
+        row.id = MessageId(102);
+        row.outgoing = false;
+        m.ingest(m.scope, Event::Message(row.clone()));
+        m.ingest(m.scope, Event::Message(row.clone()));
+        assert_eq!(m.filtered, [i, 2, 5, 8]);
+        m.filter = "ОТЧЁТ".into();
+        m.edit_filter();
+        assert_eq!(m.filtered, [i]);
+        row.edited = true;
+        row.text = "Другое".into();
+        m.ingest(m.scope, Event::Message(row.clone()));
+        assert!(m.filtered.is_empty());
+        row.text = "Отчёт исправлен".into();
+        m.ingest(m.scope, Event::Message(row));
+        assert_eq!(m.filtered, [i]);
+        assert_eq!(m.primary, Some(peer));
+        assert!(m.commands.is_empty());
+
+        let through = MessageId(102);
+        m.request_read(peer, through, false);
+        let Some(Command::Read { request, .. }) = m.commands.pop() else {
+            panic!()
+        };
+        let ack = |request| Event::Read {
+            peer,
+            through,
+            request,
+        };
+        m.ingest(m.scope, ack(request + 1));
+        assert_eq!(m.filtered, [i]);
+        m.ingest(m.scope, ack(request));
+        assert!(m.filtered.is_empty());
+        assert_eq!(m.primary, Some(peer));
+        let update = |id, unread| Event::Inbox {
+            peer,
+            through: MessageId(id),
+            unread,
+        };
+        m.ingest(m.scope, update(102, 2));
+        m.ingest(m.scope, update(101, 0));
+        assert_eq!(m.filtered, [i]);
+        m.ingest(m.scope, update(103, 0));
+        assert!(m.filtered.is_empty() && m.commands.is_empty());
     }
 
     #[test]

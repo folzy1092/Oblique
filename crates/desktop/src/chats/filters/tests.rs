@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+use crate::model::fixture;
+use egui::{Context, Event, FullOutput, Key, Modifiers, PointerButton, RawInput};
+use oblique_telegram::{AccountId, Scope};
+
+fn model(n: usize) -> Model {
+    let mut m = Model::new(Scope {
+        account: AccountId(1),
+        generation: 3,
+    });
+    fixture::load(&mut m, n, 6);
+    m.timelines.get_mut(&PeerId(1)).unwrap().passive = true;
+    m
+}
+
+fn draw(ctx: &Context, m: &mut Model, size: Vec2, events: Vec<Event>) -> FullOutput {
+    let mut s = Settings::default();
+    let mut frame = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            focused: true,
+            events,
+            ..Default::default()
+        },
+        |ui| {
+            let p = s.theme.palette(false);
+            p.apply(ui);
+            render(ui, m, &mut s, p, &mut Default::default());
+        },
+    );
+    frame.textures_delta.clear();
+    frame
+}
+
+fn label(frame: &FullOutput, text: &str) -> Rect {
+    frame
+        .shapes
+        .iter()
+        .find_map(|s| {
+            let egui::Shape::Text(t) = &s.shape else {
+                return None;
+            };
+            let r = crate::text_layout_bounds(t);
+            (t.galley.text() == text && s.clip_rect.expand(1.).contains_rect(r)).then_some(r)
+        })
+        .unwrap_or_else(|| panic!("Missing or clipped {text}"))
+}
+
+fn key(key: Key) -> Vec<Event> {
+    [true, false]
+        .map(|pressed| Event::Key {
+            key,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+            physical_key: None,
+        })
+        .into()
+}
+
+#[test]
+fn keyboard_filter_preserves_split_and_query_and_returns_focus_without_reading() {
+    let ctx = Context::default();
+    let mut m = model(10);
+    m.split_pick = true;
+    chat_keys::open_passive(&mut m, PeerId(2));
+    fixture::populate(&mut m, PeerId(2), 6);
+    m.commands.clear();
+    m.filter = "студия".into();
+    m.edit_filter();
+    m.pages[0] = DialogPage::More;
+    let frame = |m: &mut Model, events| draw(&ctx, m, vec2(1440., 840.), events);
+    let search = chat_keys::list_id(m.scope);
+    ctx.memory_mut(|memory| memory.request_focus(search));
+    frame(&mut m, vec![]);
+    frame(&mut m, key(Key::Tab));
+    let button = ctx.memory(|memory| memory.focused()).unwrap();
+    let search_rect = ctx.read_response(search).unwrap().interact_rect;
+    let trigger = ctx.read_response(button).unwrap().interact_rect;
+    assert!(
+        trigger.left() >= search_rect.right() && trigger.y_range().contains(search_rect.center().y)
+    );
+    frame(&mut m, key(Key::Enter));
+    frame(&mut m, vec![]);
+    assert!(Popup::is_any_open(&ctx));
+    frame(&mut m, key(Key::ArrowDown));
+    frame(&mut m, vec![]);
+    frame(&mut m, key(Key::Enter));
+    let out = frame(&mut m, vec![]);
+    assert_eq!(m.dialog_filter(), DialogFilter::Unread);
+    assert!(m.filtered.is_empty());
+    label(&out, "Среди загруженных чатов ничего не найдено");
+    assert!(ctx.memory(|memory| memory.has_focus(button)));
+    assert!(!Popup::is_any_open(&ctx));
+    frame(&mut m, key(Key::Space));
+    frame(&mut m, vec![]);
+    assert!(Popup::is_any_open(&ctx));
+    frame(&mut m, key(Key::Escape));
+    assert!(!Popup::is_any_open(&ctx));
+    assert!(ctx.memory(|memory| memory.has_focus(button)));
+    assert_eq!(m.filter, "студия");
+    assert_eq!((m.primary, m.secondary), (Some(PeerId(1)), Some(PeerId(2))));
+    assert!(m.timelines.values().all(|t| t.passive));
+    assert!(m.commands.is_empty());
+}
+
+#[test]
+fn compact_filter_menu_and_empty_page_only_load_on_explicit_click() {
+    let ctx = Context::default();
+    let mut m = model(2);
+    m.primary = None;
+    m.pages[0] = DialogPage::More;
+    m.set_dialog_filter(DialogFilter::Pinned);
+    let size = vec2(420., 480.);
+    let screen = Rect::from_min_size(Pos2::ZERO, size);
+    let click = |m: &mut Model, pos| {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(&ctx, m, size, vec![Event::PointerMoved(pos), button(true)]);
+        draw(&ctx, m, size, vec![button(false)]);
+        draw(&ctx, m, size, vec![])
+    };
+    let out = draw(&ctx, &mut m, size, vec![]);
+    let trigger = label(&out, "Закреплённые");
+    assert!(trigger.left() >= label(&out, "Поиск").right());
+    let behind = label(&out, "Студия").center();
+    click(&mut m, trigger.center());
+    click(&mut m, behind);
+    assert!(!Popup::is_any_open(&ctx));
+    assert!(m.primary.is_none() && m.commands.is_empty());
+    let out = click(&mut m, trigger.center());
+    for text in ["Все", "Непрочитанные", "Закреплённые"] {
+        assert!(screen.contains_rect(label(&out, text)));
+    }
+    let out = click(&mut m, label(&out, "Непрочитанные").center());
+    assert_eq!(m.dialog_filter(), DialogFilter::Unread);
+    assert!(m.primary.is_none() && m.filtered.is_empty() && m.commands.is_empty());
+    label(&out, "Среди загруженных чатов нет непрочитанных");
+    let next = label(&out, "Ещё диалоги");
+    assert!(screen.contains_rect(next));
+    click(&mut m, next.center());
+    assert!(matches!(
+        m.commands.as_slice(),
+        [Command::Dialogs { archived: false }]
+    ));
+    assert_eq!(m.page(), DialogPage::Loading);
+    m.commands.clear();
+    let mut next_dialog = m.dialogs[1].clone();
+    next_dialog.peer = PeerId(3);
+    next_dialog.unread = 1;
+    m.ingest(
+        m.scope,
+        oblique_telegram::Event::Dialogs {
+            archived: false,
+            dialogs: vec![next_dialog],
+            more: true,
+        },
+    );
+    draw(&ctx, &mut m, size, vec![]);
+    assert_eq!(m.filtered, [m.indices[&PeerId(3)]]);
+    assert!(m.commands.is_empty());
+}
+
+#[test]
+fn narrow_filter_caption_keeps_full_accessible_name_beside_long_search() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut m = model(10);
+    m.filter = "Ш".repeat(128);
+    m.edit_filter();
+    // 240 points for the side panel, including the 8-point margins.
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(224., 480.));
+    for mode in crate::theme::Mode::ALL {
+        let mut settings = Settings::default();
+        settings.theme.mode = mode;
+        let p = settings.theme.palette(false);
+        for (filter, short) in [
+            (DialogFilter::All, "Все"),
+            (DialogFilter::Unread, "Непроч."),
+            (DialogFilter::Pinned, "Закреп."),
+        ] {
+            m.set_dialog_filter(filter);
+            let mut search = Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    p.apply(ui);
+                    list(ui, &mut m, &settings, p, None);
+                    assert!(ui.min_rect().right() <= screen.right() + 1.);
+                    search = ctx
+                        .read_response(chat_keys::list_id(m.scope))
+                        .unwrap()
+                        .interact_rect;
+                },
+            );
+            out.textures_delta.clear();
+            let caption = label(&out, short);
+            assert!(
+                search.width() >= 70. && search.right() <= caption.left(),
+                "{short}: {search:?} vs {caption:?}"
+            );
+            assert!(search.y_range().contains(caption.center().y));
+            let full = format!("Фильтр загруженных чатов — {}", filter.title());
+            let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            let (_, trigger) = nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(full.as_str()))
+                .unwrap();
+            assert_eq!(trigger.has_popup(), Some(egui::accesskit::HasPopup::Menu));
+            assert_eq!(trigger.is_expanded(), Some(false));
+        }
+    }
+    assert!(m.commands.is_empty());
+}
