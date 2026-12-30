@@ -900,6 +900,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut restoring = None;
     if !t.loading
         && !t.rows.is_empty()
+        && !t.seeking_anchor()
         && std::mem::take(&mut t.restore)
         && let Some((anchor, offset)) = t.anchor
         && let Ok(index) = t.rows.binary_search_by_key(&anchor.0, |row| row.id.0)
@@ -1159,7 +1160,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         ui.set_height(t.heights.top(n));
     });
     if activate_history {
-        t.passive = false;
+        t.activate_history();
     }
     // Record the position after egui handles scrolling and bottom stickiness.
     // A split or resize can invalidate every earlier row's measured height.
@@ -1503,7 +1504,7 @@ fn pane(
                                 && ui.input(active_window)
                                 && let Some(t) = m.timelines.get_mut(&peer)
                             {
-                                t.passive = false;
+                                t.activate_history();
                             }
                             if !transient
                                 && !awaiting
