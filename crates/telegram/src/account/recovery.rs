@@ -16,26 +16,35 @@ const MAX_STREAMS: usize = 40_001;
 // invalid checkpoints while both the live state and the vault are intact.
 pub(super) fn check_common(
     request: &f::updates::GetDifference,
-    response: &e::updates::Difference,
+    current_seq: i32,
+    response: &mut e::updates::Difference,
 ) -> Result<(), Failure> {
     use e::updates::Difference::*;
     // Compare with the exact request, not the wall clock or a message date.
     // An empty reply also replaces the date in Grammers.
     let earliest = request.date.max(1);
-    let e::updates::State::State(state) = match response {
-        Difference(d) => &d.state,
-        Slice(d) => &d.intermediate_state,
-        Empty(d) if d.date < earliest || d.seq < 0 => return Err(Failure::Protocol),
+    let floor = current_seq.max(0);
+    let (e::updates::State::State(state), partial) = match response {
+        Difference(d) => (&mut d.state, false),
+        Slice(d) => (&mut d.intermediate_state, true),
+        Empty(d) if d.date < earliest || d.seq < floor => return Err(Failure::Protocol),
         Empty(_) | TooLong(_) => return Ok(()),
     };
     if state.pts <= 0
         || state.pts < request.pts
         || state.qts < request.qts.max(0)
         || state.seq < 0
+        || (!partial && state.seq < floor)
         || state.date < earliest
         || state.unread_count < 0
     {
         return Err(Failure::Protocol);
+    }
+    // Grammers 0.12 installs even an intermediate seq verbatim. Keep
+    // paging by the server's pts/qts/date without reopening a sequence
+    // already delivered before this slice. GetDifference omits seq.
+    if partial {
+        state.seq = state.seq.max(floor);
     }
     Ok(())
 }

@@ -1426,7 +1426,8 @@ impl<'a> Connected<'a> {
                 }
                 other => other?,
             };
-            recovery::check_common(&request, &response)?;
+            let seq = self.boxes.session_state().seq;
+            recovery::check_common(&request, seq, &mut response)?;
             match &mut response {
                 e::updates::Difference::Difference(d) => {
                     channel_updates::check(&self.boxes, &mut d.other_updates)?;
