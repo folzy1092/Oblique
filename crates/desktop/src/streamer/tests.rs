@@ -231,6 +231,40 @@ fn hiding_text_keeps_the_size_and_position_of_every_message() {
 }
 
 #[test]
+fn the_secret_confirmation_hides_the_name_of_its_chat() {
+    let ctx = Context::default();
+    let mut m = synthetic();
+    m.update_composer(&ctx, PEER, "pin=0000".into());
+    m.request_send(PEER);
+    for (bits, hidden) in [(0, false), (MODE | FULL, true)] {
+        let mut s = Settings::default();
+        s.theme.streamer.set(bits, true);
+        let p = s.theme.palette(false);
+        let mut text = Vec::new();
+        for _ in 0..2 {
+            let input = RawInput {
+                focused: true,
+                ..Default::default()
+            };
+            let frame = ctx.run_ui(input, |ui| crate::paste_guard::confirm(ui, &mut m, true, p));
+            text = frame
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            frame.drop_without_applying_deltas();
+        }
+        let title = text.iter().find(|line| line.contains("Аккаунт №1"));
+        let title = title.expect("the window is open");
+        assert_eq!(title.contains(HIDDEN), hidden, "{title}");
+        assert_eq!(title.contains("Имя-секрет"), !hidden, "{title}");
+    }
+}
+
+#[test]
 fn window_protection_is_requested_once_per_change() {
     let ctx = Context::default();
     let mut mode = with(MODE);

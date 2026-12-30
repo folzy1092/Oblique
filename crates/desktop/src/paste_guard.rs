@@ -197,10 +197,11 @@ pub fn confirm(ctx: &Context, m: &mut Model, split: bool, p: Palette) {
         ui.set_width((ctx.content_rect().width() - 64.).clamp(210., 396.));
         ui.heading("Отправить секрет?");
         if let Some(chat) = m.dialog(peer) {
+            let hide = p.streamer.elsewhere(peer, chat.group.as_deref());
             ui.strong(format!(
                 "Аккаунт №{} · {}",
                 m.scope.account.0,
-                crate::model::short_line(&chat.title, 60)
+                crate::model::short_line(hide.name(&chat.title), 60)
             ));
         }
         if let Some(date) = prompt.selected.schedule_date {
