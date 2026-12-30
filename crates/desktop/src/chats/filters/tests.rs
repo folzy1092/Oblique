@@ -127,13 +127,37 @@ fn ordinary_row_release_after_same_frame_change_never_targets_old_coordinates() 
     for (change, button, repaint, split, later_move) in [
         (Change::Promote, PointerButton::Primary, false, false, false),
         (Change::Promote, PointerButton::Primary, true, true, false),
-        (Change::Promote, PointerButton::Secondary, false, false, false),
+        (
+            Change::Promote,
+            PointerButton::Secondary,
+            false,
+            false,
+            false,
+        ),
         (Change::Promote, PointerButton::Primary, false, false, true),
-        (Change::Promote, PointerButton::Secondary, false, false, true),
+        (
+            Change::Promote,
+            PointerButton::Secondary,
+            false,
+            false,
+            true,
+        ),
         (Change::Archive, PointerButton::Primary, false, false, false),
-        (Change::Archive, PointerButton::Secondary, false, true, false),
+        (
+            Change::Archive,
+            PointerButton::Secondary,
+            false,
+            true,
+            false,
+        ),
         (Change::Filter, PointerButton::Primary, false, false, false),
-        (Change::Filter, PointerButton::Secondary, false, false, false),
+        (
+            Change::Filter,
+            PointerButton::Secondary,
+            false,
+            false,
+            false,
+        ),
     ] {
         let ctx = Context::default();
         let mut m = model(4);
@@ -260,7 +284,10 @@ fn raw_release_position_ignores_later_move_and_rejects_ambiguous_buttons() {
         release(PointerButton::Secondary),
     ];
     assert_eq!(unique_release_position(&both, PointerButton::Primary), None);
-    assert_eq!(unique_release_position(&both, PointerButton::Secondary), None);
+    assert_eq!(
+        unique_release_position(&both, PointerButton::Secondary),
+        None
+    );
 }
 
 #[test]

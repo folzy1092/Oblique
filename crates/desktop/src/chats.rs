@@ -500,10 +500,7 @@ fn secondary_released_here(response: &egui::Response) -> bool {
                 input.pointer.press_origin(),
                 input.pointer.interact_pos(),
                 input.raw.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        egui::Event::PointerButton { pressed: false, .. }
-                    )
+                    matches!(event, egui::Event::PointerButton { pressed: false, .. })
                 }),
             )
         });
@@ -1783,7 +1780,10 @@ pub fn render(
                             if response.clicked() {
                                 let pointer = response.clicked_by(egui::PointerButton::Primary);
                                 if !pointer
-                                    || pointer_released_here(&response, egui::PointerButton::Primary)
+                                    || pointer_released_here(
+                                        &response,
+                                        egui::PointerButton::Primary,
+                                    )
                                 {
                                     pick = Some((d.peer, pointer));
                                 }
