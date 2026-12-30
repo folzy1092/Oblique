@@ -59,9 +59,7 @@ impl Loaded {
                 // the old value must be confirmed by a newer packet.
                 current.unavailable = unavailable;
                 current.marked = None;
-                if stamp.date > current.stamp.date {
-                    current.stamp = stamp;
-                }
+                current.stamp.advance(stamp);
             }
         }
     }

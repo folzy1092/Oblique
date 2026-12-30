@@ -334,6 +334,8 @@ pub enum Auth {
 }
 
 pub enum Event {
+    /// A delayed common difference is independent of foreground actions.
+    SyncDelayed(bool),
     Auth(Auth),
     /// A fresh login was accepted remotely but failed local verification.
     /// This attempt must not be reused, and may appear in Telegram Devices.
@@ -425,6 +427,9 @@ pub enum Event {
         error: Failure,
     },
     Message(Message),
+    /// The same difference also establishes a new incoming delivery. Keep
+    /// the final edited projection without displaying the original first.
+    RecoveredMessage(Message),
     PollViewed {
         request: u64,
         result: Result<PollView, Failure>,

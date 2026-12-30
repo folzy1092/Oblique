@@ -1,10 +1,21 @@
 //! A worker batch can contain 10,000 unordered, repeated message IDs.
-use super::{Dialog, MessageId, Model, PeerId, Timeline, dialog_search};
+use super::{
+    Dialog, DialogFilter, MessageId, Model, PeerId, Timeline, dialog_search, has_unread,
+    unread_recovery::Recent,
+};
+
+#[cfg(test)]
+mod tests;
 
 impl Timeline {
-    fn remove_rows(&mut self, mut ids: &[MessageId]) {
+    fn remove_rows(
+        &mut self,
+        mut ids: &[MessageId],
+        dialog: Option<&mut Dialog>,
+        recent: &mut Recent,
+    ) {
         // Restrict the merge to the affected ID interval. The common single
-        // deletion needs no full scan, even if the row isn't loaded.
+        // deletion outside the loaded window needs no full scan.
         let (Some(first), Some(last)) = (ids.first(), ids.last()) else {
             return;
         };
@@ -13,6 +24,25 @@ impl Timeline {
         if start == end {
             return;
         }
+        // A stale read cursor can leave old, already read rows above it.
+        // At most the newest unread_count incoming rows can still count.
+        let unread_from = dialog.as_ref().and_then(|d| {
+            if d.unread == 0 || last.0 <= d.read_inbox_max_id.0 {
+                return None;
+            }
+            if self.rows.len() - start <= d.unread as usize {
+                return Some(d.read_inbox_max_id.0.saturating_add(1));
+            }
+            self.rows
+                .range(start..)
+                .rev()
+                .take_while(|row| row.id.0 > d.read_inbox_max_id.0)
+                .filter(|row| recent.countable(row))
+                .take(d.unread as usize)
+                .last()
+                .map(|row| row.id.0)
+        });
+        let mut removed = 0u32;
         let anchor = self.anchor_index();
         let mut keep = start;
         for i in start..end {
@@ -25,12 +55,19 @@ impl Timeline {
                     self.rows.swap(keep, i);
                 }
                 keep += 1;
+            } else if recent.remove_loaded(&self.rows[i])
+                && unread_from.is_some_and(|first| id.0 >= first)
+            {
+                removed += 1;
             }
         }
         if keep < end {
             // All removed rows are now together. Shift the shorter side once.
             self.drain_rows(keep..end);
             self.reindex(anchor);
+            if let Some(dialog) = dialog {
+                dialog.unread = dialog.unread.saturating_sub(removed);
+            }
         }
     }
 }
@@ -52,11 +89,39 @@ impl Model {
         {
             self.change = None;
         }
+        let mut refilter = Vec::new();
         for (&id, timeline) in &mut self.timelines {
             if applies(id) {
-                timeline.remove_rows(&ids);
+                if let Some(&index) = self.indices.get(&id) {
+                    let dialog = &mut self.dialogs[index];
+                    let was_unread = has_unread(dialog);
+                    timeline.remove_rows(&ids, Some(dialog), &mut self.recent);
+                    if self.dialog_filter == DialogFilter::Unread
+                        && was_unread != has_unread(dialog)
+                    {
+                        refilter.push(index);
+                    }
+                } else {
+                    timeline.remove_rows(&ids, None, &mut self.recent);
+                }
                 timeline.remove_matches(|m| deleted(&m.id));
             }
+        }
+        // Loaded rows are already marked removed. A live delivery can also
+        // have advanced a chat that was never opened or has been evicted.
+        for (id, message) in self.recent.delete_unloaded(peer, &ids) {
+            if let Some(&index) = self.indices.get(&id) {
+                let dialog = &mut self.dialogs[index];
+                if message.0 > dialog.read_inbox_max_id.0 && dialog.unread > 0 {
+                    dialog.unread -= 1;
+                    if self.dialog_filter == DialogFilter::Unread && !has_unread(dialog) {
+                        refilter.push(index);
+                    }
+                }
+            }
+        }
+        for index in refilter {
+            self.refresh_filter_row(index);
         }
         // A pre-stage rejection must not bring a deleted reply target back.
         for (&id, submitted) in &mut self.send_requested {

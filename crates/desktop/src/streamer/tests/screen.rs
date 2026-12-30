@@ -453,3 +453,29 @@ fn a_hidden_poll_opens_neither_by_a_click_nor_stays_open_after_the_mode_is_turne
     x.draw(vec![]);
     assert!(x.m.poll.is_none());
 }
+
+#[test]
+fn a_message_being_prepared_and_a_pair_of_drafts_stay_hidden() {
+    let shown = |x: &Screen, text: &str| x.text.iter().any(|t| t.contains(text));
+    for (bits, hidden) in [(0, false), (MODE | EVERYWHERE, true), (MODE | FULL, true)] {
+        let mut x = Screen::new(bits);
+        let ctx = x.ctx.clone();
+        x.m.update_composer(&ctx, PEER, "Отправка-секрет".into());
+        x.m.request_send(PEER);
+        x.m.confirm_send();
+        x.settle();
+        assert!(shown(&x, "Подготовка…"));
+        assert_eq!(shown(&x, "Отправка-секрет"), !hidden);
+
+        let mut x = Screen::new(bits);
+        x.m.drafts.insert(PEER.0, "Первый-секрет".into());
+        x.m.resume.view.set_second(PEER, "Второй".into());
+        x.settle();
+        x.click("Выбрать черновик");
+        x.settle();
+        assert_eq!(shown(&x, "Первый-секрет"), !hidden);
+        // Nothing can be deleted unseen.
+        assert_eq!(shown(&x, "Удалить первый"), !hidden);
+        assert_eq!(shown(&x, "Тексты скрыты"), hidden);
+    }
+}
