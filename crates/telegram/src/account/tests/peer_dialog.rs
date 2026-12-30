@@ -60,6 +60,13 @@ fn message(answer: &mut t::messages::PeerDialogs) -> &mut t::Message {
     message
 }
 
+fn person_of(answer: &mut t::messages::PeerDialogs) -> &mut t::User {
+    let e::User::User(person) = &mut answer.users[0] else {
+        unreachable!()
+    };
+    person
+}
+
 fn reply(answer: t::messages::PeerDialogs) -> (u32, Result<Vec<u8>, RpcFailure>) {
     (
         f::messages::GetPeerDialogs::CONSTRUCTOR_ID,
@@ -68,16 +75,18 @@ fn reply(answer: t::messages::PeerDialogs) -> (u32, Result<Vec<u8>, RpcFailure>)
 }
 
 fn contacts() -> (u32, Result<Vec<u8>, RpcFailure>) {
+    listing(&[PERSON], vec![person()])
+}
+
+fn listing(ids: &[i64], users: Vec<e::User>) -> (u32, Result<Vec<u8>, RpcFailure>) {
+    let contact = |&user_id| {
+        let mutual = true;
+        t::Contact { user_id, mutual }.into()
+    };
     let list: e::contacts::Contacts = t::contacts::Contacts {
-        contacts: vec![
-            t::Contact {
-                user_id: PERSON,
-                mutual: true,
-            }
-            .into(),
-        ],
-        saved_count: 1,
-        users: vec![person()],
+        contacts: ids.iter().map(contact).collect(),
+        saved_count: ids.len() as i32,
+        users,
     }
     .into();
     (
@@ -100,6 +109,15 @@ fn found(rx: &mut mpsc::Receiver<Event>) -> Dialog {
     assert_eq!(request, REQUEST);
     assert!(rx.try_recv().is_err());
     dialog
+}
+
+/// Whether the session record on the disk names this person.
+fn saved(vault: &TestVault, person: i64) -> bool {
+    let records = vault.records.lock().unwrap();
+    let session = &records[&(AccountId(2), Record::Session)];
+    std::str::from_utf8(session)
+        .unwrap()
+        .contains(&person.to_string())
 }
 
 async fn known(c: &Connected<'_>, person: i64) -> bool {
@@ -148,7 +166,8 @@ async fn a_listed_contact_gets_the_row_of_the_ordinary_list() {
         panic!()
     };
 
-    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let vault = Arc::new(TestVault::default());
+    let (a, mut rx) = account(vault.clone());
     let mut single = answer();
     shape(row(&mut single));
     let single = e::messages::PeerDialogs::Dialogs(single).to_bytes();
@@ -172,7 +191,9 @@ async fn a_listed_contact_gets_the_row_of_the_ordinary_list() {
     c.command(Command::Contacts { request: 1 }).await.unwrap();
     rx.try_recv().unwrap();
     // The address book itself never enters the saved session.
-    assert!(!known(&c, PERSON).await);
+    c.dirty = true;
+    c.flush().await.unwrap();
+    assert!(!known(&c, PERSON).await && !saved(&vault, PERSON));
     c.command(find(PERSON)).await.unwrap();
     let dialog = found(&mut rx);
     assert!(dialog == dialogs[0]);
@@ -181,8 +202,9 @@ async fn a_listed_contact_gets_the_row_of_the_ordinary_list() {
     assert_eq!(dialog.top_message, MessageId(ROW));
     assert_eq!(dialog.unread_mark, Some(true));
     assert!(matches!(dialog.mute, DialogMute::Explicit(_)));
-    // Now the chat can be read and written to like any other.
-    assert!(known(&c, PERSON).await);
+    // Now the chat can be read and written to like any other, also after the
+    // connection is lost at this very moment.
+    assert!(known(&c, PERSON).await && saved(&vault, PERSON));
 }
 
 #[tokio::test]
@@ -270,12 +292,14 @@ async fn a_forwarded_last_message_names_others_who_stay_unknown() {
     c.command(find(PERSON)).await.unwrap();
     assert_eq!(found(&mut rx).peer, PeerId(PERSON));
     assert!(!known(&c, 555).await);
+    let chat = c.wire.session.peer(Id::chat(556).unwrap()).await;
+    assert!(chat.unwrap().is_none());
 }
 
 #[tokio::test]
 async fn foreign_and_malformed_answers_leave_nothing_behind() {
     type Damage = fn(&mut t::messages::PeerDialogs);
-    let cases: [(&str, Damage); 16] = [
+    let cases: [(&str, Damage); 18] = [
         ("no dialog", |a| a.dialogs.clear()),
         ("a repeated dialog", |a| {
             a.dialogs.push(a.dialogs[0].clone());
@@ -300,6 +324,12 @@ async fn foreign_and_malformed_answers_leave_nothing_behind() {
         ("no person", |a| a.users.clear()),
         ("only another person", |a| a.users = vec![user(6, false)]),
         ("a repeated person", |a| a.users.push(a.users[0].clone())),
+        ("a person without a record", |a| {
+            a.users = vec![t::UserEmpty { id: PERSON }.into()];
+        }),
+        ("a person posing as the owner", |a| {
+            person_of(a).is_self = true
+        }),
         ("too many people", |a| {
             a.users.extend((0..1000).map(|i| user(200_000 + i, false)));
         }),
@@ -336,6 +366,145 @@ async fn an_unknown_person_is_refused_without_a_request() {
         assert_eq!(c.command(command).await, Err(Failure::Input));
     }
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_contact_beyond_the_supported_ids_is_listed_and_refused_without_a_request() {
+    const WIDE: i64 = (1 << 40) + 5;
+    let users = vec![t::UserEmpty { id: 0 }.into(), user(WIDE, false), person()];
+    let script = vec![listing(&[WIDE, PERSON], users), reply(answer())];
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(script)).await;
+    c.command(Command::Contacts { request: 1 }).await.unwrap();
+    let Ok(Event::Contacts { contacts, .. }) = rx.try_recv() else {
+        panic!()
+    };
+    let listed: Vec<_> = contacts.iter().map(|contact| contact.peer.0).collect();
+    assert_eq!(listed, [WIDE, PERSON]);
+    assert_eq!(c.command(find(WIDE)).await, Err(Failure::UnknownPeer));
+    // One such person takes nothing away from the others.
+    c.command(find(PERSON)).await.unwrap();
+    assert_eq!(found(&mut rx).peer, PeerId(PERSON));
+}
+
+#[tokio::test]
+async fn an_incomplete_person_keeps_the_reference_which_has_just_worked() {
+    type Change = fn(&mut t::User);
+    let cases: [(Change, i64); 3] = [
+        (|p| p.min = true, HASH),
+        (|p| p.access_hash = None, HASH),
+        // A complete record is newer than the contact list.
+        (|p| p.access_hash = Some(HASH + 1), HASH + 1),
+    ];
+    for (change, expected) in cases {
+        let mut changed = answer();
+        change(person_of(&mut changed));
+        let vault = Arc::new(TestVault::default());
+        let (a, mut rx) = account(vault.clone());
+        let mut c = after_contacts(&a, &mut rx, vec![reply(changed)]).await;
+        c.command(find(PERSON)).await.unwrap();
+        assert_eq!(found(&mut rx).title, "Анна Тест");
+        let reference = chats::resolve(&c.wire, PeerId(PERSON)).await.unwrap();
+        assert_eq!(reference.auth.hash(), expected);
+        assert!(saved(&vault, PERSON));
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_account_has_a_title() {
+    let mut deleted = answer();
+    let person = person_of(&mut deleted);
+    person.deleted = true;
+    (person.first_name, person.last_name) = (None, None);
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let mut c = after_contacts(&a, &mut rx, vec![reply(deleted)]).await;
+    c.command(find(PERSON)).await.unwrap();
+    assert_eq!(found(&mut rx).title, "Удалённый аккаунт");
+}
+
+#[tokio::test]
+async fn only_the_owner_may_carry_the_owners_flag() {
+    let mut own = answer();
+    let peer: e::Peer = t::PeerUser { user_id: 5 }.into();
+    row(&mut own).peer = peer.clone();
+    message(&mut own).peer_id = peer;
+    own.users = vec![user(5, true)];
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![reply(own)])).await;
+    c.command(find(5)).await.unwrap();
+    assert_eq!(found(&mut rx).peer, PeerId(5));
+}
+
+#[tokio::test]
+async fn live_settings_reach_a_chat_found_outside_the_pages() {
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let mut c = after_contacts(&a, &mut rx, vec![reply(answer())]).await;
+    let peer: e::Peer = t::PeerUser { user_id: PERSON }.into();
+    let settings = t::PeerNotifySettings {
+        mute_until: Some(i32::MAX),
+        ..t::PeerNotifySettings::from_bytes(&[0; 4]).unwrap()
+    };
+    // Newer than the answer, which has no date of its own.
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let packet = e::Updates::Updates(t::Updates {
+        updates: vec![
+            t::UpdateNotifySettings {
+                peer: t::NotifyPeer { peer: peer.clone() }.into(),
+                notify_settings: settings.into(),
+            }
+            .into(),
+            t::UpdateDialogUnreadMark {
+                unread: true,
+                peer: t::DialogPeer { peer }.into(),
+                saved_peer_id: None,
+            }
+            .into(),
+        ],
+        date: now.unwrap().as_secs() as i32 + 1,
+        seq: 0,
+        users: vec![],
+        chats: vec![],
+    });
+    let update = UpdatesLike::from_bytes(&packet.to_bytes()).unwrap();
+    c.command(find(PERSON)).await.unwrap();
+    let dialog = found(&mut rx);
+    assert_eq!(
+        (dialog.mute, dialog.unread_mark),
+        (DialogMute::Inherit, Some(false))
+    );
+    c.process(Input::Update(Box::new(update))).await.unwrap();
+    let (mut muted, mut marked) = (false, false);
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            Event::DialogMute { peer, mute } => {
+                assert_eq!(peer, PeerId(PERSON));
+                muted = matches!(mute, DialogMute::Explicit(_));
+            }
+            Event::DialogUnreadMark { peer, marked: mark } => {
+                assert_eq!(peer, PeerId(PERSON));
+                marked = mark == Some(true);
+            }
+            _ => panic!("unexpected event"),
+        }
+    }
+    assert!(muted && marked, "muted: {muted}, marked: {marked}");
+}
+
+#[tokio::test]
+async fn references_end_with_the_login_and_return_with_the_next_list() {
+    let script = vec![contacts(), reply(answer())];
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let mut c = after_contacts(&a, &mut rx, script).await;
+    for state in [Auth::Login, Auth::Authorized] {
+        c.transition(state).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::Auth(_))));
+    }
+    assert_eq!(c.command(find(PERSON)).await, Err(Failure::UnknownPeer));
+    // The page asks for the list again after every connection.
+    c.command(Command::Contacts { request: 2 }).await.unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Event::Contacts { .. })));
+    c.command(find(PERSON)).await.unwrap();
+    assert_eq!(found(&mut rx).peer, PeerId(PERSON));
 }
 
 #[tokio::test]

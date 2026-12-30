@@ -106,6 +106,41 @@ fn keyboard_filter_preserves_split_and_query_and_returns_focus_without_reading()
 }
 
 #[test]
+fn keyboard_selects_groups_and_channels_without_opening_a_chat_or_fetching_pages() {
+    let ctx = Context::default();
+    let mut m = model(10);
+    m.set_dialog_filter(DialogFilter::Pinned);
+    m.pages[0] = DialogPage::More;
+    let frame = |m: &mut Model, events| draw(&ctx, m, vec2(1080., 680.), events);
+    ctx.memory_mut(|mem| mem.request_focus(chat_keys::list_id(m.scope)));
+    frame(&mut m, vec![]);
+    frame(&mut m, key(Key::Tab));
+    let button = ctx.memory(|mem| mem.focused()).unwrap();
+    for (filter, empty) in [
+        (DialogFilter::Groups, "Среди загруженных чатов нет групп"),
+        (
+            DialogFilter::Channels,
+            "Среди загруженных чатов нет каналов",
+        ),
+    ] {
+        frame(&mut m, key(Key::Enter));
+        frame(&mut m, vec![]);
+        assert!(Popup::is_any_open(&ctx));
+        frame(&mut m, key(Key::ArrowDown));
+        frame(&mut m, vec![]);
+        frame(&mut m, key(Key::Enter));
+        let out = frame(&mut m, vec![]);
+        assert_eq!(m.dialog_filter(), filter);
+        label(&out, empty);
+        label(&out, "Ещё диалоги");
+        assert!(!Popup::is_any_open(&ctx));
+        assert!(ctx.memory(|mem| mem.has_focus(button)));
+        assert!(m.commands.is_empty() && m.timelines[&PeerId(1)].passive);
+        assert_eq!(m.primary, Some(PeerId(1)));
+    }
+}
+
+#[test]
 fn compact_filter_menu_and_empty_page_only_load_on_explicit_click() {
     let ctx = Context::default();
     let mut m = model(2);
@@ -133,9 +168,18 @@ fn compact_filter_menu_and_empty_page_only_load_on_explicit_click() {
     click(&mut m, behind);
     assert!(!Popup::is_any_open(&ctx));
     assert!(m.primary.is_none() && m.commands.is_empty());
-    let out = click(&mut m, trigger.center());
-    for text in ["Все", "Непрочитанные", "Закреплённые"] {
+    let mut out = click(&mut m, trigger.center());
+    for text in ["Все", "Непрочитанные", "Закреплённые", "Группы", "Каналы"]
+    {
         assert!(screen.contains_rect(label(&out, text)));
+    }
+    for filter in [DialogFilter::Groups, DialogFilter::Channels] {
+        out = click(&mut m, label(&out, filter.title()).center());
+        assert_eq!(m.dialog_filter(), filter);
+        assert!(!Popup::is_any_open(&ctx));
+        assert!(m.primary.is_none() && m.commands.is_empty());
+        label(&out, empty(&m).unwrap());
+        out = click(&mut m, label(&out, filter.title()).center());
     }
     let out = click(&mut m, label(&out, "Непрочитанные").center());
     assert_eq!(m.dialog_filter(), DialogFilter::Unread);
@@ -183,6 +227,8 @@ fn narrow_filter_caption_keeps_full_accessible_name_beside_long_search() {
             (DialogFilter::All, "Все"),
             (DialogFilter::Unread, "Непроч."),
             (DialogFilter::Pinned, "Закреп."),
+            (DialogFilter::Groups, "Группы"),
+            (DialogFilter::Channels, "Каналы"),
         ] {
             m.set_dialog_filter(filter);
             let mut search = Rect::NOTHING;

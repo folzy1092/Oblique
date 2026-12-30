@@ -194,3 +194,78 @@ fn a_refused_chat_is_explained_and_only_a_click_asks_again() {
     let choice = page.click(at(&texts, "Повторить"));
     assert!(matches!(choice, Some(Choice::Open(again)) if again == peer));
 }
+
+/// The user has asked for a chat and then for a new list. Both requests.
+fn both_requested(peer: PeerId) -> (Page, u64, u64) {
+    let mut page = Page::new();
+    page.frame(vec![]);
+    page.answer();
+    page.m.open_contact(peer);
+    page.m.request_contacts();
+    let commands = std::mem::take(&mut page.m.commands);
+    let [
+        Command::PeerDialog { request: chat, .. },
+        Command::Contacts { request: list },
+    ] = commands[..]
+    else {
+        panic!("expected both requests");
+    };
+    (page, chat, list)
+}
+
+#[test]
+fn a_refused_chat_is_explained_in_every_state_of_the_list() {
+    let peer = PeerId(900_001);
+    let (mut page, request, list) = both_requested(peer);
+    let scope = page.m.scope;
+    let error = Failure::Denied;
+    page.m
+        .ingest(scope, Telegram::PeerDialogFailed { request, error });
+    let explained = |page: &mut Page, state: State| {
+        assert_eq!(page.m.contacts.state(), state);
+        page.frame(vec![]);
+        let (texts, choice) = page.frame(vec![]);
+        assert!(choice.is_none());
+        let reason = texts
+            .iter()
+            .find(|(text, _)| text.starts_with("Не удалось открыть чат."));
+        let below = reason.unwrap_or_else(|| panic!("{state:?}")).1.y;
+        // Its own button is the nearest one below the reason.
+        let retry = texts
+            .iter()
+            .filter(|(text, at)| text == "Повторить" && at.y > below)
+            .min_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        let choice = page.click(retry.unwrap().1);
+        assert!(matches!(choice, Some(Choice::Open(again)) if again == peer));
+    };
+    explained(&mut page, State::Loading);
+    page.m.ingest(
+        scope,
+        Telegram::ContactsFailed {
+            request: list,
+            error,
+        },
+    );
+    explained(&mut page, State::Failed(error));
+    page.m.request_contacts();
+    let Some(Command::Contacts { request }) = page.m.commands.pop() else {
+        panic!()
+    };
+    let contacts = vec![];
+    page.m
+        .ingest(scope, Telegram::Contacts { request, contacts });
+    assert_eq!(page.m.contacts.total(), 0);
+    explained(&mut page, State::Ready);
+}
+
+#[test]
+fn a_chat_opens_even_if_it_arrives_while_the_list_is_loading() {
+    let peer = PeerId(900_001);
+    let (mut page, request, _) = both_requested(peer);
+    let dialog = fixture::contact_dialog(peer);
+    page.m
+        .ingest(page.m.scope, Telegram::PeerDialog { request, dialog });
+    assert_eq!(page.m.contacts.state(), State::Loading);
+    let (_, choice) = page.frame(vec![]);
+    assert!(matches!(choice, Some(Choice::Open(found)) if found == peer));
+}

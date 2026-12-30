@@ -30,6 +30,104 @@ async fn saved(vault: &TestVault, account: AccountId) -> AccountSession {
 }
 
 #[tokio::test]
+async fn channel_recovery_survives_participant_churn_before_and_after_first_flush() {
+    let vault = Arc::new(TestVault::default());
+    let (a, mut events) = account(vault.clone());
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    c.wire
+        .session
+        .cache_peer(PeerInfo::Channel {
+            id: 42,
+            auth: Some(grammers_session::types::PeerAuth::from_hash(17)),
+            kind: None,
+        })
+        .await
+        .unwrap();
+    c.boxes.try_set_channel_state(42, 500);
+    // At this point only MessageBoxes has the cursor, not the snapshot.
+    assert!(
+        c.wire
+            .session
+            .updates_state()
+            .await
+            .unwrap()
+            .channels
+            .is_empty()
+    );
+    c.wire
+        .session
+        .cache_peers((1_000_000..1_040_000).map(participant).collect())
+        .await
+        .unwrap();
+    c.dirty = true;
+    c.flush().await.unwrap();
+    drop(c);
+    let session = Arc::new(saved(&vault, a.id).await);
+    let checkpoint = session.updates_state().await.unwrap();
+    assert_eq!(checkpoint.channels.len(), 1);
+    assert_eq!(checkpoint.channels[0].pts, 500);
+    session
+        .cache_peers((2_000_000..2_040_000).map(participant).collect())
+        .await
+        .unwrap();
+    let asked = Rc::new(std::cell::Cell::new(0));
+    let trace = asked.clone();
+    let wire = Wire::fixture(
+        session,
+        Box::new(
+            move |bytes| match u32::from_le_bytes(bytes[..4].try_into().unwrap()) {
+                f::updates::GetDifference::CONSTRUCTOR_ID => {
+                    Ok(e::updates::Difference::Empty(t::updates::DifferenceEmpty {
+                        date: 6,
+                        seq: 3,
+                    })
+                    .to_bytes())
+                }
+                f::updates::GetChannelDifference::CONSTRUCTOR_ID => {
+                    let request =
+                        f::updates::GetChannelDifference::from_boxed_bytes(&bytes).unwrap();
+                    let e::InputChannel::Channel(channel) = request.channel else {
+                        panic!()
+                    };
+                    assert_eq!(
+                        (channel.channel_id, channel.access_hash, request.pts),
+                        (42, 17, 500)
+                    );
+                    trace.set(trace.get() + 1);
+                    Ok(
+                        e::updates::ChannelDifference::Empty(t::updates::ChannelDifferenceEmpty {
+                            r#final: true,
+                            pts: 501,
+                            timeout: None,
+                        })
+                        .to_bytes(),
+                    )
+                }
+                _ => panic!("unexpected RPC"),
+            },
+        ),
+    );
+    let mut c = Connected::new(&a, wire, Outbox::open(vault.clone(), a.id).unwrap());
+    c.auth = Auth::Authorized;
+    c.boxes = MessageBoxes::load(checkpoint);
+    // Drive both RPCs directly, without the 250 ms worker pacing.
+    c.recover().await.unwrap();
+    c.recover().await.unwrap();
+    assert_eq!(asked.get(), 1);
+    assert!(events.try_recv().is_err());
+    c.flush().await.unwrap();
+    let session = saved(&vault, a.id).await;
+    assert_eq!(session.updates_state().await.unwrap().channels[0].pts, 501);
+    assert!(
+        session
+            .peer_ref(channel_id(42).unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn full_cache_keeps_processing_and_checkpointing_after_100k_distinct_participants() {
     let vault = Arc::new(TestVault::default());
     let (a, mut events) = account(vault.clone());

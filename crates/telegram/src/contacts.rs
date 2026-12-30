@@ -3,7 +3,7 @@
 //! The reply is the authoritative membership list. Nothing here is persisted
 //! or logged, and a row authorizes neither opening nor sending.
 use grammers_client::tl::{enums as e, functions as f};
-use grammers_session::types::{PeerInfo, PeerRef};
+use grammers_session::types::{PeerId as Id, PeerInfo, PeerRef};
 use std::collections::HashMap;
 
 use crate::contact_projection::{MAX_CONTACTS, clean_name};
@@ -19,8 +19,9 @@ pub struct Contact {
 }
 
 /// How to address the listed people. Most have never appeared in a loaded chat,
-/// so the saved session does not know them. Lives as long as the connection and
-/// never reaches the session file. Intentionally no Debug.
+/// so the saved session does not know them. Lives as long as the login and never
+/// reaches the session file as a whole: only a person whose chat was requested
+/// is saved there, like everyone in a loaded chat. Intentionally no Debug.
 #[derive(Default)]
 pub(crate) struct References {
     listed: HashMap<i64, PeerRef>,
@@ -79,7 +80,8 @@ pub(crate) async fn load(wire: &Wire) -> Result<(Vec<Contact>, References), Fail
         // never look like a confirmed empty one, nor cost the connection.
         e::contacts::Contacts::NotModified => return Err(Failure::Unsupported),
     };
-    if reply.contacts.len() > MAX_CONTACTS {
+    // One record per contact, and the owner's own.
+    if reply.contacts.len() > MAX_CONTACTS || reply.users.len() > MAX_CONTACTS + 1 {
         return Err(Failure::Unsupported);
     }
     let owner = wire.session.owner()?;
@@ -87,8 +89,10 @@ pub(crate) async fn load(wire: &Wire) -> Result<(Vec<Contact>, References), Fail
         .users
         .iter()
         .filter_map(|user| {
-            let info = PeerInfo::from(user);
-            let (id, auth) = (info.id(), info.auth()?);
+            // Grammers panics on an ID outside its range. Such a person stays
+            // in the list, but cannot be addressed.
+            let id = Id::user(user.id())?;
+            let auth = PeerInfo::from(user).auth()?;
             Some((user.id(), PeerRef { id, auth }))
         })
         .collect();

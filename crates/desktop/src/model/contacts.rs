@@ -318,19 +318,34 @@ impl Model {
 
     /// Take the waiting rows of this folder out before its next page. The
     /// caller puts every one of them back and restores the indices.
-    pub(super) fn lift_found(&mut self, archived: bool) -> Vec<Dialog> {
-        let apart = &self.contacts.apart;
+    pub(super) fn lift_found(&mut self, archived: bool, page: &[Dialog]) -> Vec<Dialog> {
+        let apart = &mut self.contacts.apart;
         if apart.is_empty() {
             return Vec::new();
         }
         let found: Vec<_> = self
             .dialogs
             .extract_if(.., |row| {
-                row.archived == archived && apart.contains(&row.peer)
+                if row.archived != archived || !apart.contains(&row.peer) {
+                    return false;
+                }
+                if !row.pinned {
+                    return true;
+                }
+                // The pins have numbers, so this one stays unless the page
+                // itself brings their order. Listed otherwise, it waits no more.
+                let listed = page.iter().find(|listed| listed.peer == row.peer);
+                let ordered = listed.is_some_and(|listed| listed.pinned);
+                if listed.is_some() && !ordered {
+                    apart.remove(&row.peer);
+                }
+                ordered
             })
             .collect();
         for row in &found {
             self.indices.remove(&row.peer);
+            // The view must not travel behind the new page with its first row.
+            self.dialog_anchor.take_if(|anchor| anchor.peer == row.peer);
         }
         found
     }

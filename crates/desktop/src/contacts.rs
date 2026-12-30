@@ -37,6 +37,15 @@ pub fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
     // The requested chat has arrived and nothing else was chosen since.
     let mut choice = m.contacts.take_ready().map(Choice::Open);
     ui.heading("Контакты");
+    let top = ui.cursor().top();
+    if let Some((peer, error)) = m.contacts.refused() {
+        let error = crate::errors::network(error);
+        ui.colored_label(p.danger, format!("Не удалось открыть чат. {error}"));
+        if p.action(ui, "Повторить", true).clicked() {
+            choice = Some(Choice::Open(peer));
+        }
+    }
+    let notice = ui.cursor().top() - top;
     match m.contacts.state() {
         State::Idle => {
             ui.label("Подключитесь к Telegram, чтобы увидеть контакты.");
@@ -53,7 +62,7 @@ pub fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
                 m.request_contacts();
             }
         }
-        State::Ready => choice = list(ui, m, p).or(choice),
+        State::Ready => choice = list(ui, m, p, notice).or(choice),
     }
     ui.add_space(6.);
     ui.horizontal(|ui| {
@@ -67,7 +76,7 @@ pub fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
     choice
 }
 
-fn list(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
+fn list(ui: &mut Ui, m: &mut Model, p: Palette, above: f32) -> Option<Choice> {
     const SEARCH: &str = "Поиск по имени или @имени_пользователя";
     let field = egui::Id::unique(("contact-search", m.scope));
     let search = ui.add(
@@ -82,13 +91,6 @@ fn list(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
         .accesskit_node_builder(search.id, |node| node.set_label(SEARCH));
     let mut choice = None;
     let top = ui.cursor().top();
-    if let Some((peer, error)) = m.contacts.refused() {
-        let error = crate::errors::network(error);
-        ui.colored_label(p.danger, format!("Не удалось открыть чат. {error}"));
-        if p.action(ui, "Повторить", true).clicked() {
-            choice = Some(Choice::Open(peer));
-        }
-    }
     if m.contacts.people.unsure() {
         ui.colored_label(p.danger, UNSURE);
         if p.action(ui, REFRESH, true).clicked() {
@@ -111,8 +113,8 @@ fn list(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
         });
         return choice;
     }
-    // The page scrolls as a whole. Leave room for its title and buttons.
-    let height = (ui.ctx().content_rect().height() - 260. - notice).max(least);
+    // The page scrolls as a whole. Leave room for its title, buttons and notices.
+    let height = (ui.ctx().content_rect().height() - 260. - above - notice).max(least);
     let mut remove = None;
     ScrollArea::vertical()
         .id_salt(("contacts", m.scope))

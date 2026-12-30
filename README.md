@@ -168,8 +168,23 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 чат, где можно написать первое сообщение. При ошибке на странице появится
 её причина и кнопка «Повторить». Сам Oblique запрос не повторяет.
 
-Oblique не читает адресную книгу компьютера и не сохраняет контакты на диск.
-Время последнего посещения, добавление и удаление контактов пока недоступны.
+В том же поле можно найти человека по точному имени: `@имя`, `имя` или ссылка
+`t.me/имя`. Пока вы не нажмёте кнопку поиска, набранное не отправляется.
+Найденного человека или бота можно открыть в чате. Для группы и канала Oblique
+пока показывает только название.
+
+Добавить в контакты можно найденного человека или собеседника из панели
+сведений личного чата. Имя и фамилию перед добавлением можно изменить. Если
+ваши настройки скрывают номер телефона от этого человека, окно предложит его
+показать. По умолчанию эта отметка снята. Крестик в строке или клавиша Delete
+удаляет контакт после подтверждения, чат при этом остаётся. Если Telegram не
+подтвердил изменение, Oblique предложит обновить список и ничего не повторит сам.
+
+Oblique не читает адресную книгу компьютера и не сохраняет список контактов на
+диск. Если вы запросили чат с человеком, его ID и ключ доступа без имени
+останутся в файле сеанса, как для любого загруженного чата, даже если вы затем
+выбрали другой. Время последнего посещения и добавление по номеру телефона
+пока недоступны.
 
 ## Быстрое переключение аккаунтов
 
@@ -379,8 +394,10 @@ your phone number from this person, it offers to show the number, and this choic
 is off at first. The cross in a contact's row or the Delete key removes one
 contact after a confirmation, and the chat stays. An unconfirmed change is never
 repeated by itself: Oblique calls the result unknown and offers to load the list
-again. Oblique never reads the computer's address book and keeps the contacts in
-memory only. Last seen times and adding by phone number are not available.
+again. Oblique never reads the computer's address book and keeps the contact list
+in memory only. Once you ask for a person's chat, that person's ID and access key,
+without the name, stay in the session file as for any loaded chat, even if you then
+choose another one. Last seen times and adding by phone number are not available.
 
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded

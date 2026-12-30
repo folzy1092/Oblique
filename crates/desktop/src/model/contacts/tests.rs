@@ -478,6 +478,149 @@ fn a_late_answer_never_overrides_another_choice() {
     find(&mut m, request, row(FAR.0));
     m.contacts.leave();
     assert_eq!(m.contacts.take_ready(), None);
+
+    // Nor does the reason of a refusal wait for the next visit.
+    m.open_contact(EMPTY);
+    let request = lookup(&mut m, EMPTY);
+    refuse(&mut m, request, Failure::Denied);
+    assert!(m.contacts.refused().is_some());
+    m.contacts.leave();
+    assert_eq!(m.contacts.refused(), None);
+}
+
+#[test]
+fn a_second_choice_which_a_page_has_listed_opens_without_a_request() {
+    let mut m = paged();
+    m.open_contact(FAR);
+    let request = lookup(&mut m, FAR);
+    m.open_contact(EMPTY);
+    page(&mut m, false, &[EMPTY.0], true);
+    find(&mut m, request, row(FAR.0));
+    assert!(m.commands.is_empty());
+    assert_eq!(m.contacts.take_ready(), Some(EMPTY));
+}
+
+/// The chat arrives and waits behind the loaded pages.
+fn wait_behind(m: &mut Model, peer: PeerId) {
+    assert!(!m.open_contact(peer));
+    let request = lookup(m, peer);
+    find(m, request, row(peer.0));
+    assert_eq!(m.contacts.take_ready(), Some(peer));
+}
+
+fn pin(m: &mut Model, id: i64, pinned: bool) {
+    let peer = PeerId(id);
+    m.ingest(SCOPE, Event::DialogPinned { peer, pinned });
+}
+
+#[test]
+fn a_page_never_renumbers_the_pins() {
+    let mut m = paged();
+    wait_behind(&mut m, FAR);
+    for id in [1, FAR.0, 3] {
+        pin(&mut m, id, true);
+    }
+    assert_eq!(listed(&m), [1, FAR.0, 3, 2]);
+    page(&mut m, false, &[4, 5], true);
+    assert_eq!(listed(&m), [1, FAR.0, 3, 2, 4, 5]);
+    // This page was sent before the chat was pinned.
+    page(&mut m, false, &[6, FAR.0, 7], true);
+    assert_eq!(listed(&m), [1, FAR.0, 3, 2, 4, 5, 6, 7]);
+    // It has been listed now and no longer waits behind the pages.
+    pin(&mut m, FAR.0, false);
+    page(&mut m, false, &[8], true);
+    assert_eq!(listed(&m), [1, 3, FAR.0, 2, 4, 5, 6, 7, 8]);
+}
+
+#[test]
+fn the_first_page_brings_the_order_of_the_pins() {
+    let mut m = Model::new(SCOPE);
+    m.ingest(SCOPE, Event::Auth(Auth::Authorized));
+    m.commands.clear();
+    wait_behind(&mut m, FAR);
+    pin(&mut m, FAR.0, true);
+    let pinned = |id| Dialog {
+        pinned: true,
+        ..row(id)
+    };
+    let dialogs = vec![pinned(1), pinned(FAR.0), pinned(3), row(4)];
+    m.ingest(
+        SCOPE,
+        Event::Dialogs {
+            archived: false,
+            dialogs,
+            more: true,
+        },
+    );
+    assert_eq!(listed(&m), [1, FAR.0, 3, 4]);
+}
+
+#[test]
+fn the_view_does_not_follow_a_waiting_row_behind_the_next_page() {
+    const STRIDE: f32 = 10.;
+    let mut m = paged();
+    wait_behind(&mut m, FAR);
+    wait_behind(&mut m, EMPTY);
+    assert_eq!(listed(&m), [1, 2, 3, FAR.0, EMPTY.0]);
+    // The first visible row is the waiting one.
+    m.capture_dialog_anchor(3. * STRIDE + 4., STRIDE);
+    page(&mut m, false, &[4, 5], true);
+    assert_eq!(listed(&m), [1, 2, 3, 4, 5, FAR.0, EMPTY.0]);
+    assert_eq!(m.shifted_dialog_offset(STRIDE), None);
+
+    // An ordinary row is still followed when a waiting one leaves its place
+    // above it.
+    pin(&mut m, FAR.0, true);
+    pin(&mut m, FAR.0, false);
+    assert_eq!(listed(&m)[..3], [FAR.0, 1, 2]);
+    m.capture_dialog_anchor(2. * STRIDE + 4., STRIDE);
+    page(&mut m, false, &[6], true);
+    assert_eq!(listed(&m)[..3], [1, 2, 3]);
+    assert_eq!(m.shifted_dialog_offset(STRIDE), Some(STRIDE + 4.));
+}
+
+#[test]
+fn a_page_of_one_folder_leaves_the_waiting_rows_of_the_other() {
+    let mut m = paged();
+    wait_behind(&mut m, FAR);
+    let archived = true;
+    m.ingest(
+        SCOPE,
+        Event::Archived {
+            peer: FAR,
+            archived,
+        },
+    );
+    // Sent before the chat was archived.
+    page(&mut m, false, &[FAR.0, 4], true);
+    assert_eq!(listed(&m), [1, 2, 3, 4]);
+    m.select_folder(true);
+    page(&mut m, true, &[50, FAR.0, 51], true);
+    assert_eq!(listed(&m), [50, FAR.0, 51]);
+}
+
+#[test]
+fn waiting_rows_count_towards_the_limit_of_the_list() {
+    let mut m = paged();
+    wait_behind(&mut m, FAR);
+    let ids: Vec<_> = (4..=MAX_DIALOGS as i64 - 2).collect();
+    page(&mut m, false, &ids, true);
+    assert_eq!(
+        (m.dialogs.len(), m.page()),
+        (MAX_DIALOGS - 1, DialogPage::More)
+    );
+    // One place is left for two rows.
+    let last = 200_000;
+    page(&mut m, false, &[last, last + 1], true);
+    assert_eq!((m.dialogs.len(), m.page()), (MAX_DIALOGS, DialogPage::End));
+    assert!(listed(&m).ends_with(&[last, FAR.0]));
+    // None is left for a found one, which must say so.
+    m.open_contact(EMPTY);
+    let request = lookup(&mut m, EMPTY);
+    find(&mut m, request, row(EMPTY.0));
+    let expected = Some((EMPTY, Failure::Unsupported));
+    assert_eq!(m.contacts.refused(), expected);
+    assert_eq!(m.dialogs.len(), MAX_DIALOGS);
 }
 
 #[test]
@@ -592,6 +735,17 @@ fn another_account_or_connection_never_receives_the_chat() {
     m.ingest(SCOPE, Event::Auth(Auth::Offline));
     assert_eq!(m.contacts.take_ready(), None);
     m.ingest(SCOPE, Event::Auth(Auth::Authorized));
-    page(&mut m, false, &[1, FAR.0, 2], false);
-    assert_eq!(listed(&m), [1, FAR.0, 2]);
+    page(&mut m, false, &[1, FAR.0, 2], true);
+    // An ordinary row by now, which later pages do not move.
+    page(&mut m, false, &[3], true);
+    assert_eq!(listed(&m), [1, FAR.0, 2, 3]);
+
+    // Neither does an old refusal.
+    m.commands.clear();
+    m.open_contact(EMPTY);
+    let request = lookup(&mut m, EMPTY);
+    refuse(&mut m, request, Failure::Denied);
+    assert!(m.contacts.refused().is_some());
+    m.ingest(SCOPE, Event::Auth(Auth::Offline));
+    assert_eq!(m.contacts.refused(), None);
 }
