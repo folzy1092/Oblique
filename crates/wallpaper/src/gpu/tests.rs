@@ -453,3 +453,24 @@ fn picker_with_live_preview_and_completed_thumbnails() {
         painter.destroy();
     })
 }
+
+#[test]
+#[ignore = "requires EGL_EXT_platform_device and OpenGL 3.3"]
+fn review_error_left_by_another_painter_does_not_disable_acceleration() {
+    with_context([WIDTH, HEIGHT], |gl| {
+        let mut state = State::default();
+        let mut scene = Scene {
+            effect: Effect::Silk,
+            dark: true,
+            accent: [95, 126, 207],
+            size: [WIDTH, HEIGHT],
+        };
+        draw(gl, &mut state, scene, 0.);
+        scene.dark = false;
+        // SAFETY: an invalid enum only records GL_INVALID_ENUM, no state changes.
+        unsafe { gl.enable(0xdead) };
+        let result = state.draw(gl, info(), scene, 0.);
+        state.release(Some(gl));
+        assert_eq!(result, Ok(Ready::Drawn));
+    });
+}

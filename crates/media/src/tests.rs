@@ -834,3 +834,279 @@ fn native_queue_buttons_and_compact_title_are_live() {
     assert!(player.worker.is_none());
     assert!(!draw(&mut player, true, vec![]).1);
 }
+
+// ---- independent review reproductions ----
+
+/// One MPEG-1 Layer III mono 44.1 kHz frame of digital silence.
+fn mp3_silence(bitrate_index: u8, kbps: usize) -> Vec<u8> {
+    let mut frame = vec![0u8; 144_000 * kbps / 44_100];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, bitrate_index << 4, 0xc0]);
+    frame
+}
+
+fn mp3_total_frames(path: &Path) -> Result<usize, (usize, Failure)> {
+    let mut decoder = decode(path, 0).map_err(|e| (0, e))?;
+    let mut count = 0;
+    loop {
+        match decoder.next() {
+            Ok(Some(samples)) => count += samples.len(),
+            Ok(None) => return Ok(count),
+            Err(e) => return Err((count, e)),
+        }
+    }
+}
+
+#[test]
+fn review_vbr_mp3_without_xing_header_plays_to_its_real_end() {
+    let (_dir, root) = sandbox();
+    let path = root.join("vbr.mp3");
+    let mut data = mp3_silence(14, 320).repeat(20);
+    data.extend(mp3_silence(1, 32).repeat(1000));
+    fs::write(&path, data).unwrap();
+    assert_eq!(mp3_total_frames(&path), Ok(1020 * 1152));
+}
+
+#[test]
+#[ignore = "run alone, the mock capture device is shared by the test process"]
+fn review_vbr_mp3_failure_stops_the_queue() {
+    let (_dir, root) = sandbox();
+    let (one, two) = (root.join("one.mp3"), root.join("two.wav"));
+    let mut data = mp3_silence(14, 320).repeat(20);
+    data.extend(mp3_silence(1, 32).repeat(1000));
+    fs::write(&one, data).unwrap();
+    fs::write(&two, wav(1, 2400)).unwrap();
+    let mut p = Player::default();
+    p.backend = Backend::Capture;
+    p.add(vec![one, two]);
+    p.apply(Action::Play);
+    wait(&p, |s| s.status == Status::Playing);
+    let end = wait(&p, |s| !s.status.active());
+    assert_eq!((end.queue.current, end.status), (Some(2), Status::Finished));
+}
+
+#[test]
+fn review_joined_mp3_with_stale_info_frame_count_plays_to_its_real_end() {
+    let (_dir, root) = sandbox();
+    let path = root.join("joined.mp3");
+    // An Info header describing the first 50 frames of a longer stream.
+    let mut data = mp3_silence(9, 128);
+    data[21..25].copy_from_slice(b"Info");
+    data[25..29].copy_from_slice(&1u32.to_be_bytes());
+    data[29..33].copy_from_slice(&50u32.to_be_bytes());
+    data.extend(mp3_silence(9, 128).repeat(500));
+    fs::write(&path, data).unwrap();
+    assert_eq!(mp3_total_frames(&path), Ok(500 * 1152));
+}
+
+#[test]
+fn review_one_damaged_mp3_frame_does_not_end_the_track() {
+    let (_dir, root) = sandbox();
+    let path = root.join("damaged.mp3");
+    let frame = mp3_silence(9, 128);
+    let mut data = frame.repeat(400);
+    // Corrupt only the side information of frame 200. Headers stay intact.
+    let at = 200 * frame.len();
+    data[at + 4..at + 21].fill(0xff);
+    fs::write(&path, data).unwrap();
+    let decoded = mp3_total_frames(&path);
+    assert!(decoded.is_ok_and(|n| n >= 399 * 1152), "{decoded:?}");
+}
+
+#[test]
+fn review_truncated_tail_and_id3v1_are_harmless() {
+    let (_dir, root) = sandbox();
+    let path = root.join("tail.mp3");
+    let mut data = mp3_silence(9, 128).repeat(400);
+    data.truncate(data.len() - 100);
+    fs::write(&path, &data).unwrap();
+    assert_eq!(mp3_total_frames(&path), Ok(399 * 1152));
+    let mut data = mp3_silence(9, 128).repeat(400);
+    data.extend(b"TAG");
+    data.extend([0; 125]);
+    fs::write(&path, &data).unwrap();
+    assert_eq!(mp3_total_frames(&path), Ok(400 * 1152));
+}
+
+fn flac_with_picture(picture: usize) -> Vec<u8> {
+    fn crc(data: &[u8], width: u32, poly: u32) -> u32 {
+        let mut value = 0u32;
+        for &byte in data {
+            value ^= u32::from(byte) << (width - 8);
+            for _ in 0..8 {
+                let carry = value & (1 << (width - 1)) != 0;
+                value = (value << 1) & ((1u32 << width) - 1);
+                if carry {
+                    value ^= poly;
+                }
+            }
+        }
+        value
+    }
+    let frames = 20u8;
+    let total = u64::from(frames) * 4096;
+    let mut out = b"fLaC\0\0\0\x22".to_vec();
+    out.extend([0x10, 0, 0x10, 0, 0, 0, 0, 0, 0, 0]);
+    // 44.1 kHz, one channel, 16 bits, total samples, unknown MD5.
+    out.extend(((44_100u64 << 44) | (15u64 << 36) | total).to_be_bytes());
+    out.extend([0; 16]);
+    let mut body = Vec::new();
+    body.extend(3u32.to_be_bytes());
+    body.extend(10u32.to_be_bytes());
+    body.extend(b"image/jpeg");
+    body.extend([0u8; 20]);
+    body.extend((picture as u32).to_be_bytes());
+    body.resize(body.len() + picture, 0x55);
+    out.push(0x86);
+    out.extend(&(body.len() as u32).to_be_bytes()[1..]);
+    out.extend(body);
+    for number in 0..frames {
+        // Fixed 4096-sample block, stream rate, mono, 16-bit constant zero.
+        let mut frame = vec![0xff, 0xf8, 0xc0, 0x08, number];
+        frame.push(crc(&frame, 8, 0x07) as u8);
+        frame.extend([0, 0, 0]);
+        let check = crc(&frame, 16, 0x8005) as u16;
+        frame.extend(check.to_be_bytes());
+        out.extend(frame);
+    }
+    out
+}
+
+#[test]
+fn review_flac_with_large_cover_still_plays() {
+    let (_dir, root) = sandbox();
+    let path = root.join("cover.flac");
+    for size in [1000, 2 * 1024 * 1024 + 1] {
+        fs::write(&path, flac_with_picture(size)).unwrap();
+        assert_eq!(mp3_total_frames(&path), Ok(20 * 4096), "picture {size}");
+    }
+}
+
+#[test]
+fn review_removing_current_in_shuffle_never_offers_current_as_next() {
+    let mut q = Queue::default();
+    q.add(
+        (1..=4)
+            .map(|i| std::env::temp_dir().join(format!("{i}.wav")))
+            .collect(),
+    )
+    .unwrap();
+    q.toggle_shuffle();
+    // Listen to 3, then 2. Remove 2 while it is current: 3 becomes current.
+    q.select(3);
+    q.select(2);
+    q.remove(2);
+    assert_eq!(q.current, Some(3));
+    q.previous();
+    assert_ne!(q.current, Some(3), "Previous restarted the current track");
+    assert_ne!(
+        q.up_next(),
+        q.current,
+        "the current track is queued as next"
+    );
+}
+
+#[test]
+#[ignore = "REVIEW_AUDIO=directory with locally encoded synthetic files"]
+fn review_locally_encoded_files() {
+    let dir = std::env::var_os("REVIEW_AUDIO").unwrap();
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    for path in files {
+        let opened =
+            decode(&path, 0).map(|d| (d.rate as usize, d.duration_ms, d.tags.title.clone()));
+        let (rate, shown, title) = match opened {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{:?}: open failed {e:?}", path.file_name().unwrap());
+                continue;
+            }
+        };
+        let result = mp3_total_frames(&path);
+        let frames = result.as_ref().map_or_else(|e| e.0, |n| *n);
+        eprintln!(
+            "{:?}: title {title:?}, shown {shown:?} ms, played {} ms, {result:?}",
+            path.file_name().unwrap(),
+            frames * 1000 / rate
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn review_ordinary_unix_music_paths_are_accepted() {
+    for path in [
+        "/Users/lab/Music/R.E.M./Song.mp3",
+        "/Users/lab/Music/Con/Song.mp3",
+        "/Users/lab/Music/می\u{200c}خواهم.mp3",
+        "/Users/lab/Music/👩\u{200d}🎤.mp3",
+    ] {
+        let result = input::validate(Path::new(path), input::AUDIO);
+        eprintln!("{path}: {result:?}");
+    }
+    for path in [
+        "/Users/lab/Music/R.E.M./Song.mp3",
+        "/Users/lab/Music/می\u{200c}خواهم.mp3",
+    ] {
+        assert_eq!(input::validate(Path::new(path), input::AUDIO), Ok(()));
+    }
+}
+
+#[test]
+#[ignore = "REVIEW_AUDIO=directory with short synthetic files, runs for about 80 seconds"]
+fn review_mutated_files_never_panic_or_stall() {
+    let (_dir, root) = sandbox();
+    let mut rng = fastrand::Rng::with_seed(7);
+    let seeds: Vec<_> = fs::read_dir(std::env::var_os("REVIEW_AUDIO").unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let (mut runs, mut opened, mut panics) = (0, 0, 0);
+    let mut slowest = Duration::ZERO;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(80) {
+        let seed = &seeds[rng.usize(..seeds.len())];
+        let mut data = fs::read(seed).unwrap();
+        let header = rng.bool();
+        for _ in 0..rng.usize(1..12) {
+            let range = if header {
+                data.len().min(400)
+            } else {
+                data.len()
+            };
+            let at = rng.usize(..range);
+            data[at] = if rng.bool() { rng.u8(..) } else { 0xff };
+        }
+        let path = root.join(format!(
+            "fuzz.{}",
+            seed.extension().unwrap().to_str().unwrap()
+        ));
+        fs::write(&path, &data).unwrap();
+        let at = Instant::now();
+        let ms = if rng.bool() { 0 } else { rng.u64(..12_000) };
+        let result = std::panic::catch_unwind(|| {
+            let Ok(mut d) = decode(&path, ms) else {
+                return false;
+            };
+            while let Ok(Some(_)) = d.next() {}
+            true
+        });
+        slowest = slowest.max(at.elapsed());
+        runs += 1;
+        match result {
+            Ok(ok) => opened += usize::from(ok),
+            Err(_) => {
+                panics += 1;
+                fs::copy(
+                    &path,
+                    std::env::temp_dir().join(format!("review-panic-{panics}")),
+                )
+                .unwrap();
+            }
+        }
+    }
+    eprintln!("runs {runs} opened {opened} panics {panics} slowest {slowest:?}");
+    assert_eq!(panics, 0);
+}

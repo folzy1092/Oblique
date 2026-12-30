@@ -168,6 +168,21 @@ impl Wire {
         }
     }
 
+    /// Like `fixture_active`, but the test owns the socket update queue.
+    #[cfg(test)]
+    pub(crate) fn fixture_with(
+        session: Arc<AccountSession>,
+        script: Script,
+        updates: mpsc::Receiver<UpdatesLike>,
+    ) -> Self {
+        Self {
+            session,
+            endpoint: Endpoint::Fixture(script),
+            updates,
+            _keep_alive: None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture_pending(
         session: Arc<AccountSession>,

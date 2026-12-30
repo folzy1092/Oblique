@@ -15,6 +15,8 @@ mod reaction_counts;
 mod retention;
 #[cfg(test)]
 mod scaling;
+#[cfg(test)]
+mod state_review;
 
 // Keep the existing Unicode scalar limits without allocating an intermediate
 // String or copying the rest of a long message.

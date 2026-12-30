@@ -417,3 +417,58 @@ fn changing_state_permissions_during_confirmation_prevents_any_stage_creation() 
     assert_eq!(result, Err(Error::UnsafePath));
     f.pristine();
 }
+
+// ---- independent review reproductions ----
+
+#[test]
+fn review_interrupted_staging_can_be_recovered() {
+    let mut f = Fixture::new(Platform::WINDOWS);
+    f.verify().unwrap().stage().unwrap();
+    f.verifier.discard_staged(&f.dir, "0.1.0-alpha.2").unwrap();
+    // Power loss while the next installer is being copied into place.
+    let pending = f.dir.join(state::PAYLOAD);
+    fs::write(&pending, &f.data[..1000]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    f.prepare("0.1.0-alpha.3", 3);
+    eprintln!("verify after interruption: {:?}", f.verify().err());
+    eprintln!("staged_version: {:?}", f.verifier.staged_version(&f.dir));
+    for version in ["0.1.0-alpha.2", "0.1.0-alpha.3"] {
+        eprintln!(
+            "discard {version}: {:?}",
+            f.verifier.discard_staged(&f.dir, version)
+        );
+    }
+    assert!(f.verify().is_ok(), "no API can clear the interrupted copy");
+}
+
+#[test]
+fn review_first_interrupted_staging_can_be_recovered() {
+    let f = Fixture::new(Platform::WINDOWS);
+    for name in ["oblique-update-v1.lock", state::PAYLOAD] {
+        let path = f.dir.join(name);
+        fs::write(&path, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    assert_eq!(f.verify().err(), None);
+}
+
+#[test]
+fn review_manual_move_to_beta_keeps_updates_working() {
+    let mut f = Fixture::new(Platform::WINDOWS);
+    f.verify().unwrap().stage().unwrap();
+    f.verifier.discard_staged(&f.dir, "0.1.0-alpha.2").unwrap();
+    // The owner installs 0.1.0-beta.1 by hand. Same key, same state directory.
+    let pin = f.key.public_key().as_ref().try_into().unwrap();
+    f.verifier = Verifier::new(&[pin], Some(Platform::WINDOWS), "0.1.0-beta.1").unwrap();
+    f.json["channel"] = json!("beta");
+    f.prepare("0.1.0-beta.2", 3);
+    assert_eq!(f.verify().err(), None);
+}

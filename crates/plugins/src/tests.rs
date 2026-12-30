@@ -344,3 +344,15 @@ fn damaged_record_is_never_scanned_at_startup_or_overwritten() {
     );
     assert_eq!(target.read().unwrap().unwrap().as_slice(), [0, 1, 2]);
 }
+
+// ---- independent review reproductions ----
+
+#[test]
+fn review_elyx_metadata_accepts_ordinary_json_escapes() {
+    let parse = |json: &str| manifest::parse(Format::ElyxMetadata, json.as_bytes(), [1; 16]);
+    // Python's json.dump writes non-ASCII text as \uXXXX by default.
+    let name = r#"{"id":"demo","name":"\u041f\u0440\u0438\u043c\u0435\u0440"}"#;
+    assert_eq!(parse(name).map(|m| m.name), Ok("Пример".to_owned()));
+    let description = r#"{"id":"demo","name":"Demo","description":"First line\nSecond \"line\""}"#;
+    assert_eq!(parse(description).map(|m| m.id), Ok("demo".to_owned()));
+}
