@@ -78,6 +78,19 @@ main overrides survive. The report separates incoming and retained settings.
 The journal lock guards the reviewed selection during commit and `rollback_if`.
 A stale selection requires a fresh review. An identical retry adds no history.
 
+Before displaying the confirmation button the wizard calls
+`Plan::inspect_storage`. This binds the preview to the checked absolute
+destination, verifies the existing journal type, roster and selection, and
+compares the estimated journal growth with bytes available to the caller.
+When the directory is missing, the existing parent supplies the volume.
+Preview creates neither a directory nor a lock file. An identical retry
+needs zero additional journal bytes. The numbers stay in memory and expire
+with the plan. They do not cover a new vault, media or other applications'
+future writes. The writer queries the opened directory again before staging
+and checks the results of all writes and syncs. See
+[Windows profile checks](../../docs/WINDOWS_PROFILE.md) and
+[preview tests](tests/space_preview.rs).
+
 The rollback dialog uses a read-only `preview_undo`. The preview binds the
 current and preceding revisions under a shared lock. Before confirming, check
 which style and send warnings will be restored. A profile without a matching

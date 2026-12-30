@@ -29,7 +29,9 @@
    вернётся к первому экрану без выбора файлов. Снова откройте мастер,
    выберите «Перенести только настройки» → «Открыть файл пресета». Укажите
    распакованный файл. Ожидаются стиль **baseMD3**, 4 принятых параметра,
-   0 пропущенных и 0 скорректированных. Нажмите «Отменить», затем «Назад».
+   0 пропущенных и 0 скорректированных. Строка «Журнал / свободно»
+   показывает оценку размера новой записи и доступное место на диске.
+   Если места мало, запись недоступна. Нажмите «Отменить», затем «Назад».
    Закройте и снова откройте приложение. Отчёта о переносе быть не должно.
 3. Ещё раз выберите файл. Нажмите «Перенести настройки» → «Продолжить» →
    «Семь» → «Последний». Дважды введите новую локальную фразу длиной
@@ -70,7 +72,8 @@ Gatekeeper may reject this ad-hoc build. The platform paths are listed above.
 2. Choose **Перенести из MawGram** → **Оставить всё в MawGram**. Expect the
    welcome screen without a file picker. Open the wizard again and choose
    **Перенести только настройки** → **Открыть файл пресета** and select the
-   file. Expect **baseMD3**, 4 accepted, 0 skipped and 0 adjusted. Cancel with
+   file. Expect **baseMD3**, 4 accepted, 0 skipped and 0 adjusted.
+   **Журнал / свободно** shows estimated journal growth and free space. Cancel with
    **Отменить** → **Назад**. Reopen the app and check that there is no report.
 3. Repeat the preview. Choose **Перенести настройки** → **Продолжить** →
    **Семь** → **Последний**. Enter a new local passphrase of at least 12

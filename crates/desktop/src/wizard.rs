@@ -303,6 +303,16 @@ fn check_first_run(destination: &std::path::Path, first: bool) -> Result<(), mig
     }
 }
 
+fn space_label(disk: mig::StorageEstimate) -> String {
+    // Never imply that an import fits by rounding up the free space.
+    let free = match disk.available {
+        0..1024 => format!("{} Б", disk.available),
+        1024..1_048_576 => format!("{} КиБ", disk.available / 1024),
+        _ => format!("{} МиБ", disk.available / 1_048_576),
+    };
+    format!("{} КиБ / {free}", disk.required.div_ceil(1024))
+}
+
 impl Wizard {
     pub fn select(&mut self, profile: Option<Profile>) -> Option<Profile> {
         self.recovery = None;
@@ -384,7 +394,7 @@ impl Wizard {
         self.rx.is_some()
     }
 
-    fn selected_file(&mut self, ctx: &egui::Context, selection: Selection) {
+    fn selected_file(&mut self, ctx: &egui::Context, selection: Selection, destination: PathBuf) {
         match selection {
             Selection::Export(path) => {
                 let Some(profile) = self.current.clone() else {
@@ -395,13 +405,13 @@ impl Wizard {
                     Ok(Step::Saved)
                 });
             }
-            Selection::Folder(path) => self.preview(ctx, move |cancel| {
+            Selection::Folder(path) => self.preview(ctx, destination, move |cancel| {
                 if cancel.load(Ordering::Acquire) {
                     return Err(mig::Error::Cancelled);
                 }
                 mig::preview_mawgram(&path, MawGramVersion::V0_7_0).map(Some)
             }),
-            Selection::Preset(path) => self.preview(ctx, move |cancel| {
+            Selection::Preset(path) => self.preview(ctx, destination, move |cancel| {
                 if cancel.load(Ordering::Acquire) {
                     return Err(mig::Error::Cancelled);
                 }
@@ -432,6 +442,7 @@ impl Wizard {
     fn preview(
         &mut self,
         ctx: &egui::Context,
+        destination: PathBuf,
         read: impl FnOnce(&AtomicBool) -> Result<Option<Plan>, mig::Error> + Send + 'static,
     ) {
         let current = self.current.clone();
@@ -442,13 +453,16 @@ impl Wizard {
             if cancel.load(Ordering::Acquire) {
                 return Err(mig::Error::Cancelled);
             }
-            plan.review_against(current.as_ref()).map(Step::Preview)
+            plan.review_against(current.as_ref())?
+                .inspect_storage(&destination)
+                .map(Step::Preview)
         });
     }
 
     fn preview_saved(
         &mut self,
         ctx: &egui::Context,
+        destination: PathBuf,
         index: usize,
         active: &Settings,
         unlocked: bool,
@@ -469,7 +483,8 @@ impl Wizard {
             });
         self.run(ctx, move |_| {
             profile
-                .preview_saved_preset(index, reapply)
+                .preview_saved_preset(index, reapply)?
+                .inspect_storage(&destination)
                 .map(Step::Preview)
         });
     }
@@ -536,7 +551,13 @@ impl Wizard {
         None
     }
 
-    fn summary(ui: &mut egui::Ui, s: &Summary, style: Mode, p: Palette) {
+    fn summary(
+        ui: &mut egui::Ui,
+        s: &Summary,
+        style: Mode,
+        p: Palette,
+        space: Option<mig::StorageEstimate>,
+    ) {
         egui::Frame::new()
             .inner_margin(16)
             .corner_radius(p.round)
@@ -568,7 +589,10 @@ impl Wizard {
                         },
                         format!("{} Б", s.source_bytes),
                     ),
-                    ("Требуется места", format!("{} Б", s.required_bytes)),
+                    match space {
+                        Some(disk) => ("Журнал / свободно", space_label(disk)),
+                        None => ("Оценка места в журнале", format!("{} Б", s.required_bytes)),
+                    },
                 ] {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(label).color(p.muted));
@@ -689,9 +713,14 @@ impl Wizard {
                 && !self.busy()
                 && !self.settings_only
             {
+                // This page also appears after undoing the last entry. The
+                // user may already have selected a folder in this process.
+                if let Some(info) = &self.status {
+                    ui.label(RichText::new(info).color(p.primary));
+                }
                 ui.colored_label(p.danger, "Перенос без повторного входа недоступен");
                 ui.label("Oblique не может продолжить сеансы MawGram 0.7.0. Если важно сохранить вход во все аккаунты, оставьте их в MawGram.");
-                ui.weak("Папка MawGram не нужна для проверки совместимости. Oblique не открывал её и не подключался к Telegram.");
+                ui.weak("Для проверки совместимости не требуется открывать папку MawGram или подключаться к Telegram.");
                 if p.action(ui, "Оставить всё в MawGram", true).clicked() {
                     return Some(Action::Return { proceed: false });
                 }
@@ -724,7 +753,7 @@ impl Wizard {
             if let Poll::Ready(selection) = picker.show(ui) {
                 self.picker = None;
                 if !lab && let Some(choice) = selection {
-                    self.selected_file(&ctx, choice);
+                    self.selected_file(&ctx, choice, destination.clone());
                 }
             }
             return None;
@@ -770,7 +799,13 @@ impl Wizard {
             if mismatch || self.current.as_ref() != Some(plan.profile()) {
                 preview.preview_change(Some(plan.profile()), plan.sparse_overrides(), unlocked);
             }
-            Self::summary(ui, plan.summary(), preview.theme.mode, p);
+            Self::summary(
+                ui,
+                plan.summary(),
+                preview.theme.mode,
+                p,
+                plan.storage_estimate(),
+            );
             ui.label("Профиль сохранит проверенные значения. Клиент применит часть настроек оформления, чатов и защиты сообщений.");
             gesture_changes(ui, active.theme, preview.theme);
             if active.paste_guard && !preview.paste_guard {
@@ -827,7 +862,12 @@ impl Wizard {
             } else {
                 "Перенести настройки"
             };
-            if saved && !mismatch && self.current.as_ref() == Some(plan.profile()) {
+            if plan
+                .storage_estimate()
+                .is_some_and(|space| !space.sufficient())
+            {
+                ui.colored_label(p.danger,"Места для записи в журнал недостаточно. Освободите место и откройте предпросмотр заново.");
+            } else if saved && !mismatch && self.current.as_ref() == Some(plan.profile()) {
                 ui.weak("Этот набор уже применён.");
             } else if p.action(ui, label, true).clicked() {
                 let plan = self.plan.take()?;
@@ -846,7 +886,7 @@ impl Wizard {
             return None;
         }
         if let Some(profile) = &self.current {
-            Self::summary(ui, profile.summary(), active.theme.mode, p);
+            Self::summary(ui, profile.summary(), active.theme.mode, p, None);
             #[cfg(feature = "lab")]
             if lab && self.undo.is_none() {
                 ui.collapsing("Проверка по аккаунтам", |ui| {
@@ -914,6 +954,7 @@ impl Wizard {
                 let mut selected = None;
                 egui::ScrollArea::vertical()
                     .id_salt("saved-mawgram-presets")
+                    .auto_shrink([false, true])
                     .max_height(152.)
                     .show(ui, |ui| {
                         for (index, set) in profile.presets().iter().enumerate() {
@@ -929,13 +970,14 @@ impl Wizard {
                                 }
                                 if active.paste_guard && set.bool("exd_paste_guard") == Some(false)
                                 {
-                                    ui.colored_label(p.danger, "Отключит проверку перед отправкой");
+                                    ui.colored_label(p.danger, "Отключит проверку")
+                                        .on_hover_text("Отключит предупреждения перед отправкой паролей и ключей.");
                                 }
                             });
                         }
                     });
                 if let Some(index) = selected {
-                    self.preview_saved(&ctx, index, active, unlocked);
+                    self.preview_saved(&ctx, destination.clone(), index, active, unlocked);
                     return None;
                 }
             }
@@ -982,7 +1024,7 @@ impl Wizard {
                 .clicked()
         {
             let path = destination.parent()?.join("synthetic");
-            self.preview(&ctx, move |cancel| {
+            self.preview(&ctx, destination.clone(), move |cancel| {
                 if cancel.load(Ordering::Acquire) {
                     return Err(mig::Error::Cancelled);
                 }
@@ -1028,6 +1070,60 @@ impl Wizard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undoing_the_last_entry_shows_the_result_on_the_compatibility_page() {
+        let temp = tempfile::tempdir().unwrap();
+        let dst = crate::lab_dir(&temp).unwrap().join("import");
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut wizard = Wizard {
+            rx: Some(rx),
+            ..Default::default()
+        };
+        tx.send(Ok(Step::Undone(None))).unwrap();
+        assert!(matches!(
+            wizard.poll(),
+            Some(Action::Changed { undo: true, .. })
+        ));
+        let active = Settings::default();
+        let palette = active.theme.palette(false);
+        let frame = egui::Context::default().run_ui(Default::default(), |ui| {
+            assert!(
+                wizard
+                    .render(ui, palette, dst.clone(), false, &active, true)
+                    .is_none()
+            );
+        });
+        let shown = |text: &str| {
+            frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(text)))
+        };
+        assert!(shown("Перенос отменён"));
+        assert!(shown("Перенос без повторного входа недоступен"));
+        assert!(!shown("не открывал её"));
+        assert!(!dst.exists());
+        frame.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn available_space_below_one_megabyte_stays_visible() {
+        for (available, expected) in [
+            (512, "65 КиБ / 512 Б"),
+            (65 * 1024, "65 КиБ / 65 КиБ"),
+            (1_048_575, "65 КиБ / 1023 КиБ"),
+            (1_048_576, "65 КиБ / 1 МиБ"),
+        ] {
+            assert_eq!(
+                space_label(mig::StorageEstimate {
+                    required: 65537,
+                    available,
+                }),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn double_click_preview_discloses_clipboard_and_inactive_choices_before_apply() {

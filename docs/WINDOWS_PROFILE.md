@@ -40,6 +40,17 @@ count and attributes immediately before rename. An interrupted write can
 leave an unpublished stage. Oblique never tries to recover by relaxing the
 single-link rule or deleting files it did not create.
 
+## Free space before settings import
+
+The wizard and journal use the open directory handle for
+[FileFsFullSizeInformation](https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_fs_full_size_information).
+The synchronous volume query counts the smaller of the caller's quota
+allowance and the volume's free allocation units. The calculation rejects
+incomplete replies, negative counts, zero allocation unit sizes and overflow.
+A query failure stops the import. A preview cannot reserve space, so the
+journal checks again on its own directory before staging. A quota or write
+failure can still occur after that check.
+
 ## Native verification
 
 Run `cargo test --locked --release -p oblique-windows-shell` on a Windows x64

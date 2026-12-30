@@ -109,7 +109,10 @@ fn mixed_directory_undo_after_restart() {
         let plan = preview_mawgram(&source, VERSION)
             .unwrap()
             .review_against(None)
+            .unwrap()
+            .inspect_storage(&dst)
             .unwrap();
+        assert!(plan.storage_estimate().unwrap().required > 0);
         let report = plan.summary();
         assert_eq!(report.source_bytes, (main.len() + sets.len()) as u64);
         assert_eq!((report.accepted, report.skipped, report.presets), (4, 2, 2));
@@ -132,6 +135,8 @@ fn mixed_directory_undo_after_restart() {
         assert_eq!(imported.bool("maw_glass"), Some(false));
         let current = imported
             .preview_saved_preset(1, false)
+            .unwrap()
+            .inspect_storage(&dst)
             .unwrap()
             .commit(&dst, &RUN)
             .unwrap();
@@ -217,6 +222,8 @@ fn seven_synthetic_views_follow_slot_ids_across_reorder_and_undo() {
         .unwrap()
         .review_against(Some(&first))
         .unwrap()
+        .inspect_storage(&dst)
+        .unwrap()
         .commit(&dst, &RUN)
         .unwrap();
     let restored = reopen(&dst).unwrap().unwrap();
@@ -245,6 +252,48 @@ fn seven_synthetic_views_follow_slot_ids_across_reorder_and_undo() {
     );
     assert_eq!(reopen(&dst).unwrap(), Some(first));
     assert_eq!((snapshot(&a), snapshot(&b)), before);
+}
+
+#[cfg(feature = "fixtures")]
+#[test]
+fn storage_preview_rejects_changed_slots_and_preserves_auth_after_undo_to_empty() {
+    use oblique_migration::{preview_fixture, preview_preset, write_fixture};
+
+    let (_dir, root) = temporary_root();
+    let source = root.join("fixture");
+    let dst = root.join("destination");
+    write_fixture(&source, &[2, 7], 2).unwrap();
+    let initial = preview_fixture(&source).unwrap();
+    let published = initial.commit(&dst, &RUN).unwrap();
+    let smaller = initial
+        .select_slots(&[2], 2)
+        .unwrap()
+        .review_against(Some(&published))
+        .unwrap();
+    let before = snapshot(&dst);
+    assert_eq!(
+        smaller.inspect_storage(&dst).unwrap_err(),
+        Error::ProfileConflict
+    );
+    assert_eq!(snapshot(&dst), before);
+
+    assert_eq!(rollback_if(&dst, &published, &RUN).unwrap(), None);
+    let preset = root.join("test.mawpreset");
+    fs::write(
+        &preset,
+        br#"{"format":"mawgram-preset-v1","settings":{"md3":true}}"#,
+    )
+    .unwrap();
+    let settings = preview_preset(&preset)
+        .unwrap()
+        .review_against(None)
+        .unwrap();
+    let before = snapshot(&dst);
+    assert_eq!(
+        settings.inspect_storage(&dst).unwrap_err(),
+        Error::ProfileConflict
+    );
+    assert_eq!(snapshot(&dst), before);
 }
 
 #[test]

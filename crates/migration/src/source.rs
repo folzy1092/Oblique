@@ -252,6 +252,7 @@ impl Source {
         profile.summary.required_bytes = journal::estimate(&profile)?;
         profile.validate()?;
         Ok(Plan {
+            storage: None,
             sparse: profile.native_base.then(|| profile.preferences.clone()),
             input: crate::Input::Files(self, snapshot),
             selection: crate::Selection::Unspecified,

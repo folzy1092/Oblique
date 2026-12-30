@@ -205,6 +205,7 @@ impl Profile {
         profile.validate()?;
         Ok(Plan {
             input: Input::SavedPreset,
+            storage: None,
             sparse: Some(patch.clone()),
             selection: Selection::Reviewed(Some(Box::new(self.clone()))),
             profile,
@@ -299,9 +300,24 @@ enum Input {
 /// and never persisted in the journal, exported or exposed through Debug.
 pub struct Plan {
     input: Input,
+    storage: Option<(std::path::PathBuf, StorageEstimate)>,
     sparse: Option<Preferences>,
     selection: Selection,
     profile: Profile,
+}
+
+/// Local information for one preview only. It is never serialized, logged,
+/// exported with the settings or used as a reservation.
+#[derive(Clone, Copy)]
+pub struct StorageEstimate {
+    pub available: u64,
+    pub required: u64,
+}
+
+impl StorageEstimate {
+    pub fn sufficient(self) -> bool {
+        self.available >= self.required
+    }
 }
 
 impl fmt::Debug for Plan {
@@ -313,6 +329,25 @@ impl fmt::Debug for Plan {
 }
 
 impl Plan {
+    /// Check a reviewed destination without creating a directory or lock.
+    /// The writer still checks its actual volume immediately before staging.
+    pub fn inspect_storage(mut self, destination: &Path) -> Result<Self, Error> {
+        let Selection::Reviewed(previous) = &self.selection else {
+            return Err(Error::ProfileConflict);
+        };
+        let path = paths::checked_path(destination, false)?;
+        if let Input::Files(source, _) = &self.input {
+            source.check_destination(&path)?;
+        }
+        let estimate = journal::storage_estimate(&path, previous.as_deref(), self.profile())?;
+        self.storage = Some((path, estimate));
+        Ok(self)
+    }
+
+    pub fn storage_estimate(&self) -> Option<StorageEstimate> {
+        self.storage.as_ref().map(|(_, disk)| *disk)
+    }
+
     /// The keys supplied by the selected file or saved set before any merge.
     /// None is a replacement. An empty set preserves all native choices.
     pub fn sparse_overrides(&self) -> Option<&Preferences> {
@@ -379,6 +414,13 @@ impl Plan {
         check: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Profile, Error> {
         check_cancel(cancel)?;
+        let path = paths::checked_path(destination, false)?;
+        let destination = path.as_path();
+        if let Some((reviewed, _)) = &self.storage
+            && reviewed.as_os_str() != destination.as_os_str()
+        {
+            return Err(Error::ProfileConflict);
+        }
         let locked = match &self.input {
             Input::Files(source, snapshot) => {
                 let locked = source.verify(snapshot)?;

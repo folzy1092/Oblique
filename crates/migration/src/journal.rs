@@ -331,6 +331,47 @@ fn same_slots(a: &Profile, b: &Profile) -> bool {
     a.slots().len() == b.slots().len() && a.slots().iter().all(|id| b.slots().contains(id))
 }
 
+pub(crate) fn storage_estimate(
+    destination: &Path,
+    reviewed: Option<&Profile>,
+    proposed: &Profile,
+) -> Result<crate::StorageEstimate, Error> {
+    let destination = paths::checked_path(destination, false)?;
+    let journal = Journal::open(&destination, Access::Read)?;
+    let current = journal.as_ref().map(Journal::latest).transpose()?.flatten();
+    // Rolling back to an empty selection preserves the journal's auth type.
+    // A reordered fixture is compatible only if it retains the entire roster.
+    if current.as_ref().and_then(|r| r.record.profile.as_ref()) != reviewed
+        || current
+            .as_ref()
+            .is_some_and(|r| r.record.auth != proposed.summary.auth)
+        || reviewed.is_some_and(|previous| !same_slots(previous, proposed))
+    {
+        return Err(Error::ProfileConflict);
+    }
+    let required = if reviewed == Some(proposed) {
+        0
+    } else if journal.as_ref().is_some_and(|j| j.next > MAX_REVISIONS) {
+        return Err(Error::StorageLimit);
+    } else {
+        estimate(proposed)?
+    };
+    let available = if let Some(journal) = journal {
+        paths::available_space(&journal.dir)?
+    } else {
+        // Even an empty pre-existing directory can be on another volume.
+        let dir = match paths::private_dir(&destination, false) {
+            Err(Error::Missing) => paths::open_dir(destination.parent().ok_or(Error::UnsafePath)?)?,
+            result => result?,
+        };
+        paths::available_space(&dir)?
+    };
+    Ok(crate::StorageEstimate {
+        required,
+        available,
+    })
+}
+
 pub(crate) fn commit(
     destination: &Path,
     profile: &Profile,

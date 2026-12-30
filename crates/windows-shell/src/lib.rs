@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Windows process identity and profile permissions.
+//! Windows process identity and profile storage.
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod permissions;
 mod publication;
+mod space;
 #[cfg(feature = "lab")]
 pub use permissions::check_private as lab_require_private;
 pub use permissions::{require_local_drive, require_private};
 pub use publication::publish_stage;
+pub use space::available_space;
 
 use windows_sys::{Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID, core::w};
 

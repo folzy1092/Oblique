@@ -186,17 +186,29 @@ pub(crate) fn sync_dir(dir: &Dir) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn ensure_space(dir: &Dir, bytes: u64) -> Result<(), Error> {
+/// Snapshot the caller's available bytes on the already opened volume.
+/// A preview reserves no space. Check again before staging.
+pub(crate) fn available_space(dir: &Dir) -> Result<u64, Error> {
     #[cfg(unix)]
     {
-        let stat = rustix::fs::fstatvfs(dir).map_err(|e| Error::from(io::Error::from(e)))?;
-        let available = stat.f_bavail.saturating_mul(stat.f_frsize);
-        if available < bytes {
-            return Err(Error::NoSpace);
-        }
+        let stat = rustix::fs::fstatvfs(dir).map_err(io::Error::from)?;
+        stat.f_bavail.checked_mul(stat.f_frsize).ok_or(Error::Io)
     }
-    #[cfg(not(unix))]
-    let _ = (dir, bytes);
+    #[cfg(windows)]
+    {
+        Ok(oblique_windows_shell::available_space(dir)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        Err(Error::Io)
+    }
+}
+
+pub(crate) fn ensure_space(dir: &Dir, bytes: u64) -> Result<(), Error> {
+    if available_space(dir)? < bytes {
+        return Err(Error::NoSpace);
+    }
     Ok(())
 }
 
@@ -329,4 +341,23 @@ pub(crate) fn read_file(
         id: identity(&meta),
         lock: file,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_check_rejects_an_impossible_write_without_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        // macOS may expose a temporary directory through the /var symlink.
+        // Windows canonicalization would add a rejected verbatim prefix.
+        #[cfg(unix)]
+        let dir = open_dir(&temp.path().canonicalize().unwrap()).unwrap();
+        #[cfg(not(unix))]
+        let dir = open_dir(temp.path()).unwrap();
+        assert_eq!(ensure_space(&dir, 0), Ok(()));
+        assert_eq!(ensure_space(&dir, u64::MAX), Err(Error::NoSpace));
+        assert!(dir.entries().unwrap().next().is_none());
+    }
 }
