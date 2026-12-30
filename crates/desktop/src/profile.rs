@@ -115,6 +115,61 @@ fn read_drafts(store: &Store, slot: u64) -> Result<(Drafts, View), Error> {
     }
 }
 
+/// Called only inside the ordered writer or the leased account transaction.
+/// Keep the v1 envelope, all other peers and both pane positions intact.
+pub(crate) fn prune_drafts(
+    slot: u64,
+    peers: &[i64],
+    bytes: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let (mut drafts, mut view) = decode_drafts(slot, bytes)?;
+    let mut changed = false;
+    for &peer in peers {
+        if let Some(mut text) = drafts.remove(&peer) {
+            zeroize::Zeroize::zeroize(&mut text);
+            view.set_cursor(tg::PeerId(peer), None);
+            changed = true;
+        }
+    }
+    let result = if changed {
+        encode_drafts(slot, &drafts, &view)
+    } else {
+        Ok(Zeroizing::new(bytes.to_vec()))
+    };
+    for text in drafts.values_mut() {
+        zeroize::Zeroize::zeroize(text);
+    }
+    result
+}
+
+pub(crate) fn encode_drafts(
+    slot: u64,
+    drafts: &Drafts,
+    view: &View,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let nonempty: HashMap<_, _> = drafts.iter().filter(|(_, v)| !v.is_empty()).collect();
+    if !(1..=100).contains(&slot)
+        || !view.valid(drafts)
+        || nonempty.len() > 4096
+        || nonempty.values().any(|v| v.len() > 16384)
+    {
+        return Err(Error::Invalid);
+    }
+    let bytes = Zeroizing::new(
+        serde_json::to_vec(&DraftRecord {
+            version: 1,
+            slot,
+            drafts: nonempty,
+            view,
+        })
+        .map_err(|_| Error::Invalid)?,
+    );
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err(Error::Invalid);
+    }
+    Ok(bytes)
+}
+
 /// A candidate has no effect on the active account until the source worker
 /// has stopped and the replacement preference record is durable.
 pub struct Selection {
@@ -170,6 +225,7 @@ enum Request {
         mpsc::Sender<Result<crate::roster::Snapshot, Error>>,
     ),
     Save(Record, Zeroizing<Vec<u8>>),
+    Drafts(u64, Zeroizing<Vec<u8>>, Vec<oblique_store::DraftMark>),
     Restore(
         Zeroizing<Vec<u8>>,
         Arc<AtomicBool>,
@@ -255,11 +311,19 @@ impl Local {
                             let _ = reply.send(result);
                             continue;
                         }
+                        Request::Drafts(slot, bytes, marks) => {
+                            if data
+                                .write_drafts(slot, &bytes, &marks, prune_drafts)
+                                .is_ok()
+                            {
+                                Reply::DraftSaved
+                            } else {
+                                Reply::Error(Record::Drafts(slot))
+                            }
+                        }
                         Request::Save(record, bytes) => {
                             if data.write(record, &bytes).is_err() {
                                 Reply::Error(record)
-                            } else if matches!(record, Record::Drafts(_)) {
-                                Reply::DraftSaved
                             } else {
                                 continue;
                             }
@@ -368,24 +432,30 @@ impl Local {
             rx.recv().map_err(|_| MigrationError::CheckAfterRestart)?
         }
     }
+    #[cfg(test)]
     pub fn drafts(&self, slot: u64, drafts: &Drafts, view: &View) -> Result<(), Error> {
-        let nonempty: HashMap<_, _> = drafts.iter().filter(|(_, v)| !v.is_empty()).collect();
-        if !(1..=100).contains(&slot)
-            || !view.valid(drafts)
-            || nonempty.len() > 4096
-            || nonempty.values().any(|v| v.len() > 16384)
-        {
+        let marks = drafts
+            .iter()
+            .filter(|(_, text)| !text.is_empty())
+            .map(|(&id, _)| oblique_store::DraftVersion::new(slot, id).at(1))
+            .collect();
+        self.save_drafts(slot, drafts, view, marks)
+    }
+    pub fn save_drafts(
+        &self,
+        slot: u64,
+        drafts: &Drafts,
+        view: &View,
+        marks: Vec<oblique_store::DraftMark>,
+    ) -> Result<(), Error> {
+        if marks.len() != drafts.values().filter(|text| !text.is_empty()).count() {
             return Err(Error::Invalid);
         }
-        self.save(
-            Record::Drafts(slot),
-            &DraftRecord {
-                version: 1,
-                slot,
-                drafts: nonempty,
-                view,
-            },
-        )
+        self.push(Request::Drafts(
+            slot,
+            encode_drafts(slot, drafts, view)?,
+            marks,
+        ))
     }
     pub fn overview(
         &self,

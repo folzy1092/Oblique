@@ -64,6 +64,22 @@ impl Store {
         Ok(current)
     }
 
+    // Sending requires the same bound, signed-in identity checked at
+    // connect. Check again in the transaction that publishes the intent.
+    pub(super) fn require_session_owner(
+        &self,
+        table: &impl ReadableTable<Bytes, Bytes>,
+        slot: u64,
+        owner: i64,
+    ) -> Result<(), Error> {
+        if self.checked_owner(table, slot)? != Some(owner)
+            || !present(table, Record::Session(slot))?
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
     // One damaged slot must not lock unrelated, already-bound users out.
     // Only ignore a malformed *other* binding when no new claim is possible.
     // A storage read error still fails closed, as does a known duplicate.

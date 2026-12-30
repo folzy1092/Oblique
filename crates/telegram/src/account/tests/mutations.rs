@@ -300,7 +300,7 @@ async fn an_acknowledged_send_still_needs_an_authoritative_plain_text_check() {
             Ok(rows(vec![caption])),
         )]);
         let mut c = authorized_fixture(&a, rpc).await;
-        let random_id = c.outbox.stage(PEER, "test".into(), None).unwrap();
+        let random_id = c.outbox.stage(PEER, "test".into(), None, None).unwrap();
         c.ack(random_id, ID).await.unwrap();
         assert!(matches!(
             events.try_recv(),
@@ -619,7 +619,7 @@ async fn only_durably_acknowledged_sends_can_be_selected_and_flood_wait_blocks_w
     let vault = Arc::new(TestVault::default());
     let (a, mut events) = account(vault.clone());
     let mut c = authorized_fixture(&a, scripted(vec![])).await;
-    let random_id = c.outbox.stage(PEER, "test".into(), None).unwrap();
+    let random_id = c.outbox.stage(PEER, "test".into(), None, None).unwrap();
     vault.reject.store(true, Ordering::Relaxed);
     assert_eq!(
         c.ack(random_id, ID).await,
@@ -955,18 +955,19 @@ async fn inbox_updates_preserve_counts_and_ignore_outbox_and_thread_receipts() {
 async fn offline_queue_rejections_keep_read_and_send_requests_separate() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let (tx, commands) = mpsc::channel(2);
-    tx.try_send(Command::Read {
+    tx.try_send(disconnected(Command::Read {
         peer: PEER,
         request: 8,
         through: ID,
-    })
+    }))
     .unwrap();
-    tx.try_send(Command::Send {
+    tx.try_send(disconnected(Command::Send {
         peer: CHANNEL,
         request: 9,
         text: "fixture".into(),
         reply_to: None,
-    })
+        draft: None,
+    }))
     .unwrap();
     drop(tx);
     a.run(commands).await.unwrap();

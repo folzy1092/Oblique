@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use grammers_session::types::PeerId as Id;
+use oblique_store::{DraftMark, PruneDrafts};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -96,13 +97,17 @@ impl Outbox {
         Ok(Self { vault, data })
     }
 
-    fn persist(&self) -> Result<(), Failure> {
+    fn encoded(&self) -> Result<Zeroizing<Vec<u8>>, Failure> {
         let data = Zeroizing::new(serde_json::to_vec(&self.data).map_err(|_| VaultError::Corrupt)?);
         if data.len() > MAX_RECORD {
             return Err(VaultError::Unavailable.into());
         }
+        Ok(data)
+    }
+
+    fn persist(&self) -> Result<(), Failure> {
         self.vault
-            .commit(self.data.account, Record::Outbox, &data)?;
+            .commit(self.data.account, Record::Outbox, &self.encoded()?)?;
         Ok(())
     }
 
@@ -147,10 +152,10 @@ impl Outbox {
         peer: PeerId,
         text: String,
         reply_to: Option<MessageId>,
+        draft: Option<(u64, (DraftMark, PruneDrafts))>,
     ) -> Result<i64, Failure> {
-        if self.data.owner.is_none() {
-            return Err(Failure::State);
-        }
+        let mut text = Zeroizing::new(text);
+        let owner = self.data.owner.ok_or(Failure::State)?;
         if self.data.pending.len() >= LIMIT {
             return Err(Failure::Busy);
         }
@@ -164,11 +169,21 @@ impl Outbox {
         }
         self.data.pending.push(Intent {
             peer,
-            text,
+            text: std::mem::take(&mut text),
             reply_to,
             random_id: id,
         });
-        if let Err(err) = self.persist() {
+        // Only a fresh composer send has a draft. Never retain its mark or
+        // invoke its callback when retrying, deferring or finishing an intent.
+        let result = match draft {
+            Some((request, draft)) => self.encoded().and_then(|bytes| {
+                self.vault
+                    .publish_intent(self.data.account, owner, peer, request, &bytes, &draft)
+                    .map_err(Failure::from)
+            }),
+            None => self.persist(),
+        };
+        if let Err(err) = result {
             self.data.pending.pop();
             return Err(err);
         }

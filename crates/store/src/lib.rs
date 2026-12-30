@@ -1,8 +1,10 @@
 //! Versioned local records. This crate has no legacy profile reader or network client.
 #![forbid(unsafe_code)]
+mod drafts;
 mod owners;
 mod quarantine;
 mod roster;
+pub use drafts::{DraftMark, DraftVersion, PruneDrafts};
 pub use roster::LocalStatus;
 mod recovery;
 pub use quarantine::PluginQuarantine;
@@ -73,6 +75,7 @@ pub struct Store {
     db: Database,
     key: Zeroizing<[u8; 32]>,
     leases: [std::sync::atomic::AtomicBool; 100],
+    draft_locks: [std::sync::Mutex<()>; 100],
     quarantine_lock: std::sync::Mutex<()>,
 }
 
@@ -378,6 +381,7 @@ impl Store {
             db,
             key,
             leases: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
+            draft_locks: std::array::from_fn(|_| std::sync::Mutex::new(())),
             quarantine_lock: std::sync::Mutex::new(()),
         };
         if create {
@@ -534,6 +538,7 @@ pub fn api_identity() -> Result<(i32, Zeroizing<String>), Error> {
 
 #[cfg(test)]
 mod tests {
+    mod drafts;
     mod owners;
     use super::*;
     const PASS: &[u8] = b"isolated-fixture-phrase";

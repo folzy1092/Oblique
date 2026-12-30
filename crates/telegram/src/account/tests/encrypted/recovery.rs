@@ -122,22 +122,28 @@ async fn worker_requires_a_rejected_restore_and_explicit_confirmation_for_each_a
             events.recv().await,
             Some(Event::Auth(Auth::Offline))
         ));
-        commands.send(Command::Reauthorize).await.unwrap();
+        commands
+            .send(disconnected(Command::Reauthorize))
+            .await
+            .unwrap();
         assert!(matches!(
             events.recv().await,
             Some(Event::Failed(Failure::State))
         ));
-        commands.send(Command::Connect).await.unwrap();
+        commands.send(disconnected(Command::Connect)).await.unwrap();
         assert!(matches!(
             events.recv().await,
             Some(Event::Failed(Failure::ConflictingSession))
         ));
-        commands.send(Command::Reauthorize).await.unwrap();
+        commands
+            .send(disconnected(Command::Reauthorize))
+            .await
+            .unwrap();
         assert!(matches!(
             events.recv().await,
             Some(Event::Failed(Failure::State))
         ));
-        commands.send(Command::Connect).await.unwrap();
+        commands.send(disconnected(Command::Connect)).await.unwrap();
         assert!(matches!(
             events.recv().await,
             Some(Event::Auth(Auth::RestoreRejected))
@@ -146,7 +152,10 @@ async fn worker_requires_a_rejected_restore_and_explicit_confirmation_for_each_a
             events.recv().await,
             Some(Event::Failed(Failure::Revoked))
         ));
-        commands.send(Command::Reauthorize).await.unwrap();
+        commands
+            .send(disconnected(Command::Reauthorize))
+            .await
+            .unwrap();
         assert!(matches!(
             events.recv().await,
             Some(Event::Auth(Auth::Offline))
@@ -160,7 +169,10 @@ async fn worker_requires_a_rejected_restore_and_explicit_confirmation_for_each_a
             events.recv().await,
             Some(Event::Auth(Auth::Offline))
         ));
-        commands.send(Command::Reauthorize).await.unwrap();
+        commands
+            .send(disconnected(Command::Reauthorize))
+            .await
+            .unwrap();
         assert!(matches!(
             events.recv().await,
             Some(Event::Failed(Failure::State))

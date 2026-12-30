@@ -4,7 +4,7 @@
 use super::*;
 use tokio::sync::oneshot;
 
-fn handle(actor: &Account, events: mpsc::Receiver<Event>) -> (Telegram, mpsc::Receiver<Command>) {
+fn handle(actor: &Account, events: mpsc::Receiver<Event>) -> (Telegram, mpsc::Receiver<Dispatch>) {
     let (commands, rx) = mpsc::channel(2);
     let client = Telegram {
         scope: Scope {
@@ -12,6 +12,7 @@ fn handle(actor: &Account, events: mpsc::Receiver<Event>) -> (Telegram, mpsc::Re
             generation: 3,
         },
         commands,
+        observed: 0,
         login: actor.login.clone(),
         cancelling: std::sync::atomic::AtomicUsize::new(0),
         events,
@@ -304,7 +305,9 @@ async fn cancellation_during_verification_cannot_replace_the_session_or_outbox()
         let (actor, events) = account(vault.clone());
         let (client, mut commands) = handle(&actor, events);
         let mut old = authorized_fixture(&actor, scripted(vec![])).await;
-        old.outbox.stage(PeerId(6), "queued".into(), None).unwrap();
+        old.outbox
+            .stage(PeerId(6), "queued".into(), None, None)
+            .unwrap();
         drop(old);
         vault
             .commit(AccountId(3), Record::Owner, &7_i64.to_le_bytes())
@@ -433,3 +436,4 @@ async fn shutdown_or_drop_during_a_ready_login_reply_prevents_publication() {
         assert!(vault.records.lock().unwrap().is_empty());
     }
 }
+mod reconnect;

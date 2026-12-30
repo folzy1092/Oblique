@@ -68,7 +68,8 @@ fn request(bytes: &[u8], folder: i32, exclude_pinned: bool, offset: i32) {
 async fn offline_worker_reports_the_requested_folder_on_failure() {
     let (account, mut events) = account(Arc::new(TestVault::default()));
     let (tx, commands) = mpsc::channel(1);
-    tx.try_send(Command::Dialogs { archived: true }).unwrap();
+    tx.try_send(disconnected(Command::Dialogs { archived: true }))
+        .unwrap();
     drop(tx);
     account.run(commands).await.unwrap();
     assert!(matches!(events.try_recv(), Ok(Event::Auth(Auth::Offline))));

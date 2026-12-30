@@ -1222,9 +1222,27 @@ fn pane(
                         .panel_frame(padding)
                         .corner_radius(p.round)
                         .show(ui, |ui| {
+                            let id = chat_keys::composer_id(m.scope, peer);
+                            // A Pending event can reveal the saved draft in the
+                            // same frame that delivers the next keystroke.
+                            if let Some(index) = m
+                                .timelines
+                                .get_mut(&peer)
+                                .and_then(|t| t.restore_cursor.take())
+                            {
+                                let cursor = egui::text::CCursor::new(
+                                    index.min(m.composer(peer).chars().count()),
+                                );
+                                let mut state =
+                                    TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                                state
+                                    .cursor
+                                    .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+                                state.store(ui.ctx(), id);
+                            }
                             let mut draft = std::borrow::Cow::Borrowed(m.composer(peer));
                             let edit = TextEdit::multiline(&mut draft)
-                                .id(chat_keys::composer_id(m.scope, peer))
+                                .id(id)
                                 .event_filter(chat_keys::EDIT_KEYS)
                                 .desired_rows(1)
                                 .font(egui::FontId::proportional(16.))
@@ -1248,23 +1266,11 @@ fn pane(
                             if was_transient || transient {
                                 state.clear_undoer();
                             }
-                            if let Some(t) = m.timelines.get_mut(&peer) {
-                                if (response.clicked() || response.changed())
-                                    && ui.input(active_window)
-                                {
-                                    t.passive = false;
-                                    t.restore_cursor = None;
-                                }
-                                if let Some(index) = t.restore_cursor.take() {
-                                    let cursor = egui::text::CCursor::new(
-                                        index.min(m.composer(peer).chars().count()),
-                                    );
-                                    state.cursor.set_char_range(Some(
-                                        egui::text::CCursorRange::one(cursor),
-                                    ));
-                                    state.clone().store(ui.ctx(), response.id);
-                                    ui.ctx().request_repaint();
-                                }
+                            if (response.clicked() || response.changed())
+                                && ui.input(active_window)
+                                && let Some(t) = m.timelines.get_mut(&peer)
+                            {
+                                t.passive = false;
                             }
                             if !transient
                                 && m.drafts_ready

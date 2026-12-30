@@ -192,7 +192,7 @@ fn approval_is_single_use_and_bound_to_revision_reply_chat_and_scope() {
     m.confirm_send();
     m.request_send(B);
     assert!(matches!(m.commands.as_slice(),
-        [Command::Send {request:1, peer:B, reply_to:Some(MessageId(2)),text}] if text=="Пин-код: 1111"));
+        [Command::Send {request:1, peer:B, reply_to:Some(MessageId(2)),text, draft:None}] if text=="Пин-код: 1111"));
     m.commands.clear();
     m.ingest(
         m.scope,
@@ -384,6 +384,7 @@ fn import_presets_undo_and_older_preferences_preserve_the_reviewed_choice() {
 fn draw(ctx: &Context, m: &mut Model, events: Vec<Input>, label: &str) -> Option<egui::Pos2> {
     let mut settings = Settings {
         active: m.scope.account.0,
+        paste_guard: m.guard.enabled,
         ..Settings::default()
     };
     let mut wallpaper = Default::default();
@@ -420,6 +421,49 @@ fn click(ctx: &Context, m: &mut Model, label: &str) {
     };
     draw(ctx, m, vec![Input::PointerMoved(pos), button(true)], "");
     draw(ctx, m, vec![button(false)], "");
+}
+
+#[test]
+fn focused_volatile_send_restores_the_safe_cursor_before_the_next_keystroke() {
+    for immediate in [false, true] {
+        let ctx = Context::default();
+        let mut m = model();
+        m.guard.enabled = false;
+        m.drafts.insert(A.0, "first pane".into());
+        m.drafts.insert(B.0, "🌕 тест".into());
+        m.timelines.get_mut(&B).unwrap().restore_cursor = Some(1);
+        draw(&ctx, &mut m, vec![], "");
+        let id = chat_keys::composer_id(m.scope, B);
+        ctx.memory_mut(|mem| mem.request_focus(id));
+        draw(&ctx, &mut m, vec![], "");
+        assert_eq!(m.resume.view.cursor(B), Some(1));
+        m.draft_changed = false;
+        draw(&ctx, &mut m, vec![Input::Paste("pin=0000".into())], "");
+        assert!(m.guard.transient(B));
+        assert_eq!(m.composer(B), "🌕pin=0000 тест");
+        m.commands.clear();
+        let submit = [true, false].map(|pressed| Input::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::CTRL.plus(Modifiers::COMMAND),
+        });
+        draw(&ctx, &mut m, submit.into(), "");
+        assert!(ctx.memory(|mem| mem.has_focus(id)));
+        stage_last_send(&mut m);
+        assert_eq!(m.composer(B), "🌕 тест");
+        if !immediate {
+            draw(&ctx, &mut m, vec![], "");
+            assert_eq!(m.resume.view.cursor(B), Some(1));
+            assert!(!m.draft_changed);
+        }
+        draw(&ctx, &mut m, vec![Input::Text("!".into())], "");
+        assert_eq!(m.composer(B), "🌕! тест");
+        assert_eq!(m.resume.view.cursor(B), Some(2));
+        assert!(m.draft_changed && m.resume.view.valid(&m.drafts));
+        assert_eq!(m.composer(A), "first pane");
+    }
 }
 
 #[test]

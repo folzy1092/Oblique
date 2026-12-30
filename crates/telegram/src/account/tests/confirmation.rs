@@ -44,12 +44,12 @@ async fn post_acceptance_denial_or_rate_limit_discards_the_login_connection() {
                 events.recv().await,
                 Some(Event::Auth(Auth::Offline))
             ));
-            commands.send(Command::Connect).await.unwrap();
+            commands.send(disconnected(Command::Connect)).await.unwrap();
             assert!(matches!(
                 events.recv().await,
                 Some(Event::Auth(Auth::Login))
             ));
-            commands.send(Command::LoginQr).await.unwrap();
+            commands.send(disconnected(Command::LoginQr)).await.unwrap();
             assert!(matches!(
                 events.recv().await,
                 Some(Event::Auth(Auth::Offline))
@@ -57,7 +57,7 @@ async fn post_acceptance_denial_or_rate_limit_discards_the_login_connection() {
             assert!(
                 matches!(events.recv().await, Some(Event::LoginFailed(error)) if error == failure)
             );
-            commands.send(Command::LoginQr).await.unwrap();
+            commands.send(disconnected(Command::LoginQr)).await.unwrap();
             assert!(matches!(
                 events.recv().await,
                 Some(Event::Failed(Failure::Offline))

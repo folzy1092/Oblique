@@ -88,6 +88,19 @@ pub trait Vault: Send + Sync + 'static {
         owner: i64,
         session: &[u8],
     ) -> Result<bool, VaultError>;
+    /// Atomically stage a fresh send and consume its matching local draft.
+    /// Never fall back to publishing the outbox alone on an unsupported vault.
+    fn publish_intent(
+        &self,
+        _account: AccountId,
+        _owner: i64,
+        _peer: PeerId,
+        _request: u64,
+        _outbox: &[u8],
+        _draft: &(oblique_store::DraftMark, oblique_store::PruneDrafts),
+    ) -> Result<(), VaultError> {
+        Err(VaultError::Unavailable)
+    }
     fn load(
         &self,
         account: AccountId,
@@ -158,6 +171,8 @@ pub enum Command {
         peer: PeerId,
         text: String,
         reply_to: Option<MessageId>,
+        /// Supplied by the native composer only. Never persisted in the journal.
+        draft: Option<(oblique_store::DraftMark, oblique_store::PruneDrafts)>,
     },
     /// Edit one own plain-text message. Capture the original at edit start.
     Edit {
@@ -408,9 +423,18 @@ pub enum Failure {
     Server,
 }
 
+/// The UI and actor see Authorized in identical FIFO order. Stamp commands
+/// at submission, before the queue, so even a stalled frame or a reconnect
+/// with an unchanged account and worker scope cannot rebind an old action.
+struct Dispatch {
+    observed: u64,
+    command: Command,
+}
+
 pub struct Telegram {
     scope: Scope,
-    commands: mpsc::Sender<Command>,
+    commands: mpsc::Sender<Dispatch>,
+    observed: u64,
     login: account::LoginControl,
     cancelling: AtomicUsize,
     events: mpsc::Receiver<Event>,
@@ -496,6 +520,7 @@ impl Telegram {
         Ok(Self {
             scope,
             commands,
+            observed: 0,
             login,
             cancelling: AtomicUsize::new(0),
             events,
@@ -525,7 +550,13 @@ impl Telegram {
                     .store(self.events.len() + 1, Ordering::Release);
             });
         }
-        self.login.enqueue(&self.commands, command)
+        self.login.enqueue(
+            &self.commands,
+            Dispatch {
+                observed: self.observed,
+                command,
+            },
+        )
     }
 
     /// Check dispatch and completion against the same account generation.
@@ -559,6 +590,9 @@ impl Telegram {
                     Event::Auth(Auth::Offline) => *remaining = 0,
                     _ => {}
                 }
+            }
+            if matches!(event, Event::Auth(Auth::Authorized)) {
+                self.observed = self.observed.checked_add(1).ok_or(Failure::Stopped)?;
             }
             return Ok(Some(event));
         }

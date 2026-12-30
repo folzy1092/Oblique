@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use zeroize::Zeroize;
 
 mod deleted;
+mod draft_versions;
 mod retention;
 #[cfg(test)]
 mod scaling;
@@ -43,6 +44,13 @@ pub struct Sending {
     text: String,
     reply: Option<MessageId>,
     replaced: bool,
+    persistent: bool,
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
 }
 
 struct Reading {
@@ -228,6 +236,7 @@ pub struct Model {
     pub pages: [DialogPage; 2],
     pub commands: Vec<Command>,
     pub send_requested: HashMap<PeerId, Sending>,
+    draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
     reads: HashMap<PeerId, Reading>,
     next_request: u64,
 }
@@ -267,6 +276,7 @@ impl Model {
             pages: Default::default(),
             commands: vec![],
             send_requested: HashMap::new(),
+            draft_versions: HashMap::new(),
             reads: HashMap::new(),
             next_request: 0,
         }
@@ -464,6 +474,15 @@ impl Model {
         self.next_request += 1;
         let request = self.next_request;
         let reply_to = self.replies.get(&peer).copied();
+        // A volatile edit can cover an unrelated safe draft. Only a
+        // persistent submission can retire a durable draft and its cursor.
+        let persistent = !self.guard.transient(peer);
+        let draft = persistent.then(|| {
+            (
+                self.mark_submission(peer, request),
+                crate::profile::prune_drafts as oblique_store::PruneDrafts,
+            )
+        });
         self.send_requested.insert(
             peer,
             Sending {
@@ -471,6 +490,7 @@ impl Model {
                 text: text.clone(),
                 reply: reply_to,
                 replaced: false,
+                persistent,
             },
         );
         self.commands.push(Command::Send {
@@ -478,6 +498,7 @@ impl Model {
             peer,
             text,
             reply_to,
+            draft,
         });
     }
     pub(crate) fn composer_edited(&mut self, peer: PeerId, was_transient: bool) {
@@ -486,6 +507,10 @@ impl Model {
             // draft is replaced, retyping its text cannot reinstate it.
             let covered = (was_transient || self.guard.transient(peer))
                 && self.drafts.get(&peer.0) == Some(&submitted.text);
+            // A select-all replacement can produce identical bytes and cursor
+            // in one edit. The durable handoff retires the old generation, so
+            // the replacement still needs its own autosave.
+            self.draft_changed |= submitted.persistent && !submitted.replaced && !covered;
             submitted.replaced |= !covered;
         }
     }
@@ -616,13 +641,21 @@ impl Model {
             }
             if !submitted.replaced {
                 let current = self.composer(peer) == text;
-                if current || self.drafts.get(&peer.0) == Some(&text) {
+                if submitted.persistent && (current || self.drafts.get(&peer.0) == Some(&text)) {
                     self.drafts.remove(&peer.0);
                     self.resume.view.set_cursor(peer, None);
                     self.draft_changed = true;
                 }
                 if current {
                     self.guard.forget(peer);
+                    if !submitted.persistent
+                        && let Some(t) = self.timelines.get_mut(&peer)
+                    {
+                        // The editor still holds the transient text's selection.
+                        t.restore_cursor = self.resume.view.cursor(peer).or_else(|| {
+                            self.drafts.get(&peer.0).map(|draft| draft.chars().count())
+                        });
+                    }
                     if self.replies.get(&peer).copied() == submitted.reply {
                         self.replies.remove(&peer);
                     }
@@ -651,6 +684,7 @@ impl Model {
             Event::Auth(auth) => {
                 if auth != Auth::Authorized {
                     self.incoming_call = None;
+                    self.settle_consumed(None);
                     self.suspend_view();
                 }
                 self.auth = auth;
@@ -758,6 +792,7 @@ impl Model {
                     .get(&peer)
                     .is_some_and(|s| s.request == request)
                 {
+                    self.settle_consumed(Some(peer));
                     self.send_requested.remove(&peer);
                     self.network_error(error);
                 } else if self

@@ -67,7 +67,7 @@ async fn seed(store: &Arc<Store>, slot: u64) -> i64 {
         .unwrap();
     connection
         .outbox
-        .stage(PeerId(6), format!("pending-{slot}"), None)
+        .stage(PeerId(6), format!("pending-{slot}"), None, None)
         .unwrap()
 }
 
@@ -252,4 +252,5 @@ async fn invalid_first_session_or_lost_claim_never_reserves_a_slot() {
     assert!(reopened.lease(2).unwrap().verify_owner(Some(1002)).unwrap());
 }
 
+mod drafts;
 mod recovery;

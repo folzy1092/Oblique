@@ -15,6 +15,13 @@ use crate::{Scope, Telegram, VaultError};
 
 type TestRecords = HashMap<(AccountId, Record), Vec<u8>>;
 
+fn disconnected(command: Command) -> Dispatch {
+    Dispatch {
+        observed: 0,
+        command,
+    }
+}
+
 #[derive(Default)]
 struct TestVault {
     records: Mutex<TestRecords>,
@@ -529,6 +536,7 @@ async fn failed_send_restart_and_retry_reuse_the_durable_intent() {
         peer: PeerId(6),
         text: "fixture".into(),
         reply_to: Some(MessageId(1)),
+        draft: None,
     };
     vault.reject.store(true, Ordering::Relaxed);
     assert_eq!(
@@ -581,7 +589,10 @@ async fn flood_wait_survives_restart_and_abort_is_local() {
     let vault = Arc::new(TestVault::default());
     let (account, mut events) = account(vault.clone());
     let mut c = authorized_fixture(&account, scripted(vec![])).await;
-    let id = c.outbox.stage(PeerId(6), "fixture".into(), None).unwrap();
+    let id = c
+        .outbox
+        .stage(PeerId(6), "fixture".into(), None, None)
+        .unwrap();
     c.outbox.defer(3600).unwrap();
     assert!(matches!(
         c.command(Command::Retry(id)).await,
@@ -687,7 +698,8 @@ fn offline_worker_rejects_stale_dispatch_and_cancels_with_backpressure() {
                 request: 1,
                 peer: PeerId(6),
                 text: "🙂".repeat(2049),
-                reply_to: None
+                reply_to: None,
+                draft: None,
             }
         ),
         Err(Failure::Input)

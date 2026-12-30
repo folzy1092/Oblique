@@ -3,7 +3,7 @@
 //! interrupt a pending RPC and arbitrates cancellation against publication.
 use tokio::sync::{mpsc, watch};
 
-use super::{Account, Auth, Command, Connected, Event, Failure};
+use super::{Account, Auth, Connected, Dispatch, Event, Failure};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -26,8 +26,8 @@ impl LoginControl {
 
     pub(crate) fn enqueue(
         &self,
-        commands: &mpsc::Sender<Command>,
-        command: Command,
+        commands: &mpsc::Sender<Dispatch>,
+        command: Dispatch,
     ) -> Result<(), Failure> {
         // Hold the read lock through try_send. Once cancellation wins, the
         // worker can discard the entire old queue without losing a retry.
@@ -105,7 +105,7 @@ impl Account {
     pub(super) async fn cancel_login(
         &self,
         mut connection: Connected<'_>,
-        commands: &mut mpsc::Receiver<Command>,
+        commands: &mut mpsc::Receiver<Dispatch>,
         in_flight: bool,
         response: Option<Failure>,
     ) -> Result<(), Failure> {

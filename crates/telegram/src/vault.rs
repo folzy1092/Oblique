@@ -57,6 +57,20 @@ impl Vault for Lease {
             .publish_session(owner, session)
             .map_err(vault_error)
     }
+    fn publish_intent(
+        &self,
+        account: AccountId,
+        owner: i64,
+        peer: tg::PeerId,
+        request: u64,
+        outbox: &[u8],
+        (mark, prune): &(oblique_store::DraftMark, oblique_store::PruneDrafts),
+    ) -> Result<(), VaultError> {
+        self.record(account, tg::Record::Outbox)?;
+        self.guard
+            .publish_intent(owner, peer.0, request, outbox, mark, *prune)
+            .map_err(vault_error)
+    }
     fn load(
         &self,
         account: AccountId,
@@ -106,6 +120,19 @@ mod tests {
         );
         assert_eq!(
             lease.publish_session(AccountId(1), 1, b"fixture"),
+            Err(VaultError::Locked)
+        );
+        assert_eq!(
+            lease.publish_intent(
+                AccountId(1),
+                5,
+                tg::PeerId(6),
+                41,
+                b"fixture",
+                &(oblique_store::DraftVersion::new(2, 6).at(41), |_, _, _| {
+                    panic!("unexpected cross-slot access")
+                }),
+            ),
             Err(VaultError::Locked)
         );
         assert_eq!(

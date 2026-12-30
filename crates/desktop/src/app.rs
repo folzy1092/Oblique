@@ -260,10 +260,12 @@ impl App {
                 if !self.model.drafts_ready || self.settings.active != self.model.scope.account.0 {
                     return Err(oblique_store::Error::Invalid);
                 }
-                local.drafts(
+                let versions = self.model.draft_marks()?;
+                local.save_drafts(
                     self.settings.active,
                     self.model.resume.drafts(&self.model.drafts),
                     &self.model.resume.view,
+                    versions,
                 )?;
                 self.draft_writes += 1;
             }

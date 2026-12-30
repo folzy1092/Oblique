@@ -16,8 +16,8 @@ use crate::outbox::Outbox;
 use crate::session::{AccountSession, channel_id};
 use crate::wire::{RpcFailure, Wire};
 use crate::{
-    AccountId, Auth, Command, Credentials, Event, Failure, MessageId, Network, PeerId, Record,
-    Vault,
+    AccountId, Auth, Command, Credentials, Dispatch, Event, Failure, MessageId, Network, PeerId,
+    Record, Vault,
 };
 
 mod login;
@@ -54,6 +54,7 @@ struct Connected<'a> {
 
 enum Input {
     Command(Command),
+    Stale(crate::FailureScope),
     Update(Box<UpdatesLike>),
     Deadline,
 }
@@ -138,30 +139,34 @@ impl Account {
         Ok(connection)
     }
 
-    pub(crate) async fn run(self, commands: mpsc::Receiver<Command>) -> Result<(), Failure> {
+    pub(crate) async fn run(self, commands: mpsc::Receiver<Dispatch>) -> Result<(), Failure> {
         self.run_with_transport(commands, Wire::open).await
     }
 
     async fn run_with_transport(
         self,
-        mut commands: mpsc::Receiver<Command>,
+        mut commands: mpsc::Receiver<Dispatch>,
         mut start: impl FnMut(Arc<AccountSession>, i32, Network) -> Wire,
     ) -> Result<(), Failure> {
         let mut live: Option<Connected<'_>> = None;
         let mut rejected = false;
         let mut reconnect = None;
         let mut attempts = 0u32;
+        let mut issued = 0u64;
         self.emit(Event::Auth(Auth::Offline)).await?;
         loop {
             // Let the outer biased shutdown branch preempt queued commands.
             tokio::task::yield_now().await;
+            let was_authorized = live.as_ref().is_some_and(|c| c.auth == Auth::Authorized);
             let input = match live.as_mut() {
                 Some(c) if c.auth != Auth::Authorized => {
-                    self.login.interruptible(c.next(&mut commands)).await
+                    self.login
+                        .interruptible(c.next(&mut commands, issued))
+                        .await
                 }
-                Some(connection) => connection.next(&mut commands).await,
+                Some(connection) => connection.next(&mut commands, issued).await,
                 None => tokio::select! {
-                    command = commands.recv() => command.map(Input::Command).ok_or(Failure::Stopped),
+                    command = commands.recv() => command.map(|d| Input::Command(d.command)).ok_or(Failure::Stopped),
                     _ = wait_until(reconnect) => Ok(Input::Command(Command::Connect)),
                 },
             };
@@ -252,6 +257,11 @@ impl Account {
                 Err(Failure::Stopped) => return Ok(()),
                 Err(err) => Err(err),
             };
+            // Successful restore and successful login both publish exactly
+            // one Authorized before processing the next queued command.
+            if !was_authorized && live.as_ref().is_some_and(|c| c.auth == Auth::Authorized) {
+                issued = issued.checked_add(1).ok_or(Failure::Stopped)?;
+            }
             if self.login.cancelled()
                 && let Some(connection) = live.take()
             {
@@ -347,7 +357,11 @@ impl<'a> Connected<'a> {
         }
     }
 
-    async fn next(&mut self, commands: &mut mpsc::Receiver<Command>) -> Result<Input, Failure> {
+    async fn next(
+        &mut self,
+        commands: &mut mpsc::Receiver<Dispatch>,
+        issued: u64,
+    ) -> Result<Input, Failure> {
         let deadline = if self.auth == Auth::Authorized {
             let due = self.boxes.check_deadlines().max(self.next_difference);
             Some(if self.dirty {
@@ -359,7 +373,16 @@ impl<'a> Connected<'a> {
             self.refresh
         };
         tokio::select! {
-            command = commands.recv() => command.map(Input::Command).ok_or(Failure::Stopped),
+            command = commands.recv() => command.map(|d| {
+                // Disconnect is always allowed, including while restore is
+                // finishing. A stale Logout must never revoke a newer login.
+                if self.auth == Auth::Authorized && d.observed != issued
+                    && !matches!(d.command, Command::Disconnect) {
+                    Input::Stale(d.command.failure_scope())
+                } else {
+                    Input::Command(d.command)
+                }
+            }).ok_or(Failure::Stopped),
             received = self.wire.next() => received.map(|x| Input::Update(Box::new(x))),
             _ = wait_until(deadline) => Ok(Input::Deadline),
         }
@@ -442,6 +465,16 @@ impl<'a> Connected<'a> {
     async fn process(&mut self, input: Input) -> Result<(), Failure> {
         match input {
             Input::Command(cmd) => self.command(cmd).await,
+            Input::Stale(scope) => {
+                // Only scoped receipts identify a particular old request.
+                // A generic error could dismiss an unrelated new dialog.
+                match scope {
+                    crate::FailureScope::Send(..) | crate::FailureScope::Read(..) => {
+                        self.account.emit(scope.failed(Failure::Stale)).await
+                    }
+                    _ => Ok(()),
+                }
+            }
             Input::Update(update) if self.auth == Auth::Authorized => {
                 chats::check_socket_update(&update)?;
                 if let Ok(batch) = self.boxes.process_updates(*update) {
@@ -544,9 +577,15 @@ impl<'a> Connected<'a> {
                 peer,
                 ref mut text,
                 reply_to,
+                ref mut draft,
             } => {
                 chats::resolve(&self.wire, peer).await?;
-                let id = self.outbox.stage(peer, std::mem::take(text), reply_to)?;
+                let id = self.outbox.stage(
+                    peer,
+                    std::mem::take(text),
+                    reply_to,
+                    draft.take().map(|draft| (request, draft)),
+                )?;
                 let pending = self
                     .outbox
                     .lookup(id)
