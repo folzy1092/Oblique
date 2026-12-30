@@ -55,9 +55,13 @@ pub(crate) fn validate(path: &Path, extensions: &[&str]) -> Result<(), Failure> 
             _ => return Err(Failure::Path),
         };
         if name.contains([':', '/', '\\'])
-            || name.ends_with([' ', '.'])
-            || name.chars().any(hidden_char)
-            || name.eq_ignore_ascii_case("tdata")
+            || (cfg!(windows) && name.ends_with([' ', '.']))
+            || name
+                .chars()
+                .any(|c| hidden_char(c) && !(cfg!(unix) && matches!(c, '\u{200c}' | '\u{200d}')))
+            || label(name)
+                .trim_end_matches([' ', '.'])
+                .eq_ignore_ascii_case("tdata")
         {
             return Err(Failure::Path);
         }
@@ -158,12 +162,88 @@ pub(crate) fn open(path: &Path) -> Result<(File, u64), Failure> {
     Ok((file.into_std(), after.len()))
 }
 
+// Retain a bounded FLAC metadata prefix, skipping optional oversized pictures by
+// their declared physical length. The reader sees a contiguous logical stream:
+// STREAMINFO and retained blocks, then the original, untouched audio frames.
+// FLAC seek-table offsets are relative to the first audio frame, so remain valid.
+fn flac_prefix(
+    file: &mut File,
+    size: u64,
+    ticket: u64,
+    active: &AtomicU64,
+) -> Result<Option<(Vec<u8>, u64)>, Failure> {
+    if size < 4 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    if &magic != b"fLaC" {
+        return Ok(None);
+    }
+    // Reserve room for the format reader's buffered first audio frame.
+    const RETAINED_LIMIT: usize = HEADER_BYTES as usize - 64 * 1024;
+    const PICTURE_LIMIT: usize = 1024 * 1024 + 64 * 1024;
+    const BLOCK_LIMIT: usize = 256;
+    let mut prefix = magic.to_vec();
+    let mut physical = 4u64;
+    let mut last_retained = 0;
+    for i in 0..BLOCK_LIMIT {
+        if ticket != active.load(Ordering::Acquire) {
+            return Err(Failure::Cancelled);
+        }
+        if physical + 4 > size {
+            return Err(Failure::Format);
+        }
+        file.seek(SeekFrom::Start(physical))?;
+        let mut header = [0; 4];
+        file.read_exact(&mut header)?;
+        let last_block = header[0] & 0x80 != 0;
+        let kind = header[0] & 0x7f;
+        let len = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+        let end = physical + 4 + len as u64;
+        if end > size
+            || (i == 0 && (kind != 0 || len != 34))
+            || (i != 0 && kind == 0)
+            || kind == 127
+        {
+            return Err(Failure::Format);
+        }
+        let retained = prefix.len() + 4 + len;
+        if kind == 6 && (len > PICTURE_LIMIT || retained > RETAINED_LIMIT) {
+            // No read or allocation for this optional picture, even when it is the final block.
+        } else {
+            if retained > RETAINED_LIMIT {
+                return Err(Failure::TooLarge);
+            }
+            last_retained = prefix.len();
+            header[0] &= 0x7f;
+            prefix.extend(header);
+            let start = prefix.len();
+            prefix.resize(retained, 0);
+            file.read_exact(&mut prefix[start..])?;
+        }
+        physical = end;
+        // Header's last flag was stripped only on the retained copy above.
+        // The original flag is observed independently before modifying that copy.
+        if last_block {
+            prefix[last_retained] |= 0x80;
+            if physical >= size {
+                return Err(Failure::Format);
+            }
+            return Ok(Some((prefix, physical)));
+        }
+    }
+    Err(Failure::TooLarge)
+}
+
 /// Read budget applies even to codecs that do not enforce metadata options.
-/// The exposed address range excludes any leading ID3 tag. No read or seek
-/// may pass the original end, including when a file grows during playback.
+/// The exposed range excludes leading ID3 and omitted FLAC artwork. No read
+/// or seek may pass the original end, including when a file grows during playback.
 pub(crate) struct Source {
     file: File,
     base: u64,
+    prefix: Vec<u8>,
     length: u64,
     position: u64,
     read_bytes: u64,
@@ -180,11 +260,18 @@ impl Source {
         ticket: u64,
         active: Arc<AtomicU64>,
     ) -> Result<Self, Failure> {
+        let (prefix, base) = if base == 0 {
+            flac_prefix(&mut file, size, ticket, &active)?.unwrap_or_default()
+        } else {
+            (Vec::new(), base)
+        };
         file.seek(SeekFrom::Start(base))?;
+        let length = size.checked_sub(base).ok_or(Failure::Format)? + prefix.len() as u64;
         Ok(Self {
             file,
             base,
-            length: size.checked_sub(base).ok_or(Failure::Format)?,
+            prefix,
+            length,
             position: 0,
             read_bytes: 0,
             streaming: Default::default(),
@@ -218,7 +305,14 @@ impl Read for Source {
         if count == 0 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let read = self.file.read(&mut buf[..count])?;
+        let read = if self.position < self.prefix.len() as u64 {
+            let start = self.position as usize;
+            let n = count.min(self.prefix.len() - start);
+            buf[..n].copy_from_slice(&self.prefix[start..start + n]);
+            n
+        } else {
+            self.file.read(&mut buf[..count])?
+        };
         if read == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -238,7 +332,8 @@ impl Seek for Source {
         }
         .filter(|&p| p <= self.length)
         .ok_or(io::ErrorKind::InvalidInput)?;
-        self.file.seek(SeekFrom::Start(self.base + pos))?;
+        let physical = self.base + pos.saturating_sub(self.prefix.len() as u64);
+        self.file.seek(SeekFrom::Start(physical))?;
         self.position = pos;
         Ok(pos)
     }
@@ -252,3 +347,7 @@ impl MediaSource for Source {
         Some(self.length)
     }
 }
+
+#[cfg(test)]
+#[path = "input_review.rs"]
+mod input_review;

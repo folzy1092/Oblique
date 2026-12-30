@@ -105,6 +105,8 @@ fn page(peer: PeerId) -> tg::Event {
         archived: false,
         more: peer == PANES[0],
         dialogs: vec![tg::Dialog {
+            unread_mark: None,
+            mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
             group: None,
             peer,
             title: format!("Synthetic chat {}", peer.0),
@@ -137,7 +139,7 @@ fn restore(lab: &mut Lab, edited: bool, interrupt: bool) {
         assert_eq!(m.composer(peer), expected);
         m.ingest(m.scope, page(peer));
         assert!(
-            matches!(m.commands.as_slice(), [Command::History { peer:p, before:None }] if *p == peer)
+            matches!(m.commands.as_slice(), [Command::History { peer:p, before:None, .. }] if *p == peer)
         );
         m.commands.clear();
         fixture::populate(m, peer, 32);

@@ -167,9 +167,11 @@ fn a_rejection_in_the_other_pane_cannot_make_the_next_message_inherit_a_reply() 
             error: Failure::Busy,
         },
     );
-    assert_eq!(m.composer(A), text);
+    assert!(m.composer(A).is_empty());
+    assert_eq!(m.stored_composer(A), text);
     assert_eq!(m.composer(B), "Да 🌕");
-    assert_eq!(m.replies.get(&A), Some(&MessageId(3)));
+    assert!(!m.replies.contains_key(&A));
+    assert_eq!(m.send_requested[&A].reply, Some(MessageId(3)));
     m.ingest(
         m.scope,
         Event::Pending {

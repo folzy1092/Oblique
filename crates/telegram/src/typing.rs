@@ -101,12 +101,14 @@ impl Ingress {
                 e::User::User(u)
                     if unique
                         && !u.bot
-                        && !u.min
                         && !u.restricted
                         && u.restriction_reason.is_none()
-                        && u.access_hash.is_some() =>
+                        && (u.min || u.access_hash.is_some()) =>
                 {
-                    if live_date.is_some_and(|date| date > previous) {
+                    // A partial participant in another chat cannot contradict
+                    // a known identity or lift a previous exclusion. Session
+                    // lookup still requires a full user with a usable hash.
+                    if !u.min && live_date.is_some_and(|date| date > previous) {
                         self.denied.remove(&id);
                     }
                 }

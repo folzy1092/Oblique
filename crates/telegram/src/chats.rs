@@ -131,9 +131,35 @@ pub(crate) fn direct_message(update: &e::Update) -> Option<(i64, &t::Message, i3
     Some((user.user_id, m, pts))
 }
 
+// Grammers clears access hashes for min records but exports bot=false as
+// known. Merging that with a cached bot hash could enable private hints.
+// Negative flags on an incomplete participant are not new evidence.
+fn cached_user(raw: &e::User) -> PeerInfo {
+    let mut info = PeerInfo::from(raw);
+    if let e::User::User(user) = raw
+        && user.min
+        && let PeerInfo::User { bot, is_self, .. } = &mut info
+    {
+        *bot = user.bot.then_some(true);
+        *is_self = user.is_self.then_some(true);
+    }
+    info
+}
+
 pub(crate) async fn resolve(wire: &Wire, peer: PeerId) -> Result<PeerRef, Failure> {
     let id = Id::from_bot_api_dialog_id(peer.0).ok_or(Failure::UnknownPeer)?;
     wire.session.peer_ref(id).await?.ok_or(Failure::UnknownPeer)
+}
+
+fn peer_infos(users: &[e::User], chats: &[e::Chat]) -> Result<Vec<PeerInfo>, Failure> {
+    if users.len().saturating_add(chats.len()) > 10_000 {
+        return Err(Failure::Protocol);
+    }
+    Ok(users
+        .iter()
+        .map(cached_user)
+        .chain(chats.iter().map(PeerInfo::from))
+        .collect())
 }
 
 pub(crate) async fn cache(
@@ -141,14 +167,7 @@ pub(crate) async fn cache(
     users: &[e::User],
     chats: &[e::Chat],
 ) -> Result<(), Failure> {
-    if users.len().saturating_add(chats.len()) > 10_000 {
-        return Err(Failure::Protocol);
-    }
-    let peers = users
-        .iter()
-        .map(PeerInfo::from)
-        .chain(chats.iter().map(PeerInfo::from));
-    wire.session.cache_peers(peers.collect()).await?;
+    wire.session.cache_peers(peer_infos(users, chats)?).await?;
     Ok(())
 }
 
@@ -295,7 +314,8 @@ pub(crate) async fn dialogs(
     if dialogs.len() > 1000 || messages.len() > 1000 {
         return Err(Failure::Protocol);
     }
-    cache(wire, &users, &chats).await?;
+    let peers = peer_infos(&users, &chats)?;
+    wire.session.validate_peers(&peers)?;
     let mut titles = names(users, chats);
     let mut latest = HashMap::new();
     for message in messages {
@@ -313,7 +333,7 @@ pub(crate) async fn dialogs(
         };
         latest.insert(key, (date, preview));
     }
-    let mut result = Vec::with_capacity(dialogs.len());
+    let mut result: Vec<Dialog> = Vec::with_capacity(dialogs.len());
     let mut anchors = Vec::new();
     for dialog in dialogs {
         let e::Dialog::Dialog(dialog) = dialog else {
@@ -334,7 +354,18 @@ pub(crate) async fn dialogs(
         if !last && !dialog.pinned && dialog.top_message > 0 && date > 0 {
             anchors.push((peer, dialog.top_message, date));
         }
+        let mute = crate::mute::project(&dialog.notify_settings);
         let Some(Identity { title, group }) = titles.remove(&peer) else {
+            // Keep the first row and pagination anchors. Conflicting copies
+            // invalidate only the corresponding hint in this folder's page.
+            if let Some(row) = result.iter_mut().find(|row| row.peer == peer) {
+                if row.mute != mute {
+                    row.mute = crate::dialog_mute::DialogMute::Unknown;
+                }
+                if row.unread_mark != Some(dialog.unread_mark) {
+                    row.unread_mark = None;
+                }
+            }
             continue;
         };
         if let (e::Peer::Channel(c), Some(pts)) = (&dialog.peer, dialog.pts)
@@ -350,14 +381,21 @@ pub(crate) async fn dialogs(
             } else {
                 preview
             },
+            unread_mark: (!matches!(group.as_deref(), Some(GroupInfo::Unavailable)))
+                .then_some(dialog.unread_mark),
             group,
             top_message: MessageId(dialog.top_message),
             read_inbox_max_id: MessageId(dialog.read_inbox_max_id),
             unread: u32::try_from(dialog.unread_count).map_err(|_| Failure::Protocol)?,
             pinned: dialog.pinned,
+            mute,
             archived,
         });
     }
+    // Only successfully projected rows reserve space, not every participant
+    // or an unrelated dialog in a folder-scoped response.
+    wire.session
+        .cache_dialogs(peers, result.iter().map(|d| d.peer))?;
     let mut next = if !last && cursor == Cursor::Start {
         Cursor::Unpinned
     } else {
@@ -405,6 +443,7 @@ pub(crate) async fn history(
 ) -> Result<HistoryPage, Failure> {
     let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
     let input = resolve(wire, peer).await?;
+    wire.session.protect_open(peer)?;
     let offset_id = match &page {
         PageRequest::History(before) | PageRequest::Matches { before, .. } => {
             before.map_or(0, |id| id.0)
@@ -446,12 +485,14 @@ pub(crate) async fn history(
         })
         .await?
     };
-    let partial = matches!(&response,e::messages::Messages::Slice(m) if m.count>m.messages.len() as i32)
-        || matches!(&response,e::messages::Messages::ChannelMessages(m) if m.count>m.messages.len() as i32);
-    let (messages, users, chats) = match response {
-        e::messages::Messages::Messages(m) => (m.messages, m.users, m.chats),
-        e::messages::Messages::Slice(m) => (m.messages, m.users, m.chats),
-        e::messages::Messages::ChannelMessages(m) => (m.messages, m.users, m.chats),
+    let (messages, users, chats, total) = match response {
+        e::messages::Messages::Messages(m) => (m.messages, m.users, m.chats, None),
+        e::messages::Messages::Slice(m) => {
+            (m.messages, m.users, m.chats, Some((m.count, m.inexact)))
+        }
+        e::messages::Messages::ChannelMessages(m) => {
+            (m.messages, m.users, m.chats, Some((m.count, m.inexact)))
+        }
         e::messages::Messages::NotModified(_) => return Err(Failure::Protocol),
     };
     if messages.len()
@@ -488,8 +529,14 @@ pub(crate) async fn history(
     } else {
         None
     };
-    // Advance over a full page even if projection omits every result.
-    let full = searching && (partial || messages.len() >= PAGE as usize);
+    // History and search both advance by raw IDs, including omitted media,
+    // service messages and protected rows. A context window never paginates.
+    let len = messages.len() as i32;
+    let more = if regular {
+        total.map_or(len >= PAGE, |(count, inexact)| inexact || count > len)
+    } else {
+        searching && (len >= PAGE || total.is_some_and(|(count, _)| count > len))
+    };
     let mut next: Option<MessageId> = None;
     let mut result = Vec::with_capacity(messages.len());
     let mut revoked = Vec::new();
@@ -500,7 +547,7 @@ pub(crate) async fn history(
         {
             return Err(Failure::Protocol);
         }
-        if full && id > 0 && (offset_id == 0 || id < offset_id) && next.is_none_or(|n| id < n.0) {
+        if more && id > 0 && (offset_id == 0 || id < offset_id) && next.is_none_or(|n| id < n.0) {
             next = Some(MessageId(id));
         }
         if let e::Message::Message(m) = &raw
@@ -524,8 +571,11 @@ pub(crate) async fn history(
         revoked.dedup();
         result.retain(|m| revoked.binary_search(&m.id.0).is_err());
     }
-    if searching && offset_id != 0 {
+    if !window && offset_id != 0 {
         result.retain(|row| row.id.0 < offset_id);
+    }
+    if regular && next == Some(MessageId(1)) {
+        next = None;
     }
     Ok(HistoryPage {
         next,

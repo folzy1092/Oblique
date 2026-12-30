@@ -2,6 +2,7 @@ mod bubbles;
 mod calls;
 mod details;
 pub(crate) use details::forget_filter;
+mod dialog_mute;
 mod double_click;
 pub(crate) mod emoji;
 mod filters;
@@ -16,6 +17,7 @@ mod reaction_counts;
 pub(crate) mod schedule;
 pub(crate) mod shot;
 pub(crate) mod typing;
+mod unread_mark;
 
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
@@ -471,6 +473,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let visible = ui.available_height().max(height);
     let mut picked = None;
     let n = m.filtered.len();
+    let mut mutes = dialog_mute::Badges::new();
     let rows = n + usize::from(m.page() != DialogPage::End);
     let salt = ("dialogs", m.scope, m.archived, m.dialog_filter());
     let mut dialogs_scroll_area = ScrollArea::vertical();
@@ -597,31 +600,6 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         avatar(ui, center, radius, d.peer, &d.title, p);
                         center.x + radius + 11.
                     };
-                    let mut right = r.right() - 10.;
-                    if d.unread > 0 {
-                        let label = if d.unread >= 1000 && !s.theme.disable_number_rounding {
-                            "999+".into()
-                        } else {
-                            d.unread.to_string()
-                        };
-                        let galley = ui.painter().layout_no_wrap(
-                            label,
-                            FontId::proportional(12.),
-                            p.on_primary,
-                        );
-                        let width = (14. + galley.size().x).max(22.);
-                        let badge = Rect::from_center_size(
-                            pos2(right - width * 0.5, center.y + 10.),
-                            vec2(width, 22.),
-                        );
-                        ui.painter().rect_filled(badge, 11, p.primary);
-                        ui.painter().galley(
-                            badge.center() - galley.size() * 0.5,
-                            galley,
-                            p.on_primary,
-                        );
-                        right -= width + 6.;
-                    }
                     if d.pinned {
                         ui.painter().circle_filled(
                             pos2(r.right() - 19., center.y - 11.),
@@ -629,10 +607,25 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                             p.primary,
                         );
                     }
-                    let painter = ui.painter_at(Rect::from_min_max(
+                    let mut painter = ui.painter_at(Rect::from_min_max(
                         pos2(x, r.top()),
-                        pos2(right, r.bottom()),
+                        pos2(r.right() - 10., r.bottom()),
                     ));
+                    let mut preview_clip = painter.clip_rect();
+                    if ui.is_rect_visible(r)
+                        && let Some(until) = mutes
+                            .now()
+                            .and_then(|now| m.dialog_muted_until(d.peer, now))
+                    {
+                        mutes.paint(ui, &response, d.pinned, p.muted, until, &mut painter);
+                    }
+                    if let Some(label) =
+                        crate::model::unread_label(d, s.theme.disable_number_rounding)
+                    {
+                        let right = unread_mark::paint(ui, &response, &p, label);
+                        preview_clip.max.x = preview_clip.max.x.min(right);
+                        painter.shrink_clip_rect(preview_clip);
+                    }
                     painter.text(
                         pos2(x, center.y - 10.),
                         Align2::LEFT_CENTER,
@@ -640,6 +633,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         FontId::proportional(16.),
                         p.chat_name,
                     );
+                    painter.set_clip_rect(preview_clip);
                     let draft = m.drafts.get(&d.peer.0).filter(|d| !d.is_empty());
                     let preview = if m.guard.transient(d.peer) {
                         Cow::Borrowed("Черновик только в памяти")
@@ -656,6 +650,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                 }
             },
         );
+    mutes.schedule(ui.ctx());
     // Capture the next frame's position, including input processed after painting.
     m.capture_dialog_anchor(scroll.state.clamped_offset().y, stride);
     if let Some((peer, pointer)) = picked {
@@ -814,19 +809,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let direct = can_copy && peer.0 > 0 && dialog.is_some_and(|d| d.group.is_none());
     let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
+    if m.timelines.get(&peer).is_some_and(|t| !t.loading && !t.end)
+        && ui.small_button("Предыдущие сообщения").clicked()
+    {
+        m.request_history(peer);
+    }
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
     if t.loading {
         ui.spinner();
-    }
-    if !t.loading && !t.end && ui.small_button("Предыдущие сообщения").clicked()
-    {
-        t.loading = true;
-        m.commands.push(Command::History {
-            peer,
-            before: t.before,
-        });
     }
     let highlight = egui::Id::unique(("found-row", m.scope, peer));
     let mut jump = None;
@@ -874,7 +866,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             id
         });
     if t.rows.is_empty() && !t.loading {
-        ui.label(RichText::new("Нет доступных текстовых сообщений").color(p.muted));
+        let empty = if t.end {
+            "Нет доступных текстовых сообщений"
+        } else {
+            "В загруженной части истории нет текста"
+        };
+        ui.label(RichText::new(empty).color(p.muted));
     }
     let mut last = None;
     let mut reply = None;
@@ -1464,7 +1461,8 @@ fn pane(
                                 m.update_composer(ui.ctx(), peer, draft.into_owned());
                             }
                             let transient = m.guard.transient(peer);
-                            if was_transient || transient {
+                            let awaiting = m.awaiting_submission(peer);
+                            if was_transient || transient || awaiting {
                                 state.clear_undoer();
                             }
                             if (response.clicked() || response.changed())
@@ -1474,6 +1472,7 @@ fn pane(
                                 t.passive = false;
                             }
                             if !transient
+                                && !awaiting
                                 && m.drafts_ready
                                 && (response.has_focus() || response.changed())
                             {

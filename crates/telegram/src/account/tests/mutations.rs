@@ -112,6 +112,7 @@ async fn one_edit_and_one_private_delete_use_the_selected_revision_only_once() {
     ]);
     let mut c = authorized_fixture(&a, rpc).await;
     c.command(Command::History {
+        request: 1,
         peer: PEER,
         before: None,
     })

@@ -152,13 +152,7 @@ mod tests {
         let mut m = model();
         let mut row = m.timelines[&PEER].rows[2].clone();
         m.ingest(m.scope, update(PEER, ID));
-        m.ingest(
-            m.scope,
-            Event::History {
-                peer: PEER,
-                messages: vec![row.clone()],
-            },
-        );
+        crate::model::fixture::history(&mut m, PEER, None, vec![row.clone()]);
         assert!(m.timelines[&PEER].reactions.is_empty());
         m.ingest(m.scope, update(PEER, ID));
         row.edited = true;

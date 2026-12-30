@@ -220,7 +220,8 @@ fn seven_accounts_paged_history() {
                 incoming.append(&mut reference);
             }
             reference = incoming;
-            m.ingest(m.scope, Event::History { peer, messages });
+            let next = (page > 0).then_some(messages[0].id);
+            fixture::history(&mut m, peer, next, messages);
             let rows = &m.timelines[&peer].rows;
             if previous != 0 && rows.capacity() != capacity {
                 growths += 1;

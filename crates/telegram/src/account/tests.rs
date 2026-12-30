@@ -432,6 +432,7 @@ async fn qr_authorization_to_dialog_history_and_restart() {
     assert_eq!(list[0].top_message, MessageId(43));
     assert_eq!(list[0].read_inbox_max_id, MessageId(42));
     c.command(Command::History {
+        request: 1,
         peer: list[0].peer,
         before: None,
     })
@@ -990,13 +991,20 @@ async fn slot_cannot_show_drafts_to_a_different_owner_after_logout() {
 
 mod calls;
 mod cancel;
+mod channel_recovery;
 mod confirmation;
 mod documents;
 mod encrypted;
 mod forward;
+mod history_cursor;
 mod mutations;
+mod mute;
 mod paging;
+mod peer_cache;
 mod preflight;
+mod qr_time;
 mod reaction_counts;
 mod shot;
+mod sync_recovery;
 mod typing;
+mod unread_mark;

@@ -174,21 +174,71 @@ pub(crate) fn refresh_requested(update: &UpdatesLike) -> bool {
     }
 }
 
-fn qr_image(token: tl::types::auth::LoginToken) -> Result<QrImage, Failure> {
+// A QR is only a display hint. The server still decides whether the sign-in
+// is valid. Consult its clock only if the locally computed lifetime is invalid.
+async fn login_image(
+    wire: &Wire,
+    login: &LoginControl,
+    token: tl::types::auth::LoginToken,
+) -> Result<QrImage, Failure> {
     let bytes = Zeroizing::new(token.token);
     if bytes.is_empty() || bytes.len() > 1024 {
         return Err(Failure::Protocol);
     }
-    let expiry = u64::try_from(token.expires).map_err(|_| Failure::Expired)?;
-    let expires = UNIX_EPOCH + Duration::from_secs(expiry);
-    let remaining = expires
-        .duration_since(SystemTime::now())
-        .map_err(|_| Failure::Expired)?;
+    if token.expires <= 0 {
+        return Err(Failure::Expired);
+    }
+    let expires = UNIX_EPOCH + Duration::from_secs(token.expires as u64);
+    let observed = std::time::Instant::now();
+    let local = SystemTime::now();
+    if let Ok(remaining) = expires.duration_since(local)
+        && !remaining.is_zero()
+        && remaining <= Duration::from_secs(120)
+    {
+        return qr_image(&bytes, expires, observed + remaining);
+    }
+
+    login.check()?;
+    let started = std::time::Instant::now();
+    let tl::enums::Config::Config(mut config) =
+        wire.invoke(&tl::functions::help::GetConfig {}).await?;
+    config.autologin_token.zeroize();
+    login.check()?;
+    if config.date <= 0 || config.expires <= config.date {
+        return Err(Failure::Protocol);
+    }
+    // Count the whole round trip and the server timestamp's second of
+    // uncertainty against the displayed lifetime. Never synthesize a TTL.
+    let ttl = i64::from(token.expires) - i64::from(config.date);
+    if ttl <= 1 {
+        return Err(Failure::Expired);
+    }
+    if ttl > 120 {
+        return Err(Failure::Protocol);
+    }
+    let deadline = started + Duration::from_secs((ttl - 1) as u64);
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .ok_or(Failure::Expired)?;
+    qr_image(&bytes, SystemTime::now() + remaining, deadline)
+}
+
+fn qr_image(
+    bytes: &[u8],
+    expires: SystemTime,
+    deadline: std::time::Instant,
+) -> Result<QrImage, Failure> {
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .ok_or(Failure::Expired)?;
+    if remaining.is_zero() || expires <= SystemTime::now() {
+        return Err(Failure::Expired);
+    }
     if remaining > Duration::from_secs(120) {
         return Err(Failure::Protocol);
     }
     let mut uri = Zeroizing::new(String::from("tg://login?token="));
-    URL_SAFE_NO_PAD.encode_string(&*bytes, &mut uri);
+    URL_SAFE_NO_PAD.encode_string(bytes, &mut uri);
     let qr = QrCode::new(uri.as_bytes()).map_err(|_| Failure::Protocol)?;
     // Four light modules around the symbol are part of the rendering contract.
     let side = qr.width() + 8;
@@ -202,6 +252,7 @@ fn qr_image(token: tl::types::auth::LoginToken) -> Result<QrImage, Failure> {
         side,
         pixels,
         expires,
+        deadline,
     })
 }
 
@@ -239,7 +290,7 @@ pub(crate) async fn qr(
         result => result,
     };
     match result {
-        Ok(LoginToken::Token(token)) => Ok(Step::Qr(qr_image(token)?)),
+        Ok(LoginToken::Token(token)) => Ok(Step::Qr(login_image(wire, login, token).await?)),
         Ok(LoginToken::Success(success)) => accepted(success.authorization),
         Ok(LoginToken::MigrateTo(_)) => Err(Failure::Protocol),
         Err(RpcFailure::Password) => Ok(Step::Password),
@@ -309,13 +360,26 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs() as i32;
-        let token = |expires| tl::types::auth::LoginToken {
-            expires,
-            token: vec![1; 32],
+        let image_at = |expires: i32| {
+            qr_image(
+                &[1; 32],
+                UNIX_EPOCH + Duration::from_secs(expires as u64),
+                std::time::Instant::now() + Duration::from_secs((expires - now).max(0) as u64),
+            )
         };
-        assert!(matches!(qr_image(token(now - 5)), Err(Failure::Expired)));
-        assert!(matches!(qr_image(token(now + 300)), Err(Failure::Protocol)));
-        let image = qr_image(token(now + 20)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let moved_clock = SystemTime::now() + Duration::from_secs(50);
+        assert_eq!(
+            qr_image(&[1; 32], moved_clock, deadline).unwrap().deadline,
+            deadline
+        );
+        assert!(matches!(
+            qr_image(&[1; 32], moved_clock, std::time::Instant::now()),
+            Err(Failure::Expired)
+        ));
+        assert!(matches!(image_at(now - 5), Err(Failure::Expired)));
+        assert!(matches!(image_at(now + 300), Err(Failure::Protocol)));
+        let image = image_at(now + 20).unwrap();
         let side = image.size();
         assert!(image.dark(4, 4));
         assert!(!image.dark(usize::MAX, 0));
