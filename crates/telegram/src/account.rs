@@ -513,11 +513,10 @@ impl<'a> Connected<'a> {
                 self.transition(Auth::Code).await
             }
             Step::Qr(image) => {
-                let ttl = image
-                    .expires
-                    .duration_since(SystemTime::now())
-                    .map_err(|_| Failure::Expired)?;
-                self.refresh = Some(Instant::now() + ttl.max(Duration::from_secs(1)));
+                if image.expired() {
+                    return Err(Failure::Expired);
+                }
+                self.refresh = Some(image.deadline.max(Instant::now() + Duration::from_secs(1)));
                 self.transition(Auth::Qr).await?;
                 self.account.emit(Event::Qr(image)).await
             }

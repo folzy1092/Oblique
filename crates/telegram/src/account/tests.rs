@@ -1002,6 +1002,7 @@ mod mute;
 mod paging;
 mod peer_cache;
 mod preflight;
+mod qr_time;
 mod reaction_counts;
 mod shot;
 mod sync_recovery;
