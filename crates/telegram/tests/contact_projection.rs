@@ -58,12 +58,28 @@ fn pages_assemble_atomically_and_duplicate_replays_do_not_modify_the_list() {
     let a = scope(1, 1);
     let mut model = ContactProjection::default();
     let first = start(&mut model, a);
+    assert_eq!(first.scope(), a);
+    assert!(first.request() > 0);
+    assert_eq!(first.ordinal(), 1);
     let PageResult::More(second) = model.apply(first, &[input(1, "Zulu", true)], true) else {
         panic!("page must advance");
     };
+    assert_eq!(second.scope(), a);
+    assert_eq!(second.request(), first.request());
+    assert_eq!(second.ordinal(), 2);
     assert!(model.rows(a).is_empty());
-    assert_eq!(model.apply(first, &[input(9, "Stale", true)], false), PageResult::Stale);
-    assert_eq!(model.apply(second, &[input(1, "Duplicate", true), input(2, "Able", true)], false), PageResult::Complete);
+    assert_eq!(
+        model.apply(first, &[input(9, "Stale", true)], false),
+        PageResult::Stale
+    );
+    assert_eq!(
+        model.apply(
+            second,
+            &[input(1, "Duplicate", true), input(2, "Able", true)],
+            false
+        ),
+        PageResult::Complete
+    );
     assert_eq!(ids(&model, a), [2, 1]);
     assert_eq!(model.rows(a)[1].name(), Some("Zulu"));
     assert_eq!(model.apply(second, &[], false), PageResult::Stale);
@@ -91,17 +107,29 @@ fn scope_switch_and_aba_reject_old_pages_and_clear_previous_rows() {
     let a_again = scope(1, 3);
     let mut model = ContactProjection::default();
     let old = start(&mut model, a);
-    assert_eq!(model.apply(old, &[input(7, "Account A", true)], false), PageResult::Complete);
+    assert_eq!(
+        model.apply(old, &[input(7, "Account A", true)], false),
+        PageResult::Complete
+    );
     let b_page = start(&mut model, b);
     assert!(model.rows(a).is_empty());
     assert_eq!(model.status(a), Status::Inactive);
     assert!(!model.activate(a));
-    assert_eq!(model.apply(old, &[input(7, "Stale A", true)], false), PageResult::Stale);
-    assert_eq!(model.apply(b_page, &[input(7, "Account B", true)], false), PageResult::Complete);
+    assert_eq!(
+        model.apply(old, &[input(7, "Stale A", true)], false),
+        PageResult::Stale
+    );
+    assert_eq!(
+        model.apply(b_page, &[input(7, "Account B", true)], false),
+        PageResult::Complete
+    );
     let new = start(&mut model, a_again);
     assert!(model.rows(b).is_empty());
     assert_eq!(model.apply(b_page, &[], false), PageResult::Stale);
-    assert_eq!(model.apply(new, &[input(7, "Account A new", true)], false), PageResult::Complete);
+    assert_eq!(
+        model.apply(new, &[input(7, "Account A new", true)], false),
+        PageResult::Complete
+    );
     assert_eq!(model.rows(a_again)[0].name(), Some("Account A new"));
     assert!(!model.deactivate(b));
     assert!(model.deactivate(a_again));
@@ -117,7 +145,10 @@ fn a_new_refresh_cancels_the_old_request_and_failures_are_not_ready_empty_result
     let new = model.begin(a).unwrap();
     assert_ne!(first, new);
     assert!(!model.fail(first));
-    assert_eq!(model.apply(first, &[input(1, "Stale", true)], false), PageResult::Stale);
+    assert_eq!(
+        model.apply(first, &[input(1, "Stale", true)], false),
+        PageResult::Stale
+    );
     assert!(model.fail(new));
     assert_eq!(model.status(a), Status::Failed);
     assert!(model.rows(a).is_empty());
@@ -132,10 +163,15 @@ fn bounds_are_hard_and_partial_results_are_not_published() {
     let a = scope(1, 1);
     let mut model = ContactProjection::new(2);
     let first = start(&mut model, a);
-    let PageResult::More(second) = model.apply(first, &[input(1, "A", true), input(2, "B", true)], true) else {
+    let PageResult::More(second) =
+        model.apply(first, &[input(1, "A", true), input(2, "B", true)], true)
+    else {
         panic!("page must advance");
     };
-    assert_eq!(model.apply(second, &[input(3, "C", true)], false), PageResult::Limit);
+    assert_eq!(
+        model.apply(second, &[input(3, "C", true)], false),
+        PageResult::Limit
+    );
     assert_eq!(model.status(a), Status::Failed);
     assert!(model.rows(a).is_empty());
 
@@ -166,7 +202,34 @@ fn long_unicode_display_is_bounded_and_equal_labels_have_stable_peer_order() {
     let mut model = ContactProjection::default();
     let key = start(&mut model, a);
     let long = "🎵".repeat(10_000);
-    assert_eq!(model.apply(key, &[input(3, "same", true), input(1, "Same", true), input(2, &long, true)], false), PageResult::Complete);
+    assert_eq!(
+        model.apply(
+            key,
+            &[
+                input(3, "same", true),
+                input(1, "Same", true),
+                input(2, &long, true)
+            ],
+            false
+        ),
+        PageResult::Complete
+    );
     assert_eq!(ids(&model, a), [1, 3, 2]);
-    assert_eq!(model.rows(a)[2].name().unwrap().chars().count(), MAX_NAME_CHARS);
+    assert_eq!(
+        model.rows(a)[2].name().unwrap().chars().count(),
+        MAX_NAME_CHARS
+    );
+}
+
+#[test]
+fn rejects_invalid_scope_and_preserves_a_valid_active_scope() {
+    let a = scope(1, 1);
+    let mut model = ContactProjection::default();
+    assert!(!model.activate(scope(0, 100)));
+    assert!(!model.activate(scope(101, 100)));
+    assert!(!model.activate(scope(1, 0)));
+    let key = start(&mut model, a);
+    assert!(model.activate(a));
+    assert!(model.begin(scope(2, 2)).is_none());
+    assert_eq!(model.apply(key, &[], false), PageResult::Complete);
 }
