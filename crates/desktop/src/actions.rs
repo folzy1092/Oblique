@@ -127,29 +127,60 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
     }
     let mut ok = false;
     let mut cancel = false;
-    let result=egui::Modal::new(dialog).show(ctx,|ui|{
-        ui.set_width((ctx.content_rect().width()-64.).clamp(210.,396.));
-        let editing=change.replacement.is_some();
-        ui.heading(if editing {"Изменить сообщение"}else{"Удалить у себя?"});
-        if let Some(chat)=m.dialog(change.peer) {
-            ui.label(format!("Аккаунт №{} · {}",change.scope.account.0,chat.title.chars().take(60).collect::<String>()));
+    let result = egui::Modal::new(dialog).show(ctx, |ui| {
+        let screen = ctx.content_rect();
+        ui.set_width((screen.width() - 64.).clamp(210., 396.));
+        let editing = change.replacement.is_some();
+        ui.heading(if editing {
+            "Изменить сообщение"
+        } else {
+            "Удалить у себя?"
+        });
+        if let Some(chat) = m.dialog(change.peer) {
+            let title = crate::model::short_line(&chat.title, 60);
+            ui.label(format!("Аккаунт №{} · {title}", change.scope.account.0));
         }
+        // Keep warnings, confirmation and actions outside both scroll areas.
+        // A character limit alone cannot bound the height of a multiline preview.
+        let body_height = (screen.height() - 268.).clamp(96., 320.);
+        let preview_height = match change.operation {
+            Operation::Delete => body_height,
+            Operation::Replace => body_height * 0.32,
+            Operation::Edit => 0.,
+        };
         if change.operation != Operation::Edit {
-            ui.add(egui::Label::new(change.expected.chars().take(128).collect::<String>()).selectable(false));
+            egui::ScrollArea::vertical()
+                .id_salt("original")
+                .min_scrolled_height(28.)
+                .max_height(preview_height)
+                .show(ui, |ui| {
+                    let preview = crate::model::text_prefix(&change.expected, 128);
+                    ui.add(egui::Label::new(preview).selectable(false));
+                });
         }
         if change.operation == Operation::Replace {
             ui.label("Копирование недоступно. Введите новый текст сообщения.");
         }
-        let valid=if let Some(value)=&mut change.replacement {
-            let edit = egui::ScrollArea::vertical().max_height(200.).show(ui,|ui|{
-                TextEdit::multiline(value).desired_width(f32::INFINITY)
-                    .desired_rows(3).char_limit(indicators::TEXT_LIMIT).id(editor).show(ui)
-            }).inner;
+        let valid = if let Some(value) = &mut change.replacement {
+            let edit = egui::ScrollArea::vertical()
+                .id_salt("replacement")
+                .min_scrolled_height(42.)
+                .max_height((body_height - preview_height).min(200.))
+                .show(ui, |ui| {
+                    TextEdit::multiline(value)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(3)
+                        .char_limit(indicators::TEXT_LIMIT)
+                        .id(editor)
+                        .show(ui)
+                })
+                .inner;
             let mut state = edit.state;
             let was_sensitive = change.sensitive;
             if edit.response.changed() {
                 change.confirmed = false;
-                change.sensitive = value != &change.expected && !value.is_empty()
+                change.sensitive = value != &change.expected
+                    && !value.is_empty()
                     && (change.sensitive || crate::paste_guard::sensitive_edit(ctx, value));
             }
             if was_sensitive || change.sensitive {
@@ -163,15 +194,22 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
             if let Some((label, color)) = indicators::count_label(ui, editor, value, excess, p) {
                 ui.colored_label(color, label);
             }
-            value!=&change.expected && !value.trim().is_empty() && excess == 0
+            value != &change.expected
+                && !value.trim().is_empty()
+                && excess == 0
                 && (!m.guard.enabled || !change.sensitive || change.confirmed)
-        }else{
+        } else {
             ui.label("Это сообщение исчезнет из вашей истории на всех устройствах. У собеседника оно останется. Отменить удаление нельзя.");
             true
         };
-        ui.horizontal_wrapped(|ui|{
-            cancel=ui.button("Отмена").clicked();
-            ok=ui.add_enabled(valid,Button::new(if editing{"Сохранить изменения"}else{"Удалить у меня"})).clicked();
+        ui.horizontal_wrapped(|ui| {
+            cancel = ui.button("Отмена").clicked();
+            let action = if editing {
+                "Сохранить изменения"
+            } else {
+                "Удалить у меня"
+            };
+            ok = ui.add_enabled(valid, Button::new(action)).clicked();
         });
     });
     if ok || cancel || result.should_close() {
@@ -188,6 +226,107 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
 mod tests {
     use super::*;
     use oblique_telegram::{AccountId, Event, GroupDetails, GroupInfo, GroupKind};
+
+    #[test]
+    fn long_multiline_content_keeps_actions_and_warnings_visible_in_small_window() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 480.));
+        for operation in [Operation::Delete, Operation::Replace, Operation::Edit] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut m = Model::new(Scope {
+                account: AccountId(1),
+                generation: 1,
+            });
+            crate::model::fixture::load(&mut m, 1, 2);
+            let title = "Ш".repeat(46);
+            m.dialogs[0].title = format!("Студия{}{}", "\n".repeat(7), title);
+            let row = &mut m.timelines.get_mut(&PeerId(1)).unwrap().rows[1];
+            row.text = format!("А{}Б", "\n".repeat(120));
+            let original = row.text.clone();
+            m.change = Change::new(m.scope, row, operation);
+            let editing = operation != Operation::Delete;
+            if editing {
+                let change = m.change.as_mut().unwrap();
+                change.replacement = Some(format!("{}{}", "\n".repeat(90), "👋".repeat(2049)));
+                change.sensitive = true;
+            }
+            let p = crate::theme::Theme::default().palette(false);
+            let mut render = || {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        p.apply(ui);
+                        confirm(&ctx, &mut m, p);
+                    },
+                )
+            };
+            for _ in 0..3 {
+                render().drop_without_applying_deltas();
+            }
+            let out = render();
+            let visible = |label: &str| {
+                let (rect, clip) = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some((t.visual_bounding_rect(), s.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("Missing label {label}"));
+                assert!(
+                    screen.intersect(clip).contains_rect(rect),
+                    "{label} at {rect:?}"
+                );
+                rect
+            };
+            // A text label can be fully visible while the bottom of its
+            // button lies outside the viewport. Also inspect the widget bounds.
+            let button = |label: &str, disabled: bool| {
+                let text = visible(label);
+                let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+                let node = &nodes
+                    .iter()
+                    .find(|(_, node)| {
+                        node.role() == egui::Role::Button && node.label() == Some(label)
+                    })
+                    .unwrap()
+                    .1;
+                assert_eq!(node.is_disabled(), disabled);
+                let bounds = node.bounds().unwrap();
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                    egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+                );
+                assert!(
+                    screen.contains_rect(rect) && rect.contains(text.center()),
+                    "{label} at {rect:?}"
+                );
+                rect
+            };
+            visible(&format!("Аккаунт №1 · Студия {title}"));
+            let cancel = button("Отмена", false);
+            let action = if editing {
+                visible(
+                    "Сообщение может содержать пароль или ключ. Все участники чата увидят изменения.",
+                );
+                visible("Я проверил чат и хочу сохранить изменения");
+                assert!(visible("−92").bottom() < cancel.top());
+                button("Сохранить изменения", true)
+            } else {
+                button("Удалить у меня", false)
+            };
+            assert!(!cancel.intersects(action));
+            out.drop_without_applying_deltas();
+            assert_eq!(m.change.as_ref().unwrap().expected, original);
+            assert!(m.commands.is_empty());
+        }
+    }
 
     #[test]
     fn edit_counter_respects_preference_but_keeps_overflow_warning() {

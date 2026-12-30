@@ -500,3 +500,38 @@ fn message_edit_requires_fresh_review_after_every_change() {
         matches!(m.commands.as_slice(),[Command::Edit {peer:A, text, ..}] if text.contains("pin=00001"))
     );
 }
+
+#[test]
+fn multiline_title_keeps_both_secret_confirmation_choices_visible() {
+    let ctx = Context::default();
+    let mut m = model();
+    m.dialogs.iter_mut().find(|d| d.peer == A).unwrap().title = format!("А{}Б", "\n".repeat(58));
+    m.update_composer(&ctx, A, "pin=0000".into());
+    m.request_send(A);
+    let size = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 480.));
+    let render = |m: &mut Model| {
+        ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(size),
+                ..Default::default()
+            },
+            |ui| {
+                let p = Settings::default().theme.palette(false);
+                p.apply(ui);
+                confirm(&ctx, m, false, p);
+            },
+        )
+    };
+    for _ in 0..2 {
+        render(&mut m).drop_without_applying_deltas();
+    }
+    let frame = render(&mut m);
+    for caption in ["Аккаунт №8 · А Б", "Отмена", "Всё равно отправить"]
+    {
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t)
+            if t.galley.text()==caption && size.contains_rect(t.visual_bounding_rect()) && s.clip_rect.contains_rect(t.visual_bounding_rect()))), "{caption}");
+    }
+    assert!(m.guard.pending.is_some() && m.commands.is_empty());
+    frame.drop_without_applying_deltas();
+}

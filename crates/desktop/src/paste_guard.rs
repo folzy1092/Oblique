@@ -181,7 +181,7 @@ pub fn confirm(ctx: &Context, m: &mut Model, split: bool, p: Palette) {
             ui.strong(format!(
                 "Аккаунт №{} · {}",
                 m.scope.account.0,
-                chat.title.chars().take(60).collect::<String>()
+                crate::model::short_line(&chat.title, 60)
             ));
         }
         ui.label(concat!(

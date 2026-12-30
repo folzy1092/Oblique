@@ -21,6 +21,23 @@ pub fn text_prefix(text: &str, limit: usize) -> &str {
     }
 }
 
+// Presentation only. A line break in a chat title or pending message must
+// not move confirmation controls outside a small window.
+pub fn short_line(text: &str, limit: usize) -> String {
+    let prefix = text_prefix(text, limit);
+    let mut line = String::with_capacity(prefix.len());
+    for (i, word) in prefix.split_whitespace().enumerate() {
+        if i != 0 {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if text.len() != prefix.len() {
+        line.push('…');
+    }
+    line
+}
+
 pub struct Sending {
     request: u64,
     text: String,

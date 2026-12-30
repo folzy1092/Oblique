@@ -2,6 +2,7 @@ mod calls;
 mod details;
 pub(crate) mod indicators;
 mod markers;
+mod pending;
 
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
@@ -1108,23 +1109,6 @@ fn pane(
         .show_separator_line(false)
         .frame(Frame::new().fill(p.surface).inner_margin(9))
         .show(ui, |ui| {
-            for item in m.pending.iter().filter(|q| q.peer == peer) {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Ожидает подтверждения  {}",
-                            item.text.chars().take(36).collect::<String>()
-                        ))
-                        .color(p.muted),
-                    );
-                    if !unavailable && ui.small_button("Повторить").clicked() {
-                        m.commands.push(Command::Retry(item.id));
-                    }
-                    if ui.small_button("Отменить повтор").clicked() {
-                        m.commands.push(Command::Abort(item.id));
-                    }
-                });
-            }
             if let Some(reply) = m.replies.get(&peer).copied() {
                 ui.horizontal(|ui| {
                     ui.label(format!("Ответ на сообщение №{}", reply.0));
@@ -1222,6 +1206,7 @@ fn pane(
                 });
             });
         });
+    pending::show(ui, m, peer, unavailable, p);
     egui::CentralPanel::default()
         .frame(Frame::new().fill(p.surface).inner_margin(6))
         .show(ui, |ui| {
