@@ -1,3 +1,5 @@
+mod browsing;
+
 use super::*;
 use crate::{chats, profile::Settings, theme::Mode};
 use egui::{Context, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, Rect, Shape};
