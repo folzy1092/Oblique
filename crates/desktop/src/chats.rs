@@ -126,7 +126,7 @@ fn hover(ui: &Ui, response: &egui::Response, style: Option<Hover>, base_ms: f32)
         value
     });
     if value != f32::from(target) {
-        ui.ctx().request_repaint();
+        style.cadence.request(ui);
     }
     value
 }
@@ -303,7 +303,7 @@ fn avatar(ui: &Ui, c: Pos2, r: f32, id: PeerId, title: &str, p: Palette) {
         c,
         r,
         p.shape,
-        p.spin,
+        p.rotation,
         Color32::from_rgb(red, green, blue),
     );
     let initials: String = title

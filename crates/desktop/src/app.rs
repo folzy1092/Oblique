@@ -1170,7 +1170,7 @@ impl App {
                         rect.center(),
                         15.,
                         kind as u8,
-                        selected && p.spin,
+                        p.rotation.filter(|_| selected),
                         if selected { p.primary } else { p.muted },
                     );
                     response

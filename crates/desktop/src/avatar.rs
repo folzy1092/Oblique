@@ -4,7 +4,6 @@ use eframe::egui::{self, Color32, Mesh, Pos2, Ui, Vec2, vec2};
 use std::{
     f32::consts::{FRAC_PI_2, PI, TAU},
     sync::OnceLock,
-    time::Duration,
 };
 
 pub const LABELS: [&str; 9] = [
@@ -99,7 +98,14 @@ fn fan(points: &[Vec2], center: Pos2, r: f32, angle: f32, aa: f32, color: Color3
     mesh
 }
 
-pub fn draw(ui: &Ui, center: Pos2, r: f32, kind: u8, spin: bool, color: Color32) {
+pub fn draw(
+    ui: &Ui,
+    center: Pos2,
+    r: f32,
+    kind: u8,
+    rotation: Option<crate::theme::Cadence>,
+    color: Color32,
+) {
     if !ui.is_rect_visible(egui::Rect::from_center_size(center, Vec2::splat(2. * r))) {
         return;
     }
@@ -108,12 +114,7 @@ pub fn draw(ui: &Ui, center: Pos2, r: f32, kind: u8, spin: bool, color: Color32)
         ui.painter().circle_filled(center, r, color);
         return;
     }
-    let angle = if spin && ui.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false)) {
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
-        ui.input(|i| ((i.time % 8.) / 8.) as f32 * TAU)
-    } else {
-        0.
-    };
+    let angle = rotation.and_then(|rate| rate.request(ui)).unwrap_or(0.);
     ui.painter().add(fan(
         points,
         center,
@@ -143,5 +144,63 @@ mod tests {
             assert_eq!(mesh.indices.len(), points.len() * 9);
         }
         assert!(shape(0).is_empty() && shape(255).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod rotation_wakeups {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn visible_avatar_grid_has_one_shared_wakeup_and_hidden_grid_has_none() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        ctx.set_repaint_observer({
+            let samples = samples.clone();
+            move |info| samples.lock().unwrap().push(info.delay)
+        });
+        for (focused, hidden, expected) in
+            [(true, false, 1usize), (false, false, 0), (true, true, 0)]
+        {
+            let mut input = egui::RawInput {
+                focused,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(620., 620.),
+                )),
+                ..Default::default()
+            };
+            let vp = input.viewports.get_mut(&input.viewport_id).unwrap();
+            vp.occluded = Some(hidden);
+            vp.monitor_refresh_rate = Some(60.);
+            let out = ctx.run_ui(input, |ui| {
+                samples.lock().unwrap().clear();
+                for n in 0..100 {
+                    let c = egui::pos2(32. + 59. * (n % 10) as f32, 32. + 59. * (n / 10) as f32);
+                    draw(
+                        ui,
+                        c,
+                        18.,
+                        4,
+                        Some(crate::theme::Cadence(144)),
+                        Color32::BLUE,
+                    );
+                }
+                let delays = samples.lock().unwrap();
+                eprintln!(
+                    "avatars=100 focused={focused} occluded={hidden} repaint_requests={}",
+                    delays.len()
+                );
+                assert!(
+                    delays
+                        .iter()
+                        .all(|delay| *delay == std::time::Duration::from_millis(16))
+                );
+                assert_eq!(delays.len(), expected);
+            });
+            out.drop_without_applying_deltas();
+        }
     }
 }

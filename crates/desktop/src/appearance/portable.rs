@@ -51,6 +51,7 @@ impl Settings {
             ("maw_glass_opacity", t.panel_opacity.into()),
             ("maw_anim_intensity", t.intensity.into()),
             ("maw_anim_speed", t.speed.into()),
+            ("maw_anim_fps", t.animation_fps.into()),
             ("maw_avatar_shape", t.shape.into()),
             ("double_click_incoming", gesture(t.double_click_incoming)),
             ("double_click_outgoing", gesture(t.double_click_outgoing)),
@@ -122,7 +123,7 @@ mod tests {
     fn every_native_style_and_radius_survives_without_an_import_history() {
         let mut source = Settings::default();
         let original = source.appearance_profile(None).unwrap();
-        assert_eq!(original.preferences().explicit_keys().count(), 34);
+        assert_eq!(original.preferences().explicit_keys().count(), 35);
         for (mode, night, radius) in [
             (Mode::Classic, None, 3),
             (Mode::Base, Some(true), 7),

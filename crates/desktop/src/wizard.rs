@@ -116,6 +116,12 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
         ),
         ("Скругление", a.radius.into(), b.radius.into(), ""),
         ("Скорость наведения", a.speed.into(), b.speed.into(), " %"),
+        (
+            "Частота эффектов",
+            a.animation_fps.into(),
+            b.animation_fps.into(),
+            " кадр/с",
+        ),
         ("Частота обоев", wa.fps(), wb.fps(), " кадров/с"),
         ("Размер обоев", wa.resolution(), wb.resolution(), " пикс."),
     ] {
@@ -327,6 +333,7 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         animations: profile.bool("maw_anim_enabled").unwrap_or(true),
         intensity: profile.integer("maw_anim_intensity").unwrap_or(2) as u8,
         speed: profile.integer("maw_anim_speed").unwrap_or(100) as u8,
+        animation_fps: profile.integer("maw_anim_fps").unwrap_or(144) as u8,
         motion: profile.bool("maw_anim_hover").unwrap_or(true),
         shape: profile.integer("maw_avatar_shape").unwrap_or(1) as u8,
         spin: profile.bool("maw_avatar_rotate").unwrap_or(false),

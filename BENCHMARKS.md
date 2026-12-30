@@ -140,3 +140,23 @@ paint with content took 1,457 ms and the first observed response took
 2,705 ms with setup waits in the driver. Neither is a paired release
 measurement. GPU presentation, missed frames, physical device latency,
 an eight-hour soak and the MawGram run are all outstanding.
+
+## Rotation repaint requests per UI pass
+
+A local egui observer counted calls to schedule a repaint while drawing a
+10 × 10 grid of 36-point rotating avatars on a synthetic 60 Hz viewport.
+The same Rust test used the old boolean rotation switch on `6e1f5d9` and
+the new 144 fps preference capped at the declared display refresh rate.
+Both requested 16 ms on a focused visible grid.
+
+| Window state | Calls on 6e1f5d9 | Shared animation timer |
+|---|---:|---:|
+| Focused, visible | 100 | 1 |
+| Unfocused | 0 | 0 |
+| Focused, reported occluded | 100 | 0 |
+
+Run `cargo test --locked -p oblique --all-features -- rotation_wakeups --nocapture`
+and `cargo test --locked -p oblique --all-features -- theme::cadence`.
+egui can coalesce requests at a later stage. This test measures requests from
+the avatar renderer only. It gives no estimate of frames presented, CPU or
+memory on a device. Other inputs, video and Studio retain their own clocks.

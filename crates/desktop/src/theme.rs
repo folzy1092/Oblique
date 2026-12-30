@@ -2,6 +2,8 @@
 //! Motion, Glass and message bubbles follow MawGram 005e8da8,
 //! extera/maw_motion.h, extera/maw_glass.cpp and ui/chat/message_bubble.cpp.
 //! Copyright (c) 2014-2026 The Telegram Desktop Authors. GPL-3.0-or-later.
+mod cadence;
+pub use cadence::Cadence;
 use eframe::egui::{self, Color32 as Color, RichText, Stroke};
 use serde::{Deserialize, Serialize};
 
@@ -92,6 +94,7 @@ pub struct Theme {
     pub animations: bool,
     pub intensity: u8,
     pub speed: u8,
+    pub animation_fps: u8,
     /// Hover preference. Keep the serialized name from the first vault format.
     pub motion: bool,
     pub panel_opacity: u8,
@@ -123,6 +126,7 @@ impl Default for Theme {
             animations: true,
             intensity: 2,
             speed: 100,
+            animation_fps: 144,
             motion: true,
             panel_opacity: 70,
             hide_avatars: false,
@@ -162,7 +166,7 @@ pub struct Palette {
     pub outgoing: Bubble,
     pub expressive: bool,
     pub shape: u8,
-    pub spin: bool,
+    pub rotation: Option<Cadence>,
     pub seconds: bool,
     pub chars_counter: bool,
     pub edited_icon: bool,
@@ -263,6 +267,7 @@ fn blend(a: [u8; 3], b: [u8; 3], t: f64) -> Color {
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Hover {
+    pub cadence: Cadence,
     pub expressive: bool,
     pub speed: u8,
 }
@@ -403,6 +408,11 @@ impl Theme {
                 ui.selectable_value(&mut self.intensity, 1, "Плавные");
                 ui.selectable_value(&mut self.intensity, 2, "Выразительные");
             });
+            ui.add(
+                egui::Slider::new(&mut self.animation_fps, 30..=240)
+                    .suffix(" кадр/с")
+                    .text("Частота эффектов"),
+            ).on_hover_text("Вращение аватаров и эффекты наведения с учётом частоты экрана. Частота обоев задаётся отдельно.");
             ui.checkbox(&mut self.motion, "Анимация при наведении");
             ui.add_enabled(
                 self.motion,
@@ -570,7 +580,7 @@ impl Theme {
             incoming: Bubble::new(incoming, surface, text, muted),
             outgoing: Bubble::new(outgoing, surface, text, muted),
             shape: self.shape.min(8),
-            spin: self.spin && motion,
+            rotation: (self.spin && motion).then_some(Cadence(self.animation_fps)),
             seconds: self.seconds,
             chars_counter: self.chars_counter,
             edited_icon: self.edited_icon,
@@ -578,6 +588,7 @@ impl Theme {
             dark,
             motion,
             hover: (motion && self.motion).then_some(Hover {
+                cadence: Cadence(self.animation_fps),
                 expressive: self.intensity >= 2,
                 speed: self.speed,
             }),
@@ -941,9 +952,13 @@ mod tests {
         let p = stored.palette(false);
         assert!(p.motion && p.hover.is_none());
         assert!(!stored.glass_border);
-        assert_eq!((stored.intensity, stored.speed), (2, 100));
+        assert_eq!(
+            (stored.intensity, stored.speed, stored.animation_fps),
+            (2, 100, 144)
+        );
         assert_eq!(
             Hover {
+                cadence: Cadence(144),
                 expressive: true,
                 speed: 100
             }

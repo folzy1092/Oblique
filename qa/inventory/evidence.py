@@ -32,6 +32,8 @@ def progress(features, project):
            "crates/desktop/src/wizard.rs", "preferences to UI, no paired native comparison")
     record("CFG.maw_anim_enabled CFG.maw_anim_intensity CFG.maw_anim_speed CFG.maw_glass_border",
            "crates/desktop/src/theme.rs", "local motion policy and optional glass border, device parity pending")
+    record("CFG.maw_anim_fps", "crates/desktop/src/theme/cadence.rs",
+           "one shared rotation and hover timer per pass, refresh-aware delay, device timing unverified")
     record("CFG.chars_counter CFG.edited_icon", "crates/desktop/src/chats.rs",
            "composer and edit markers, sparse settings restore, device parity pending")
     record("CFG.double_click_incoming CFG.double_click_outgoing", "crates/desktop/src/chats/double_click.rs",

@@ -247,6 +247,9 @@ impl Settings {
         if has("maw_anim_intensity") {
             t.intensity = next.intensity;
         }
+        if has("maw_anim_fps") {
+            t.animation_fps = next.animation_fps;
+        }
         if has("maw_anim_speed") {
             t.speed = next.speed;
         }
@@ -569,7 +572,7 @@ mod tests {
         let original = serde_json::to_vec(&settings).unwrap();
         let mut previous = None;
         for (step, flags) in [
-            r#"{"maw_glass":true,"maw_glass_border":true,"maw_anim_hover":false,"maw_avatar_rotate":true,"maw_studio_bg_style":1,"maw_anim_intensity":1,"maw_anim_speed":155}"#,
+            r#"{"maw_glass":true,"maw_glass_border":true,"maw_anim_hover":false,"maw_avatar_rotate":true,"maw_studio_bg_style":1,"maw_anim_intensity":1,"maw_anim_speed":155,"maw_anim_fps":180}"#,
             r#"{"maw_anim_enabled":false,"maw_anim_hover":true}"#,
             r#"{"maw_anim_enabled":true,"maw_opt_static_md3e":true}"#,
         ]
@@ -602,7 +605,8 @@ mod tests {
                 assert!(theme.glass_border);
                 let p = theme.palette(false);
                 assert_eq!(p.motion, step != 1);
-                assert_eq!(p.spin, step != 1);
+                assert_eq!(theme.animation_fps, 180);
+                assert_eq!(p.rotation, (step != 1).then_some(crate::theme::Cadence(180)));
                 assert_eq!(p.hover.is_some(), step == 2);
             }
             assert!(settings.wallpaper.is_active());

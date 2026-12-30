@@ -33,6 +33,7 @@ fn bound(key: &str) -> bool {
             | "maw_anim_enabled"
             | "maw_anim_intensity"
             | "maw_anim_speed"
+            | "maw_anim_fps"
             | "maw_glass_border"
             | "maw_glass_unified_bg"
             | "maw_rail_items"
@@ -102,7 +103,7 @@ mod tests {
         assert_eq!(count, Preferences::supported_keys().len());
         assert_eq!(
             Preferences::supported_keys().filter(|k| bound(k)).count(),
-            34
+            35
         );
     }
 }
