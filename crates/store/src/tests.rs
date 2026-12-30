@@ -57,6 +57,47 @@ fn crash_before_publication_is_cleaned_on_next_open() {
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
 }
 
+#[cfg(windows)]
+#[test]
+fn retry_marker_keeps_full_identity_after_fixed_name_tunneling() {
+    use std::{
+        fs::FileTimes,
+        os::windows::fs::FileTimesExt,
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    let tmp = fixture();
+    let root = tmp.path().join("new");
+    let dir = directory(&root, true).unwrap();
+
+    // Seed the fixed destination with a clearly different birth time, then
+    // remove it via its verified original handle. The immediate publication
+    // below exercises delete(name)/rename(source,name) on NTFS.
+    let old = Part::open(&dir, MARKER, true).unwrap();
+    let created = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    old.file
+        .set_times(FileTimes::new().set_created(created))
+        .unwrap();
+    old.file.sync_all().unwrap();
+    let old_id = oblique_windows_shell::private_stage_id(&old.file).unwrap();
+    assert_eq!(old_id[..24], old.id[..24]);
+    oblique_windows_shell::discard_private_stage(old.file, old_id).unwrap();
+    assert!(!root.join(MARKER).exists());
+
+    let (stage, marker) = pending(&root);
+    let id = marker.id;
+    assert_eq!(
+        oblique_windows_shell::private_stage_id(&marker.file).unwrap(),
+        id
+    );
+    drop((stage, marker));
+    let reopened = Part::open(&dir, MARKER, false).unwrap();
+    assert_eq!(reopened.id, id);
+    drop(reopened);
+    recover_locked(&dir).unwrap();
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+}
+
 #[test]
 fn marker_or_stage_in_use_prevents_cleanup() {
     let tmp = fixture();

@@ -165,7 +165,32 @@ fn register(dir: &Dir, nonce: [u8; 16], data: &Part) -> io::Result<Part> {
         marker.file.write_all(&marker.id)?;
         marker.file.write_all(&data.id)?;
         marker.file.sync_all()?;
-        marker.publish(dir, &tmp, MARKER)
+        #[cfg(windows)]
+        let created = marker.file.metadata()?.created()?;
+        marker.publish(dir, &tmp, MARKER)?;
+        #[cfg(windows)]
+        {
+            use std::{fs::FileTimes, os::windows::fs::FileTimesExt};
+
+            // NTFS can restore a deleted target's creation time when a
+            // different file is renamed to that name. Keep the recorded
+            // birth identity on our still-exclusive marker handle. Never
+            // allow an identity change other than the tunneled birth time.
+            let live = oblique_windows_shell::private_stage_id(&marker.file)?;
+            if live[..24] != marker.id[..24] {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if live != marker.id {
+                marker
+                    .file
+                    .set_times(FileTimes::new().set_created(created))?;
+                marker.file.sync_all()?;
+                if oblique_windows_shell::private_stage_id(&marker.file)? != marker.id {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+        }
+        Ok(())
     })();
     if let Err(e) = result {
         let _ = marker.discard(dir, &tmp);
