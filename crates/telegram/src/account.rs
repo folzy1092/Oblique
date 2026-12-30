@@ -230,6 +230,7 @@ impl Account {
                 _ => crate::FailureScope::General,
             };
             let background = matches!(input, Ok(Input::Deadline | Input::Update(_)));
+            let authorized_command = was_authorized && matches!(input, Ok(Input::Command(_)));
             let mut in_flight = false;
             let result = match input {
                 Ok(Input::Command(Command::Connect)) if live.is_none() => {
@@ -359,7 +360,13 @@ impl Account {
                 let edit_timeout = authorized
                     && matches!(scope, crate::FailureScope::Edit(..))
                     && failure == Failure::Timeout;
+                // An RPC error reply for one request is not a broken socket.
+                // Keep the scoped failure (and any already staged intent).
+                // Restore, sign-in and background failures retain their policy.
+                let command_refused =
+                    authorized_command && authorized && !unconfirmed && failure == Failure::Server;
                 let transient = !edit_timeout
+                    && !command_refused
                     && matches!(
                         failure,
                         Failure::Offline | Failure::Timeout | Failure::Proxy | Failure::Server
