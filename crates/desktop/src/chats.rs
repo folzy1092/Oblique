@@ -12,6 +12,7 @@ pub(crate) mod forward;
 mod inactive;
 pub(crate) mod indicators;
 mod markers;
+pub(crate) mod moderation;
 mod pending;
 pub(crate) mod poll;
 mod reaction_counts;
@@ -1780,6 +1781,7 @@ pub fn render(
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split);
     poll::show(ui.ctx(), m, split);
+    moderation::show(ui.ctx(), m, split);
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
     }

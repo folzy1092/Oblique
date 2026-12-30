@@ -1002,6 +1002,7 @@ mod empty_channel;
 mod encrypted;
 mod forward;
 mod history_cursor;
+mod moderation;
 mod mutations;
 mod mute;
 mod paging;

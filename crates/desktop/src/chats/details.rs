@@ -1,5 +1,5 @@
 //! One read-only details view, docked when space allows and modal in a
-//! narrow window or split chat. It never queues a Telegram command.
+//! narrow window or split chat. Explicit member actions open a separate panel.
 mod shared;
 pub(crate) use shared::dismiss as forget_filter;
 
@@ -154,6 +154,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
         .inner;
     let group = d.group.as_deref();
     let mut jump = None;
+    let mut members = false;
     ScrollArea::vertical()
         .id_salt(("details", m.scope, peer))
         .auto_shrink([false, true])
@@ -227,6 +228,12 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                     );
                 });
             }
+            // Read only: a separate panel owns the explicit fresh roster request.
+            if matches!(group, Some(GroupInfo::Active(info)) if info.kind == GroupKind::Group && !info.protected)
+                && super::moderation::available(m, peer)
+            {
+                members = ui.button("Участники").clicked();
+            }
         });
     if let Some(id) = jump {
         shared::jump(ui.ctx(), m, peer, id);
@@ -234,8 +241,13 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
     }
     if close {
         shared::dismiss(ui.ctx());
+        return true;
     }
-    close
+    if members && super::moderation::begin(ui.ctx(), m, peer) {
+        shared::dismiss(ui.ctx());
+        return true;
+    }
+    false
 }
 
 pub(super) fn panel(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) -> bool {

@@ -71,9 +71,13 @@ impl ReadBarrier {
     }
 
     fn stale(&self, d: &Dispatch) -> bool {
-        matches!(&d.command, Command::Read { peer, .. }
-            if d.history_seen < self.channels.get(peer).copied().unwrap_or(self.all)
-                || d.history_seen > self.issued)
+        let peer = match &d.command {
+            Command::Read { peer, .. } | Command::OpenModeration { peer, .. } => *peer,
+            Command::RemoveBasicMember { view, .. } => view.peer(),
+            _ => return false,
+        };
+        d.history_seen < self.channels.get(&peer).copied().unwrap_or(self.all)
+            || d.history_seen > self.issued
     }
 }
 
@@ -619,6 +623,8 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Forward(..)
                     | crate::FailureScope::Shot(..)
                     | crate::FailureScope::Poll(..)
+                    | crate::FailureScope::ModerationView(..)
+                    | crate::FailureScope::ModerationRemove(..)
                     | crate::FailureScope::Read(..)
                     | crate::FailureScope::Edit(..)
                     | crate::FailureScope::History(..)
@@ -680,6 +686,9 @@ impl<'a> Connected<'a> {
         let outbound = match &command {
             Command::Send { peer, .. } => Some((send, *peer)),
             Command::Retry(id) => self.outbox.lookup(*id).map(|item| (send, item.peer)),
+            Command::RemoveBasicMember { view, .. } => {
+                Some((f::messages::DeleteChatUser::CONSTRUCTOR_ID, view.peer()))
+            }
             Command::VotePoll { view, .. } => {
                 Some((f::messages::SendVote::CONSTRUCTOR_ID, view.peer()))
             }
@@ -728,6 +737,47 @@ impl<'a> Connected<'a> {
                 return self.authorize(Proof::Password).await;
             }
             _ if self.auth != Auth::Authorized => return Err(Failure::State),
+            Command::OpenModeration {
+                request,
+                scope,
+                peer,
+                ref ticket,
+            } => {
+                if scope.account != self.account.id {
+                    return Err(Failure::Stale);
+                }
+                let result = crate::moderation::open(&self.wire, scope, peer, ticket).await;
+                if let Err(Failure::FloodWait(seconds)) = result {
+                    self.scoped_wait(seconds, Some(peer))?;
+                }
+                Event::ModerationViewed { request, result }
+            }
+            Command::RemoveBasicMember {
+                request,
+                ref view,
+                index,
+                ref ticket,
+            } => {
+                if view.scope().account != self.account.id {
+                    return Err(Failure::Stale);
+                }
+                let result = crate::moderation::remove(&self.wire, view, index, ticket).await;
+                if let Err(Failure::FloodWait(seconds)) = result {
+                    self.scoped_wait(seconds, Some(view.peer()))?;
+                }
+                if let Ok(outcome) = &result
+                    && let Some(seconds) = outcome.refresh_wait
+                {
+                    // A terminal removal cannot become an unconfirmed mutation
+                    // because persisting the subsequent read-only wait failed.
+                    let persisted = self.scoped_wait(seconds, Some(view.peer()));
+                    self.account
+                        .emit(Event::ModerationRemoved { request, result })
+                        .await?;
+                    return persisted;
+                }
+                Event::ModerationRemoved { request, result }
+            }
             Command::OpenPoll {
                 request,
                 scope,

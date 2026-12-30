@@ -327,6 +327,7 @@ pub struct Model {
     pub forward: Option<crate::chats::forward::Forward>,
     pub shot: Option<crate::chats::shot::Shot>,
     pub poll: Option<crate::chats::poll::Panel>,
+    pub(crate) moderation: Option<crate::chats::moderation::Panel>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
     pub typing: crate::chats::typing::Indicators,
@@ -384,6 +385,7 @@ impl Model {
             forward: None,
             shot: None,
             poll: None,
+            moderation: None,
             auth: Auth::Offline,
             qr: None,
             typing: Default::default(),
@@ -1025,6 +1027,12 @@ impl Model {
             crate::chats::poll::row_changed(self, row.peer, row.id);
         }
         match event {
+            Event::ModerationViewed { request, result } => {
+                crate::chats::moderation::viewed(self, request, result)
+            }
+            Event::ModerationRemoved { request, result } => {
+                crate::chats::moderation::removed(self, request, result)
+            }
             Event::PollViewed { request, result } => {
                 crate::chats::poll::finished(self, request, result)
             }
@@ -1034,6 +1042,7 @@ impl Model {
                     self.sync_delayed = false;
                     crate::chats::forward::cancel(self);
                     crate::chats::poll::cancel(self);
+                    crate::chats::moderation::cancel(self);
                     self.shot = None;
                     self.typing.clear();
                     self.incoming_call = None;
@@ -1212,6 +1221,7 @@ impl Model {
                 let single = changes.len() == 1;
                 let mut refilter = false;
                 for (peer, info) in changes {
+                    crate::chats::moderation::changed(self, Some(peer));
                     let Some(&index) = self.indices.get(&peer) else {
                         continue;
                     };
@@ -1281,6 +1291,7 @@ impl Model {
                     }
                 }
                 crate::chats::poll::history_reset(self, peer);
+                crate::chats::moderation::changed(self, peer);
                 self.reset_history(peer);
             }
             Event::History { peer, .. } | Event::Search { peer, .. }
@@ -1471,6 +1482,7 @@ impl Model {
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
         crate::chats::poll::revoke(self);
+        crate::chats::moderation::revoke(self);
     }
 }
 

@@ -234,6 +234,7 @@ impl App {
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
+            crate::chats::moderation::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
         }
@@ -390,6 +391,7 @@ impl App {
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
+            crate::chats::moderation::cancel(&mut self.model);
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
@@ -576,6 +578,7 @@ impl App {
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
         crate::chats::poll::cancel(&mut self.model);
+        crate::chats::moderation::cancel(&mut self.model);
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -729,6 +732,20 @@ impl App {
                 } => {
                     crate::attachment::fixture::deliver(&mut self.model, document, ticket);
                 }
+                Command::OpenModeration { request, .. } => self.model.ingest(
+                    scope,
+                    tg::Event::ModerationViewed {
+                        request,
+                        result: Err(tg::Failure::Unsupported),
+                    },
+                ),
+                Command::RemoveBasicMember { request, .. } => self.model.ingest(
+                    scope,
+                    tg::Event::ModerationRemoved {
+                        request,
+                        result: Err(tg::Failure::Unsupported),
+                    },
+                ),
                 Command::Contacts { request } => {
                     let contacts = crate::model::fixture::contacts(&self.model);
                     self.model
@@ -1871,6 +1888,9 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.diagnostics.begin_frame();
+        if self.page != Page::Chats || !ctx.input(crate::chats::moderation::input_allowed) {
+            crate::chats::moderation::cancel(&mut self.model);
+        }
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
         if ctx.input(|i| i.viewport().close_requested())
@@ -2149,6 +2169,10 @@ impl eframe::App for App {
         }
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
+        if self.page != Page::Chats || !ctx.input(crate::chats::moderation::input_allowed) {
+            crate::chats::moderation::cancel(&mut self.model);
+        }
+        crate::chats::moderation::revoke(&mut self.model);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);
