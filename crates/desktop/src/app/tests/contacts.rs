@@ -327,12 +327,12 @@ fn escape_closes_only_the_window_over_a_page_or_a_chat() {
         assert!(lab.app.page == Page::Contacts);
 
         lab.app.go(Page::Chats);
-        lab.app.model.open(PeerId(5));
+        lab.app.model.open(PeerId(6));
         lab.draw(vec![]);
         let narrow = size.x < 500.;
         lab.app.settings.profile = !narrow;
         let opener = egui::Id::unique("opener");
-        lab.app.model.details = narrow.then_some((PeerId(5), opener));
+        lab.app.model.details = narrow.then_some((PeerId(6), opener));
         lab.click(ADD);
         let shown = texts(&mut lab);
         for text in ["Новый контакт", "Отмена", "Добавить"] {
@@ -341,16 +341,16 @@ fn escape_closes_only_the_window_over_a_page_or_a_chat() {
         // The chat below must not take the text typed into the window.
         lab.draw(vec![Event::Text("Ю".into())]);
         assert!(texts(&mut lab).iter().any(|text| text.contains('Ю')));
-        assert!(lab.app.model.composer(PeerId(5)).is_empty());
+        assert!(lab.app.model.composer(PeerId(6)).is_empty());
         key(&mut lab, egui::Key::Escape);
         let shown = texts(&mut lab);
         assert!(!has(&shown, "Новый контакт") && has(&shown, ADD));
-        assert_eq!(lab.app.model.primary, Some(PeerId(5)));
+        assert_eq!(lab.app.model.primary, Some(PeerId(6)));
         assert_eq!(lab.app.model.details.is_some(), narrow);
         // The button which opened the window has the focus again.
         key(&mut lab, egui::Key::Enter);
         assert!(has(&texts(&mut lab), "Новый контакт"));
-        assert!(lab.app.model.contacts.listed(PeerId(5)).is_none());
+        assert!(lab.app.model.contacts.listed(PeerId(6)).is_none());
     }
 }
 
