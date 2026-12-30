@@ -362,9 +362,7 @@ async fn acknowledged_short_send_reports_only_confirmed_loaded_folder_activity()
             )]),
         )
         .await;
-        chats::cache(&c.wire, &[user(7, false)], &[])
-            .await
-            .unwrap();
+        chats::cache(&c.wire, &[user(7, false)], &[]).await.unwrap();
         c.targets.names.learn(&[user(7, false)], &[]);
         let loaded_peer = if loaded { peer } else { PeerId(8) };
         let row = DialogMetadata {
