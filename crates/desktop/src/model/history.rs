@@ -10,6 +10,8 @@ impl Timeline {
         self.passive = true;
         self.anchor = anchor;
         self.restore = anchor.is_some();
+        self.restoring_saved = self.restore;
+        self.visible_while_restoring = None;
         if self.loading && self.seeking_anchor() {
             self.history_followups = 7;
         }
@@ -24,15 +26,20 @@ impl Timeline {
                 .is_some_and(|(id, _)| self.before.is_none_or(|first| id.0 < first.0))
     }
 
-    pub(crate) fn activate_history(&mut self) {
-        // Check before leaving passive mode. Even a late page can reindex
-        // the rows and set restore again, so forget the unvisited target.
+    pub(crate) fn cancel_saved_anchor(&mut self) {
+        // The target may have arrived just before this frame's input.
         // Keep ordinary loaded anchors used for layout and manual paging.
-        if self.seeking_anchor() {
+        if std::mem::take(&mut self.restoring_saved) {
             self.history_followups = 0;
-            self.anchor = None;
-            self.restore = false;
+            // Prepending a page changes the meaning of the old pixel offset.
+            // Rebase the input on the row visible in the previous frame.
+            self.anchor = self.visible_while_restoring;
+            self.restore = self.anchor.is_some();
         }
+    }
+
+    pub(crate) fn activate_history(&mut self) {
+        self.cancel_saved_anchor();
         self.passive = false;
     }
 

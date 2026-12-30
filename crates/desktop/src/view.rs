@@ -477,6 +477,66 @@ mod tests {
     }
 
     #[test]
+    fn manual_input_wins_on_the_frame_that_prepends_a_history_page() {
+        for (saved, editor, wheel) in [
+            (410, false, true),
+            (410, false, false),
+            (410, true, false),
+            (310, false, true),
+        ] {
+            let (mut m, rows) = reconnect(saved);
+            let peer = PeerId(1);
+            if !editor {
+                m.dialogs[m.indices[&peer]].unread = 0;
+            }
+            deliver(&mut m, &rows, 451);
+            let ctx = egui::Context::default();
+            render_history(&ctx, &mut m, vec![]);
+            let pos = if editor {
+                ctx.read_response(crate::chat_keys::composer_id(m.scope, peer))
+                    .unwrap()
+                    .interact_rect
+                    .center()
+            } else {
+                pos2(625., 350.)
+            };
+            let action = if wheel {
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., 120.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                }
+            } else {
+                egui::Event::PointerButton {
+                    pos,
+                    pressed: true,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Default::default(),
+                }
+            };
+            deliver(&mut m, &rows, 401);
+            assert!(m.timelines[&peer].restore);
+            assert_eq!(m.timelines[&peer].loading, saved == 310);
+            render_history(&ctx, &mut m, vec![egui::Event::PointerMoved(pos), action]);
+            let t = &m.timelines[&peer];
+            assert!(t.anchor.is_some_and(|(id, _)| id.0 >= 451));
+            if editor {
+                assert!(t.passive);
+                assert_eq!(m.dialog(peer).unwrap().unread, 500);
+            }
+            if saved == 310 {
+                // Already dispatched before input, but no further requests.
+                deliver(&mut m, &rows, 351);
+                render_history(&ctx, &mut m, vec![]);
+                assert!(m.timelines[&peer].anchor.is_some_and(|(id, _)| id.0 >= 451));
+            }
+            assert!(m.commands.is_empty());
+        }
+    }
+
+    #[test]
     fn reconnect_anchor_yields_to_the_editor_before_scrolling() {
         let (mut m, rows) = reconnect(430);
         m.dialogs[m.indices[&PeerId(1)]].unread = 0;
@@ -625,7 +685,7 @@ mod tests {
             ..Settings::default()
         };
         for _ in 0..3 {
-            let _ = ctx.run_ui(
+            let mut frame = ctx.run_ui(
                 egui::RawInput {
                     focused: true,
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -640,6 +700,7 @@ mod tests {
                     chats::render(ui, m, &mut settings, palette, &mut Default::default());
                 },
             );
+            frame.textures_delta.clear();
             m.capture_view();
         }
     }

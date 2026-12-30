@@ -110,6 +110,10 @@ pub struct Timeline {
     pub anchor: Option<(MessageId, f32)>,
     pub at_bottom: bool,
     pub restore: bool,
+    // Keep the user's saved target distinct from resize and search anchors
+    // until the history view actually consumes it.
+    pub(crate) restoring_saved: bool,
+    pub(crate) visible_while_restoring: Option<(MessageId, f32)>,
     pub loading: bool,
     // A different scroll area after a gap must not inherit egui's old offset.
     pub(crate) history_epoch: u64,
@@ -1024,6 +1028,16 @@ impl Model {
             .is_some_and(|error| self.notice.as_ref() == Some(&crate::errors::network(error)))
     }
 
+    fn has_action_warning(&self) -> bool {
+        self.error && self.notice.is_some() && !self.showing_connection_failure()
+    }
+
+    fn late_page_failure(&mut self, error: oblique_telegram::Failure) {
+        if !self.has_action_warning() {
+            self.worker_failure(error);
+        }
+    }
+
     fn worker_failure(&mut self, error: oblique_telegram::Failure) {
         use oblique_telegram::Failure;
         if self.auth == Auth::Offline
@@ -1039,7 +1053,7 @@ impl Model {
         {
             // A retry can fail after a local write error or an uncertain
             // send. Never replace that warning with a connection status.
-            if self.error && self.notice.is_some() && !self.showing_connection_failure() {
+            if self.has_action_warning() {
                 return;
             }
             self.network_error(error);
@@ -1162,7 +1176,7 @@ impl Model {
                     *page = DialogPage::Retry;
                 }
                 if self.auth == Auth::Offline {
-                    self.worker_failure(error);
+                    self.late_page_failure(error);
                 } else {
                     self.network_error(error);
                 }
@@ -1172,7 +1186,7 @@ impl Model {
             Event::HistoryFailed { error, .. } | Event::ReadFailed { error, .. }
                 if self.auth == Auth::Offline =>
             {
-                self.worker_failure(error)
+                self.late_page_failure(error);
             }
             // A fatal failure may follow the worker's offline transition.
             Event::SendFailed { error, .. } | Event::EditFailed { error, .. }
@@ -1773,6 +1787,55 @@ mod tests {
             let retained = error == Failure::Protocol;
             assert_eq!(m.error, retained);
             assert_eq!(m.notice, retained.then(|| crate::errors::network(error)));
+        }
+    }
+
+    #[test]
+    fn late_background_failures_do_not_replace_offline_action_warnings() {
+        use oblique_telegram::Failure;
+        for warning in [None, Some(Failure::Unconfirmed), Some(Failure::Timeout)] {
+            let error = Failure::Protocol;
+            for event in [
+                Event::HistoryFailed {
+                    peer: PeerId(1),
+                    request: 1,
+                    error,
+                },
+                Event::ReadFailed {
+                    peer: PeerId(1),
+                    request: 2,
+                    through: MessageId(3),
+                    error,
+                },
+                Event::DialogsFailed {
+                    archived: false,
+                    error: Failure::Denied,
+                },
+            ] {
+                let expected = warning.unwrap_or(match &event {
+                    Event::DialogsFailed { error, .. } => *error,
+                    _ => error,
+                });
+                let mut m = setup();
+                m.ingest(scope(), Event::Auth(Auth::Offline));
+                if let Some(failure) = warning {
+                    let action = if failure == Failure::Unconfirmed {
+                        Event::SendFailed {
+                            peer: PeerId(1),
+                            request: 1,
+                            error: failure,
+                        }
+                    } else {
+                        Command::Retry(17).failure_scope().failed(failure)
+                    };
+                    m.ingest(scope(), action);
+                }
+                m.ingest(scope(), event);
+                assert_eq!(m.notice, Some(crate::errors::network(expected)));
+                m.ingest(scope(), Event::Auth(Auth::Authorized));
+                assert_eq!(m.notice, Some(crate::errors::network(expected)));
+                assert!(m.error);
+            }
         }
     }
 
