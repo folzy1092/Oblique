@@ -35,16 +35,19 @@ defaults to random on launch. For an explicitly selected import,
 | `maw_studio_bg_fps` | Picker offers 15, 24, 30, 45 and 60 | Clamp to 10–120 |
 | `maw_studio_bg_res` | Picker offers 640, 720, 1024, 1280 and 1600 | Clamp longest edge to 480–1920 physical pixels |
 | `maw_opt_static_md3e` | Boolean | Call `set_still(true)` to freeze Studio |
+| `maw_opt_pause_bg` | Boolean, on by default | Call `set_pause(false)` to keep moving without focus |
+| `maw_opt_lite_glass` | Boolean, off by default | Call `set_lite(true)` to limit the animated scene to 720 pixels and 20 frames/s |
 
 These are mapping APIs. The desktop preferences importer must explicitly
 allow each key before consuming it. A profile contains numeric controls
-and a stillness flag. No external program, shader source, filename or
+and three flags. No external program, shader source, filename or
 account content is accepted here.
 
 ## Rendering, lifetime and failure
 
-* The 18-second phase clock pauses on loss of focus. Minimized, occluded,
-  clipped and disabled surfaces request no animation wakes. Still scenes
+* The 18-second phase clock pauses on loss of focus unless the user turned
+  that off. Minimized, occluded, clipped and disabled surfaces request no
+  animation wakes in either case. Still scenes
   use phase 0.60 for caustics and 0.35 for the other effects. Timer requests
   are upper targets for the effect. Presentation depends on the host.
 * A single RGBA8 render target is reused by the visible window. Split views

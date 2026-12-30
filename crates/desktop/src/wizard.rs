@@ -192,7 +192,10 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
         ("Обводка в режиме стекла", a.glass_border, b.glass_border),
         ("Анимации", a.animations, b.animations),
         ("Анимация при наведении", a.motion, b.motion),
+        (Theme::MD3_SPRING, a.md3_spring, b.md3_spring),
         ("Статичный фон", wa.still(), wb.still()),
+        (oblique_wallpaper::Settings::PAUSE, wa.pause(), wb.pause()),
+        (oblique_wallpaper::Settings::LITE, wa.lite(), wb.lite()),
         ("Вращение аватара", a.spin, b.spin),
         ("Скрывать аватары в списке", a.hide_avatars, b.hide_avatars),
         (Theme::NAME_ACCENT, a.name_accent, b.name_accent),
@@ -224,10 +227,24 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
             active.paste_guard,
             preview.paste_guard,
         ),
+        (
+            "Фон на снимке сообщений",
+            a.shot.background,
+            b.shot.background,
+        ),
+        (
+            "Время на снимке сообщений",
+            !a.shot.hide_date,
+            !b.shot.hide_date,
+        ),
     ] {
         if before != after {
             ui.label(format!("{label}  {} → {}", state(before), state(after)));
         }
+    }
+    let (before, after) = (a.shot.theme_label(), b.shot.theme_label());
+    if before != after {
+        ui.label(format!("Тема снимка  {before} → {after}"));
     }
     if a.mode == b.mode && a.style_flags() != b.style_flags() {
         ui.label("Различаются настройки MD3, скрытые текущим стилем.");
@@ -319,7 +336,7 @@ enum Step {
     UndoReview(Box<UndoReview>),
     Undone(Option<Profile>),
     Source,
-    Preview(Plan),
+    Preview(Box<Plan>),
     Finished(
         Option<Profile>,
         Option<mig::Preferences>,
@@ -372,6 +389,8 @@ pub fn wallpaper(profile: &mig::Preferences) -> oblique_wallpaper::Settings {
         profile.integer("maw_studio_bg_res").unwrap_or(1024).into(),
     );
     settings.set_still(profile.bool("maw_opt_static_md3e").unwrap_or(false));
+    settings.set_pause(profile.bool("maw_opt_pause_bg").unwrap_or(true));
+    settings.set_lite(profile.bool("maw_opt_lite_glass").unwrap_or(false));
     settings
 }
 
@@ -402,6 +421,7 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         speed: profile.integer("maw_anim_speed").unwrap_or(100) as u8,
         animation_fps: profile.integer("maw_anim_fps").unwrap_or(144) as u8,
         motion: profile.bool("maw_anim_hover").unwrap_or(true),
+        md3_spring: profile.bool("md3_expressive").unwrap_or(true),
         shape: profile.integer("maw_avatar_shape").unwrap_or(1) as u8,
         avatar_corners: profile.integer("avatar_corners").unwrap_or(28) as u8,
         name_accent: profile.bool("name_accent").unwrap_or(false),
@@ -422,6 +442,11 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         compact_rail: profile.bool("maw_rail_compact").unwrap_or(false),
         quick_names: profile.bool("maw_quick_bar_show_names").unwrap_or(true),
         rounded_selection: profile.bool("md3_rounded_selection").unwrap_or(true),
+        shot: crate::chats::shot::Prefs {
+            theme: profile.integer("exd_shot_theme").unwrap_or(0) as u8,
+            background: profile.bool("exd_shot_background").unwrap_or(true),
+            hide_date: profile.bool("exd_shot_hide_date").unwrap_or(false),
+        },
         night: None,
     }
 }
@@ -601,7 +626,7 @@ impl Wizard {
             }
             plan.review_against(current.as_ref())?
                 .inspect_storage(&destination)
-                .map(Step::Preview)
+                .map(|plan| Step::Preview(Box::new(plan)))
         });
     }
 
@@ -628,7 +653,7 @@ impl Wizard {
             profile
                 .preview_saved_preset(index, reapply)?
                 .inspect_storage(&destination)
-                .map(Step::Preview)
+                .map(|plan| Step::Preview(Box::new(plan)))
         });
     }
 
@@ -655,7 +680,7 @@ impl Wizard {
                 self.undo = Some(review);
             }
             Ok(Step::Preview(plan)) if !self.cancel.load(Ordering::Acquire) => {
-                self.plan = Some(plan)
+                self.plan = Some(*plan)
             }
             Ok(Step::Finished(profile, patch, predecessor)) => {
                 self.status = Some(
@@ -1065,6 +1090,7 @@ impl Wizard {
                 ui.label(
                     "Текущее оформление и ручные изменения сохранятся. Повторная запись не нужна.",
                 );
+                ui.weak("Чтобы применить набор заново, сначала выберите «Откатить перенос», затем откройте файл ещё раз.");
                 if p.action(ui, "Вернуться без изменений", true).clicked() {
                     self.plan = None;
                 }
