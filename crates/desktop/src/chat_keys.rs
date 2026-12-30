@@ -110,9 +110,11 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
             && (mods == Modifiers::CTRL.plus(Modifiers::COMMAND)
                 || mods == Modifiers::MAC_CMD.plus(Modifiers::COMMAND))
     };
+    let mac = ctx.os().is_mac();
     let pressed = ctx.input_mut(|input| {
         let mut blocked = overlay || !crate::chats::active_window(input) || owner.is_some();
         let mut pressed = None;
+        let mut physical = Modifiers::NONE;
         for (i, event) in input.events.iter().enumerate() {
             match event {
                 Event::Ime(event) => {
@@ -140,13 +142,24 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
                     repeat,
                     pressed: true,
                     ..
-                } => {
-                    blocked |= pressed.is_some();
-                    pressed = Some((i, *key, *modifiers, *repeat));
-                }
+                } => match key {
+                    // egui-winit can deliver the modifier and shortcut key
+                    // in one frame. Keep the shortcut's own modifier snapshot
+                    // authoritative even if every key is already released.
+                    Key::ControlLeft | Key::ControlRight if !mac => physical |= Modifiers::CTRL,
+                    Key::SuperLeft | Key::SuperRight if mac => physical |= Modifiers::MAC_CMD,
+                    Key::ShiftLeft | Key::ShiftRight => physical |= Modifiers::SHIFT,
+                    Key::AltLeft | Key::AltRight => physical |= Modifiers::ALT,
+                    _ => {
+                        blocked |= pressed.is_some();
+                        pressed = Some((i, *key, *modifiers, *repeat));
+                    }
+                },
                 _ => (),
             }
         }
+        // A physical press outside the reported chord is competing input.
+        blocked |= pressed.is_some_and(|(_, _, mods, _)| (mods | physical) != mods);
         if blocked {
             // egui treats Enter, including modified Enter, as a click on
             // the focused button. Never turn a rejected chord into a click.
@@ -365,6 +378,31 @@ mod tests {
     const CTRL: Modifiers = Modifiers::CTRL.plus(Modifiers::COMMAND);
     const CMD: Modifiers = Modifiers::MAC_CMD.plus(Modifiers::COMMAND);
 
+    fn physical(key: Key, modifiers: Modifiers, pressed: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn batch(key: Key, modifiers: Modifiers, held: &[Key]) -> Vec<Event> {
+        let mut events: Vec<_> = held
+            .iter()
+            .map(|&k| physical(k, Modifiers::NONE, true))
+            .collect();
+        events.extend([
+            Event::ModifiersChanged(modifiers),
+            physical(key, modifiers, true),
+            physical(key, modifiers, false),
+        ]);
+        events.extend(held.iter().rev().map(|&k| physical(k, modifiers, false)));
+        events.push(Event::ModifiersChanged(Modifiers::NONE));
+        events
+    }
+
     fn key(key: Key, modifiers: Modifiers) -> Vec<Event> {
         [true, false]
             .map(|pressed| Event::Key {
@@ -404,6 +442,103 @@ mod tests {
             chats::render(ui, m, &mut settings, palette, &mut wallpaper);
         })
         .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn physical_modifiers_in_the_same_frame_preserve_exact_chat_bindings() {
+        use egui::os::OperatingSystem::{Mac, Windows};
+        for (os, command, left, right) in [
+            (Windows, CTRL, Key::ControlLeft, Key::ControlRight),
+            (Mac, CMD, Key::SuperLeft, Key::SuperRight),
+        ] {
+            let ctx = Context::default();
+            ctx.set_os(os);
+            let mut m = model();
+            let shift = command | Modifiers::SHIFT;
+            let alt = command | Modifiers::ALT;
+            for (key, mods, held, expected) in [
+                (Key::F, command, &[left][..], Action::Search),
+                (Key::F, shift, &[Key::ShiftLeft, right], Action::List),
+                (Key::F6, shift, &[left, Key::ShiftRight], Action::PickSecond),
+                (Key::PageUp, command, &[right], Action::Previous),
+                (Key::PageDown, command, &[left], Action::Next),
+                (
+                    Key::ArrowUp,
+                    Modifiers::ALT,
+                    &[Key::AltLeft],
+                    Action::Previous,
+                ),
+                (
+                    Key::ArrowDown,
+                    Modifiers::ALT,
+                    &[Key::AltRight],
+                    Action::Next,
+                ),
+                (Key::Home, alt, &[left, Key::AltRight], Action::First),
+                (Key::End, alt, &[Key::AltLeft, right], Action::Last),
+            ] {
+                ctx.run_ui(
+                    egui::RawInput {
+                        events: batch(key, mods, held),
+                        ..Default::default()
+                    },
+                    |_| assert_eq!(take(&ctx, &m), Some(expected)),
+                )
+                .drop_without_applying_deltas();
+            }
+            m.drafts.insert(1, "Черновик".into());
+            draw(&ctx, &mut m, batch(Key::F6, command, &[right]));
+            assert!(ctx.memory(|mem| mem.has_focus(composer_id(m.scope, PeerId(1)))));
+            draw(&ctx, &mut m, batch(Key::Enter, command, &[left]));
+            assert!(matches!(m.commands.as_slice(),
+                [Command::Send {peer: PeerId(1), text, ..}] if text == "Черновик"));
+        }
+    }
+
+    #[test]
+    fn competing_physical_input_and_repeats_never_authorize_submit() {
+        use egui::os::OperatingSystem::{Mac, Windows};
+        for (os, command, primary, foreign) in [
+            (Windows, CTRL, Key::ControlRight, Key::SuperLeft),
+            (Mac, CMD, Key::SuperRight, Key::ControlLeft),
+        ] {
+            let ctx = Context::default();
+            ctx.set_os(os);
+            let m = model();
+            let check = |events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.memory_mut(|mem| mem.request_focus(composer_id(m.scope, PeerId(1))));
+                        assert_eq!(take(&ctx, &m), None);
+                        assert!(!ui.input(|i| i.key_pressed(Key::Enter)));
+                    },
+                )
+                .drop_without_applying_deltas();
+            };
+            for other in [
+                key(foreign, Modifiers::NONE),
+                key(Key::AltRight, Modifiers::NONE),
+                key(Key::ShiftLeft, Modifiers::NONE),
+                key(Key::F, command),
+                vec![Event::Ime(ImeEvent::Commit("字".into()))],
+                vec![Event::Paste("текст".into())],
+                vec![Event::PointerButton {
+                    pos: egui::Pos2::ZERO,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: command,
+                }],
+            ] {
+                check([batch(Key::Enter, command, &[primary]), other].concat());
+            }
+            // egui derives repeats from keys still held across frames.
+            check(vec![physical(Key::Enter, command, true), Event::Cut]);
+            check(batch(Key::Enter, command, &[primary]));
+        }
     }
 
     #[test]
