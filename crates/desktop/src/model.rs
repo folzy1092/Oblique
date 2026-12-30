@@ -11,6 +11,7 @@ mod find;
 pub(crate) use find::Find;
 pub(crate) mod dialog_search;
 mod draft_versions;
+mod reaction_counts;
 mod retention;
 #[cfg(test)]
 mod scaling;
@@ -77,6 +78,7 @@ pub struct Pending {
 #[derive(Default)]
 pub struct Timeline {
     pub rows: VecDeque<Message>,
+    reactions: HashMap<MessageId, oblique_telegram::ReactionCounts>,
     // Only confirmed history pages advance the cursor. Live edits can arrive first.
     pub before: Option<MessageId>,
     // Sum of retained String capacities, maintained at the row mutation sites.
@@ -191,6 +193,9 @@ impl Timeline {
         self.shared_revision = self.shared_revision.wrapping_add(1);
         match self.rows.binary_search_by_key(&m.id.0, |row| row.id.0) {
             Ok(index) => {
+                // A fresh projection supersedes the whole row. Its optional
+                // aggregates can arrive separately or be omitted altogether.
+                self.reactions.remove(&m.id);
                 self.text_bytes -= self.rows[index].text.capacity();
                 self.rows[index] = m;
             }
@@ -259,6 +264,7 @@ pub struct Model {
     pub shot: Option<crate::chats::shot::Shot>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
+    pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
@@ -304,6 +310,7 @@ impl Model {
             shot: None,
             auth: Auth::Offline,
             qr: None,
+            typing: Default::default(),
             incoming_call: None,
             dialogs: vec![],
             indices: HashMap::new(),
@@ -888,6 +895,7 @@ impl Model {
                 if auth != Auth::Authorized {
                     crate::chats::forward::cancel(self);
                     self.shot = None;
+                    self.typing.clear();
                     self.incoming_call = None;
                     self.settle_consumed(None);
                     self.suspend_view();
@@ -929,8 +937,23 @@ impl Model {
                 crate::chats::forward::cancel(self);
                 self.shot = None;
                 self.incoming_call = None;
+                self.typing.clear();
                 self.auth = Auth::Qr;
                 self.qr = Some(image);
+            }
+            Event::Typing {
+                peer,
+                active,
+                observed,
+            } => {
+                if self.auth == Auth::Authorized
+                    && (self.primary == Some(peer) || self.secondary == Some(peer))
+                    && self.dialog(peer).is_some_and(|d| d.group.is_none())
+                {
+                    self.typing
+                        .apply(peer, active, observed, std::time::Instant::now());
+                }
+                return;
             }
             Event::IncomingCall(hint) => {
                 if self.auth == Auth::Authorized {
@@ -1108,10 +1131,26 @@ impl Model {
                 bytes,
             } => crate::attachment::received(self, document, ticket, bytes),
             Event::Message(m) => {
+                if !m.outgoing && !m.edited {
+                    let now = std::time::Instant::now();
+                    self.typing.apply(m.peer, false, now, now);
+                }
                 self.update_preview(&m);
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
                     t.remove_matches(|r| r.id == m.id);
                     t.live(m);
+                }
+            }
+            Event::ReactionCounts { peer, id, counts } => {
+                if let Some(t) = self.reaction_timeline(peer) {
+                    t.set_reaction_counts(id, counts);
+                }
+            }
+            Event::PageReactionCounts { peer, rows } => {
+                if let Some(t) = self.reaction_timeline(peer) {
+                    for (id, counts) in rows {
+                        t.set_reaction_counts(id, counts);
+                    }
                 }
             }
             Event::Deleted { peer, ids } => self.deleted(peer, ids),

@@ -12,8 +12,10 @@ mod inactive;
 pub(crate) mod indicators;
 mod markers;
 mod pending;
+mod reaction_counts;
 pub(crate) mod schedule;
 pub(crate) mod shot;
+pub(crate) mod typing;
 
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
@@ -809,6 +811,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     let dialog = m.dialog(peer);
     let can_copy = may_copy(m, peer);
+    let direct = can_copy && peer.0 > 0 && dialog.is_some_and(|d| d.group.is_none());
     let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
     let Some(t) = m.timelines.get_mut(&peer) else {
@@ -840,7 +843,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     // Merely opening an authorized session, restoring its layout, or
     // focusing the window is not an interaction with either conversation.
-    if t.passive
+    let mut activate_history = t.passive
+        && jump.is_none()
         && ui.rect_contains_pointer(ui.available_rect_before_wrap())
         && ui.input(|i| {
             active_window(i)
@@ -848,10 +852,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     || i.events
                         .iter()
                         .any(|e| matches!(e, egui::Event::MouseWheel { .. })))
-        })
-    {
-        t.passive = false;
-    }
+        });
     // Search navigation is local and passive. Never insert sparse server
     // results into the continuous history or acknowledge unseen messages.
     let now = ui.input(|i| i.time);
@@ -982,7 +983,19 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             // The same inset positions the paint, hit rectangle and scroll row.
             let header = markers.show(ui, base + vec2(0., top), upper.title);
             let inset = header.ceil() + if upper.joined { 0. } else { heights::TOP };
-            let height = inset + size.y + heights::BOTTOM;
+            let reactions = if direct && message.peer == peer {
+                reaction_counts::Strip::layout(
+                    ui,
+                    message,
+                    t.reaction_counts(message.id),
+                    bubble_width,
+                    p,
+                )
+            } else {
+                None
+            };
+            let height =
+                inset + size.y + reactions.as_ref().map_or(0., |r| r.height) + heights::BOTTOM;
             let changed = t.heights.measure(index, height);
             if changed {
                 ui.ctx().request_repaint();
@@ -1012,6 +1025,19 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 base.x + 7.
             };
             let bubble = Rect::from_min_size(pos2(x, base.y + top + inset), size);
+            // A strip can remain visible after the text scrolls away. It
+            // never extends the message hit target or its read boundary.
+            if let Some(strip) = &reactions {
+                let origin = if message.outgoing {
+                    bubble.right_bottom()
+                } else {
+                    bubble.left_bottom()
+                };
+                strip.paint(ui, origin, visible, p);
+                if activate_history && strip.pressed(ui, origin, visible) {
+                    activate_history = false;
+                }
+            }
             // Overscan participates in measurement only. The paint clip can
             // extend past the actual viewport, especially on a first frame.
             if !bubble.intersect(visible).is_positive() {
@@ -1038,7 +1064,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     galley.text(),
                 )
             });
-            if message.edited {
+            if let Some(strip) = &reactions {
+                ui.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_description(strip.description(message.edited));
+                });
+            } else if message.edited {
                 ui.ctx().accesskit_node_builder(response.id, |node| {
                     node.set_description("Сообщение изменено");
                 });
@@ -1114,6 +1144,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         }
         ui.set_height(t.heights.top(n));
     });
+    if activate_history {
+        t.passive = false;
+    }
     // Record the position after egui handles scrolling and bottom stickiness.
     // A split or resize can invalidate every earlier row's measured height.
     let y = scroll.state.clamped_offset().y;
@@ -1231,17 +1264,36 @@ fn pane(
                             m.primary = m.secondary.take();
                         }
                     }
+                    let width = (ui.available_width()
+                        - if wide && !secondary { 133. } else { 48. })
+                    .max(0.);
+                    let remaining = m.typing.remaining(peer, std::time::Instant::now());
+                    let hint = if remaining.is_some() && width >= 150. {
+                        78.
+                    } else {
+                        0.
+                    };
                     let title_button = ui.add_sized(
-                        [
-                            ui.available_width() - if wide && !secondary { 133. } else { 48. },
-                            33.,
-                        ],
+                        [(width - hint).max(0.), 33.],
                         egui::Label::new(
                             RichText::new(&title).size(16.).strong().color(p.chat_name),
                         )
                         .truncate()
                         .sense(Sense::click()),
                     );
+                    if let Some(ttl) = remaining {
+                        ui.ctx().request_repaint_after(ttl);
+                        if hint > 0. {
+                            ui.add_sized(
+                                [hint - ui.spacing().item_spacing.x, 33.],
+                                egui::Label::new(
+                                    RichText::new("печатает…").size(12.).color(p.primary),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        }
+                    }
                     let mut opener = title_button.clicked().then_some(title_button.id);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if wide && !secondary {
@@ -1534,6 +1586,7 @@ pub fn render(
         m.guard.pending = None;
     }
     if !active || m.primary.is_none() {
+        m.typing.clear();
         forward::cancel(m);
         m.shot = None;
     }
@@ -1629,6 +1682,15 @@ pub fn render(
         return route;
     };
     let split = ui.available_width() >= 720.;
+    if active && m.auth == oblique_telegram::Auth::Authorized {
+        let direct = |peer: &PeerId| m.dialog(*peer).is_some_and(|d| d.group.is_none());
+        let visible = m.primary.filter(direct);
+        let side = m.secondary.filter(|peer| split && direct(peer));
+        m.typing
+            .sync(m.scope, visible, side, std::time::Instant::now());
+    } else {
+        m.typing.clear();
+    }
     keys.focus_panes(ui.ctx(), m, split);
     let mut style = ChatAppearance {
         palette: p,
