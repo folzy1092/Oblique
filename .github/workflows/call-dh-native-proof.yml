@@ -92,6 +92,37 @@ jobs:
           $ErrorActionPreference = 'Stop'
           # Official NOTES-WINDOWS.md: use the x64 VS developer environment,
           # Perl Configure VC-WIN64A, NASM, nmake. No machine-wide installation.
+          # The hosted image has no NASM. Use only the exact official portable
+          # NASM 3.02 archive; corroborated by ScoopInstaller/Main manifest
+          # blob 7d18eaccdacfb538a3884a7075b0c4d39b2fdd03 and independently
+          # hashed from the publisher's HTTPS download. Do not execute an
+          # installer or an unverified archive member.
+          $nasmArchive = Join-Path $env:CALL_DH_BUILD 'nasm-3.02-win64.zip'
+          Invoke-WebRequest -Uri 'https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip' -OutFile $nasmArchive
+          if ((Get-FileHash -Algorithm SHA256 $nasmArchive).Hash -ne '161d0bfaff53c2f9e9f3e69fd0672323ebabafd1268976a5cec11be92a19aee7') {
+            throw 'NASM archive digest mismatch'
+          }
+          $env:CALL_DH_NASM = Join-Path $env:CALL_DH_BUILD 'nasm'
+          New-Item -ItemType Directory -Path $env:CALL_DH_NASM -ErrorAction Stop | Out-Null
+          $nasm = Join-Path $env:CALL_DH_NASM 'nasm.exe'
+          $zip = [IO.Compression.ZipFile]::OpenRead($nasmArchive)
+          try {
+            $entries = @($zip.Entries | Where-Object FullName -CEQ 'nasm-3.02/nasm.exe')
+            if ($entries.Count -ne 1 -or $entries[0].Length -ne 1969664) {
+              throw 'Wrong NASM archive member'
+            }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $nasm, $false)
+          } finally {
+            $zip.Dispose()
+          }
+          if ((Get-FileHash -Algorithm SHA256 $nasm).Hash -ne '04ec2385879f7e1c45dbe76c4020970555de48eeb97c23f59620ede061328f51') {
+            throw 'NASM executable digest mismatch'
+          }
+          $nasmVersion = & $nasm -v
+          if ($LASTEXITCODE -ne 0 -or -not ($nasmVersion -match '^NASM version 3\.02(?:\s|$)')) {
+            throw 'Wrong native NASM version'
+          }
+          $nasmVersion
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if ($LASTEXITCODE -ne 0 -or @($vs).Count -ne 1 -or !$vs) { throw 'MSVC not available' }
@@ -109,10 +140,8 @@ jobs:
           where cl.exe || exit /b 1
           where nmake.exe || exit /b 1
           where perl.exe || exit /b 1
-          where nasm.exe || (
-            echo NASM unavailable on hosted image; no fallback or machine-wide install
-            exit /b 1
-          )
+          set "PATH=%CALL_DH_NASM%;%PATH%"
+          where nasm.exe || exit /b 1
           perl -v || exit /b 1
           nasm -v || exit /b 1
           cd /d "%CALL_DH_BUILD%\openssl-3.5.10" || exit /b 1
