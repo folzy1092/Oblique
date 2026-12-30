@@ -1,109 +1,99 @@
-# F-03: Message Shot, isolated rendering core
+# F-03 Message Shot
 
-**Status: partial implementation, not exposed by the UI.** Base
-`8f4cfc5e83c11d35e181c9d9e62ce3c84d991f72`. The parallel `windows-local`
-branch at `dbdac7e99ed6a47df2124fdbf7f25a0dc8ebc459` owns the desktop
-chat entry points, state and manifest; this work does not edit them or
-`Cargo.lock`. SCOPE F-03 and PARITY_MATRIX MOD.exd_message_shot remain
-open. The future UI must not export real messages until its permission
-adapter is verified.
+The desktop client integrates the [Rust compositor](../crates/desktop/src/chats/message_shot/mod.rs)
+from PR #1 (`77fbd89`). In a direct chat, open an eligible text message's
+context menu and choose **Снимок сообщения…**. The client checks access,
+then shows a preview. **Копировать изображение** starts a separate check
+and renders a fresh image for the clipboard. Saving a PNG to disk remains
+open, as do F-03 and `MOD.exd_message_shot`.
 
-## Contract and reference
+The interaction follows MawGram's `exd_message_shot` and
+[AyuGram Desktop Message Shot](https://github.com/AyuGram/AyuGramDesktop/blob/b4ae06c3e4b9831027c863e5dbb0a70fe8b66404/Telegram/SourceFiles/ayu/features/message_shot/message_shot.cpp).
+The reference is GPLv3 and credits @Radolyn (2026). Oblique's original
+Rust implementation follows the project's GPL-3.0-or-later license.
+It composes selected message data without capturing the screen or copying
+upstream code or assets.
 
-Like the existing MawGram `exd_message_shot` and
-[AyuGram Desktop Message Shot](https://github.com/AyuGram/AyuGramDesktop/blob/b4ae06c3e4b9831027c863e5dbb0a70fe8b66404/Telegram/SourceFiles/ayu/features/message_shot/message_shot.cpp),
-the intended interaction is select messages → render a dedicated preview
-→ explicitly copy/save a PNG, not a screen capture. The reference is
-GPLv3, its source credits @Radolyn (2026). This core is an original Rust
-implementation of the visible idea; no upstream code or assets were
-copied. It follows Oblique's GPL-3.0-or-later licensing.
+## Selection and permission checks
 
-The new core composes ordinary selected text only: one account, one chat,
-one loaded history generation, chronological ID order, compact incoming
-and outgoing bubbles, two readable solid palettes or a transparent
-background, optional author/timestamp visibility. Hiding author names is
-**metadata-only**: the exact body can still identify people. No fabricated
-avatar, sender name, date, reaction, badge, font fallback or media preview
-is added.
+1. The [desktop adapter](../crates/desktop/src/chats/shot.rs) binds the
+   selection to the account, generation, visible chat and exact loaded
+   rows. **Добавить предыдущее** adds the preceding eligible row in the
+   loaded history, up to eight rows in total. **Убрать первое** removes
+   the oldest selected row. The UI always omits sender names. **The text
+   itself may identify people.** Light or dark bubbles, background
+   transparency and timestamp visibility can be changed for this preview.
+2. Opening the preview, changing the selection or options, and requesting
+   a copy each issue a new `CheckShot`. The [Telegram worker](../crates/telegram/src/shot.rs)
+   uses [direct chat checks](../crates/telegram/src/documents.rs) and
+   fetches the exact selected IDs with `messages.getMessages`. It checks
+   plain text eligibility, peer, sender when present, direction, message
+   ID, date, visible edit status and body. Missing or changed rows,
+   restricted or expiring content, an incomplete response or a failed
+   permission check reject the entire selection. The offline lab simulates
+   approval for its synthetic fixture.
+3. The worker limits each check to 12 seconds. The desktop accepts only
+   the current request's result and checks the loaded rows again. It
+   rejects a result or completed render at 15 seconds from the request.
+   The selection expires 30 seconds after the latest request. Escape,
+   cancellation, loss of focus, hiding the selected pane, edits, deletion,
+   lock or loss of authorization discard the preview and revoke pending
+   checks. Late replies cannot authorize another request.
+4. Only a fresh, successful render for an explicit copy reaches
+   `egui::Context::copy_image`. The cached preview texture grants no
+   permission to copy. A remote change after the final check can still
+   race the handoff. Closing the preview cannot recall an image already
+   handed to the operating system.
 
-The call site must supply explicit positive authorization for the current
-ordinary chat **and** every loaded selected ordinary text row. Absence of
-a protected flag is not an authorization. Unknown, unselected, missing,
-protected, secret, ephemeral, expired/deleted, unsupported, duplicate,
-cross-account/chat or stale generation rows reject the entire selection
-before any rasterization. No retrieval or network requests occur. Locked,
-disconnected or unknown account state cannot be treated as authorized.
+## Rendering and limits
 
-`render_preview` returns straight RGBA; `render_png` rerenders a supplied
-fresh selection using the same options and typography. They do not read
-or write files, post messages, call the network, copy to the clipboard or
-retain real chat data. PNG contains only image chunks (no text or identity
-metadata). The UI must clear its preview buffers and
-zero lifecycle-managed copies when the account locks or changes, messages
-disappear/edit, authorization changes, or selection is cancelled. It can
-transfer preview pixels via `Preview::into_rgba` without creating another
-copy and use the desktop's existing zeroization facilities. This isolated
-core does not guarantee secure erasure of memory, GPU pixels or encoded
-bytes returned to the adapter. Before copy/save the controller must resolve the selected
-IDs again, obtain fresh permissions and rebuild from the currently loaded
-rows. It must not export the existing preview after reauthorization has
-failed. Do not retain selected texts after close, log/export previews to
-telemetry, use a real chat in tests, or expose an OS screenshot bypass.
+The compositor validates the entire selection before rasterization. The
+caller must supply `ChatAccess::ConfirmedOrdinary` and
+`RowAccess::ConfirmedOrdinaryText` for every selected row in the same
+nonzero scope. Unknown access, duplicate IDs, unselected rows and mixed
+scopes fail the operation. The core orders rows by message ID. It performs
+no network, file or clipboard operations.
 
-## Typography and resource gates
+`render_preview` returns straight-alpha RGBA. The adapter takes ownership
+with `Preview::into_rgba` and converts the pixels to an egui image. It
+zeroizes this intermediate buffer and the selected text copies it owns
+when dropped. This provides no secure erasure guarantee for every copy
+in memory, GPU resources or the system clipboard. Keep message text and
+preview data out of logs and telemetry. Use only synthetic data in tests.
 
-The core accepts a trusted local `TextRasterizer` contract with explicit
-role/font sizes (20/16/14 px), max width and height. The adapter must
-shape and wrap the complete string with existing egui font definitions
-and reject unsupported glyphs or resource overflow explicitly, never
-truncate or silently return a simplified fake font. Core checks mask size,
-coverage and remaining image budget. The native font adapter is **not
-implemented yet**; unit tests use deterministic synthetic coverage masks
-only. Native PNG composition is dependency-free: RGBA rows, PNG filters
-None, CRC, zlib/Adler and bounded stored DEFLATE blocks streamed from
-scanlines. This intentionally trades PNG size for a tiny isolated codec and
-predictable memory; the production adapter can later use the workspace's
-existing PNG encoder once lockfile ownership is resolved.
+The [font adapter](../crates/desktop/src/chats/shot/raster.rs) uses a private
+egui atlas at one pixel per point. The `TextRasterizer` contract specifies
+20 px body text, 16 px sender names and 14 px timestamps. Missing glyphs,
+elided text and invalid or oversized coverage masks fail rendering.
+The desktop uses a 720 px image width and checks both dimensions against
+the device texture limit before preview or copy.
 
-Caps: 64 rows, 4 KiB per body, 32 KiB visible text total, 320–1200 px width,
-8192 px height, 8,000,000 pixels (32 MB RGBA), bounded font rasterizer
-inputs and output. Failures are typed and do not contain user text or
-identities. Alpha coverage and bubble geometry are independently checked.
-In-memory encoding reserves bounded output and does not allocate another
-whole filtered raster.
+The core supports 1–64 messages, up to 4 KiB per body and 32 KiB of
+visible UTF-8 text in total, including visible metadata. Width is limited
+to 320–1200 px, height to 8192 px and area to 8,000,000 pixels.
+`render_png` renders the supplied selection again and encodes scanlines
+in bounded stored DEFLATE blocks. The result contains only IHDR, IDAT
+and IEND chunks. The desktop clipboard path uses the raw image.
 
-## Remaining integration and acceptance
+## Evidence and remaining checks
 
-| ID | Stage | Status / proof required |
+| ID | Stage | Current evidence and gaps |
 |---|---|---|
-| MS-01 | Selection policy | Isolated core tested on synthetic data; real authority adapter not wired |
-| MS-02 | PNG and preview compositor | Native Rust isolated tests, not connected to app |
-| MS-03 | Existing egui shaping + actual theme, layout/scale, accessibility | Pending after shared UI merge |
-| MS-04 | Selection toolbar and keyboard, preview options, explicit clipboard/save, cancel/lock/deletion invalidation | Pending |
-| MS-05 | Direct/chat-level permission proof for loaded messages, freshness and authorization checks, recheck at handoff | Pending; current TextKind::Plain/transport filtering is insufficient |
-| MS-06 | Media, avatars, reactions, badges, reply rendering, protected-content rejection | Unsupported; separate review required |
-| MS-07 | Native Windows/macOS signed package tests, real visual comparison on synthetic fixture | Pending |
+| MS-01 | Selection | One direct chat and up to eight adjacent loaded rows. Noncontiguous selection is pending. |
+| MS-02 | PNG and preview | Standalone tests compare the encoded image with preview pixels. File export is pending. |
+| MS-03 | Fonts and layout | Tests cover Russian text, missing glyphs and texture limits. Pixel parity and accessibility remain open. |
+| MS-04 | Interaction | [Windows checks](reviews/windows-wave2.md) covered one and two messages and cancellation. Tests inspect the egui copy command without changing the system clipboard. |
+| MS-05 | Authority | Scripted reads cover cancellation, incomplete replies and changed permissions between preview and copy. Live Telegram interoperability remains unverified. |
+| MS-06 | Other content | Media, avatars, reactions, badges and reply context are omitted. |
+| MS-07 | Platforms | Signed packages and comparison on a physical macOS device remain pending. |
 
-After the concurrent branch lands, the integration owner should attach
-the module from `chats.rs`, reuse the current history and existing
-font/theme layout, make the first copy/save path reachable only when
-MS-04–05 are proven and preserve the ordinary message actions. Verify
-single/multiple/noncontiguous selection, both theme modes, transparent
-background, long Russian and Latin text, Unicode shaping, exact selected
-order, clipboard/save dialogs, cancellation and authorization revocation.
-
-A new Cargo-discovered integration test target
-`crates/desktop/tests/message_shot_core.rs` includes the same isolated
-module without adding it to the application or changing the manifest or
-lockfile. Once the pinned workspace toolchain is available, run
-`cargo test --locked -p oblique --test message_shot_core`.
-
-Offline standalone tests (no Cargo.lock changes, no Telegram session):
+Run these checks with cached dependencies and synthetic data. The first
+command exercises the desktop adapter, the second tests the scripted
+transport and the third runs the compositor in isolation. Its tests also
+run in the full desktop binary suite.
 
 ```sh
-rustc --edition 2024 --test crates/desktop/src/chats/message_shot/mod.rs -o /tmp/message-shot-core-tests
-/tmp/message-shot-core-tests
+cargo test --locked --offline -p oblique --features lab --bin oblique -- chats::shot:: lock_revokes_shot
+cargo test --locked --offline -p oblique-telegram --lib -- account::tests::shot::
+cargo test --locked --offline -p oblique --test message_shot_core
 ```
-
-The project's pinned native toolchain and device UI have not been tested
-by this isolated pass. Do not change the F-03 status to verified.
