@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "base_sha": "8ad68182b11951c57625f34add8f3099cf24b9b4",
-  "observed_at": "2026-12-30T23:15:00Z",
+  "base_sha": "df03b65d9e50dd91216848ba068e559244ebbb7b",
+  "observed_at": "2026-12-30T23:17:30.237Z",
   "method": "docs/RUST_PORT.md 20-scenario rubric (0–4); owner removed active-auth transfer #12. Equal weights; actual merged main only. This is expert implementation estimate, not lines of Rust or formal acceptance. Core subset 01–10,15,16,18,19. Update only with reviewed evidence for a new main milestone, preserve stable IDs and never infer from PR count.",
   "scenarios": [
     {
@@ -86,7 +86,7 @@
       "id": 15,
       "title": "Прием и отправка вложений",
       "score": 1,
-      "evidence": "Ограниченный обычный личный диалог, текстовый документ до 256 КиБ; общий обмен медиа открыт."
+      "evidence": "#42 df03b65d: проверяемые ограниченные диапазоны документа (64 КиБ, суммарный предел 256 КиБ), независимое ревью и точный Windows CI52858558765 зелёные; без постоянного возобновления и общего обмена медиа. На устройстве не проверено."
     },
     {
       "id": 16,
