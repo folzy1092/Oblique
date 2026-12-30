@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "base_sha": "6a17d4d02f9cb885388cf4671472936339c83796",
-  "observed_at": "2026-12-30T21:28:11.745Z",
+  "base_sha": "dd0402298a3d60627fe1cd27fd1e6a33ceb8e213",
+  "observed_at": "2026-12-30T21:45:24.685Z",
   "method": "docs/RUST_PORT.md 20-scenario rubric (0–4); owner removed active-auth transfer #12. Equal weights; actual merged main only. This is expert implementation estimate, not lines of Rust or formal acceptance. Core subset 01–10,15,16,18,19. Update only with reviewed evidence for a new main milestone, preserve stable IDs and never infer from PR count.",
   "scenarios": [
     {
@@ -44,7 +44,7 @@
       "id": 7,
       "title": "Группы и участники",
       "score": 1,
-      "evidence": "Детали группы частично доступны; управление участниками и права не завершены."
+      "evidence": "Детали группы частично доступны. Обычные опросы (открытие, голосование, отзыв голоса) добавлены #40 dd040229, нативные 787+860 без ошибок. Список участников, управление и полная проверка не завершены; балл главы пока не повышен."
     },
     {
       "id": 8,
