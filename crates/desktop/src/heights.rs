@@ -1,48 +1,124 @@
-//! Store corrections to a constant row estimate in a sparse Fenwick tree.
-//! Scrolling and layout never traverse the full chat to measure offscreen text.
-use std::collections::HashMap;
-// A one-line message is 38 points tall. The first in a group has a
-// six-point top margin, and every message has a two-point bottom margin.
+//! Sparse page index for the chat timeline. Measuring one distant window
+//! never allocates the intervening history or visits its messages.
 pub const TOP: f32 = 6.;
 pub const BOTTOM: f32 = 2.;
 pub const BODY: f32 = 38.;
 const BASE: f32 = BODY + TOP + BOTTOM;
 const BLOCK: usize = u64::BITS as usize;
+const WORDS: usize = 16;
+const PAGE: usize = BLOCK * WORDS;
+
 #[derive(Default)]
 pub struct Heights {
     width: u32,
     count: usize,
-    correction: HashMap<usize, f32>,
-    measured: HashMap<usize, f32>,
-    // One bit per attached single-line row. Only whole blocks contribute
-    // to the tree, so a run of short messages stays sparse.
-    attached: HashMap<usize, u64>,
+    pages: Vec<Page>,
 }
+
+// A bit is sufficient for a joined single-line message. Other nonstandard
+// heights (e.g. date headers) are rare and sorted within each page.
+#[derive(Default)]
+struct Page {
+    start: usize,
+    joined: [u64; WORDS],
+    // Inclusive population count through each word, at most PAGE.
+    counts: [u16; WORDS],
+    custom: Vec<Change>,
+    // Fenwick sum over *allocated pages*, independent of logical row count.
+    // Convert to the UI's f32 only after combining the complete offset.
+    // Large histories otherwise accumulate rounding on every row update.
+    tree: f64,
+}
+struct Change {
+    at: u16,
+    delta: f32,
+    through: f64,
+}
+impl Page {
+    fn extra(&self, row: usize) -> f32 {
+        let at = row % PAGE;
+        if self.joined[at / BLOCK] & (1 << (at % BLOCK)) != 0 {
+            return -TOP;
+        }
+        self.custom
+            .binary_search_by_key(&(at as u16), |c| c.at)
+            .map_or(0., |i| self.custom[i].delta)
+    }
+    fn prefix(&self, at: usize) -> f64 {
+        let word = at / BLOCK;
+        let whole = if word == 0 { 0 } else { self.counts[word - 1] };
+        let mask = (1u64 << (at % BLOCK)) - 1;
+        let joined = whole + (self.joined[word] & mask).count_ones() as u16;
+        let n = self.custom.partition_point(|c| usize::from(c.at) < at);
+        let other = if n == 0 {
+            0.
+        } else {
+            self.custom[n - 1].through
+        };
+        other - f64::from(TOP) * f64::from(joined)
+    }
+    fn total(&self) -> f64 {
+        self.custom.last().map_or(0., |c| c.through)
+            - f64::from(TOP) * f64::from(self.counts[WORDS - 1])
+    }
+    fn replace(&mut self, row: usize, old: f32, new: f32) {
+        let at = (row % PAGE) as u16;
+        if old == -TOP || new == -TOP {
+            let word = usize::from(at) / BLOCK;
+            self.joined[word] ^= 1 << (usize::from(at) % BLOCK);
+            for n in &mut self.counts[word..] {
+                if new == -TOP {
+                    *n += 1;
+                } else {
+                    *n -= 1;
+                }
+            }
+        }
+        let custom = |v| if v == -TOP { 0. } else { v };
+        let (from, to) = (custom(old), custom(new));
+        if from == to {
+            return;
+        }
+        let i = self.custom.partition_point(|c| c.at < at);
+        if to == 0. {
+            self.custom.remove(i);
+        } else if from == 0. {
+            let through = if i == 0 {
+                0.
+            } else {
+                self.custom[i - 1].through
+            };
+            self.custom.insert(
+                i,
+                Change {
+                    at,
+                    delta: to,
+                    through,
+                },
+            );
+        } else {
+            self.custom[i].delta = to;
+        }
+        for c in &mut self.custom[i..] {
+            c.through += f64::from(to) - f64::from(from);
+        }
+    }
+}
+
 impl Heights {
     pub fn invalidate(&mut self) {
         *self = Self::default();
     }
-    // Keep a deep offset in the same message when row indices change.
-    // Only the surviving anchor needs its measurement before the next layout.
     pub fn reindex(&mut self, count: usize, anchor: Option<(usize, usize)>) {
         let old = std::mem::take(self);
         if let Some((before, after)) = anchor {
             self.width = old.width;
             self.count = count;
-            if let Some(&extra) = old.measured.get(&before) {
-                self.measure(after, BASE + extra);
-            } else if old
-                .attached
-                .get(&(before / BLOCK))
-                .is_some_and(|bits| bits & (1 << (before % BLOCK)) != 0)
-            {
-                self.measure(after, BASE - TOP);
+            if let Ok(i) = old.locate(before) {
+                self.measure(after, BASE + old.pages[i].extra(before));
             }
         }
     }
-    // A stored scroll offset may be hundreds of pixels into a tall message.
-    // Rebase surviving measurements so the first frame after reopening
-    // resolves that offset to the same row, even before text layout runs.
     pub fn discard_prefix(&mut self, rows: usize) {
         if rows == 0 {
             return;
@@ -53,24 +129,51 @@ impl Heights {
         }
         self.width = old.width;
         self.count = old.count - rows;
-        drop(old.correction);
-        // Rebase whole masks even when the cut is inside a block.
         let skip = rows / BLOCK;
         let shift = rows % BLOCK;
-        for (block, bits) in old.attached {
-            if let Some(dst) = block.checked_sub(skip) {
-                self.add_attached(dst, bits >> shift);
-                if shift != 0 && dst > 0 {
-                    self.add_attached(dst - 1, bits << (BLOCK - shift));
+        for page in old.pages {
+            if page.start.saturating_add(PAGE) <= rows {
+                continue;
+            }
+            // Split at most two destination words per surviving word.
+            for (j, bits) in page.joined.into_iter().enumerate() {
+                if bits != 0
+                    && let Some(dst) = (page.start / BLOCK + j).checked_sub(skip)
+                {
+                    self.merge_word(dst, bits >> shift);
+                    if shift != 0 && dst != 0 {
+                        self.merge_word(dst - 1, bits << (BLOCK - shift));
+                    }
+                }
+            }
+            for c in page.custom {
+                if let Some(index) = (page.start + usize::from(c.at)).checked_sub(rows) {
+                    self.measure(index, BASE + c.delta);
                 }
             }
         }
-        for (row, extra) in old.measured {
-            if let Some(index) = row.checked_sub(rows) {
-                self.measure(index, BASE + extra);
-            }
+        self.rebuild();
+    }
+
+    // Rebase only. Fragments originate from disjoint source rows. Defer
+    // rebuilding the page sums until all fragments have been placed.
+    fn merge_word(&mut self, word: usize, bits: u64) {
+        if bits == 0 {
+            return;
+        }
+        let row = word * BLOCK;
+        let i = self.locate(row).unwrap_or_else(|i| {
+            self.insert(i, row);
+            i
+        });
+        let page = &mut self.pages[i];
+        let offset = word % WORDS;
+        page.joined[offset] |= bits;
+        for n in &mut page.counts[offset..] {
+            *n += bits.count_ones() as u16;
         }
     }
+
     /// Returns true when a previous layout was discarded for a width change.
     pub fn prepare(&mut self, width: f32, n: usize) -> bool {
         let width = width.round() as u32;
@@ -82,71 +185,96 @@ impl Heights {
         self.count = n;
         reflow
     }
-    fn correct(&mut self, mut i: usize, delta: f32) {
-        while i <= self.count.max(1 << 20) {
-            let entry = self.correction.entry(i).or_default();
-            *entry += delta;
-            if *entry == 0. {
-                self.correction.remove(&i);
+    fn locate(&self, row: usize) -> Result<usize, usize> {
+        let start = row / PAGE * PAGE;
+        // Most scrolls cover one contiguous span. Even a single measurement
+        // at the end of a long chat only creates the page it needs.
+        if let Some(first) = self.pages.first() {
+            if start < first.start {
+                return Err(0);
             }
-            i += i & i.wrapping_neg();
+            let i = (start - first.start) / PAGE;
+            if self.pages.get(i).is_some_and(|p| p.start == start) {
+                return Ok(i);
+            }
+        }
+        self.pages.binary_search_by_key(&start, |p| p.start)
+    }
+    fn prefix(&self, mut n: usize) -> f64 {
+        let mut total = 0.;
+        while n != 0 {
+            total += self.pages[n - 1].tree;
+            n &= n - 1;
+        }
+        total
+    }
+    fn insert(&mut self, i: usize, row: usize) {
+        let mut page = Page {
+            start: row / PAGE * PAGE,
+            ..Page::default()
+        };
+        // Many inactive chats only retain the last 50 rows.
+        if self.pages.len() == self.pages.capacity() && self.pages.len() < 4 {
+            self.pages.reserve_exact(1);
+        }
+        if i == self.pages.len() {
+            page.tree = self.prefix(i) - self.prefix(i & (i + 1));
+            self.pages.push(page);
+            return;
+        }
+        self.pages.insert(i, page);
+        // A deep jump may introduce a previously missing page. Only the
+        // page index has changed, so rebuild it from cached page totals.
+        self.rebuild();
+    }
+    fn rebuild(&mut self) {
+        for p in &mut self.pages {
+            p.tree = p.total();
+        }
+        for i in 0..self.pages.len() {
+            let delta = self.pages[i].tree;
+            if let Some(next) = self.pages.get_mut(i | (i + 1)) {
+                next.tree += delta;
+            }
         }
     }
-
-    fn add_attached(&mut self, block: usize, bits: u64) {
-        if bits != 0 {
-            *self.attached.entry(block).or_default() |= bits;
-            self.correct((block + 1) * BLOCK, -TOP * bits.count_ones() as f32);
-        }
-    }
-
     pub fn measure(&mut self, row: usize, height: f32) -> bool {
         if row >= self.count || !height.is_finite() {
             return false;
         }
         let extra = height.ceil().max(BODY + BOTTOM) - BASE;
-        let block = row / BLOCK;
-        let bit = 1 << (row % BLOCK);
-        let mask = self.attached.get(&block).copied().unwrap_or_default();
-        let was_attached = mask & bit != 0;
-        let attached = extra == -TOP;
-        if attached && was_attached {
+        let (i, old) = match self.locate(row) {
+            Ok(i) => (i, self.pages[i].extra(row)),
+            Err(_) if extra == 0. => return false,
+            Err(i) => {
+                self.insert(i, row);
+                (i, 0.)
+            }
+        };
+        if extra == old {
             return false;
         }
-        let old = self.measured.get(&row).copied().unwrap_or_default();
-        if attached {
-            self.add_attached(block, bit);
-        } else if was_attached {
-            if mask == bit {
-                self.attached.remove(&block);
-            } else {
-                self.attached.insert(block, mask ^ bit);
+        let page = &mut self.pages[i];
+        page.replace(row, old, extra);
+        if page.custom.is_empty() && page.counts[WORDS - 1] == 0 {
+            self.pages.remove(i);
+            self.rebuild();
+        } else {
+            let mut j = i;
+            while j < self.pages.len() {
+                self.pages[j].tree += f64::from(extra) - f64::from(old);
+                j |= j + 1;
             }
-            self.correct((block + 1) * BLOCK, TOP);
         }
-        let individual = if attached { 0. } else { extra };
-        if individual != old {
-            if individual == 0. {
-                self.measured.remove(&row);
-            } else {
-                self.measured.insert(row, individual);
-            }
-            self.correct(row + 1, individual - old);
-        }
-        attached != was_attached || individual != old
+        true
     }
     pub fn top(&self, idx: usize) -> f32 {
-        let mut i = idx.min(self.count);
-        let mut total = BASE * (i as f32);
-        if let Some(bits) = self.attached.get(&(i / BLOCK)) {
-            let prefix = (1u64 << (i % BLOCK)) - 1;
-            total -= TOP * (bits & prefix).count_ones() as f32;
-        }
-        while i > 0 {
-            total += self.correction.get(&i).copied().unwrap_or_default();
-            i &= i - 1;
-        }
-        total
+        let row = idx.min(self.count);
+        let extra = match self.locate(row) {
+            Ok(i) => self.prefix(i) + self.pages[i].prefix(row % PAGE),
+            Err(i) => self.prefix(i),
+        };
+        (f64::from(BASE) * row as f64 + extra) as f32
     }
     pub fn row(&self, y: f32) -> usize {
         let (mut lo, mut hi) = (0, self.count);
@@ -172,8 +300,12 @@ mod tests {
             assert!(h.measure(i, 40.));
             assert!(!h.measure(i, 40.));
         }
-        assert_eq!(h.attached.len(), 64);
-        assert!(h.measured.is_empty() && h.correction.len() < 100);
+        assert_eq!(h.pages.len(), 4);
+        assert!(
+            h.pages
+                .iter()
+                .all(|p| p.custom.is_empty() && p.counts[WORDS - 1] == PAGE as u16)
+        );
         assert!(h.measure(63, 180.));
         assert!(h.measure(64, 46.));
         assert!(h.measure(128, 43.));
@@ -200,7 +332,7 @@ mod tests {
         assert_eq!(h.top(64) - h.top(63), 40.);
         assert_eq!(h.row(h.top(63) + 39.5), 63);
         assert!(h.measure(63, BASE));
-        assert!(h.attached.is_empty() && h.correction.is_empty());
+        assert!(h.pages.is_empty());
     }
 
     #[test]
@@ -216,9 +348,90 @@ mod tests {
         assert!(h.measure(0, BASE));
         h.prepare(423., 100_001);
         assert_eq!(h.top(100_001), 4_600_248.);
-        assert!(h.correction.len() < 45);
+        assert!(h.pages.len() == 1);
         h.prepare(500., 100_001);
         assert_eq!(h.top(100_001), 4_600_046.);
-        assert!(h.correction.is_empty());
+        assert!(h.pages.is_empty());
+    }
+
+    #[test]
+    fn growing_past_one_megarow_keeps_the_previous_tail_sparse() {
+        let mut h = Heights::default();
+        let n = (1 << 20) + 1;
+        h.prepare(480., n);
+        assert!(h.measure(n - 1, BASE + 128.));
+        assert_eq!(h.top(n), n as f32 * BASE + 128.);
+        assert!(!h.prepare(480., n + 1));
+        assert_eq!(h.top(n + 1), (n + 1) as f32 * BASE + 128.);
+        assert_eq!(h.pages.len(), 1);
+        assert_eq!(h.pages.capacity(), 1);
+        assert!(h.measure(n - 1, BASE));
+        assert!(h.pages.is_empty());
+    }
+
+    #[test]
+    fn sparse_jump_edits_and_unaligned_trim_agree_with_plain_row_heights() {
+        let mut h = Heights::default();
+        let mut expected = vec![BASE; 16 * PAGE + 3];
+        h.prepare(320., expected.len());
+        let check = |h: &Heights, expected: &[f32]| {
+            let mut y = 0.;
+            for (row, size) in expected.iter().enumerate() {
+                assert_eq!(h.top(row), y);
+                if row % 61 == 0 || *size != BASE {
+                    assert_eq!(h.row(y), row);
+                    assert_eq!(h.row(y + size - 0.5), row);
+                }
+                y += size;
+            }
+            assert_eq!(h.top(usize::MAX), y);
+        };
+        for page in [15, 2, 0, 7, 14, 3, 4, 8] {
+            for offset in [1023, 0, 1, 999, 64, 63, 62, 32, 511] {
+                let row = page * PAGE + offset;
+                let sizes = [40., 96.5, 43., BASE, 40., 54., 42., 40.];
+                for size in sizes.into_iter().take(1 + (row % sizes.len())) {
+                    assert_eq!(h.measure(row, size), expected[row] != size.ceil());
+                    expected[row] = size.ceil();
+                    assert!(!h.measure(row, size));
+                }
+            }
+            check(&h, &expected);
+        }
+        assert!(!h.measure(expected.len(), 42.));
+        assert!(!h.measure(63, f32::NAN));
+        for cut in [1, 63, 65, 500, 1024, 2303, 10_241] {
+            h.discard_prefix(cut);
+            expected.drain(..cut);
+            check(&h, &expected);
+        }
+    }
+
+    #[test]
+    fn a_hundred_thousand_tall_rows_round_only_at_the_pixel_boundary() {
+        let mut h = Heights::default();
+        h.prepare(320., 100_000);
+        for row in 0..100_000 {
+            assert!(h.measure(row, 421.));
+        }
+        for row in (0..=100_000).step_by(125) {
+            let y = (row * 421) as f32;
+            assert_eq!(h.top(row), y);
+            assert_eq!(h.row(y), row.min(99_999));
+        }
+    }
+
+    #[test]
+    fn a_short_row_after_tall_messages_still_has_a_positive_extent() {
+        let mut h = Heights::default();
+        h.prepare(430., 65_556);
+        for row in 0..65_535 {
+            h.measure(row, 303.);
+        }
+        h.measure(65_535, 40.);
+        let y = h.top(65_535);
+        assert_eq!(h.top(65_536) - y, 40.);
+        assert_eq!(h.row(y), 65_535);
+        assert_eq!(h.row(y + 40.), 65_536);
     }
 }
