@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use zeroize::Zeroize;
 
 mod deleted;
+mod dialog_search;
 mod draft_versions;
 mod retention;
 #[cfg(test)]
@@ -222,8 +223,8 @@ impl DialogFilter {
         included
             && dialog.archived == archived
             && (query.is_empty()
-                || dialog.title.to_lowercase().contains(query)
-                || dialog.preview.to_lowercase().contains(query))
+                || dialog_search::contains(&dialog.title, query)
+                || dialog_search::contains(&dialog.preview, query))
     }
 }
 

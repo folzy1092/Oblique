@@ -1,5 +1,5 @@
 //! A worker batch can contain 10,000 unordered, repeated message IDs.
-use super::{MessageId, Model, PeerId, Timeline};
+use super::{MessageId, Model, PeerId, Timeline, dialog_search};
 
 impl Timeline {
     fn remove_rows(&mut self, mut ids: &[MessageId]) {
@@ -79,7 +79,7 @@ impl Model {
                 d.preview.clear();
                 if !query.is_empty()
                     && let Ok(at) = self.filtered.binary_search(&i)
-                    && !d.title.to_lowercase().contains(query)
+                    && !dialog_search::contains(&d.title, query)
                 {
                     self.filtered.remove(at);
                 }
@@ -95,7 +95,7 @@ impl Model {
                     let d = &self.dialogs[i];
                     !applies(d.peer)
                         || !deleted(&d.top_message)
-                        || d.title.to_lowercase().contains(query)
+                        || dialog_search::contains(&d.title, query)
                 });
             }
         }
