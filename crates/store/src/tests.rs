@@ -80,6 +80,37 @@ fn marker_or_stage_in_use_prevents_cleanup() {
 }
 
 #[test]
+fn private_stage_and_marker_keep_their_ids_across_write_and_reopen() {
+    let tmp = fixture();
+    let root = tmp.path().join("new");
+    let (stage, marker) = pending(&root);
+    let ids = (stage.id, marker.id);
+    stage.file.sync_all().unwrap();
+    drop((stage, marker));
+    let dir = directory(&root, false).unwrap();
+    let stage = Part::open(&dir, &stage_name(TOKEN), false).unwrap();
+    let marker = Part::open(&dir, MARKER, false).unwrap();
+    assert!(ids == (stage.id, marker.id));
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_whole_file_lock_also_prevents_stage_cleanup() {
+    let tmp = fixture();
+    let root = tmp.path().join("new");
+    let (stage, marker) = pending(&root);
+    stage.file.try_lock_shared().unwrap();
+    drop(marker);
+    let dir = directory(&root, false).unwrap();
+    recover(&dir);
+    assert_eq!(fs::read(root.join(stage_name(TOKEN))).unwrap(), DATA);
+    assert!(root.join(MARKER).exists());
+    drop(stage);
+    recover_locked(&dir).unwrap();
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[test]
 fn no_marker_means_no_cleanup_even_for_matching_names() {
     let tmp = fixture();
     let root = tmp.path().join("new");

@@ -240,8 +240,12 @@ fn recover_locked(dir: &Dir) -> io::Result<()> {
             if bytes[64..] != data.id {
                 return Ok(());
             }
+            // Apple uses one lock namespace for flock and redb's OFD ranges.
+            // A second exclusive lock on a duplicate can conflict with our
+            // own first lock. The full range below excludes both kinds of
+            // holder there. On Linux the namespaces can be independent.
+            #[cfg(not(target_vendor = "apple"))]
             data.file.try_lock().map_err(io::Error::from)?;
-            // Unix flock and redb's native byte-range locks can be independent.
             #[cfg(unix)]
             let _ranges = {
                 use redb::{StorageBackend, backends::FileBackend};
