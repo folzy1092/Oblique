@@ -173,7 +173,7 @@ impl VerifiedUpdate {
     /// Call only after explicit confirmation. Recheck the held file, clock
     /// and persistent replay floor, then publish a receipt for inert bytes.
     pub fn stage(self) -> Result<(), Error> {
-        self.commit()
+        self.commit(|_| ())
     }
 }
 

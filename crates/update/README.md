@@ -21,13 +21,17 @@ Display `version()`, `source_commit()` and `bytes()`. Cancel by dropping the
 preview. After explicit confirmation, `stage()` rechecks the open installer
 while copying, verifies the copy and clock, then publishes a signed receipt by
 rename under a file lock. The only staged payload has a fixed `.pending` name.
+The receipt is saved under the fixed `.incomplete` name before the copy
+begins, so an interrupted copy can always be told from a committed one.
 No code downloads, extracts, mounts, launches or installs anything.
 
 After restart, `staged_version(dir)` checks the receipt and pending bytes.
 With confirmation, `discard_staged(dir, version)` removes only the matching,
 intact staged copy. Its receipt remains the minimum accepted version and
 sequence, even after expiry. A stale preview cannot replace a newer stage.
-An interrupted write or invalid state can require manual review. Keep the
+After an interrupted write, a preview ignores the unfinished files and the
+next confirmed `stage()` replaces them. Until then they keep their disk space.
+Any other unexpected file or invalid state requires manual review. Keep the
 directory intact on error. This protects against replay from an untrusted
 mirror assuming protected local state and an accurate system clock. A local
 administrator can replace or erase that state.
@@ -44,7 +48,7 @@ fit in 4096 bytes and contain every field below once with no extras.
 | `schema`, `app_id` | `oblique.release.v1`, `io.github.folzy1092.Oblique` |
 | `repository` | `https://github.com/folzy1092/Oblique` |
 | `platform`, `architecture`, `target` | `windows-x64`, `x86_64`, `x86_64-pc-windows-msvc` or `macos-arm64`, `aarch64`, `aarch64-apple-darwin` matching the build |
-| `channel`, `version` | Same prerelease track as installed, one of alpha, beta or rc. Strictly newer SemVer in the installer ranges, without build metadata |
+| `channel`, `version` | Same prerelease track as installed, one of alpha, beta or rc. Strictly newer SemVer in the installer ranges, without build metadata. After a manual install from another track, the earlier receipt still sets the minimum version and sequence |
 | `source_commit`, `sequence` | Full 40-digit lowercase Git SHA and strictly increasing positive integer |
 | `issued_at`, `expires_at` | Integer UTC Unix seconds. Nondecreasing issue time, valid from issue up to but excluding expiry, maximum lifetime seven days |
 | `file` | `Oblique-{version}-{platform}-{first 12 commit digits}` followed by `-setup.msi` or `.dmg`. The selected basename must match exactly |
@@ -70,7 +74,7 @@ Run `cargo test --locked --offline -p oblique-update` and repeat with
 private directories. The Linux test host exercises Windows x64 and Apple
 Silicon metadata. It cannot demonstrate native installer behavior.
 
-Local verification on x86_64 GNU/Linux with Rust 1.101.0 passed all 13 cases
+Local verification on x86_64 GNU/Linux with Rust 1.101.0 passed all 19 cases
 in both debug and release builds, plus `cargo fmt -p oblique-update -- --check`
 and `cargo clippy --locked --offline -p oblique-update --all-targets -- -D warnings`.
 Coverage includes signature and schema failures, clock bounds, both permitted

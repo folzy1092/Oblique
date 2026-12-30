@@ -323,7 +323,7 @@ fn competing_writer_or_unrelated_file_blocks_commit_without_overwrite() {
         .unwrap();
     assert_eq!(f.verify().err(), Some(Error::Busy));
     drop(lock);
-    let existing = f.dir.join("oblique-update-v1.incomplete");
+    let existing = f.dir.join("oblique-update-v2.incomplete");
     fs::write(&existing, b"retained").unwrap();
     assert_eq!(verified.stage(), Err(Error::State));
     assert_eq!(fs::read(existing).unwrap(), b"retained");
@@ -416,4 +416,186 @@ fn changing_state_permissions_during_confirmation_prevents_any_stage_creation() 
     fs::set_permissions(&f.dir, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(result, Err(Error::UnsafePath));
     f.pristine();
+}
+
+const RECEIPT: &str = "oblique-update-v1.receipt";
+const TEMP: &str = "oblique-update-v1.incomplete";
+const STEPS: [state::Step; 5] = [
+    state::Step::ReceiptCreated,
+    state::Step::ReceiptSaved,
+    state::Step::PayloadCreated,
+    state::Step::PayloadSaved,
+    state::Step::Published,
+];
+
+impl Fixture {
+    /// Unwinding skips the error cleanup, as a power loss would.
+    fn interrupt(&self, at: state::Step) {
+        let update = self.verify().unwrap();
+        let stop = std::panic::AssertUnwindSafe(|| {
+            update.commit(|step| {
+                if step == at {
+                    std::panic::resume_unwind(Box::new("power loss"));
+                }
+            })
+        });
+        assert!(std::panic::catch_unwind(stop).is_err());
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(&self.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn write_private(&self, name: &str, bytes: &[u8]) {
+        let path = self.dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn staging_interrupted_at_any_step_can_be_repeated_without_losing_the_floor() {
+    for earlier in [false, true] {
+        for step in STEPS {
+            let mut f = Fixture::new(Platform::WINDOWS);
+            if earlier {
+                f.verify().unwrap().stage().unwrap();
+                f.verifier.discard_staged(&f.dir, "0.1.0-alpha.2").unwrap();
+                f.prepare("0.1.0-alpha.3", 3);
+            }
+            let version = f.json["version"].as_str().unwrap().to_owned();
+            f.interrupt(step);
+            if step == state::Step::Published {
+                let staged = f.verifier.staged_version(&f.dir).unwrap();
+                assert_eq!(staged.as_deref(), Some(version.as_str()));
+                assert_eq!(f.verify().err(), Some(Error::Replay));
+                f.verifier.discard_staged(&f.dir, &version).unwrap();
+                continue;
+            }
+            // Nothing half-written is ever offered, and reading changes nothing.
+            let before = f.names();
+            assert!(before.iter().any(|name| name == TEMP), "{step:?}");
+            assert_eq!(f.verifier.staged_version(&f.dir).unwrap(), None);
+            assert_eq!(
+                f.verifier.discard_staged(&f.dir, &version),
+                Err(Error::State)
+            );
+            drop(f.verify().unwrap());
+            assert_eq!(f.names(), before, "{step:?}");
+            // The committed floor still applies next to an unfinished copy.
+            if earlier {
+                f.prepare("0.1.0-alpha.2", 9);
+                assert_eq!(f.verify().err(), Some(Error::Replay));
+                f.prepare("0.1.0-alpha.3", 3);
+            }
+            f.verify().unwrap().stage().unwrap();
+            assert_eq!(
+                f.verifier.staged_version(&f.dir).unwrap().as_deref(),
+                Some(version.as_str())
+            );
+            assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+            assert!(!f.names().iter().any(|name| name == TEMP));
+        }
+    }
+}
+
+#[test]
+fn a_partly_written_receipt_or_payload_is_replaced_by_the_next_stage() {
+    for length in [0, 1, 64, 200] {
+        let f = Fixture::new(Platform::MAC_ARM);
+        f.interrupt(state::Step::ReceiptSaved);
+        let bytes = fs::read(f.dir.join(TEMP)).unwrap();
+        f.write_private(TEMP, &bytes[..length]);
+        f.verify().unwrap().stage().unwrap();
+        f.verifier.discard_staged(&f.dir, "0.1.0-alpha.2").unwrap();
+    }
+    for length in [1, 65_536, 131_072] {
+        let f = Fixture::new(Platform::MAC_ARM);
+        f.interrupt(state::Step::PayloadCreated);
+        f.write_private(state::PAYLOAD, &f.data[..length]);
+        f.verify().unwrap().stage().unwrap();
+        assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+    }
+}
+
+#[test]
+fn a_different_newer_release_can_replace_an_interrupted_copy() {
+    let mut f = Fixture::new(Platform::WINDOWS);
+    f.interrupt(state::Step::PayloadSaved);
+    f.data = vec![7; 1000];
+    f.json["bytes"] = json!(f.data.len());
+    f.json["sha256"] = json!(hex::encode(digest::digest(&digest::SHA256, &f.data)));
+    f.prepare("0.1.0-alpha.3", 3);
+    f.verify().unwrap().stage().unwrap();
+    assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+}
+
+#[test]
+fn a_committed_payload_is_never_mistaken_for_an_interrupted_one() {
+    // No operation leaves these states, so nothing may be removed.
+    let f = Fixture::new(Platform::WINDOWS);
+    f.verify().unwrap().stage().unwrap();
+    let receipt = fs::read(f.dir.join(RECEIPT)).unwrap();
+    for unexpected in [&receipt[..], &receipt[..100], b"", &[1; 300]] {
+        f.write_private(TEMP, unexpected);
+        assert_eq!(f.verifier.staged_version(&f.dir), Err(Error::State));
+        assert_eq!(f.verify().err(), Some(Error::State));
+        assert_eq!(
+            f.verifier.discard_staged(&f.dir, "0.1.0-alpha.2"),
+            Err(Error::State)
+        );
+        assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+    }
+    fs::remove_file(f.dir.join(TEMP)).unwrap();
+    assert!(f.verifier.staged_version(&f.dir).unwrap().is_some());
+    // A payload with neither receipt has no known origin.
+    let f = Fixture::new(Platform::WINDOWS);
+    f.write_private("oblique-update-v1.lock", b"");
+    f.write_private(state::PAYLOAD, &f.data);
+    assert_eq!(f.verify().err(), Some(Error::State));
+    assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+}
+
+#[test]
+fn a_manual_channel_change_keeps_updates_and_the_replay_floor() {
+    let mut f = Fixture::new(Platform::WINDOWS);
+    f.verify().unwrap().stage().unwrap();
+    let pin: [u8; 32] = f.key.public_key().as_ref().try_into().unwrap();
+    let build = |version| Verifier::new(&[pin], Some(Platform::WINDOWS), version).unwrap();
+    // The person installs a beta by hand. The staged alpha stays removable.
+    f.verifier = build("0.1.0-beta.1");
+    let staged = f.verifier.staged_version(&f.dir).unwrap();
+    assert_eq!(staged.as_deref(), Some("0.1.0-alpha.2"));
+    f.json["channel"] = json!("beta");
+    f.prepare("0.1.0-beta.2", 3);
+    assert_eq!(f.verify().err(), Some(Error::Pending));
+    f.verifier.discard_staged(&f.dir, "0.1.0-alpha.2").unwrap();
+    // The signed sequence is shared by every channel.
+    f.prepare("0.1.0-beta.2", 2);
+    assert_eq!(f.verify().err(), Some(Error::Replay));
+    f.prepare("0.1.0-beta.2", 3);
+    f.verify().unwrap().stage().unwrap();
+    f.verifier.discard_staged(&f.dir, "0.1.0-beta.2").unwrap();
+    // A signed manifest still cannot move a build to another channel, and
+    // returning to an older alpha by hand does not lower the floor.
+    f.json["channel"] = json!("rc");
+    f.prepare("0.1.0-rc.1", 4);
+    assert_eq!(f.verify().err(), Some(Error::Identity));
+    f.verifier = build("0.1.0-alpha.1");
+    f.json["channel"] = json!("alpha");
+    f.prepare("0.1.0-alpha.3", 4);
+    assert_eq!(f.verify().err(), Some(Error::Replay));
+    f.prepare("0.2.0-alpha.1", 4);
+    f.verify().unwrap().stage().unwrap();
+    // The channel of a receipt must still agree with its own version.
+    f.reject("channel", json!("beta"), Error::Identity);
 }
