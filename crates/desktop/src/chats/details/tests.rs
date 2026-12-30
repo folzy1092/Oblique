@@ -331,6 +331,7 @@ fn revocation_evicts_only_this_scopes_preview_and_timeline_and_preserves_drafts(
         Network::History {
             peer: FIRST,
             request: 1,
+            head: None,
             next: None,
             messages: vec![message.clone()],
         },

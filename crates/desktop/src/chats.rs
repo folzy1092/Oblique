@@ -908,7 +908,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         t.restore = true;
     }
     let mut area = ScrollArea::vertical()
-        .id_salt(("history", m.scope, peer))
+        .id_salt(("history", m.scope, peer, t.history_epoch))
         .stick_to_bottom(true)
         .auto_shrink([false, false]);
     let mut restoring = None;
