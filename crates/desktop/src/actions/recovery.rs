@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+use egui::{Context, Event as Input};
+use oblique_telegram::{AccountId, Event, GroupInfo};
+
+const A: PeerId = PeerId(1);
+const SAVE: &str = "Сохранить изменения";
+const CHECK: &str = "Проверить сообщение";
+
+fn editing() -> Model {
+    let mut m = Model::new(Scope {
+        account: AccountId(1),
+        generation: 1,
+    });
+    crate::model::fixture::load(&mut m, 2, 2);
+    m.commands.clear();
+    let row = &m.timelines[&A].rows[1];
+    let mut change = Change::new(m.scope, row, Operation::Edit).unwrap();
+    change.replacement = Some("Новый текст".into());
+    m.change = Some(change);
+    m
+}
+
+fn submit(m: &mut Model) -> oblique_telegram::FailureScope {
+    let mut change = m.change.take().unwrap();
+    let scope = change.command(m).unwrap().failure_scope();
+    assert!(change.command(m).is_none());
+    m.change = Some(change);
+    scope
+}
+
+fn draw(ctx: &Context, m: &mut Model, events: Vec<Input>, label: &str) -> Option<egui::Pos2> {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 480.));
+    let out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            focused: true,
+            events,
+            ..Default::default()
+        },
+        |ui| {
+            let p = crate::theme::Theme::default().palette(false);
+            p.apply(ui);
+            confirm(ctx, m, p);
+        },
+    );
+    let point = out.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == label => {
+            let rect = crate::text_layout_bounds(t);
+            assert!(screen.intersect(s.clip_rect).contains_rect(rect));
+            Some(rect.center())
+        }
+        _ => None,
+    });
+    out.drop_without_applying_deltas();
+    point
+}
+
+fn click(ctx: &Context, m: &mut Model, label: &str) {
+    draw(ctx, m, vec![], "");
+    let pos = draw(ctx, m, vec![], label).expect("visible button");
+    let button = |pressed| Input::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    draw(ctx, m, vec![Input::PointerMoved(pos), button(true)], "");
+    draw(ctx, m, vec![button(false)], "");
+}
+
+#[test]
+fn edit_keeps_the_entire_text_on_refusal_and_never_resubmits_automatically() {
+    for error in [
+        Failure::Denied,
+        Failure::Busy,
+        Failure::FloodWait(123),
+        Failure::Timeout,
+        Failure::Unconfirmed,
+    ] {
+        let ctx = Context::default();
+        let mut m = editing();
+        let text = "Я".repeat(4096);
+        m.change.as_mut().unwrap().replacement = Some(text.clone());
+        click(&ctx, &mut m, SAVE);
+        let scope = m.commands.pop().unwrap().failure_scope();
+        assert!(draw(&ctx, &mut m, vec![], SAVE).is_none());
+        assert!(draw(&ctx, &mut m, vec![], "Сохраняем изменения…").is_some());
+        m.ingest(m.scope, scope.failed(error));
+        draw(&ctx, &mut m, vec![], "");
+        let change = m.change.as_ref().unwrap();
+        assert_eq!(change.replacement.as_ref(), Some(&text));
+        assert!(matches!(change.state, EditState::Rejected(e) if e == error));
+        assert!(!change.confirmed && change.pending().is_none());
+        if !matches!(error, Failure::Timeout | Failure::Unconfirmed) {
+            assert!(draw(&ctx, &mut m, vec![], &crate::errors::network(error)).is_some());
+        }
+        assert!(m.drafts.is_empty() && m.commands.is_empty() && !m.draft_changed);
+        assert!(draw(&ctx, &mut m, vec![], SAVE).is_none());
+        click(&ctx, &mut m, CHECK);
+        let Command::CheckEdit {
+            request,
+            peer,
+            id,
+            ref expected,
+            ..
+        } = m.commands.pop().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(expected, &m.timelines[&A].rows[1].text);
+        assert!(draw(&ctx, &mut m, vec![], SAVE).is_none());
+        m.ingest(m.scope, Event::EditChecked { request, peer, id });
+        assert!(m.commands.is_empty());
+        click(&ctx, &mut m, SAVE);
+        assert!(m.commands.is_empty());
+        click(&ctx, &mut m, "Я подтверждаю повторное сохранение");
+        click(&ctx, &mut m, SAVE);
+        assert!(
+            matches!(m.commands.as_slice(), [Command::Edit { text: sent, .. }] if sent == &text)
+        );
+        m.ingest(m.scope, scope.failed(Failure::Denied));
+        assert!(m.change.as_ref().unwrap().pending().is_some());
+        let mut ack = m.timelines[&A].rows[1].clone();
+        ack.text = text;
+        ack.edited = true;
+        m.ingest(m.scope, Event::Message(ack));
+        assert!(m.change.is_none());
+    }
+}
+
+#[test]
+fn timeout_warning_survives_rechecks_and_manual_retry_in_a_small_window() {
+    for error in [Failure::Timeout, Failure::Unconfirmed] {
+        let ctx = Context::default();
+        let mut m = editing();
+        click(&ctx, &mut m, SAVE);
+        let failure = m.commands.pop().unwrap().failure_scope().failed(error);
+        m.ingest(m.scope, failure);
+        for check_again in [true, false] {
+            assert!(draw(&ctx, &mut m, vec![], LATE_WRITE).is_some());
+            assert!(draw(&ctx, &mut m, vec![], "Новый текст").is_some());
+            assert!(m.commands.is_empty());
+            click(&ctx, &mut m, CHECK);
+            assert!(draw(&ctx, &mut m, vec![], LATE_WRITE).is_some());
+            let check = m.commands.pop().unwrap();
+            let Command::CheckEdit {
+                request, peer, id, ..
+            } = check
+            else {
+                panic!()
+            };
+            if check_again {
+                m.ingest(m.scope, check.failure_scope().failed(Failure::Busy));
+            } else {
+                m.ingest(m.scope, Event::EditChecked { request, peer, id });
+            }
+        }
+        assert!(draw(&ctx, &mut m, vec![], LATE_WRITE).is_some());
+        assert!(
+            draw(
+                &ctx,
+                &mut m,
+                vec![],
+                "На момент проверки текст совпал с исходным."
+            )
+            .is_some()
+        );
+        assert!(draw(&ctx, &mut m, vec![], "Новый текст").is_some());
+        click(&ctx, &mut m, SAVE);
+        assert!(m.commands.is_empty());
+        click(&ctx, &mut m, "Я подтверждаю повторное сохранение");
+        assert!(m.commands.is_empty());
+        click(&ctx, &mut m, SAVE);
+        assert!(
+            matches!(m.commands.as_slice(), [Command::Edit { text, .. }] if text == "Новый текст")
+        );
+        assert!(draw(&ctx, &mut m, vec![], LATE_WRITE).is_some());
+        let failure = m
+            .commands
+            .pop()
+            .unwrap()
+            .failure_scope()
+            .failed(Failure::Denied);
+        m.ingest(m.scope, failure);
+        assert!(draw(&ctx, &mut m, vec![], LATE_WRITE).is_some());
+        click(&ctx, &mut m, "Отмена");
+        assert!(m.change.is_none() && m.commands.is_empty());
+        assert_eq!(m.notice.as_deref(), Some(LATE_WRITE));
+    }
+}
+
+#[test]
+fn delayed_write_after_a_matching_read_revokes_the_retry() {
+    let ctx = Context::default();
+    let mut m = editing();
+    let failure = submit(&mut m).failed(Failure::Timeout);
+    m.ingest(m.scope, failure);
+    click(&ctx, &mut m, CHECK);
+    let Command::CheckEdit {
+        request, peer, id, ..
+    } = m.commands.pop().unwrap()
+    else {
+        panic!()
+    };
+    m.ingest(m.scope, Event::EditChecked { request, peer, id });
+    click(&ctx, &mut m, "Я подтверждаю повторное сохранение");
+    let mut ack = m.timelines[&A].rows[1].clone();
+    ack.text = "Новый текст".into();
+    ack.edited = true;
+    m.ingest(m.scope, Event::Message(ack));
+    assert!(m.change.is_none() && m.commands.is_empty());
+}
+
+#[test]
+fn read_timeout_alone_is_not_an_uncertain_write() {
+    let ctx = Context::default();
+    let mut m = editing();
+    let refused = submit(&mut m).failed(Failure::Denied);
+    m.ingest(m.scope, refused);
+    let timeout = submit(&mut m).failed(Failure::Timeout);
+    m.ingest(m.scope, timeout);
+    draw(&ctx, &mut m, vec![], "");
+    assert!(draw(&ctx, &mut m, vec![], LATE_WRITE).is_none());
+    assert!(draw(&ctx, &mut m, vec![], CHECK).is_some());
+    assert!(draw(&ctx, &mut m, vec![], SAVE).is_none());
+    assert!(m.commands.is_empty());
+}
+
+#[test]
+fn edit_failure_matches_only_the_active_submission_and_cancel_prevents_reopening() {
+    let ctx = Context::default();
+    let mut m = editing();
+    let scope = submit(&mut m);
+    let change = m.change.as_ref().unwrap();
+    let request = change.pending().unwrap();
+    let id = change.id;
+    let err = |peer, id| Event::EditFailed {
+        peer,
+        id,
+        request,
+        error: Failure::Denied,
+    };
+    m.ingest(
+        Scope {
+            generation: 2,
+            ..m.scope
+        },
+        err(A, id),
+    );
+    m.ingest(
+        Scope {
+            account: AccountId(2),
+            ..m.scope
+        },
+        err(A, id),
+    );
+    m.ingest(m.scope, err(PeerId(2), id));
+    m.ingest(m.scope, err(A, MessageId(id.0 + 1)));
+    m.ingest(m.scope, Event::Failed(Failure::Busy));
+    assert_eq!(m.change.as_ref().unwrap().pending(), Some(request));
+    m.ingest(
+        m.scope,
+        Event::EditChecked {
+            request,
+            peer: A,
+            id,
+        },
+    );
+    assert!(matches!(
+        m.change.as_ref().unwrap().state,
+        EditState::Saving(_)
+    ));
+    click(&ctx, &mut m, "Закрыть");
+    assert!(m.change.is_none());
+    assert!(
+        m.notice
+            .as_deref()
+            .is_some_and(|s| s.contains("Результат правки неизвестен"))
+    );
+    m.ingest(m.scope, scope.failed(Failure::Denied));
+    assert!(m.change.is_none());
+}
+
+#[test]
+fn failed_or_stale_edit_checks_never_enable_a_write_and_closing_revokes_the_check() {
+    let ctx = Context::default();
+    let mut m = editing();
+    let failure = submit(&mut m).failed(Failure::Denied);
+    m.ingest(m.scope, failure);
+    click(&ctx, &mut m, CHECK);
+    let first = m.commands.pop().unwrap();
+    let Command::CheckEdit {
+        peer,
+        id,
+        request,
+        ref ticket,
+        ..
+    } = first
+    else {
+        panic!()
+    };
+    assert!(ticket.upgrade().is_some());
+    let checked = |request| Event::EditChecked { request, peer, id };
+    m.ingest(m.scope, checked(request + 1));
+    m.ingest(
+        Scope {
+            generation: 2,
+            ..m.scope
+        },
+        checked(request),
+    );
+    assert_eq!(m.change.as_ref().unwrap().pending(), Some(request));
+    m.ingest(m.scope, first.failure_scope().failed(Failure::Changed));
+    assert!(ticket.upgrade().is_none());
+    assert_eq!(
+        m.change.as_ref().unwrap().replacement.as_deref(),
+        Some("Новый текст")
+    );
+    assert!(draw(&ctx, &mut m, vec![], SAVE).is_none());
+    click(&ctx, &mut m, CHECK);
+    let retry = m.commands.pop().unwrap();
+    let Command::CheckEdit {
+        request: next,
+        ref ticket,
+        ..
+    } = retry
+    else {
+        panic!()
+    };
+    m.ingest(m.scope, checked(request));
+    assert_eq!(m.change.as_ref().unwrap().pending(), Some(next));
+    click(&ctx, &mut m, "Закрыть");
+    assert!(ticket.upgrade().is_none());
+    m.ingest(m.scope, checked(next));
+    assert!(m.change.is_none() && m.commands.is_empty());
+}
+
+#[test]
+fn history_reset_revokes_only_affected_queued_edit_checks() {
+    for affected in [Some(A), None] {
+        let ctx = Context::default();
+        let mut m = editing();
+        let failure = submit(&mut m).failed(Failure::Denied);
+        m.ingest(m.scope, failure);
+        click(&ctx, &mut m, CHECK);
+        let (request, id, ticket) = match m.commands.as_slice() {
+            [
+                Command::CheckEdit {
+                    peer: A,
+                    request,
+                    id,
+                    ticket,
+                    ..
+                },
+            ] => (*request, *id, ticket.clone()),
+            _ => panic!("expected one queued check"),
+        };
+        let other = PeerId(2);
+        assert!(m.dialog(other).is_some());
+        m.ingest(m.scope, Event::HistoryReset { peer: Some(other) });
+        assert!(ticket.upgrade().is_some());
+        assert_eq!(m.change.as_ref().unwrap().pending(), Some(request));
+        assert!(matches!(
+            m.commands.as_slice(),
+            [Command::CheckEdit { peer: A, .. }]
+        ));
+
+        m.ingest(m.scope, Event::HistoryReset { peer: affected });
+        assert!(ticket.upgrade().is_none() && m.change.is_none());
+        m.ingest(
+            m.scope,
+            Event::EditChecked {
+                request,
+                peer: A,
+                id,
+            },
+        );
+        assert!(m.change.is_none());
+        assert!(matches!(
+            m.commands.as_slice(),
+            [Command::History {
+                peer: A,
+                before: None,
+                ..
+            }]
+        ));
+    }
+}
+
+#[test]
+fn edit_does_not_survive_an_inaccessible_deleted_or_replaced_revision() {
+    for rejected in [false, true] {
+        for variant in 0..6 {
+            let mut m = editing();
+            let scope = submit(&mut m);
+            let mut row = m.timelines[&A].rows[1].clone();
+            if rejected {
+                m.ingest(m.scope, scope.failed(Failure::FloodWait(9)));
+            }
+            let event = match variant {
+                0 => Event::Auth(Auth::Offline),
+                1 => Event::Deleted {
+                    peer: None,
+                    ids: vec![row.id],
+                },
+                2 => {
+                    row.text = "Другая правка".into();
+                    Event::Message(row)
+                }
+                3 => {
+                    m.dialogs[0].group = Some(GroupInfo::Unavailable.into());
+                    Event::Groups(vec![(A, GroupInfo::Unavailable.into())])
+                }
+                4 if !rejected => scope.failed(Failure::Stale),
+                5 if !rejected => scope.failed(Failure::UnknownPeer),
+                _ => continue,
+            };
+            m.ingest(m.scope, event);
+            assert!(m.change.is_none());
+            m.ingest(m.scope, scope.failed(Failure::Denied));
+            assert!(m.change.is_none() && m.drafts.is_empty());
+        }
+    }
+}

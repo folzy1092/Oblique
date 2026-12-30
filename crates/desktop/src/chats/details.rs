@@ -234,7 +234,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
             // Topic discovery remains explicit; the ordinary details panel
             // never fetches on open or substitutes peer history for a topic.
             if close || jump.is_some() {
-                m.forum_topics.close();
+                super::forum_topics::close(m);
             } else {
                 super::forum_topics::present(ui, m, peer, modal, true);
             }

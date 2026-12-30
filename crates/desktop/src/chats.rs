@@ -7,6 +7,7 @@ mod double_click;
 pub(crate) mod emoji;
 mod filters;
 mod find;
+pub(crate) mod forum_history;
 pub(crate) mod forum_topics;
 pub(crate) mod forward;
 #[cfg(test)]
@@ -14,6 +15,7 @@ mod inactive;
 pub(crate) mod indicators;
 mod markers;
 mod pending;
+pub(crate) mod poll;
 mod reaction_counts;
 pub(crate) mod schedule;
 pub(crate) mod shot;
@@ -635,8 +637,13 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         p.chat_name,
                     );
                     painter.set_clip_rect(preview_clip);
-                    let draft = m.drafts.get(&d.peer.0).filter(|d| !d.is_empty());
-                    let preview = if m.guard.transient(d.peer) {
+                    // The durable map can still hold the submitted revision.
+                    // Only the next composition belongs in the draft preview.
+                    let preparing = m.awaiting_submission(d.peer);
+                    let draft = m.saved_composer(d.peer).filter(|text| !text.is_empty());
+                    let preview = if preparing {
+                        Cow::Borrowed("Подготовка…")
+                    } else if m.guard.transient(d.peer) {
                         Cow::Borrowed("Черновик только в памяти")
                     } else {
                         preview_line(draft.unwrap_or(&d.preview), draft.is_some())
@@ -877,6 +884,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut last = None;
     let mut reply = None;
     let mut clicked = None;
+    let mut open_poll = None;
     let mut save = None;
     let mut forward_id = None;
     let mut snapshot = None;
@@ -888,7 +896,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         t.restore = true;
     }
     let mut area = ScrollArea::vertical()
-        .id_salt(("history", m.scope, peer))
+        .id_salt(("history", m.scope, peer, t.history_epoch))
         .stick_to_bottom(true)
         .auto_shrink([false, false]);
     let mut restoring = None;
@@ -1053,7 +1061,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             );
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(
-                    if message.document.is_some() {
+                    if message.document.is_some()
+                        || message.text_kind == oblique_telegram::TextKind::Poll
+                    {
                         egui::Role::Button
                     } else {
                         egui::Role::Label
@@ -1075,6 +1085,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 && response.clicked()
             {
                 save = Some(file.clone());
+            }
+            if can_copy
+                && message.text_kind == oblique_telegram::TextKind::Poll
+                && response.clicked()
+            {
+                open_poll = Some(message.id);
             }
             response.context_menu(|ui| {
                 if let Some(file) = &message.document
@@ -1125,7 +1141,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     ui.close();
                 }
             });
-            if response.clicked_by(egui::PointerButton::Primary) {
+            if response.clicked_by(egui::PointerButton::Primary)
+                && message.text_kind != oblique_telegram::TextKind::Poll
+            {
                 clicked = Some((index, response));
             }
             bubbles::shape(message, upper.joined, edge.joined, p.bubble_radius, theme).paint(
@@ -1158,6 +1176,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     if let Some(id) = reply {
         m.replies.insert(peer, id);
+    }
+    if let Some(id) = open_poll {
+        poll::begin(m, peer, id);
     }
     if let Some((index, response)) = clicked {
         double_click::handle(m, peer, index, &response, theme);
@@ -1459,7 +1480,21 @@ fn pane(
                             let was_transient = m.guard.transient(peer);
                             if response.changed() && m.drafts_ready {
                                 emoji::reset(ui.ctx(), id);
+                                let cleared = draft.is_empty();
                                 m.update_composer(ui.ctx(), peer, draft.into_owned());
+                                if cleared && !m.composer(peer).is_empty() {
+                                    // The model kept a saved draft. The selection and
+                                    // undo history belong to the now discarded edit.
+                                    let end = m.composer(peer).chars().count();
+                                    let index = m.resume.view.cursor(peer).unwrap_or(end);
+                                    let cursor = egui::text::CCursor::new(index.min(end));
+                                    let mut restored = egui::text_edit::TextEditState::default();
+                                    restored.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::one(cursor),
+                                    ));
+                                    restored.store(ui.ctx(), id);
+                                    return None;
+                                }
                             }
                             let transient = m.guard.transient(peer);
                             let awaiting = m.awaiting_submission(peer);
@@ -1725,6 +1760,7 @@ pub fn render(
     details::modal(ui.ctx(), m, p, split);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split);
+    poll::show(ui.ctx(), m, split);
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
     }

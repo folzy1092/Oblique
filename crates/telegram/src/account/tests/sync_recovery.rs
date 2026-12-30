@@ -27,6 +27,79 @@ fn send(peer: i64) -> Command {
 }
 
 #[tokio::test]
+async fn one_history_rpc_failure_keeps_the_other_chat_on_the_same_connection() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    drop(authorized_fixture(&a, scripted(vec![])).await);
+    let (tx, commands) = mpsc::channel(4);
+    let mut opened = false;
+    let worker = a.run_with_transport(commands, move |session, _, _| {
+        assert!(
+            !std::mem::replace(&mut opened, true),
+            "unexpected reconnect"
+        );
+        Wire::fixture_active(
+            session,
+            Box::new(
+                |bytes| match u32::from_le_bytes(bytes[..4].try_into().unwrap()) {
+                    f::users::GetUsers::CONSTRUCTOR_ID => Ok(vec![user(5, true)].to_bytes()),
+                    DIFFERENCE => Ok(empty()),
+                    f::messages::GetHistory::CONSTRUCTOR_ID => {
+                        let query = f::messages::GetHistory::from_boxed_bytes(&bytes).unwrap();
+                        if matches!(query.peer, e::InputPeer::User(ref u) if u.user_id == 6) {
+                            Ok(e::messages::Messages::Messages(t::messages::Messages {
+                                messages: vec![text(33).into()],
+                                chats: vec![],
+                                topics: vec![],
+                                users: vec![user(6, false)],
+                            })
+                            .to_bytes())
+                        } else {
+                            Err(RpcFailure::Other(Failure::Server))
+                        }
+                    }
+                    _ => panic!("unexpected RPC"),
+                },
+            ),
+        )
+    });
+    let ui = async move {
+        tx.send(disconnected(Command::Connect)).await.unwrap();
+        for auth in [Auth::Offline, Auth::Authorized] {
+            assert!(matches!(events.recv().await, Some(Event::Auth(actual)) if actual == auth));
+        }
+        for (request, id) in [(31, 5), (32, 6)] {
+            tx.send(Dispatch {
+                observed: 1,
+                history_seen: 0,
+                command: Command::History {
+                    peer: PeerId(id),
+                    request,
+                    before: None,
+                },
+            })
+            .await
+            .unwrap();
+        }
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::HistoryFailed {
+                peer: PeerId(5),
+                request: 31,
+                error: Failure::Server,
+            })
+        ));
+        assert!(matches!(events.recv().await, Some(Event::History {
+            peer: PeerId(6), request: 32, messages, ..
+        }) if messages.len() == 1 && messages[0].id == MessageId(33)));
+        assert!(events.try_recv().is_err());
+    };
+    tokio::select! {
+        result = worker => panic!("actor stopped early: {result:?}"),
+        result = timeout(Duration::from_secs(5), ui) => result.unwrap(),
+    }
+}
+
+#[tokio::test]
 async fn idle_actor_catches_up_after_restore_and_each_gap_notice() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     drop(authorized_fixture(&a, scripted(vec![])).await);
@@ -90,6 +163,7 @@ async fn idle_actor_catches_up_after_restore_and_each_gap_notice() {
             if restore {
                 tx.send(Dispatch {
                     observed: 1,
+                    history_seen: 0,
                     command: send(6),
                 })
                 .await

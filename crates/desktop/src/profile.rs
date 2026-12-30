@@ -84,6 +84,9 @@ impl Settings {
 }
 
 pub type Drafts = HashMap<i64, String>;
+pub(crate) const MAX_DRAFT_PEERS: usize = 4096;
+pub(crate) const MAX_DRAFT_BYTES: usize = 16_384;
+const MAX_DRAFT_RECORD: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,8 +98,13 @@ struct DraftRecord<D, V> {
 }
 
 fn decode_drafts(slot: u64, bytes: &[u8]) -> Result<(Drafts, View), Error> {
+    if !(1..=100).contains(&slot) || bytes.len() > MAX_DRAFT_RECORD {
+        return Err(Error::Corrupt);
+    }
     let (drafts, view) = match serde_json::from_slice::<DraftRecord<Drafts, View>>(bytes) {
-        Ok(record) if record.version == 1 && record.slot == slot => (record.drafts, record.view),
+        Ok(record) if record.version == record.view.draft_version() && record.slot == slot => {
+            (record.drafts, record.view)
+        }
         Ok(_) => return Err(Error::Corrupt),
         // Old records contain only numeric peer keys. A malformed or newer
         // envelope cannot be mistaken for this map and silently rewritten.
@@ -105,7 +113,10 @@ fn decode_drafts(slot: u64, bytes: &[u8]) -> Result<(Drafts, View), Error> {
             View::default(),
         ),
     };
-    if drafts.len() > 4096 || drafts.values().any(|s| s.len() > 16384) || !view.valid(&drafts) {
+    if drafts.len() > MAX_DRAFT_PEERS
+        || drafts.values().any(|s| s.len() > MAX_DRAFT_BYTES)
+        || !view.valid(&drafts)
+    {
         return Err(Error::Corrupt);
     }
     Ok((drafts, view))
@@ -119,7 +130,7 @@ fn read_drafts(store: &Store, slot: u64) -> Result<(Drafts, View), Error> {
 }
 
 /// Called only inside the ordered writer or the leased account transaction.
-/// Keep the v1 envelope, all other peers and both pane positions intact.
+/// Each mark consumes one revision per peer, never its successor.
 pub(crate) fn prune_drafts(
     slot: u64,
     peers: &[i64],
@@ -127,10 +138,10 @@ pub(crate) fn prune_drafts(
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
     let (mut drafts, mut view) = decode_drafts(slot, bytes)?;
     let mut changed = false;
+    let mut seen = HashSet::new();
     for &peer in peers {
-        if let Some(mut text) = drafts.remove(&peer) {
-            zeroize::Zeroize::zeroize(&mut text);
-            view.set_cursor(tg::PeerId(peer), None);
+        if drafts.contains_key(&peer) && seen.insert(peer) {
+            view.promote_second(tg::PeerId(peer), &mut drafts);
             changed = true;
         }
     }
@@ -153,21 +164,21 @@ pub(crate) fn encode_drafts(
     let nonempty: HashMap<_, _> = drafts.iter().filter(|(_, v)| !v.is_empty()).collect();
     if !(1..=100).contains(&slot)
         || !view.valid(drafts)
-        || nonempty.len() > 4096
-        || nonempty.values().any(|v| v.len() > 16384)
+        || nonempty.len() > MAX_DRAFT_PEERS
+        || nonempty.values().any(|v| v.len() > MAX_DRAFT_BYTES)
     {
         return Err(Error::Invalid);
     }
     let bytes = Zeroizing::new(
         serde_json::to_vec(&DraftRecord {
-            version: 1,
+            version: view.draft_version(),
             slot,
             drafts: nonempty,
             view,
         })
         .map_err(|_| Error::Invalid)?,
     );
-    if bytes.len() > 8 * 1024 * 1024 {
+    if bytes.len() > MAX_DRAFT_RECORD {
         return Err(Error::Invalid);
     }
     Ok(bytes)
@@ -482,6 +493,9 @@ impl Local {
         }
     }
 }
+
+#[cfg(test)]
+mod paired_drafts;
 
 #[cfg(test)]
 mod tests {

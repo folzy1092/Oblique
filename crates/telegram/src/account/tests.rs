@@ -18,6 +18,7 @@ type TestRecords = HashMap<(AccountId, Record), Vec<u8>>;
 fn disconnected(command: Command) -> Dispatch {
     Dispatch {
         observed: 0,
+        history_seen: 0,
         command,
     }
 }
@@ -992,9 +993,13 @@ async fn slot_cannot_show_drafts_to_a_different_owner_after_logout() {
 mod calls;
 mod cancel;
 mod channel_recovery;
+mod channel_updates;
+mod common_updates;
 mod confirmation;
 mod documents;
+mod empty_channel;
 mod encrypted;
+mod forum_history;
 mod forum_topics;
 mod forward;
 mod history_cursor;
@@ -1002,9 +1007,12 @@ mod mutations;
 mod mute;
 mod paging;
 mod peer_cache;
+mod polls;
 mod preflight;
 mod qr_time;
 mod reaction_counts;
+mod recovery_backoff;
+mod recovery_isolation;
 mod shot;
 mod sync_recovery;
 mod typing;

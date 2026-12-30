@@ -67,11 +67,18 @@ only touches atomics and the SPSC ring. A new seek, pause or selection
 supersedes the previous generation. The audio callback emits silence on
 underflow or cancellation. Seeking reopens the selected file and uses
 accurate packet seeking plus frame trimming. Native sample rates pass
-through. Other rates use linear interpolation, which needs further audio
-quality measurements. Timing is estimated from consumed frames and
-available device latency. Startup and shutdown can be delayed by a
-blocked OS read or driver. A detected device stall fails visibly and
-can be retried. No audio permissions are requested for recording.
+through. Increasing the rate uses linear interpolation. Decreasing it
+uses a Hann-windowed sinc filter with fractional delays, up to 198 KiB
+of coefficients and 384 frames of lookahead. End padding compensates
+for this delay even on short tracks. Timing is estimated from consumed
+frames and available device latency.
+
+The worker fails playback if the stream reports a different rate or
+channel count, the consumer disconnects, or queued frames stop draining
+for two seconds. Retry opens the current system output again. This does
+not detect a default-device change while the old stream keeps playing.
+An OS read or driver call can still block startup or shutdown. No audio
+permissions are requested for recording.
 
 ## Source and dependencies
 

@@ -10,6 +10,9 @@ mod calls;
 mod chats;
 pub mod dialog_mute;
 mod documents;
+pub mod forum_history;
+#[path = "forum_history/wire.rs"]
+mod forum_history_wire;
 pub mod forum_topics;
 #[path = "forum_topics/wire.rs"]
 mod forum_topics_wire;
@@ -20,6 +23,12 @@ pub use calls::IncomingCall;
 pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 mod outbox;
+// The independently tested contract includes unsupported types and future
+// adapters; this first vertical deliberately admits only ordinary polls.
+#[allow(dead_code)]
+mod poll_state;
+mod polls;
+pub use polls::PollView;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 mod session;
@@ -221,11 +230,31 @@ pub enum Command {
         key: forum_topics::PageKey,
         ticket: std::sync::Weak<()>,
     },
+    /// A single explicitly requested history page of a verified ordinary forum topic.
+    ForumHistory {
+        key: forum_history::PageKey,
+        ticket: std::sync::Weak<()>,
+    },
     /// A bounded, read-only window. Its rows must not advance the history cursor.
     SearchContext {
         peer: PeerId,
         request: u64,
         around: MessageId,
+    },
+    /// Explicit read of a currently selected poll row.
+    OpenPoll {
+        request: u64,
+        scope: Scope,
+        peer: PeerId,
+        id: MessageId,
+        ticket: std::sync::Weak<()>,
+    },
+    /// Explicit vote/retract against the exact displayed opaque snapshot.
+    VotePoll {
+        request: u64,
+        view: PollView,
+        indices: Vec<usize>,
+        ticket: std::sync::Weak<()>,
     },
     /// The native view holds the only strong ticket until cancellation or completion.
     Download {
@@ -256,8 +285,18 @@ pub enum Command {
         /// Supplied by the native composer only. Never persisted in the journal.
         draft: Option<(oblique_store::DraftMark, oblique_store::PruneDrafts)>,
     },
+    /// Read the original revision after an unsuccessful edit. No replacement
+    /// text or write is part of this request.
+    CheckEdit {
+        request: u64,
+        peer: PeerId,
+        id: MessageId,
+        expected: String,
+        ticket: std::sync::Weak<()>,
+    },
     /// Edit one own plain-text message. Capture the original at edit start.
     Edit {
+        request: u64,
         peer: PeerId,
         id: MessageId,
         expected: String,
@@ -303,6 +342,8 @@ pub enum Auth {
 }
 
 pub enum Event {
+    /// A delayed common difference is independent of foreground actions.
+    SyncDelayed(bool),
     Auth(Auth),
     /// A fresh login was accepted remotely but failed local verification.
     /// This attempt must not be reused, and may appear in Telegram Devices.
@@ -320,9 +361,16 @@ pub enum Event {
         key: forum_topics::PageKey,
         result: Result<forum_topics::TopicPage, Failure>,
     },
+    ForumHistory {
+        key: forum_history::PageKey,
+        result: Result<forum_history::Page, Failure>,
+    },
     /// Only the forum directory became unavailable; this says nothing about
     /// other chat operations. Revoke any selected topic and pending ticket.
     ForumUnavailable(PeerId),
+    /// A positively loaded forum changed its topic directory (including a
+    /// close/hide/rename). Revoke volatile topic views, not ordinary history.
+    ForumTopicsInvalidated(PeerId),
     /// Membership and permissions for dialogs already loaded by this generation.
     Groups(Vec<(PeerId, Arc<GroupInfo>)>),
     DialogsFailed {
@@ -351,13 +399,32 @@ pub enum Event {
     History {
         peer: PeerId,
         request: u64,
+        /// Newest raw ID before projecting displayable rows. Zero confirms
+        /// an empty dialog. Older pages and ambiguous responses carry None.
+        head: Option<MessageId>,
         /// Exclusive offset from the raw page. A filtered page can have
         /// no visible messages and still lead to older history.
         next: Option<MessageId>,
         messages: Vec<Message>,
     },
+    /// The server skipped updates. The affected timelines are no longer
+    /// continuous. None covers the account, Some names one channel.
+    HistoryReset {
+        peer: Option<PeerId>,
+    },
     HistoryFailed {
         peer: PeerId,
+        request: u64,
+        error: Failure,
+    },
+    EditChecked {
+        peer: PeerId,
+        id: MessageId,
+        request: u64,
+    },
+    EditFailed {
+        peer: PeerId,
+        id: MessageId,
         request: u64,
         error: Failure,
     },
@@ -373,6 +440,17 @@ pub enum Event {
         error: Failure,
     },
     Message(Message),
+    /// The same difference also establishes a new incoming delivery. Keep
+    /// the final edited projection without displaying the original first.
+    RecoveredMessage(Message),
+    PollViewed {
+        request: u64,
+        result: Result<PollView, Failure>,
+    },
+    /// A live independent update invalidates an open poll snapshot only.
+    PollChanged {
+        poll: i64,
+    },
     /// Display only, scoped to a previously projected ordinary direct text.
     /// Empty counts revoke the display. They never authorize a reaction.
     ReactionCounts {
@@ -504,6 +582,8 @@ pub enum TextKind {
     /// The outbox received an ID but no authoritative message projection.
     /// Explicit mutations need server preflight. Shortcuts stay disabled.
     Acknowledged,
+    /// Explicitly opened ordinary poll, not plain text or a mutation target.
+    Poll,
     /// For example, a caption, rich text or a forwarded post.
     Other,
 }
@@ -585,6 +665,7 @@ pub enum Failure {
 /// with an unchanged account and worker scope cannot rebind an old action.
 struct Dispatch {
     observed: u64,
+    history_seen: u64,
     command: Command,
 }
 
@@ -592,6 +673,7 @@ pub struct Telegram {
     scope: Scope,
     commands: mpsc::Sender<Dispatch>,
     observed: u64,
+    history_seen: u64,
     login: account::LoginControl,
     cancelling: AtomicUsize,
     events: mpsc::Receiver<Event>,
@@ -679,6 +761,7 @@ impl Telegram {
             scope,
             commands,
             observed: 0,
+            history_seen: 0,
             login,
             cancelling: AtomicUsize::new(0),
             events,
@@ -694,6 +777,12 @@ impl Telegram {
     pub fn submit(&self, scope: Scope, command: Command) -> Result<(), Failure> {
         if scope != self.scope
             || matches!(&command, Command::ForumTopics { key, .. } if key.scope != self.scope)
+            || matches!(&command, Command::ForumHistory { key, .. } if key.target.scope != self.scope)
+        {
+            return Err(Failure::Stale);
+        }
+        if matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
         {
             return Err(Failure::Stale);
         }
@@ -714,6 +803,7 @@ impl Telegram {
             &self.commands,
             Dispatch {
                 observed: self.observed,
+                history_seen: self.history_seen,
                 command,
             },
         )
@@ -753,6 +843,12 @@ impl Telegram {
             }
             if matches!(event, Event::Auth(Auth::Authorized)) {
                 self.observed = self.observed.checked_add(1).ok_or(Failure::Stopped)?;
+                self.history_seen = 0;
+            } else if matches!(
+                event,
+                Event::HistoryReset { .. } | Event::ForumTopicsInvalidated(_)
+            ) {
+                self.history_seen = self.history_seen.checked_add(1).ok_or(Failure::Stopped)?;
             }
             return Ok(Some(event));
         }
@@ -796,9 +892,12 @@ pub enum FailureScope {
     General,
     Forward(u64),
     ForumTopics(forum_topics::PageKey),
+    ForumHistory(forum_history::PageKey),
     Shot(u64),
+    Poll(u64),
     Dialogs(bool),
     History(PeerId, u64),
+    Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
@@ -812,7 +911,15 @@ impl FailureScope {
                 request,
                 result: Err(error),
             },
+            Self::Poll(request) => Event::PollViewed {
+                request,
+                result: Err(error),
+            },
             Self::ForumTopics(key) => Event::ForumTopics {
+                key,
+                result: Err(error),
+            },
+            Self::ForumHistory(key) => Event::ForumHistory {
                 key,
                 result: Err(error),
             },
@@ -822,6 +929,12 @@ impl FailureScope {
             },
             Self::History(peer, request) => Event::HistoryFailed {
                 peer,
+                request,
+                error,
+            },
+            Self::Edit(peer, id, request) => Event::EditFailed {
+                peer,
+                id,
                 request,
                 error,
             },
@@ -851,9 +964,19 @@ impl Command {
         match *self {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
+            Self::Edit {
+                peer, id, request, ..
+            }
+            | Self::CheckEdit {
+                peer, id, request, ..
+            } => FailureScope::Edit(peer, id, request),
             Self::Forward { request, .. } => FailureScope::Forward(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
+            Self::OpenPoll { request, .. } | Self::VotePoll { request, .. } => {
+                FailureScope::Poll(request)
+            }
             Self::ForumTopics { key, .. } => FailureScope::ForumTopics(key),
+            Self::ForumHistory { key, .. } => FailureScope::ForumHistory(key),
             Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
                 FailureScope::Search(peer, request)
             }
@@ -879,6 +1002,7 @@ impl Command {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
             }
             Self::SearchContext { around, .. } => around.0 > 0,
+            Self::ForumHistory { key, .. } => key.valid(),
             Self::ForumTopics { key, .. } => {
                 forum_topics::valid_target(key.scope, key.peer)
                     && key.request != 0
@@ -897,6 +1021,15 @@ impl Command {
                     && shot::valid(std::slice::from_ref(source))
             }
             Self::CheckShot { rows, request, .. } => *request > 0 && shot::valid(rows),
+            Self::OpenPoll {
+                request, peer, id, ..
+            } => *request > 0 && peer.0 != 0 && id.0 > 0,
+            Self::VotePoll {
+                request,
+                view,
+                indices,
+                ..
+            } => *request > 0 && view.valid_selection(indices),
             Self::Send {
                 text,
                 reply_to,
@@ -907,8 +1040,24 @@ impl Command {
                 valid_text(text) && reply_to.is_none_or(|id| id.0 > 0)
             }
             Self::Edit {
-                id, expected, text, ..
-            } => id.0 > 0 && valid_text(expected) && valid_text(text) && text != expected,
+                request,
+                id,
+                expected,
+                text,
+                ..
+            } => {
+                *request > 0
+                    && id.0 > 0
+                    && valid_text(expected)
+                    && valid_text(text)
+                    && text != expected
+            }
+            Self::CheckEdit {
+                request,
+                id,
+                expected,
+                ..
+            } => *request > 0 && id.0 > 0 && valid_text(expected),
             Self::DeleteForMe { id, expected, .. } => id.0 > 0 && valid_text(expected),
             Self::History {
                 request, before, ..
@@ -935,6 +1084,9 @@ impl Drop for Command {
             | Self::SubmitCode(value)
             | Self::SubmitPassword(value)
             | Self::Search { query: value, .. }
+            | Self::CheckEdit {
+                expected: value, ..
+            }
             | Self::DeleteForMe {
                 expected: value, ..
             }

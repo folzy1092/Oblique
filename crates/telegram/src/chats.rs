@@ -51,8 +51,7 @@ pub(crate) fn row_key(raw: &e::Message) -> (Option<&e::Peer>, i32) {
 }
 
 // Grammers 0.12's message box assumes these TL variants have matching
-// scopes. Validate before dispatch to its accounting code. A missing peer
-// can identify a non-channel row only.
+// scopes. Validate before dispatch to its accounting code.
 pub(crate) fn check_update_peers(updates: &[e::Update]) -> Result<(), Failure> {
     if updates.len() > 10_000 {
         return Err(Failure::Protocol);
@@ -61,7 +60,15 @@ pub(crate) fn check_update_peers(updates: &[e::Update]) -> Result<(), Failure> {
         let (peer, channel) = match update {
             e::Update::NewMessage(u) => (row_key(&u.message).0, false),
             e::Update::EditMessage(u) => (row_key(&u.message).0, false),
-            e::Update::NewChannelMessage(u) => (row_key(&u.message).0, true),
+            e::Update::NewChannelMessage(u) => {
+                // Grammers ignores the pts of a peerless messageEmpty. It
+                // projects no row. A peerless edit could revoke unrelated
+                // rows, so it still requires a channel below.
+                let Some(peer) = row_key(&u.message).0 else {
+                    continue;
+                };
+                (Some(peer), true)
+            }
             e::Update::EditChannelMessage(u) => (row_key(&u.message).0, true),
             e::Update::ReadHistoryInbox(u) => (Some(&u.peer), false),
             e::Update::ReadHistoryOutbox(u) => (Some(&u.peer), false),
@@ -236,7 +243,8 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
 /// The text-only projection must never leak restricted, expiring or paid
 /// content to a view which cannot enforce the corresponding restrictions.
 pub(crate) fn visible(message: &t::Message) -> bool {
-    !message.message.is_empty() && message.message.len() <= 64 * 1024 && !restricted(message)
+    (!message.message.is_empty() && message.message.len() <= 64 * 1024 && !restricted(message))
+        || crate::polls::row_marker(message)
 }
 
 pub(crate) fn restricted(message: &t::Message) -> bool {
@@ -264,15 +272,22 @@ pub(crate) fn project(
     if message.id <= 0 || message.date < 0 {
         return Err(Failure::Protocol);
     }
+    let poll = crate::polls::row_marker(&message);
     Ok(Some(Message {
         peer: peer_id(&message.peer_id)?,
         id: MessageId(message.id),
-        text_kind: if document.is_none() && crate::actions::plain_text(&message) {
+        text_kind: if poll {
+            crate::TextKind::Poll
+        } else if document.is_none() && crate::actions::plain_text(&message) {
             crate::TextKind::Plain
         } else {
             crate::TextKind::Other
         },
-        text: message.message,
+        text: if poll {
+            "Опрос · Открыть".into()
+        } else {
+            message.message
+        },
         document,
         outgoing: message.out,
         date: message.date,
@@ -427,6 +442,7 @@ pub(crate) enum PageRequest {
     Around(MessageId),
 }
 pub(crate) struct HistoryPage {
+    pub head: Option<MessageId>,
     pub next: Option<MessageId>,
     pub messages: Vec<Message>,
     pub reactions: Option<crate::reaction_counts::Page>,
@@ -485,6 +501,11 @@ pub(crate) async fn history(
         })
         .await?
     };
+    let at_head = match &response {
+        e::messages::Messages::Slice(m) => m.offset_id_offset.unwrap_or(0) == 0,
+        e::messages::Messages::ChannelMessages(m) => m.offset_id_offset.unwrap_or(0) == 0,
+        _ => true,
+    };
     let (messages, users, chats, total) = match response {
         e::messages::Messages::Messages(m) => (m.messages, m.users, m.chats, None),
         e::messages::Messages::Slice(m) => {
@@ -532,6 +553,23 @@ pub(crate) async fn history(
     // History and search both advance by raw IDs, including omitted media,
     // service messages and protected rows. A context window never paginates.
     let len = messages.len() as i32;
+    // Projection can remove every row. Only a complete, unshifted empty
+    // response proves that the previous head no longer exists.
+    let head = if regular && offset_id == 0 && at_head {
+        match (len, total) {
+            (0, None | Some((0, false))) => Some(MessageId(0)),
+            (0, _) | (_, Some((_, true))) => None,
+            (_, Some((count, _))) if count < len => None,
+            _ => messages
+                .iter()
+                .map(|m| row_key(m).1)
+                .max()
+                .filter(|id| *id > 0)
+                .map(MessageId),
+        }
+    } else {
+        None
+    };
     let more = if regular {
         total.map_or(len >= PAGE, |(count, inexact)| inexact || count > len)
     } else {
@@ -578,6 +616,7 @@ pub(crate) async fn history(
         next = None;
     }
     Ok(HistoryPage {
+        head,
         next,
         messages: result,
         reactions,

@@ -317,8 +317,20 @@ fn target_for(m: &crate::model::Model, peer: PeerId, display_allowed: bool) -> O
         && m.save_document.is_none()
         && m.forward.is_none()
         && m.shot.is_none()
+        && m.poll.is_none()
+        && !m.split_pick
         && d.peer == peer;
     Target::from_dialog(m.scope, d, allowed)
+}
+
+pub(crate) fn close(m: &mut crate::model::Model) {
+    m.forum_topics.close();
+    m.forum_history.close();
+}
+
+pub(crate) fn invalidate_peer(m: &mut crate::model::Model, peer: PeerId) {
+    m.forum_topics.invalidate_peer(peer);
+    m.forum_history.invalidate_peer(peer);
 }
 
 /// Call only inside the actual details content for this peer. In a narrow
@@ -354,10 +366,20 @@ pub(crate) fn present(
             {
                 ui.ctx().request_repaint();
             } else {
-                m.forum_topics.close();
+                close(m);
             }
         }
         None => (),
+    }
+    let chosen = history_current(m);
+    if let Some(action) = m.forum_history.show(ui, chosen) {
+        m.commands.push(oblique_telegram::Command::ForumHistory {
+            key: action.key,
+            ticket: action.ticket,
+        });
+    }
+    if current.is_some() && m.forum_topics.selected == Some(1) {
+        ui.weak("История общей темы пока недоступна.");
     }
 }
 
@@ -366,15 +388,52 @@ fn current(m: &crate::model::Model) -> Option<Target> {
     target_for(m, source.peer, true).filter(|target| *target == source)
 }
 
+fn history_current(m: &crate::model::Model) -> Option<oblique_telegram::forum_history::Target> {
+    let source = current(m)?;
+    let topic = m.forum_topics.selected?;
+    if m.forum_topics.pager.target() != Some((source.scope, source.peer))
+        || !matches!(
+            m.forum_topics.pager.status(),
+            TopicStatus::More | TopicStatus::Complete | TopicStatus::Limit
+        )
+        || !m
+            .forum_topics
+            .pager
+            .rows()
+            .iter()
+            .any(|row| row.id == topic)
+    {
+        return None;
+    }
+    let target = oblique_telegram::forum_history::Target {
+        scope: source.scope,
+        peer: source.peer,
+        topic,
+    };
+    target.valid().then_some(target)
+}
+
+pub(crate) fn receive_history(
+    m: &mut crate::model::Model,
+    key: oblique_telegram::forum_history::PageKey,
+    page: Option<oblique_telegram::forum_history::Page>,
+) {
+    let current = history_current(m);
+    m.forum_history.finish(current, key, page);
+}
+
 pub(crate) fn receive(m: &mut crate::model::Model, key: PageKey, page: Option<TopicPage>) {
     let current = current(m);
     m.forum_topics.finish(current, key, page);
+    let target = history_current(m);
+    m.forum_history.reconcile(target);
 }
 
 /// An explicit denial followed by a newer allowed projection within one
 /// update batch still invalidates the old page, not just future requests.
 pub(crate) fn before_event(m: &mut crate::model::Model, event: &oblique_telegram::Event) {
     let Some(source) = m.forum_topics.source else {
+        m.forum_history.close();
         return;
     };
     let revoked = match event {
@@ -386,10 +445,36 @@ pub(crate) fn before_event(m: &mut crate::model::Model, event: &oblique_telegram
         oblique_telegram::Event::Dialogs { dialogs, .. } => dialogs
             .iter()
             .any(|d| d.peer == source.peer && !can_display(d.group.as_deref())),
+        oblique_telegram::Event::HistoryReset { peer } => {
+            peer.is_none_or(|peer| peer == source.peer)
+        }
+        oblique_telegram::Event::ForumUnavailable(peer)
+        | oblique_telegram::Event::ForumTopicsInvalidated(peer) => *peer == source.peer,
+        oblique_telegram::Event::Deleted {
+            peer: Some(peer),
+            ids,
+        } if *peer == source.peer => {
+            m.forum_topics.pending.is_some()
+                || m.forum_topics
+                    .pager
+                    .rows()
+                    .iter()
+                    .any(|row| ids.iter().any(|id| id.0 == row.id))
+        }
         _ => false,
     };
     if revoked {
-        m.forum_topics.close();
+        close(m);
+        return;
+    }
+    match event {
+        oblique_telegram::Event::Deleted {
+            peer: Some(peer), ..
+        } => m.forum_history.invalidate_peer(*peer),
+        oblique_telegram::Event::Message(row) | oblique_telegram::Event::RecoveredMessage(row) => m
+            .forum_history
+            .invalidate_message(row.peer, row.id, row.edited),
+        _ => (),
     }
 }
 
@@ -398,12 +483,15 @@ pub(crate) fn before_event(m: &mut crate::model::Model, event: &oblique_telegram
 pub(crate) fn revoke_if_stale(m: &mut crate::model::Model) {
     let current = current(m);
     m.forum_topics.reconcile(current);
+    let target = history_current(m);
+    m.forum_history.reconcile(target);
 }
 
 /// On compact/split transitions the details surface can disappear without a
 /// close button. The paint witness covers that case without guessing geometry.
 pub(crate) fn check_surface(m: &mut crate::model::Model, profile_shown: bool, after_paint: bool) {
     let Some(source) = m.forum_topics.source else {
+        m.forum_history.close();
         return;
     };
     let visible = if m.forum_topics.modal {
@@ -412,7 +500,7 @@ pub(crate) fn check_surface(m: &mut crate::model::Model, profile_shown: bool, af
         profile_shown && m.primary == Some(source.peer) && m.details.is_none()
     };
     if !visible || (after_paint && !m.forum_topics.drawn) {
-        m.forum_topics.close();
+        close(m);
     } else {
         revoke_if_stale(m);
     }
@@ -535,6 +623,36 @@ pub(crate) mod lab {
         } else {
             Err(Failure::Input)
         }
+    }
+
+    pub(crate) fn reply_history(
+        m: &crate::model::Model,
+        key: oblique_telegram::forum_history::PageKey,
+        ticket: &Weak<()>,
+    ) -> Result<oblique_telegram::forum_history::Page, Failure> {
+        use oblique_telegram::forum_history::{Page, Row};
+        if !m.offline_fixture
+            || !key.valid()
+            || key.target.peer != PEER
+            || history_current(m) != Some(key.target)
+            || ticket.strong_count() == 0
+            || m.dialog(PEER).is_none_or(|d| d.title != TITLE)
+        {
+            return Err(Failure::Stale);
+        }
+        if key.before != 0 {
+            return Err(Failure::Input);
+        }
+        Ok(Page {
+            rows: vec![Row {
+                id: key.target.topic + 100,
+                date: 123,
+                outgoing: false,
+                text: "Синтетическое сообщение выбранной темы".into(),
+            }],
+            omitted: 0,
+            next: None,
+        })
     }
 
     #[cfg(test)]
@@ -922,6 +1040,121 @@ mod tests {
         assert!(m.commands.is_empty());
         check_surface(&mut m, false, false);
         assert!(m.forum_topics.source.is_none() && m.forum_topics.selected.is_none());
+    }
+
+    #[test]
+    fn same_topic_after_live_edit_cannot_accept_old_ticket() {
+        use oblique_telegram::{
+            Event,
+            forum_history::{Page, Row},
+        };
+        let mut m = model();
+        let choose = |m: &mut crate::model::Model| {
+            let a = target(A);
+            let (key, _) = load(m.forum_topics.fresh(a));
+            assert!(m.forum_topics.finish(Some(a), key, Some(page(7, false))));
+            assert!(matches!(
+                m.forum_topics.select(a, 7),
+                Some(Action::Selected(_))
+            ));
+            let selected = history_current(m).unwrap();
+            m.forum_history.begin(selected).unwrap()
+        };
+        let old = choose(&mut m);
+        m.ingest(SCOPE, Event::ForumTopicsInvalidated(B));
+        assert!(old.ticket.upgrade().is_some());
+        assert!(m.commands.is_empty());
+        m.ingest(SCOPE, Event::ForumTopicsInvalidated(A));
+        assert!(old.ticket.upgrade().is_none());
+        assert!(m.forum_topics.source.is_none());
+        // Reopening the exact same row with the same account generation is
+        // still a new request, not permission to accept the old completion.
+        m.primary = Some(A);
+        let fresh = choose(&mut m);
+        assert!(fresh.key.serial > old.key.serial);
+        let current = history_current(&m);
+        let response = || Page {
+            rows: vec![Row {
+                id: 21,
+                date: 123,
+                outgoing: false,
+                text: "Synthetic".into(),
+            }],
+            omitted: 0,
+            next: None,
+        };
+        assert!(!m.forum_history.finish(current, old.key, Some(response())));
+        assert!(fresh.ticket.upgrade().is_some());
+        assert!(m.forum_history.finish(current, fresh.key, Some(response())));
+    }
+
+    #[test]
+    fn same_topic_after_history_reset_cannot_accept_old_ticket() {
+        use oblique_telegram::{
+            Event,
+            forum_history::{Page, Row},
+        };
+        let mut m = model();
+        let choose = |m: &mut crate::model::Model| {
+            let a = target(A);
+            let (key, _) = load(m.forum_topics.fresh(a));
+            assert!(m.forum_topics.finish(Some(a), key, Some(page(7, false))));
+            assert!(matches!(
+                m.forum_topics.select(a, 7),
+                Some(Action::Selected(_))
+            ));
+            let selected = history_current(m).unwrap();
+            m.forum_history.begin(selected).unwrap()
+        };
+        let old = choose(&mut m);
+        m.ingest(SCOPE, Event::HistoryReset { peer: Some(A) });
+        assert!(old.ticket.upgrade().is_none());
+        assert!(m.forum_topics.source.is_none());
+        // Reopening the exact same row with the same account generation is
+        // still a new request, not permission to accept the old completion.
+        m.primary = Some(A);
+        let fresh = choose(&mut m);
+        assert!(fresh.key.serial > old.key.serial);
+        let current = history_current(&m);
+        let response = || Page {
+            rows: vec![Row {
+                id: 21,
+                date: 123,
+                outgoing: false,
+                text: "Synthetic".into(),
+            }],
+            omitted: 0,
+            next: None,
+        };
+        assert!(!m.forum_history.finish(current, old.key, Some(response())));
+        assert!(fresh.ticket.upgrade().is_some());
+        assert!(m.forum_history.finish(current, fresh.key, Some(response())));
+    }
+
+    #[test]
+    fn hidden_display_policy_revokes_both_even_for_same_selected_topic() {
+        let mut m = model();
+        let a = target(A);
+        let (key, _) = load(m.forum_topics.fresh(a));
+        assert!(m.forum_topics.finish(Some(a), key, Some(page(7, false))));
+        assert!(matches!(
+            m.forum_topics.select(a, 7),
+            Some(Action::Selected(_))
+        ));
+        let selected = history_current(&m).unwrap();
+        let pending = m.forum_history.begin(selected).unwrap();
+        let ctx = egui::Context::default();
+        ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                ..Default::default()
+            },
+            |ui| present(ui, &mut m, A, false, false),
+        )
+        .drop_without_applying_deltas();
+        assert!(m.forum_topics.source.is_none());
+        assert!(pending.ticket.upgrade().is_none());
+        assert!(m.commands.is_empty());
     }
 
     #[test]

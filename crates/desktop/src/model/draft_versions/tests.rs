@@ -8,6 +8,8 @@ use oblique_store::{DraftMark, Record};
 use oblique_telegram::{AccountId, Auth, Command, Event, PeerId, Scope};
 use zeroize::Zeroizing;
 
+mod paired;
+
 const A: PeerId = PeerId(1);
 const B: PeerId = PeerId(2);
 const SLOT: u64 = 4;
