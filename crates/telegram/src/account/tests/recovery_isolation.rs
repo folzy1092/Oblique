@@ -582,6 +582,7 @@ async fn malformed_common_page_cannot_poison_a_restart() {
             t::updates::State { pts: -5, ..state() },
             t::updates::State { pts: 9, ..state() },
             t::updates::State { seq: -1, ..state() },
+            t::updates::State { seq: 2, ..state() },
             t::updates::State { qts: -1, ..state() },
             t::updates::State { date: 0, ..state() },
             t::updates::State { date: 4, ..state() },
@@ -590,6 +591,10 @@ async fn malformed_common_page_cannot_poison_a_restart() {
                 ..state()
             },
         ] {
+            if slice && bad.seq == 2 {
+                // A partial page can still advance pts without advancing seq.
+                continue;
+            }
             let response = if slice {
                 e::updates::Difference::Slice(t::updates::DifferenceSlice {
                     new_messages: vec![text(90).into()],
@@ -620,6 +625,7 @@ async fn malformed_common_page_cannot_poison_a_restart() {
                 assert_eq!(c.recover().await, Err(Failure::Protocol));
                 assert!(events.try_recv().is_err());
                 assert_eq!(c.boxes.get_difference().unwrap().pts, 10);
+                assert_eq!(c.boxes.session_state().seq, 3);
                 c.dirty = true;
                 c.flush().await.unwrap();
             }
@@ -646,10 +652,77 @@ async fn malformed_common_page_cannot_poison_a_restart() {
                 .await
                 .unwrap();
             assert!(c.boxes.get_difference().is_some());
+            assert_eq!(c.boxes.session_state().seq, 3);
             c.recover().await.unwrap();
             assert!(c.boxes.get_difference().is_none());
         }
     }
+}
+
+#[tokio::test]
+async fn common_sequence_survives_partial_progress_and_rejects_stale_final_replies() {
+    let slice = |pts, seq| {
+        e::updates::Difference::Slice(t::updates::DifferenceSlice {
+            new_messages: vec![],
+            new_encrypted_messages: vec![],
+            other_updates: vec![],
+            chats: vec![],
+            users: vec![],
+            intermediate_state: t::updates::State {
+                pts,
+                seq,
+                date: 6,
+                ..state()
+            }
+            .into(),
+        })
+        .to_bytes()
+    };
+    let stale = e::updates::Difference::Difference(t::updates::Difference {
+        new_messages: vec![text(90).into()],
+        new_encrypted_messages: vec![],
+        other_updates: vec![],
+        chats: vec![],
+        users: vec![],
+        state: t::updates::State {
+            pts: 14,
+            seq: 3,
+            date: 6,
+            ..state()
+        }
+        .into(),
+    });
+    let empty = |seq| {
+        e::updates::Difference::Empty(t::updates::DifferenceEmpty { date: 6, seq }).to_bytes()
+    };
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let responses = scripted(vec![
+        (COMMON, Ok(slice(11, 0))),
+        (COMMON, Ok(slice(12, 2))),
+        (COMMON, Ok(slice(13, 4))),
+        (COMMON, Ok(stale.to_bytes())),
+        (COMMON, Ok(empty(3))),
+        (COMMON, Ok(empty(4))),
+    ]);
+    let mut c = authorized_fixture(&a, responses).await;
+    c.process(input(UpdatesLike::ConnectionClosed))
+        .await
+        .unwrap();
+    for (pts, seq) in [(11, 3), (12, 3), (13, 4)] {
+        c.recover().await.unwrap();
+        assert_eq!(c.boxes.get_difference().unwrap().pts, pts);
+        assert_eq!(c.boxes.get_difference().unwrap().date, 6);
+        assert_eq!(c.boxes.session_state().seq, seq);
+    }
+    for _ in 0..2 {
+        assert_eq!(c.recover().await, Err(Failure::Protocol));
+        assert_eq!(c.boxes.get_difference().unwrap().pts, 13);
+        assert_eq!(c.boxes.session_state().seq, 4);
+        assert!(events.try_recv().is_err());
+    }
+    c.recover().await.unwrap();
+    assert!(c.boxes.get_difference().is_none());
+    assert_eq!(c.boxes.session_state().seq, 4);
 }
 
 #[tokio::test]
