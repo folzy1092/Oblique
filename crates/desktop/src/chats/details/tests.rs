@@ -45,6 +45,7 @@ fn model(split: bool) -> Model {
     ]
     .into_iter()
     .map(|(peer, title, info)| Dialog {
+        mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
         peer,
         title: title.into(),
         group: Some(info.into()),
