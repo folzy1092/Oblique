@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "base_sha": "b6778cd08ebaf1b77949a8253b870d2610f6e5ee",
-  "observed_at": "2026-12-30T21:49:04.283Z",
+  "base_sha": "7fd518a64f68ccef39295070bfadea02d95ad9a5",
+  "observed_at": "2026-12-30T22:11:05Z",
   "method": "docs/RUST_PORT.md 20-scenario rubric (0–4); owner removed active-auth transfer #12. Equal weights; actual merged main only. This is expert implementation estimate, not lines of Rust or formal acceptance. Core subset 01–10,15,16,18,19. Update only with reviewed evidence for a new main milestone, preserve stable IDs and never infer from PR count.",
   "scenarios": [
     {
@@ -80,7 +80,7 @@
       "id": 14,
       "title": "Локальный аудиоплеер",
       "score": 3,
-      "evidence": "#24 80919639: фактическая длительность MP3 и seek, ограниченные форматы и проверки ошибок; звук на устройстве отдельно."
+      "evidence": "#24 80919639: фактическая длительность MP3 и seek. #50 7fd518a6: антиалиасинг при понижении частоты, ограниченное ожидание и повторное открытие устройства; независимое ревью и Windows CI 52848004216, media proof 52848004303 прошли. Наушники, реальная смена устройства и производительность не подтверждены."
     },
     {
       "id": 15,
