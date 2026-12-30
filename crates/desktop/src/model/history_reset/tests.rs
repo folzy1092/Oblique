@@ -43,6 +43,7 @@ fn setup() -> Model {
 
 fn incoming(peer: PeerId, id: i32, text: &str) -> Message {
     Message {
+        byline: Default::default(),
         peer,
         id: MessageId(id),
         outgoing: false,
@@ -507,5 +508,50 @@ fn reset_drops_only_affected_revision_bound_actions_and_ignores_offline_events()
         m.notice = None;
         reset(&mut m, None);
         assert!(m.notice.is_none() && m.commands.is_empty());
+    }
+}
+
+#[test]
+fn reset_keeps_the_names_of_a_new_page_over_a_live_edit_that_came_without_them() {
+    use oblique_telegram::{Author, Byline};
+    let named = |name: &str, group| Byline {
+        group,
+        author: Some(Author {
+            name: name.into(),
+            color: 3,
+        }),
+        ..Default::default()
+    };
+    // The same author, then a row whose author changed in the meantime.
+    for (group, expected) in [(7, "Анна"), (8, "")] {
+        let mut m = setup();
+        let mut edit = m.timelines[&B].rows.back().cloned().unwrap_or_else(|| {
+            let mut row = m.timelines[&A].rows[0].clone();
+            row.peer = B;
+            row
+        });
+        edit.edited = true;
+        edit.text = "правка".into();
+        edit.byline = named("", 7);
+        m.commands.clear();
+        m.ingest(m.scope, Event::HistoryReset { peer: Some(B) });
+        m.ingest(m.scope, Event::Message(edit.clone()));
+        let mut page = edit.clone();
+        page.text = "до правки".into();
+        page.byline = named("Анна", group);
+        let request = m.timelines[&B].history_request;
+        m.ingest(
+            m.scope,
+            Event::History {
+                peer: B,
+                request,
+                head: Some(edit.id),
+                next: None,
+                messages: vec![page],
+            },
+        );
+        let row = m.timelines[&B].rows.back().unwrap();
+        assert_eq!((&*row.text, row.byline.group), ("правка", 7));
+        assert_eq!(&*row.byline.author.as_ref().unwrap().name, expected);
     }
 }

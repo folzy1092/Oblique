@@ -39,6 +39,7 @@ fn row(peer: PeerId, id: i32, bytes: usize) -> Message {
     let mut text = String::with_capacity(bytes);
     text.push_str("Я🌕");
     Message {
+        byline: Default::default(),
         peer,
         id: MessageId(id),
         text,

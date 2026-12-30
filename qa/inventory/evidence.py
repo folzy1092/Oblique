@@ -50,7 +50,7 @@ def progress(features, project):
     record("CFG.chars_counter CFG.edited_icon", "crates/desktop/src/chats.rs",
            "composer and edit markers, sparse settings restore, device parity pending")
     record("CFG.remove_message_tail", "crates/desktop/src/chats/bubbles.rs",
-           "plain text bubble corners and tails, adjacent direct-chat rows, device parity pending")
+           "corners and tails by author, topic and time in every chat, device parity pending")
     record("CFG.exd_shot_theme CFG.exd_shot_background CFG.exd_shot_hide_date",
            "crates/desktop/src/chats/shot.rs",
            "choices kept between snapshots, import, export and undo, two palettes for five themes")

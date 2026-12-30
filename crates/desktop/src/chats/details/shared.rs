@@ -396,6 +396,7 @@ mod tests {
         let mut t = Timeline::default();
         let count = (ROW_BUDGET * 2 + 7) as i32;
         let row = |id, text: &str| Message {
+            byline: Default::default(),
             peer,
             id: MessageId(id),
             text: text.into(),
@@ -437,6 +438,7 @@ mod tests {
         let mut t = Timeline::default();
         for n in 1..=ROW_BUDGET + 17 {
             t.upsert(Message {
+                byline: Default::default(),
                 peer: if n == 10 { PeerId(81) } else { peer },
                 id: MessageId(n as i32),
                 text: if n <= 11 {

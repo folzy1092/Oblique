@@ -10,6 +10,7 @@ fn model(account: u64) -> Model {
 
 fn message(peer: PeerId, id: i32) -> Message {
     Message {
+        byline: Default::default(),
         peer,
         id: MessageId(id),
         text: if id % 257 == 0 {
