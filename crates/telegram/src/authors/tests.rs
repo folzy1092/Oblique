@@ -84,8 +84,10 @@ fn posts_channel_senders_and_guest_bots_never_join() {
     post.post = true;
     let shown = row(&names, &post);
     assert!(shown.group == 0 && shown.author.is_some());
+    // The administrator stays hidden until the channel is known to show
+    // profiles, even if the server sent the account.
     post.from_id = Some(user(6));
-    assert_ne!(row(&names, &post).group, 0);
+    assert_eq!(row(&names, &post), shown);
 
     let mut channel = text(supergroup(9));
     channel.from_id = Some(supergroup(11));
@@ -286,4 +288,156 @@ fn only_the_confirmed_message_completes_a_sent_row() {
         .into();
     let (date, quick) = names.sent(&short, peer, id, OWNER).unwrap();
     assert_eq!((date, quick), (456, byline));
+}
+
+fn channel(id: i64, title: &str, profiles: bool) -> t::Channel {
+    let mut bare = vec![0; 8];
+    bare.extend_from_slice(&id.to_le_bytes());
+    bare.extend_from_slice(&title.to_owned().to_bytes());
+    bare.extend_from_slice(&e::ChatPhoto::Empty.to_bytes());
+    bare.extend_from_slice(&1i32.to_le_bytes());
+    let mut channel = t::Channel::from_bytes(&bare).unwrap();
+    channel.broadcast = true;
+    channel.signature_profiles = profiles;
+    channel
+}
+
+fn name(byline: &Byline) -> Option<&str> {
+    byline.author.as_ref().map(|author| &*author.name)
+}
+
+#[test]
+fn a_channel_decides_whether_its_posts_show_the_administrator() {
+    let mut names = Names::default();
+    let people = [person(6, "Анна", ""), person(OWNER, "Мария", "")];
+    let post = |from: Option<i64>| {
+        let mut m = text(supergroup(9));
+        m.post = true;
+        m.out = from == Some(OWNER);
+        m.from_id = from.map(user);
+        m
+    };
+    names.learn(&people, &[channel(9, "Канал", false).into()]);
+    let hidden = row(&names, &post(Some(6)));
+    assert_eq!((name(&hidden), hidden.group), (Some("Канал"), 0));
+
+    names.learn(&people, &[channel(9, "Канал", true).into()]);
+    // The owner's own post is named too: a post has no outgoing side.
+    for (from, shown) in [(6, "Анна"), (OWNER, "Мария")] {
+        let row = row(&names, &post(Some(from)));
+        assert_eq!(name(&row), Some(shown));
+        assert_ne!(row.group, 0);
+    }
+    // Posts of the channel itself join, whatever signature they carry.
+    let mut signed = post(None);
+    let plain = row(&names, &signed);
+    signed.post_author = Some("Редактор".into());
+    assert_eq!(name(&plain), Some("Канал"));
+    assert!(plain.group != 0 && row(&names, &signed) == plain);
+
+    // A reduced record keeps the known setting, a full one replaces it.
+    let mut reduced = channel(9, "Канал", false);
+    reduced.min = true;
+    names.learn(&[], &[reduced.into()]);
+    assert_eq!(name(&row(&names, &post(Some(6)))), Some("Анна"));
+    names.learn(&[], &[channel(9, "Канал", false).into()]);
+    assert_eq!(name(&row(&names, &post(Some(6)))), Some("Канал"));
+}
+
+#[test]
+fn an_own_message_without_a_sender_belongs_to_the_owner_outside_channels() {
+    let names = Names::default();
+    for (peer, named) in [
+        (user(6), false),
+        (t::PeerChat { chat_id: 34 }.into(), false),
+        // Only here can the owner write as an anonymous administrator.
+        (supergroup(9), true),
+    ] {
+        let mut m = text(peer);
+        m.out = true;
+        let short = row(&names, &m);
+        m.from_id = Some(user(OWNER));
+        let full = row(&names, &m);
+        assert!(full.author.is_none() && full.group != 0);
+        assert_eq!(short.author.is_some(), named);
+        assert_eq!(short == full, !named);
+    }
+}
+
+#[test]
+fn guests_importers_and_saved_channels_are_named_like_in_the_original() {
+    let mut names = Names::default();
+    names.learn(
+        &[
+            person(6, "Анна", ""),
+            person(77, "Бот", ""),
+            person(OWNER, "Мария", ""),
+        ],
+        &[channel(11, "Мой канал", false).into()],
+    );
+    // A bot answers in a direct chat between two people.
+    let mut guest = text(user(6));
+    guest.from_id = Some(user(77));
+    guest.guestchat_via_from = Some(user(6));
+    let guest = row(&names, &guest);
+    assert_eq!((name(&guest), guest.group), (Some("Бот"), 0));
+
+    // Someone else imported the owner's old message, so it is not outgoing.
+    let mut old = text(supergroup(9));
+    old.from_id = Some(user(6));
+    let mut forward = header();
+    forward.imported = true;
+    forward.from_id = Some(user(OWNER));
+    old.fwd_from = Some(forward.into());
+    assert_eq!(name(&row(&names, &old)), Some("Мария"));
+    old.out = true;
+    assert_eq!(name(&row(&names, &old)), None);
+
+    // The owner saved an own message that was sent as a channel.
+    let mut saved = text(user(OWNER));
+    let mut forward = header();
+    forward.from_id = Some(supergroup(11));
+    forward.saved_from_id = Some(supergroup(11));
+    forward.saved_out = true;
+    saved.fwd_from = Some(forward.into());
+    assert_eq!(name(&row(&names, &saved)), Some("Мой канал"));
+}
+
+#[test]
+fn deleted_and_unreadable_names_never_leave_a_strange_line() {
+    let mut names = Names::default();
+    let e::User::User(mut gone) = person(6, "", "") else {
+        unreachable!()
+    };
+    gone.deleted = true;
+    let hostile = "\u{202e}Анна\r\n\u{2028}\u{7}Ильина\u{2066}";
+    let blank = "\u{200b}\u{200d}\u{feff} \u{3164}";
+    names.learn(
+        &[
+            gone.into(),
+            person(7, hostile, ""),
+            person(8, blank, blank),
+            person(9, "👩‍👩‍👧", ""),
+        ],
+        &[],
+    );
+    let shown = |id| names.author(PeerId(id)).name.to_string();
+    assert_eq!(shown(6), DELETED);
+    assert_eq!(shown(7), "Анна    Ильина");
+    assert_eq!(shown(8), "");
+    assert_eq!(shown(9), "👩‍👩‍👧");
+}
+
+#[test]
+fn hidden_senders_take_their_color_from_the_checksum_of_the_name() {
+    // Computed with zlib from the UTF-16LE bytes, 777 for an empty name.
+    for (name, color) in [
+        ("", 1),
+        ("Скрыт", 6),
+        ("Анна", 6),
+        ("Hidden User", 4),
+        ("👋", 5),
+    ] {
+        assert_eq!(hidden_color(name), color, "{name}");
+    }
 }
