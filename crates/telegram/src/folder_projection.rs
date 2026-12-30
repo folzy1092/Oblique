@@ -64,6 +64,7 @@ pub enum Kind {
     Bot,
     Group,
     Channel,
+    Community,
     Unknown,
 }
 
@@ -87,7 +88,11 @@ pub struct DialogFacts {
     pub kind: Kind,
     pub archived: Option<bool>,
     pub muted: Option<bool>,
+    /// True only when the unread badge and explicit unread mark are both clear.
+    /// Callers may conservatively incorporate a visible fake-unread hold into
+    /// this value; the default represents server truth, not a local guess.
     pub read: Option<bool>,
+    pub has_unread_mention: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,40 +132,67 @@ impl Folder {
             return Included;
         }
         let r = self.rules;
-        let exclusions = [
-            (r.exclude_archived, facts.archived),
-            (r.exclude_muted, facts.muted),
-            (r.exclude_read, facts.read),
-        ];
-        if exclusions
-            .iter()
-            .any(|&(enabled, known)| enabled && known == Some(true))
-        {
-            return Excluded;
-        }
-        let allowed = match facts.kind {
-            Kind::Contact => r.contacts,
-            Kind::NonContact => r.non_contacts,
-            Kind::Bot => r.bots,
-            Kind::Group => r.groups,
-            Kind::Channel => r.channels,
-            Kind::Unknown => {
-                if !(r.contacts || r.non_contacts || r.bots || r.groups || r.channels) {
-                    return Excluded;
-                }
-                return Unknown;
+        // These are partial, three-valued facts. A confirmed negative
+        // gate wins; missing metadata must not become a false value.
+        let kind = match facts.kind {
+            Kind::Contact => Some(r.contacts),
+            Kind::NonContact => Some(r.non_contacts),
+            Kind::Bot => Some(r.bots),
+            Kind::Group => Some(r.groups),
+            Kind::Channel => Some(r.channels),
+            Kind::Community => Some(false),
+            Kind::Unknown
+                if !(r.contacts || r.non_contacts || r.bots || r.groups || r.channels) =>
+            {
+                Some(false)
             }
+            Kind::Unknown => None,
         };
-        if !allowed {
-            return Excluded;
+        // Telegram's muted exception applies to unread mentions in a
+        // confirmed nonarchived chat. An unread mention also keeps a read
+        // chat included. The user-facing unread mark/hold may be folded
+        // into read by the adapter, never automatically changed here.
+        let unarchived = facts.archived.map(|value| !value);
+        let mention_unarchived = known_and(facts.has_unread_mention, unarchived);
+        let mute = if r.exclude_muted {
+            known_or(facts.muted.map(|value| !value), mention_unarchived)
+        } else {
+            Some(true)
+        };
+        let read = if r.exclude_read {
+            known_or(facts.read.map(|value| !value), facts.has_unread_mention)
+        } else {
+            Some(true)
+        };
+        let archive = if r.exclude_archived {
+            unarchived
+        } else {
+            Some(true)
+        };
+        let gates = [kind, mute, read, archive];
+        if gates.contains(&Some(false)) {
+            Excluded
+        } else if gates.contains(&None) {
+            Unknown
+        } else {
+            Included
         }
-        if exclusions
-            .iter()
-            .any(|&(enabled, known)| enabled && known.is_none())
-        {
-            return Unknown;
-        }
-        Included
+    }
+}
+
+fn known_and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+fn known_or(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
     }
 }
 
