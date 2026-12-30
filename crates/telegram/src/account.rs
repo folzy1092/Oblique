@@ -20,6 +20,7 @@ use crate::{
     Record, Vault,
 };
 
+mod channel_updates;
 mod login;
 pub(crate) use login::LoginControl;
 
@@ -614,13 +615,14 @@ impl<'a> Connected<'a> {
                     _ => Ok(()),
                 }
             }
-            Input::Update(update) if self.auth == Auth::Authorized => {
+            Input::Update(mut update) if self.auth == Auth::Authorized => {
                 // Stamp live activity before sorting, caching or waiting for the UI.
                 let now = Instant::now();
                 let wall = SystemTime::now();
                 let observed = self.typing.observed(&update, now, wall);
                 let stamp = crate::mute::Stamp::live(&update, wall);
                 chats::check_socket_update(&update, &mut self.restrictions)?;
+                channel_updates::socket(&self.boxes, &mut update)?;
                 if let Ok(batch) = self.boxes.process_updates(*update) {
                     self.batch(batch, observed, stamp).await?;
                 }
@@ -1314,7 +1316,7 @@ impl<'a> Connected<'a> {
         let batch = if let Some(request) = self.boxes.get_difference()
             && self.common_ready_at().is_none_or(|at| Instant::now() >= at)
         {
-            let response = match self.wire.invoke(&request).await {
+            let mut response = match self.wire.invoke(&request).await {
                 // A refusal of this read does not invalidate the socket or
                 // advance pts. Wait in next() so commands, channel recovery
                 // and disconnect remain available during the delay.
@@ -1329,11 +1331,13 @@ impl<'a> Connected<'a> {
                 }
                 other => other?,
             };
-            match &response {
+            match &mut response {
                 e::updates::Difference::Difference(d) => {
-                    chats::check_update_peers(&d.other_updates)?
+                    channel_updates::check(&self.boxes, &mut d.other_updates)?
                 }
-                e::updates::Difference::Slice(d) => chats::check_update_peers(&d.other_updates)?,
+                e::updates::Difference::Slice(d) => {
+                    channel_updates::check(&self.boxes, &mut d.other_updates)?
+                }
                 e::updates::Difference::TooLong(d) => {
                     if d.pts <= request.pts {
                         return Err(Failure::Protocol);
@@ -1349,7 +1353,8 @@ impl<'a> Connected<'a> {
             let e::InputChannel::Channel(channel) = &request.channel else {
                 return Err(Failure::Protocol);
             };
-            let id = channel_id(channel.channel_id).ok_or(Failure::Protocol)?;
+            let channel = channel.channel_id;
+            let id = channel_id(channel).ok_or(Failure::Protocol)?;
             let Some(reference) = self.wire.session.peer_ref(id).await? else {
                 self.boxes
                     .end_channel_difference(PrematureEndReason::Banned);
@@ -1370,38 +1375,31 @@ impl<'a> Connected<'a> {
                     if timeout.is_some_and(|s| s < 0) {
                         return Err(Failure::Protocol);
                     }
-                    match &response {
-                        e::updates::ChannelDifference::Difference(d) => {
-                            chats::check_update_peers(&d.other_updates)?;
+                    if let e::updates::ChannelDifference::TooLong(d) = &response {
+                        let e::Dialog::Dialog(dialog) = &d.dialog else {
+                            return Err(Failure::Protocol);
+                        };
+                        let peer = chats::peer_id(&dialog.peer)?;
+                        if dialog.pts.is_none_or(|pts| pts <= 0 || pts < request.pts)
+                            || Some(peer.0) != id.bot_api_dialog_id()
+                            || dialog.read_inbox_max_id < 0
+                            || dialog.unread_count < 0
+                        {
+                            return Err(Failure::Protocol);
                         }
-                        e::updates::ChannelDifference::TooLong(d) => {
-                            let e::Dialog::Dialog(dialog) = &d.dialog else {
-                                return Err(Failure::Protocol);
-                            };
-                            let peer = chats::peer_id(&dialog.peer)?;
-                            if dialog.pts.is_none_or(|pts| pts <= 0 || pts < request.pts)
-                                || Some(peer.0) != id.bot_api_dialog_id()
-                                || dialog.read_inbox_max_id < 0
-                                || dialog.unread_count < 0
-                            {
-                                return Err(Failure::Protocol);
-                            }
-                            // A partial reply without progress would cause an
-                            // unbounded series of resets and history reloads.
-                            if !d.r#final && dialog.pts == Some(request.pts) {
-                                self.boxes.end_channel_difference(
-                                    PrematureEndReason::TemporaryServerIssues,
-                                );
-                                self.next_difference = Instant::now() + Duration::from_millis(250);
-                                return Ok(());
-                            }
-                            self.reset_history(Some(peer)).await?;
-                            self.inbox(peer, dialog.read_inbox_max_id, dialog.unread_count)
-                                .await?;
+                        // A partial reply without progress would cause an
+                        // unbounded series of resets and history reloads.
+                        if !d.r#final && dialog.pts == Some(request.pts) {
+                            self.boxes
+                                .end_channel_difference(PrematureEndReason::TemporaryServerIssues);
+                            self.next_difference = Instant::now() + Duration::from_millis(250);
+                            return Ok(());
                         }
-                        _ => (),
+                        self.reset_history(Some(peer)).await?;
+                        self.inbox(peer, dialog.read_inbox_max_id, dialog.unread_count)
+                            .await?;
                     }
-                    self.boxes.apply_channel_difference(response)
+                    channel_updates::apply(&mut self.boxes, channel, request.pts, response)?
                 }
                 Err(RpcFailure::Other(Failure::Server)) => {
                     self.boxes
