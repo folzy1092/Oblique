@@ -293,7 +293,7 @@ fn timeline_exact_eof_disagreement_is_observable() {
 fn stale_failure_never_invalidates_a_later_accepted_analysis() {
     let mut state = crate::State {
         analysis: Some(Mp3Analysis {
-            version: (),
+            version: MediaFileVersion,
             frames: 123,
         }),
         analysis_owner: 8,

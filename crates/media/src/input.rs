@@ -29,7 +29,8 @@ pub(crate) use oblique_windows_shell::{MediaFileRead, MediaFileVersion};
 // Other filesystems keep the full decoder pass until a version that can
 // detect concurrent writes and mapped updates is available for them.
 #[cfg(not(windows))]
-pub(crate) type MediaFileVersion = ();
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct MediaFileVersion;
 
 #[cfg(not(windows))]
 pub(crate) struct MediaFileRead;
@@ -40,10 +41,19 @@ impl MediaFileRead {
         None
     }
 
-    pub fn version(&self) -> MediaFileVersion {}
+    pub fn version(&self) -> MediaFileVersion {
+        MediaFileVersion
+    }
 
     pub fn stable(&self) -> bool {
         false
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for MediaFileRead {
+    fn drop(&mut self) {
+        // Match the explicit guard-release contract; open never acquires a handle here.
     }
 }
 

@@ -41,10 +41,23 @@ pub struct MediaFileRead {
     version: MediaFileVersion,
 }
 
+// These fixed stage names and OS error numbers are diagnostic-only; never
+// expose an identity, timestamp, USN, path, or contents of a selected file.
+type CapabilityError = (&'static str, Option<i32>);
+type CapabilityResult<T> = Result<T, CapabilityError>;
+
+fn system_error(stage: &'static str) -> CapabilityError {
+    (stage, std::io::Error::last_os_error().raw_os_error())
+}
+
 impl MediaFileRead {
     /// Return no version if the filesystem or sharing mode cannot establish
     /// one. In particular, timestamps alone miss writable mapped updates.
     pub fn open(file: &File, size: u64) -> Option<Self> {
+        Self::try_open(file, size).ok()
+    }
+
+    fn try_open(file: &File, size: u64) -> CapabilityResult<Self> {
         // SAFETY: the borrowed input is open. Reopen asks for read access to
         // that very object and does not resolve its name again.
         let handle = unsafe {
@@ -56,12 +69,12 @@ impl MediaFileRead {
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            return None;
+            return Err(system_error("reopen"));
         }
         // SAFETY: success returned a newly owned handle.
         let guard = unsafe { OwnedHandle::from_raw_handle(handle) };
         let version = snapshot(handle, size)?;
-        Some(Self { guard, version })
+        Ok(Self { guard, version })
     }
 
     pub fn version(&self) -> MediaFileVersion {
@@ -70,11 +83,19 @@ impl MediaFileRead {
 
     /// Recheck the exact, still-open deny-write handle, never reacquire it.
     pub fn stable(&self) -> bool {
-        snapshot(self.guard.as_raw_handle(), self.version.size) == Some(self.version)
+        self.stable_result().is_ok()
+    }
+
+    fn stable_result(&self) -> CapabilityResult<()> {
+        let version = snapshot(self.guard.as_raw_handle(), self.version.size)?;
+        if version != self.version {
+            return Err(("post_changed", None));
+        }
+        Ok(())
     }
 }
 
-fn fixed_volume(handle: HANDLE) -> bool {
+fn fixed_volume(handle: HANDLE) -> CapabilityResult<()> {
     // Resolve only the volume root from this already open file; no user path,
     // sibling file, volume handle, raw device access or elevation is needed.
     let mut name = [0u16; 4224];
@@ -87,12 +108,15 @@ fn fixed_volume(handle: HANDLE) -> bool {
             VOLUME_NAME_GUID | FILE_NAME_OPENED,
         )
     } as usize;
-    if len == 0 || len >= name.len() {
-        return false;
+    if len == 0 {
+        return Err(system_error("guid_query"));
+    }
+    if len >= name.len() {
+        return Err(("guid_shape", None));
     }
     let prefix = br"\\?\Volume{".map(u16::from);
     let Some(guid) = name[..len].strip_prefix(&prefix) else {
-        return false;
+        return Err(("guid_shape", None));
     };
     if guid.len() < 38
         || guid[36] != u16::from(b'}')
@@ -106,15 +130,18 @@ fn fixed_volume(handle: HANDLE) -> bool {
             }
         })
     {
-        return false;
+        return Err(("guid_shape", None));
     }
     let root_end = prefix.len() + 38;
     name[root_end] = 0;
     // SAFETY: the volume GUID root ends at a NUL in the stack allocation.
-    unsafe { GetDriveTypeW(name.as_ptr()) == DRIVE_FIXED }
+    if unsafe { GetDriveTypeW(name.as_ptr()) } != DRIVE_FIXED {
+        return Err(("drive", None));
+    }
+    Ok(())
 }
 
-fn snapshot(handle: HANDLE, size: u64) -> Option<MediaFileVersion> {
+fn snapshot(handle: HANDLE, size: u64) -> CapabilityResult<MediaFileVersion> {
     let mut fs = [0u16; 16];
     // SAFETY: handle is live and fs is the entire bounded output buffer.
     let ok = unsafe {
@@ -129,30 +156,39 @@ fn snapshot(handle: HANDLE, size: u64) -> Option<MediaFileVersion> {
             fs.len() as u32,
         )
     };
-    if ok == 0 || fs[..5] != b"NTFS\0".map(u16::from) || !fixed_volume(handle) {
-        return None;
+    if ok == 0 {
+        return Err(system_error("volume_query"));
     }
+    if fs[..5] != b"NTFS\0".map(u16::from) {
+        return Err(("non_ntfs", None));
+    }
+    fixed_volume(handle)?;
     let mut id = FILE_ID_INFO::default();
     let mut basic = FILE_BASIC_INFO::default();
     let mut standard = FILE_STANDARD_INFO::default();
     // SAFETY: each information class matches its C-layout output type.
-    if unsafe {
-        !query(handle, FileIdInfo, &mut id)
-            || !query(handle, FileBasicInfo, &mut basic)
-            || !query(handle, FileStandardInfo, &mut standard)
-    } || standard.Directory
+    unsafe {
+        query(handle, FileIdInfo, &mut id, "id_query")?;
+        query(handle, FileBasicInfo, &mut basic, "basic_query")?;
+        query(handle, FileStandardInfo, &mut standard, "standard_query")?;
+    }
+    if standard.Directory
         || standard.DeletePending
         || standard.NumberOfLinks != 1
-        || u64::try_from(standard.EndOfFile).ok() != Some(size)
         || basic.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE) != 0
-        || basic.LastWriteTime <= 0
-        || basic.ChangeTime <= 0
-        || id.VolumeSerialNumber == 0
-        || id.FileId.Identifier == [0; 16]
     {
-        return None;
+        return Err(("attrs", None));
     }
-    Some(MediaFileVersion {
+    if u64::try_from(standard.EndOfFile).ok() != Some(size) {
+        return Err(("size", None));
+    }
+    if basic.LastWriteTime <= 0 || basic.ChangeTime <= 0 {
+        return Err(("stamps", None));
+    }
+    if id.VolumeSerialNumber == 0 || id.FileId.Identifier == [0; 16] {
+        return Err(("id_shape", None));
+    }
+    Ok(MediaFileVersion {
         volume: id.VolumeSerialNumber,
         file_id: id.FileId.Identifier,
         size,
@@ -163,18 +199,27 @@ fn snapshot(handle: HANDLE, size: u64) -> Option<MediaFileVersion> {
 }
 
 // SAFETY: the caller holds handle open and supplies the class for output's C ABI type.
-unsafe fn query<T>(handle: HANDLE, class: FILE_INFO_BY_HANDLE_CLASS, output: &mut T) -> bool {
-    unsafe {
+unsafe fn query<T>(
+    handle: HANDLE,
+    class: FILE_INFO_BY_HANDLE_CLASS,
+    output: &mut T,
+    stage: &'static str,
+) -> CapabilityResult<()> {
+    if unsafe {
         GetFileInformationByHandleEx(
             handle,
             class,
             (output as *mut T).cast(),
             size_of::<T>() as u32,
-        ) != 0
+        )
+    } == 0
+    {
+        return Err(system_error(stage));
     }
+    Ok(())
 }
 
-fn file_usn(handle: HANDLE, file_id: &[u8; 16]) -> Option<i64> {
+fn file_usn(handle: HANDLE, file_id: &[u8; 16]) -> CapabilityResult<i64> {
     #[repr(C)]
     struct UsnBuffer {
         record: USN_RECORD_V2,
@@ -203,25 +248,35 @@ fn file_usn(handle: HANDLE, file_id: &[u8; 16]) -> Option<i64> {
             null_mut(),
         )
     };
+    if ok == 0 {
+        return Err(system_error("usn_ioctl"));
+    }
     let record = output.record;
     let fixed = offset_of!(USN_RECORD_V2, FileName);
     let offset = usize::from(record.FileNameOffset);
     let length = usize::from(record.FileNameLength);
-    (ok != 0
-        && bytes as usize <= size_of::<UsnBuffer>()
-        && record.MajorVersion == 2
-        && record.MinorVersion == 0
-        && record.RecordLength <= bytes
-        && record.RecordLength as usize >= fixed
-        && offset >= fixed
-        && offset.is_multiple_of(2)
-        && length.is_multiple_of(2)
-        && offset + length <= record.RecordLength as usize
-        && record.FileReferenceNumber != 0
-        && file_id[..8] == record.FileReferenceNumber.to_le_bytes()
-        && file_id[8..] == [0; 8]
-        && record.Usn > 0)
-        .then_some(record.Usn)
+    if bytes as usize > size_of::<UsnBuffer>()
+        || record.MajorVersion != 2
+        || record.MinorVersion != 0
+        || record.RecordLength > bytes
+        || (record.RecordLength as usize) < fixed
+        || offset < fixed
+        || !offset.is_multiple_of(2)
+        || !length.is_multiple_of(2)
+        || offset + length > record.RecordLength as usize
+    {
+        return Err(("usn_record", None));
+    }
+    if record.FileReferenceNumber == 0
+        || file_id[..8] != record.FileReferenceNumber.to_le_bytes()
+        || file_id[8..] != [0; 8]
+    {
+        return Err(("usn_frn", None));
+    }
+    if record.Usn <= 0 {
+        return Err(("usn_nonpositive", None));
+    }
+    Ok(record.Usn)
 }
 
 #[cfg(test)]
@@ -251,6 +306,38 @@ mod tests {
             // SAFETY: this live view is unmapped exactly once by its owner.
             unsafe { UnmapViewOfFile(self.0) };
         }
+    }
+
+    #[test]
+    fn native_media_cache_capability() {
+        let name = format!(
+            "oblique-media-capability-{}-{}.tmp",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(name);
+        let mut writer = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let _cleanup = Temp(path.clone());
+        writer.write_all(&[1; 4096]).unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let read = File::open(&path).unwrap();
+        match MediaFileRead::try_open(&read, 4096).and_then(|guard| guard.stable_result()) {
+            Ok(()) => eprintln!("MEDIA_CACHE_CAPABILITY stage=ok os_error=none"),
+            Err((stage, error)) => {
+                let error = error.map_or_else(|| "none".into(), |code| code.to_string());
+                eprintln!("MEDIA_CACHE_CAPABILITY stage={stage} os_error={error}");
+            }
+        }
+        // This is a diagnostic only. The separate paired Release proof still
+        // requires a real hit and fails when the capability is unavailable.
     }
 
     #[test]

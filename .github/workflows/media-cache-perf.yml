@@ -50,6 +50,16 @@ jobs:
           set -euo pipefail
           rustc -vV
           rustc -vV | tr -d '\r' | grep -Fx 'host: x86_64-pc-windows-msvc'
+      - name: Native media cache capability diagnosis
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p oblique-windows-shell --lib media_file_version::tests::native_media_cache_capability -- --exact --nocapture --test-threads=1 2>&1 | tee media-cache-capability.log
+          grep -F 'running 1 test' media-cache-capability.log
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' media-cache-capability.log
+          grep -E 'MEDIA_CACHE_CAPABILITY stage=[a-z_]+ os_error=(none|-?[0-9]+)' media-cache-capability.log
       - name: Paired release-mode media cache proof
         shell: bash
         env:
