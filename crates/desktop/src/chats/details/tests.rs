@@ -1,4 +1,5 @@
 mod browsing;
+mod profile;
 
 use super::*;
 use crate::{chats, profile::Settings, theme::Mode};
@@ -88,6 +89,9 @@ fn draw(
     events: Vec<Event>,
 ) -> FullOutput {
     let output = draw_with_actions(ctx, m, s, size, events);
+    // The one request for the details themselves, see profile/tests.rs.
+    m.commands
+        .retain(|command| !matches!(command, oblique_telegram::Command::Profile { .. }));
     assert!(m.commands.is_empty());
     output
 }

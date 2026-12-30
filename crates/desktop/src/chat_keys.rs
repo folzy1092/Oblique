@@ -578,7 +578,11 @@ mod tests {
             events,
             ..Default::default()
         };
-        let mut settings = Settings::default();
+        // The side panel reads the details of every chat it shows.
+        let mut settings = Settings {
+            profile: false,
+            ..Default::default()
+        };
         let mut wallpaper = Default::default();
         ctx.run_ui(input, |ui| {
             let palette = settings.theme.palette(false);

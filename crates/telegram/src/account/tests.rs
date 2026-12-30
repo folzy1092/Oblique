@@ -439,6 +439,7 @@ async fn qr_authorization_to_dialog_history_and_restart() {
     })
     .await
     .unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Presence(_))));
     assert!(matches!(
         events.try_recv(),
         Ok(Event::Deleted { peer: Some(PeerId(6)), ids })
@@ -1008,6 +1009,7 @@ mod paging;
 mod peer_cache;
 mod polls;
 mod preflight;
+mod profile;
 mod qr_time;
 mod reaction_counts;
 mod recovery_backoff;

@@ -26,6 +26,7 @@ mod outbox;
 mod poll_state;
 mod polls;
 pub use polls::PollView;
+pub mod profile;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 mod session;
@@ -215,6 +216,12 @@ pub enum Command {
     Contacts {
         request: u64,
     },
+    /// Read the details of one chat once, while its details are on the screen.
+    Profile {
+        request: u64,
+        peer: PeerId,
+        ticket: std::sync::Weak<()>,
+    },
     History {
         peer: PeerId,
         request: u64,
@@ -363,6 +370,13 @@ pub enum Event {
         request: u64,
         error: Failure,
     },
+    Profile {
+        request: u64,
+        peer: PeerId,
+        result: Result<Box<profile::Profile>, Failure>,
+    },
+    /// Latest visits of people in loaded private chats. Presentation only.
+    Presence(Vec<(PeerId, profile::Presence)>),
     /// Presentation only. Never changes notification delivery or send options.
     DialogMute {
         peer: PeerId,
@@ -874,6 +888,7 @@ pub enum FailureScope {
     Poll(u64),
     Dialogs(bool),
     Contacts(u64),
+    Profile(PeerId, u64),
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
@@ -915,6 +930,11 @@ impl FailureScope {
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
             Self::Contacts(request) => Event::ContactsFailed { request, error },
+            Self::Profile(peer, request) => Event::Profile {
+                request,
+                peer,
+                result: Err(error),
+            },
             Self::Send(peer, request) => Event::SendFailed {
                 peer,
                 request,
@@ -935,6 +955,7 @@ impl Command {
         match *self {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
             Self::Contacts { request } => FailureScope::Contacts(request),
+            Self::Profile { peer, request, .. } => FailureScope::Profile(peer, request),
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {
                 peer, id, request, ..
@@ -983,6 +1004,7 @@ impl Command {
                     && *destination != source.peer
                     && shot::valid(std::slice::from_ref(source))
             }
+            Self::Profile { request, peer, .. } => *request > 0 && peer.0 != 0,
             Self::CheckShot { rows, request, .. } => *request > 0 && shot::valid(rows),
             Self::OpenPoll {
                 request, peer, id, ..

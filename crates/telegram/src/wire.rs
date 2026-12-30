@@ -122,6 +122,7 @@ enum Endpoint {
 pub(crate) struct Wire {
     pub(crate) session: Arc<AccountSession>,
     pub(crate) limits: crate::outbox::Limits,
+    pub(crate) statuses: crate::profile::Statuses,
     // A cached refusal is never a new server wait. Record only actual replies
     // and the precise RPC that failed, even for commands with several requests.
     refused: Cell<Option<(u32, bool)>>,
@@ -151,6 +152,7 @@ impl Wire {
         Self {
             session,
             limits: Default::default(),
+            statuses: Default::default(),
             refused: Cell::new(None),
             endpoint: Endpoint::Live(live),
             updates: pool.updates,
@@ -181,6 +183,7 @@ impl Wire {
         Self {
             session,
             limits: Default::default(),
+            statuses: Default::default(),
             refused: Cell::new(None),
             endpoint: Endpoint::Fixture(script),
             updates,
@@ -197,11 +200,17 @@ impl Wire {
         Self {
             session,
             limits: Default::default(),
+            statuses: Default::default(),
             refused: Cell::new(None),
             endpoint: Endpoint::Stalled(std::cell::RefCell::new(Some(started))),
             updates,
             _keep_alive: Some(tx),
         }
+    }
+
+    /// Packets already received, but not taken yet.
+    pub(crate) fn waiting(&self) -> usize {
+        self.updates.len()
     }
 
     pub(crate) async fn next(&mut self) -> Result<UpdatesLike, Failure> {

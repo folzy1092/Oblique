@@ -17,6 +17,7 @@ mod draft_versions;
 mod history;
 mod history_reset;
 mod paired_drafts;
+pub(crate) mod profile;
 mod reaction_counts;
 mod reconnect;
 mod retention;
@@ -334,6 +335,7 @@ pub struct Model {
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
     pub contacts: contacts::Contacts,
+    pub profile: profile::Profiles,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -391,6 +393,7 @@ impl Model {
             dialogs: vec![],
             indices: HashMap::new(),
             contacts: contacts::Contacts::new(scope),
+            profile: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -1053,6 +1056,7 @@ impl Model {
                 } else {
                     self.pages = Default::default();
                     self.contacts.suspend();
+                    self.profile.suspend();
                     self.change = None;
                     self.details = None;
                     self.guard = Default::default();
@@ -1130,12 +1134,17 @@ impl Model {
             | Event::ReadFailed { error, .. }
             | Event::HistoryFailed { error, .. }
             | Event::ContactsFailed { error, .. }
-                if self.auth == Auth::Offline =>
-            {
-                self.network_error(error)
-            }
+            | Event::Profile {
+                result: Err(error), ..
+            } if self.auth == Auth::Offline => self.network_error(error),
             Event::ContactsFailed { request, error } => self.contacts.failed(request, error),
             _ if self.auth != Auth::Authorized => (),
+            Event::Presence(changes) => return self.profile.told(changes),
+            Event::Profile {
+                request,
+                peer,
+                result,
+            } => return self.profile.answered(peer, request, result),
             Event::EditChecked { peer, id, request } => {
                 crate::actions::edit_checked(self, peer, id, request)
             }

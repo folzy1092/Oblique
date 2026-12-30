@@ -1,0 +1,479 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Read-only details about the open chat, and when its person was last seen
+//! (OB-PROFILE-01).
+//!
+//! Details are read once per explicit request. Presence comes only from people
+//! Telegram has already sent and from live updates. Nothing here is persisted
+//! or logged: phone numbers, descriptions and visits are personal data.
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Weak;
+
+use grammers_client::tl::{enums as e, functions as f, types as t};
+use grammers_session::types::{PeerInfo, PeerKind, PeerRef};
+use grammers_session::updates::{UpdateAndPeers, UpdatesLike};
+use zeroize::Zeroizing;
+
+use crate::wire::{RpcFailure, Wire};
+use crate::{Dialog, Event, Failure, GroupInfo, PeerId, chats};
+
+/// Telegram allows a few hundred characters. Longer text is cut visibly.
+pub const MAX_ABOUT_CHARS: usize = 2048;
+pub const MAX_USERNAMES: usize = 100;
+const MAX_USERNAME: usize = 64;
+// Matches the session's own bound on known peers.
+const MAX_WATCHED: usize = 40_000;
+
+/// The server's answer about one chat. `None` always means "not told".
+pub struct Profile {
+    pub peer: PeerId,
+    /// Never contains invisible direction controls.
+    pub about: Option<Zeroizing<String>>,
+    /// Active public names without `@`, the main one first.
+    pub usernames: Vec<String>,
+    pub verified: bool,
+    pub scam: bool,
+    pub fake: bool,
+    pub subject: Subject,
+}
+
+pub enum Subject {
+    Person(Person),
+    Room(Room),
+}
+
+pub struct Person {
+    /// Digits only, in the international form.
+    pub phone: Option<Zeroizing<String>>,
+    pub contact: bool,
+    pub bot: bool,
+    pub deleted: bool,
+    /// The signed-in account itself. Its phone number is never passed on.
+    pub own: bool,
+    pub common_groups: Option<u32>,
+}
+
+/// A basic group, a supergroup or a channel.
+pub struct Room {
+    pub broadcast: bool,
+    pub members: Option<u32>,
+    pub online: Option<u32>,
+}
+
+impl fmt::Debug for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.subject {
+            Subject::Person(_) => "person",
+            Subject::Room(_) => "room",
+        };
+        f.debug_struct("Profile")
+            .field("kind", &kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What Telegram tells about a visit. Whether an online person has already
+/// left, and all rounding, depend on the clock of whoever displays it.
+/// Intentionally no Debug.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    /// Online until this Unix second unless a newer status arrives.
+    Online {
+        expires: i32,
+    },
+    LastSeen {
+        at: i32,
+    },
+    /// The person hides the time. Only the interval is known.
+    Recently,
+    LastWeek,
+    LastMonth,
+    LongAgo,
+    /// Bots have no visits, at most a number of monthly users.
+    Bot {
+        users: Option<u32>,
+    },
+    Support,
+    /// Telegram's own notifications.
+    Service,
+}
+
+impl Presence {
+    fn status(status: Option<&e::UserStatus>) -> Self {
+        // Telegram was launched in August 2013. Anything earlier is not a time.
+        const EPOCH: i32 = 1_375_315_200;
+        match status {
+            Some(e::UserStatus::Online(s)) if s.expires > EPOCH => {
+                Self::Online { expires: s.expires }
+            }
+            Some(e::UserStatus::Offline(s)) if s.was_online > EPOCH => {
+                Self::LastSeen { at: s.was_online }
+            }
+            Some(e::UserStatus::Recently(_)) => Self::Recently,
+            Some(e::UserStatus::LastWeek(_)) => Self::LastWeek,
+            Some(e::UserStatus::LastMonth(_)) => Self::LastMonth,
+            _ => Self::LongAgo,
+        }
+    }
+
+    fn of(user: &t::User) -> Self {
+        match user.id {
+            333_000 | 777_000 => Self::Service,
+            _ if user.support => Self::Support,
+            _ if user.bot => Self::Bot {
+                users: user.bot_active_users.and_then(count).filter(|n| *n > 0),
+            },
+            id if id % 1000 == 0 => Self::Support,
+            _ => Self::status(user.status.as_ref()),
+        }
+    }
+
+    /// Fixed descriptions which a visit cannot replace.
+    fn fixed(self) -> bool {
+        matches!(self, Self::Bot { .. } | Self::Support | Self::Service)
+    }
+}
+
+fn count(value: i32) -> Option<u32> {
+    u32::try_from(value).ok()
+}
+
+/// A participant copied from another chat (`min`) says nothing about visits.
+fn seen(user: &e::User) -> Option<(i64, Presence)> {
+    match user {
+        e::User::User(user) if !user.min && !user.is_self => Some((user.id, Presence::of(user))),
+        _ => None,
+    }
+}
+
+/// People from the latest answer, until the account worker collects them.
+#[derive(Default)]
+pub(crate) struct Statuses(RefCell<Vec<(i64, Presence)>>);
+
+impl Statuses {
+    pub(crate) fn keep(&self, users: &[e::User]) {
+        *self.0.borrow_mut() = users.iter().filter_map(seen).collect();
+    }
+
+    pub(crate) fn take(&self) -> Vec<(i64, Presence)> {
+        self.0.take()
+    }
+}
+
+/// A live packet's place in this connection, and its server second.
+#[derive(Clone, Copy)]
+pub(crate) struct Packet {
+    number: u64,
+    date: i32,
+}
+
+#[derive(Default)]
+struct Visit {
+    presence: Option<Presence>,
+    /// Packets up to this number were on the way before a newer answer.
+    settled: u64,
+    date: i32,
+    /// This chat was opened, so its changes concern the UI.
+    open: bool,
+    told: Option<Presence>,
+}
+
+/// Presence of people in loaded private chats during one connection. Only
+/// opened chats are reported, so other people's visits never wake the UI.
+#[derive(Default)]
+pub(crate) struct Loaded {
+    people: HashMap<i64, Visit>,
+    packets: u64,
+    /// The packet the next batch was made from. A recovered one has none.
+    pub(crate) live: Option<Packet>,
+}
+
+impl Loaded {
+    pub(crate) fn arrived(&mut self, packet: &UpdatesLike) -> Option<Packet> {
+        self.packets += 1;
+        let date = match packet {
+            UpdatesLike::Updates(e::Updates::UpdateShort(u)) => u.date,
+            UpdatesLike::Updates(e::Updates::Updates(u)) => u.date,
+            UpdatesLike::Updates(e::Updates::Combined(u)) => u.date,
+            _ => return None,
+        };
+        (date > 0).then_some(Packet {
+            number: self.packets,
+            date,
+        })
+    }
+
+    pub(crate) fn watch(&mut self, dialogs: &[Dialog], owner: Option<i64>) {
+        for PeerId(id) in dialogs.iter().map(|dialog| dialog.peer) {
+            if id > 0 && Some(id) != owner && self.people.len() < MAX_WATCHED {
+                self.people.entry(id).or_default();
+            }
+        }
+    }
+
+    pub(crate) fn open(&mut self, peer: PeerId) -> Option<Event> {
+        self.people.get_mut(&peer.0)?.open = true;
+        self.report([peer.0])
+    }
+
+    /// `waiting` is the number of packets received before this answer, but not
+    /// processed yet. They are older than the answer.
+    pub(crate) fn answer(&mut self, people: Vec<(i64, Presence)>, waiting: usize) -> Option<Event> {
+        let settled = self.packets.saturating_add(waiting as u64);
+        for &(id, presence) in &people {
+            if let Some(visit) = self.people.get_mut(&id) {
+                visit.settled = settled;
+                visit.presence = Some(presence);
+            }
+        }
+        self.report(people.into_iter().map(|(id, _)| id))
+    }
+
+    pub(crate) fn changes(&mut self, batch: &UpdateAndPeers, waiting: usize) -> Option<Event> {
+        let (updates, users, _) = batch;
+        let people: Vec<_> = users.iter().filter_map(seen).collect();
+        let Some(packet) = self.live.take() else {
+            // A recovered interval describes people as they are now, but its
+            // separate status updates carry no date and assert nothing.
+            return self.answer(people, waiting);
+        };
+        let mut touched = Vec::new();
+        let statuses = updates.iter().filter_map(|(update, _)| match update {
+            e::Update::UserStatus(u) => Some((u.user_id, Presence::status(Some(&u.status)))),
+            _ => None,
+        });
+        for (whole, (id, presence)) in people
+            .into_iter()
+            .map(|person| (true, person))
+            .chain(statuses.map(|status| (false, status)))
+        {
+            let Some(visit) = self.people.get_mut(&id) else {
+                continue;
+            };
+            if packet.number <= visit.settled || packet.date < visit.date {
+                continue;
+            }
+            visit.date = packet.date;
+            if whole || !visit.presence.is_some_and(Presence::fixed) {
+                visit.presence = Some(presence);
+                touched.push(id);
+            }
+        }
+        self.report(touched)
+    }
+
+    /// One event per packet or answer, without intermediate states.
+    fn report(&mut self, touched: impl IntoIterator<Item = i64>) -> Option<Event> {
+        let mut changes = Vec::new();
+        for id in touched {
+            if let Some(visit) = self.people.get_mut(&id)
+                && visit.open
+                && visit.told != visit.presence
+                && let Some(presence) = visit.presence
+            {
+                visit.told = Some(presence);
+                changes.push((PeerId(id), presence));
+            }
+        }
+        (!changes.is_empty()).then_some(Event::Presence(changes))
+    }
+}
+
+/// Visible text, without controls which could disguise what it says.
+fn text(input: String) -> Option<Zeroizing<String>> {
+    let input = Zeroizing::new(input);
+    let mut clean = input.chars().filter(|c| {
+        (!c.is_control() || *c == '\n')
+            && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    });
+    let mut out: Zeroizing<String> = Zeroizing::new(clean.by_ref().take(MAX_ABOUT_CHARS).collect());
+    if clean.next().is_some() {
+        out.push('…');
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| Zeroizing::new(trimmed.to_owned()))
+}
+
+fn usernames(main: Option<String>, all: Option<Vec<e::Username>>) -> Vec<String> {
+    let active = all.map(|all| {
+        all.into_iter()
+            .filter_map(|e::Username::Username(name)| name.active.then_some(name.username))
+            .collect::<Vec<_>>()
+    });
+    let mut names = Vec::new();
+    // A separate list, if any, already contains the main name.
+    for name in active.unwrap_or_else(|| main.into_iter().collect()) {
+        if (1..=MAX_USERNAME).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+        if names.len() == MAX_USERNAMES {
+            break;
+        }
+    }
+    names
+}
+
+fn phone(value: Option<String>) -> Option<Zeroizing<String>> {
+    let value = Zeroizing::new(value?);
+    let digits = value.strip_prefix('+').unwrap_or(&value);
+    ((5..=20).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| Zeroizing::new(digits.to_owned()))
+}
+
+fn person(peer: PeerId, owner: i64, info: t::UserFull, user: t::User) -> Profile {
+    let own = user.is_self || peer.0 == owner;
+    Profile {
+        peer,
+        about: info.about.and_then(text),
+        usernames: usernames(user.username, user.usernames),
+        verified: user.verified,
+        scam: user.scam,
+        fake: user.fake,
+        subject: Subject::Person(Person {
+            phone: phone(user.phone).filter(|_| !own),
+            contact: user.contact,
+            bot: user.bot,
+            deleted: user.deleted,
+            own,
+            common_groups: count(info.common_chats_count),
+        }),
+    }
+}
+
+/// A dropped ticket means nobody is looking any more: no request, no answer.
+async fn active(ticket: &Weak<()>) -> Result<(), Failure> {
+    tokio::task::yield_now().await;
+    if ticket.strong_count() == 0 {
+        return Err(Failure::Stale);
+    }
+    Ok(())
+}
+
+/// An answer this version cannot read says nothing bad about the connection.
+fn readable<T>(reply: Result<T, RpcFailure>) -> Result<T, Failure> {
+    reply.map_err(|error| match error.into() {
+        Failure::Protocol => Failure::Unsupported,
+        other => other,
+    })
+}
+
+/// The only object about this chat. None or several prove nothing.
+fn only<T>(mut matching: impl Iterator<Item = T>) -> Result<T, Failure> {
+    match (matching.next(), matching.next()) {
+        (Some(found), None) => Ok(found),
+        _ => Err(Failure::Unsupported),
+    }
+}
+
+async fn load(wire: &Wire, peer: PeerId, ticket: &Weak<()>) -> Result<Profile, Failure> {
+    active(ticket).await?;
+    let owner = wire.session.owner()?.ok_or(Failure::State)?;
+    let target = chats::resolve(wire, peer).await?;
+    let profile = match target.id.kind() {
+        PeerKind::User => {
+            let request = f::users::GetFullUser { id: target.into() };
+            let e::users::UserFull::Full(full) = readable(wire.invoke(&request).await)?;
+            let e::UserFull::Full(info) = full.full_user;
+            let user = only(full.users.into_iter().filter(|user| user.id() == peer.0))?;
+            if info.id != peer.0 {
+                return Err(Failure::Unsupported);
+            }
+            wire.statuses.keep(std::slice::from_ref(&user));
+            match user {
+                e::User::User(user) if !user.min => person(peer, owner, info, user),
+                _ => return Err(Failure::Unsupported),
+            }
+        }
+        kind => room(wire, peer, target, kind).await?,
+    };
+    active(ticket).await?;
+    if wire.session.owner()? != Some(owner) {
+        return Err(Failure::Stale);
+    }
+    Ok(profile)
+}
+
+async fn room(
+    wire: &Wire,
+    peer: PeerId,
+    target: PeerRef,
+    kind: PeerKind,
+) -> Result<Profile, Failure> {
+    let e::messages::ChatFull::Full(full) = if kind == PeerKind::Channel {
+        let channel = target.into();
+        readable(wire.invoke(&f::channels::GetFullChannel { channel }).await)?
+    } else {
+        let chat_id = target.id.bare_id().ok_or(Failure::UnknownPeer)?;
+        readable(wire.invoke(&f::messages::GetFullChat { chat_id }).await)?
+    };
+    let same = |chat: &e::Chat| PeerInfo::from(chat).id().bot_api_dialog_id() == Some(peer.0);
+    let chat = only(full.chats.into_iter().filter(same))?;
+    if matches!(GroupInfo::project(&chat), GroupInfo::Unavailable) {
+        return Err(Failure::Denied);
+    }
+    match (full.full_chat, chat) {
+        (e::ChatFull::Full(info), e::Chat::Chat(chat)) if info.id == chat.id => {
+            let members = match info.participants {
+                e::ChatParticipants::Participants(list) if list.chat_id == chat.id => {
+                    u32::try_from(list.participants.len()).ok()
+                }
+                _ => count(chat.participants_count),
+            };
+            Ok(Profile {
+                peer,
+                about: text(info.about),
+                usernames: Vec::new(),
+                verified: false,
+                scam: false,
+                fake: false,
+                subject: Subject::Room(Room {
+                    broadcast: false,
+                    members,
+                    online: None,
+                }),
+            })
+        }
+        (e::ChatFull::ChannelFull(info), e::Chat::Channel(chat)) if info.id == chat.id => {
+            Ok(Profile {
+                peer,
+                about: text(info.about),
+                usernames: usernames(chat.username, chat.usernames),
+                verified: chat.verified,
+                scam: chat.scam,
+                fake: chat.fake,
+                subject: Subject::Room(Room {
+                    broadcast: chat.broadcast,
+                    members: info
+                        .participants_count
+                        .or(chat.participants_count)
+                        .and_then(count),
+                    online: info.online_count.and_then(count),
+                }),
+            })
+        }
+        _ => Err(Failure::Unsupported),
+    }
+}
+
+/// Failures which concern only this answer stay inside it. A wait limit is
+/// recorded by the account worker, and a lost connection is not this chat's.
+pub(crate) async fn read(
+    wire: &Wire,
+    peer: PeerId,
+    request: u64,
+    ticket: &Weak<()>,
+) -> Result<Event, Failure> {
+    let result = match load(wire, peer, ticket).await {
+        Err(error @ (Failure::Timeout | Failure::Server)) => Err(error),
+        other => Ok(other?),
+    };
+    Ok(Event::Profile {
+        request,
+        peer,
+        result: result.map(Box::new),
+    })
+}

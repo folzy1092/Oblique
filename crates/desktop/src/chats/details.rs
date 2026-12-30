@@ -1,5 +1,7 @@
 //! One read-only details view, docked when space allows and modal in a
-//! narrow window or split chat. It never queues a Telegram command.
+//! narrow window or split chat. Its only Telegram command reads the details
+//! of this chat, see profile.rs.
+mod profile;
 mod shared;
 pub(crate) use shared::dismiss as forget_filter;
 
@@ -65,18 +67,10 @@ fn summary(info: &GroupDetails) -> String {
     let Some(n) = info.members else {
         return kind.into();
     };
-    let forms = if info.kind == Broadcast {
-        ["подписчик", "подписчика", "подписчиков"]
-    } else {
-        ["участник", "участника", "участников"]
-    };
-    let form = match (n % 100, n % 10) {
-        (11..=14, _) => 2,
-        (_, 1) => 0,
-        (_, 2..=4) => 1,
-        _ => 2,
-    };
-    format!("{kind} · {n} {}", forms[form])
+    format!(
+        "{kind} · {}",
+        super::presence::members(info.kind == Broadcast, n)
+    )
 }
 
 fn card(ui: &mut Ui, p: Palette, contents: impl FnOnce(&mut Ui)) {
@@ -144,6 +138,7 @@ fn permissions(ui: &mut Ui, p: Palette, info: &GroupDetails) {
 }
 
 fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) -> bool {
+    m.open_profile(peer);
     let Some(d) = m.dialog(peer) else { return true };
     let close = ui
         .allocate_ui_with_layout(
@@ -154,6 +149,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
         .inner;
     let group = d.group.as_deref();
     let mut jump = None;
+    let mut again = false;
     ScrollArea::vertical()
         .id_salt(("details", m.scope, peer))
         .auto_shrink([false, true])
@@ -166,7 +162,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 if let Some(group) = group {
                     match group {
                         GroupInfo::Active(info) => {
-                            ui.colored_label(p.muted, summary(info));
+                            ui.colored_label(p.muted, profile::group(m, peer, info));
                             if info.protected {
                                 ui.colored_label(p.muted, "Пересылка ограничена");
                             }
@@ -187,6 +183,9 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                             ui.label("Недостаточно данных о чате");
                         }
                     }
+                }
+                if group.is_none() {
+                    profile::visit(ui, m, p, peer);
                 }
                 if d.archived || d.pinned || group.is_none() {
                     ui.colored_label(
@@ -209,6 +208,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 }
             });
             ui.add_space(16.);
+            again = profile::show(ui, m, p, peer);
             jump = shared::show(ui, m, p, peer);
             if let Some(GroupInfo::Active(info)) = group {
                 permissions(ui, p, info);
@@ -228,6 +228,9 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 });
             }
         });
+    if again {
+        m.request_profile(peer);
+    }
     if let Some(id) = jump {
         shared::jump(ui.ctx(), m, peer, id);
         return modal;
@@ -251,6 +254,7 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
         || m.guard.pending.is_some()
         || !(m.primary == Some(peer) || (split && m.secondary == Some(peer)))
     {
+        m.profile.close();
         shared::dismiss(ctx);
         return;
     }
@@ -264,11 +268,14 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
                 .inner_margin(14),
         )
         .show(ctx, |ui| {
+            // A modal does not inherit the chat screen's style.
+            p.apply(ui);
             ui.set_width((size.x - 64.).clamp(210., 340.));
             ui.set_max_height((size.y - 64.).clamp(140., 680.));
             content(ui, m, p, peer, true)
         });
     if result.inner || result.should_close() {
+        m.profile.close();
         shared::dismiss(ctx);
         ctx.memory_mut(|mem| mem.request_focus(opener));
         ctx.request_repaint();

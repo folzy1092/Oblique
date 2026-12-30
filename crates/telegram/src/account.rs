@@ -93,6 +93,7 @@ struct Connected<'a> {
     mutes: crate::mute::Loaded,
     unread_marks: crate::unread_mark::Loaded,
     typing: crate::typing::Ingress,
+    presence: crate::profile::Loaded,
     reactions: crate::reaction_counts::Watches,
     poll_watch: Option<(i64, std::sync::Weak<()>)>,
     restrictions: chats::PrivateRestrictions,
@@ -446,6 +447,7 @@ impl<'a> Connected<'a> {
             mutes: Default::default(),
             unread_marks: Default::default(),
             typing: Default::default(),
+            presence: Default::default(),
             reactions: Default::default(),
             poll_watch: None,
             restrictions: Default::default(),
@@ -531,6 +533,7 @@ impl<'a> Connected<'a> {
             self.mutes = Default::default();
             self.unread_marks = Default::default();
             self.typing = Default::default();
+            self.presence = Default::default();
             self.reactions = Default::default();
             self.restrictions = Default::default();
             self.calls = Default::default();
@@ -623,6 +626,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Edit(..)
                     | crate::FailureScope::History(..)
                     | crate::FailureScope::Contacts(..)
+                    | crate::FailureScope::Profile(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }
@@ -635,9 +639,11 @@ impl<'a> Connected<'a> {
                 let wall = SystemTime::now();
                 let observed = self.typing.observed(&update, now, wall);
                 let stamp = self.mutes.stamp(wall, now).live(&update);
+                let packet = self.presence.arrived(&update);
                 chats::check_socket_update(&update, &mut self.restrictions)?;
                 channel_updates::socket(&self.boxes, &mut update, &mut self.inboxes)?;
                 if let Some(batch) = self.recovery.process(&mut self.boxes, *update)? {
+                    self.presence.live = packet;
                     self.batch(batch, observed, stamp, None, Default::default())
                         .await?;
                 }
@@ -768,6 +774,8 @@ impl<'a> Connected<'a> {
                 let (mut dialogs, next) =
                     chats::dialogs(&self.wire, archived, cursor, &mut self.boxes).await?;
                 let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
+                self.presence.watch(&dialogs, self.wire.session.owner()?);
+                self.visits().await?;
                 if cursor != Cursor::End {
                     self.dirty = true;
                     self.flush().await?;
@@ -793,6 +801,9 @@ impl<'a> Connected<'a> {
                 // Groups event has already invalidated the pane and cursor.
                 if self.groups.unavailable(peer) {
                     return Ok(());
+                }
+                if let Some(presence) = self.presence.open(peer) {
+                    self.account.emit(presence).await?;
                 }
                 let page = self
                     .history(peer, chats::PageRequest::History(before))
@@ -853,6 +864,18 @@ impl<'a> Connected<'a> {
                 request,
                 contacts: crate::contacts::load(&self.wire).await?,
             },
+            Command::Profile { peer, .. } if self.groups.unavailable(peer) => {
+                return Err(Failure::UnknownPeer);
+            }
+            Command::Profile {
+                request,
+                peer,
+                ref ticket,
+            } => {
+                let answer = crate::profile::read(&self.wire, peer, request, ticket).await;
+                self.visits().await?;
+                answer?
+            }
             Command::Forward {
                 request,
                 ref source,
@@ -1049,6 +1072,7 @@ impl<'a> Connected<'a> {
             request,
         )
         .await;
+        self.visits().await?;
         // Any page can invalidate other watches, even when the response
         // fails validation or the bounded peer filter saturates.
         let mut denied = crate::reaction_counts::Changes::default();
@@ -1073,6 +1097,15 @@ impl<'a> Connected<'a> {
             page.reactions = None;
         }
         Ok(page)
+    }
+
+    /// Collect the people from an answer before anything else is awaited.
+    async fn visits(&mut self) -> Result<(), Failure> {
+        let people = self.wire.statuses.take();
+        match self.presence.answer(people, self.wire.waiting()) {
+            Some(event) => self.account.emit(event).await,
+            None => Ok(()),
+        }
     }
 
     async fn logout(&mut self) -> Result<(), Failure> {
@@ -1127,6 +1160,9 @@ impl<'a> Connected<'a> {
             self.account.emit(event).await?;
         }
         for event in self.unread_marks.changes(&batch, stamp) {
+            self.account.emit(event).await?;
+        }
+        if let Some(event) = self.presence.changes(&batch, self.wire.waiting()) {
             self.account.emit(event).await?;
         }
         // A live packet can contain conflicting projections of the same

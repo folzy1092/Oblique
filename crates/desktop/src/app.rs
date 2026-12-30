@@ -336,6 +336,9 @@ impl App {
             crate::model::fixture::load_at(&mut self.model, 10_000, 100_000, peer);
         } else {
             crate::model::fixture::demo(&mut self.model, 10_000, 100_000);
+        }
+        crate::model::profile::stand::load(&mut self.model, jiff::Timestamp::now().as_second());
+        if view.is_none() {
             self.model.ingest(
                 self.model.scope,
                 tg::Event::DialogUnreadMark {
@@ -573,6 +576,7 @@ impl App {
         self.model.change = None;
         self.model.save_document = None;
         self.model.typing.clear();
+        self.model.profile.close();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
         crate::chats::poll::cancel(&mut self.model);
@@ -733,6 +737,17 @@ impl App {
                     let contacts = crate::model::fixture::contacts(&self.model);
                     self.model
                         .ingest(scope, tg::Event::Contacts { request, contacts });
+                }
+                Command::Profile { request, peer, .. } => {
+                    let result = crate::model::profile::stand::answer(peer);
+                    self.model.ingest(
+                        scope,
+                        tg::Event::Profile {
+                            request,
+                            peer,
+                            result,
+                        },
+                    );
                 }
                 Command::History { peer, .. } => {
                     crate::model::fixture::populate(&mut self.model, peer, 35)
@@ -2186,6 +2201,7 @@ mod tests {
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
 
     mod account_keys;
+    mod chat_details;
     mod contacts;
     mod login;
     mod migration_layout;

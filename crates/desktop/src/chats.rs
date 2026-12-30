@@ -14,6 +14,7 @@ pub(crate) mod indicators;
 mod markers;
 mod pending;
 pub(crate) mod poll;
+mod presence;
 mod reaction_counts;
 pub(crate) mod schedule;
 pub(crate) mod shot;
@@ -1305,34 +1306,7 @@ fn pane(
                     let width = (ui.available_width()
                         - if wide && !secondary { 133. } else { 48. })
                     .max(0.);
-                    let remaining = m.typing.remaining(peer, std::time::Instant::now());
-                    let hint = if remaining.is_some() && width >= 150. {
-                        78.
-                    } else {
-                        0.
-                    };
-                    let title_button = ui.add_sized(
-                        [(width - hint).max(0.), 33.],
-                        egui::Label::new(
-                            RichText::new(&title).size(16.).strong().color(p.chat_name),
-                        )
-                        .truncate()
-                        .sense(Sense::click()),
-                    );
-                    if let Some(ttl) = remaining {
-                        ui.ctx().request_repaint_after(ttl);
-                        if hint > 0. {
-                            ui.add_sized(
-                                [hint - ui.spacing().item_spacing.x, 33.],
-                                egui::Label::new(
-                                    RichText::new("печатает…").size(12.).color(p.primary),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
-                        }
-                    }
-                    let mut opener = title_button.clicked().then_some(title_button.id);
+                    let mut opener = presence::heading(ui, m, p, peer, &title, width);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if wide && !secondary {
                             let info = icon(
@@ -1636,6 +1610,7 @@ pub fn render(
         false
     });
     m.guard.enabled = s.paste_guard;
+    m.settle_profile(s.profile);
     if !active || m.primary.is_none() || !s.paste_guard {
         m.guard.pending = None;
     }
