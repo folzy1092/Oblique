@@ -260,6 +260,45 @@ fn names_are_bounded_and_a_reduced_record_keeps_the_known_name() {
 }
 
 #[test]
+fn a_malformed_user_never_replaces_a_chat_and_keeps_a_confirmed_send() {
+    let mut names = Names::default();
+    let group = PeerId(-34);
+    let chat: e::Chat = t::ChatForbidden {
+        id: 34,
+        title: "Группа".into(),
+    }
+    .into();
+    names.learn(&[], &[chat]);
+    let bad: Vec<_> = [-34, 0, i64::MIN, i64::MAX, -CHANNELS - 9]
+        .map(|id| person(id, "Подмена", ""))
+        .into();
+    names.learn(&bad, &[]);
+    assert_eq!(names.0.len(), 1);
+    assert_eq!(&*names.author(group).name, "Группа");
+
+    let mut m = text(user(6));
+    m.out = true;
+    let reply = t::Updates {
+        updates: vec![
+            t::UpdateNewMessage {
+                message: m.into(),
+                pts: 1,
+                pts_count: 1,
+            }
+            .into(),
+        ],
+        users: bad,
+        chats: vec![],
+        date: 123,
+        seq: 0,
+    }
+    .into();
+    let sent = names.sent(&reply, PeerId(6), MessageId(7), OWNER);
+    assert_eq!(sent.unwrap().0, 123);
+    assert_eq!(names.0.len(), 1);
+}
+
+#[test]
 fn only_the_confirmed_message_completes_a_sent_row() {
     let mut names = Names::default();
     let reply = |m: t::Message| -> e::Updates {
