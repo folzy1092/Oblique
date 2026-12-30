@@ -562,7 +562,7 @@ impl Model {
         }
     }
     fn append_dialogs(&mut self, archived: bool, dialogs: Vec<Dialog>, more: bool) {
-        let mut found = self.lift_found(archived);
+        let mut found = self.lift_found(archived, &dialogs);
         let start = self.dialogs.len();
         let mut pinned = !found.is_empty();
         for dialog in dialogs {
