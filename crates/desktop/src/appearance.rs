@@ -47,15 +47,15 @@ impl Settings {
         for profile in history {
             let profile = profile?;
             let id = profile.selection_digest()?;
-            if let Some((after, display)) = next {
+            if let Some((after, display, sparse)) = next {
                 let mut prior = Settings::default();
                 prior.restore_import(Some(&profile));
-                undo.push(prior.first_checkpoint(Some(id), after, display));
+                undo.push(prior.first_checkpoint(Some(id), after, display, sparse));
             }
-            next = Some((id, profile.display()));
+            next = Some((id, profile.display(), profile.inherits_display()));
         }
-        if let Some((after, display)) = next {
-            undo.push(Settings::default().first_checkpoint(None, after, display));
+        if let Some((after, display, _)) = next {
+            undo.push(Settings::default().first_checkpoint(None, after, display, false));
         }
         undo.reverse();
         self.import_undo = undo;
@@ -67,13 +67,20 @@ impl Settings {
         before: Option<[u8; 32]>,
         after: [u8; 32],
         display: Option<oblique_migration::Display>,
+        sparse: bool,
     ) -> Checkpoint {
         let mut result = self.checkpoint(before, after);
-        let defaults = Settings::default();
-        if display.is_none() && (self.compact, self.profile) == (defaults.compact, defaults.profile)
-        {
-            // A v1/v2 import over the initial layout did not select either
-            // setting. Preserve manual layout edits when undoing it later.
+        let layout = (self.compact, self.profile);
+        let unchanged = match display {
+            // A sparse preset can inherit v3 display metadata without
+            // selecting either layout control. Keep subsequent manual edits.
+            Some(d) => sparse && before.is_some() && layout == (d.compact, d.profile),
+            None => {
+                let defaults = Settings::default();
+                layout == (defaults.compact, defaults.profile)
+            }
+        };
+        if unchanged {
             result.layout = None;
         }
         result
@@ -159,7 +166,7 @@ impl Settings {
             let mut step = if unlocked {
                 self.checkpoint(before, after)
             } else {
-                self.first_checkpoint(before, after, display)
+                self.first_checkpoint(before, after, display, sparse.is_some())
             };
             if unlocked && (sparse.is_some() || display.is_none()) {
                 step.layout = None;

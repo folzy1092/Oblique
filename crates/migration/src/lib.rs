@@ -107,6 +107,11 @@ pub struct Profile {
     native_base: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     display: Option<Display>,
+    // A complete MawGram preset can have the very same keys, values and
+    // byte count as a v3 import. Only the latter actually chose the layout.
+    // Omit false to retain the exact selection digest of older records.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    inherited_display: bool,
     preferences: Preferences,
     presets: Vec<Preferences>,
     #[cfg(feature = "fixtures")]
@@ -139,6 +144,7 @@ impl Profile {
             },
             native_base: true,
             display: Some(display),
+            inherited_display: false,
             preferences,
             presets: Vec::new(),
             #[cfg(feature = "fixtures")]
@@ -153,6 +159,26 @@ impl Profile {
 
     pub fn display(&self) -> Option<Display> {
         self.display
+    }
+
+    // v3 rejects skipped or adjusted input, loads no named set, and counts
+    // only its main preferences. Source length alone cannot identify it.
+    fn possible_display_replacement(&self) -> bool {
+        self.display.is_some()
+            && self.summary.loaded.is_none()
+            && self.summary.skipped == 0
+            && self.summary.adjusted == 0
+            && self.summary.accepted == self.preferences.len()
+            // v3 has fixed field names, no aliases, canonical integers,
+            // booleans and ASCII choices. Whitespace, escapes and RGB
+            // normalization cannot make its wire form shorter than this.
+            && self.export_settings().is_ok_and(|bytes| self.summary.source_bytes >= bytes.len() as u64)
+    }
+
+    /// True when an overlay kept an earlier layout. An ambiguous legacy
+    /// record with no marker retains the earlier v3 replacement behavior.
+    pub fn inherits_display(&self) -> bool {
+        self.display.is_some() && (self.inherited_display || !self.possible_display_replacement())
     }
 
     /// Local correlation for an encrypted UI undo record. Only validated
@@ -227,6 +253,8 @@ impl Profile {
         };
         let mut profile = self.clone();
         profile.display = self.display.map(|d| d.overlay(patch));
+        // The loaded-set reference unambiguously identifies this overlay.
+        profile.inherited_display = false;
         profile.preferences = patch.clone();
         profile.preferences.retain_missing(&self.preferences);
         profile.summary = Summary {
@@ -264,7 +292,8 @@ impl Profile {
 
     fn validate(&self) -> Result<(), Error> {
         let s = &self.summary;
-        if s.accounts != self.slots().len()
+        if (self.inherited_display && !self.possible_display_replacement())
+            || s.accounts != self.slots().len()
             || s.presets != self.presets.len()
             || s.presets > source::MAX_PRESETS
             || s.accepted.checked_add(s.retained)
@@ -441,6 +470,9 @@ impl Plan {
                 let incoming = profile.preferences.len();
                 profile.preferences.retain_missing(&previous.preferences);
                 profile.summary.retained += profile.preferences.len() - incoming;
+                // Keep unambiguous overlay bytes identical, including their
+                // estimated size. A retry must still find the old selection.
+                profile.inherited_display = profile.possible_display_replacement();
             }
             if source.is_preset() {
                 profile.presets.clone_from(&previous.presets);

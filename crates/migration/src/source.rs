@@ -249,6 +249,7 @@ impl Source {
             },
             native_base: native_export || overlay,
             display,
+            inherited_display: false,
             preferences,
             presets: collection,
             #[cfg(feature = "fixtures")]

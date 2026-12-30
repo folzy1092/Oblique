@@ -2022,6 +2022,7 @@ mod tests {
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
 
     mod account_keys;
+    mod migration_layout;
 
     struct Lab {
         ctx: egui::Context,

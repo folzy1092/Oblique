@@ -314,14 +314,43 @@ fn explicit_legacy_fallbacks_clear_only_the_corresponding_display_override() {
             .review_against(Some(&original))
             .unwrap();
         assert_eq!(plan.profile().display(), Some(expected));
+        assert!(!original.inherits_display());
+        assert!(plan.profile().inherits_display());
         assert_eq!(
             serde_json::to_value(plan.sparse_overrides().unwrap()).unwrap(),
             settings
         );
         let applied = plan.commit(&dest, &GO).unwrap();
-        assert_eq!(reopen(&dest).unwrap().unwrap().display(), Some(expected));
+        let restored = reopen(&dest).unwrap().unwrap();
+        assert_eq!(restored.display(), Some(expected));
+        assert!(restored.inherits_display());
+        assert_eq!(
+            restored.selection_digest().unwrap(),
+            applied.selection_digest().unwrap()
+        );
+        let old = serde_json::to_value(&restored).unwrap();
+        assert!(old.get("inherited_display").is_none());
+        let legacy: Profile = serde_json::from_value(old.clone()).unwrap();
+        assert!(legacy.inherits_display());
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), old);
+        assert_eq!(
+            legacy.selection_digest().unwrap(),
+            restored.selection_digest().unwrap()
+        );
+        let retry = preview_preset(&patch)
+            .unwrap()
+            .review_against(Some(&legacy))
+            .unwrap();
+        assert_eq!(retry.profile(), &legacy);
+        assert_eq!(retry.commit(&dest, &GO).unwrap(), legacy);
         let export = root.join("merged.obliquepreset");
         fs::write(&export, applied.export_settings().unwrap()).unwrap();
+        assert!(
+            !preview_preset(&export)
+                .unwrap()
+                .profile()
+                .inherits_display()
+        );
         assert_eq!(
             preview_preset(&export).unwrap().profile().display(),
             Some(expected)
@@ -366,6 +395,7 @@ fn a_saved_preset_survives_replacement_without_being_exported_or_applied() {
             ..DISPLAY
         })
     );
+    assert!(merged.inherits_display());
     assert_eq!(merged.integer("maw_avatar_shape"), Some(2));
     assert_eq!(merged.accent(), current.accent());
     assert_eq!(current.display(), Some(DISPLAY));
@@ -452,4 +482,132 @@ fn journal_rejects_inconsistent_display_even_with_a_matching_record_checksum() {
         preview_undo(&dest, &original).unwrap_err(),
         Error::CorruptJournal
     );
+}
+
+#[test]
+fn equal_count_overlays_are_distinct_replayable_and_local_to_the_journal() {
+    let (_temp, root) = temporary_root();
+    let dest = root.join("journal");
+    let original = initial(&root, &dest);
+    let file = root.join("all.mawpreset");
+    let value: Value = serde_json::from_str(SETTINGS).unwrap();
+    let mut bytes =
+        serde_json::to_vec(&json!({"format":"mawgram-preset-v1", "settings":value})).unwrap();
+    // Length and counts alone cannot tell us which kind of import this is.
+    bytes.resize(v3().len(), b' ');
+    fs::write(&file, &bytes).unwrap();
+    let review = |base: &Profile| {
+        preview_preset(&file)
+            .unwrap()
+            .review_against(Some(base))
+            .unwrap()
+    };
+    let result = review(&original).commit(&dest, &GO).unwrap();
+    let cold = reopen(&dest).unwrap().unwrap();
+    assert_eq!(result, cold);
+    assert!(cold.inherits_display());
+    assert_eq!(
+        serde_json::to_value(&cold).unwrap()["inherited_display"],
+        true
+    );
+    let exported: Value = serde_json::from_slice(&cold.export_settings().unwrap()).unwrap();
+    assert!(exported.get("inherited_display").is_none());
+    assert_eq!(review(&cold).commit(&dest, &GO).unwrap(), cold);
+    assert!(!dest.join("record-00000003.json").exists());
+    let loaded = rollback_if(&dest, &cold, &GO).unwrap().unwrap();
+    assert_eq!(loaded, original);
+    assert!(!loaded.inherits_display());
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+}
+
+#[test]
+fn legacy_counts_reveal_a_full_key_overlay_without_new_metadata() {
+    let (_temp, root) = temporary_root();
+    let dest = root.join("journal");
+    let original = initial(&root, &dest);
+    let file = root.join("all.mawpreset");
+    for (key, value) in [
+        ("unknown_field", json!(true)),
+        ("maw_glass_radius", json!(999)),
+    ] {
+        let mut fields: Value = serde_json::from_str(SETTINGS).unwrap();
+        fields[key] = value;
+        let bytes =
+            serde_json::to_vec(&json!({"format":"mawgram-preset-v1", "settings":fields})).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        let review = |base: &Profile| {
+            preview_preset(&file)
+                .unwrap()
+                .review_against(Some(base))
+                .unwrap()
+        };
+        let result = review(&original).commit(&dest, &GO).unwrap();
+        assert_eq!(
+            result.summary().accepted,
+            result.preferences().explicit_keys().count()
+        );
+        assert_eq!(result.summary().skipped + result.summary().adjusted, 1);
+        assert!(result.inherits_display());
+        let old = serde_json::to_value(&result).unwrap();
+        assert!(old.get("inherited_display").is_none());
+        assert_eq!(review(&result).commit(&dest, &GO).unwrap(), result);
+        assert_eq!(rollback_if(&dest, &result, &GO).unwrap().unwrap(), original);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+}
+
+// Pre-change journals had no marker. Their storage estimate was computed on
+// the same compact profile with required_bytes reset to zero.
+#[test]
+fn old_full_key_overlays_with_provable_origin_retry_without_new_history() {
+    let (_temp, root) = temporary_root();
+    let dest = root.join("journal");
+    let original = initial(&root, &dest);
+    let file = root.join("all.mawpreset");
+    for skipped in [false, true] {
+        let mut settings: Value = serde_json::from_str(SETTINGS).unwrap();
+        if skipped {
+            settings["unknown_preference"] = json!(true);
+        }
+        let mut bytes = serde_json::to_vec(&json!({
+            "format":"mawgram-preset-v1", "settings":settings
+        }))
+        .unwrap();
+        if skipped {
+            // Force the skipped-count discriminator to work independently
+            // of the canonical v3 length bound.
+            bytes.resize(1024, b' ');
+        }
+        fs::write(&file, &bytes).unwrap();
+        let review = |base: &Profile| {
+            preview_preset(&file)
+                .unwrap()
+                .review_against(Some(base))
+                .unwrap()
+        };
+        let first = review(&original);
+        let mut old = serde_json::to_value(first.profile()).unwrap();
+        if old
+            .as_object_mut()
+            .unwrap()
+            .remove("inherited_display")
+            .is_some()
+        {
+            let len = old["summary"]["required_bytes"].as_u64().unwrap();
+            old["summary"]["required_bytes"] =
+                json!(len - br#","inherited_display":true"#.len() as u64);
+        }
+        let legacy: Profile = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            legacy.summary().accepted,
+            legacy.preferences().explicit_keys().count()
+        );
+        assert!(
+            legacy.summary().skipped > 0
+                || legacy.summary().source_bytes < legacy.export_settings().unwrap().len() as u64
+        );
+        assert!(legacy.inherits_display(), "skipped = {skipped}");
+        assert_eq!(review(&legacy).profile(), &legacy);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
 }

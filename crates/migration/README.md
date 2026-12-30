@@ -144,6 +144,23 @@ separate undo step. Retrying the same transaction creates none. Only the
 merged main set enters a subsequent export from the journal. Exporting
 current choices instead also includes edits made after the last import.
 
+### Layout before first unlock
+
+A full v3 file chooses the compact list and profile panel. Applying a
+MawGram preset over it keeps that layout. Undoing only the preset leaves
+later manual layout edits intact, even after an interrupted undo. The
+journal records `inherited_display` only when an overlay could otherwise
+be confused with a full replacement. Saved sets, adjusted or skipped
+inputs, count differences and inputs shorter than their minimum v3 encoding
+already identify an overlay. Neither this marker nor the account list
+enters a portable export.
+
+Older readers cannot read a record with the new marker. Keep profiles
+separate across development builds. An older unmarked record that is
+indistinguishable from a full v3 selection retains the original full-layout
+undo behavior. Check the preview before confirming. Never edit the journal
+to remove the marker.
+
 ### Publication and rollback
 
 The append-only journal stages one complete verified record and fsyncs it.
