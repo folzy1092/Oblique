@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "base_sha": "995e3f84f2af57c442decc750114d39d7455e304",
-  "observed_at": "2026-12-30T22:50:32Z",
+  "base_sha": "8ad68182b11951c57625f34add8f3099cf24b9b4",
+  "observed_at": "2026-12-30T23:15:00Z",
   "method": "docs/RUST_PORT.md 20-scenario rubric (0–4); owner removed active-auth transfer #12. Equal weights; actual merged main only. This is expert implementation estimate, not lines of Rust or formal acceptance. Core subset 01–10,15,16,18,19. Update only with reviewed evidence for a new main milestone, preserve stable IDs and never infer from PR count.",
   "scenarios": [
     {
@@ -14,7 +14,7 @@
       "id": 2,
       "title": "История и догрузка",
       "score": 3,
-      "evidence": "#43/#44 73fc64bd + #45 0bc55829: восстановление каналов и личной истории, паузы и защита курсора date/seq, прочтение после разрыва; статическое ревью и Windows CI 52847207859/52849795464 зеленые, Mac #45 еще не подтвержден, живой разрыв сети отдельно."
+      "evidence": "#43/#44 73fc64bd + #45 0bc55829: восстановление каналов и личной истории, паузы и защита курсора date/seq, прочтение после разрыва; статическое ревью и Windows CI 52847207859/52849795464 зеленые, Mac #45 еще не подтвержден, живой разрыв сети отдельно. #46 8ad68182: авторы и группы сообщений в истории, восстановленная правка; точный CI52855182046 зеленый. Интегрированная проверка текущего main отдельно."
     },
     {
       "id": 3,
