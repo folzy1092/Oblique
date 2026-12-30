@@ -62,8 +62,8 @@ impl Snapshot {
         let lock = self.lock.as_ref().ok_or(Error::State)?;
         if lock.metadata()?.len() != 1 {
             lock.set_len(1)?;
-            lock.sync_all()?;
         }
+        lock.sync_all()?;
         Ok(())
     }
 }

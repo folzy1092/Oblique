@@ -559,6 +559,12 @@ fn a_crash_right_after_publication_cannot_leave_a_lost_receipt_unnoticed() {
     assert_eq!(marker(), 1);
     fs::remove_file(f.dir.join(RECEIPT)).unwrap();
     assert_eq!(f.verify().err(), Some(Error::State));
+
+    // An ordinary stage sets it at once.
+    let f = Fixture::new(Platform::WINDOWS);
+    f.verify().unwrap().stage().unwrap();
+    let lock = f.dir.join("oblique-update-v1.lock");
+    assert_eq!(fs::metadata(lock).unwrap().len(), 1);
 }
 
 #[cfg(unix)]
