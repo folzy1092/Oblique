@@ -19,7 +19,7 @@ pub(super) fn setting(ui: &mut Ui, enabled: &mut bool) -> bool {
 
 // Accept exactly one fresh press. Reject whole batches with IME, pasted text,
 // pointer actions, focus changes, competing shortcuts or already consumed input.
-fn press(input: &egui::InputState) -> Option<(usize, usize, Modifiers)> {
+fn press(input: &egui::InputState, mac: bool) -> Option<(usize, usize, Modifiers)> {
     if input.events.is_empty()
         || input.events.len() != input.raw.events.len()
         || input.raw.viewport_id != egui::ViewportId::ROOT
@@ -32,9 +32,20 @@ fn press(input: &egui::InputState) -> Option<(usize, usize, Modifiers)> {
     {
         return None;
     }
+    // egui-winit emits the physical modifier as a Key in addition to
+    // ModifiersChanged. It can appear before, after or alongside the digit.
+    // Only the platform's command modifier is part of this combination.
+    let primary = |key| {
+        if mac {
+            matches!(key, Key::SuperLeft | Key::SuperRight)
+        } else {
+            matches!(key, Key::ControlLeft | Key::ControlRight)
+        }
+    };
     let mut pressed = None;
     for (event, e) in input.events.iter().enumerate() {
         match e {
+            Event::Key { key, .. } if primary(*key) => (),
             Event::Key {
                 key,
                 modifiers,
@@ -54,7 +65,11 @@ fn press(input: &egui::InputState) -> Option<(usize, usize, Modifiers)> {
         }
     }
     let (event, key, modifiers) = pressed?;
-    if input.keys_down.iter().any(|held| *held != key) {
+    if input
+        .keys_down
+        .iter()
+        .any(|held| *held != key && !primary(*held))
+    {
         return None;
     }
     let index = [
@@ -141,8 +156,9 @@ impl App {
         if !self.settings.account_keys || !matches!(self.page, Page::Chats | Page::Login) {
             return None;
         }
-        let (event, index, modifiers) = ctx.input(press)?;
-        let command = if ctx.os().is_mac() {
+        let mac = ctx.os().is_mac();
+        let (event, index, modifiers) = ctx.input(|input| press(input, mac))?;
+        let command = if mac {
             Modifiers::MAC_CMD
         } else {
             Modifiers::CTRL

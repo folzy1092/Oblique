@@ -341,3 +341,58 @@ fn hidden_volatile_input_edit_requests_and_inflight_sends_survive_a_shortcut() {
     assert_eq!(lab.app.model.scope, source);
     assert!(lab.app.model.commands.is_empty());
 }
+
+#[test]
+fn physical_command_keys_work_across_native_event_batches() {
+    // egui-winit sends a physical key event for Ctrl or Cmd as well as
+    // ModifiersChanged and per-digit modifiers. The batch boundaries vary.
+    for (os, command, left, right, foreign) in [
+        (
+            OperatingSystem::Windows,
+            CTRL,
+            Key::ControlLeft,
+            Key::ControlRight,
+            Key::SuperLeft,
+        ),
+        (
+            OperatingSystem::Mac,
+            CMD,
+            Key::SuperLeft,
+            Key::SuperRight,
+            Key::ControlRight,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = fixture(&dir);
+        lab.ctx.set_os(os);
+        let press = |key| chord(key, Modifiers::NONE)[0].clone();
+        let release = |key| chord(key, command)[1].clone();
+        let key = |key| chord(key, command);
+        for other in [foreign, Key::ShiftLeft, Key::AltRight, Key::F2] {
+            lab.draw(vec![press(other)]);
+            lab.draw(key(Key::Num7));
+            lab.draw(vec![release(other)]);
+            assert_eq!(lab.app.settings.active, 1);
+            lab.draw([vec![press(other)], key(Key::Num7), vec![release(other)]].concat());
+            assert_eq!(lab.app.settings.active, 1);
+        }
+        lab.draw(vec![press(left), Event::ModifiersChanged(command)]);
+        lab.draw(vec![key(Key::Num7)[0].clone()]);
+        assert_eq!(lab.app.settings.active, 3);
+        lab.draw(vec![
+            key(Key::Num7)[1].clone(),
+            release(left),
+            Event::ModifiersChanged(Modifiers::NONE),
+        ]);
+        assert_eq!(lab.app.settings.active, 3);
+        lab.draw(
+            [
+                vec![press(right), Event::ModifiersChanged(command)],
+                key(Key::Num1),
+                vec![release(right), Event::ModifiersChanged(Modifiers::NONE)],
+            ]
+            .concat(),
+        );
+        assert_eq!(lab.app.settings.active, 1);
+    }
+}
