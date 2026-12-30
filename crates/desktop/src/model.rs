@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use zeroize::Zeroize;
 
 mod deleted;
+mod dialog_order;
 mod find;
 pub(crate) use find::Find;
 #[cfg(test)]
@@ -340,6 +341,7 @@ pub struct Model {
     filter_lower: String,
     dialog_filter: DialogFilter,
     dialog_anchor: Option<DialogAnchor>,
+    dialog_order: dialog_order::Order,
     pub archived: bool,
     pub filtered: Vec<usize>,
     pub timelines: HashMap<PeerId, Timeline>,
@@ -397,6 +399,7 @@ impl Model {
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
             dialog_anchor: None,
+            dialog_order: Default::default(),
             archived: false,
             filtered: vec![],
             timelines: HashMap::new(),
@@ -939,11 +942,14 @@ impl Model {
         }
     }
 
-    fn update_preview(&mut self, m: &Message) {
+    fn update_preview(&mut self, m: &Message, recovered: bool) {
         if let Some(&index) = self.indices.get(&m.peer)
             && m.id.0 >= self.dialogs[index].top_message.0
         {
             let dialog = &mut self.dialogs[index];
+            if !self.recent.removed(m.peer, m.id) {
+                self.dialog_order.observe(dialog, m, recovered);
+            }
             if m.outgoing
                 && m.text_kind == oblique_telegram::TextKind::Acknowledged
                 && m.id.0 > dialog.top_message.0
@@ -1116,6 +1122,7 @@ impl Model {
                     self.filter_lower.zeroize();
                     self.dialog_filter = DialogFilter::All;
                     self.dialog_anchor = None;
+                    self.dialog_order = Default::default();
                     self.filtered = Vec::new();
                     self.indices = HashMap::new();
                     self.live_heads = HashMap::new();
@@ -1284,6 +1291,7 @@ impl Model {
                         dialog.preview.clear();
                     }
                     if matches!(*info, oblique_telegram::GroupInfo::Unavailable) {
+                        self.dialog_order.reset(Some(peer));
                         self.recent.reset(Some(peer));
                         dialog.unread_mark = None;
                         dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
@@ -1331,6 +1339,7 @@ impl Model {
                 }
             }
             Event::HistoryReset { peer } => {
+                self.dialog_order.reset(peer);
                 self.recent.reset(peer);
                 self.pairs.revoke(peer, None);
                 for &p in self.replies.keys() {
@@ -1396,6 +1405,9 @@ impl Model {
             }
             Event::DialogPinned { peer, pinned } => {
                 if let Some(&i) = self.indices.get(&peer) {
+                    if self.dialogs[i].pinned != pinned {
+                        self.dialog_order.reset(Some(peer));
+                    }
                     self.dialogs[i].pinned = pinned;
                     self.reorder();
                 }
@@ -1404,6 +1416,7 @@ impl Model {
                 if let Some(&i) = self.indices.get(&peer)
                     && self.dialogs[i].archived != archived
                 {
+                    self.dialog_order.reset(Some(peer));
                     self.dialogs[i].archived = archived;
                     self.dialogs[i].pinned = false;
                     self.reorder();
@@ -1429,7 +1442,7 @@ impl Model {
                     self.typing.apply(m.peer, false, now, now);
                 }
                 self.count_incoming(&m, recovered);
-                self.update_preview(&m);
+                self.update_preview(&m, recovered);
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
                     t.remove_matches(|r| r.id == m.id);
                     t.live(m);
@@ -1458,6 +1471,7 @@ impl Model {
                             && self.resume.view.second(*p).is_some()
                     })
                     .collect();
+                self.dialog_order.deleted(peer, &ids);
                 self.deleted(peer, ids);
                 for p in active {
                     if !self.replies.contains_key(&p) {
@@ -1511,7 +1525,7 @@ impl Model {
                     };
                     // A live projection at the same ID may already include an edit.
                     if self.dialog(peer).is_some_and(|d| d.top_message.0 < id.0) {
-                        self.update_preview(&message);
+                        self.update_preview(&message, false);
                     }
                     if !self.group_unavailable(peer)
                         && let Some(t) = self.timelines.get_mut(&peer)
