@@ -1463,7 +1463,21 @@ fn pane(
                             let was_transient = m.guard.transient(peer);
                             if response.changed() && m.drafts_ready {
                                 emoji::reset(ui.ctx(), id);
+                                let cleared = draft.is_empty();
                                 m.update_composer(ui.ctx(), peer, draft.into_owned());
+                                if cleared && !m.composer(peer).is_empty() {
+                                    // The model kept a saved draft. The selection and
+                                    // undo history belong to the now discarded edit.
+                                    let end = m.composer(peer).chars().count();
+                                    let index = m.resume.view.cursor(peer).unwrap_or(end);
+                                    let cursor = egui::text::CCursor::new(index.min(end));
+                                    let mut restored = egui::text_edit::TextEditState::default();
+                                    restored.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::one(cursor),
+                                    ));
+                                    restored.store(ui.ctx(), id);
+                                    return None;
+                                }
                             }
                             let transient = m.guard.transient(peer);
                             let awaiting = m.awaiting_submission(peer);

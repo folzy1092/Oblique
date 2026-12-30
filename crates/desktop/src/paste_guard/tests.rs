@@ -619,6 +619,105 @@ fn narrow_pair_menu_shows_both_full_texts_and_never_sends_on_choice() {
     }
 }
 
+fn erase_all(ctx: &Context, m: &mut Model) {
+    let events = [egui::Key::A, egui::Key::Backspace]
+        .into_iter()
+        .flat_map(|key| {
+            [true, false].map(move |pressed| Input::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: if key == egui::Key::A {
+                    Modifiers::CTRL.plus(Modifiers::COMMAND)
+                } else {
+                    Modifiers::NONE
+                },
+            })
+        })
+        .collect();
+    draw(ctx, m, events, "");
+}
+
+#[test]
+fn erase_all_after_refusal_keeps_both_drafts_and_their_unicode_cursors() {
+    for overlay in [false, true] {
+        let ctx = Context::default();
+        let mut m = model();
+        m.drafts.insert(B.0, "а🌕б".into());
+        m.timelines.get_mut(&B).unwrap().restore_cursor = Some(2);
+        draw(&ctx, &mut m, vec![], "");
+        ctx.memory_mut(|mem| mem.request_focus(chat_keys::composer_id(m.scope, B)));
+        draw(&ctx, &mut m, vec![], "");
+        assert_eq!(m.resume.view.cursor(B), Some(2));
+        m.request_send(B);
+        let send = m.commands.pop().unwrap();
+        draw(&ctx, &mut m, vec![Input::Text("文🌿в".into())], "");
+        m.ingest(
+            m.scope,
+            send.failure_scope().failed(oblique_telegram::Failure::Busy),
+        );
+        m.timelines.get_mut(&B).unwrap().restore_cursor = Some(1);
+        draw(&ctx, &mut m, vec![], "");
+        assert_eq!(m.resume.view.cursor(B), Some(1));
+        if overlay {
+            draw(&ctx, &mut m, vec![Input::Paste("pin=0000".into())], "");
+            assert!(m.guard.transient(B));
+        }
+        m.draft_changed = false;
+        erase_all(&ctx, &mut m);
+        assert!(!m.guard.transient(B));
+        assert_eq!(m.draft_pair(B), Some(("а🌕б", "文🌿в")));
+        assert_eq!(m.resume.view.cursor(B), Some(1));
+        assert!(!m.draft_changed);
+        draw(&ctx, &mut m, vec![Input::Text("!".into())], "");
+        assert_eq!(m.composer(B), "文!🌿в");
+        m.commands.clear();
+        m.request_send(B);
+        assert!(m.commands.is_empty());
+        m.keep_saved_draft(B);
+        assert_eq!(m.composer(B), "а🌕б");
+        assert_eq!(m.resume.view.cursor(B), Some(2));
+    }
+}
+
+#[test]
+fn erase_all_after_ime_commit_does_not_restore_an_old_candidate() {
+    let ctx = Context::default();
+    let mut m = model();
+    draw(&ctx, &mut m, vec![], "");
+    ctx.memory_mut(|mem| mem.request_focus(chat_keys::composer_id(m.scope, B)));
+    draw(&ctx, &mut m, vec![Input::Text("Привет".into())], "");
+    m.request_send(B);
+    let send = m.commands.pop().unwrap();
+    draw(
+        &ctx,
+        &mut m,
+        vec![Input::Ime(egui::ImeEvent::Preedit {
+            text: "に".into(),
+            active_range_chars: None,
+        })],
+        "",
+    );
+    assert_eq!(m.composer(B), "に");
+    draw(
+        &ctx,
+        &mut m,
+        vec![Input::Ime(egui::ImeEvent::Commit("日本".into()))],
+        "",
+    );
+    assert_eq!(m.composer(B), "日本");
+    erase_all(&ctx, &mut m);
+    assert!(m.awaiting_submission(B));
+    assert_eq!(m.composer(B), "");
+    m.ingest(
+        m.scope,
+        send.failure_scope().failed(oblique_telegram::Failure::Busy),
+    );
+    assert_eq!(m.composer(B), "Привет");
+    assert_eq!(m.resume.view.cursor(B), Some(6));
+}
+
 #[test]
 fn cancelled_preedit_across_frames_keeps_the_submission_until_refusal() {
     let preedit = |text: &str| {

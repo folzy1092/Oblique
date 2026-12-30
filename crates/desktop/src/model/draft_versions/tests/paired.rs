@@ -156,6 +156,15 @@ fn restart_before_publication_preserves_both_revisions_and_their_cursors() {
         assert_eq!(m.resume.view.second(A), Some(NEXT));
         assert_eq!(m.composer(A), NEXT);
         assert_eq!(m.timelines[&A].restore_cursor, Some(1));
+        let ctx = Context::default();
+        if keep_first {
+            m.update_composer(&ctx, A, "pin=0000".into());
+            assert!(m.guard.transient(A));
+        }
+        m.update_composer(&ctx, A, String::new());
+        assert_eq!(m.draft_pair(A), Some((FIRST, NEXT)));
+        assert_eq!(m.resume.view.cursor(A), Some(1));
+        assert!(!m.guard.transient(A));
         m.request_send(A);
         assert!(m.commands.is_empty());
         let (expected, index) = if keep_first {
@@ -268,6 +277,23 @@ fn lab_without_a_writer_never_waits_for_a_save_reply() {
     let _snapshot = snapshot(&mut m);
     pending(&mut m, &cmd);
     send(&mut m, NEXT);
+}
+
+#[test]
+fn erasing_a_temporary_edit_before_staging_leaves_the_second_draft_intact() {
+    let (mut m, cmd) = pair(NEXT);
+    let ctx = Context::default();
+    m.update_composer(&ctx, A, "pin=0000".into());
+    assert!(m.guard.transient(A));
+    m.update_composer(&ctx, A, String::new());
+    assert!(!m.guard.transient(A));
+    assert_eq!(m.composer(A), NEXT);
+    assert_eq!(m.drafts[&A.0], FIRST);
+    assert_eq!(m.resume.view.cursor(A), Some(1));
+    pending(&mut m, &cmd);
+    assert_eq!(m.drafts[&A.0], NEXT);
+    assert_eq!(m.resume.view.cursor(A), Some(1));
+    assert!(m.resume.view.second(A).is_none());
 }
 
 #[test]

@@ -174,15 +174,23 @@ impl Model {
         let previous = covered && !self.awaiting_submission(peer);
         let next = self.drafts.contains_key(&peer.0)
             && (self.send_requested.contains_key(&peer) || self.resume.view.second(peer).is_some());
+        // Committing IME input ends the candidate, even if the new draft
+        // is later erased while the original is still being submitted.
+        if let Some(submitted) = self.send_requested.get_mut(&peer) {
+            submitted.preedit = Default::default();
+        }
         self.guard.forget(peer);
         if text.is_empty() {
+            // Emptying the editor is not a choice between two saved drafts.
+            // A temporary overlay must not erase the draft underneath it,
+            // even while the first submission is still in flight.
+            if next && (previous || !self.send_requested.contains_key(&peer)) {
+                ctx.request_repaint();
+                return;
+            }
             self.replaced_covered_draft(peer);
             if next {
-                if self.send_requested.contains_key(&peer) {
-                    self.erase_next_during_submission(peer);
-                } else {
-                    self.keep_saved_draft(peer);
-                }
+                self.erase_next_during_submission(peer);
             } else {
                 self.draft_changed |= self.drafts.remove(&peer.0).is_some();
             }
