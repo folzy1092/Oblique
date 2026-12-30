@@ -58,9 +58,12 @@ app with its ZIP. Run `python3 qa/packaging_tests.py` for offline regressions.
    `spctl --assess --type execute --verbose=4 Oblique.app`. Test first
    launch through Finder from both distribution formats. Record any block
    and stop that launch. Use a trusted local build for development tests.
-3. The [visual workflow](../../.github/workflows/visual.yml) uses a separate
-   debug executable with `lab` enabled. It checks 13 wizard and 16 style
-   frames at 1280 × 720 logical points. Repeat the [capture matrix](../NATIVE_CAPTURES.md)
+3. The current [visual workflow](../../.github/workflows/visual.yml) builds
+   a separate optimized executable with `--release --features lab`. The
+   `scaled` layout checks 13 wizard and 16 style frames at 1280 × 720
+   logical points with 75% app zoom. This describes the current test
+   configuration, separate from the archived package review above.
+   Repeat the [capture matrix](../NATIVE_CAPTURES.md)
    on M5 at available scales. Check Retina text, IME, VoiceOver, keyboard
    focus, trackpad input, resize, sleep and resume. Check all six wallpaper
    effects and their fallback. Inspect actual OpenGL support and compare

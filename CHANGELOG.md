@@ -1,0 +1,78 @@
+# История изменений Oblique
+
+## 0.1.0-alpha.1 · в разработке
+
+[Изменения в коде от 420896d до 9adfed4](https://github.com/folzy1092/Oblique/compare/420896dcdb4754716bfe866a1ee0349b1c1e90b1...9adfed4323114cefa5ba8f44c6c33426e2f7b043) · [Ограничения](SECURITY.md) · [Как проверить](docs/FIRST_RUN.md)
+
+Публичного выпуска нет. По номеру альфа-версии нельзя определить ревизию.
+Полный хеш содержится в `BUILD.json`. Для каждой сборки используйте отдельную
+тестовую учётную запись ОС. Оставьте MawGram и его профиль без изменений.
+
+### Перенос настроек
+
+* При создании профиля можно выбрать любое количество пустых мест от 1 до
+  100, изменить их порядок и указать стартовый номер. Быстрый выбор семи
+  мест остался доступен.
+* При загрузке сохранённого набора отчёт отдельно показывает, сколько
+  настроек осталось от основного набора и сколько записей хранится во
+  всей коллекции.
+* Мастер показывает последствия импорта и отката. Повторный импорт после
+  прерывания связывается с предыдущей записью журнала. Повторный откат
+  недоступен до завершения восстановления.
+* Файл `.obliquepreset` v3 сохраняет текущее оформление с ручными правками.
+  Набор из журнала экспортируется отдельно. Состав виден до записи.
+  Обе выгрузки не зашифрованы.
+* Для файлов `.mawpreset` с пятиугольным или шестиугольным аватаром видно
+  отличие от результата старой программы. Сохранённые локальные наборы
+  используют другой путь и сохраняют обе формы.
+* Действующие авторизации, список аккаунтов, активный аккаунт, локальные
+  чаты и черновики из MawGram не импортируются. [Причина и границы проверки](docs/reviews/session-compatibility.md).
+
+### Сеть
+
+* Раньше после сохранения нового прокси повторная попытка подключения могла
+  использовать старый маршрут. Теперь настройки сети доступны для изменения
+  до подключения. Для смены маршрута заблокируйте и разблокируйте Oblique.
+  Изменения адреса нужно сохранить или отменить. Выбранный способ
+  подключения виден на экране входа.
+
+### Чаты и интерфейс
+
+* Добавлены фильтры по непрочитанным и закреплённым среди загруженных
+  диалогов. При прокрутке обновление закреплений и непрочитанных оставляет
+  верхний видимый чат на месте, если он сохранился в списке.
+* По желанию можно включить переключение мест в сохранённом порядке
+  через Cmd+1…9 на Mac или Ctrl+1…9 на Windows.
+* Группировка сообщений учитывает интервалы. В «Ввод и правки» можно убрать
+  уголки сообщений. Аватары в одном окне используют общий таймер.
+* Поиск по диалогам реже создаёт копии строк. Индекс высот сохраняет позицию
+  при добавлении сообщений и изменении ширины. [Замеры и ограничения](BENCHMARKS.md#chat-row-heights-and-scroll-anchors).
+
+### Пакеты
+
+* Цели сборки — Windows x64 и macOS Apple Silicon arm64.
+  Проверки запуска запрашивают штатное закрытие окна и повторный запуск.
+  В комплект уведомлений Windows добавлена лицензия ANGLE.
+* На Mac нет Developer ID и нотариального заверения, на Windows нет
+  Authenticode. До выпуска остаются проверки на устройствах, сравнение с
+  MawGram, разрешения на распространение и проверка работы с Telegram.
+
+## English
+
+The 0.1.0-alpha.1 development builds add ordered empty
+account slots, optional switching shortcuts, current appearance exports,
+interrupted undo recovery, source-specific avatar previews and filters for
+loaded chats. Saved-set reports separate retained main settings from
+collection entries. The builds improve dialog search and the measured row index.
+The [benchmarks](BENCHMARKS.md) include regressions and device limitations.
+
+Lock and unlock Oblique to change the route before connecting. Proxy
+edits block the connection action until saved or cancelled. This prevents
+a retry from using a different route than the one shown in settings.
+
+Use the source revision to distinguish packages with identical version
+numbers. Older readers can reject v3 exports and newer journal metadata.
+Use separate test OS users. The [migration boundary](crates/migration/README.md)
+excludes legacy sign-ins and account contents. Windows x64 and Apple Silicon
+packages are development builds without publisher signatures. There is
+no public release.

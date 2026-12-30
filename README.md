@@ -5,6 +5,8 @@
 [English](#english) · [План][plan] · [Объём и проверки][scope]
 · [Сборка][packaging] · [Защита данных][security]
 · [Лицензии](#license-and-attribution)
+· [Что изменилось][changes] · [Как сообщить о проблеме][disclosure]
+· [Участие в разработке][contributing] · [Решение проблем][troubleshooting]
 
 **Альфа-версия для изолированного тестирования.** Сохраните прежний клиент и его
 профиль. Подключение семи действующих сеансов без повторного входа
@@ -158,7 +160,9 @@ Oblique этот файл не откроют. **Экспортировать н
   способа открыть сеанс из профиля Qt. Вход через QR или телефон
   создаёт новый сеанс. Проверки транспорта здесь используют локальные ответы.
 * При ошибках сети проверьте доступность соединения, IPv6 и адрес SOCKS5 в
-  настройках. Изменения сети применяются при следующем подключении.
+  настройках. Для смены маршрута заблокируйте и разблокируйте Oblique.
+  До подключения откройте «Настройки» → «Сеть». Сохраните прокси и
+  проверьте выбранный маршрут на экране подключения.
   После тайм-аута проверьте результат операции до повтора. При ошибке прав
   используйте отдельную личную папку на локальном диске.
 * Локальный проигрыватель поддерживает WAV, MP3 и FLAC в пределах
@@ -172,6 +176,8 @@ Oblique этот файл не откроют. **Экспортировать н
   Gatekeeper, SmartScreen и антивируса включёнными. Публичного выпуска нет.
 
 ## English
+
+[Changelog][changes] · [Reporting a security issue][disclosure] · [Contributing][contributing] · [Troubleshooting][troubleshooting]
 
 Oblique is an independent, unofficial Telegram client in development for
 Apple Silicon macOS (arm64, including M5) and Windows x64. The client is written in Rust. Authors
@@ -244,7 +250,9 @@ in the OS credential store under the service and entry names above. Owner
 provisioning and an approved test account are required for live verification.
 QR or phone login creates a new session. The local vault passphrase is
 separate from Telegram two-step verification. If offline, check the network,
-IPv6 and the SOCKS5 endpoint, then reconnect. Check the outcome before
+IPv6 and the SOCKS5 endpoint. To change the route, lock and unlock Oblique,
+open Settings before connecting, save the proxy and verify the route on
+the connection screen. Check the outcome before
 retrying an uncertain operation. If local playback fails, check the output
 device and WAV, FLAC or MP3 type. Media transfer, calls, Mini Apps, group
 administration, plugin execution and device parity remain open. See
@@ -283,3 +291,8 @@ On Windows these notices are beside `oblique.exe`. On macOS look in
 [baseline]: https://github.com/folzy1092/Oblique/blob/main/docs/BASELINE.md
 [decisions]: https://github.com/folzy1092/Oblique/blob/main/DECISIONS.md
 [maw-license]: https://github.com/folzy1092/MawGram/blob/005e8da85278b1840fb67e38e31a21a6d253cd76/LICENSE
+
+[changes]: https://github.com/folzy1092/Oblique/blob/main/CHANGELOG.md
+[disclosure]: https://github.com/folzy1092/Oblique/blob/main/SECURITY.md
+[contributing]: https://github.com/folzy1092/Oblique/blob/main/CONTRIBUTING.md
+[troubleshooting]: https://github.com/folzy1092/Oblique/blob/main/docs/TROUBLESHOOTING.md

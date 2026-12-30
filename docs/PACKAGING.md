@@ -19,7 +19,18 @@ of the desktop binary with the lab feature disabled. Use a native host for each 
 The [native workflow](../.github/workflows/native.yml) selects Windows x64
 and Apple Silicon. The Mac artifact is a thin arm64 build for devices such as
 the M5. The build checks Mach-O headers, the native Rust host and lipo output.
-These runners are test environments. Physical device behaviour needs verification.
+The [workflow matrix](../.github/workflows/native.yml) uses `windows-2022`
+and one of `macos-15` or `macos-26`. These labels specify CI environments.
+The previously [inspected Apple executable](reviews/apple-silicon.md)
+recorded a deployment target of macOS 11.0. Each build needs its own
+inspection. A minimum supported macOS or Windows version has yet to be
+established by installation and runtime tests on physical devices.
+
+The [Windows MSI](../packaging/oblique.wxs) allows same-version upgrades.
+An older build can replace a newer build with the same MSI version.
+Keep comparisons in separate disposable OS users or virtual machines.
+Use a fresh directory for each portable package. Portable packages can
+still share user data when launched by the same OS user.
 
 Each directory under `dist/` contains packages, a Git source archive with
 build scripts, CycloneDX 1.6 SBOM, JSON build manifest and `SHA256SUMS.txt`.
