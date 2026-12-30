@@ -11,6 +11,7 @@ mod pending;
 
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
+use crate::heights;
 use crate::model::{DialogPage, Model, text_prefix};
 use crate::profile::Settings;
 use crate::theme::{Hover, Palette};
@@ -881,31 +882,36 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     // MawGram 005e8da8, ui/chat/chat.style msgMaxWidth. The history
     // renders text, without the wide-post and media layout exceptions.
     let bubble_width = (width * 0.81).clamp(150., 430.);
-    t.heights.prepare(bubble_width, t.rows.len());
+    if t.heights.prepare(bubble_width, t.rows.len()) && !t.at_bottom {
+        t.restore = true;
+    }
     let mut area = ScrollArea::vertical()
         .id_salt(("history", m.scope, peer))
         .stick_to_bottom(true)
         .auto_shrink([false, false]);
+    let mut restoring = None;
     if !t.loading
         && !t.rows.is_empty()
         && std::mem::take(&mut t.restore)
         && let Some((anchor, offset)) = t.anchor
         && let Ok(index) = t.rows.binary_search_by_key(&anchor.0, |row| row.id.0)
     {
+        // An old 48-point row may now fit in 40 points. Always measure the
+        // requested row before using an offset beyond its current estimate.
+        let top = t.heights.top(index);
+        let end = t.heights.top(index + 1);
+        let initial = offset.min(end - top - 1.);
+        restoring = Some((index, offset, initial));
         area = area
             .stick_to_bottom(false)
-            .vertical_scroll_offset(t.heights.top(index) + offset);
+            // Large histories can round the final point up to the next row.
+            .vertical_scroll_offset((top + initial).min(end.next_down()));
     }
-    area.show_viewport(ui, |ui, viewport| {
+    let scroll = area.show_viewport(ui, |ui, viewport| {
         let n = t.rows.len();
         let base = ui.max_rect().min;
+        let visible = viewport.translate(base.to_vec2()).intersect(ui.clip_rect());
         let start = t.heights.row(viewport.min.y);
-        if !t.restore {
-            t.anchor = t
-                .rows
-                .get(start)
-                .map(|row| (row.id, (viewport.min.y - t.heights.top(start)).max(0.)));
-        }
         #[cfg(feature = "lab")]
         let zone = if m.offline_fixture {
             jiff::tz::TimeZone::UTC
@@ -928,7 +934,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         );
         for index in start..n {
             let top = t.heights.top(index);
-            if top > viewport.max.y + 40. {
+            if top > viewport.max.y + heights::BODY + heights::BOTTOM {
                 break;
             }
             let message = &t.rows[index];
@@ -960,21 +966,45 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             );
             let size = vec2(
                 (galley.size().x + space).min(bubble_width),
-                (galley.size().y + 18.).max(38.),
+                (galley.size().y + 18.).max(heights::BODY).ceil(),
             );
             let upper = edge;
             edge = markers.before(t.rows.get(index + 1), Some(message));
+            // MawGram 005e8da8, Message::marginTop/marginBottom and chat.style.
+            // The same inset positions the paint, hit rectangle and scroll row.
             let header = markers.show(ui, base + vec2(0., top), upper.title);
-            if t.heights.measure(index, header + size.y + 10.) {
+            let inset = header.ceil() + if upper.joined { 0. } else { heights::TOP };
+            let height = inset + size.y + heights::BOTTOM;
+            if t.heights.measure(index, height) {
                 ui.ctx().request_repaint();
+            }
+            if index == start && !t.restore {
+                // A cold restore can reveal a much taller row. Removing an
+                // unread heading can also shrink a live anchor below its offset.
+                let offset = viewport.min.y - top;
+                let desired = match restoring {
+                    Some((target, requested, initial)) if target == index => {
+                        let exact = requested.min(height - 1.);
+                        (initial != exact).then_some(exact)
+                    }
+                    None if !t.at_bottom && offset >= height => Some(height - 1.),
+                    _ => None,
+                };
+                if let Some(offset) = desired {
+                    t.anchor = Some((message.id, offset));
+                    t.restore = true;
+                    ui.ctx().request_repaint();
+                }
             }
             let x = if message.outgoing {
                 base.x + ui.available_width() - size.x - 8.
             } else {
                 base.x + 7.
             };
-            let bubble = Rect::from_min_size(pos2(x, base.y + top + header + 5.), size);
-            if !bubble.intersects(ui.clip_rect()) {
+            let bubble = Rect::from_min_size(pos2(x, base.y + top + inset), size);
+            // Overscan participates in measurement only. The paint clip can
+            // extend past the actual viewport, especially on a first frame.
+            if !bubble.intersect(visible).is_positive() {
                 continue;
             }
             if !message.outgoing {
@@ -1056,6 +1086,17 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         }
         ui.set_height(t.heights.top(n));
     });
+    // Record the position after egui handles scrolling and bottom stickiness.
+    // A split or resize can invalidate every earlier row's measured height.
+    let y = scroll.state.clamped_offset().y;
+    t.at_bottom = y + scroll.inner_rect.height() >= scroll.content_size.y - 0.5;
+    if !t.restore {
+        let first = t.heights.row(y);
+        t.anchor = t
+            .rows
+            .get(first)
+            .map(|row| (row.id, (y - t.heights.top(first)).max(0.)));
+    }
     if let Some(id) = reply {
         m.replies.insert(peer, id);
     }

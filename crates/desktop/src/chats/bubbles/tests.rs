@@ -185,10 +185,167 @@ fn tails_follow_direction_and_groups_without_moving_narrow_chat_contents() {
                         assert!(meshes.is_empty());
                     }
                 }
+                // Message 1 is incoming. The two outgoing texts form one group.
+                assert_eq!(rects[3].top() - rects[1].bottom(), 8.);
+                assert_eq!(rects[5].top() - rects[3].bottom(), 2.);
+                let heights = &m.timelines[&PEER].heights;
+                assert_eq!(heights.top(2) - heights.top(1), 46.);
+                assert_eq!(heights.top(3) - heights.top(2), 40.);
                 assert_eq!(geometry.get_or_insert_with(|| rects.clone()), &rects);
                 frame.drop_without_applying_deltas();
             }
         }
     }
     assert!(m.timelines[&PEER].passive && m.commands.is_empty());
+}
+
+#[test]
+fn restoring_a_grouped_row_preserves_deep_offsets_and_clamps_old_spacing() {
+    for (offset, tall, expected) in [(47., false, 39.), (131., true, 131.)] {
+        let mut m = model();
+        fixture::populate(&mut m, PEER, 100);
+        let t = m.timelines.get_mut(&PEER).unwrap();
+        t.passive = true;
+        t.rows[51].outgoing = true;
+        t.rows[52].outgoing = true;
+        t.rows[52].text = if tall {
+            "строка\n".repeat(40)
+        } else {
+            "текст".into()
+        };
+        t.anchor = Some((MessageId(53), offset));
+        t.restore = true;
+        let ctx = Context::default();
+        for _ in 0..4 {
+            let frame = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 480.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut settings = Settings::default();
+                    let p = settings.theme.palette(false);
+                    p.apply(ui);
+                    chats::render(ui, &mut m, &mut settings, p, &mut Default::default());
+                },
+            );
+            frame.drop_without_applying_deltas();
+        }
+        let t = &m.timelines[&PEER];
+        assert_eq!(t.anchor, Some((MessageId(53), expected)));
+        assert!(!t.restore && t.passive && m.commands.is_empty());
+    }
+}
+
+fn grouped_history() -> Model {
+    let mut m = model();
+    fixture::populate(&mut m, PEER, 100);
+    let t = m.timelines.get_mut(&PEER).unwrap();
+    t.passive = true;
+    for row in &mut t.rows {
+        row.outgoing = false;
+        row.edited = false;
+        row.text = format!("ряд {}", row.id.0);
+    }
+    m
+}
+
+fn draw_history(m: &mut Model, ctx: &Context, width: f32, height: f32) -> egui::FullOutput {
+    ctx.run_ui(
+        egui::RawInput {
+            focused: true,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+            ..Default::default()
+        },
+        |ui| {
+            let theme = Theme::default();
+            let p = theme.palette(false);
+            p.apply(ui);
+            chats::history(ui, m, PEER, p, theme);
+        },
+    )
+}
+
+#[test]
+fn resizing_after_measuring_groups_keeps_either_the_anchor_or_the_bottom() {
+    for bottom in [false, true] {
+        let mut m = grouped_history();
+        let ctx = Context::default();
+        let t = m.timelines.get_mut(&PEER).unwrap();
+        t.heights.prepare(420. * 0.81, 100);
+        for index in 0..100 {
+            t.heights.measure(index, 40.);
+        }
+        if !bottom {
+            t.restore = true;
+            t.anchor = Some((MessageId(65), 3.));
+        }
+        for width in [420., 350., 510.] {
+            for _ in 0..4 {
+                draw_history(&mut m, &ctx, width, 160.).drop_without_applying_deltas();
+            }
+            let t = &m.timelines[&PEER];
+            assert_eq!(t.at_bottom, bottom);
+            assert_eq!(
+                t.anchor,
+                if bottom {
+                    Some((MessageId(97), 0.))
+                } else {
+                    Some((MessageId(65), 3.))
+                }
+            );
+            assert!(t.passive && m.commands.is_empty());
+        }
+    }
+}
+
+#[test]
+fn overscan_measures_but_never_displays_or_acknowledges_the_next_row() {
+    let mut m = grouped_history();
+    let ctx = Context::default();
+    let t = m.timelines.get_mut(&PEER).unwrap();
+    t.passive = false;
+    t.restore = true;
+    t.anchor = Some((MessageId(2), 0.));
+    let frame = draw_history(&mut m, &ctx, 420., 80.);
+    let has = |s: &str| {
+        frame
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == s))
+    };
+    assert!(has("ряд 2") && has("ряд 3") && !has("ряд 4"));
+    let h = &m.timelines[&PEER].heights;
+    assert_eq!(h.top(4) - h.top(3), 40.);
+    assert!(matches!(
+        m.commands.as_slice(),
+        [oblique_telegram::Command::Read {
+            through: MessageId(3),
+            ..
+        }]
+    ));
+    frame.drop_without_applying_deltas();
+}
+
+#[test]
+fn clearing_an_unread_heading_keeps_the_first_visible_message() {
+    let mut m = grouped_history();
+    m.dialogs[0].read_inbox_max_id = MessageId(24);
+    m.dialogs[0].unread = 76;
+    let ctx = Context::default();
+    let t = m.timelines.get_mut(&PEER).unwrap();
+    t.restore = true;
+    t.anchor = Some((MessageId(25), 60.));
+    for _ in 0..3 {
+        draw_history(&mut m, &ctx, 420., 160.).drop_without_applying_deltas();
+    }
+    assert_eq!(m.timelines[&PEER].anchor, Some((MessageId(25), 60.)));
+    m.dialogs[0].unread = 0;
+    for _ in 0..3 {
+        draw_history(&mut m, &ctx, 420., 160.).drop_without_applying_deltas();
+    }
+    let t = &m.timelines[&PEER];
+    assert_eq!(t.anchor, Some((MessageId(25), 39.)));
+    assert!(!t.restore && t.passive && m.commands.is_empty());
 }

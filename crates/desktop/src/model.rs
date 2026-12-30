@@ -76,6 +76,7 @@ pub struct Timeline {
     text_bytes: usize,
     pub heights: crate::heights::Heights,
     pub anchor: Option<(MessageId, f32)>,
+    pub at_bottom: bool,
     pub restore: bool,
     pub loading: bool,
     pub end: bool,

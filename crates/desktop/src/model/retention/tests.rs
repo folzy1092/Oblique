@@ -87,7 +87,7 @@ fn closing_a_large_chat_keeps_its_anchor_markers_search_and_original_paging_orde
     check_bytes(t);
     assert!(t.history_bytes() < INACTIVE_BYTES / 8);
     assert_eq!(t.anchor, Some((MessageId(950), 160.5)));
-    assert_eq!(t.heights.top(2), 375.);
+    assert_eq!(t.heights.top(2) - t.heights.top(1), 327.);
     assert_eq!(t.heights.row(t.heights.top(1) + 160.5), 1);
     assert!(t.restore && !t.end);
     assert!(t.rows.iter().map(|r| r.id.0).eq(949..=1024));

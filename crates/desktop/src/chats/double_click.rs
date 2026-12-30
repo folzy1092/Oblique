@@ -235,6 +235,29 @@ mod tests {
     }
 
     #[test]
+    fn grouped_text_hit_targets_leave_the_two_point_gap_inert() {
+        for (dy, id) in [(-1., Some(1)), (1., None), (3., Some(2))] {
+            let mut chat = Chat::new(DoubleClick::Reply, DoubleClick::Disabled);
+            chat.model.timelines.get_mut(&PEER).unwrap().rows[1].outgoing = false;
+            let center = chat.position(PEER, 0);
+            let frame = chat.draw(vec![]);
+            let fill = chat.settings.theme.palette(false).incoming.fill;
+            let first = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill == fill && r.rect.contains(center) => Some(r.rect),
+                    _ => None,
+                })
+                .unwrap();
+            let pos = first.left_bottom() + vec2(33., dy);
+            assert!(chat.click(pos).is_empty());
+            assert!(chat.click(pos).is_empty());
+            assert_eq!(chat.model.replies.get(&PEER).copied(), id.map(MessageId));
+        }
+    }
+
+    #[test]
     fn hidden_second_click_cannot_copy_or_mark_messages_read() {
         let mut chat = Chat::new(DoubleClick::Copy, DoubleClick::Disabled);
         let pos = chat.first_click(0);
