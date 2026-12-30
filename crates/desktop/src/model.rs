@@ -374,6 +374,11 @@ impl Model {
         }
     }
     pub fn capture_dialog_anchor(&mut self, offset: f32, stride: f32) {
+        // At the top, let incoming matches and newly pinned chats appear.
+        if offset <= 0. {
+            self.dialog_anchor = None;
+            return;
+        }
         let row = (offset / stride) as usize;
         self.dialog_anchor = self.filtered.get(row).map(|&i| DialogAnchor {
             peer: self.dialogs[i].peer,
@@ -1314,15 +1319,15 @@ mod tests {
         assert_eq!(m.dialog_anchor.as_ref().unwrap().within, 16.25);
         m.set_dialog_filter(DialogFilter::Unread);
         assert!(m.dialog_anchor.is_none());
-        m.capture_dialog_anchor(0., 71.);
+        m.capture_dialog_anchor(12., 71.);
         m.filter = "поход".into();
         m.edit_filter();
         assert!(m.dialog_anchor.is_none());
-        m.capture_dialog_anchor(0., 71.);
+        m.capture_dialog_anchor(12., 71.);
         m.filter.clear();
         m.refilter();
         assert!(m.dialog_anchor.is_none());
-        m.capture_dialog_anchor(0., 71.);
+        m.capture_dialog_anchor(12., 71.);
         m.select_folder(true);
         assert!(m.dialog_anchor.is_none());
         m.select_folder(false);

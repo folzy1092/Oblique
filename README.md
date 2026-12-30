@@ -65,6 +65,14 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 Обычная сборка запускается командой `cargo run --locked -p oblique`.
 В установщиках все режимы стенда отключены. Рабочий язык интерфейса — русский.
 
+## Поиск в загруженных чатах
+
+Кнопка «Все» рядом с поиском открывает фильтры «Непрочитанные» и
+«Закреплённые». Выберите фильтр и введите часть названия чата или
+видимого текста последнего сообщения. Поиск ограничен загруженными
+чатами в текущей папке. Чтобы расширить выборку, нажмите «Ещё диалоги»
+в конце списка, если кнопка доступна.
+
 ## Быстрое переключение аккаунтов
 
 В «Настройках» можно включить клавиши **Cmd+1…9** на macOS или
@@ -184,6 +192,11 @@ The lab disables networking and uses a disposable directory. Use
 and rollback. Use `--lab` for the chat fixture and F1–F4 to change styles.
 Distribution builds reject lab flags. Standard builds run with
 `cargo run --locked -p oblique`.
+
+Choose **Все** next to search to show all, unread or pinned chats.
+The query matches titles and previews in the current folder's loaded
+dialogs. Use **Ещё диалоги** at the end of the list when available to
+load another page.
 
 The optional Cmd+1…9 (macOS) or Ctrl+1…9 (Windows) shortcuts follow
 the displayed account order. They are local to the foreground window.

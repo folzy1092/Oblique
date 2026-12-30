@@ -289,3 +289,24 @@ fn unread_filter_keeps_the_visible_peer_and_offset_across_updates() {
     assert_ne!(render(&mut m, None, vec![]).0, target);
     assert!(m.commands.is_empty());
 }
+
+#[test]
+fn unread_filter_stays_at_top_when_an_earlier_dialog_gains_an_unread_message() {
+    use oblique_telegram::{Event as Update, MessageId};
+    let ctx = Context::default();
+    let mut m = model(100);
+    m.primary = None;
+    m.set_dialog_filter(DialogFilter::Unread);
+    let frame = |m: &mut Model| draw(&ctx, m, vec2(420., 480.), vec![]);
+    frame(&mut m);
+    let start = label(&frame(&mut m), "Поход выходного дня").top();
+    let mut row = m.timelines[&PeerId(1)].rows[0].clone();
+    row.id = MessageId(7);
+    row.outgoing = false;
+    row.edited = false;
+    m.ingest(m.scope, Update::Message(row));
+    assert_eq!(m.dialogs[m.filtered[0]].peer, PeerId(1));
+    frame(&mut m);
+    assert_eq!(label(&frame(&mut m), "Студия").top(), start);
+    assert!(m.commands.is_empty());
+}
