@@ -1,0 +1,152 @@
+name: Call DH Windows synthetic proof
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/call-dh-native-proof.yml'
+      - 'qa/call_dh_openssl_probe.c'
+      - 'qa/call_dh_openssl_probe.rs'
+      - 'crates/telegram/src/call_control.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: call-dh-proof-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe-windows:
+    if: github.repository == 'folzy1092/Oblique' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == 'folzy1092/Oblique')
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      OPENSSL_SHA256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+      OPENSSL_CHECKSUM_FILE_SHA256: 1532f0d480492cb3b0ba11e1df47a156c67a574ea8d30cb48a33503bb6afedc3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Verify native toolchain and prepare a private disposable directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:EXPECTED_HEAD) { throw 'Wrong proof commit' }
+          Write-Host "Proof commit: $head"
+          $rust = & rustc -vV
+          if ($LASTEXITCODE -ne 0 -or $rust -notcontains 'host: x86_64-pc-windows-msvc' -or
+              -not ($rust -match '^release: 1\.101\.0$')) { throw 'Wrong native Rust toolchain' }
+          $rust
+          $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $dir = Join-Path $env:RUNNER_TEMP ("oblique-dh-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+          $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+          $acl.SetOwner($user)
+          $acl.SetAccessRuleProtection($true, $false)
+          $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+            $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+          $acl.AddAccessRule($rule)
+          Set-Acl -LiteralPath $dir -AclObject $acl -ErrorAction Stop
+          foreach ($key in @('TMP', 'TEMP', 'TMPDIR', 'CALL_DH_BUILD')) {
+            "$key=$dir" >> $env:GITHUB_ENV
+          }
+          # Do not read an installed OpenSSL configuration or load its modules.
+          $config = Join-Path $dir 'empty-openssl.cnf'
+          New-Item -ItemType File -Path $config -ErrorAction Stop | Out-Null
+          $modules = Join-Path $dir 'empty-modules'
+          New-Item -ItemType Directory -Path $modules -ErrorAction Stop | Out-Null
+          "OPENSSL_CONF=$config" >> $env:GITHUB_ENV
+          "OPENSSL_MODULES=$modules" >> $env:GITHUB_ENV
+
+      - name: Obtain and verify the official pinned OpenSSL source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Source and checksum are release assets from the official OpenSSL
+          # tag; both asset SHA-256 values are pinned from its GitHub REST API.
+          $base = 'https://github.com/openssl/openssl/releases/download/openssl-3.5.10'
+          $tar = Join-Path $env:CALL_DH_BUILD 'openssl-3.5.10.tar.gz'
+          $sum = "$tar.sha256"
+          Invoke-WebRequest -Uri "$base/openssl-3.5.10.tar.gz" -OutFile $tar
+          Invoke-WebRequest -Uri "$base/openssl-3.5.10.tar.gz.sha256" -OutFile $sum
+          if ((Get-FileHash -Algorithm SHA256 $tar).Hash -ne $env:OPENSSL_SHA256 -or
+              (Get-FileHash -Algorithm SHA256 $sum).Hash -ne $env:OPENSSL_CHECKSUM_FILE_SHA256) {
+            throw 'OpenSSL release asset digest mismatch'
+          }
+          $digests = [regex]::Matches([IO.File]::ReadAllText($sum), '(?i)(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])')
+          if ($digests.Count -ne 1 -or $digests[0].Value -ne $env:OPENSSL_SHA256) {
+            throw 'OpenSSL published checksum mismatch'
+          }
+          Write-Host 'OpenSSL 3.5.10 official source and published checksum verified.'
+          & tar.exe -xzf $tar -C $env:CALL_DH_BUILD
+          if ($LASTEXITCODE -ne 0) { throw 'OpenSSL source extraction failed' }
+
+      - name: Build exact OpenSSL library and link standalone MSVC probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Official NOTES-WINDOWS.md: use the x64 VS developer environment,
+          # Perl Configure VC-WIN64A, NASM, nmake. No machine-wide installation.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or @($vs).Count -ne 1 -or !$vs) { throw 'MSVC not available' }
+          $env:CALL_DH_VS = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          if (!(Test-Path -LiteralPath $env:CALL_DH_VS -PathType Leaf)) { throw 'Developer command unavailable' }
+          $out = Join-Path $env:CALL_DH_BUILD 'probe'
+          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+
+          $cmd = Join-Path $env:CALL_DH_BUILD 'build.cmd'
+          @'
+          @echo off
+          setlocal
+          call "%CALL_DH_VS%" -no_logo -arch=x64 -host_arch=x64 || exit /b 1
+          if /I not "%VSCMD_ARG_TGT_ARCH%"=="x64" exit /b 1
+          where cl.exe || exit /b 1
+          where nmake.exe || exit /b 1
+          where perl.exe || exit /b 1
+          where nasm.exe || (
+            echo NASM unavailable on hosted image; no fallback or machine-wide install
+            exit /b 1
+          )
+          perl -v || exit /b 1
+          nasm -v || exit /b 1
+          cd /d "%CALL_DH_BUILD%\openssl-3.5.10" || exit /b 1
+          perl Configure VC-WIN64A shared "--prefix=%CALL_DH_BUILD%\local-prefix" "--openssldir=%CALL_DH_BUILD%\local-config" || exit /b 1
+          rem Build the library needed by this probe; no claim of upstream full suite.
+          nmake build_libs || exit /b 1
+          if not exist libcrypto.lib exit /b 1
+          if not exist libcrypto-3-x64.dll exit /b 1
+          cl.exe /nologo /c /std:c17 /W4 /WX /O2 /MD /DOBLIQUE_CALL_DH_SYNTHETIC_PROBE /I"%CALL_DH_BUILD%\openssl-3.5.10\include" /Fo"%CALL_DH_BUILD%\probe\probe.obj" "%GITHUB_WORKSPACE%\qa\call_dh_openssl_probe.c" || exit /b 1
+          lib.exe /nologo /OUT:"%CALL_DH_BUILD%\probe\call_dh_openssl_probe.lib" "%CALL_DH_BUILD%\probe\probe.obj" || exit /b 1
+          copy /y libcrypto-3-x64.dll "%CALL_DH_BUILD%\probe\" || exit /b 1
+          rustc +1.101.0 --edition 2024 --target x86_64-pc-windows-msvc --test -D warnings -O -L "native=%CALL_DH_BUILD%\probe" -L "native=%CALL_DH_BUILD%\openssl-3.5.10" "%GITHUB_WORKSPACE%\qa\call_dh_openssl_probe.rs" -o "%CALL_DH_BUILD%\probe\probe.exe" || exit /b 1
+          dumpbin.exe /dependents "%CALL_DH_BUILD%\probe\probe.exe" > "%CALL_DH_BUILD%\probe\dependencies.txt" || exit /b 1
+          findstr /i /c:"libcrypto-3-x64.dll" "%CALL_DH_BUILD%\probe\dependencies.txt" || exit /b 1
+          '@ | Set-Content -LiteralPath $cmd -Encoding ascii
+          & $env:ComSpec /d /c $cmd
+          if ($LASTEXITCODE -ne 0) { throw 'Official OpenSSL/MSVC proof build failed' }
+
+      - name: Strict native synthetic DH proof (no secure-heap fallback)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:CALL_DH_BUILD 'probe'
+          $log = Join-Path $out 'result.log'
+          # The freshly built DLL sits beside the executable. The C fixture
+          # checks runtime version 3.5.10 and requires heap init return == 1.
+          # Return 0/2 or unavailable VirtualLock/guard pages is a real failure.
+          Push-Location $out
+          try {
+            & (Join-Path $out 'probe.exe') --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { throw 'Strict Windows synthetic DH probe failed' }
+            if (!(Select-String -LiteralPath $log -Pattern 'test result: ok\. 4 passed; 0 failed; 0 ignored' -Quiet)) {
+              throw 'Expected all four proof cases to execute'
+            }
+          } finally {
+            Pop-Location
+          }

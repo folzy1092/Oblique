@@ -41,7 +41,8 @@ struct CKey {
 }
 
 #[link(name = "call_dh_openssl_probe", kind = "static")]
-#[link(name = "crypto")]
+#[cfg_attr(target_env = "msvc", link(name = "libcrypto"))]
+#[cfg_attr(not(target_env = "msvc"), link(name = "crypto"))]
 unsafe extern "C" {
     fn probe_heap_begin() -> c_int;
     fn probe_heap_end() -> c_int;
