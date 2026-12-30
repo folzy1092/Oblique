@@ -93,6 +93,8 @@ def progress(features, project):
            "crates/desktop/src/navigation.rs", "ordered compatible shortcuts, app defaults and native undo")
     record("RPC.api.account.getNotifySettings", "crates/telegram/src/notify_defaults.rs",
            "account-wide mute settings for the badges of chats without their own, scripted replies only")
+    record("RPC.api.contacts.getContacts", "crates/telegram/src/contacts.rs",
+           "read-only list in memory, search and loaded chats only, scripted replies, no live acceptance")
     record("RPC.api.messages.forwardMessages", "crates/telegram/src/forward.rs",
            "one attributed plain text forward after rechecking both direct chats, scripted replies only")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",

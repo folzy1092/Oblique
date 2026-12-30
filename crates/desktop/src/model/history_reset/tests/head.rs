@@ -107,6 +107,7 @@ fn deleted_live_top_no_longer_blocks_the_replacement_page() {
     for peer in [None, Some(A)] {
         let mut m = gap(A);
         m.ingest(m.scope, Event::Message(incoming(A, 101, "свежая версия")));
+        check(&m, A, 101, "свежая версия", 5);
         m.ingest(
             m.scope,
             Event::Deleted {
@@ -114,9 +115,9 @@ fn deleted_live_top_no_longer_blocks_the_replacement_page() {
                 ids: vec![MessageId(101)],
             },
         );
-        check(&m, A, 101, "", 5);
+        check(&m, A, 101, "", 4);
         snapshot(&mut m, A, Some(99), Some(99));
-        check(&m, A, 99, "свежая строка", 5);
+        check(&m, A, 99, "свежая строка", 4);
     }
 }
 
@@ -153,4 +154,67 @@ fn ambiguous_first_page_cannot_promote_a_later_offset_to_dialog_head() {
     check(&m, A, 100, "", 4);
     m.ingest(m.scope, Event::Auth(Auth::Offline));
     assert!(m.live_heads.is_empty());
+}
+
+#[test]
+fn ambiguous_head_stale_success_and_failure_do_not_finish_a_newer_window() {
+    let mut m = gap(A);
+    let old = request(&m, A);
+    m.dialogs[m.indices[&A]].unread = 0;
+    reset(&mut m, Some(A));
+    let current = request(&m, A);
+    assert_ne!(old, current);
+    m.commands.clear();
+    m.ingest(
+        m.scope,
+        Event::History {
+            peer: A,
+            request: old,
+            head: None,
+            next: None,
+            messages: vec![incoming(A, 100, "устаревшая строка")],
+        },
+    );
+    m.ingest(
+        m.scope,
+        Event::HistoryFailed {
+            peer: A,
+            request: old,
+            error: Failure::Busy,
+        },
+    );
+    assert!(m.timelines[&A].loading && m.timelines[&A].refreshing_head);
+    let mut edit = incoming(A, 101, "правка до ответа");
+    edit.edited = true;
+    m.ingest(m.scope, Event::Message(edit));
+    m.ingest(
+        m.scope,
+        Event::HistoryFailed {
+            peer: A,
+            request: current,
+            error: Failure::Busy,
+        },
+    );
+    assert!(!m.timelines[&A].loading && m.timelines[&A].refreshing_head);
+    let mut edit = incoming(A, 102, "правка после отказа");
+    edit.edited = true;
+    m.ingest(m.scope, Event::Message(edit));
+    assert_eq!(m.dialog(A).unwrap().unread, 0);
+    assert!(m.commands.is_empty());
+}
+
+#[test]
+fn ambiguous_head_cannot_make_a_duplicate_or_an_older_edit_unread() {
+    for id in [101, 102] {
+        let mut m = gap(A);
+        m.dialogs[m.indices[&A]].unread = 0;
+        snapshot(&mut m, A, None, Some(102));
+        m.open(A);
+        let mut row = incoming(A, id, "правка");
+        row.edited = true;
+        m.ingest(m.scope, Event::Message(row));
+        m.request_read(A, MessageId(102), false);
+        assert_eq!(m.dialog(A).unwrap().unread, 0);
+        assert!(m.commands.is_empty());
+    }
 }

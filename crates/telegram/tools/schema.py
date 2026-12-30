@@ -30,6 +30,7 @@ ROUTES = {
     "forward.rs": "messages.forwardMessages",
     "mute.rs": "updateNotifySettings",
     "notify_defaults.rs": "account.getNotifySettings",
+    "contacts.rs": "contacts.getContacts",
     "actions.rs": """
         messages.getMessages channels.getMessages messages.editMessage messages.deleteMessages
         messages.toggleDialogPin folders.editPeerFolders

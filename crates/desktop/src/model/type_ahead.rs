@@ -94,6 +94,112 @@ fn only_an_untouched_field_restores_a_rejected_submission() {
 }
 
 #[test]
+fn erasing_only_the_next_text_keeps_the_first_hidden_until_rejection() {
+    let (mut m, options) = submission();
+    let ctx = Context::default();
+    m.update_composer(&ctx, CHAT, "x".into());
+    m.update_composer(&ctx, CHAT, String::new());
+    assert!(m.composer(CHAT).is_empty() && m.awaiting_submission(CHAT));
+    m.replies.insert(CHAT, MessageId(2));
+    m.set_send_options(CHAT, SendOptions::default());
+    fail(&mut m);
+    assert_eq!(m.composer(CHAT), "Привет");
+    assert_eq!(m.replies[&CHAT], MessageId(3));
+    assert_eq!(m.send_options(CHAT), options);
+}
+
+#[test]
+fn rejected_pair_requires_an_explicit_choice_and_a_separate_send() {
+    let (mut m, options) = submission();
+    m.update_composer(&Context::default(), CHAT, "Следующее".into());
+    fail(&mut m);
+    m.commands.clear();
+    assert_eq!(m.draft_pair(CHAT), Some(("Привет", "Следующее")));
+    m.request_send(CHAT);
+    assert!(m.commands.is_empty());
+    m.keep_saved_draft(CHAT);
+    assert_eq!(m.composer(CHAT), "Привет");
+    assert_eq!(m.replies[&CHAT], MessageId(3));
+    assert_eq!(m.send_options(CHAT), options);
+    assert!(m.commands.is_empty());
+    m.confirm_saved_pairs();
+    m.request_send(CHAT);
+    assert!(
+        matches!(m.commands.as_slice(),[Command::Send {reply_to:Some(MessageId(3)),options:o,..}] if *o==options)
+    );
+}
+
+#[test]
+fn erasing_a_snapshotted_second_draft_before_rejection_waits_for_a_new_save() {
+    let (mut m, _) = submission();
+    #[cfg(feature = "lab")]
+    {
+        m.offline_fixture = false;
+    }
+    let ctx = Context::default();
+    m.update_composer(&ctx, CHAT, "Следующее".into());
+    m.draft_marks().unwrap();
+    m.update_composer(&ctx, CHAT, String::new());
+    fail(&mut m);
+    m.commands.clear();
+    m.request_send(CHAT);
+    assert!(m.commands.is_empty());
+    m.confirm_saved_pairs();
+    m.request_send(CHAT);
+    assert!(matches!(m.commands.as_slice(),[Command::Send {text,..}] if text=="Привет"));
+}
+
+#[test]
+fn rejection_restores_the_original_choices_under_a_transient_edit() {
+    let (mut m, options) = submission();
+    m.update_composer(&Context::default(), CHAT, "pin=0000".into());
+    fail(&mut m);
+    m.commands.clear();
+    m.request_send(CHAT);
+    m.confirm_send();
+    assert!(m.commands.is_empty() && m.draft_review(CHAT).is_some());
+    m.guard.forget(CHAT);
+    assert_eq!(m.composer(CHAT), "Привет");
+    m.request_send(CHAT);
+    assert!(
+        matches!(m.commands.as_slice(),[Command::Send {reply_to:Some(MessageId(3)),options:o,..}] if *o==options)
+    );
+}
+
+#[test]
+fn losing_the_reply_for_either_draft_requires_confirmation_in_both_orders() {
+    for keep_first in [true, false] {
+        for before in [true, false] {
+            let (mut m, _) = submission();
+            m.update_composer(&Context::default(), CHAT, "Следующее".into());
+            m.replies.insert(CHAT, MessageId(4));
+            if !before {
+                fail(&mut m);
+            }
+            m.ingest(
+                m.scope,
+                Event::Deleted {
+                    peer: Some(CHAT),
+                    ids: vec![MessageId(if keep_first { 3 } else { 4 })],
+                },
+            );
+            if before {
+                fail(&mut m);
+            }
+            if keep_first {
+                m.keep_saved_draft(CHAT);
+            } else {
+                m.keep_next_draft(CHAT);
+            }
+            m.confirm_saved_pairs();
+            m.commands.clear();
+            m.request_send(CHAT);
+            assert!(m.commands.is_empty() && m.draft_review(CHAT).is_some());
+        }
+    }
+}
+
+#[test]
 fn choosing_the_same_options_again_survives_pending() {
     let (mut m, options) = submission();
     m.set_send_options(CHAT, options);
@@ -136,7 +242,10 @@ fn new_ordinary_draft_after_confirmed_transient_send_is_persistable() {
     assert!(m.awaiting_submission(CHAT));
     m.update_composer(&Context::default(), CHAT, "Следующее".into());
     assert!(!m.guard.transient(CHAT));
-    assert_eq!(m.drafts[&CHAT.0], "Следующее");
+    assert_eq!(m.drafts[&CHAT.0], "Привет");
+    assert_eq!(m.resume.view.second(CHAT), Some("Следующее"));
     m.ingest(m.scope, Event::Auth(Auth::Offline));
-    assert_eq!(m.resume.drafts(&m.drafts)[&CHAT.0], "Следующее");
+    assert_eq!(m.resume.drafts(&m.drafts)[&CHAT.0], "Привет");
+    assert_eq!(m.resume.view.second(CHAT), Some("Следующее"));
+    assert!(m.composer(CHAT).is_empty());
 }

@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
+pub(crate) mod contacts;
 mod deleted;
 mod find;
 pub(crate) use find::Find;
@@ -17,12 +18,15 @@ pub(crate) mod dialog_search;
 mod draft_versions;
 mod history;
 mod history_reset;
+mod paired_drafts;
 mod reaction_counts;
+mod reconnect;
 mod retention;
 #[cfg(test)]
 mod scaling;
 #[cfg(test)]
 mod type_ahead;
+mod unread_recovery;
 
 // Keep the existing Unicode scalar limits without allocating an intermediate
 // String or copying the rest of a long message.
@@ -59,8 +63,20 @@ pub struct Sending {
     request: u64,
     text: String,
     reply: Option<MessageId>,
+    was_reply: bool,
+    restored_reply: bool,
+    // IME text in the otherwise blank field is not a committed replacement.
+    pub(crate) preedit: zeroize::Zeroizing<String>,
     replaced: bool,
     persistent: bool,
+}
+
+impl Sending {
+    // The active editor can already hold a different draft by this point.
+    pub(crate) fn preparing_preview(&self) -> Option<&str> {
+        (self.persistent && !crate::paste_guard::looks_like_secret(&self.text))
+            .then_some(self.text.as_str())
+    }
 }
 
 impl Drop for Sending {
@@ -324,6 +340,7 @@ pub struct Model {
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
+    pub contacts: contacts::Contacts,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -342,14 +359,18 @@ pub struct Model {
     pub draft_changed: bool,
     pub replies: HashMap<PeerId, MessageId>,
     pub pending: Vec<Pending>,
+    pub sync_delayed: bool,
     pub notice: Option<String>,
     pub error: bool,
     pub pages: [DialogPage; 2],
     pub commands: Vec<Command>,
     send_options: HashMap<PeerId, SendOptions>,
+    reconnect: reconnect::Reconnect,
+    pairs: paired_drafts::Pairs,
     pub send_requested: HashMap<PeerId, Sending>,
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
     reads: HashMap<PeerId, Reading>,
+    recent: unread_recovery::Recent,
     next_history_request: u64,
     next_history_epoch: u64,
     // At most one entry per loaded dialog awaiting a first page after a
@@ -379,6 +400,7 @@ impl Model {
             incoming_call: None,
             dialogs: vec![],
             indices: HashMap::new(),
+            contacts: contacts::Contacts::new(scope),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -397,14 +419,18 @@ impl Model {
             draft_changed: false,
             replies: HashMap::new(),
             pending: vec![],
+            sync_delayed: false,
             notice: None,
             error: false,
             pages: Default::default(),
             commands: vec![],
             send_options: HashMap::new(),
+            reconnect: Default::default(),
+            pairs: Default::default(),
             send_requested: HashMap::new(),
             draft_versions: HashMap::new(),
             reads: HashMap::new(),
+            recent: Default::default(),
             next_history_request: 0,
             next_history_epoch: 0,
             live_heads: HashMap::new(),
@@ -612,6 +638,7 @@ impl Model {
             ) {
                 dialog.unread_mark = None;
                 dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
+                self.replies.remove(&dialog.peer);
             }
             pinned |= dialog.pinned;
             self.indices.insert(dialog.peer, self.dialogs.len());
@@ -738,6 +765,7 @@ impl Model {
         if self.send_options(peer) == options {
             return;
         }
+        self.cover_choices(peer);
         if self.guard.pending.as_ref().is_some_and(|p| p.peer == peer) {
             self.guard.pending = None;
         }
@@ -768,6 +796,9 @@ impl Model {
         {
             return;
         }
+        if !self.pair_allows_send(peer) || !self.check_restored_send(peer) {
+            return;
+        }
         if self.needs_warning(peer) {
             self.guard.pending = Some(crate::paste_guard::Prompt::new(self, peer, force_silent));
         } else {
@@ -777,6 +808,8 @@ impl Model {
     pub fn confirm_send(&mut self) {
         if let Some(prompt) = self.guard.pending.take()
             && prompt.current(self)
+            && self.pair_allows_send(prompt.peer)
+            && self.check_restored_send(prompt.peer)
         {
             self.enqueue_send(prompt.peer, prompt.force_silent);
         }
@@ -799,6 +832,9 @@ impl Model {
         // A volatile edit can cover an unrelated safe draft. Only a
         // persistent submission can retire a durable draft and its cursor.
         let persistent = !self.guard.transient(peer);
+        if selected != SendOptions::default() || reply_to.is_some() {
+            self.cover_choices(peer);
+        }
         let draft = persistent.then(|| {
             (
                 self.mark_submission(peer, request),
@@ -813,6 +849,9 @@ impl Model {
                 request,
                 text: text.clone(),
                 reply: reply_to,
+                was_reply: reply_to.is_some(),
+                restored_reply: self.reconnect.take_review(peer),
+                preedit: Default::default(),
                 replaced: false,
                 persistent,
             },
@@ -838,17 +877,11 @@ impl Model {
         })
     }
 
-    pub(crate) fn composer_edited(&mut self, peer: PeerId, was_transient: bool) {
+    pub(crate) fn composer_edited(&mut self, peer: PeerId) {
         if let Some(submitted) = self.send_requested.get_mut(&peer) {
-            // A temporary edit can cover the original saved draft. Once that
-            // draft is replaced, retyping its text cannot reinstate it.
-            let covered = (was_transient || self.guard.transient(peer))
-                && self.drafts.get(&peer.0) == Some(&submitted.text);
-            // A select-all replacement can produce identical bytes and cursor
-            // in one edit. The durable handoff retires the old generation, so
-            // the replacement still needs its own autosave.
-            self.draft_changed |= submitted.persistent && !submitted.replaced && !covered;
-            submitted.replaced |= !covered;
+            // The first persistent text stays in drafts until staging. Its
+            // identity is independent of the bytes typed into the next field.
+            submitted.replaced = !submitted.persistent || self.resume.view.second(peer).is_some();
         }
     }
     pub fn read_failed(&self, peer: PeerId) -> bool {
@@ -901,6 +934,7 @@ impl Model {
         dialog.read_inbox_max_id = through;
         if let Some(count) = unread {
             dialog.unread = count;
+            self.recent.reconcile(peer, through, count);
         } else if through.0 >= dialog.top_message.0 {
             dialog.unread = 0;
         } else if dialog.unread != 0
@@ -915,13 +949,13 @@ impl Model {
             let later = t
                 .rows
                 .range(end..)
-                .filter(|m| !m.outgoing)
+                .filter(|m| self.recent.countable(m))
                 .take(unread)
                 .count();
             let read = t
                 .rows
                 .range(start..end)
-                .filter(|m| !m.outgoing)
+                .filter(|m| self.recent.countable(m))
                 .take(unread - later)
                 .count();
             dialog.unread -= read as u32;
@@ -943,12 +977,11 @@ impl Model {
             && m.id.0 >= self.dialogs[index].top_message.0
         {
             let dialog = &mut self.dialogs[index];
-            if !m.outgoing
-                && !m.edited
+            if m.outgoing
+                && m.text_kind == oblique_telegram::TextKind::Acknowledged
                 && m.id.0 > dialog.top_message.0
-                && m.id.0 > dialog.read_inbox_max_id.0
             {
-                dialog.unread = dialog.unread.saturating_add(1);
+                self.recent.sent(m.peer, m.id, dialog.top_message);
             }
             dialog.top_message = m.id;
             if let Some(live) = self.live_heads.get_mut(&m.peer) {
@@ -988,18 +1021,15 @@ impl Model {
             {
                 return;
             }
-            if !submitted.replaced {
-                let current = self.awaiting_submission(peer);
-                if submitted.persistent && (current || self.drafts.get(&peer.0) == Some(&text)) {
-                    self.drafts.remove(&peer.0);
-                    self.resume.view.set_cursor(peer, None);
-                    self.draft_changed = true;
+            if submitted.persistent {
+                if self.drafts.get(&peer.0) == Some(&text) {
+                    self.retire_sent_draft(peer);
                 }
+            } else if !submitted.replaced {
+                let current = self.awaiting_submission(peer);
                 if current {
                     self.guard.forget(peer);
-                    if !submitted.persistent
-                        && let Some(t) = self.timelines.get_mut(&peer)
-                    {
+                    if let Some(t) = self.timelines.get_mut(&peer) {
                         // The editor still holds the transient text's selection.
                         t.restore_cursor = self.resume.view.cursor(peer).or_else(|| {
                             self.drafts.get(&peer.0).map(|draft| draft.chars().count())
@@ -1027,7 +1057,8 @@ impl Model {
         if self.scope != scope {
             return;
         }
-        if let Event::Message(row) = &event {
+        let recovered = matches!(&event, Event::RecoveredMessage(_));
+        if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);
         }
         match event {
@@ -1037,13 +1068,18 @@ impl Model {
             Event::PollChanged { poll } => crate::chats::poll::changed(self, poll),
             Event::Auth(auth) => {
                 if auth != Auth::Authorized {
+                    self.sync_delayed = false;
                     crate::chats::forward::cancel(self);
                     crate::chats::poll::cancel(self);
                     self.shot = None;
                     self.typing.clear();
                     self.incoming_call = None;
                     self.settle_consumed(None);
+                    self.suspend_pairs(auth);
+                    self.suspend_choices(auth);
                     self.suspend_view();
+                } else if self.auth != Auth::Authorized {
+                    self.restore_choices();
                 }
                 self.auth = auth;
                 self.qr = None;
@@ -1053,6 +1089,7 @@ impl Model {
                     }
                 } else {
                     self.pages = Default::default();
+                    self.contacts.suspend();
                     self.change = None;
                     self.details = None;
                     self.guard = Default::default();
@@ -1078,6 +1115,7 @@ impl Model {
                     self.send_options = HashMap::new();
                     self.send_requested = HashMap::new();
                     self.reads = HashMap::new();
+                    self.recent = Default::default();
                     self.replies = HashMap::new();
                     self.commands = Vec::new();
                 }
@@ -1110,11 +1148,15 @@ impl Model {
                 }
                 return;
             }
+            Event::SyncDelayed(delayed) => {
+                self.sync_delayed = delayed && self.auth == Auth::Authorized;
+            }
             Event::Failed(err) => self.fail_action(crate::errors::network(err)),
             Event::LoginFailed(err) => self.fail_action(format!(
                 "{} Вход не подтверждён в Oblique. Проверьте «Устройства» в Telegram.",
                 crate::errors::network(err)
             )),
+            Event::Contacts { request, contacts } => self.contacts.loaded(request, &contacts),
             Event::DialogsFailed { archived, error } => {
                 let page = &mut self.pages[usize::from(archived)];
                 if *page == DialogPage::Loading {
@@ -1127,6 +1169,7 @@ impl Model {
             | Event::EditFailed { error, .. }
             | Event::ReadFailed { error, .. }
             | Event::HistoryFailed { error, .. }
+            | Event::ContactsFailed { error, .. }
                 if self.auth == Auth::Offline =>
             {
                 self.network_error(error)
@@ -1138,6 +1181,7 @@ impl Model {
                 | Failure::Credentials
                 | Failure::Vault(_)),
             ) if self.auth == Auth::Offline => self.network_error(error),
+            Event::ContactsFailed { request, error } => self.contacts.failed(request, error),
             _ if self.auth != Auth::Authorized => (),
             Event::EditChecked { peer, id, request } => {
                 crate::actions::edit_checked(self, peer, id, request)
@@ -1194,26 +1238,8 @@ impl Model {
                     .is_some_and(|s| s.request == request)
                 {
                     self.settle_consumed(Some(peer));
-                    let restore = self.awaiting_submission(peer) && !self.group_unavailable(peer);
-                    if let Some(submitted) = self.send_requested.remove(&peer)
-                        && restore
-                    {
-                        if let Some(reply) = submitted.reply {
-                            self.replies.entry(peer).or_insert(reply);
-                        }
-                        if submitted.selected != SendOptions::default() {
-                            self.send_options.entry(peer).or_insert(submitted.selected);
-                        }
-                        if let Some(t) = self.timelines.get_mut(&peer) {
-                            let saved = if submitted.persistent {
-                                self.resume.view.cursor(peer)
-                            } else {
-                                // The saved cursor belongs to the underlying safe draft.
-                                None
-                            };
-                            t.restore_cursor =
-                                saved.or_else(|| Some(submitted.text.chars().count()));
-                        }
+                    if let Some(submitted) = self.send_requested.remove(&peer) {
+                        self.restore_submission(peer, submitted);
                     }
                     self.network_error(error);
                 } else if self
@@ -1267,6 +1293,7 @@ impl Model {
                         dialog.preview.clear();
                     }
                     if matches!(*info, oblique_telegram::GroupInfo::Unavailable) {
+                        self.recent.reset(Some(peer));
                         dialog.unread_mark = None;
                         dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
                         // A forbidden peer revokes the local history and any
@@ -1278,7 +1305,12 @@ impl Model {
                                 ..Default::default()
                             };
                         }
-                        self.replies.remove(&peer);
+                        if self.replies.remove(&peer).is_some()
+                            && self.resume.view.second(peer).is_some()
+                        {
+                            self.reconnect.require_reply(peer);
+                        }
+                        self.pairs.revoke(Some(peer), None);
                         if let Some(submitted) = self.send_requested.get_mut(&peer) {
                             submitted.reply = None;
                         }
@@ -1308,12 +1340,21 @@ impl Model {
                 }
             }
             Event::HistoryReset { peer } => {
+                self.recent.reset(peer);
+                self.pairs.revoke(peer, None);
+                for &p in self.replies.keys() {
+                    if peer.is_none_or(|target| target == p) && self.resume.view.second(p).is_some()
+                    {
+                        self.reconnect.require_reply(p);
+                    }
+                }
                 crate::chats::poll::history_reset(self, peer);
                 self.reset_history(peer);
             }
             Event::History { peer, .. } | Event::Search { peer, .. }
                 if self.group_unavailable(peer) => {}
-            Event::Message(ref message) if self.group_unavailable(message.peer) => (),
+            Event::Message(ref message) | Event::RecoveredMessage(ref message)
+                if self.group_unavailable(message.peer) => {}
             Event::History {
                 peer,
                 request,
@@ -1388,11 +1429,15 @@ impl Model {
                 ticket,
                 bytes,
             } => crate::attachment::received(self, document, ticket, bytes),
-            Event::Message(m) => {
+            Event::Message(m) | Event::RecoveredMessage(m) => {
+                if (recovered || !m.edited) && self.recent.removed(m.peer, m.id) {
+                    return;
+                }
                 if !m.outgoing && !m.edited {
                     let now = std::time::Instant::now();
                     self.typing.apply(m.peer, false, now, now);
                 }
+                self.count_incoming(&m, recovered);
                 self.update_preview(&m);
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
                     t.remove_matches(|r| r.id == m.id);
@@ -1411,7 +1456,24 @@ impl Model {
                     }
                 }
             }
-            Event::Deleted { peer, ids } => self.deleted(peer, ids),
+            Event::Deleted { peer, ids } => {
+                self.pairs.revoke(peer, Some(&ids));
+                let active: Vec<_> = self
+                    .replies
+                    .keys()
+                    .copied()
+                    .filter(|p| {
+                        peer.is_none_or(|target| target == *p)
+                            && self.resume.view.second(*p).is_some()
+                    })
+                    .collect();
+                self.deleted(peer, ids);
+                for p in active {
+                    if !self.replies.contains_key(&p) {
+                        self.reconnect.require_reply(p);
+                    }
+                }
+            }
             Event::Pending {
                 options,
                 request,
@@ -1486,6 +1548,21 @@ pub mod fixture {
     #[cfg(test)]
     pub fn load(model: &mut Model, dialogs: usize, messages: usize) {
         load_at(model, dialogs, messages, PeerId(1));
+    }
+    /// Three people with loaded chats and two without.
+    #[cfg(any(test, feature = "lab"))]
+    pub fn contacts(model: &Model) -> Vec<oblique_telegram::Contact> {
+        let known = [2, 4, 8].into_iter().filter_map(|id| {
+            let dialog = model.dialog(PeerId(id))?;
+            Some((dialog.peer, dialog.title.clone()))
+        });
+        known
+            .chain([
+                (PeerId(900_001), "Анна Синтетическая".to_owned()),
+                (PeerId(900_002), String::new()),
+            ])
+            .map(|(peer, name)| oblique_telegram::Contact { peer, name })
+            .collect()
     }
     pub fn load_at(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId) {
         load_rows(model, dialogs, messages, peer, false);
@@ -1687,6 +1764,24 @@ mod tests {
         fixture::load(&mut m, 10, 100);
         m
     }
+    #[test]
+    fn sync_warning_survives_other_notices_but_not_disconnection() {
+        let mut m = setup();
+        m.notice = Some("pending".into());
+        m.ingest(scope(), Event::SyncDelayed(true));
+        assert!(m.sync_delayed);
+        assert_eq!(m.notice.as_deref(), Some("pending"));
+        m.ingest(scope(), Event::SyncDelayed(false));
+        assert!(!m.sync_delayed);
+        assert_eq!(m.notice.as_deref(), Some("pending"));
+        m.ingest(scope(), Event::SyncDelayed(true));
+        m.ingest(scope(), Event::Auth(Auth::Offline));
+        assert!(!m.sync_delayed);
+        m.ingest(scope(), Event::SyncDelayed(true));
+        m.ingest(scope(), Event::Auth(Auth::Authorized));
+        assert!(!m.sync_delayed);
+    }
+
     fn page(archived: bool, range: std::ops::RangeInclusive<i64>, more: bool) -> Event {
         Event::Dialogs {
             archived,
