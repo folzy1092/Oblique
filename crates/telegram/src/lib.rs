@@ -15,7 +15,9 @@ mod documents;
 mod forward;
 mod groups;
 mod moderation;
-pub use moderation::{MemberRole, ModerationOutcome, ModerationView};
+pub use moderation::{
+    MemberRole, ModerationConsent, ModerationOutcome, ModerationTicket, ModerationView,
+};
 mod mute;
 pub use calls::IncomingCall;
 pub use contacts::Contact;
@@ -239,14 +241,14 @@ pub enum Command {
         request: u64,
         scope: Scope,
         peer: PeerId,
-        ticket: std::sync::Weak<()>,
+        ticket: ModerationTicket,
     },
     /// One owner-confirmed ordinary member; never revoke message history.
     RemoveBasicMember {
         request: u64,
         view: ModerationView,
         index: usize,
-        ticket: std::sync::Weak<()>,
+        ticket: ModerationTicket,
     },
     /// Explicit read of a currently selected poll row.
     OpenPoll {

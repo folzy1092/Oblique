@@ -5,19 +5,16 @@ use super::{active_window, may_copy};
 use crate::model::Model;
 use eframe::egui;
 use oblique_telegram::{
-    Auth, Command, Failure, GroupInfo, GroupKind, MemberRole, ModerationOutcome, ModerationView,
-    PeerId, Scope,
+    Auth, Command, Failure, GroupInfo, GroupKind, MemberRole, ModerationConsent, ModerationOutcome,
+    ModerationView, PeerId, Scope,
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 static REQUEST: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct Panel {
     scope: Scope,
     peer: PeerId,
-    ticket: Arc<()>,
+    ticket: ModerationConsent,
     pending: Option<u64>,
     view: Option<ModerationView>,
     selected: Option<usize>,
@@ -76,7 +73,8 @@ impl Panel {
             self.notice = Some("Действие недоступно.");
             return;
         };
-        let ticket = Arc::downgrade(&self.ticket);
+        self.ticket = ModerationConsent::default();
+        let ticket = self.ticket.ticket();
         let cmd = if remove {
             let (Some(view), Some(index)) = (&self.view, self.selected) else {
                 return;
@@ -130,7 +128,7 @@ pub(crate) fn begin(ctx: &egui::Context, m: &mut Model, peer: PeerId) -> bool {
     let mut panel = Panel {
         scope: m.scope,
         peer,
-        ticket: Arc::new(()),
+        ticket: ModerationConsent::default(),
         pending: None,
         view: None,
         selected: None,
@@ -241,8 +239,10 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
         if let Some(v)=&panel.view {
             ui.add(egui::Label::new(egui::RichText::new(v.title()).strong()).wrap().selectable(false));
             if panel.confirm {
-                if let Some(i)=panel.selected && let Some((name,_))=v.members().nth(i) {
-                    ui.label(format!("Удалить {name} из группы «{}»?",v.title()));
+                if let Some(i)=panel.selected && let Some(identity)=v.action_identity(i) {
+                    ui.label("Подтверди выбранного участника:");
+                    ui.monospace(identity);
+                    ui.label(format!("Удалить из группы «{}»?",v.title()));
                     ui.label("История сообщений останется. В группе появится служебное сообщение об удалении.");
                     ui.horizontal(|ui|{
                         if ui.button("Отмена").clicked(){panel.confirm=false;}
@@ -253,9 +253,19 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
                 egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-200.).clamp(80.,350.)).show(ui,|ui|{
                     for (i,(name,role)) in v.members().enumerate(){
                         ui.horizontal(|ui|{
-                            ui.add(egui::Label::new(name).wrap().selectable(false));
+                            ui.vertical(|ui| {
+                                if let Some(username) = v.username(i) {
+                                    ui.monospace(format!("@{username}"));
+                                    ui.weak(name);
+                                } else {
+                                    ui.add(egui::Label::new(name).wrap().selectable(false));
+                                }
+                            });
                             ui.weak(match role{MemberRole::Owner=>"Владелец",MemberRole::Admin=>"Админ",MemberRole::Member=>"Участник"});
                             if v.can_remove(i)&&ui.button("Удалить…").clicked(){panel.selected=Some(i);panel.confirm=true;}
+                            else if role == MemberRole::Member && v.action_identity(i).is_none() {
+                                ui.weak("Личность не подтверждена");
+                            }
                         });
                     }
                 });
@@ -280,6 +290,32 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_reset_cancels_only_the_affected_pending_roster() {
+        let scope = Scope {
+            account: oblique_telegram::AccountId(2),
+            generation: 1,
+        };
+        let peer = PeerId(-42);
+        let mut m = Model::new(scope);
+        let mut panel = Panel {
+            scope,
+            peer,
+            ticket: ModerationConsent::default(),
+            pending: None,
+            view: None,
+            selected: None,
+            confirm: false,
+            notice: None,
+        };
+        panel.request(&mut m.commands, false);
+        m.moderation = Some(panel);
+        changed(&mut m, Some(PeerId(-43)));
+        assert!(m.moderation.is_some());
+        assert_eq!(m.commands.len(), 1);
+        changed(&mut m, Some(peer));
+        assert!(m.moderation.is_none() && m.commands.is_empty());
+    }
     #[test]
     fn raw_focus_loss_escape_close_and_unfocused_viewport_revoke_consent() {
         for kind in 0..6 {

@@ -5,9 +5,48 @@ use crate::{Failure, PeerId, Scope, wire::Wire};
 use grammers_client::tl::{enums as e, functions as f, types as t};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 
+/// The UI owns consent; a queued command holds only a clone of its ticket.
+/// Cancellation and mutation dispatch have a single linearization point.
+#[derive(Clone)]
+pub struct ModerationTicket(Arc<AtomicU8>);
+pub struct ModerationConsent(ModerationTicket);
+impl Default for ModerationConsent {
+    fn default() -> Self {
+        Self(ModerationTicket(Arc::new(AtomicU8::new(0))))
+    }
+}
+impl ModerationConsent {
+    pub fn ticket(&self) -> ModerationTicket {
+        self.0.clone()
+    }
+    pub fn cancel(&self) {
+        self.0.0.store(2, Ordering::SeqCst);
+    }
+}
+impl Drop for ModerationConsent {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+impl ModerationTicket {
+    fn active(&self) -> bool {
+        self.0.load(Ordering::SeqCst) != 2
+    }
+    fn pending(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == 0
+    }
+    fn claim(&self) -> bool {
+        self.0
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
 const MAX_MEMBERS: usize = 200;
 const MAX_FENCES: usize = 128;
 type Key = (i64, i64, i64); // owner, basic chat, target user
@@ -35,6 +74,22 @@ impl Lease {
         v.insert(key, token.clone());
         Ok(Self { key, token })
     }
+    // Reserve may block on another owner's fence. Revalidate after it and
+    // make cancellation-versus-dispatch a one-shot atomic claim.
+    fn reserve_dispatch(
+        key: Key,
+        ticket: &ModerationTicket,
+        current: impl FnOnce() -> Result<bool, Failure>,
+    ) -> Result<Self, Failure> {
+        let lease = Self::reserve(key)?;
+        match current() {
+            Ok(true) if ticket.claim() => Ok(lease),
+            result => {
+                lease.terminal();
+                Err(result.err().unwrap_or(Failure::Stale))
+            }
+        }
+    }
     fn terminal(self) {
         if let Ok(mut v) = fences().lock()
             && v.get(&self.key)
@@ -55,6 +110,7 @@ pub enum MemberRole {
 struct Member {
     id: i64,
     name: String,
+    username: Option<String>,
     role: MemberRole,
     eligible: bool,
     joined: Option<i32>,
@@ -82,6 +138,35 @@ impl ModerationView {
     pub fn members(&self) -> impl Iterator<Item = (&str, MemberRole)> {
         self.members.iter().map(|m| (m.name.as_str(), m.role))
     }
+    /// A public handle is a separate verified identity, never an access hash.
+    pub fn username(&self, index: usize) -> Option<&str> {
+        self.members.get(index)?.username.as_deref()
+    }
+    /// Confirm only a unique public username or a conservative unambiguous
+    /// ASCII name. Unicode display names remain readable, but cannot establish
+    /// the target without a verified handle until a full spoof policy exists.
+    pub fn action_identity(&self, index: usize) -> Option<String> {
+        let member = self.members.get(index)?;
+        if let Some(username) = &member.username {
+            return (self
+                .members
+                .iter()
+                .filter(|other| other.username.as_ref() == Some(username))
+                .count()
+                == 1)
+                .then(|| format!("@{username}"));
+        }
+        let key = canonical_name(&member.name)?;
+        let mut matches = 0;
+        for other in &self.members {
+            // A noncanonical label can visually impersonate an ASCII name.
+            // This does not block a different verified public handle.
+            if canonical_name(&other.name)? == key {
+                matches += 1;
+            }
+        }
+        (matches == 1).then(|| member.name.clone())
+    }
     pub fn uncertain(&self, index: usize) -> bool {
         self.members.get(index).is_some_and(|m| {
             fences()
@@ -96,12 +181,7 @@ impl ModerationView {
                     && m.role == MemberRole::Member
                     && m.id != self.owner
                     && m.joined.is_some_and(|date| date > 0)
-                    && self
-                        .members
-                        .iter()
-                        .filter(|other| other.name.to_lowercase() == m.name.to_lowercase())
-                        .count()
-                        == 1
+                    && self.action_identity(index).is_some()
                     && !blocked((self.owner, self.peer.0, m.id))
             })
     }
@@ -130,6 +210,26 @@ fn label(s: &str) -> Option<String> {
         return None;
     }
     Some(s.to_owned())
+}
+fn canonical_name(s: &str) -> Option<String> {
+    if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ') {
+        return None;
+    }
+    let key = s
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    (!key.is_empty()).then_some(key)
+}
+fn public_username(s: &str) -> Option<String> {
+    if !(1..=32).contains(&s.len())
+        || !s.as_bytes()[0].is_ascii_alphabetic()
+        || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    Some(s.to_ascii_lowercase())
 }
 fn member_role(p: &e::ChatParticipant) -> (i64, MemberRole) {
     match p {
@@ -237,7 +337,11 @@ fn project(
             let last = u.last_name.as_deref().unwrap_or("");
             label(format!("{first} {last}").trim())
         });
-        let eligible = name.is_some() && valid.and_then(|u| u.access_hash).is_some_and(|h| h != 0);
+        let username = valid
+            .and_then(|u| u.username.as_deref())
+            .and_then(public_username);
+        let eligible = (name.is_some() || username.is_some())
+            && valid.and_then(|u| u.access_hash).is_some_and(|h| h != 0);
         if eligible {
             hashes.insert(
                 uid,
@@ -247,6 +351,7 @@ fn project(
         members.push(Member {
             id: uid,
             name: name.unwrap_or_else(|| "Недоступный участник".into()),
+            username,
             role,
             eligible,
             joined,
@@ -268,9 +373,9 @@ fn project(
         hashes,
     ))
 }
-async fn active(wire: &Wire, owner: i64, ticket: &Weak<()>) -> Result<(), Failure> {
+async fn active(wire: &Wire, owner: i64, ticket: &ModerationTicket) -> Result<(), Failure> {
     tokio::task::yield_now().await;
-    if ticket.strong_count() == 0 || wire.session.owner()? != Some(owner) {
+    if !ticket.active() || wire.session.owner()? != Some(owner) {
         Err(Failure::Stale)
     } else {
         Ok(())
@@ -281,7 +386,7 @@ async fn load(
     scope: Scope,
     peer: PeerId,
     owner: i64,
-    ticket: &Weak<()>,
+    ticket: &ModerationTicket,
 ) -> Result<(ModerationView, HashMap<i64, i64>), Failure> {
     active(wire, owner, ticket).await?;
     let response = wire
@@ -297,7 +402,7 @@ pub(crate) async fn open(
     wire: &Wire,
     scope: Scope,
     peer: PeerId,
-    ticket: &Weak<()>,
+    ticket: &ModerationTicket,
 ) -> Result<ModerationView, Failure> {
     let owner = wire.session.owner()?.ok_or(Failure::Denied)?;
     load(wire, scope, peer, owner, ticket).await.map(|(v, _)| v)
@@ -306,8 +411,20 @@ pub(crate) async fn remove(
     wire: &Wire,
     shown: &ModerationView,
     index: usize,
-    ticket: &Weak<()>,
+    ticket: &ModerationTicket,
 ) -> Result<ModerationOutcome, Failure> {
+    remove_with(wire, shown, index, ticket, || {}).await
+}
+pub(crate) async fn remove_with(
+    wire: &Wire,
+    shown: &ModerationView,
+    index: usize,
+    ticket: &ModerationTicket,
+    before_claim: impl FnOnce(),
+) -> Result<ModerationOutcome, Failure> {
+    if !ticket.pending() {
+        return Err(Failure::Stale);
+    }
     if !shown.can_remove(index) {
         return Err(Failure::Denied);
     }
@@ -324,7 +441,10 @@ pub(crate) async fn remove(
         return Err(Failure::Changed);
     }
     let hash = *hashes.get(&wanted.id).ok_or(Failure::Denied)?;
-    let lease = Lease::reserve((shown.owner, shown.peer.0, wanted.id))?;
+    let lease = Lease::reserve_dispatch((shown.owner, shown.peer.0, wanted.id), ticket, || {
+        before_claim();
+        Ok(wire.session.owner()? == Some(shown.owner))
+    })?;
     // No intervening await between final authenticated roster check and dispatch.
     let result = wire
         .checked(&f::messages::DeleteChatUser {
@@ -360,4 +480,31 @@ pub(crate) async fn remove(
         confirmed_absent,
         refresh_wait,
     })
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    #[test]
+    fn cancellation_after_reservation_before_claim_releases_exact_fence() {
+        let key = (900001, -900002, 900003);
+        let consent = ModerationConsent::default();
+        let ticket = consent.ticket();
+        let result = Lease::reserve_dispatch(key, &ticket, || {
+            // Deterministic cut: reserve succeeded, cancellation won before dispatch.
+            assert!(blocked(key));
+            consent.cancel();
+            Ok(true)
+        });
+        assert!(matches!(result, Err(Failure::Stale)));
+        assert!(!blocked(key));
+        assert!(!ticket.claim());
+        let next = ModerationConsent::default();
+        let fresh = next.ticket();
+        let lease = Lease::reserve_dispatch(key, &fresh, || Ok(true)).unwrap();
+        assert!(!fresh.claim());
+        next.cancel(); // Already dispatched; never release an uncertain mutation.
+        assert!(blocked(key));
+        lease.terminal();
+    }
 }
