@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
     Failure,
-    input::{self, HEADER_BYTES, Source},
+    input::{self, HEADER_BYTES, MediaFileRead, MediaFileVersion, Source},
     tags::Tags,
 };
 use std::{
@@ -49,6 +49,45 @@ struct Mp3Playback {
     ended: bool,
 }
 
+impl Mp3Playback {
+    fn end_padding(&self, raw_end: i64) -> usize {
+        // A stale Xing/Info/VBRI frame count cannot establish where the
+        // encoder padding starts. Confirm it against the physical last frame.
+        if self
+            .declared_frames
+            .is_some_and(|n| n.checked_add(self.padding as u64) == u64::try_from(raw_end).ok())
+        {
+            self.padding
+        } else {
+            0
+        }
+    }
+
+    fn measure_frames(
+        &self,
+        format: &mut dyn FormatReader,
+        track_id: u32,
+        rate: u32,
+        channels: usize,
+        ticket: u64,
+        active: &AtomicU64,
+    ) -> Result<u64, Failure> {
+        let mut end = 0;
+        loop {
+            check_active(ticket, active)?;
+            let packet = format.next_packet();
+            check_active(ticket, active)?;
+            let Some(packet) = packet? else { break };
+            (_, end) = mp3_packet_span(&packet, track_id, rate, channels, self.padding)?;
+        }
+        let frames = end - self.end_padding(end) as i64;
+        if frames <= 0 {
+            return Err(Failure::Format);
+        }
+        Ok(frames as u64)
+    }
+}
+
 // Validate the real Layer III frame geometry rather than trusting packet.dur
 // (trimmed by the demuxer) or a file-controlled duration estimate. A change
 // of signal specification must fail rather than be concealed as corruption.
@@ -91,6 +130,61 @@ fn mp3_frames(packet: &Packet, rate: u32, channels: usize) -> Result<usize, Fail
     Ok(if version == 3 { 1152 } else { 576 })
 }
 
+fn mp3_packet_span(
+    packet: &Packet,
+    track_id: u32,
+    rate: u32,
+    channels: usize,
+    padding: usize,
+) -> Result<(usize, i64), Failure> {
+    if packet.track_id != track_id
+        || packet.data.len() > 1024 * 1024
+        || packet.dur.get() > PACKET_FRAMES as u64
+    {
+        return Err(Failure::Format);
+    }
+    let frames = mp3_frames(packet, rate, channels)?;
+    let end = packet
+        .pts
+        .get()
+        .checked_add(frames as i64)
+        .ok_or(Failure::TooLarge)?;
+    if end > (MAX_SECONDS * u64::from(rate)) as i64 + padding as i64 {
+        return Err(Failure::TooLarge);
+    }
+    Ok((frames, end))
+}
+
+fn check_active(ticket: u64, active: &AtomicU64) -> Result<(), Failure> {
+    if active.load(Ordering::Acquire) != ticket {
+        return Err(Failure::Cancelled);
+    }
+    Ok(())
+}
+
+fn mp3_preroll(
+    format: &mut dyn FormatReader,
+    track_id: u32,
+    rate: u32,
+    channels: usize,
+    padding: usize,
+    target_frame: u64,
+    check: impl Fn() -> Result<(), Failure>,
+) -> Result<Packet, Failure> {
+    // The demuxer's accurate seek rejects positions past its estimate and
+    // may count intervening Info packets differently.
+    loop {
+        check()?;
+        let packet = format.next_packet();
+        check()?;
+        let packet = packet?.ok_or(Failure::Seek)?;
+        mp3_packet_span(&packet, track_id, rate, channels, padding)?;
+        if packet.pts.get() >= target_frame as i64 - MP3_PREROLL {
+            return Ok(packet);
+        }
+    }
+}
+
 // These are bitstream errors from the pinned MP3 decoder. Other decoder
 // errors (including format changes, I/O, limits and resets) remain fatal.
 fn recoverable_mp3(error: &Error) -> bool {
@@ -108,6 +202,12 @@ fn recoverable_mp3(error: &Error) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Mp3Analysis {
+    version: MediaFileVersion,
+    frames: u64,
+}
+
 pub(crate) struct Decoder {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
@@ -116,6 +216,14 @@ pub(crate) struct Decoder {
     pub channels: usize,
     pub duration_ms: Option<u64>,
     pub tags: Arc<Tags>,
+    // Keep this last checked read guard until the first block and timeline
+    // are accepted by the same playback generation.
+    pub analysis: Option<(Mp3Analysis, MediaFileRead)>,
+    timeline_frames: Option<u64>,
+    #[cfg(test)]
+    cache_hit: bool,
+    #[cfg(test)]
+    physical_reads: Arc<AtomicU64>,
     track_id: u32,
     target_frame: u64,
     frame_count: u64,
@@ -126,21 +234,57 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
+    #[cfg(test)]
     pub fn open(
         path: &Path,
         start_ms: u64,
         ticket: u64,
         active: Arc<AtomicU64>,
     ) -> Result<Self, Failure> {
+        let mut decoder = Self::open_with_analysis(path, start_ms, ticket, active, None)?;
+        decoder.analysis = None;
+        Ok(decoder)
+    }
+
+    pub fn open_with_analysis(
+        path: &Path,
+        start_ms: u64,
+        ticket: u64,
+        active: Arc<AtomicU64>,
+        previous: Option<Mp3Analysis>,
+    ) -> Result<Self, Failure> {
+        Self::open_attempt(path, start_ms, ticket, active, previous, true)
+    }
+
+    fn open_attempt(
+        path: &Path,
+        start_ms: u64,
+        ticket: u64,
+        active: Arc<AtomicU64>,
+        previous: Option<Mp3Analysis>,
+        can_retry: bool,
+    ) -> Result<Self, Failure> {
+        check_active(ticket, &active)?;
         let (mut file, size) = input::open(path)?;
-        let mut header = [0u8; 12];
-        file.read_exact(&mut header)?;
         let mut tags = Tags::default();
         let kind = path
             .extension()
             .and_then(|ext| ext.to_str())
             .ok_or(Failure::Format)?
             .to_ascii_lowercase();
+        let is_mp3 = kind == "mp3";
+        let mut initial_read = if is_mp3 {
+            MediaFileRead::open(&file, size)
+        } else {
+            None
+        };
+        // The same deny-write guard remains alive across parsing, the full
+        // scan/cache hit, seeking and first PCM acceptance. No two snapshots
+        // separated by an unguarded write window can authorize this cache.
+        let initial_version = initial_read.as_ref().map(MediaFileRead::version);
+        let cached = previous.filter(|entry| initial_version == Some(entry.version));
+        let mut header = [0u8; 12];
+        file.read_exact(&mut header)?;
         let base = match kind.as_str() {
             "mp3" => tags.read_mp3(&mut file, &header, size)?,
             "wav" => {
@@ -152,6 +296,8 @@ impl Decoder {
         };
         let source = Source::new(file, size, base, ticket, active.clone())?;
         let streaming = source.streaming.clone();
+        #[cfg(test)]
+        let physical_reads = source.physical_reads.clone();
         let mss = MediaSourceStream::new(Box::new(source), Default::default());
         let mut format: Box<dyn FormatReader> = match kind.as_str() {
             "wav" => Box::new(WavReader::try_new(mss, Default::default())?),
@@ -185,17 +331,12 @@ impl Decoder {
             return Err(Failure::Format);
         }
         let total = track.num_frames;
-        if total.is_some_and(|n| n == 0 || n > MAX_SECONDS * u64::from(rate))
+        if (!is_mp3 && total.is_some_and(|n| n == 0 || n > MAX_SECONDS * u64::from(rate)))
             || start_ms > MAX_SECONDS * 1000
         {
             return Err(Failure::TooLarge);
         }
-        let duration_ms = total.map(|n| (n * 1000).div_ceil(u64::from(rate)));
         let target_frame = start_ms * u64::from(rate) / 1000;
-        if kind != "mp3" && total.is_some_and(|n| target_frame >= n) {
-            return Err(Failure::Seek);
-        }
-        let is_mp3 = kind == "mp3";
         let mut mp3 = if is_mp3 {
             let padding = track.padding.unwrap_or(0) as usize;
             if padding > MP3_MAX_PADDING {
@@ -221,45 +362,96 @@ impl Decoder {
         let opts = AudioDecoderOptions::default().gapless(!is_mp3);
         let mut decoder = get_codecs().make_audio_decoder(params, &opts)?;
         streaming.store(true, Ordering::Release);
-        if target_frame != 0
-            && let Some(mp3) = &mut mp3
-        {
-            // Scan packet headers to a small pre-roll near the requested
-            // position. The demuxer's accurate seek rejects positions past
-            // its estimate and may count intervening Info packets differently.
-            // Source limits reads and checks cancellation throughout the scan.
-            loop {
-                if active.load(Ordering::Acquire) != ticket {
-                    return Err(Failure::Cancelled);
-                }
-                let packet = format.next_packet()?.ok_or(Failure::Seek)?;
-                if packet.track_id != track_id || packet.data.len() > 1024 * 1024 {
-                    return Err(Failure::Format);
-                }
-                mp3_frames(&packet, rate, channels)?;
-                if packet.pts.get() >= target_frame as i64 - MP3_PREROLL {
-                    mp3.pending = Some(packet);
-                    break;
-                }
+        // Do not trust a cached timeline outside this stream's valid bounds.
+        let cached = cached
+            .filter(|entry| entry.frames > 0 && entry.frames <= MAX_SECONDS * u64::from(rate));
+        let timeline_frames = if let Some(entry) = cached {
+            Some(entry.frames)
+        } else if let Some(mp3) = &mp3 {
+            // Read only compressed packets to establish the seek range before
+            // playback. Rewind the same bounded file handle, keeping one
+            // packet at a time and using the decoder's geometry and trim rules.
+            let frames =
+                mp3.measure_frames(format.as_mut(), track_id, rate, channels, ticket, &active)?;
+            if frames > MAX_SECONDS * u64::from(rate) {
+                return Err(Failure::TooLarge);
             }
-        } else if target_frame != 0 {
+            if target_frame >= frames {
+                return Err(Failure::Seek);
+            }
+            let mut source = format.into_inner();
+            let rewind = source.rewind();
+            check_active(ticket, &active)?;
+            rewind?;
+            let reopened = MpaReader::try_new(source, Default::default());
+            check_active(ticket, &active)?;
+            format = Box::new(reopened?);
+            Some(frames)
+        } else {
+            if total.is_some_and(|n| target_frame >= n) {
+                return Err(Failure::Seek);
+            }
+            total
+        };
+        let seek_result = if timeline_frames.is_some_and(|frames| target_frame >= frames) {
+            Err(Failure::Seek)
+        } else if target_frame == 0 {
+            Ok(())
+        } else if let Some(mp3) = &mut mp3 {
+            mp3_preroll(
+                format.as_mut(),
+                track_id,
+                rate,
+                channels,
+                mp3.padding,
+                target_frame,
+                || check_active(ticket, &active),
+            )
+            .map(|packet| mp3.pending = Some(packet))
+        } else {
             let seek = SeekTo::Timestamp {
                 track_id,
                 ts: Timestamp::new(target_frame as i64),
             };
             format
                 .seek(SeekMode::Accurate, seek)
-                .map_err(|_| Failure::Seek)?;
-            decoder.reset();
+                .map(|_| decoder.reset())
+                .map_err(|_| Failure::Seek)
+        };
+        check_active(ticket, &active)?;
+        if initial_read.as_ref().is_some_and(|read| !read.stable()) {
+            // Neither a hit nor a guarded scan with changed metadata may
+            // authorize a timeline. Revalidate the path and scan once; a
+            // second unstable guarded attempt fails rather than publishing.
+            if !can_retry {
+                return Err(Failure::Format);
+            }
+            drop(initial_read.take());
+            drop(format);
+            return Self::open_attempt(path, start_ms, ticket, active, None, false);
         }
+        seek_result?;
+        let analysis = timeline_frames.zip(initial_read).map(|(frames, read)| {
+            let entry = Mp3Analysis {
+                version: read.version(),
+                frames,
+            };
+            (entry, read)
+        });
         Ok(Self {
             format,
             decoder,
             data: vec![],
             rate,
             channels,
-            duration_ms,
+            duration_ms: timeline_frames.map(|n| (n * 1000).div_ceil(u64::from(rate))),
             tags: Arc::new(tags),
+            analysis,
+            timeline_frames,
+            #[cfg(test)]
+            cache_hit: cached.is_some(),
+            #[cfg(test)]
+            physical_reads,
             track_id,
             target_frame,
             frame_count: target_frame,
@@ -268,6 +460,14 @@ impl Decoder {
             ticket,
             active,
         })
+    }
+
+    pub fn eof_matches_timeline(&self) -> bool {
+        self.mp3.is_none() || self.timeline_frames == Some(self.frame_count)
+    }
+
+    pub fn position_ms(&self) -> u64 {
+        (self.frame_count * 1000).div_ceil(u64::from(self.rate))
     }
 
     /// The interleaved buffer is reused across calls, never the entire track.
@@ -327,27 +527,20 @@ impl Decoder {
     fn next_mp3(&mut self) -> Result<Option<&[f32]>, Failure> {
         let mp3 = self.mp3.as_mut().expect("MP3 decoder state");
         for _ in 0..128 {
-            if self.active.load(Ordering::Acquire) != self.ticket {
-                return Err(Failure::Cancelled);
-            }
+            check_active(self.ticket, &self.active)?;
             if mp3.ended {
                 return Ok(None);
             }
             let packet = match mp3.pending.take() {
-                Some(packet) => Some(packet),
-                None => self.format.next_packet()?,
+                Some(packet) => Ok(Some(packet)),
+                None => self.format.next_packet(),
             };
+            check_active(self.ticket, &self.active)?;
+            let packet = packet?;
             let Some(packet) = packet else {
-                // The declared end may be reliable for a real LAME file but
-                // not for concatenated MP3 or guessed duration. Trim padding
-                // only when the actual last raw timestamp confirms it.
-                let matching_end = mp3.declared_frames.is_some_and(|n| {
-                    n.checked_add(mp3.padding as u64) == u64::try_from(mp3.end).ok()
-                });
-                if matching_end {
-                    mp3.tail
-                        .truncate(mp3.tail.len().saturating_sub(mp3.padding * self.channels));
-                }
+                let padding_samples = mp3.end_padding(mp3.end) * self.channels;
+                mp3.tail
+                    .truncate(mp3.tail.len().saturating_sub(padding_samples));
                 if !mp3.decoded {
                     return Err(Failure::Format);
                 }
@@ -367,21 +560,13 @@ impl Decoder {
                 std::mem::swap(&mut self.data, &mut mp3.tail);
                 return Ok((!self.data.is_empty()).then_some(self.data.as_slice()));
             };
-            if packet.track_id != self.track_id
-                || packet.data.len() > 1024 * 1024
-                || packet.dur.get() > PACKET_FRAMES as u64
-            {
-                return Err(Failure::Format);
-            }
-            let frames = mp3_frames(&packet, self.rate, self.channels)?;
-            let end = packet
-                .pts
-                .get()
-                .checked_add(frames as i64)
-                .ok_or(Failure::TooLarge)?;
-            if end > (MAX_SECONDS * u64::from(self.rate)) as i64 + mp3.padding as i64 {
-                return Err(Failure::TooLarge);
-            }
+            let (frames, end) = mp3_packet_span(
+                &packet,
+                self.track_id,
+                self.rate,
+                self.channels,
+                mp3.padding,
+            )?;
             mp3.end = end;
             let samples = frames * self.channels;
             match self.decoder.decode(&packet) {

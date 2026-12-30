@@ -178,6 +178,18 @@ pub(super) fn private_file(dir: &Dir, name: &str) -> Result<File, Error> {
     open(dir, OsStr::new(name), true)
 }
 
+/// Whether a file of an unfinished copy may be removed. Creation can fail
+/// after the file exists but before it has its access list. It is then still
+/// empty. Keep anything else that is not an ordinary private file.
+pub(super) fn check_leftover(dir: &Dir, name: &str) -> Result<(), Error> {
+    let meta = dir.symlink_metadata(name)?;
+    ordinary(&meta)?;
+    if meta.is_file() && meta.len() == 0 {
+        return Ok(());
+    }
+    private_file(dir, name).map(drop)
+}
+
 pub(super) fn create(dir: &Dir, name: &str) -> Result<File, Error> {
     check_private_dir(dir)?;
     let mut options = OpenOptions::new();

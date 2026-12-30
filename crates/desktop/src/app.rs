@@ -3622,7 +3622,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("lab"), false);
         crate::model::fixture::load(&mut lab.app.model, 3, 10);
-        crate::chats::shot::begin(&mut lab.app.model, tg::PeerId(1), tg::MessageId(6), true);
+        crate::chats::shot::begin(&mut lab.app.model, tg::PeerId(1), tg::MessageId(6));
         assert!(lab.app.model.shot.is_some());
         lab.app.lock(&lab.ctx);
         assert!(lab.app.model.shot.is_none());
