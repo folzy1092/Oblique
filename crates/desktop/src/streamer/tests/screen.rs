@@ -16,7 +16,8 @@ struct Screen {
     time: f64,
     /// Readable texts of the last frame, painted and for screen readers.
     text: Vec<String>,
-    buttons: Vec<(String, Rect)>,
+    /// Buttons and labels which are not disabled.
+    spots: Vec<(String, Rect)>,
     saved: bool,
 }
 
@@ -96,7 +97,7 @@ impl Screen {
             size: vec2(1180., 760.),
             time: 10.,
             text: vec![],
-            buttons: vec![],
+            spots: vec![],
             saved: false,
         }
     }
@@ -129,16 +130,18 @@ impl Screen {
             }
         }
         let tree = out.platform_output.accesskit_update.as_ref().unwrap();
-        self.buttons.clear();
+        self.spots.clear();
         for (_, node) in &tree.nodes {
             for text in [node.label(), node.value(), node.description()] {
                 self.text.extend(text.map(str::to_owned));
             }
-            if node.role() == Role::Button
+            if matches!(node.role(), Role::Button | Role::Label)
+                && !node.is_disabled()
                 && let Some(b) = node.bounds()
             {
-                self.buttons.push((
-                    node.label().unwrap_or_default().to_owned(),
+                self.spots.push((
+                    // egui names a label by its value.
+                    node.label().or(node.value()).unwrap_or_default().to_owned(),
                     Rect::from_min_max(
                         Pos2::new(b.x0 as f32, b.y0 as f32),
                         Pos2::new(b.x1 as f32, b.y1 as f32),
@@ -156,13 +159,17 @@ impl Screen {
     }
 
     fn click(&mut self, label: &str) {
-        let button = self.buttons.iter().find(|(text, _)| text == label);
-        let (_, rect) = button.unwrap_or_else(|| panic!("no button {label}"));
+        self.press(label, PointerButton::Primary);
+    }
+
+    fn press(&mut self, label: &str, button: PointerButton) {
+        let found = self.spots.iter().find(|(text, _)| text == label);
+        let (_, rect) = found.unwrap_or_else(|| panic!("no button {label}"));
         let pos = rect.center();
         let press = |pressed| Event::PointerButton {
             pos,
             pressed,
-            button: PointerButton::Primary,
+            button,
             modifiers: Default::default(),
         };
         self.draw(vec![Event::PointerMoved(pos), press(true)]);
@@ -257,10 +264,51 @@ fn no_place_shows_a_hidden_chat() {
 }
 
 #[test]
+fn each_part_is_hidden_by_its_own_choice() {
+    const LETTER: &str = "И";
+    let kinds = PRIVATE | BOTS | GROUPS | CHANNELS;
+    for (part, hidden, visible) in [
+        (AVATARS, &[LETTER][..], "Имя-секрет-1"),
+        (NAMES, &["Имя-секрет", LETTER], "Превью-секрет-1"),
+        (
+            TEXTS,
+            &["Превью-секрет", "Черновик-секрет", "Текст-секрет"],
+            "Имя-секрет-1",
+        ),
+    ] {
+        let mut x = Screen::new(MODE | EVERYWHERE);
+        x.s.theme.streamer.set(kinds, false);
+        x.s.theme.streamer.set(kinds & part, true);
+        x.settle();
+        let has = |part: &str| {
+            let same = |t: &String| t == part || part != LETTER && t.contains(part);
+            x.text.iter().any(same)
+        };
+        assert!(has(visible), "{visible}");
+        for text in hidden {
+            assert!(!has(text), "{text}: {:?}", x.text);
+        }
+    }
+}
+
+#[test]
+fn a_wholly_hidden_row_has_no_unread_count() {
+    for (bits, shown) in [(0, true), (MODE | FULL, false)] {
+        let mut x = Screen::new(bits);
+        x.s.profile = false;
+        for d in &mut x.m.dialogs {
+            d.unread = 731;
+        }
+        x.settle();
+        assert_eq!(x.text.iter().any(|t| t == "731"), shown);
+    }
+}
+
+#[test]
 fn hints_under_the_pointer_show_nothing_hidden() {
     let mut x = Screen::new(MODE | FULL);
     x.settle();
-    for (label, rect) in x.buttons.clone() {
+    for (label, rect) in x.spots.clone() {
         x.draw(vec![Event::PointerMoved(rect.center())]);
         x.settle();
         assert!(x.secrets().is_empty(), "{label}: {:?}", x.secrets());
@@ -282,11 +330,26 @@ fn an_anonymous_administrator_does_not_give_the_group_away() {
 }
 
 #[test]
+fn the_menu_of_a_hidden_message_makes_no_snapshot() {
+    for (bits, label, allowed) in [
+        (0, "Текст-секрет 1", true),
+        (MODE | FULL, "Скрытое сообщение", false),
+    ] {
+        let mut x = Screen::new(bits);
+        x.settle();
+        x.press(label, PointerButton::Secondary);
+        let offers = ["Ответить", "Снимок сообщения…"]
+            .map(|label| x.spots.iter().any(|(text, _)| text == label));
+        assert_eq!(offers, [true, allowed]);
+    }
+}
+
+#[test]
 fn the_forward_confirmation_hides_both_chats() {
     let mut x = Screen::new(MODE | FULL);
     chats::forward::begin(&mut x.m, PEER, MessageId(1));
     x.settle();
-    let target = x.buttons.iter().find(|(text, _)| text.starts_with("2 · "));
+    let target = x.spots.iter().find(|(text, _)| text.starts_with("2 · "));
     let target = target.expect("a chat to forward to").0.clone();
     x.click(&target);
     assert!(x.text.iter().any(|t| t.contains("ID 2")), "{:?}", x.text);
@@ -301,7 +364,7 @@ fn the_rail_button_ends_the_mode_once_and_never_covers_another() {
     x.click(END);
     assert!(x.saved && !x.s.theme.streamer.on());
     assert!(x.s.theme.streamer.switch(EVERYWHERE));
-    assert!(!x.buttons.iter().any(|(text, _)| text == END));
+    assert!(!x.spots.iter().any(|(text, _)| text == END));
 
     x.s.theme.streamer.set(MODE, true);
     x.m.primary = None;
@@ -309,10 +372,10 @@ fn the_rail_button_ends_the_mode_once_and_never_covers_another() {
     for height in (250..=600).step_by(10) {
         x.size = vec2(420., height as f32);
         x.settle();
-        let end = x.buttons.iter().find(|(text, _)| text == END);
+        let end = x.spots.iter().find(|(text, _)| text == END);
         shown[usize::from(end.is_some())] = true;
         let Some((_, end)) = end else { continue };
-        for (text, rect) in x.buttons.iter().filter(|(text, _)| text != END) {
+        for (text, rect) in x.spots.iter().filter(|(text, _)| text != END) {
             let common = rect.intersect(*end);
             assert!(!common.is_positive(), "{height}: {text}");
         }
@@ -328,13 +391,18 @@ fn a_hidden_picture_opens_neither_by_a_click_nor_after_the_mode_is_turned_on() {
     x.settle();
     x.click("Скрытое сообщение");
     assert!(x.m.save_document.is_none() && x.m.commands.is_empty());
+    // The details beside the chat do not lead to the file either.
+    x.settle();
+    let listed = |x: &Screen| x.text.iter().any(|t| t == "В загруженной истории");
+    assert!(!listed(&x));
 
     x.s.theme.streamer.set(MODE, false);
     x.settle();
+    assert!(listed(&x));
     let row = &x.m.timelines[&PEER].rows;
     let caption = row.iter().rfind(|r| r.document.is_some()).unwrap();
     let caption = caption.text.clone();
-    let label = x.buttons.iter().find(|(text, _)| text.contains(&caption));
+    let label = x.spots.iter().find(|(text, _)| text.contains(&caption));
     let label = label.expect("the picture is visible").0.clone();
     x.click(&label);
     let asked = x.m.commands.pop().expect("a visible picture must open");

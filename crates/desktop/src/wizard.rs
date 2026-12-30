@@ -1604,12 +1604,13 @@ mod tests {
         let source = root.join("streamer.mawpreset");
         std::fs::write(
             &source,
-            br#"{"format":"mawgram-preset-v1","settings":{"streamer_mode":false}}"#,
+            br#"{"format":"mawgram-preset-v1","settings":{"streamer_mode":false,"streamer_capture":0}}"#,
         )
         .unwrap();
         for on in [false, true] {
             let mut active = Settings::default();
-            active.theme.streamer = (u32::from(active.theme.streamer) | u32::from(on)).into();
+            let bits = if on { 1 | 1 << 15 } else { 0 };
+            active.theme.streamer = (u32::from(active.theme.streamer) | bits).into();
             assert_eq!(active.theme.streamer.on(), on);
             let mut wizard = Wizard {
                 plan: Some(mig::preview_preset(&source).unwrap()),
@@ -1625,15 +1626,22 @@ mod tests {
                     Some((Settings::default().theme, false)),
                     None,
                 );
+                // The list itself is folded until the user opens it.
+                changes(ui, &active, &Settings::default());
             });
-            for text in ["После переноса режим", "После отката режим"]
-            {
-                let shown = frame.shapes.iter().any(
+            let texts = [
+                "После переноса режим",
+                "После отката режим",
+                "Режим стримера  вкл. → выкл.",
+                "Окно на записи экрана  чёрный прямоугольник → показывать",
+            ];
+            let shown = texts.map(|text| {
+                frame.shapes.iter().any(
                     |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(text)),
-                );
-                assert_eq!(shown, on, "{text}");
-            }
+                )
+            });
             frame.drop_without_applying_deltas();
+            assert_eq!(shown, [on; 4]);
         }
     }
 

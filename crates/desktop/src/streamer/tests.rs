@@ -362,9 +362,11 @@ fn a_preset_changes_only_its_own_choices_and_undo_never_reveals_later_ones() {
     let plan = plan(r#""maw_glass_radius":12"#);
     let mut active = Settings::default();
     active.theme.streamer.set(MODE | EVERYWHERE, true);
+    active.theme.streamer.set_capture_mode(2);
+    let before = active.theme.streamer;
     let sparse = plan.sparse_overrides();
     assert!(active.apply_change(None, Some(plan.profile()), false, sparse, true));
-    assert_eq!(active.theme.streamer, with(MODE | EVERYWHERE));
+    assert_eq!(active.theme.streamer, before);
 }
 
 #[test]
@@ -424,4 +426,13 @@ fn undo_after_a_replayed_journal_keeps_later_choices() {
     assert!(s.apply_change(Some(&first), None, true, None, true));
     assert_eq!(s.theme.streamer, shown);
     assert!(!shown.on() && !shown.switch(PRIVATE & TEXTS));
+
+    // The first undo may also come before the first save. The next one still
+    // has to end what the remaining import turned on.
+    let mut s = Settings::default();
+    assert!(s.apply_change(None, Some(&second), false, None, false));
+    assert!(s.apply_change(Some(&second), Some(&first), true, None, false));
+    assert!(s.theme.streamer.on() && s.theme.streamer.switch(EVERYWHERE));
+    assert!(s.apply_change(Some(&first), None, true, None, true));
+    assert!(s.theme.streamer.is_default());
 }
