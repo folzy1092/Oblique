@@ -92,7 +92,9 @@ def progress(features, project):
     record("CFG.maw_rail_items CFG.maw_rail_bottom_items CFG.maw_rail_nav_pos CFG.maw_rail_show_theme",
            "crates/desktop/src/navigation.rs", "ordered compatible shortcuts, app defaults and native undo")
     record("RPC.api.contacts.getContacts", "crates/telegram/src/contacts.rs",
-           "read-only list in memory, search and loaded chats only, scripted replies, no live acceptance")
+           "read-only list in memory, search and opening a chat, scripted replies, no live acceptance")
+    record("RPC.api.messages.getPeerDialogs", "crates/telegram/src/peer_dialog.rs",
+           "one private chat opened from contacts, no folders or batches, scripted replies, no live acceptance")
     record("RPC.api.messages.forwardMessages", "crates/telegram/src/forward.rs",
            "one attributed plain text forward after rechecking both direct chats, scripted replies only")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",

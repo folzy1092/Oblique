@@ -20,6 +20,7 @@ pub use contacts::Contact;
 pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 mod outbox;
+mod peer_dialog;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 mod session;
@@ -209,6 +210,11 @@ pub enum Command {
     Contacts {
         request: u64,
     },
+    /// Find one private chat which no loaded page contains.
+    PeerDialog {
+        request: u64,
+        peer: PeerId,
+    },
     History {
         peer: PeerId,
         request: u64,
@@ -337,6 +343,15 @@ pub enum Event {
         contacts: Vec<Contact>,
     },
     ContactsFailed {
+        request: u64,
+        error: Failure,
+    },
+    /// One row outside the pages. It never moves their continuation points.
+    PeerDialog {
+        request: u64,
+        dialog: Dialog,
+    },
+    PeerDialogFailed {
         request: u64,
         error: Failure,
     },
@@ -832,6 +847,7 @@ pub enum FailureScope {
     Shot(u64),
     Dialogs(bool),
     Contacts(u64),
+    PeerDialog(u64),
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
@@ -869,6 +885,7 @@ impl FailureScope {
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
             Self::Contacts(request) => Event::ContactsFailed { request, error },
+            Self::PeerDialog(request) => Event::PeerDialogFailed { request, error },
             Self::Send(peer, request) => Event::SendFailed {
                 peer,
                 request,
@@ -889,6 +906,7 @@ impl Command {
         match *self {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
             Self::Contacts { request } => FailureScope::Contacts(request),
+            Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {
                 peer, id, request, ..
@@ -918,6 +936,7 @@ impl Command {
                 (5..=15).contains(&number.len()) && number.as_bytes().iter().all(u8::is_ascii_digit)
             }
             Self::SubmitCode(code) => (1..=128).contains(&code.len()) && !code.trim().is_empty(),
+            Self::PeerDialog { request, peer } => *request > 0 && peer.0 > 0,
             Self::SubmitPassword(pass) => (1..=1024).contains(&pass.len()),
             Self::Search { query, before, .. } => {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()

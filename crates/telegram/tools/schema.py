@@ -28,6 +28,7 @@ ROUTES = {
     """,
     "documents.rs": "users.getFullUser upload.getFile",
     "forward.rs": "messages.forwardMessages",
+    "peer_dialog.rs": "messages.getPeerDialogs",
     "actions.rs": """
         messages.getMessages channels.getMessages messages.editMessage messages.deleteMessages
         messages.toggleDialogPin folders.editPeerFolders

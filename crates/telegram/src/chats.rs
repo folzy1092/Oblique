@@ -311,6 +311,54 @@ pub(crate) async fn dialogs(
         }
         _ => return Err(Failure::Protocol),
     };
+    let page = t::messages::Dialogs {
+        dialogs,
+        messages,
+        chats,
+        users,
+    };
+    let (result, anchors) = project_dialogs(wire, archived, last, page, boxes)?;
+    let mut next = if !last && cursor == Cursor::Start {
+        Cursor::Unpinned
+    } else {
+        Cursor::End
+    };
+    // Keep the peer, message ID and date together even if some top messages
+    // were omitted. The last resolvable row may have no displayable preview.
+    for (peer, id, date) in anchors.into_iter().rev() {
+        let peer = match resolve(wire, peer).await {
+            Ok(peer) => peer,
+            Err(Failure::UnknownPeer) => continue,
+            Err(err) => return Err(err),
+        };
+        next = Cursor::After { peer, id, date };
+        if next == cursor {
+            next = Cursor::End;
+        }
+        break;
+    }
+    Ok((result, next))
+}
+
+/// The peer, last message and date a following page can continue from.
+type Anchor = (PeerId, i32, i32);
+
+/// The rows of one reply in this folder. A page that is not the last also gets
+/// the continuation points of its unpinned rows.
+pub(crate) fn project_dialogs(
+    wire: &Wire,
+    archived: bool,
+    last: bool,
+    page: t::messages::Dialogs,
+    boxes: &mut MessageBoxes,
+) -> Result<(Vec<Dialog>, Vec<Anchor>), Failure> {
+    let folder = i32::from(archived);
+    let t::messages::Dialogs {
+        dialogs,
+        messages,
+        chats,
+        users,
+    } = page;
     if dialogs.len() > 1000 || messages.len() > 1000 {
         return Err(Failure::Protocol);
     }
@@ -396,26 +444,7 @@ pub(crate) async fn dialogs(
     // or an unrelated dialog in a folder-scoped response.
     wire.session
         .cache_dialogs(peers, result.iter().map(|d| d.peer))?;
-    let mut next = if !last && cursor == Cursor::Start {
-        Cursor::Unpinned
-    } else {
-        Cursor::End
-    };
-    // Keep the peer, message ID and date together even if some top messages
-    // were omitted. The last resolvable row may have no displayable preview.
-    for (peer, id, date) in anchors.into_iter().rev() {
-        let peer = match resolve(wire, peer).await {
-            Ok(peer) => peer,
-            Err(Failure::UnknownPeer) => continue,
-            Err(err) => return Err(err),
-        };
-        next = Cursor::After { peer, id, date };
-        if next == cursor {
-            next = Cursor::End;
-        }
-        break;
-    }
-    Ok((result, next))
+    Ok((result, anchors))
 }
 
 pub(crate) enum PageRequest {

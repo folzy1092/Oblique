@@ -77,6 +77,7 @@ struct Connected<'a> {
     outbox: Outbox,
     boxes: MessageBoxes,
     cursors: [Cursor; 2],
+    contacts: crate::contacts::References,
     groups: crate::groups::Loaded,
     mutes: crate::mute::Loaded,
     unread_marks: crate::unread_mark::Loaded,
@@ -419,6 +420,7 @@ impl<'a> Connected<'a> {
             outbox,
             boxes: MessageBoxes::new(),
             cursors: Default::default(),
+            contacts: Default::default(),
             groups: Default::default(),
             mutes: Default::default(),
             unread_marks: Default::default(),
@@ -581,6 +583,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Edit(..)
                     | crate::FailureScope::History(..)
                     | crate::FailureScope::Contacts(..)
+                    | crate::FailureScope::PeerDialog(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }
@@ -770,10 +773,23 @@ impl<'a> Connected<'a> {
                     messages,
                 }
             }
-            Command::Contacts { request } => Event::Contacts {
-                request,
-                contacts: crate::contacts::load(&self.wire).await?,
-            },
+            Command::Contacts { request } => {
+                let (contacts, references) = crate::contacts::load(&self.wire).await?;
+                self.contacts = references;
+                Event::Contacts { request, contacts }
+            }
+            Command::PeerDialog { request, peer } => {
+                let mut dialog = crate::peer_dialog::load(&self.wire, &self.contacts, peer).await?;
+                let received = SystemTime::now();
+                // The row brings its person into the session, as a page does.
+                self.dirty = true;
+                self.flush().await?;
+                let row = std::slice::from_mut(&mut dialog);
+                self.mutes.watch(row, received);
+                self.unread_marks
+                    .watch(row, crate::mute::Stamp::uncertain(received));
+                Event::PeerDialog { request, dialog }
+            }
             Command::Forward {
                 request,
                 ref source,

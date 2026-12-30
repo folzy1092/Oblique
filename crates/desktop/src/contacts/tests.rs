@@ -91,7 +91,7 @@ fn has(texts: &[(String, Pos2)], text: &str) -> bool {
 }
 
 #[test]
-fn a_loaded_contact_opens_and_an_unknown_chat_only_explains_itself() {
+fn every_contact_opens_and_an_unloaded_chat_is_requested_first() {
     let mut page = Page::new();
     let (texts, _) = page.frame(vec![]);
     assert!(has(&texts, "Загрузка…"));
@@ -105,13 +105,29 @@ fn a_loaded_contact_opens_and_an_unknown_chat_only_explains_itself() {
         lines.windows(2).all(|y| y[1] - y[0] > ROW - 15.),
         "{lines:?}"
     );
-    assert!(has(&texts, "Чат ещё не загружен"));
-    assert!(page.click(at(&texts, "Анна Синтетическая")).is_none());
-    assert!(page.click(at(&texts, UNNAMED)).is_none());
-    let Some(Choice::Open(peer)) = page.click(at(&texts, "Елена")) else {
-        panic!("a loaded contact must open");
+    assert!(!has(&texts, "Чат ещё не загружен"));
+    for (name, id) in [("Елена", 2), (UNNAMED, 900_002), (names[0], 900_001)] {
+        let Some(Choice::Open(peer)) = page.click(at(&texts, name)) else {
+            panic!("{name} must open");
+        };
+        assert_eq!(peer, PeerId(id));
+    }
+    let peer = PeerId(900_001);
+    // As App does with the choice.
+    assert!(!page.m.open_contact(peer));
+    let (texts, choice) = page.frame(vec![]);
+    assert!(has(&texts, "Загрузка чата…") && choice.is_none());
+    let Some(Command::PeerDialog { request, .. }) = page.m.commands.pop() else {
+        panic!("the chat must be requested");
     };
-    assert_eq!(peer, PeerId(2));
+    let dialog = fixture::contact_dialog(peer);
+    page.m
+        .ingest(page.m.scope, Telegram::PeerDialog { request, dialog });
+    let (texts, choice) = page.frame(vec![]);
+    assert!(matches!(choice, Some(Choice::Open(found)) if found == peer));
+    assert!(!has(&texts, "Загрузка чата…"));
+    // One answer opens the chat once.
+    assert!(page.frame(vec![]).1.is_none());
     assert!(matches!(
         page.click(at(&texts, "Назад")),
         Some(Choice::Back)
@@ -142,4 +158,29 @@ fn a_refusal_is_explained_and_retried_only_on_request() {
     assert!(page.m.commands.is_empty());
     page.click(at(&texts, "Повторить"));
     assert_eq!(page.m.commands.len(), 1);
+}
+
+#[test]
+fn a_refused_chat_is_explained_and_only_a_click_asks_again() {
+    let mut page = Page::new();
+    page.frame(vec![]);
+    page.answer();
+    let peer = PeerId(900_001);
+    page.m.open_contact(peer);
+    let Some(Command::PeerDialog { request, .. }) = page.m.commands.pop() else {
+        panic!()
+    };
+    let error = Failure::FloodWait(30);
+    let event = Telegram::PeerDialogFailed { request, error };
+    page.m.ingest(page.m.scope, event);
+    page.frame(vec![]);
+    let (texts, choice) = page.frame(vec![]);
+    assert!(choice.is_none() && page.m.commands.is_empty());
+    let reason = crate::errors::network(Failure::FloodWait(30));
+    let shown = |text: &str| texts.iter().any(|(found, _)| found.contains(text));
+    assert!(shown("Не удалось открыть чат.") && shown(&reason));
+    // The list stays usable and the buttons stay on the screen.
+    assert!(has(&texts, "Елена") && at(&texts, "Назад").y < 700.);
+    let choice = page.click(at(&texts, "Повторить"));
+    assert!(matches!(choice, Some(Choice::Open(again)) if again == peer));
 }

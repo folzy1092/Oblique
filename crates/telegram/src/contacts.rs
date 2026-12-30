@@ -1,8 +1,9 @@
 //! One explicit, read-only `contacts.getContacts` request (OB-CONTACT-02).
 //!
-//! The reply is the authoritative membership list. Nothing here is cached,
-//! persisted or logged, and a row authorizes neither opening nor sending.
+//! The reply is the authoritative membership list. Nothing here is persisted
+//! or logged, and a row authorizes neither opening nor sending.
 use grammers_client::tl::{enums as e, functions as f};
+use grammers_session::types::{PeerInfo, PeerRef};
 use std::collections::HashMap;
 
 use crate::contact_projection::{MAX_CONTACTS, clean_name};
@@ -15,6 +16,18 @@ use crate::{Failure, PeerId};
 pub struct Contact {
     pub peer: PeerId,
     pub name: String,
+}
+
+/// How to address the listed people. Most have never appeared in a loaded chat,
+/// so the saved session does not know them. Lives as long as the connection and
+/// never reaches the session file. Intentionally no Debug.
+#[derive(Default)]
+pub(crate) struct References(HashMap<i64, PeerRef>);
+
+impl References {
+    pub(crate) fn get(&self, peer: PeerId) -> Option<PeerRef> {
+        self.0.get(&peer.0).copied()
+    }
 }
 
 /// `None` hides an account Telegram reports as deleted. MawGram still lists it
@@ -41,7 +54,7 @@ fn label(user: e::User) -> (i64, Option<String>) {
     }
 }
 
-pub(crate) async fn load(wire: &Wire) -> Result<Vec<Contact>, Failure> {
+pub(crate) async fn load(wire: &Wire) -> Result<(Vec<Contact>, References), Failure> {
     let reply = match wire.invoke(&f::contacts::GetContacts { hash: 0 }).await? {
         e::contacts::Contacts::Contacts(reply) => reply,
         // No hash was offered, so there is no earlier list to keep. This must
@@ -52,8 +65,18 @@ pub(crate) async fn load(wire: &Wire) -> Result<Vec<Contact>, Failure> {
         return Err(Failure::Unsupported);
     }
     let owner = wire.session.owner()?;
+    let mut known: HashMap<i64, PeerRef> = reply
+        .users
+        .iter()
+        .filter_map(|user| {
+            let info = PeerInfo::from(user);
+            let (id, auth) = (info.id(), info.auth()?);
+            Some((user.id(), PeerRef { id, auth }))
+        })
+        .collect();
     let mut names: HashMap<i64, Option<String>> = reply.users.into_iter().map(label).collect();
-    Ok(reply
+    let mut references = References::default();
+    let contacts = reply
         .contacts
         .into_iter()
         .filter_map(|contact| {
@@ -65,10 +88,14 @@ pub(crate) async fn load(wire: &Wire) -> Result<Vec<Contact>, Failure> {
             let name = names
                 .insert(contact.user_id, None)
                 .unwrap_or_else(|| Some(String::new()))?;
+            if let Some(reference) = known.remove(&contact.user_id) {
+                references.0.insert(contact.user_id, reference);
+            }
             Some(Contact {
                 peer: PeerId(contact.user_id),
                 name,
             })
         })
-        .collect())
+        .collect();
+    Ok((contacts, references))
 }

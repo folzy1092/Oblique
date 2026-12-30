@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The current account's contact list, held in memory only. It lives as long
 //! as the model, so a late reply can never match a newer request.
-use super::{Model, dialog_search};
+use super::{MAX_DIALOGS, Model, dialog_search};
 use oblique_telegram::contact_projection::{
     ContactInput, ContactProjection, ContactRow, MAX_PAGE_ROWS, PageKey, PageResult, Status,
 };
-use oblique_telegram::{Auth, Command, Contact, Failure, PeerId, Scope};
+use oblique_telegram::{Auth, Command, Contact, Dialog, Failure, PeerId, Scope};
+use std::collections::HashSet;
 use zeroize::Zeroizing;
 
 #[cfg(test)]
@@ -20,6 +21,19 @@ pub struct Contacts {
     applied: Zeroizing<String>,
     /// Indices into the sorted list which match the applied query.
     shown: Vec<usize>,
+    lookup: Option<Lookup>,
+    ready: Option<PeerId>,
+    refused: Option<(PeerId, Failure)>,
+    /// Loaded chats which no page has listed yet. They wait behind the pages.
+    apart: HashSet<PeerId>,
+}
+
+/// The only outstanding request for a chat outside the loaded pages.
+struct Lookup {
+    request: u64,
+    sent: PeerId,
+    /// The latest choice. None after the user has left or opened another chat.
+    wanted: Option<PeerId>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,6 +57,10 @@ impl Contacts {
             query: Default::default(),
             applied: Default::default(),
             shown: Vec::new(),
+            lookup: None,
+            ready: None,
+            refused: None,
+            apart: HashSet::new(),
         }
     }
 
@@ -145,6 +163,45 @@ impl Contacts {
         self.query = Default::default();
         self.applied = Default::default();
         self.shown = Vec::new();
+        self.lookup = None;
+        self.ready = None;
+        self.refused = None;
+        self.apart = HashSet::new();
+    }
+
+    /// The person whose chat is being requested for the user.
+    pub fn opening(&self) -> Option<PeerId> {
+        self.lookup.as_ref()?.wanted
+    }
+
+    /// A chat which has arrived for a choice that still stands.
+    pub fn take_ready(&mut self) -> Option<PeerId> {
+        self.ready.take()
+    }
+
+    pub fn refused(&self) -> Option<(PeerId, Failure)> {
+        self.refused
+    }
+
+    /// The user has chosen something else or left the page. A request already
+    /// sent cannot be recalled, so its answer only loses its purpose.
+    pub fn leave(&mut self) {
+        if let Some(lookup) = &mut self.lookup {
+            lookup.wanted = None;
+        }
+        self.ready = None;
+        self.refused = None;
+    }
+
+    /// The page decides where a chat belongs. Its content is already live.
+    pub(super) fn place(&mut self, found: &mut Vec<Dialog>, listed: Dialog) -> Dialog {
+        match found.iter().position(|row| row.peer == listed.peer) {
+            Some(index) => {
+                self.apart.remove(&listed.peer);
+                found.remove(index)
+            }
+            None => listed,
+        }
     }
 }
 
@@ -165,15 +222,108 @@ impl Model {
     }
 
     /// A contact is only a name. The loaded chat decides what may be opened.
+    /// Without one, this explicit choice asks for it and opens nothing yet.
     pub fn open_contact(&mut self, peer: PeerId) -> bool {
+        self.contacts.ready = None;
+        self.contacts.refused = None;
         let Some(archived) = self.dialog(peer).map(|dialog| dialog.archived) else {
+            match &mut self.contacts.lookup {
+                Some(lookup) => lookup.wanted = Some(peer),
+                None => self.look_up(peer),
+            }
             return false;
         };
+        self.contacts.leave();
         self.split_pick = false;
         if self.archived != archived {
             self.select_folder(archived);
         }
         self.open(peer);
         true
+    }
+
+    fn look_up(&mut self, peer: PeerId) {
+        if self.auth != Auth::Authorized {
+            return;
+        }
+        self.next_request += 1;
+        let request = self.next_request;
+        self.contacts.lookup = Some(Lookup {
+            request,
+            sent: peer,
+            wanted: Some(peer),
+        });
+        self.commands.push(Command::PeerDialog { request, peer });
+    }
+
+    pub(super) fn found_dialog(&mut self, request: u64, dialog: Dialog) {
+        if let Some(peer) = self.settle_lookup(request) {
+            if dialog.peer == peer && self.insert_found(dialog) {
+                self.contacts.ready = Some(peer);
+            } else {
+                self.contacts.refused = Some((peer, Failure::Unsupported));
+            }
+        }
+    }
+
+    pub(super) fn lookup_failed(&mut self, request: u64, error: Failure) {
+        if let Some(peer) = self.settle_lookup(request) {
+            // A page may have listed the chat in the meantime.
+            if self.dialog(peer).is_some() {
+                self.contacts.ready = Some(peer);
+            } else {
+                self.contacts.refused = Some((peer, error));
+            }
+        }
+    }
+
+    /// The person this answer is still wanted for. A newer choice made while
+    /// waiting gets its own request now, so two are never outstanding.
+    fn settle_lookup(&mut self, request: u64) -> Option<PeerId> {
+        let lookup = self.contacts.lookup.take_if(|l| l.request == request)?;
+        let wanted = lookup.wanted?;
+        if wanted == lookup.sent {
+            return Some(wanted);
+        }
+        if self.dialog(wanted).is_some() {
+            self.contacts.ready = Some(wanted);
+        } else {
+            self.look_up(wanted);
+        }
+        None
+    }
+
+    /// Neither the page state nor the server's offsets change here.
+    fn insert_found(&mut self, dialog: Dialog) -> bool {
+        // A row from a page may already have received live updates.
+        if self.indices.contains_key(&dialog.peer) {
+            return true;
+        }
+        if self.dialogs.len() >= MAX_DIALOGS {
+            return false;
+        }
+        self.contacts.apart.insert(dialog.peer);
+        self.dialogs.push(dialog);
+        self.reorder();
+        true
+    }
+
+    /// Take the waiting rows of this folder out before its next page. The
+    /// caller puts every one of them back and restores the indices.
+    pub(super) fn lift_found(&mut self, archived: bool) -> Vec<Dialog> {
+        let apart = &self.contacts.apart;
+        if apart.is_empty() {
+            return Vec::new();
+        }
+        let found: Vec<_> = self
+            .dialogs
+            .extract_if(.., |row| {
+                row.archived == archived && apart.contains(&row.peer)
+            })
+            .collect();
+        for row in &found {
+            self.indices.remove(&row.peer);
+        }
+        found
     }
 }

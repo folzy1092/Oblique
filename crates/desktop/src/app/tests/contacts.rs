@@ -1,5 +1,5 @@
 use super::*;
-use tg::{Event as Telegram, PeerId};
+use tg::{Event as Telegram, MessageId, PeerId};
 
 fn lab(temp: &tempfile::TempDir, viewport: Vec2) -> Lab {
     let mut lab = Lab::new(crate::lab_dir(temp).unwrap().join("contacts"), true);
@@ -142,4 +142,67 @@ fn settings_saved_before_the_page_still_export_after_a_mawgram_import() {
     let mut reopened = Settings::default();
     reopened.restore_import(Some(&file));
     assert!(reopened.theme.navigation.lists_contacts());
+}
+
+// The path through the offline stand, without a worker or a network.
+const FAR: PeerId = PeerId(900_001);
+const NAMELESS: PeerId = PeerId(900_002);
+
+#[test]
+fn a_contact_outside_the_list_opens_from_the_stand() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = lab(&temp, vec2(1340., 950.));
+    lab.app.go(Page::Contacts);
+    lab.draw(vec![]);
+    lab.click("Анна Синтетическая");
+    lab.draw(vec![]);
+    assert!(lab.app.page == Page::Chats);
+    let m = &lab.app.model;
+    assert_eq!(m.primary, Some(FAR));
+    assert_eq!(m.timelines[&FAR].rows.len(), 35);
+    assert_eq!(m.dialogs[m.filtered[m.filtered.len() - 1]].peer, FAR);
+}
+
+#[test]
+fn the_first_message_to_a_contact_is_written_in_an_empty_chat() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = lab(&temp, vec2(1340., 950.));
+    lab.app.go(Page::Contacts);
+    lab.draw(vec![]);
+    lab.click("Контакт без имени");
+    lab.draw(vec![]);
+    assert!(lab.app.page == Page::Chats);
+    let texts = visible(&lab.draw(vec![]));
+    let empty = "Нет доступных текстовых сообщений";
+    assert!(texts.iter().any(|t| t == empty));
+    let m = &mut lab.app.model;
+    assert_eq!(m.primary, Some(NAMELESS));
+    assert!(m.timelines[&NAMELESS].rows.is_empty());
+    m.drafts.insert(NAMELESS.0, "Привет".into());
+    m.request_send(NAMELESS);
+    lab.draw(vec![]);
+    let m = &lab.app.model;
+    let rows = &m.timelines[&NAMELESS].rows;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].outgoing && rows[0].text == "Привет");
+    assert_ne!(m.dialog(NAMELESS).unwrap().top_message, MessageId(0));
+}
+
+#[test]
+fn leaving_the_page_cancels_the_choice() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = lab(&temp, vec2(1340., 950.));
+    lab.app.go(Page::Contacts);
+    lab.draw(vec![]);
+    // The answer arrives in the same frame in which the page is left.
+    assert!(!lab.app.model.open_contact(FAR));
+    for command in std::mem::take(&mut lab.app.model.commands) {
+        lab.app.submit(command);
+    }
+    lab.app.go(Page::Settings);
+    lab.app.go(Page::Contacts);
+    lab.draw(vec![]);
+    lab.draw(vec![]);
+    assert!(lab.app.page == Page::Contacts);
+    assert_ne!(lab.app.model.primary, Some(FAR));
 }

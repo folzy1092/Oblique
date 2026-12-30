@@ -12,7 +12,7 @@ mod tests;
 
 const ROW: f32 = 52.;
 const UNNAMED: &str = "Контакт без имени";
-const NOT_LOADED: &str = "Чат ещё не загружен";
+const LOADING: &str = "Загрузка чата…";
 
 pub enum Choice {
     Open(PeerId),
@@ -21,7 +21,8 @@ pub enum Choice {
 
 pub fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
     m.open_contacts();
-    let mut choice = None;
+    // The requested chat has arrived and nothing else was chosen since.
+    let mut choice = m.contacts.take_ready().map(Choice::Open);
     ui.heading("Контакты");
     match m.contacts.state() {
         State::Idle => {
@@ -42,7 +43,7 @@ pub fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
         State::Ready if m.contacts.total() == 0 => {
             ui.label("В этом аккаунте нет контактов.");
         }
-        State::Ready => choice = list(ui, m, p),
+        State::Ready => choice = list(ui, m, p).or(choice),
     }
     ui.add_space(6.);
     ui.horizontal(|ui| {
@@ -67,14 +68,23 @@ fn list(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
     );
     ui.ctx()
         .accesskit_node_builder(search.id, |node| node.set_label(SEARCH));
+    let mut choice = None;
+    let top = ui.cursor().top();
+    if let Some((peer, error)) = m.contacts.refused() {
+        let error = crate::errors::network(error);
+        ui.colored_label(p.danger, format!("Не удалось открыть чат. {error}"));
+        if p.action(ui, "Повторить", true).clicked() {
+            choice = Some(Choice::Open(peer));
+        }
+    }
+    let notice = ui.cursor().top() - top;
     let count = m.contacts.matching();
     if count == 0 {
         ui.label("Контакты не найдены");
-        return None;
+        return choice;
     }
-    let mut choice = None;
     // The page scrolls as a whole. Leave room for its title and buttons.
-    let height = (ui.ctx().content_rect().height() - 260.).max(ROW * 3.);
+    let height = (ui.ctx().content_rect().height() - 260. - notice).max(ROW * 3.);
     ScrollArea::vertical()
         .id_salt(("contacts", m.scope))
         .max_height(height)
@@ -92,32 +102,24 @@ fn list(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
 }
 
 fn entry(ui: &mut Ui, m: &Model, peer: PeerId, name: Option<&str>, p: Palette) -> bool {
-    let loaded = m.dialog(peer).is_some();
     let name = name.unwrap_or(UNNAMED);
     let (_, r) = ui.allocate_space(vec2(ui.available_width(), ROW));
     let id = egui::Id::unique(("contact", m.scope, peer));
-    let response = ui.interact(
-        r,
-        id,
-        if loaded {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
+    let opening = m.contacts.opening() == Some(peer);
+    let response = ui.interact(r, id, Sense::click());
     response.widget_info(|| {
-        let label = if loaded {
-            name.to_owned()
+        let label = if opening {
+            format!("{name}. {LOADING}")
         } else {
-            format!("{name}. {NOT_LOADED}")
+            name.to_owned()
         };
-        egui::WidgetInfo::labeled(egui::Role::Button, loaded, label)
+        egui::WidgetInfo::labeled(egui::Role::Button, true, label)
     });
     if response.gained_focus() {
         // Rows outside the view are not drawn, so Tab must pull them in.
         response.scroll_to_me(None);
     }
-    if loaded && (response.hovered() || response.has_focus()) {
+    if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(r, p.round, p.panel);
     }
     let radius = 19.;
@@ -137,11 +139,11 @@ fn entry(ui: &mut Ui, m: &Model, peer: PeerId, name: Option<&str>, p: Palette) -
             color,
         );
     };
-    if loaded {
-        line(center.y, name, 16., p.chat_name);
+    if opening {
+        line(center.y - 9., name, 16., p.chat_name);
+        line(center.y + 11., LOADING, 13., p.muted);
     } else {
-        line(center.y - 9., name, 16., p.muted);
-        line(center.y + 11., NOT_LOADED, 13., p.muted);
+        line(center.y, name, 16., p.chat_name);
     }
-    loaded && response.clicked()
+    response.clicked()
 }

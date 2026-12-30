@@ -162,8 +162,11 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 
 Кнопка с адресной книгой на боковой панели открывает контакты текущего
 аккаунта Telegram. Список загружается при первом открытии, есть поиск по
-имени. Нажмите на контакт, чтобы перейти в его чат. Если чат ещё не загружен
-в список диалогов, под именем будет пометка, и открыть его пока нельзя.
+имени. Нажмите на контакт, чтобы перейти в его чат. Если чата ещё нет в
+загруженной части списка, Oblique запросит у Telegram только его и поставит
+строку после загруженных чатов. Если переписки ещё не было, откроется пустой
+чат, где можно написать первое сообщение. При ошибке на странице появится
+её причина и кнопка «Повторить». Сам Oblique запрос не повторяет.
 
 Oblique не читает адресную книгу компьютера и не сохраняет контакты на диск.
 Время последнего посещения, добавление и удаление контактов пока недоступны.
@@ -360,9 +363,13 @@ Distribution builds reject lab flags. Standard builds run with
 `cargo run --locked -p oblique`.
 
 The address book button in the side rail lists this account's Telegram
-contacts, with a search by name. A contact opens its chat once that chat is in
-the loaded list. Oblique never reads the computer's address book and keeps the
-contacts in memory only. Last seen times, adding and removing are not available.
+contacts, with a search by name. Choosing a contact opens its chat. If the
+loaded part of the list does not contain that chat, Oblique asks Telegram for
+this one chat and puts it after the loaded ones. Without any messages yet, an
+empty chat opens for the first one. A failure is explained on the page and
+repeated only on request. Oblique never reads the computer's address book and
+keeps the contacts in memory only. Last seen times, adding and removing are not
+available.
 
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded
