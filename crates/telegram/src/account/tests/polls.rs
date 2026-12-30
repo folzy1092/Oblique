@@ -154,9 +154,11 @@ async fn explicit_vote_and_retract_use_exact_opaque_answers_and_terminal_results
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut script = read(poll_id, true, None);
     script.extend(read(poll_id, false, None));
+    script.push((USER, Ok(documents::full(false))));
     script.push((VOTE, Ok(reply(poll_id, false, Some(22), false))));
     script.push((USER, Ok(documents::full(false))));
     script.extend(read(poll_id, false, Some(22)));
+    script.push((USER, Ok(documents::full(false))));
     script.push((VOTE, Ok(reply(poll_id, false, None, false))));
     script.push((USER, Ok(documents::full(false))));
     let calls = std::cell::Cell::new(0);
@@ -217,6 +219,7 @@ async fn ambiguous_vote_fences_reopened_worker_even_with_matching_fresh_state() 
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut script = read(poll_id, false, None);
     script.extend(read(poll_id, false, None));
+    script.push((USER, Ok(documents::full(false))));
     script.push((VOTE, Err(RpcFailure::Other(Failure::Timeout))));
     let mut c = authorized_fixture(&a, scripted(script)).await;
     let ticket = Arc::new(());
@@ -379,4 +382,33 @@ async fn basic_group_requires_current_owner_membership_before_poll_read() {
             assert!(viewed(&mut events, 2).can_edit());
         }
     }
+}
+
+#[tokio::test]
+async fn rights_revoked_at_final_preflight_never_dispatch_vote() {
+    let poll_id = 71004;
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut script = read(poll_id, false, None);
+    script.extend(read(poll_id, false, None));
+    // The final permission check after resolution must reject before SendVote.
+    script.push((USER, Ok(documents::full(true))));
+    let mut c = authorized_fixture(&a, scripted(script)).await;
+    let ticket = Arc::new(());
+    c.command(open(&ticket, scope(1), 1)).await.unwrap();
+    let view = viewed(&mut events, 1);
+    c.command(Command::VotePoll {
+        request: 2,
+        view,
+        indices: vec![0],
+        ticket: Arc::downgrade(&ticket),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::PollViewed {
+            request: 2,
+            result: Err(Failure::Denied)
+        })
+    ));
 }
