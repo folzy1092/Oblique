@@ -13,7 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Control, Failure, Status, decode::Decoder};
+use crate::{
+    Control, Failure, Status,
+    decode::{Decoder, Mp3Analysis},
+};
 
 type Frame = [f32; 2];
 const CAPACITY: usize = 16384;
@@ -159,9 +162,9 @@ impl<'a> Sink<'a> {
             let mut state = self.control.lock();
             self.control.check(self.ticket)?;
             state.status = Status::Playing;
-            state.position = state
-                .position
-                .max(self.start + elapsed.saturating_sub(latency));
+            let position = (self.start + elapsed.saturating_sub(latency))
+                .min(state.duration.unwrap_or(u64::MAX));
+            state.position = state.position.max(position);
         } else if self.writer.is_abandoned() || self.last_change.elapsed() >= Duration::from_secs(2)
         {
             return Err(Failure::Device);
@@ -176,7 +179,7 @@ impl<'a> Sink<'a> {
         self.writer.push(frame).map_err(|_| Failure::Device)
     }
 
-    fn finish(mut self) -> Result<(), Failure> {
+    fn finish(mut self, end_ms: u64) -> Result<(), Failure> {
         while self.writer.slots() != CAPACITY {
             self.poll()?;
         }
@@ -189,8 +192,9 @@ impl<'a> Sink<'a> {
         )?;
         let mut state = self.control.lock();
         self.control.check(self.ticket)?;
-        let frames = self.clock.consumed.load(Ordering::Acquire);
-        state.position = self.start + (frames * 1000).div_ceil(u64::from(self.rate));
+        // The device clock may be resampled and the seek already rounded to a
+        // source frame. Once output drains, report the exact source position.
+        state.position = end_ms;
         Ok(())
     }
 }
@@ -235,18 +239,43 @@ pub(crate) fn play(
     ticket: u64,
     path: &Path,
     start: u64,
+    previous: Option<Mp3Analysis>,
 ) -> Result<(), Failure> {
-    let mut decoder = Decoder::open(path, start, ticket, control.active.clone())?;
-    let channels = decoder.channels;
-    let rate = decoder.rate;
+    let mut decoder =
+        Decoder::open_with_analysis(path, start, ticket, control.active.clone(), previous)?;
+    let mut channels = decoder.channels;
+    let mut rate = decoder.rate;
+    let mut tags = decoder.tags.clone();
+    let mut duration = decoder.duration_ms;
+    let mut analysis = decoder.analysis.take();
+    // Refuse malformed inputs before touching the device or saving a result.
+    // The guard is still held while decoding the initial PCM block.
+    let mut block = decoder.next()?.ok_or(Failure::Format)?;
+    if analysis.as_ref().is_some_and(|(_, read)| !read.stable()) {
+        // Do not publish a cached duration or the first block unless it was
+        // validated. Restart with the normal, uncached path; bounded retry.
+        drop(analysis.take());
+        decoder = Decoder::open_with_analysis(path, start, ticket, control.active.clone(), None)?;
+        channels = decoder.channels;
+        rate = decoder.rate;
+        tags = decoder.tags.clone();
+        duration = decoder.duration_ms;
+        analysis = decoder.analysis.take();
+        block = decoder.next()?.ok_or(Failure::Format)?;
+        if analysis.as_ref().is_some_and(|(_, read)| !read.stable()) {
+            return Err(Failure::Format);
+        }
+    }
     {
         let mut state = control.lock();
         control.check(ticket)?;
-        state.tags = decoder.tags.clone();
-        state.duration = decoder.duration_ms;
+        state.tags = tags;
+        state.duration = duration;
+        state.analysis = analysis.as_ref().map(|(entry, _)| *entry);
+        state.analysis_owner = ticket;
     }
-    // Refuse malformed inputs before touching the device.
-    let mut block = decoder.next()?.ok_or(Failure::Format)?;
+    // Do not retain write exclusion for the entire track.
+    drop(analysis);
     let mut sink = Sink::new(control, backend, ticket, rate, start)?;
     let mut converter = Resampler {
         last: None,
@@ -262,10 +291,13 @@ pub(crate) fn play(
         let Some(next) = decoder.next()? else { break };
         block = next;
     }
+    if !decoder.eof_matches_timeline() {
+        control.lock().invalidate_analysis(ticket);
+    }
     if let Some(last) = converter.last {
         converter.feed(last, |frame| sink.push(frame))?;
     }
-    sink.finish()
+    sink.finish(decoder.position_ms())
 }
 
 #[cfg(test)]

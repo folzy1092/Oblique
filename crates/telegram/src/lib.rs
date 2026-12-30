@@ -305,6 +305,8 @@ pub enum Auth {
 }
 
 pub enum Event {
+    /// A delayed common difference is independent of foreground actions.
+    SyncDelayed(bool),
     Auth(Auth),
     /// A fresh login was accepted remotely but failed local verification.
     /// This attempt must not be reused, and may appear in Telegram Devices.

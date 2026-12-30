@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod login;
+mod recovery;
 pub(crate) use login::LoginControl;
 
 pub(crate) struct Account {
@@ -97,6 +98,7 @@ struct Connected<'a> {
     last_sync: Instant,
     dirty: bool,
     next_difference: Instant,
+    recovery: recovery::Recovery,
 }
 
 enum Input {
@@ -440,6 +442,7 @@ impl<'a> Connected<'a> {
             last_sync: Instant::now(),
             dirty: false,
             next_difference: Instant::now(),
+            recovery: Default::default(),
         }
     }
 
@@ -453,6 +456,7 @@ impl<'a> Connected<'a> {
     fn difference_deadline(&mut self) -> Instant {
         // Grammers 0.12 can return its ordinary idle deadline even when
         // restore or a socket gap has already made a request available.
+        let gap = self.recovery.promote(&mut self.boxes, Instant::now());
         let idle = self.boxes.check_deadlines();
         let now = Instant::now();
         let due = |method| self.wire.limits.ready_at(method).unwrap_or(now).max(now);
@@ -467,6 +471,7 @@ impl<'a> Connected<'a> {
         common
             .into_iter()
             .chain(channel)
+            .chain(gap)
             .min()
             .unwrap_or(idle)
             .max(self.next_difference)
@@ -560,6 +565,7 @@ impl<'a> Connected<'a> {
             self.account.common_retry.set(None);
         }
         self.verifying_login = false;
+        self.recovery = Default::default();
         self.boxes = MessageBoxes::load(state);
         self.transition(Auth::Authorized).await?;
         for item in self.outbox.pending() {
@@ -614,7 +620,7 @@ impl<'a> Connected<'a> {
                 let observed = self.typing.observed(&update, now, wall);
                 let stamp = crate::mute::Stamp::live(&update, wall);
                 chats::check_socket_update(&update, &mut self.restrictions)?;
-                if let Ok(batch) = self.boxes.process_updates(*update) {
+                if let Some(batch) = self.recovery.process(&mut self.boxes, *update)? {
                     self.batch(batch, observed, stamp).await?;
                 }
                 Ok(())
@@ -1271,6 +1277,7 @@ impl<'a> Connected<'a> {
         if self.last_sync.elapsed() >= Duration::from_secs(3) {
             self.flush().await?;
         }
+        self.recovery.promote(&mut self.boxes, Instant::now());
         self.boxes.check_deadlines();
         if Instant::now() < self.next_difference {
             return Ok(());
@@ -1311,14 +1318,8 @@ impl<'a> Connected<'a> {
                 // A refusal of this read does not invalidate the socket or
                 // advance pts. Wait in next() so commands, channel recovery
                 // and disconnect remain available during the delay.
-                Err(RpcFailure::Other(Failure::Server | Failure::Denied)) => {
-                    let retry = &self.account.common_retry;
-                    let failures = retry.get().map_or(0, |r| r.failures);
-                    retry.set(Some(CommonRetry {
-                        failures: failures.saturating_add(1),
-                        at: Instant::now() + reconnect_delay(failures),
-                    }));
-                    return Ok(());
+                Err(RpcFailure::Other(reason @ (Failure::Server | Failure::Denied))) => {
+                    return self.common_refused(reason).await;
                 }
                 other => other?,
             };
@@ -1335,15 +1336,24 @@ impl<'a> Connected<'a> {
                 }
                 _ => (),
             }
+            self.recovery.observe_difference(&response);
             let batch = self.boxes.apply_difference(response);
             self.account.common_retry.set(None);
+            self.recovery.denied = 0;
+            if self.boxes.get_difference().is_none() {
+                self.recovery.finish(None);
+                self.recovery.missing_seq = false;
+                self.report_delay(false).await?;
+            }
             batch
         } else if let Some(mut request) = self.boxes.get_channel_difference() {
             let e::InputChannel::Channel(channel) = &request.channel else {
                 return Err(Failure::Protocol);
             };
-            let id = channel_id(channel.channel_id).ok_or(Failure::Protocol)?;
+            let channel = channel.channel_id;
+            let id = channel_id(channel).ok_or(Failure::Protocol)?;
             let Some(reference) = self.wire.session.peer_ref(id).await? else {
+                self.recovery.finish(Some(channel));
                 self.boxes
                     .end_channel_difference(PrematureEndReason::Banned);
                 self.dirty = true;
@@ -1353,6 +1363,13 @@ impl<'a> Connected<'a> {
             request.limit = 100;
             match self.wire.invoke(&request).await {
                 Ok(response) => {
+                    if match &response {
+                        e::updates::ChannelDifference::Difference(d) => d.r#final,
+                        e::updates::ChannelDifference::TooLong(d) => d.r#final,
+                        e::updates::ChannelDifference::Empty(d) => d.r#final,
+                    } {
+                        self.recovery.finish(Some(channel));
+                    }
                     // Grammers converts the signed timeout into u64 when
                     // setting the next deadline. Reject malformed values first.
                     let timeout = match &response {
@@ -1382,6 +1399,7 @@ impl<'a> Connected<'a> {
                             // A partial reply without progress would cause an
                             // unbounded series of resets and history reloads.
                             if !d.r#final && dialog.pts == Some(request.pts) {
+                                self.recovery.finish(Some(channel));
                                 self.boxes.end_channel_difference(
                                     PrematureEndReason::TemporaryServerIssues,
                                 );
@@ -1394,15 +1412,18 @@ impl<'a> Connected<'a> {
                         }
                         _ => (),
                     }
+                    self.recovery.observe_channel_difference(&response);
                     self.boxes.apply_channel_difference(response)
                 }
                 Err(RpcFailure::Other(Failure::Server)) => {
+                    self.recovery.finish(Some(channel));
                     self.boxes
                         .end_channel_difference(PrematureEndReason::TemporaryServerIssues);
                     self.next_difference = Instant::now() + Duration::from_millis(250);
                     return Ok(());
                 }
                 Err(RpcFailure::Other(Failure::Denied)) => {
+                    self.recovery.finish(Some(channel));
                     self.boxes
                         .end_channel_difference(PrematureEndReason::Banned);
                     self.dirty = true;

@@ -124,6 +124,9 @@ impl Journal {
         let mut published = BTreeMap::new();
         for item in dir.entries()? {
             let name = item?.file_name();
+            if paths::folder_metadata(&dir, &name) {
+                continue;
+            }
             let name = name.to_str().ok_or(Error::ProfileConflict)?;
             if name == paths::JOURNAL_LOCK {
                 continue;

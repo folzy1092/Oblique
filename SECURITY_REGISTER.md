@@ -34,6 +34,31 @@ drafts in process memory pending a retry. Closing without saving requires a
 separate warning and confirmation. The data is not durably saved until the
 write succeeds. Use the OS lock for system-wide protection.
 
+## Interrupted profile creation
+
+Opening or creating a store in a validated private directory can clean up
+an unpublished creation stage before passphrase verification. This operation
+does not authenticate the profile or grant access to its records. It uses
+one fixed marker, `oblique-create-v1.lock`, and derives the stage name from
+its nonce. It never scans the directory for files ending in `.part`.
+
+Recovery requires a valid marker and matching file identities, exclusive
+access, private permissions and single-link regular files. It leaves busy
+files, links, unknown entries and legacy stages without a marker in place.
+A verified marker whose stage is already gone can be removed on its own.
+A leftover marker can prevent new creation without preventing an existing
+profile from opening. A crash before marker publication may leave files
+that cannot be identified for cleanup.
+
+Windows removes the checked object by handle. On Unix, persistent identity
+also requires a nonzero file birth time. Where that is unavailable, creation
+can proceed without a marker and interrupted stages remain on disk. Unix
+locks coordinate cooperating processes in a private directory. Checking the
+entry against the open file and removing or renaming it are separate operations.
+Another process running as the same user or with elevated privileges can
+change the directory between those operations. This protocol provides no
+protection against that case.
+
 ## Interrupted profile recovery
 
 A forced shutdown can leave redb unable to open a read-only handle. Oblique

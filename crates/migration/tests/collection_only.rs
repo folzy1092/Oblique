@@ -192,6 +192,7 @@ fn collection_only_review_retains_every_main_override_and_undo_restores_old_sets
             local: 9,
             restricted: 26,
             other: 52,
+            invalid: 0,
         })
     );
     assert_eq!(report.auth, AuthStatus::Unsupported);
