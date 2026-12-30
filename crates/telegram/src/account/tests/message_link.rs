@@ -291,3 +291,52 @@ async fn command_route_emits_only_scoped_result_and_failure() {
     ));
     assert!(events.try_recv().is_err());
 }
+
+#[test]
+fn reset_barrier_rejects_old_link_dispatches_before_any_rpc() {
+    let peer = source().peer;
+    let other = PeerId(-1_000_000_000_074);
+    let owner = Arc::new(());
+    let dispatch = |peer, seen| {
+        let mut row = source();
+        row.peer = peer;
+        let mut d = disconnected(Command::CopyMessageLink {
+            request: 17,
+            source: row,
+            ticket: Arc::downgrade(&owner),
+        });
+        d.history_seen = seen;
+        d
+    };
+    let mut barrier = ReadBarrier::default();
+    assert!(!barrier.stale(&dispatch(peer, 0)));
+    assert!(barrier.stale(&dispatch(peer, 1)));
+    barrier.reset(Some(peer)).unwrap();
+    assert!(barrier.stale(&dispatch(peer, 0)));
+    assert!(!barrier.stale(&dispatch(other, 0)));
+    assert!(!barrier.stale(&dispatch(peer, 1)));
+    barrier.reset(None).unwrap();
+    for target in [peer, other] {
+        assert!(barrier.stale(&dispatch(target, 1)));
+        assert!(!barrier.stale(&dispatch(target, 2)));
+        assert!(barrier.stale(&dispatch(target, 3)));
+    }
+}
+
+#[tokio::test]
+async fn stale_link_dispatch_gets_scoped_failure_without_exporting() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    c.process(Input::Stale(crate::FailureScope::MessageLink(17)))
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::MessageLink {
+            request: 17,
+            result: Err(Failure::Stale),
+        })
+    ));
+    assert!(events.try_recv().is_err());
+    assert_eq!(c.auth, Auth::Authorized);
+}

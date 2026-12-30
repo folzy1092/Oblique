@@ -44,8 +44,8 @@ struct CommonRetry {
     at: Instant,
 }
 
-// Reset events and commands cross two independent FIFOs. A read may
-// already be on the worker side when a recovery invalidates its interval.
+// Reset events and commands cross two independent FIFOs. A read or link
+// export may already be on the worker side when recovery invalidates its interval.
 // The UI advances its cursor only as it consumes the reset events.
 #[derive(Default)]
 struct ReadBarrier {
@@ -71,9 +71,13 @@ impl ReadBarrier {
     }
 
     fn stale(&self, d: &Dispatch) -> bool {
-        matches!(&d.command, Command::Read { peer, .. }
-            if d.history_seen < self.channels.get(peer).copied().unwrap_or(self.all)
-                || d.history_seen > self.issued)
+        let peer = match &d.command {
+            Command::Read { peer, .. } => *peer,
+            Command::CopyMessageLink { source, .. } => source.peer,
+            _ => return false,
+        };
+        d.history_seen < self.channels.get(&peer).copied().unwrap_or(self.all)
+            || d.history_seen > self.issued
     }
 }
 
