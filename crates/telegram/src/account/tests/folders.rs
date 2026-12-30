@@ -179,3 +179,156 @@ async fn malformed_folder_reply_is_scoped_and_account_remains_authorized() {
     );
     assert!(events.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn explicit_refresh_reconciles_loaded_mentions_kind_and_activity() {
+    use crate::folder_projection::DialogMetadata;
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut page = paging::slice(1..=1);
+    let e::User::User(user) = &mut page.users[0] else {
+        panic!()
+    };
+    user.contact = true;
+    user.bot = false;
+    user.min = false;
+    let e::Dialog::Dialog(row) = &mut page.dialogs[0] else {
+        panic!()
+    };
+    row.unread_mentions_count = 1;
+    let mut refreshed = paging::slice(1..=1);
+    let e::User::User(user) = &mut refreshed.users[0] else {
+        panic!()
+    };
+    user.contact = false;
+    user.bot = false;
+    user.min = false;
+    let e::Dialog::Dialog(row) = &mut refreshed.dialogs[0] else {
+        panic!()
+    };
+    row.unread_mentions_count = 0;
+    row.top_message = 2;
+    let e::Message::Message(message) = &mut refreshed.messages[0] else {
+        panic!()
+    };
+    message.id = 2;
+    message.date = 50_000;
+    let response: e::messages::PeerDialogs = t::messages::PeerDialogs {
+        dialogs: refreshed.dialogs,
+        messages: refreshed.messages,
+        users: refreshed.users,
+        chats: refreshed.chats,
+        state: state().into(),
+    }
+    .into();
+    let script = scripted(vec![
+        (
+            f::messages::GetDialogs::CONSTRUCTOR_ID,
+            Ok(e::messages::Dialogs::Slice(page).to_bytes()),
+        ),
+        (f::messages::GetDialogFilters::CONSTRUCTOR_ID, Ok(filters())),
+        (f::messages::GetDialogFilters::CONSTRUCTOR_ID, Ok(filters())),
+        (
+            f::messages::GetPeerDialogs::CONSTRUCTOR_ID,
+            Ok(response.to_bytes()),
+        ),
+    ]);
+    let script = Box::new(move |bytes: Vec<u8>| {
+        if u32::from_le_bytes(bytes[..4].try_into().unwrap())
+            == f::messages::GetPeerDialogs::CONSTRUCTOR_ID
+        {
+            let request = f::messages::GetPeerDialogs::from_boxed_bytes(&bytes).unwrap();
+            assert_eq!(request.peers.len(), 1);
+            assert!(
+                matches!(&request.peers[0], e::InputDialogPeer::Peer(p) if matches!(&p.peer,e::InputPeer::User(u) if u.user_id==100_001))
+            );
+        }
+        script(bytes)
+    });
+    let mut c = authorized_fixture(&a, script).await;
+    c.command(Command::Dialogs { archived: false })
+        .await
+        .unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Dialogs { .. })));
+    let scope = Scope {
+        account: AccountId(2),
+        generation: 1,
+    };
+    let mut book = FolderBook::default();
+    book.activate(scope);
+    let first = book.begin(scope).unwrap();
+    c.command(Command::Folders { ticket: first }).await.unwrap();
+    let Event::Folders { metadata, .. } = events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(metadata.len(), 1);
+    assert_eq!(metadata[0].has_unread_mention, Some(true));
+    let mut m = text(2);
+    m.peer_id = t::PeerUser { user_id: 100_001 }.into();
+    m.date = 50_000;
+    m.mentioned = false;
+    m.media_unread = false;
+    m.out = false;
+    let update = e::Update::NewMessage(t::UpdateNewMessage {
+        message: m.into(),
+        pts: 11,
+        pts_count: 1,
+    });
+    let (changed, _) = c.folder_metadata.observe(&[], [&update]);
+    assert_eq!(changed[0].activity, Some((2, 50_000)));
+    assert_eq!(changed[0].has_unread_mention, Some(true));
+    let user_update = e::Update::User(t::UpdateUser { user_id: 100_001 });
+    c.folder_metadata.observe(&[], [&user_update]);
+    assert_eq!(c.folder_metadata.snapshot()[0].kind, Kind::Contact);
+    let read = e::Update::ReadMessagesContents(t::UpdateReadMessagesContents {
+        messages: vec![2],
+        pts: 12,
+        pts_count: 1,
+        date: None,
+    });
+    c.folder_metadata.observe(&[], [&read]);
+    assert_eq!(c.folder_metadata.snapshot()[0].has_unread_mention, None);
+    let refresh = book.begin(scope).unwrap();
+    c.command(Command::Folders { ticket: refresh })
+        .await
+        .unwrap();
+    let Event::Folders {
+        ticket,
+        result: Ok(_),
+        metadata,
+    } = events.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(ticket, refresh);
+    assert_eq!(metadata.len(), 1);
+    let DialogMetadata {
+        peer,
+        kind,
+        has_unread_mention,
+        activity,
+    } = metadata[0];
+    assert_eq!(peer, PeerId(100_001));
+    assert_eq!(kind, Kind::NonContact);
+    assert_eq!(has_unread_mention, Some(false));
+    assert_eq!(activity, Some((2, 50_000)));
+    c.folder_metadata.observe(&[], [&read]);
+    assert_eq!(
+        c.folder_metadata.snapshot()[0].has_unread_mention,
+        Some(false)
+    );
+    let mut mention = text(3);
+    mention.peer_id = t::PeerUser { user_id: 100_001 }.into();
+    mention.date = 50_001;
+    mention.mentioned = true;
+    mention.media_unread = true;
+    mention.out = false;
+    let update = e::Update::NewMessage(t::UpdateNewMessage {
+        message: mention.into(),
+        pts: 13,
+        pts_count: 1,
+    });
+    let (changed, _) = c.folder_metadata.observe(&[], [&update]);
+    assert_eq!(changed[0].has_unread_mention, Some(true));
+    assert_eq!(changed[0].activity, Some((3, 50_001)));
+    assert!(events.try_recv().is_err());
+}

@@ -58,6 +58,7 @@ fn facts(id: i64, kind: Kind) -> DialogFacts {
         muted: Some(false),
         read: Some(false),
         has_unread_mention: Some(false),
+        activity_date: None,
     }
 }
 fn project(filters: Vec<e::DialogFilter>) -> FolderSet {
@@ -464,6 +465,7 @@ fn metadata_page_overlap_and_live_invalidation_do_not_guess_mentions() {
         peer: PeerId(7),
         kind: Kind::Contact,
         has_unread_mention: Some(true),
+        activity: Some((1, 100)),
     };
     assert_eq!(cache.page(vec![row]).len(), 1);
     assert!(
@@ -560,4 +562,85 @@ fn lab_rule_folder_respects_effective_mute() {
         set.select(TabId::Folder(2), &[row]).unwrap().peers,
         vec![PeerId(7)]
     );
+}
+
+#[test]
+fn global_pin_is_not_folder_pin_and_nonpins_follow_authoritative_date() {
+    let mut raw = filter(2);
+    raw.pinned_peers = vec![peer(3)];
+    let set = project(vec![e::DialogFilter::Filter(raw)]);
+    let loaded = [
+        DialogFacts {
+            activity_date: Some(5),
+            ..facts(1, Kind::Contact)
+        },
+        DialogFacts {
+            activity_date: Some(50),
+            ..facts(2, Kind::Contact)
+        },
+        DialogFacts {
+            activity_date: Some(1),
+            ..facts(3, Kind::Contact)
+        },
+        DialogFacts {
+            activity_date: None,
+            ..facts(4, Kind::Contact)
+        },
+        DialogFacts {
+            activity_date: Some(50),
+            ..facts(5, Kind::Contact)
+        },
+    ];
+    assert_eq!(
+        set.select(TabId::Folder(2), &loaded).unwrap().peers,
+        vec![PeerId(3), PeerId(2), PeerId(5), PeerId(1), PeerId(4)]
+    );
+    assert_eq!(
+        set.select(TabId::All, &loaded).unwrap().peers,
+        vec![PeerId(1), PeerId(2), PeerId(3), PeerId(4), PeerId(5)]
+    );
+}
+
+#[test]
+fn explicit_refresh_batches_are_bounded_fair_and_only_existing_peers_update() {
+    let mut cache = MetadataCache::default();
+    let rows = (1..=65)
+        .map(|id| DialogMetadata {
+            peer: PeerId(id),
+            kind: Kind::Contact,
+            has_unread_mention: None,
+            activity: None,
+        })
+        .collect();
+    cache.page(rows);
+    let first = cache.unknown_batch();
+    let second = cache.unknown_batch();
+    assert_eq!(first.len(), 32);
+    assert_eq!(second.len(), 32);
+    assert!(!first.iter().any(|id| second.contains(id)));
+    let last = cache.unknown_batch();
+    assert_eq!(last[0], PeerId(65));
+    cache.refresh(
+        &[PeerId(65)],
+        vec![
+            DialogMetadata {
+                peer: PeerId(65),
+                kind: Kind::NonContact,
+                has_unread_mention: Some(false),
+                activity: Some((9, 100)),
+            },
+            DialogMetadata {
+                peer: PeerId(66),
+                kind: Kind::Bot,
+                has_unread_mention: Some(false),
+                activity: Some((1, 100)),
+            },
+        ],
+    );
+    let rows = cache.snapshot();
+    assert_eq!(rows.len(), 65);
+    let found = rows.iter().find(|row| row.peer == PeerId(65)).unwrap();
+    assert_eq!(found.kind, Kind::NonContact);
+    assert_eq!(found.has_unread_mention, Some(false));
+    assert_eq!(found.activity, Some((9, 100)));
 }

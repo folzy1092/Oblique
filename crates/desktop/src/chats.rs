@@ -458,9 +458,6 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     }
     let custom = m.folders.custom(m.scope);
     if custom {
-        if m.folders.mute_expired() {
-            m.refilter();
-        }
         m.folders.schedule_mute_refresh(ui.ctx());
         crate::folder_view::loaded_hint(
             ui,
@@ -1629,6 +1626,7 @@ pub fn render(
     crate::attachment::status(ui, m);
     let w = ui.available_width();
     let compact = w < 790.;
+    m.prepare_folder_frame();
     let keys = chat_keys::handle(ui.ctx(), m, compact);
     let mut route = None;
     if s.quick && !compact {

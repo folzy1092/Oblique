@@ -695,6 +695,23 @@ impl<'a> Connected<'a> {
                     Err(error) => return Err(error),
                 };
                 let metadata = if result.is_ok() {
+                    // Only a subsequent explicit refresh can revisit a small
+                    // fair batch of already-loaded unresolved dialog facts.
+                    if self.folders_requested {
+                        let requested = self.folder_metadata.unknown_batch();
+                        if !requested.is_empty() {
+                            match chats::refresh_folder_metadata(&self.wire, &requested).await {
+                                Ok(rows) => self.folder_metadata.refresh(&requested, rows),
+                                Err(
+                                    Failure::Protocol
+                                    | Failure::Unsupported
+                                    | Failure::UnknownPeer
+                                    | Failure::Denied,
+                                ) => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
                     self.folders_requested = true;
                     self.folder_metadata.snapshot()
                 } else {

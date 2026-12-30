@@ -93,6 +93,8 @@ pub struct DialogFacts {
     /// this value; the default represents server truth, not a local guess.
     pub read: Option<bool>,
     pub has_unread_mention: Option<bool>,
+    /// Date of the current projected top message, never a local clock guess.
+    pub activity_date: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -351,7 +353,8 @@ impl FolderSet {
     }
 
     /// Stable loaded-dialog projection: manual pins first in folder order,
-    /// then included rows in their existing authoritative dialog order.
+    /// then included rows by known latest activity. Unknown/tied dates keep
+    /// their input order; a global-only pin cannot become a folder pin.
     /// Unknown facts are withheld and counted, never coerced to non-contact.
     pub fn select(&self, tab: TabId, loaded: &[DialogFacts]) -> Result<Visible, Invalid> {
         if loaded.len() > MAX_DIALOGS {
@@ -387,14 +390,21 @@ impl FolderSet {
                 ),
             };
             match member {
-                Membership::Included => ranked.push((rank, facts.peer)),
+                Membership::Included => {
+                    let date = if matches!(selected, Tab::Folder(_)) {
+                        facts.activity_date.filter(|d| *d > 0)
+                    } else {
+                        None
+                    };
+                    ranked.push((rank, date, facts.peer));
+                }
                 Membership::Unknown => unknown += 1,
                 Membership::Excluded => {}
             }
         }
-        ranked.sort_by_key(|(rank, _)| *rank);
+        ranked.sort_by_key(|(rank, date, _)| (*rank, std::cmp::Reverse(*date)));
         Ok(Visible {
-            peers: ranked.into_iter().map(|(_, p)| p).collect(),
+            peers: ranked.into_iter().map(|(_, _, p)| p).collect(),
             unknown,
         })
     }
@@ -619,11 +629,15 @@ pub struct DialogMetadata {
     pub peer: PeerId,
     pub kind: Kind,
     pub has_unread_mention: Option<bool>,
+    /// (top message ID, authoritative Unix second), not a message body.
+    pub activity: Option<(i32, i32)>,
 }
 
 #[derive(Default)]
 pub(crate) struct MetadataCache {
     rows: HashMap<PeerId, DialogMetadata>,
+    stale_kinds: HashSet<PeerId>,
+    refresh_after: Option<i64>,
 }
 
 impl MetadataCache {
@@ -646,9 +660,57 @@ impl MetadataCache {
         self.rows.values().copied().collect()
     }
 
-    /// The public dialog view receives no raw messages or mention IDs.
-    /// When a relevant accepted update does not establish a new exact count,
-    /// invalidate the old positive/negative fact rather than assume zero.
+    /// One explicitly requested, fair batch of already-loaded unresolved or
+    /// invalidated metadata. No automatic traversal and no new peer search.
+    pub(crate) fn unknown_batch(&mut self) -> Vec<PeerId> {
+        const LIMIT: usize = 32;
+        let mut ids: Vec<_> = self
+            .rows
+            .values()
+            .filter(|row| {
+                row.has_unread_mention.is_none()
+                    || row.activity.is_none()
+                    || (row.peer.0 > 0
+                        && (row.kind == Kind::Unknown || self.stale_kinds.contains(&row.peer)))
+            })
+            .map(|row| row.peer)
+            .collect();
+        ids.sort_by_key(|peer| peer.0);
+        let start = self
+            .refresh_after
+            .map_or(0, |after| ids.partition_point(|peer| peer.0 <= after));
+        let result: Vec<_> = ids
+            .iter()
+            .skip(start)
+            .chain(ids.iter().take(start))
+            .take(LIMIT)
+            .copied()
+            .collect();
+        if let Some(last) = result.last() {
+            self.refresh_after = Some(last.0);
+        }
+        result
+    }
+
+    pub(crate) fn refresh(&mut self, requested: &[PeerId], returned: Vec<DialogMetadata>) {
+        let requested: HashSet<_> = requested.iter().copied().collect();
+        for row in returned {
+            if requested.contains(&row.peer)
+                && let Some(previous) = self.rows.get_mut(&row.peer)
+            {
+                if row.kind != Kind::Unknown {
+                    previous.kind = row.kind;
+                    self.stale_kinds.remove(&row.peer);
+                }
+                previous.has_unread_mention = row.has_unread_mention;
+                previous.activity = row.activity;
+            }
+        }
+    }
+
+    /// The UI sees only loaded metadata. Unmentioned new messages cannot
+    /// invalidate known mention state; reads/deletions cannot create an
+    /// unread mention, so only existing positive facts can become unknown.
     pub(crate) fn observe<'a>(
         &mut self,
         users: &[e::User],
@@ -673,7 +735,9 @@ impl MetadataCache {
         }
         let mut changed = HashSet::new();
         let mut clear = HashSet::new();
-        let mut clear_all = false;
+        let mut clear_nonchannel = false;
+        let mut deleted_nonchannel = HashSet::new();
+        let mut clear_nonchannel_activity = false;
         let mut filters_changed = false;
         for update in updates {
             use e::Update::*;
@@ -681,16 +745,27 @@ impl MetadataCache {
                 DialogFilter(_) | DialogFilterOrder(_) | DialogFilters => filters_changed = true,
                 User(u) => {
                     let peer = PeerId(u.user_id);
-                    user_kinds.entry(peer).or_insert(Kind::Unknown);
+                    if self.rows.contains_key(&peer) && !user_kinds.contains_key(&peer) {
+                        self.stale_kinds.insert(peer);
+                    }
                 }
                 PeerSettings(u) => {
                     if let e::Peer::User(user) = &u.peer {
-                        user_kinds
-                            .entry(PeerId(user.user_id))
-                            .or_insert(Kind::Unknown);
+                        let peer = PeerId(user.user_id);
+                        if self.rows.contains_key(&peer) && !user_kinds.contains_key(&peer) {
+                            self.stale_kinds.insert(peer);
+                        }
                     }
                 }
-                ReadMessagesContents(_) | DeleteMessages(_) => clear_all = true,
+                ReadMessagesContents(_) => clear_nonchannel = true,
+                DeleteMessages(u) => {
+                    clear_nonchannel = true;
+                    if u.messages.len().saturating_add(deleted_nonchannel.len()) <= MAX_REFS {
+                        deleted_nonchannel.extend(u.messages.iter().copied());
+                    } else {
+                        clear_nonchannel_activity = true;
+                    }
+                }
                 ReadHistoryInbox(u) => {
                     if let Some(peer) = metadata_peer(&u.peer) {
                         clear.insert(peer);
@@ -709,52 +784,62 @@ impl MetadataCache {
                 DeleteChannelMessages(u) => {
                     if let Some(peer) = metadata_channel(u.channel_id) {
                         clear.insert(peer);
+                        if let Some(row) = self.rows.get_mut(&peer)
+                            && row.activity.is_some_and(|(id, _)| u.messages.contains(&id))
+                        {
+                            row.activity = None;
+                            changed.insert(peer);
+                        }
                     }
                 }
-                NewMessage(u) => {
-                    if let Some(peer) = message_peer(&u.message) {
-                        clear.insert(peer);
-                    }
-                }
+                NewMessage(u) => self.observe_message(&u.message, false, &mut changed, &mut clear),
                 NewChannelMessage(u) => {
-                    if let Some(peer) = message_peer(&u.message) {
-                        clear.insert(peer);
-                    }
+                    self.observe_message(&u.message, false, &mut changed, &mut clear)
                 }
-                EditMessage(u) => {
-                    if let Some(peer) = message_peer(&u.message) {
-                        clear.insert(peer);
-                    }
-                }
+                EditMessage(u) => self.observe_message(&u.message, true, &mut changed, &mut clear),
                 EditChannelMessage(u) => {
-                    if let Some(peer) = message_peer(&u.message) {
-                        clear.insert(peer);
-                    }
+                    self.observe_message(&u.message, true, &mut changed, &mut clear)
                 }
                 _ => {}
             }
         }
         for (peer, kind) in user_kinds {
-            if let Some(row) = self.rows.get_mut(&peer)
-                && row.kind != kind
-            {
-                row.kind = kind;
-                changed.insert(peer);
+            if let Some(row) = self.rows.get_mut(&peer) {
+                if kind != Kind::Unknown {
+                    self.stale_kinds.remove(&peer);
+                    if row.kind != kind {
+                        row.kind = kind;
+                        changed.insert(peer);
+                    }
+                } else {
+                    self.stale_kinds.insert(peer);
+                }
             }
         }
-        if clear_all {
-            for row in self.rows.values_mut() {
-                if row.has_unread_mention.take().is_some() {
+        if clear_nonchannel {
+            for row in self
+                .rows
+                .values_mut()
+                .filter(|r| r.peer.0 > -1_000_000_000_000)
+            {
+                if row.has_unread_mention == Some(true) {
+                    row.has_unread_mention = None;
+                    changed.insert(row.peer);
+                }
+                if row.activity.is_some_and(|(id, _)| {
+                    clear_nonchannel_activity || deleted_nonchannel.contains(&id)
+                }) {
+                    row.activity = None;
                     changed.insert(row.peer);
                 }
             }
-        } else {
-            for peer in clear {
-                if let Some(row) = self.rows.get_mut(&peer)
-                    && row.has_unread_mention.take().is_some()
-                {
-                    changed.insert(peer);
-                }
+        }
+        for peer in clear {
+            if let Some(row) = self.rows.get_mut(&peer)
+                && row.has_unread_mention == Some(true)
+            {
+                row.has_unread_mention = None;
+                changed.insert(peer);
             }
         }
         (
@@ -764,6 +849,37 @@ impl MetadataCache {
                 .collect(),
             filters_changed,
         )
+    }
+
+    fn observe_message(
+        &mut self,
+        raw: &e::Message,
+        edited: bool,
+        changed: &mut HashSet<PeerId>,
+        clear: &mut HashSet<PeerId>,
+    ) {
+        let Some((peer, id, date, mention)) = raw_message_fact(raw) else {
+            return;
+        };
+        if id <= 0 || date <= 0 {
+            return;
+        }
+        let Some(row) = self.rows.get_mut(&peer) else {
+            return;
+        };
+        if !edited && id > 0 && date > 0 && row.activity.is_none_or(|(old, _)| id > old) {
+            row.activity = Some((id, date));
+            changed.insert(peer);
+        }
+        if mention {
+            if row.has_unread_mention != Some(true) {
+                row.has_unread_mention = Some(true);
+                changed.insert(peer);
+            }
+        } else if edited && row.has_unread_mention == Some(true) {
+            // An edit may remove the last mention; a fresh dialog read can settle it.
+            clear.insert(peer);
+        }
     }
 }
 
@@ -786,11 +902,21 @@ fn metadata_peer(peer: &e::Peer) -> Option<PeerId> {
     }
 }
 
-fn message_peer(message: &e::Message) -> Option<PeerId> {
+fn raw_message_fact(message: &e::Message) -> Option<(PeerId, i32, i32, bool)> {
     match message {
-        e::Message::Message(m) => metadata_peer(&m.peer_id),
-        e::Message::Service(m) => metadata_peer(&m.peer_id),
-        e::Message::Empty(m) => m.peer_id.as_ref().and_then(metadata_peer),
+        e::Message::Message(m) => Some((
+            metadata_peer(&m.peer_id)?,
+            m.id,
+            m.date,
+            !m.out && m.mentioned && m.media_unread,
+        )),
+        e::Message::Service(m) => Some((
+            metadata_peer(&m.peer_id)?,
+            m.id,
+            m.date,
+            !m.out && m.mentioned && m.media_unread,
+        )),
+        e::Message::Empty(_) => None,
     }
 }
 

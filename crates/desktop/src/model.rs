@@ -519,7 +519,25 @@ impl Model {
         }
     }
 
+    /// Network events can arrive in a large batch. Only a visible custom
+    /// folder rebuilds once before navigation/rendering; explicit user actions
+    /// still call refilter synchronously.
+    pub(crate) fn prepare_folder_frame(&mut self) {
+        if self.folders.custom(self.scope) && (self.folders.dirty || self.folders.mute_expired()) {
+            self.refilter();
+        }
+    }
+
+    fn refilter_after_event(&mut self) {
+        if self.folders.custom(self.scope) {
+            self.folders.dirty = true;
+        } else {
+            self.refilter();
+        }
+    }
+
     pub fn refilter(&mut self) {
+        self.folders.dirty = false;
         self.reset_filter(self.filter.trim().to_lowercase());
     }
     // Only the query changed. Compare the normalized strings because adding
@@ -593,7 +611,7 @@ impl Model {
     // ordered for binary search by keyboard navigation and live updates.
     fn refresh_filter_row(&mut self, index: usize) {
         if self.folders.custom(self.scope) {
-            self.refilter();
+            self.folders.dirty = true;
             return;
         }
         let matches =
@@ -640,7 +658,9 @@ impl Model {
         };
         if pinned {
             self.reorder();
-        } else if archived == self.archived || self.folders.custom(self.scope) {
+        } else if self.folders.custom(self.scope) {
+            self.folders.dirty = true;
+        } else if archived == self.archived {
             self.extend_filter(start);
         }
     }
@@ -649,7 +669,10 @@ impl Model {
         for (i, dialog) in self.dialogs.iter().enumerate() {
             self.indices.insert(dialog.peer, i);
         }
-        self.refilter();
+        if self.folders.custom(self.scope) {
+            self.filtered.clear();
+        }
+        self.refilter_after_event();
     }
     pub fn open(&mut self, peer: PeerId) {
         if !self.indices.contains_key(&peer) {
@@ -1218,13 +1241,13 @@ impl Model {
                 ) {
                     self.folders.update(metadata);
                     self.dialog_anchor = None;
-                    self.refilter();
+                    self.refilter_after_event();
                 }
             }
             Event::FolderMetadata(metadata) => {
                 self.folders.update(metadata);
                 if self.folders.custom(self.scope) {
-                    self.refilter();
+                    self.folders.dirty = true;
                 }
             }
             Event::FoldersInvalidated => {
@@ -1276,7 +1299,7 @@ impl Model {
                     || (refilter
                         && (!self.filter.is_empty() || self.dialog_filter == DialogFilter::Unread))
                 {
-                    self.refilter();
+                    self.refilter_after_event();
                 }
             }
             Event::History { peer, .. } | Event::Search { peer, .. }
@@ -1329,7 +1352,7 @@ impl Model {
                 {
                     self.dialogs[i].mute = mute;
                     if self.folders.custom(self.scope) {
-                        self.refilter();
+                        self.folders.dirty = true;
                     }
                 }
             }
@@ -1385,7 +1408,7 @@ impl Model {
             Event::Deleted { peer, ids } => {
                 self.deleted(peer, ids);
                 if self.folders.custom(self.scope) {
-                    self.refilter();
+                    self.folders.dirty = true;
                 }
             }
             Event::Pending {

@@ -45,6 +45,9 @@ pub(crate) struct FolderState {
     pub unknown: usize,
     pub limited: bool,
     mute_deadline: Option<i64>,
+    pub(crate) dirty: bool,
+    #[cfg(test)]
+    pub(crate) rebuilds: usize,
 }
 
 impl FolderState {
@@ -54,6 +57,7 @@ impl FolderState {
         self.unknown = 0;
         self.limited = false;
         self.mute_deadline = None;
+        self.dirty = false;
     }
 
     pub fn custom(&self, scope: Scope) -> bool {
@@ -98,6 +102,11 @@ impl FolderState {
         self.unknown = 0;
         self.limited = false;
         self.mute_deadline = None;
+        self.dirty = false;
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
         if dialogs.len() > MAX_DIALOGS {
             self.limited = true;
             return None;
@@ -139,6 +148,10 @@ impl FolderState {
                     muted,
                     read,
                     has_unread_mention: metadata.and_then(|m| m.has_unread_mention),
+                    activity_date: metadata
+                        .and_then(|m| m.activity)
+                        .filter(|(id, _)| *id == d.top_message.0)
+                        .map(|(_, date)| date),
                 }
             })
             .collect();
@@ -329,6 +342,7 @@ mod tests {
             peer,
             kind: Kind::Contact,
             has_unread_mention: Some(false),
+            activity: None,
         }]);
         let now = |sec| Some(UnixTime::new(sec).unwrap());
         assert!(
@@ -392,5 +406,51 @@ mod tests {
         assert!(model.archived);
         assert!(!model.folders.custom(scope));
         assert_eq!(model.folders.book.selected(scope), Some(TabId::All));
+    }
+    #[cfg(feature = "lab")]
+    #[test]
+    fn large_custom_folder_coalesces_hundreds_of_events_before_frame() {
+        use oblique_telegram::{
+            Event, Message, MessageId, TextKind, folder_projection::lab_ordered_folder,
+        };
+        let scope = Scope {
+            account: AccountId(1),
+            generation: 1,
+        };
+        let mut model = crate::model::Model::new(scope);
+        crate::model::fixture::load(&mut model, 10_000, 20);
+        assert_eq!(model.dialogs.len(), 10_000);
+        let peer = PeerId(2);
+        model.folders.book.activate(scope);
+        let ticket = model.folders.book.begin(scope).unwrap();
+        model
+            .folders
+            .book
+            .complete(ticket, Ok(lab_ordered_folder(&[peer])));
+        model.folder_action(Action::Choose(scope, TabId::Folder(2)));
+        let before = model.folders.rebuilds;
+        for id in 21..=320 {
+            model.ingest(
+                scope,
+                Event::Message(Message {
+                    peer,
+                    id: MessageId(id),
+                    text: "Синтетика".into(),
+                    text_kind: TextKind::Plain,
+                    outgoing: false,
+                    date: 50_000 + id,
+                    edited: false,
+                    document: None,
+                }),
+            );
+        }
+        assert_eq!(model.folders.rebuilds, before);
+        assert!(model.folders.dirty);
+        model.prepare_folder_frame();
+        assert_eq!(model.folders.rebuilds, before + 1);
+        assert!(!model.folders.dirty);
+        assert_eq!(model.dialogs[model.filtered[0]].peer, peer);
+        model.prepare_folder_frame();
+        assert_eq!(model.folders.rebuilds, before + 1);
     }
 }
