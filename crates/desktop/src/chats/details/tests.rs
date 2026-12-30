@@ -301,7 +301,7 @@ fn revocation_evicts_only_this_scopes_preview_and_timeline_and_preserves_drafts(
     m.ingest(m.scope, Network::Message(message.clone()));
     m.drafts.insert(FIRST.0, "my draft".into());
     m.replies.insert(FIRST, MessageId(9));
-    m.guard.pending = Some(crate::paste_guard::Prompt::new(&m, FIRST));
+    m.guard.pending = Some(crate::paste_guard::Prompt::new(&m, FIRST, false));
     let revoke = || Network::Groups(vec![(FIRST, GroupInfo::Unavailable.into())]);
     m.ingest(
         Scope {
@@ -315,7 +315,7 @@ fn revocation_evicts_only_this_scopes_preview_and_timeline_and_preserves_drafts(
     m.ingest(m.scope, revoke());
     assert!(m.guard.pending.is_none());
     // Revalidation in the confirmation path also rejects a stale prompt.
-    m.guard.pending = Some(crate::paste_guard::Prompt::new(&m, FIRST));
+    m.guard.pending = Some(crate::paste_guard::Prompt::new(&m, FIRST, false));
     m.confirm_send();
     assert!(m.commands.is_empty());
     assert!(m.filtered.is_empty() && m.dialogs[0].preview.is_empty());

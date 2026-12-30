@@ -46,10 +46,29 @@ pub(super) fn panel(
                 } else {
                     ui.label(format!("Найдено {}", t.results.len()));
                 }
-                if !t.search.offsets.is_empty() && ui.small_button("Новее").clicked() {
+                let mac = ui.ctx().os().is_mac();
+                if !t.search.offsets.is_empty()
+                    && ui
+                        .small_button("Новее")
+                        .on_hover_text(if mac {
+                            "В поле поиска — Cmd + Shift + G"
+                        } else {
+                            "В поле поиска — Ctrl + Shift + G"
+                        })
+                        .clicked()
+                {
                     pick = Some(Pick::Request(Find::Newer))
                 }
-                if t.search.next.is_some() && ui.small_button("Старше").clicked() {
+                if t.search.next.is_some()
+                    && ui
+                        .small_button("Старше")
+                        .on_hover_text(if mac {
+                            "В поле поиска — Cmd + G"
+                        } else {
+                            "В поле поиска — Ctrl + G"
+                        })
+                        .clicked()
+                {
                     pick = Some(Pick::Request(Find::Older))
                 }
                 close = ui.small_button("Закрыть").clicked();

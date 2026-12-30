@@ -1,13 +1,15 @@
 //! Presentation state belongs to exactly one generation of one local account.
 use crate::profile::Drafts;
-use oblique_telegram::{Auth, Command, Dialog, Event, Message, MessageId, PeerId, QrImage, Scope};
+use oblique_telegram::{
+    Auth, Command, Dialog, Event, Message, MessageId, PeerId, QrImage, Scope, SendOptions,
+};
 use std::collections::{HashMap, VecDeque};
 use zeroize::Zeroize;
 
 mod deleted;
 mod find;
 pub(crate) use find::Find;
-mod dialog_search;
+pub(crate) mod dialog_search;
 mod draft_versions;
 mod retention;
 #[cfg(test)]
@@ -43,6 +45,8 @@ pub fn short_line(text: &str, limit: usize) -> String {
 }
 
 pub struct Sending {
+    options: SendOptions,
+    selected: SendOptions,
     request: u64,
     text: String,
     reply: Option<MessageId>,
@@ -63,6 +67,7 @@ struct Reading {
 }
 
 pub struct Pending {
+    pub options: SendOptions,
     request: Option<u64>,
     pub peer: PeerId,
     pub id: i64,
@@ -247,6 +252,8 @@ pub struct Model {
     pub change: Option<crate::actions::Change>,
     pub details: Option<(PeerId, eframe::egui::Id)>,
     pub save_document: Option<crate::attachment::Save>,
+    pub forward: Option<crate::chats::forward::Forward>,
+    pub shot: Option<crate::chats::shot::Shot>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
@@ -274,6 +281,7 @@ pub struct Model {
     pub error: bool,
     pub pages: [DialogPage; 2],
     pub commands: Vec<Command>,
+    send_options: HashMap<PeerId, SendOptions>,
     pub send_requested: HashMap<PeerId, Sending>,
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
     reads: HashMap<PeerId, Reading>,
@@ -289,6 +297,8 @@ impl Model {
             change: None,
             details: None,
             save_document: None,
+            forward: None,
+            shot: None,
             auth: Auth::Offline,
             qr: None,
             incoming_call: None,
@@ -316,6 +326,7 @@ impl Model {
             error: false,
             pages: Default::default(),
             commands: vec![],
+            send_options: HashMap::new(),
             send_requested: HashMap::new(),
             draft_versions: HashMap::new(),
             reads: HashMap::new(),
@@ -536,14 +547,81 @@ impl Model {
         self.fail_action(message);
     }
     fn fail_action(&mut self, message: impl Into<String>) {
+        crate::chats::forward::cancel(self);
+        self.shot = None;
         self.save_document = None;
         self.error = true;
-        self.notice = Some(message.into());
+        // Worker loss can arrive as Offline followed by a generic failure.
+        // Keep the advice visible until the user dismisses the notice.
+        let mut message = message.into();
+        let warning = crate::chats::forward::UNCERTAIN;
+        if self.notice.as_deref().is_some_and(|s| s.ends_with(warning))
+            && !message.ends_with(warning)
+        {
+            message.push(' ');
+            message.push_str(warning);
+        }
+        self.notice = Some(message);
         for t in self.timelines.values_mut() {
             t.loading = false;
         }
     }
+    pub(crate) fn enqueue_forward(
+        &mut self,
+        source: Message,
+        destination: PeerId,
+        silent: bool,
+        ticket: std::sync::Weak<()>,
+    ) -> u64 {
+        self.next_request += 1;
+        let request = self.next_request;
+        self.commands.push(Command::Forward {
+            request,
+            source,
+            destination,
+            silent,
+            ticket,
+        });
+        request
+    }
+    pub(crate) fn check_shot(&mut self, rows: Vec<Message>, ticket: std::sync::Weak<()>) -> u64 {
+        self.next_request += 1;
+        let request = self.next_request;
+        self.commands.push(Command::CheckShot {
+            request,
+            rows,
+            ticket,
+        });
+        request
+    }
+
+    pub fn send_options(&self, peer: PeerId) -> SendOptions {
+        self.send_options.get(&peer).copied().unwrap_or_default()
+    }
+
+    pub fn set_send_options(&mut self, peer: PeerId, options: SendOptions) {
+        if self.send_options(peer) == options {
+            return;
+        }
+        if self.guard.pending.as_ref().is_some_and(|p| p.peer == peer) {
+            self.guard.pending = None;
+        }
+        if options == SendOptions::default() {
+            self.send_options.remove(&peer);
+        } else {
+            self.send_options.insert(peer, options);
+        }
+    }
+
     pub fn request_send(&mut self, peer: PeerId) {
+        self.begin_send(peer, false);
+    }
+
+    pub fn send_silently(&mut self, peer: PeerId) {
+        self.begin_send(peer, true);
+    }
+
+    fn begin_send(&mut self, peer: PeerId, force_silent: bool) {
         if self.auth != Auth::Authorized
             || self.group_unavailable(peer)
             || !self.drafts_ready
@@ -556,19 +634,29 @@ impl Model {
             return;
         }
         if self.needs_warning(peer) {
-            self.guard.pending = Some(crate::paste_guard::Prompt::new(self, peer));
+            self.guard.pending = Some(crate::paste_guard::Prompt::new(self, peer, force_silent));
         } else {
-            self.enqueue_send(peer);
+            self.enqueue_send(peer, force_silent);
         }
     }
     pub fn confirm_send(&mut self) {
         if let Some(prompt) = self.guard.pending.take()
             && prompt.current(self)
         {
-            self.enqueue_send(prompt.peer);
+            self.enqueue_send(prompt.peer, prompt.force_silent);
         }
     }
-    fn enqueue_send(&mut self, peer: PeerId) {
+    fn enqueue_send(&mut self, peer: PeerId, force_silent: bool) {
+        let selected = self.send_options(peer);
+        // Modal confirmation can arrive long after the time was selected.
+        if let Err(error) = selected.check_schedule() {
+            self.network_error(error);
+            return;
+        }
+        let options = SendOptions {
+            silent: force_silent || selected.silent,
+            ..selected
+        };
         let text = self.composer(peer).to_owned();
         self.next_request += 1;
         let request = self.next_request;
@@ -585,6 +673,8 @@ impl Model {
         self.send_requested.insert(
             peer,
             Sending {
+                options,
+                selected,
                 request,
                 text: text.clone(),
                 reply: reply_to,
@@ -593,6 +683,7 @@ impl Model {
             },
         );
         self.commands.push(Command::Send {
+            options,
             request,
             peer,
             text,
@@ -723,7 +814,14 @@ impl Model {
         }
     }
 
-    fn staged(&mut self, peer: PeerId, request: Option<u64>, random_id: i64, text: String) {
+    fn staged(
+        &mut self,
+        peer: PeerId,
+        request: Option<u64>,
+        random_id: i64,
+        text: String,
+        options: SendOptions,
+    ) {
         if self.pending.iter().any(|p| p.id == random_id) {
             return;
         }
@@ -731,7 +829,10 @@ impl Model {
             let Some(submitted) = self.send_requested.get(&peer) else {
                 return;
             };
-            if submitted.request != request || submitted.text != text {
+            if submitted.request != request
+                || submitted.text != text
+                || submitted.options != options
+            {
                 return;
             }
             if !submitted.replaced {
@@ -742,6 +843,9 @@ impl Model {
                     self.draft_changed = true;
                 }
                 if current {
+                    if self.send_options(peer) == submitted.selected {
+                        self.send_options.remove(&peer);
+                    }
                     self.guard.forget(peer);
                     if !submitted.persistent
                         && let Some(t) = self.timelines.get_mut(&peer)
@@ -759,6 +863,7 @@ impl Model {
             self.send_requested.remove(&peer);
         }
         self.pending.push(Pending {
+            options,
             request,
             peer,
             id: random_id,
@@ -778,6 +883,8 @@ impl Model {
         match event {
             Event::Auth(auth) => {
                 if auth != Auth::Authorized {
+                    crate::chats::forward::cancel(self);
+                    self.shot = None;
                     self.incoming_call = None;
                     self.settle_consumed(None);
                     self.suspend_view();
@@ -808,6 +915,7 @@ impl Model {
                     self.primary = None;
                     self.secondary = None;
                     self.split_pick = false;
+                    self.send_options = HashMap::new();
                     self.send_requested = HashMap::new();
                     self.reads = HashMap::new();
                     self.replies = HashMap::new();
@@ -815,6 +923,8 @@ impl Model {
                 }
             }
             Event::Qr(image) => {
+                crate::chats::forward::cancel(self);
+                self.shot = None;
                 self.incoming_call = None;
                 self.auth = Auth::Qr;
                 self.qr = Some(image);
@@ -983,6 +1093,12 @@ impl Model {
                     self.reorder();
                 }
             }
+            Event::Forwarded { request, result } => {
+                crate::chats::forward::finished(self, request, result)
+            }
+            Event::ShotChecked { request, result } => {
+                crate::chats::shot::checked(self, request, result)
+            }
             Event::Downloaded {
                 document,
                 ticket,
@@ -997,23 +1113,38 @@ impl Model {
             }
             Event::Deleted { peer, ids } => self.deleted(peer, ids),
             Event::Pending {
+                options,
                 request,
                 peer,
                 random_id,
                 text,
             } => {
-                self.staged(peer, request, random_id, text);
+                self.staged(peer, request, random_id, text, options);
+            }
+            Event::ScheduleAccepted {
+                peer,
+                random_id,
+                schedule_date,
+            } => {
+                if let Some(idx) = self.pending.iter().position(|p| {
+                    p.id == random_id
+                        && p.peer == peer
+                        && p.options.schedule_date == Some(schedule_date)
+                }) {
+                    self.pending.remove(idx);
+                    let time = crate::chats::schedule::label(schedule_date);
+                    self.error = false;
+                    self.notice = Some(format!("Запрос на отправку {time} принят."));
+                }
             }
             Event::Sent {
                 peer,
                 random_id,
                 id,
             } => {
-                if let Some(idx) = self
-                    .pending
-                    .iter()
-                    .position(|p| p.id == random_id && p.peer == peer)
-                {
+                if let Some(idx) = self.pending.iter().position(|p| {
+                    p.id == random_id && p.peer == peer && p.options.schedule_date.is_none()
+                }) {
                     let sent = self.pending.remove(idx);
                     let message = Message {
                         document: None,
@@ -1042,6 +1173,8 @@ impl Model {
         self.restore_view();
         self.trim_timelines();
         crate::attachment::revoke_if_stale(self);
+        crate::chats::shot::revoke(self);
+        crate::chats::forward::revoke(self);
     }
 }
 
@@ -1530,6 +1663,95 @@ mod tests {
         assert!(!m.dialog(peer).unwrap().preview.is_empty());
     }
     #[test]
+    fn restored_schedule_accepts_only_its_own_receipt_and_never_appears_in_live_history() {
+        let mut m = setup();
+        let peer = PeerId(1);
+        let rows = m.timelines[&peer].rows.len();
+        let preview = m.dialog(peer).unwrap().preview.clone();
+        let date = 1; // Even a late receipt belongs to the original schedule.
+        m.ingest(
+            m.scope,
+            Event::Pending {
+                request: None,
+                peer,
+                random_id: 7,
+                text: "scheduled".into(),
+                options: SendOptions {
+                    schedule_date: Some(date),
+                    ..Default::default()
+                },
+            },
+        );
+        let receipt = |peer, random_id, schedule_date| Event::ScheduleAccepted {
+            peer,
+            random_id,
+            schedule_date,
+        };
+        for unrelated in [
+            Event::Sent {
+                peer,
+                random_id: 7,
+                id: MessageId(9999),
+            },
+            receipt(PeerId(2), 7, date),
+            receipt(peer, 8, date),
+            receipt(peer, 7, date + 1),
+        ] {
+            m.ingest(m.scope, unrelated);
+            assert_eq!(m.pending.len(), 1);
+        }
+        m.ingest(m.scope, receipt(peer, 7, date));
+        assert!(m.pending.is_empty());
+        assert_eq!(m.timelines[&peer].rows.len(), rows);
+        assert_eq!(m.dialog(peer).unwrap().preview, preview);
+    }
+
+    #[test]
+    fn send_choices_survive_rejection_and_pending_keeps_the_submitted_copy() {
+        let mut m = setup();
+        let peer = PeerId(1);
+        let selected = SendOptions {
+            silent: true,
+            no_webpage: true,
+            schedule_date: None,
+        };
+        m.drafts.insert(1, "first".into());
+        m.set_send_options(peer, selected);
+        m.request_send(peer);
+        m.ingest(
+            m.scope,
+            Event::SendFailed {
+                peer,
+                request: 1,
+                error: oblique_telegram::Failure::Busy,
+            },
+        );
+        assert_eq!(m.send_options(peer), selected);
+        m.request_send(peer);
+        let pending = |options| Event::Pending {
+            request: Some(2),
+            peer,
+            random_id: 7,
+            text: "first".into(),
+            options,
+        };
+        m.ingest(m.scope, pending(SendOptions::default()));
+        assert!(m.pending.is_empty());
+        assert_eq!(m.composer(peer), "first");
+        let next = SendOptions {
+            no_webpage: false,
+            ..selected
+        };
+        m.set_send_options(peer, next);
+        m.ingest(m.scope, pending(selected));
+        assert_eq!(m.pending[0].options, selected);
+        assert_eq!(m.send_options(peer), next);
+        assert!(m.composer(peer).is_empty());
+        m.ingest(m.scope, Event::Auth(Auth::Offline));
+        assert_eq!(m.send_options(peer), SendOptions::default());
+    }
+
+    #[test]
     fn pending_never_clears_next_draft_and_no_double_send() {
         let mut m = setup();
         let peer = PeerId(1);
@@ -1541,6 +1763,7 @@ mod tests {
         m.ingest(
             m.scope,
             Event::Pending {
+                options: Default::default(),
                 request: Some(1),
                 peer,
                 random_id: 1,
@@ -1586,6 +1809,7 @@ mod tests {
         let first = m.commands[0].failure_scope();
         let other = m.commands[1].failure_scope();
         let pending = |request, random_id| Event::Pending {
+            options: Default::default(),
             peer: a,
             request,
             random_id,

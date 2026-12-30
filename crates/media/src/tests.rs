@@ -374,6 +374,7 @@ fn queue_controls_search_and_shortcuts_respect_focus_and_visible_names() {
     assert!(!visible.iter().any(|text| text == "ignored.wav"));
     draw(&mut p, queue_key(Key::R, Modifiers::NONE));
     draw(&mut p, queue_key(Key::S, Modifiers::NONE));
+    draw(&mut p, queue_key(Key::L, Modifiers::NONE));
     let empty = draw(&mut p, vec![Event::Text("xyz".into())]);
     assert!(
         empty
@@ -386,6 +387,54 @@ fn queue_controls_search_and_shortcuts_respect_focus_and_visible_names() {
     assert!(p.worker.is_none());
     p.apply(Action::Clear);
     assert!(p.queue_query.is_empty());
+}
+
+#[test]
+fn playback_keys_are_idempotent_and_stop_keeps_the_queue() {
+    let (_dir, root) = sandbox();
+    let mut p = Player::default();
+    p.backend = Backend::Unavailable;
+    p.add(vec![root.join("a.wav"), root.join("b.wav")]);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let key = |p: &mut Player, key| queue_frame(&ctx, p, queue_key(key, Modifiers::NONE));
+    {
+        let mut state = p.control.lock();
+        state.status = Status::Loading;
+        state.position = 1234;
+        state.duration = Some(5000);
+    }
+    key(&mut p, Key::L);
+    assert_eq!(p.control.lock().revision, 0);
+    key(&mut p, Key::K);
+    key(&mut p, Key::K);
+    queue_frame(&ctx, &mut p, queue_key(Key::X, Modifiers::CTRL));
+    {
+        let state = p.control.lock();
+        assert_eq!(
+            (state.status, state.position, state.revision),
+            (Status::Paused, 1234, 1)
+        );
+    }
+    key(&mut p, Key::X);
+    let frame = key(&mut p, Key::X);
+    let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Остановить (X)") && node.is_disabled())
+    );
+    let state = p.control.lock();
+    assert_eq!(
+        (state.status, state.position, state.revision),
+        (Status::Ready, 0, 2)
+    );
+    assert_eq!(
+        (state.queue.current, state.queue.up_next()),
+        (Some(1), Some(2))
+    );
+    assert_eq!(state.duration, Some(5000));
+    assert!(p.worker.is_none());
 }
 
 #[test]
@@ -573,6 +622,13 @@ fn playback_pause_seek_resume_and_auto_advance_without_ui_polling() {
     wait(&p, |s| {
         s.status == Status::Playing && s.queue.current == Some(1)
     });
+    let ctx = egui::Context::default();
+    let ticket = p.control.lock().revision;
+    queue_frame(&ctx, &mut p, queue_key(Key::X, Modifiers::NONE));
+    assert_eq!(p.control.check(ticket), Err(Failure::Cancelled));
+    assert_eq!(p.control.lock().status, Status::Ready);
+    queue_frame(&ctx, &mut p, queue_key(Key::L, Modifiers::NONE));
+    wait(&p, |s| s.status == Status::Playing && s.position > 0);
     p.apply(Action::Next);
     assert_eq!(p.control.lock().queue.current, Some(2));
     p.apply(Action::Clear);

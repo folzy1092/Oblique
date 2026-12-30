@@ -12,6 +12,8 @@ mod chat_keys;
 mod chats;
 mod errors;
 mod heights;
+#[path = "chats/message_shot/mod.rs"]
+pub mod message_shot;
 mod metrics;
 mod model;
 mod navigation;

@@ -1338,7 +1338,7 @@ layer	kind	symbol	id	consumer
 233	type	messages.featuredStickers	be382906	binding only
 233	type	messages.featuredStickersNotModified	c6dc0c66	binding only
 233	type	messages.forumTopics	367617d3	binding only
-233	rpc	messages.forwardMessages	13704a7c	binding only
+233	rpc	messages.forwardMessages	13704a7c	forward.rs
 233	type	messages.foundStickerSets	8af09dd2	binding only
 233	type	messages.foundStickerSetsNotModified	d54b65d	binding only
 233	type	messages.foundStickers	82c9e290	binding only

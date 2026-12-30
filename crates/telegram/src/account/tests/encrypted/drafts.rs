@@ -28,6 +28,11 @@ fn send(version: &DraftVersion, codec: PruneDrafts) -> Command {
         peer: PeerId(6),
         text: "fixture".into(),
         reply_to: Some(MessageId(8)),
+        options: SendOptions {
+            silent: true,
+            no_webpage: true,
+            schedule_date: None,
+        },
         draft: Some((version.at(41), codec)),
     }
 }
@@ -67,6 +72,7 @@ async fn failed_pruning_blocks_the_rpc_and_abort_preserves_later_edits() {
             let sent = f::messages::SendMessage::from_boxed_bytes(&bytes).unwrap();
             assert!(version.consumed(41));
             assert!(!sent.clear_draft);
+            assert!(sent.silent && sent.no_webpage);
             assert!(store.read(Data::Drafts(2)).unwrap().unwrap().as_slice() == REMAINING);
             let journal = Outbox::open(vault.clone(), AccountId(2)).unwrap();
             assert!(journal.lookup(sent.random_id).is_some());
@@ -168,7 +174,8 @@ async fn shutdown_before_pending_restores_only_the_staged_send_and_other_peer() 
         Ok(Event::Auth(Auth::Authorized))
     ));
     assert!(matches!(events.try_recv(), Ok(Event::Pending {
-        peer: PeerId(6), request: None, random_id, text
+        peer: PeerId(6), request: None, random_id, text,
+        options: SendOptions { silent: true, no_webpage: true, schedule_date: None },
     }) if random_id == id && text == "fixture"));
     assert!(events.try_recv().is_err());
     assert_eq!(live.outbox.lookup(id).unwrap().reply_to, Some(MessageId(8)));

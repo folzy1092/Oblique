@@ -3442,6 +3442,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "directories",
  "eframe",
+ "image",
  "jiff 0.2.46",
  "oblique-media",
  "oblique-migration",
@@ -3549,6 +3550,7 @@ dependencies = [
  "getrandom 0.4.4",
  "grammers-client",
  "grammers-session",
+ "image",
  "oblique-migration",
  "oblique-store",
  "once_cell",

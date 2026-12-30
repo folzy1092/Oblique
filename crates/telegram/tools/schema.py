@@ -27,6 +27,7 @@ ROUTES = {
         messages.readHistory channels.readHistory messages.sendMessage
     """,
     "documents.rs": "users.getFullUser upload.getFile",
+    "forward.rs": "messages.forwardMessages",
     "actions.rs": """
         messages.getMessages channels.getMessages messages.editMessage messages.deleteMessages
         messages.toggleDialogPin folders.editPeerFolders

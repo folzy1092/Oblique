@@ -57,7 +57,8 @@ impl DoubleClick {
         match self {
             Self::Reply | Self::Copy | Self::Disabled => true,
             Self::Edit => outgoing,
-            Self::Reaction | Self::Forward => false,
+            Self::Reaction => false,
+            Self::Forward => true,
         }
     }
 
@@ -69,7 +70,7 @@ impl DoubleClick {
             Self::Disabled => "Отключено",
             Self::Edit => "Правка входящих недоступна",
             Self::Reaction => "Реакция недоступна",
-            Self::Forward => "Пересылка недоступна",
+            Self::Forward => "Переслать…",
         }
     }
 }
@@ -99,6 +100,12 @@ pub struct Theme {
     pub motion: bool,
     pub panel_opacity: u8,
     pub hide_avatars: bool,
+    #[serde(skip_serializing_if = "crate::avatar::default_corners")]
+    pub avatar_corners: u8,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub name_accent: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disable_number_rounding: bool,
     pub shape: u8,
     pub spin: bool,
     pub seconds: bool,
@@ -132,6 +139,9 @@ impl Default for Theme {
             motion: true,
             panel_opacity: 70,
             hide_avatars: false,
+            avatar_corners: crate::avatar::MAX_CORNERS,
+            name_accent: false,
+            disable_number_rounding: false,
             shape: 1,
             spin: false,
             seconds: false,
@@ -161,6 +171,7 @@ pub struct Palette {
     pub tertiary: Color,
     pub outline: Color,
     pub text: Color,
+    pub chat_name: Color,
     pub muted: Color,
     pub danger: Color,
     pub round: u8,
@@ -169,6 +180,7 @@ pub struct Palette {
     pub outgoing: Bubble,
     pub expressive: bool,
     pub shape: u8,
+    pub avatar_corners: u8,
     pub rotation: Option<Cadence>,
     pub seconds: bool,
     pub chars_counter: bool,
@@ -362,6 +374,18 @@ impl Theme {
     }
 
     pub const REMOVE_TAIL: &str = "Убрать хвост сообщения";
+    pub const NAME_ACCENT: &str = "Выделять названия чатов цветом";
+    pub const EXACT_UNREAD: &str = "Точное число непрочитанных";
+
+    pub fn list_controls(&mut self, ui: &mut egui::Ui) -> bool {
+        let changed = ui
+            .checkbox(&mut self.name_accent, Self::NAME_ACCENT)
+            .changed();
+        ui.checkbox(&mut self.disable_number_rounding, Self::EXACT_UNREAD)
+            .on_hover_text("Показывать число целиком вместо «999+» в списке чатов.")
+            .changed()
+            || changed
+    }
 
     pub fn tail_control(&mut self, ui: &mut egui::Ui) -> bool {
         ui.checkbox(&mut self.remove_message_tail, Self::REMOVE_TAIL)
@@ -381,6 +405,7 @@ impl Theme {
                     DoubleClick::Reply,
                     DoubleClick::Edit,
                     DoubleClick::Copy,
+                    DoubleClick::Forward,
                     DoubleClick::Disabled,
                 ] {
                     if action.available(outgoing) {
@@ -570,6 +595,7 @@ impl Theme {
             },
             outline: hsl(h, a * 1.15, if dark { 0.46 } else { 0.52 }),
             text,
+            chat_name: text,
             muted,
             danger: if dark {
                 Color::from_rgb(255, 183, 167)
@@ -591,6 +617,7 @@ impl Theme {
             incoming: Bubble::new(incoming, surface, text, muted),
             outgoing: Bubble::new(outgoing, surface, text, muted),
             shape: self.shape.min(8),
+            avatar_corners: self.avatar_corners.min(crate::avatar::MAX_CORNERS),
             rotation: (self.spin && motion).then_some(Cadence(self.animation_fps)),
             seconds: self.seconds,
             chars_counter: self.chars_counter,
@@ -623,6 +650,20 @@ impl Theme {
                     Color::from_rgba_unmultiplied(r, g, b, if dark { 70 } else { 120 }),
                 );
             }
+        }
+        if self.name_accent {
+            // Choose one legible tone for both headings and virtualized rows.
+            // The same name can move between an idle, hovered and selected row.
+            let backgrounds = [
+                low,
+                selected,
+                low.blend(pal.panel),
+                surface.blend(pal.panel),
+            ];
+            pal.chat_name = (0..5)
+                .map(|step| primary.lerp_to_gamma(text, step as f32 / 5.))
+                .find(|&ink| backgrounds.iter().all(|&bg| contrast(ink, bg) >= 4.5))
+                .unwrap_or(text);
         }
         pal
     }
@@ -929,6 +970,43 @@ mod tests {
             draw(vec![egui::Event::PointerMoved(pos), button(true)]);
             draw(vec![button(false)]).1
         }
+    }
+
+    #[test]
+    fn list_controls_keep_chat_names_readable_on_all_row_surfaces() {
+        let click = click_control(Theme::list_controls);
+        let mut theme = Theme::default();
+        assert!(click(&mut theme, Theme::NAME_ACCENT));
+        assert!(theme.name_accent && !theme.disable_number_rounding);
+        assert!(click(&mut theme, Theme::EXACT_UNREAD));
+        assert!(theme.name_accent && theme.disable_number_rounding);
+        for mode in Mode::ALL {
+            for dark in [false, true] {
+                for accent in [[166, 151, 156], [0, 0, 255], [255, 255, 0], [0, 255, 0]] {
+                    let p = Theme {
+                        mode,
+                        accent,
+                        ..theme
+                    }
+                    .palette(dark);
+                    assert_ne!(p.chat_name, p.text);
+                    for bg in [
+                        p.low,
+                        p.selected,
+                        p.low.blend(p.panel),
+                        p.surface.blend(p.panel),
+                    ] {
+                        assert!(
+                            contrast(p.chat_name, bg) >= 4.5,
+                            "{mode:?} {dark} {accent:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(click(&mut theme, Theme::NAME_ACCENT));
+        assert!(click(&mut theme, Theme::EXACT_UNREAD));
+        assert!(theme == Theme::default());
     }
 
     #[test]

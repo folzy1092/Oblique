@@ -32,6 +32,7 @@ enum Icon {
     Next,
     Play,
     Pause,
+    Stop,
     PlayNext(bool),
     Up,
     Down,
@@ -87,6 +88,9 @@ fn icon(ui: &mut Ui, kind: Icon, side: f32, enabled: bool, label: &str) -> Respo
     };
     match kind {
         Icon::Play => triangle(-side * 0.115, side * 0.31),
+        Icon::Stop => {
+            painter.rect_filled(Rect::from_center_size(c, Vec2::splat(14.)), 2, ink);
+        }
         Icon::PlayNext(_) => {
             line(vec2(-7., -6.), vec2(7., -6.));
             for y in [-1., 4.] {
@@ -198,15 +202,31 @@ impl Player {
         {
             self.apply(Action::Previous);
         }
-        let (glyph, label) = if state.status.active() {
-            (Icon::Pause, "Пауза")
+        let (glyph, action, label) = if state.status.active() {
+            (
+                Icon::Pause,
+                Action::Pause,
+                if compact {
+                    "Пауза"
+                } else {
+                    "Пауза (K)"
+                },
+            )
         } else if matches!(state.status, Status::Failed(_)) {
-            (Icon::Play, "Повторить попытку")
+            (Icon::Play, Action::Play, "Повторить попытку")
         } else {
-            (Icon::Play, "Воспроизвести")
+            (
+                Icon::Play,
+                Action::Play,
+                if compact {
+                    "Воспроизвести"
+                } else {
+                    "Воспроизвести (L)"
+                },
+            )
         };
         if icon(ui, glyph, if compact { side } else { 54. }, true, label).clicked() {
-            self.apply(Action::Toggle);
+            self.apply(action);
         }
         if icon(
             ui,
@@ -218,6 +238,18 @@ impl Player {
         .clicked()
         {
             self.apply(Action::Next);
+        }
+        if !compact
+            && icon(
+                ui,
+                Icon::Stop,
+                side,
+                state.status != Status::Ready,
+                "Остановить (X)",
+            )
+            .clicked()
+        {
+            self.apply(Action::Stop);
         }
     }
 
@@ -290,7 +322,7 @@ impl Player {
         }
         ui.horizontal(|ui| {
             ui.add_space(
-                ((ui.available_width() - 138. - 2. * ui.spacing().item_spacing.x) / 2.).max(0.),
+                ((ui.available_width() - 180. - 3. * ui.spacing().item_spacing.x) / 2.).max(0.),
             );
             self.transport(ui, &state, false);
         });
@@ -582,6 +614,9 @@ impl Player {
         }
         let action = ui.input_mut(|input| {
             for (key, action) in [
+                (Key::X, Action::Stop),
+                (Key::K, Action::Pause),
+                (Key::L, Action::Play),
                 (Key::Space, Action::Toggle),
                 (Key::N, Action::Next),
                 (Key::P, Action::Previous),

@@ -300,7 +300,10 @@ async fn an_acknowledged_send_still_needs_an_authoritative_plain_text_check() {
             Ok(rows(vec![caption])),
         )]);
         let mut c = authorized_fixture(&a, rpc).await;
-        let random_id = c.outbox.stage(PEER, "test".into(), None, None).unwrap();
+        let random_id = c
+            .outbox
+            .stage(PEER, "test".into(), None, SendOptions::default(), None)
+            .unwrap();
         c.ack(random_id, ID).await.unwrap();
         assert!(matches!(
             events.try_recv(),
@@ -619,7 +622,10 @@ async fn only_durably_acknowledged_sends_can_be_selected_and_flood_wait_blocks_w
     let vault = Arc::new(TestVault::default());
     let (a, mut events) = account(vault.clone());
     let mut c = authorized_fixture(&a, scripted(vec![])).await;
-    let random_id = c.outbox.stage(PEER, "test".into(), None, None).unwrap();
+    let random_id = c
+        .outbox
+        .stage(PEER, "test".into(), None, SendOptions::default(), None)
+        .unwrap();
     vault.reject.store(true, Ordering::Relaxed);
     assert_eq!(
         c.ack(random_id, ID).await,
@@ -966,6 +972,7 @@ async fn offline_queue_rejections_keep_read_and_send_requests_separate() {
         request: 9,
         text: "fixture".into(),
         reply_to: None,
+        options: SendOptions::default(),
         draft: None,
     }))
     .unwrap();

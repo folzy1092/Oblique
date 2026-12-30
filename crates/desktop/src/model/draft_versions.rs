@@ -69,10 +69,13 @@ impl Model {
                     .get(&peer)
                     .is_some_and(|v| v.consumed(submitted.request))
             {
-                if self.composer(peer) == submitted.text
-                    && self.replies.get(&peer).copied() == submitted.reply
-                {
-                    self.replies.remove(&peer);
+                if self.composer(peer) == submitted.text {
+                    if self.send_options(peer) == submitted.selected {
+                        self.send_options.remove(&peer);
+                    }
+                    if self.replies.get(&peer).copied() == submitted.reply {
+                        self.replies.remove(&peer);
+                    }
                 }
                 self.draft_changed |= self.drafts.remove(&peer.0).is_some();
                 self.draft_changed |= self.resume.view.set_cursor(peer, None);

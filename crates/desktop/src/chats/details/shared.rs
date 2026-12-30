@@ -249,7 +249,7 @@ pub(super) fn show(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> Option<M
         if page.hits.is_empty() && page.done {
             let empty = match (page.kind, query.is_empty()) {
                 (_, false) => "Нет совпадений",
-                (Kind::File, true) => "Нет доступных текстовых файлов",
+                (Kind::File, true) => "Нет доступных файлов",
                 (Kind::Link, true) => "Нет сообщений с веб-ссылками",
             };
             ui.colored_label(p.muted, empty);

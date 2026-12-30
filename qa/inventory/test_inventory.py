@@ -6,7 +6,7 @@ import unittest
 
 from generate import serialize
 from settings import (BLOCKED, EXCEPTION, IN_PROGRESS, NOT_STARTED, MIG_COLUMNS, PARITY_COLUMNS,
-                      MARKERS, EXTRA, EXCLUDED, SECRETS, parse_default)
+                      MARKERS, EXTRA, EXCLUDED, SECRETS, parse_default, policy, rules)
 from source import ROOT
 
 
@@ -31,6 +31,11 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(len(rows), 351 + len(MARKERS) + len(EXTRA) + 1)
         self.assertEqual(sum(r["preset_domain"] != "-" for r in rows.values()), 154)
         self.assertEqual(sum(r["treatment"] == "map" for r in rows.values()), 222)
+        reviewed = rules(ROOT / "crates/migration/src/rules.rs")
+        self.assertEqual({key for key, row in rows.items() if row["treatment"] == "map"}, set(reviewed))
+        for key, row in rows.items():
+            expected = policy(key, key in reviewed, row["visibility"])
+            self.assertEqual((row["treatment"], row["reason"], row["status"]), expected, key)
         for key in EXCLUDED | SECRETS | MARKERS:
             self.assertEqual(rows[key]["new_key"], "-", key)
         for key in EXTRA:

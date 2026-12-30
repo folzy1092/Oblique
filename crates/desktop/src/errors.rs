@@ -4,6 +4,7 @@ use oblique_telegram::{Failure, VaultError};
 pub fn network(error: Failure) -> String {
     use Failure::*;
     match error {
+        Schedule => "Выберите время от 1 минуты до 30 дней вперёд. Для отправки сейчас снимите отсрочку.",
         Stale => "Аккаунт или экран изменился. Повторите действие в нужном чате.",
         Busy => "Очередь запросов заполнена. Подождите немного.",
         Stopped => "Сетевое соединение остановлено.",

@@ -1,4 +1,4 @@
-//! Deliberate exports of individual plain-text files in ordinary user dialogs.
+//! Explicit downloads of text and still image documents in ordinary user dialogs.
 //! No URL, filesystem path, file reference or access hash comes from the UI.
 use crate::{Event, Failure, MessageId, PeerId, chats, wire::Wire};
 use grammers_client::tl::{enums as e, functions as f, types as t};
@@ -14,6 +14,38 @@ const LIMIT: i32 = 256 * 1024;
 const MAX_SELECTIONS: usize = 2048;
 type Key = (PeerId, MessageId);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DocumentKind {
+    Text,
+    Png,
+    Jpeg,
+}
+
+impl DocumentKind {
+    /// Dimensions in the Telegram attributes can be absent or misleading.
+    /// Apply the same bound to the decoder's actual header before allocating.
+    pub fn valid_dimensions(w: u32, h: u32) -> bool {
+        (1..=2048).contains(&w) && (1..=2048).contains(&h) && w * h <= 2 * 1024 * 1024
+    }
+
+    fn accepts(self, storage: e::storage::FileType, bytes: &[u8]) -> bool {
+        use e::storage::FileType;
+        match (self, storage) {
+            (Self::Text, FileType::FileUnknown) => {
+                std::str::from_utf8(bytes).is_ok() && !bytes.contains(&0)
+            }
+            (Self::Png, FileType::FilePng) => {
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                    && bytes.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82")
+            }
+            (Self::Jpeg, FileType::FileJpeg) => {
+                bytes.starts_with(b"\xff\xd8\xff") && bytes.ends_with(b"\xff\xd9")
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct Metadata {
     key: Key,
@@ -25,6 +57,8 @@ struct Metadata {
     out: bool,
     name: String,
     size: usize,
+    kind: DocumentKind,
+    dimensions: Option<(u32, u32)>,
 }
 
 /// An opaque observed revision. Never serialize or use the displayed name as a path.
@@ -37,6 +71,30 @@ impl PartialEq for Document {
 }
 impl Eq for Document {}
 impl Document {
+    pub fn kind(&self) -> DocumentKind {
+        self.0.kind
+    }
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        self.0.dimensions
+    }
+    /// Synthetic-only. The worker requires pointer identity with an observed
+    /// selection, so this cannot be used to request a network download.
+    #[cfg(feature = "lab")]
+    pub fn lab_png(peer: PeerId, id: MessageId, size: usize) -> Self {
+        Self(Arc::new(Metadata {
+            key: (peer, id),
+            owner: 0,
+            id: 0,
+            dc: 0,
+            date: 0,
+            edited: None,
+            out: false,
+            name: "Пейзаж.png".into(),
+            size,
+            kind: DocumentKind::Png,
+            dimensions: None,
+        }))
+    }
     pub fn name(&self) -> &str {
         &self.0.name
     }
@@ -107,8 +165,15 @@ fn metadata(m: &t::Message, owner: i64) -> Option<(Metadata, &t::Document)> {
     let Some(e::Document::Document(file)) = &media.document else {
         return None;
     };
-    let [e::DocumentAttribute::Filename(name)] = file.attributes.as_slice() else {
-        return None;
+    use e::DocumentAttribute::{Filename, ImageSize};
+    let (name, dimensions) = match file.attributes.as_slice() {
+        [Filename(name)] => (name, None),
+        [Filename(name), ImageSize(d)] | [ImageSize(d), Filename(name)]
+            if DocumentKind::valid_dimensions(d.w as u32, d.h as u32) =>
+        {
+            (name, Some((d.w as u32, d.h as u32)))
+        }
+        _ => return None,
     };
     if file.id == 0
         || file.access_hash == 0
@@ -116,14 +181,21 @@ fn metadata(m: &t::Message, owner: i64) -> Option<(Metadata, &t::Document)> {
         || file.date <= 0
         || !(1..=512).contains(&file.file_reference.len())
         || !(1..=i64::from(LIMIT)).contains(&file.size)
-        || file.mime_type != "text/plain"
-        || file.thumbs.is_some()
+        || file.thumbs.as_ref().is_some_and(|t| t.len() > 8)
         || file.video_thumbs.is_some()
     {
         return None;
     }
     // No path punctuation, invisible directional overrides or double extensions.
-    let stem = name.file_name.strip_suffix(".txt")?;
+    let (stem, ext) = name.file_name.rsplit_once('.')?;
+    let kind = match (file.mime_type.as_str(), ext) {
+        ("text/plain", "txt") if dimensions.is_none() && file.thumbs.is_none() => {
+            DocumentKind::Text
+        }
+        ("image/png", "png") => DocumentKind::Png,
+        ("image/jpeg", "jpg" | "jpeg") => DocumentKind::Jpeg,
+        _ => return None,
+    };
     if stem.is_empty()
         || stem.len() > 96
         || stem.trim() != stem
@@ -144,6 +216,8 @@ fn metadata(m: &t::Message, owner: i64) -> Option<(Metadata, &t::Document)> {
             out: m.out,
             name: name.file_name.clone(),
             size: file.size as usize,
+            kind,
+            dimensions,
         },
         file,
     ))
@@ -224,13 +298,11 @@ async fn active(ticket: &Weak<()>) -> Result<(), Failure> {
     Ok(())
 }
 
-async fn revalidate(
-    wire: &Wire,
-    expected: &Metadata,
-    ticket: &Weak<()>,
-) -> Result<t::InputDocumentFileLocation, Failure> {
-    let (peer, id) = expected.key;
-    active(ticket).await?;
+/// Recheck restrictions for both participants in a direct user chat.
+pub(crate) async fn check_direct(wire: &Wire, peer: PeerId, owner: i64) -> Result<(), Failure> {
+    if peer.0 <= 0 || owner <= 0 || wire.session.owner()? != Some(owner) {
+        return Err(Failure::Denied);
+    }
     let input = chats::resolve(wire, peer).await?;
     let e::users::UserFull::Full(full) = wire
         .checked(&f::users::GetFullUser { id: input.into() })
@@ -248,8 +320,9 @@ async fn revalidate(
         || user.deleted
         || user.restricted
         || user.restriction_reason.is_some()
-        || user.is_self != (peer.0 == expected.owner)
+        || user.is_self != (peer.0 == owner)
         || info.id != peer.0
+        || info.blocked
         || info.noforwards_my_enabled
         || info.noforwards_peer_enabled
         || info.ttl_period.is_some()
@@ -259,6 +332,17 @@ async fn revalidate(
     {
         return Err(Failure::Denied);
     }
+    Ok(())
+}
+
+async fn revalidate(
+    wire: &Wire,
+    expected: &Metadata,
+    ticket: &Weak<()>,
+) -> Result<t::InputDocumentFileLocation, Failure> {
+    let (peer, id) = expected.key;
+    active(ticket).await?;
+    check_direct(wire, peer, expected.owner).await?;
     active(ticket).await?;
     let batch = wire
         .checked(&f::messages::GetMessages {
@@ -303,12 +387,9 @@ async fn fetch(
         return Err(Failure::Unsupported);
     };
     let bytes = Zeroizing::new(file.bytes);
-    // TL has no text storage type. Reject any specific media type or partial response.
-    if !matches!(file.r#type, e::storage::FileType::FileUnknown)
-        || bytes.len() != expected.size
-        || std::str::from_utf8(&bytes).is_err()
-        || bytes.contains(&0)
-    {
+    // Never infer a different type from a mismatched reply. The preview
+    // worker must additionally decode the entire image before displaying it.
+    if bytes.len() != expected.size || !expected.kind.accepts(file.r#type, &bytes) {
         return Err(Failure::Unsupported);
     }
     revalidate(wire, expected, ticket).await?;

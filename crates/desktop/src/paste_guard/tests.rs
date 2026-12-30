@@ -20,6 +20,43 @@ fn model() -> Model {
 }
 
 #[test]
+fn silent_override_expires_on_cancel_and_confirmation_binds_both_choices() {
+    use oblique_telegram::SendOptions;
+    let mut m = model();
+    m.update_composer(&Context::default(), B, "Пин-код: 1111".into());
+    m.send_silently(B);
+    assert!(m.guard.pending.take().is_some());
+    m.request_send(B);
+    assert!(!m.guard.pending.as_ref().unwrap().force_silent);
+    let selected = SendOptions {
+        silent: false,
+        no_webpage: true,
+        schedule_date: Some(i32::try_from(jiff::Timestamp::now().as_second() + 600).unwrap()),
+    };
+    m.set_send_options(B, selected);
+    m.confirm_send();
+    assert!(m.commands.is_empty());
+    m.send_silently(B);
+    m.set_send_options(
+        B,
+        SendOptions {
+            schedule_date: None,
+            ..selected
+        },
+    );
+    m.confirm_send();
+    assert!(m.commands.is_empty());
+    m.set_send_options(B, selected);
+    m.send_silently(B);
+    m.confirm_send();
+    assert!(
+        matches!(m.commands.as_slice(), [Command::Send {peer: B, draft: None, options, ..}] if options.silent && options.no_webpage && options.schedule_date == selected.schedule_date)
+    );
+    assert_eq!(m.send_options(B), selected);
+    assert_eq!(m.send_options(A), SendOptions::default());
+}
+
+#[test]
 fn signature_families_accept_synthetic_boundary_lengths() {
     // Construct repeated characters, never use live credential material.
     for (length, prefixes) in [
@@ -192,7 +229,7 @@ fn approval_is_single_use_and_bound_to_revision_reply_chat_and_scope() {
     m.confirm_send();
     m.request_send(B);
     assert!(matches!(m.commands.as_slice(),
-        [Command::Send {request:1, peer:B, reply_to:Some(MessageId(2)),text, draft:None}] if text=="Пин-код: 1111"));
+        [Command::Send {request:1, peer:B, reply_to:Some(MessageId(2)),text, draft:None, ..}] if text=="Пин-код: 1111"));
     m.commands.clear();
     m.ingest(
         m.scope,
@@ -216,6 +253,7 @@ fn approval_is_single_use_and_bound_to_revision_reply_chat_and_scope() {
     m.ingest(
         m.scope,
         Event::Pending {
+            options: Default::default(),
             request: Some(2),
             peer: B,
             random_id: 44,
@@ -242,6 +280,7 @@ fn stage_last_send(m: &mut Model) {
     m.ingest(
         m.scope,
         Event::Pending {
+            options: Default::default(),
             peer,
             request: Some(request),
             random_id: peer.0,

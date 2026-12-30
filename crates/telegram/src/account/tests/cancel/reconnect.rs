@@ -27,6 +27,7 @@ async fn send_from_the_previous_frame_cannot_cross_an_unpolled_restore() {
                     f::messages::SendMessage::CONSTRUCTOR_ID => {
                         let send = f::messages::SendMessage::from_boxed_bytes(&bytes).unwrap();
                         assert_eq!(send.message, "current frame");
+                        assert!(!send.silent && !send.no_webpage);
                         assert!(trace.replace(Some(send.random_id)).is_none());
                         Ok(e::Updates::UpdateShort(t::UpdateShort {
                             update: t::UpdateMessageId {
@@ -45,11 +46,12 @@ async fn send_from_the_previous_frame_cannot_cross_an_unpolled_restore() {
     });
     let ui = async move {
         let scope = client.scope();
-        let send = |request, text: &str| Command::Send {
+        let send = |request, text: &str, options| Command::Send {
             request,
             peer: PeerId(6),
             text: text.into(),
             reply_to: None,
+            options,
             draft: None,
         };
         expect_auth(&mut client, Auth::Offline).await;
@@ -62,7 +64,14 @@ async fn send_from_the_previous_frame_cannot_cross_an_unpolled_restore() {
         while client.events.len() < 2 {
             tokio::task::yield_now().await;
         }
-        client.submit(scope, send(41, "previous frame")).unwrap();
+        let stale = SendOptions {
+            silent: true,
+            no_webpage: true,
+            schedule_date: None,
+        };
+        client
+            .submit(scope, send(41, "previous frame", stale))
+            .unwrap();
         expect_auth(&mut client, Auth::Offline).await;
         expect_auth(&mut client, Auth::Authorized).await;
         assert!(matches!(
@@ -77,17 +86,21 @@ async fn send_from_the_previous_frame_cannot_cross_an_unpolled_restore() {
         assert!(vault.load(scope.account, Record::Outbox).unwrap().is_none());
         assert!(client.poll().unwrap().is_none());
 
-        client.submit(scope, send(42, "current frame")).unwrap();
+        client
+            .submit(scope, send(42, "current frame", SendOptions::default()))
+            .unwrap();
         let Event::Pending {
             request: Some(42),
             peer: PeerId(6),
             random_id,
             text,
+            options,
         } = next(&mut client).await
         else {
             panic!("expected a new send intent");
         };
         assert_eq!(text, "current frame");
+        assert_eq!(options, SendOptions::default());
         assert!(matches!(
             next(&mut client).await,
             Event::Sent {

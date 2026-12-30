@@ -45,6 +45,7 @@ fn appearance(active: &Settings) -> Settings {
 // Show clipboard changes even when the detailed comparison is collapsed.
 fn gesture_changes(ui: &mut egui::Ui, active: Theme, preview: Theme) {
     let mut copy = false;
+    let mut forward = false;
     for (direction, outgoing) in [("Входящие", false), ("Исходящие", true)] {
         let before = active.double_click(outgoing);
         let after = preview.double_click(outgoing);
@@ -55,7 +56,13 @@ fn gesture_changes(ui: &mut egui::Ui, active: Theme, preview: Theme) {
                 after.label(outgoing)
             ));
             copy |= after == DoubleClick::Copy;
+            forward |= after == DoubleClick::Forward;
         }
+    }
+    if forward {
+        ui.weak(
+            "Двойной щелчок откроет выбор получателя. Для пересылки потребуется подтверждение.",
+        );
     }
     if copy {
         ui.weak("При двойном щелчке текст сообщения попадёт в системный буфер обмена, если копирование разрешено.");
@@ -76,7 +83,15 @@ fn preset_avatar(ui: &mut egui::Ui, plan: &Plan, p: Palette) {
     for (label, shape) in [("Oblique", kind as u8), ("MawGram 0.7.0", 6)] {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(27.), egui::Sense::hover());
-            crate::avatar::draw(ui, rect.center(), 12., shape, None, p.primary);
+            crate::avatar::draw(
+                ui,
+                rect.center(),
+                12.,
+                shape,
+                p.avatar_corners,
+                None,
+                p.primary,
+            );
             ui.label(format!(
                 "{label} · {}",
                 crate::avatar::LABELS[usize::from(shape)]
@@ -103,7 +118,7 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
         1 => "плавные",
         _ => "выразительные",
     };
-    let shape = |n: u8| crate::avatar::LABELS[usize::from(n.min(8))];
+    let shape = |t: Theme| crate::avatar::label(t.shape, t.avatar_corners);
     let wall = |n| match n {
         -1 => "случайно".to_owned(),
         0 => "выкл.".to_owned(),
@@ -112,7 +127,7 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
     for (label, before, after) in [
         ("Стиль", a.mode.name(), b.mode.name()),
         ("Тема", scheme(a.night), scheme(b.night)),
-        ("Форма аватара", shape(a.shape), shape(b.shape)),
+        ("Форма аватара", shape(a), shape(b)),
         ("Эффекты", intensity(a.intensity), intensity(b.intensity)),
     ] {
         if before != after {
@@ -139,6 +154,12 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
             " %",
         ),
         ("Скругление", a.radius.into(), b.radius.into(), ""),
+        (
+            "Скругление аватара",
+            a.avatar_corners.into(),
+            b.avatar_corners.into(),
+            "",
+        ),
         ("Скорость наведения", a.speed.into(), b.speed.into(), " %"),
         (
             "Частота эффектов",
@@ -165,6 +186,12 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
         ("Статичный фон", wa.still(), wb.still()),
         ("Вращение аватара", a.spin, b.spin),
         ("Скрывать аватары в списке", a.hide_avatars, b.hide_avatars),
+        (Theme::NAME_ACCENT, a.name_accent, b.name_accent),
+        (
+            Theme::EXACT_UNREAD,
+            a.disable_number_rounding,
+            b.disable_number_rounding,
+        ),
         ("Секунды в сообщениях", a.seconds, b.seconds),
         ("Счётчик символов", a.chars_counter, b.chars_counter),
         ("Значок правки", a.edited_icon, b.edited_icon),
@@ -367,6 +394,9 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         animation_fps: profile.integer("maw_anim_fps").unwrap_or(144) as u8,
         motion: profile.bool("maw_anim_hover").unwrap_or(true),
         shape: profile.integer("maw_avatar_shape").unwrap_or(1) as u8,
+        avatar_corners: profile.integer("avatar_corners").unwrap_or(28) as u8,
+        name_accent: profile.bool("name_accent").unwrap_or(false),
+        disable_number_rounding: profile.bool("disable_number_rounding").unwrap_or(false),
         spin: profile.bool("maw_avatar_rotate").unwrap_or(false),
         seconds: profile.bool("time_with_seconds").unwrap_or(true),
         chars_counter: profile.bool("chars_counter").unwrap_or(true),
@@ -1419,7 +1449,7 @@ mod tests {
     }
 
     #[test]
-    fn double_click_preview_discloses_clipboard_and_inactive_choices_before_apply() {
+    fn double_click_preview_discloses_clipboard_and_forward_confirmation_before_apply() {
         let tmp = tempfile::tempdir().unwrap();
         let root = crate::lab_dir(&tmp).unwrap();
         let source = root.join("actions.mawpreset");
@@ -1446,11 +1476,17 @@ mod tests {
                 .iter()
                 .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(text)))
         };
-        assert!(shown("Ответить → Копировать"));
-        assert!(shown("системный буфер обмена"));
-        assert!(shown("Ответить → Пересылка недоступна"));
-        assert!(!root.join("selection").exists());
+        let missing = [
+            "Ответить → Копировать",
+            "системный буфер обмена",
+            "Ответить → Переслать…",
+            "потребуется подтверждение",
+        ]
+        .into_iter()
+        .find(|text| !shown(text));
         frame.drop_without_applying_deltas();
+        assert_eq!(missing, None);
+        assert!(!root.join("selection").exists());
     }
 
     #[test]

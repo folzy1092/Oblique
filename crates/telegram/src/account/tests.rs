@@ -11,7 +11,7 @@ use grammers_session::types::PeerInfo;
 
 use super::*;
 use crate::wire::Script;
-use crate::{Scope, Telegram, VaultError};
+use crate::{Scope, SendOptions, Telegram, VaultError};
 
 type TestRecords = HashMap<(AccountId, Record), Vec<u8>>;
 
@@ -494,8 +494,136 @@ async fn qr_authorization_to_dialog_history_and_restart() {
     assert!(AccountSession::open(vault.as_ref(), account.id, 1).is_err());
 }
 
+#[test]
+fn legacy_outbox_defaults_only_when_options_are_absent() {
+    let account = AccountId(2);
+    let vault = Arc::new(TestVault::default());
+    let mut data = serde_json::json!({
+        "version": 1, "account": 2, "owner": 5, "retry_until": 0,
+        "pending": [{"peer": 6, "random_id": 42, "text": "old", "reply_to": null}]
+    });
+    let open = |data: &serde_json::Value| {
+        vault
+            .commit(account, Record::Outbox, &serde_json::to_vec(data).unwrap())
+            .unwrap();
+        Outbox::open(vault.clone(), account)
+    };
+    let mut outbox = open(&data).unwrap();
+    let options = SendOptions {
+        silent: true,
+        no_webpage: false,
+        schedule_date: None,
+    };
+    let id = outbox
+        .stage(PeerId(6), "new".into(), None, options, None)
+        .unwrap();
+    let restored = Outbox::open(vault.clone(), account).unwrap();
+    assert_eq!(restored.lookup(42).unwrap().options, SendOptions::default());
+    assert_eq!(restored.lookup(id).unwrap().options, options);
+    let encoded = vault.load(account, Record::Outbox).unwrap().unwrap();
+    let journal: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(journal["pending"][0], data["pending"][0]);
+
+    for invalid in [
+        serde_json::json!(null),
+        serde_json::json!({"silent": true}),
+        serde_json::json!({"silent": true, "no_webpage": false, "unknown": true}),
+        serde_json::json!({"silent": true, "no_webpage": false, "schedule_date": null}),
+        serde_json::json!({"silent": true, "no_webpage": false, "schedule_date": 0}),
+    ] {
+        data["pending"][0]["options"] = invalid;
+        assert!(matches!(
+            open(&data),
+            Err(Failure::Vault(VaultError::Corrupt))
+        ));
+    }
+}
+
 #[tokio::test]
 async fn failed_send_restart_and_retry_reuse_the_durable_intent() {
+    for silent in [false, true] {
+        for no_webpage in [false, true] {
+            check_retry(SendOptions {
+                silent,
+                no_webpage,
+                schedule_date: None,
+            })
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn scheduled_send_retries_the_exact_date_and_never_acks_a_live_message() {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    check_retry(SendOptions {
+        silent: true,
+        no_webpage: true,
+        schedule_date: Some(i32::try_from(now + 600).unwrap()),
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn expired_schedule_never_reaches_wire_and_remains_abortable() {
+    let vault = Arc::new(TestVault::default());
+    let (a, mut events) = account(vault.clone());
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let now = i32::try_from(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    for date in [now - 1, now + 30, now + 31 * 86400, i32::MAX] {
+        assert_eq!(
+            c.command(Command::Send {
+                request: 1,
+                peer: PeerId(6),
+                text: "late".to_owned(),
+                reply_to: None,
+                options: SendOptions {
+                    schedule_date: Some(date),
+                    ..Default::default()
+                },
+                draft: None,
+            })
+            .await,
+            Err(Failure::Schedule)
+        );
+    }
+    assert!(events.try_recv().is_err());
+    assert!(vault.load(a.id, Record::Outbox).unwrap().is_none());
+    drop(c);
+    // Simulate reopening after the original time. Never retry as an instant message.
+    let journal = serde_json::json!({
+        "version": 1, "account": 2, "owner": 5, "retry_until": 0,
+        "pending": [{"peer": 6, "random_id": 42, "text": "old", "reply_to": null,
+            "options": {"silent":false,"no_webpage":true,"schedule_date":now - 1}}]
+    });
+    vault
+        .commit(a.id, Record::Outbox, &serde_json::to_vec(&journal).unwrap())
+        .unwrap();
+    let mut c = fixture(&a, scripted(vec![]));
+    c.outbox.bind(Some(5)).unwrap();
+    c.auth = Auth::Authorized;
+    assert_eq!(c.command(Command::Retry(42)).await, Err(Failure::Schedule));
+    assert!(
+        Outbox::open(vault.clone(), a.id)
+            .unwrap()
+            .lookup(42)
+            .is_some()
+    );
+    c.command(Command::Abort(42)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Aborted(42))));
+    assert!(Outbox::open(vault, a.id).unwrap().pending().is_empty());
+}
+
+async fn check_retry(options: SendOptions) {
     let vault = Arc::new(TestVault::default());
     let (account, mut events) = account(vault.clone());
     let trace = Rc::new(RefCell::new(Vec::new()));
@@ -509,6 +637,12 @@ async fn failed_send_restart_and_retry_reuse_the_durable_intent() {
                 .lookup(sent.random_id)
                 .expect("durability before RPC");
             assert_eq!(intent.peer, PeerId(6));
+            assert_eq!(intent.options, options);
+            assert_eq!(sent.silent, options.silent);
+            assert_eq!(sent.no_webpage, options.no_webpage);
+            assert_eq!(sent.schedule_date, options.schedule_date);
+            assert!(sent.schedule_repeat_period.is_none());
+            assert_eq!(sent.message, "https://example.invalid/fixture");
             assert!(sent.allow_paid_stars.is_none() && !sent.allow_paid_floodskip);
             assert!(sent.reply_to.is_some());
             trace.borrow_mut().push(sent.random_id);
@@ -534,8 +668,9 @@ async fn failed_send_restart_and_retry_reuse_the_durable_intent() {
     let send = || Command::Send {
         request: 1,
         peer: PeerId(6),
-        text: "fixture".into(),
+        text: "https://example.invalid/fixture".into(),
         reply_to: Some(MessageId(1)),
+        options,
         draft: None,
     };
     vault.reject.store(true, Ordering::Relaxed);
@@ -550,11 +685,13 @@ async fn failed_send_restart_and_retry_reuse_the_durable_intent() {
     let Event::Pending {
         random_id,
         request: Some(1),
+        options: pending_options,
         ..
     } = events.try_recv().unwrap()
     else {
         panic!()
     };
+    assert_eq!(pending_options, options);
     drop(c);
     let mut c = fixture(&account, transport(false));
     assert_eq!(trace.borrow().len(), 1);
@@ -568,13 +705,19 @@ async fn failed_send_restart_and_retry_reuse_the_durable_intent() {
         Err(Failure::State)
     );
     assert_eq!(&*trace.borrow(), &[random_id, random_id]);
-    assert!(matches!(
-        events.try_recv(),
-        Ok(Event::Sent {
-            id: MessageId(72),
-            ..
-        })
-    ));
+    if let Some(expected) = options.schedule_date {
+        assert!(matches!(events.try_recv(), Ok(Event::ScheduleAccepted {
+            peer: PeerId(6), random_id: ack, schedule_date,
+        }) if ack == random_id && schedule_date == expected));
+    } else {
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::Sent {
+                id: MessageId(72),
+                ..
+            })
+        ));
+    }
     assert!(events.try_recv().is_err());
     assert!(
         Outbox::open(vault, account.id)
@@ -591,7 +734,13 @@ async fn flood_wait_survives_restart_and_abort_is_local() {
     let mut c = authorized_fixture(&account, scripted(vec![])).await;
     let id = c
         .outbox
-        .stage(PeerId(6), "fixture".into(), None, None)
+        .stage(
+            PeerId(6),
+            "fixture".into(),
+            None,
+            SendOptions::default(),
+            None,
+        )
         .unwrap();
     c.outbox.defer(3600).unwrap();
     assert!(matches!(
@@ -699,6 +848,7 @@ fn offline_worker_rejects_stale_dispatch_and_cancels_with_backpressure() {
                 peer: PeerId(6),
                 text: "🙂".repeat(2049),
                 reply_to: None,
+                options: SendOptions::default(),
                 draft: None,
             }
         ),
@@ -843,6 +993,8 @@ mod cancel;
 mod confirmation;
 mod documents;
 mod encrypted;
+mod forward;
 mod mutations;
 mod paging;
 mod preflight;
+mod shot;

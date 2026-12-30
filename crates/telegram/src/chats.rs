@@ -440,11 +440,12 @@ pub(crate) async fn history(
         if full && id > 0 && (offset_id == 0 || id < offset_id) && next.is_none_or(|n| id < n.0) {
             next = Some(MessageId(id));
         }
-        if let e::Message::Message(m) = &raw {
-            if restricted(m) && m.id > 0 {
-                revoked.push(m.id);
-                continue;
-            }
+        if let e::Message::Message(m) = &raw
+            && restricted(m)
+            && m.id > 0
+        {
+            revoked.push(m.id);
+            continue;
         }
         targets.observe(&raw, owner)?;
         let document = targets.documents.get(&raw, wire.session.home_dc_id()?);
@@ -531,10 +532,12 @@ fn reply(id: MessageId) -> e::InputReplyTo {
 
 pub(crate) async fn send(wire: &Wire, item: &Intent) -> Result<MessageId, Failure> {
     let reference = resolve(wire, item.peer).await?;
+    // The intent may have waited for a connection, a UI slot or an explicit retry.
+    item.options.check_schedule()?;
     let response = wire
         .invoke(&f::messages::SendMessage {
-            no_webpage: false,
-            silent: false,
+            no_webpage: item.options.no_webpage,
+            silent: item.options.silent,
             background: false,
             clear_draft: false,
             noforwards: false,
@@ -547,7 +550,7 @@ pub(crate) async fn send(wire: &Wire, item: &Intent) -> Result<MessageId, Failur
             random_id: item.random_id,
             reply_markup: None,
             entities: None,
-            schedule_date: None,
+            schedule_date: item.options.schedule_date,
             schedule_repeat_period: None,
             send_as: None,
             quick_reply_shortcut: None,

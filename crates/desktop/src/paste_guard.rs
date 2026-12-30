@@ -39,6 +39,8 @@ impl Default for Guard {
 }
 
 pub struct Prompt {
+    selected: oblique_telegram::SendOptions,
+    pub force_silent: bool,
     scope: Scope,
     pub peer: PeerId,
     reply: Option<MessageId>,
@@ -46,9 +48,11 @@ pub struct Prompt {
 }
 
 impl Prompt {
-    pub fn new(m: &Model, peer: PeerId) -> Self {
+    pub fn new(m: &Model, peer: PeerId, force_silent: bool) -> Self {
         Self {
             scope: m.scope,
+            selected: m.send_options(peer),
+            force_silent,
             peer,
             reply: m.replies.get(&peer).copied(),
             text: Zeroizing::new(m.composer(peer).to_owned()),
@@ -57,6 +61,7 @@ impl Prompt {
 
     pub fn current(&self, m: &Model) -> bool {
         self.scope == m.scope
+            && self.selected == m.send_options(self.peer)
             && self.reply == m.replies.get(&self.peer).copied()
             && self.text.as_str() == m.composer(self.peer)
             && m.auth == Auth::Authorized
@@ -188,6 +193,15 @@ pub fn confirm(ctx: &Context, m: &mut Model, split: bool, p: Palette) {
                 m.scope.account.0,
                 crate::model::short_line(&chat.title, 60)
             ));
+        }
+        if let Some(date) = prompt.selected.schedule_date {
+            ui.label(format!("Отправка {}", crate::chats::schedule::label(date)));
+        }
+        if prompt.force_silent || prompt.selected.silent {
+            ui.label("Без звука");
+        }
+        if prompt.selected.no_webpage {
+            ui.label("Без превью ссылок");
         }
         ui.label(concat!(
             "Сообщение может содержать токен, ключ или пароль. ",

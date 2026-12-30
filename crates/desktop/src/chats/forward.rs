@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! A single explicit, attributed forward. Never queue a retry.
+use super::{active_window, shot};
+use crate::model::{Model, dialog_search};
+use eframe::egui;
+use oblique_telegram::{Dialog, Failure, Message, MessageId, PeerId, Scope};
+use std::sync::Arc;
+use zeroize::{Zeroize, Zeroizing};
+
+struct Recipient {
+    peer: PeerId,
+    title: Zeroizing<String>,
+}
+
+pub(crate) struct Forward {
+    scope: Scope,
+    source: Message,
+    query: Zeroizing<String>,
+    recipient: Option<Recipient>,
+    silent: bool,
+    pending: Option<(u64, Arc<()>)>,
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        self.source.text.zeroize();
+    }
+}
+
+fn eligible(d: &Dialog, source: PeerId) -> bool {
+    d.peer.0 > 0 && d.peer != source && d.group.is_none() && !d.title.trim().is_empty()
+}
+
+impl Forward {
+    fn current(&self, m: &Model) -> bool {
+        self.scope == m.scope
+            && m.shot.is_none()
+            && shot::available(m, self.source.peer)
+            && shot::loaded(m, self.source.peer, self.source.id)
+                .is_some_and(|(_, row)| row == &self.source)
+            && self.recipient.as_ref().is_none_or(|r| {
+                m.dialog(r.peer).is_some_and(|d| {
+                    d.peer == r.peer && eligible(d, self.source.peer) && d.title == *r.title
+                })
+            })
+    }
+
+    fn confirm(&mut self, m: &mut Model) {
+        if self.pending.is_some() || !self.current(m) {
+            return;
+        }
+        let Some(r) = &self.recipient else { return };
+        let ticket = Arc::new(());
+        let id = m.enqueue_forward(
+            self.source.clone(),
+            r.peer,
+            self.silent,
+            Arc::downgrade(&ticket),
+        );
+        self.pending = Some((id, ticket));
+    }
+}
+
+pub(crate) fn begin(m: &mut Model, peer: PeerId, id: MessageId) {
+    if m.forward.is_some() || m.shot.is_some() || !shot::available(m, peer) {
+        return;
+    }
+    let Some((_, row)) = shot::loaded(m, peer, id) else {
+        return;
+    };
+    if row.peer != peer || !shot::candidate(row) {
+        return;
+    }
+    m.forward = Some(Forward {
+        scope: m.scope,
+        source: row.clone(),
+        query: Default::default(),
+        recipient: None,
+        silent: false,
+        pending: None,
+    });
+}
+
+pub(crate) const UNCERTAIN: &str =
+    "Пересылка не подтверждена. Перед повтором проверьте чат получателя.";
+
+pub(crate) fn cancel(m: &mut Model) {
+    if m.forward.take().is_some_and(|f| f.pending.is_some()) {
+        m.error = true;
+        m.notice = Some(UNCERTAIN.into());
+    }
+}
+
+pub(crate) fn revoke(m: &mut Model) {
+    if m.forward.as_ref().is_some_and(|f| !f.current(m)) {
+        cancel(m);
+    }
+}
+
+pub(crate) fn finished(m: &mut Model, request: u64, result: Result<(), Failure>) {
+    revoke(m);
+    if m.forward
+        .as_ref()
+        .and_then(|f| f.pending.as_ref())
+        .map(|p| p.0)
+        != Some(request)
+    {
+        return;
+    }
+    m.forward = None;
+    m.error = result.is_err();
+    let success = "Сообщение переслано.";
+    #[cfg(feature = "lab")]
+    let success = if m.offline_fixture {
+        "Стенд · пересылка проверена без отправки."
+    } else {
+        success
+    };
+    m.notice = Some(
+        match result {
+            Ok(()) => success,
+            Err(Failure::Denied | Failure::Stale) => {
+                "Не удалось подтвердить права или исходное сообщение."
+            }
+            Err(_) => UNCERTAIN,
+        }
+        .into(),
+    );
+}
+
+pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
+    revoke(m);
+    let Some(f) = m.forward.as_ref() else { return };
+    if !ctx.input(active_window)
+        || (!split && m.secondary == Some(f.source.peer))
+        || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        cancel(m);
+        return;
+    }
+    let mut f = m.forward.take().unwrap();
+    let mut close = false;
+    let mut confirm = false;
+    let dialog = egui::Modal::new(egui::Id::unique((
+        "forward",
+        f.scope,
+        f.source.peer,
+        f.source.id.0,
+    )))
+    .show(ctx, |ui| {
+        ui.set_width((ctx.content_rect().width() - 70.).clamp(240., 460.));
+        let height = (ctx.content_rect().height() - 295.).clamp(65., 350.);
+        if let Some(r) = &f.recipient {
+            ui.heading("Переслать сообщение?");
+            ui.add(
+                egui::Label::new(egui::RichText::new(r.title.as_str()).strong())
+                    .truncate()
+                    .selectable(false),
+            );
+            ui.monospace(format!("ID {}", r.peer.0));
+            ui.weak("Telegram может показать имя автора и ссылку на его профиль.");
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(f.source.text.as_str())
+                            .wrap()
+                            .selectable(false),
+                    );
+                });
+            ui.separator();
+            if f.pending.is_some() {
+                ui.label("Проверяем права и пересылаем…");
+                ui.weak("Закрытие окна не отзовёт уже отправленное сообщение.");
+                close = ui.button("Закрыть").clicked();
+            } else {
+                ui.checkbox(&mut f.silent, "Без звука");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Назад").clicked() {
+                        f.recipient = None;
+                    }
+                    close = ui.button("Отмена").clicked();
+                    confirm = ui.button("Переслать").clicked();
+                });
+            }
+        } else {
+            ui.heading("Кому переслать?");
+            ui.weak("Личные чаты из загруженного списка");
+            ui.add(
+                egui::TextEdit::singleline(&mut *f.query)
+                    .hint_text("Поиск по имени")
+                    .char_limit(80)
+                    .desired_width(f32::INFINITY),
+            );
+            let query = Zeroizing::new(f.query.trim().to_lowercase());
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .show(ui, |ui| {
+                    let mut empty = true;
+                    for (count, d) in m
+                        .dialogs
+                        .iter()
+                        .filter(|d| {
+                            eligible(d, f.source.peer)
+                                && (query.is_empty() || dialog_search::contains(&d.title, &query))
+                        })
+                        .take(51)
+                        .enumerate()
+                    {
+                        if count == 50 {
+                            ui.weak("Уточните имя для поиска остальных чатов.");
+                            break;
+                        }
+                        empty = false;
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 30.],
+                                egui::Button::new(format!("{} · {}", d.peer.0, d.title)).truncate(),
+                            )
+                            .clicked()
+                        {
+                            f.recipient = Some(Recipient {
+                                peer: d.peer,
+                                title: Zeroizing::new(d.title.clone()),
+                            });
+                        }
+                    }
+                    if empty {
+                        ui.weak("Подходящих чатов нет.");
+                    }
+                });
+            close = ui.button("Отмена").clicked();
+        }
+    });
+    if close || dialog.should_close() {
+        m.forward = Some(f);
+        cancel(m);
+        return;
+    }
+    if confirm {
+        f.confirm(m);
+        ctx.request_repaint();
+    }
+    m.forward = Some(f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::fixture;
+    use oblique_telegram::{AccountId, Auth, Command, Event};
+
+    fn picked() -> (Model, Forward) {
+        let mut m = Model::new(Scope {
+            account: AccountId(2),
+            generation: 3,
+        });
+        fixture::load(&mut m, 3, 10);
+        begin(&mut m, PeerId(1), MessageId(6));
+        let mut f = m.forward.take().unwrap();
+        f.confirm(&mut m);
+        assert!(m.commands.is_empty());
+        let d = m.dialog(PeerId(2)).unwrap();
+        f.recipient = Some(Recipient {
+            peer: d.peer,
+            title: Zeroizing::new(d.title.clone()),
+        });
+        f.silent = true;
+        (m, f)
+    }
+
+    #[test]
+    fn only_a_confirmed_current_recipient_can_receive_the_exact_row_once() {
+        let (mut m, mut f) = picked();
+        f.confirm(&mut m);
+        f.confirm(&mut m);
+        assert_eq!(m.commands.len(), 1);
+        let Some(Command::Forward {
+            ref source,
+            destination,
+            silent,
+            ref ticket,
+            request,
+        }) = m.commands.pop()
+        else {
+            panic!()
+        };
+        assert!(*source == f.source && destination == PeerId(2) && silent);
+        m.forward = Some(f);
+        let wrong = Scope {
+            generation: 4,
+            ..m.scope
+        };
+        m.ingest(
+            wrong,
+            Event::Forwarded {
+                request,
+                result: Ok(()),
+            },
+        );
+        finished(&mut m, request + 1, Ok(()));
+        assert!(m.forward.is_some() && ticket.strong_count() == 1);
+        finished(&mut m, request, Ok(()));
+        assert!(m.forward.is_none() && !m.error && ticket.strong_count() == 0);
+    }
+
+    #[test]
+    fn changed_destination_source_and_generation_fail_closed_before_confirmation() {
+        for case in 0..5 {
+            let (mut m, mut f) = picked();
+            match case {
+                0 => m
+                    .dialogs
+                    .iter_mut()
+                    .find(|d| d.peer == PeerId(2))
+                    .unwrap()
+                    .title
+                    .push('!'),
+                1 => m.timelines.get_mut(&PeerId(1)).unwrap().rows[5]
+                    .text
+                    .push('!'),
+                2 => m.scope.generation += 1,
+                3 => f.recipient.as_mut().unwrap().peer = PeerId(1),
+                _ => m.primary = None,
+            }
+            f.confirm(&mut m);
+            m.forward = Some(f);
+            revoke(&mut m);
+            assert!(m.commands.is_empty() && m.forward.is_none());
+        }
+    }
+
+    #[test]
+    fn network_failure_keeps_the_receipt_warning_with_or_without_offline_first() {
+        for offline in [true, false] {
+            let (mut m, mut f) = picked();
+            f.confirm(&mut m);
+            m.forward = Some(f);
+            if offline {
+                m.ingest(m.scope, Event::Auth(Auth::Offline));
+            }
+            m.fail("Сбой.");
+            assert!(m.forward.is_none());
+            assert_eq!(m.notice.unwrap(), format!("Сбой. {UNCERTAIN}"));
+        }
+    }
+
+    #[test]
+    fn revoke_in_flight_or_missing_receipt_never_retries() {
+        for case in 0..4 {
+            let (mut m, mut f) = picked();
+            f.confirm(&mut m);
+            m.forward = Some(f);
+            let Some(Command::Forward {
+                ref ticket,
+                request,
+                ..
+            }) = m.commands.pop()
+            else {
+                panic!()
+            };
+            match case {
+                0 => cancel(&mut m),
+                1 => m.ingest(m.scope, Event::Auth(Auth::Offline)),
+                2 => m.ingest(
+                    m.scope,
+                    Event::Deleted {
+                        peer: Some(PeerId(1)),
+                        ids: vec![MessageId(6)],
+                    },
+                ),
+                _ => finished(&mut m, request, Err(Failure::Unconfirmed)),
+            }
+            finished(&mut m, request, Ok(()));
+            assert!(m.commands.is_empty() && m.forward.is_none() && ticket.strong_count() == 0);
+            assert_eq!(m.notice.as_deref(), Some(UNCERTAIN));
+        }
+    }
+}
+
+#[cfg(test)]
+mod interaction;

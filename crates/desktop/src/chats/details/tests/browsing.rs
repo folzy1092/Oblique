@@ -148,7 +148,7 @@ fn shared_files_require_a_real_document_and_links_wait_for_loading() {
     text.text = "notes.txt https://example.invalid".into();
     m.ingest(m.scope, Network::Message(text));
     let out = click(&ctx, &mut m, &mut s, size, "Файлы");
-    assert!(position(&out, "Нет доступных текстовых файлов").is_some());
+    assert!(position(&out, "Нет доступных файлов").is_some());
     assert!(m.save_document.is_none());
     click(&ctx, &mut m, &mut s, size, "Ссылки");
     m.timelines.get_mut(&peer).unwrap().loading = true;

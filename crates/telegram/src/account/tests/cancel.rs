@@ -306,7 +306,13 @@ async fn cancellation_during_verification_cannot_replace_the_session_or_outbox()
         let (client, mut commands) = handle(&actor, events);
         let mut old = authorized_fixture(&actor, scripted(vec![])).await;
         old.outbox
-            .stage(PeerId(6), "queued".into(), None, None)
+            .stage(
+                PeerId(6),
+                "queued".into(),
+                None,
+                SendOptions::default(),
+                None,
+            )
             .unwrap();
         drop(old);
         vault

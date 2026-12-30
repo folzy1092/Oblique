@@ -76,7 +76,13 @@ async fn mismatched_session_bad_state_and_outbox_are_rejected_before_transport()
     let mut outbox = Outbox::open(vault, worker.id).unwrap();
     outbox.bind(Some(9)).unwrap();
     outbox
-        .stage(PeerId(6), "synthetic".into(), None, None)
+        .stage(
+            PeerId(6),
+            "synthetic".into(),
+            None,
+            SendOptions::default(),
+            None,
+        )
         .unwrap();
     assert_eq!(rejected_before_transport(&worker).await, Failure::Identity);
     assert!(events.try_recv().is_err());

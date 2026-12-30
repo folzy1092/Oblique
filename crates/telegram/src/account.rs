@@ -470,6 +470,8 @@ impl<'a> Connected<'a> {
                 // A generic error could dismiss an unrelated new dialog.
                 match scope {
                     crate::FailureScope::Send(..)
+                    | crate::FailureScope::Forward(..)
+                    | crate::FailureScope::Shot(..)
                     | crate::FailureScope::Read(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
@@ -596,6 +598,38 @@ impl<'a> Connected<'a> {
                     messages,
                 }
             }
+            Command::Forward {
+                request,
+                ref source,
+                destination,
+                silent,
+                ref ticket,
+            } => {
+                crate::forward::send(
+                    &self.wire,
+                    source,
+                    destination,
+                    silent,
+                    ticket,
+                    self.outbox.fresh_id()?,
+                )
+                .await?;
+                Event::Forwarded {
+                    request,
+                    result: Ok(()),
+                }
+            }
+            Command::CheckShot {
+                request,
+                ref rows,
+                ref ticket,
+            } => {
+                crate::shot::check(&self.wire, rows, ticket).await?;
+                Event::ShotChecked {
+                    request,
+                    result: Ok(()),
+                }
+            }
             Command::Download {
                 ref document,
                 ref ticket,
@@ -610,6 +644,7 @@ impl<'a> Connected<'a> {
                 peer,
                 ref mut text,
                 reply_to,
+                options,
                 ref mut draft,
             } => {
                 chats::resolve(&self.wire, peer).await?;
@@ -617,6 +652,7 @@ impl<'a> Connected<'a> {
                     peer,
                     std::mem::take(text),
                     reply_to,
+                    options,
                     draft.take().map(|draft| (request, draft)),
                 )?;
                 let pending = self
@@ -689,6 +725,18 @@ impl<'a> Connected<'a> {
         }
         if let Some(intent) = self.outbox.finish(random_id)? {
             let peer = intent.peer;
+            if let Some(schedule_date) = intent.options.schedule_date {
+                // Scheduled message IDs do not authorize actions against live history.
+                drop(intent);
+                return self
+                    .account
+                    .emit(Event::ScheduleAccepted {
+                        peer,
+                        random_id,
+                        schedule_date,
+                    })
+                    .await;
+            }
             self.targets.remember((peer, id), &intent.text);
             drop(intent);
             self.account
