@@ -12,6 +12,31 @@ const WAIT: Duration = Duration::from_millis(500);
 const MAX_HELD: usize = 128;
 const MAX_STREAMS: usize = 40_001;
 
+// Grammers installs these cursors before it projects the rows. Reject
+// invalid checkpoints while both the live state and the vault are intact.
+pub(super) fn check_common(
+    request: &f::updates::GetDifference,
+    response: &e::updates::Difference,
+) -> Result<(), Failure> {
+    use e::updates::Difference::*;
+    let e::updates::State::State(state) = match response {
+        Difference(d) => &d.state,
+        Slice(d) => &d.intermediate_state,
+        Empty(d) if d.date <= 0 || d.seq < 0 => return Err(Failure::Protocol),
+        Empty(_) | TooLong(_) => return Ok(()),
+    };
+    if state.pts <= 0
+        || state.pts < request.pts
+        || state.qts < request.qts.max(0)
+        || state.seq < 0
+        || state.date <= 0
+        || state.unread_count < 0
+    {
+        return Err(Failure::Protocol);
+    }
+    Ok(())
+}
+
 impl Connected<'_> {
     pub(super) async fn report_delay(&mut self, delayed: bool) -> Result<(), Failure> {
         if self.recovery.warned != delayed {
@@ -62,6 +87,7 @@ impl Connected<'_> {
         }
         // The view must accept the read barrier before the checkpoint may
         // move. Apply just the common state; channel cursors remain intact.
+        self.mutes.observe_server(state.date, Instant::now());
         self.reset_history(None).await?;
         self.boxes.apply_difference(
             t::updates::Difference {

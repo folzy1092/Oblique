@@ -2,7 +2,7 @@
 //! Read-only dialog overrides for one connection. No category defaults, sound
 //! settings, message previews or system notification policy are inferred here.
 use std::collections::{BTreeMap, HashMap};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use grammers_client::tl::enums as e;
 use grammers_session::updates::{UpdateAndPeers, UpdatesLike};
@@ -20,8 +20,8 @@ pub(crate) fn project(settings: &e::PeerNotifySettings) -> DialogMute {
     }
 }
 
-// NotifySettings has no pts. GetDialogs has no server timestamp, so use the
-// local response second as a conservative floor. Never use a message's date.
+// NotifySettings has no pts. GetDialogs has no server timestamp, so fall
+// back to the local response second until a fresh server state is available.
 fn second(wall: SystemTime) -> i32 {
     wall.duration_since(SystemTime::UNIX_EPOCH)
         .ok()
@@ -33,9 +33,27 @@ fn second(wall: SystemTime) -> i32 {
 pub(crate) struct Stamp {
     pub(crate) date: i32,
     live: bool,
+    reference: i32,
 }
 
 impl Stamp {
+    // A page may predate the first trusted state (e.g. during restore).
+    // That later sample bounds the page in server time. Never move an
+    // actual live watermark: those dates already share the server clock.
+    fn align(&mut self, packet: Self) {
+        if !self.live && self.reference == 0 && packet.reference > 0 {
+            self.date = packet.reference;
+            self.reference = packet.reference;
+        }
+    }
+
+    pub(crate) fn advance(&mut self, packet: Self) {
+        self.align(packet);
+        if packet.date > self.date {
+            *self = packet;
+        }
+    }
+
     // Only two live timestamps share a clock. A page may be dated ahead
     // of the server. An older, conflicting packet cannot establish a value
     // over a page, but must revoke the possibly stale hint. Keep the floor
@@ -47,6 +65,7 @@ impl Stamp {
         incoming: T,
         unknown: T,
     ) -> T {
+        self.align(packet);
         if packet.date > self.date {
             *self = packet;
             if packet.live {
@@ -58,18 +77,24 @@ impl Stamp {
         unknown
     }
 
-    pub(crate) fn live(packet: &UpdatesLike, wall: SystemTime) -> Self {
+    pub(crate) fn live(self, packet: &UpdatesLike) -> Self {
         let date = match packet {
             UpdatesLike::Updates(e::Updates::UpdateShort(u)) => u.date,
             UpdatesLike::Updates(e::Updates::Updates(u)) => u.date,
             UpdatesLike::Updates(e::Updates::Combined(u)) => u.date,
-            _ => return Self::uncertain(wall),
+            _ => return self,
         };
-        let now = second(wall);
-        if now == i32::MAX || date <= 0 || date > now.saturating_add(1) {
-            return Self::uncertain(wall);
+        if self.date == i32::MAX
+            || !(1..i32::MAX).contains(&date)
+            || date > self.date.saturating_add(1)
+        {
+            return self;
         }
-        Self { date, live: true }
+        Self {
+            date,
+            live: true,
+            ..self
+        }
     }
 
     // A replayed difference or an untrusted date may revoke a displayed hint,
@@ -78,6 +103,7 @@ impl Stamp {
         Self {
             date: second(wall),
             live: false,
+            reference: 0,
         }
     }
 }
@@ -89,22 +115,48 @@ struct Snapshot {
 }
 
 #[derive(Default)]
-pub(crate) struct Loaded(HashMap<PeerId, Snapshot>);
+pub(crate) struct Loaded {
+    rows: HashMap<PeerId, Snapshot>,
+    reference: Option<(i32, Instant)>,
+}
 
 impl Loaded {
-    pub(crate) fn watch(&mut self, dialogs: &mut [Dialog], wall: SystemTime) {
-        let stamp = Stamp::uncertain(wall);
+    // Only a fresh GetState or the terminal common difference may supply
+    // this connection's clock. A socket packet cannot validate itself.
+    pub(crate) fn observe_server(&mut self, date: i32, now: Instant) {
+        if (1..i32::MAX).contains(&date)
+            && self.reference.is_none_or(|(old, at)| {
+                date > old && (date - old) as u64 > now.saturating_duration_since(at).as_secs()
+            })
+        {
+            self.reference = Some((date, now));
+        }
+    }
+
+    pub(crate) fn stamp(&self, wall: SystemTime, now: Instant) -> Stamp {
+        let Some((reference, at)) = self.reference else {
+            return Stamp::uncertain(wall);
+        };
+        let elapsed = now.saturating_duration_since(at).as_secs();
+        Stamp {
+            date: reference.saturating_add(elapsed.try_into().unwrap_or(i32::MAX)),
+            live: false,
+            reference,
+        }
+    }
+
+    pub(crate) fn watch(&mut self, dialogs: &mut [Dialog], stamp: Stamp) {
         for dialog in dialogs {
             // The desktop keeps the first row across overlapping pages.
-            if let Some(current) = self.0.get(&dialog.peer) {
+            if let Some(current) = self.rows.get(&dialog.peer) {
                 dialog.mute = current.mute;
-            } else if self.0.len() < 40_000 {
+            } else if self.rows.len() < 40_000 {
                 let unavailable =
                     matches!(dialog.group.as_deref(), Some(crate::GroupInfo::Unavailable));
                 if unavailable {
                     dialog.mute = DialogMute::Unknown;
                 }
-                self.0.insert(
+                self.rows.insert(
                     dialog.peer,
                     Snapshot {
                         unavailable,
@@ -124,16 +176,14 @@ impl Loaded {
     pub(crate) fn groups(&mut self, event: &Event, stamp: Stamp) {
         let Event::Groups(groups) = event else { return };
         for (peer, info) in groups {
-            let Some(current) = self.0.get_mut(peer) else {
+            let Some(current) = self.rows.get_mut(peer) else {
                 continue;
             };
             let unavailable = matches!(info.as_ref(), crate::GroupInfo::Unavailable);
             if unavailable != current.unavailable {
                 current.unavailable = unavailable;
                 current.mute = DialogMute::Unknown;
-                if stamp.date > current.stamp.date {
-                    current.stamp = stamp;
-                }
+                current.stamp.advance(stamp);
             }
         }
     }
@@ -151,7 +201,7 @@ impl Loaded {
             let Ok(peer) = chats::peer_id(&target.peer) else {
                 continue;
             };
-            let Some(current) = self.0.get_mut(&peer) else {
+            let Some(current) = self.rows.get_mut(&peer) else {
                 continue;
             };
             if current.unavailable {
@@ -174,7 +224,7 @@ impl Loaded {
             .into_iter()
             .filter_map(|(id, previous)| {
                 let peer = PeerId(id);
-                let mute = self.0[&peer].mute;
+                let mute = self.rows[&peer].mute;
                 (mute != previous).then_some(Event::DialogMute { peer, mute })
             })
             .collect()

@@ -79,7 +79,9 @@ fn drain(events: &mut mpsc::Receiver<Event>) -> Vec<String> {
     let mut out = Vec::new();
     while let Ok(event) = events.try_recv() {
         out.push(match event {
-            Event::Message(m) => format!("Message({}, edited={}, {:?})", m.id.0, m.edited, m.text),
+            Event::Message(m) | Event::RecoveredMessage(m) => {
+                format!("Message({}, edited={}, {:?})", m.id.0, m.edited, m.text)
+            }
             Event::Deleted { ids, .. } => format!("Deleted({:?})", ids),
             Event::Inbox {
                 through, unread, ..
@@ -568,4 +570,124 @@ async fn channel_slice_with_private_gap_survives_channel_wait() {
     tokio::time::sleep(Duration::from_millis(650)).await;
     c.difference_deadline();
     assert_eq!(c.boxes.get_difference().unwrap().pts, 10);
+}
+
+// Short-lived actors must never persist an unusable checkpoint. Exercise
+// both intermediate and terminal states through a second, fresh Account.
+#[tokio::test]
+async fn malformed_common_page_cannot_poison_a_restart() {
+    for slice in [false, true] {
+        for bad in [
+            t::updates::State { pts: 0, ..state() },
+            t::updates::State { pts: -5, ..state() },
+            t::updates::State { pts: 9, ..state() },
+            t::updates::State { seq: -1, ..state() },
+            t::updates::State { qts: -1, ..state() },
+            t::updates::State { date: 0, ..state() },
+            t::updates::State {
+                unread_count: -1,
+                ..state()
+            },
+        ] {
+            let response = if slice {
+                e::updates::Difference::Slice(t::updates::DifferenceSlice {
+                    new_messages: vec![text(90).into()],
+                    new_encrypted_messages: vec![],
+                    other_updates: vec![],
+                    chats: vec![],
+                    users: vec![],
+                    intermediate_state: bad.into(),
+                })
+            } else {
+                e::updates::Difference::Difference(t::updates::Difference {
+                    new_messages: vec![text(90).into()],
+                    new_encrypted_messages: vec![],
+                    other_updates: vec![],
+                    chats: vec![],
+                    users: vec![],
+                    state: bad.into(),
+                })
+            };
+            let vault = Arc::new(TestVault::default());
+            {
+                let (a, mut events) = account(vault.clone());
+                let mut c =
+                    authorized_fixture(&a, scripted(vec![(COMMON, Ok(response.to_bytes()))])).await;
+                c.process(input(UpdatesLike::ConnectionClosed))
+                    .await
+                    .unwrap();
+                assert_eq!(c.recover().await, Err(Failure::Protocol));
+                assert!(events.try_recv().is_err());
+                assert_eq!(c.boxes.get_difference().unwrap().pts, 10);
+                c.dirty = true;
+                c.flush().await.unwrap();
+            }
+            let (a, _events) = account(vault);
+            let mut c = a
+                .connect(|session, _, _| {
+                    Wire::fixture(
+                        session,
+                        Box::new(|bytes| match op(&bytes) {
+                            f::users::GetUsers::CONSTRUCTOR_ID => {
+                                Ok(vec![user(5, true)].to_bytes())
+                            }
+                            COMMON => {
+                                let request =
+                                    f::updates::GetDifference::from_boxed_bytes(&bytes).unwrap();
+                                assert_eq!(request.pts, 10);
+                                Ok(empty_common())
+                            }
+                            other => panic!("unexpected RPC {other:x}"),
+                        }),
+                    )
+                })
+                .await
+                .unwrap();
+            assert!(c.boxes.get_difference().is_some());
+            c.recover().await.unwrap();
+            assert!(c.boxes.get_difference().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_denial_does_not_forget_the_channel_interval() {
+    let vault = Arc::new(TestVault::default());
+    {
+        let (a, mut events) = account(vault.clone());
+        let mut c = with_channel(
+            &a,
+            scripted(vec![(CDIFF, Err(RpcFailure::Other(Failure::Denied)))]),
+        )
+        .await;
+        c.process(input(short(hint(CH, Some(510))))).await.unwrap();
+        c.recover().await.unwrap();
+        assert!(c.boxes.get_channel_difference().is_none());
+        assert!(events.try_recv().is_err());
+        c.dirty = true;
+        c.flush().await.unwrap();
+        c.process(input(short(hint(CH, Some(520))))).await.unwrap();
+        assert_eq!(c.boxes.get_channel_difference().unwrap().pts, 500);
+    }
+    let (a, _events) = account(vault);
+    let mut c = a
+        .connect(|session, _, _| {
+            Wire::fixture(
+                session,
+                scripted(vec![
+                    (
+                        f::users::GetUsers::CONSTRUCTOR_ID,
+                        Ok(vec![user(5, true)].to_bytes()),
+                    ),
+                    (COMMON, Ok(empty_common())),
+                    (CDIFF, Ok(page(true, 520, vec![], vec![]))),
+                ]),
+            )
+        })
+        .await
+        .unwrap();
+    c.recover().await.unwrap();
+    assert_eq!(c.boxes.get_channel_difference().unwrap().pts, 500);
+    c.recover().await.unwrap();
+    assert!(c.boxes.get_channel_difference().is_none());
 }

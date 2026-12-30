@@ -389,6 +389,9 @@ pub enum Event {
         error: Failure,
     },
     Message(Message),
+    /// The same difference also establishes a new incoming delivery. Keep
+    /// the final edited projection without displaying the original first.
+    RecoveredMessage(Message),
     /// Display only, scoped to a previously projected ordinary direct text.
     /// Empty counts revoke the display. They never authorize a reaction.
     ReactionCounts {

@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! CR-T30 and CR-T36. Exercise the real common difference path with scripted TL only.
+use super::super::common_updates::NewIncoming;
+use super::*;
+
+const COMMON: u32 = f::updates::GetDifference::CONSTRUCTOR_ID;
+
+fn common_page(
+    slice: bool,
+    rows: Vec<e::Message>,
+    updates: Vec<e::Update>,
+) -> e::updates::Difference {
+    let cursor = t::updates::State { pts: 15, ..state() }.into();
+    if slice {
+        e::updates::Difference::Slice(t::updates::DifferenceSlice {
+            new_messages: rows,
+            new_encrypted_messages: vec![],
+            other_updates: updates,
+            users: vec![],
+            chats: vec![],
+            intermediate_state: cursor,
+        })
+    } else {
+        e::updates::Difference::Difference(t::updates::Difference {
+            new_messages: rows,
+            new_encrypted_messages: vec![],
+            other_updates: updates,
+            users: vec![],
+            chats: vec![],
+            state: cursor,
+        })
+    }
+}
+
+fn reply(slice: bool, rows: Vec<e::Message>, updates: Vec<e::Update>) -> Vec<u8> {
+    common_page(slice, rows, updates).to_bytes()
+}
+
+fn edit(id: i32, pts: i32, body: &str) -> e::Update {
+    let mut row = text(id);
+    row.edit_date = Some(8);
+    row.message = body.into();
+    t::UpdateEditMessage {
+        message: row.into(),
+        pts,
+        pts_count: i32::from(pts != 0),
+    }
+    .into()
+}
+
+fn remove(id: i32) -> e::Update {
+    t::UpdateDeleteMessages {
+        messages: vec![id],
+        pts: 15,
+        pts_count: 1,
+    }
+    .into()
+}
+
+fn new(id: i32, pts: i32) -> e::Update {
+    t::UpdateNewMessage {
+        message: text(id).into(),
+        pts,
+        pts_count: 1,
+    }
+    .into()
+}
+
+async fn recover(c: &mut Connected<'_>) {
+    c.process(Input::Update(Box::new(UpdatesLike::ConnectionClosed)))
+        .await
+        .unwrap();
+    c.recover().await.unwrap();
+}
+
+#[tokio::test]
+async fn full_and_sliced_pages_publish_only_the_edit_deletion_and_remaining_row() {
+    for slice in [false, true] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let rows = (60..=62).map(|id| text(id).into()).collect();
+        let updates = vec![edit(60, 14, "changed"), remove(61)];
+        let mut rpc = vec![(COMMON, Ok(reply(slice, rows, updates)))];
+        if slice {
+            let end =
+                e::updates::Difference::Empty(t::updates::DifferenceEmpty { date: 6, seq: 3 });
+            rpc.push((COMMON, Ok(end.to_bytes())));
+        }
+        let mut c = authorized_fixture(&a, scripted(rpc)).await;
+        recover(&mut c).await;
+        assert_eq!(c.boxes.session_state().pts, 15);
+        if slice {
+            assert_eq!(c.boxes.get_difference().unwrap().pts, 15);
+            c.recover().await.unwrap();
+        }
+        assert!(c.boxes.get_difference().is_none());
+        assert!(
+            matches!(events.try_recv(), Ok(Event::RecoveredMessage(m)) if m.peer == PeerId(6) && m.id == MessageId(60) && m.edited && m.text == "changed")
+        );
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Deleted { peer: None, ids }) if ids == [MessageId(61)])
+        );
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(62) && m.text == "test")
+        );
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn unordered_edits_win_over_both_originals_and_deletion_wins_over_edits() {
+    for reverse in [false, true] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let rows = vec![text(60).into(), text(61).into()];
+        let mut updates = vec![
+            new(60, 11),
+            new(61, 12),
+            edit(60, 0, "changed"),
+            edit(61, 14, "deleted"),
+            remove(61),
+        ];
+        if reverse {
+            updates.reverse();
+        }
+        let mut c = authorized_fixture(
+            &a,
+            scripted(vec![(COMMON, Ok(reply(reverse, rows, updates)))]),
+        )
+        .await;
+        recover(&mut c).await;
+        assert!(
+            matches!(events.try_recv(), Ok(Event::RecoveredMessage(m)) if m.id == MessageId(60) && m.text == "changed")
+        );
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Deleted { peer: None, ids }) if ids == [MessageId(61)])
+        );
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn newest_revision_stays_peer_scoped_and_inbox_follows_the_remaining_messages() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut other = text(60);
+    other.peer_id = t::PeerUser { user_id: 7 }.into();
+    let rows = vec![text(60).into(), other.into()];
+    let read = t::UpdateReadHistoryInbox {
+        folder_id: None,
+        peer: peer(),
+        top_msg_id: None,
+        max_id: 60,
+        still_unread_count: 0,
+        pts: 15,
+        pts_count: 1,
+    };
+    let updates = vec![edit(60, 14, "final"), edit(60, 13, "old"), read.into()];
+    let mut c =
+        authorized_fixture(&a, scripted(vec![(COMMON, Ok(reply(true, rows, updates)))])).await;
+    recover(&mut c).await;
+    assert!(
+        matches!(events.try_recv(), Ok(Event::RecoveredMessage(m)) if m.peer == PeerId(6) && m.text == "final")
+    );
+    assert!(
+        matches!(events.try_recv(), Ok(Event::Message(m)) if m.peer == PeerId(7) && m.text == "test")
+    );
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::Inbox {
+            peer: PeerId(6),
+            through: MessageId(60),
+            unread: 0
+        })
+    ));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_channel_with_the_same_id_is_outside_the_common_deletion() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut row = text(61);
+    row.peer_id = t::PeerChannel { channel_id: 42 }.into();
+    let channel = chats::peer_id(&row.peer_id).unwrap();
+    let post = t::UpdateNewChannelMessage {
+        message: row.into(),
+        pts: 501,
+        pts_count: 1,
+    };
+    let data = reply(false, vec![text(61).into()], vec![post.into(), remove(61)]);
+    let mut c = authorized_fixture(&a, scripted(vec![(COMMON, Ok(data))])).await;
+    c.boxes.try_set_channel_state(42, 500);
+    recover(&mut c).await;
+    assert!(
+        matches!(events.try_recv(), Ok(Event::Deleted { peer: None, ids }) if ids == [MessageId(61)])
+    );
+    assert!(
+        matches!(events.try_recv(), Ok(Event::Message(m)) if m.peer == channel && m.id == MessageId(61))
+    );
+    assert_eq!(c.boxes.session_state().channels[0].pts, 501);
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn an_edit_cannot_bypass_a_restricted_copy() {
+    for restricted_edit in [false, true] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut old = text(60);
+        old.noforwards = !restricted_edit;
+        let mut changed = text(60);
+        changed.noforwards = restricted_edit;
+        let update = t::UpdateEditMessage {
+            message: changed.into(),
+            pts: 14,
+            pts_count: 1,
+        };
+        let data = reply(false, vec![old.into()], vec![update.into()]);
+        let mut c = authorized_fixture(&a, scripted(vec![(COMMON, Ok(data))])).await;
+        recover(&mut c).await;
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Deleted { peer:Some(PeerId(6)), ids }) if ids == [MessageId(60)])
+        );
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn newer_edited_snapshot_wins_over_an_older_edit_on_the_same_page() {
+    for slice in [false, true] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut latest = text(60);
+        latest.edit_date = Some(10);
+        latest.message = "latest".into();
+        let data = reply(slice, vec![latest.into()], vec![edit(60, 14, "old")]);
+        let mut c = authorized_fixture(&a, scripted(vec![(COMMON, Ok(data))])).await;
+        recover(&mut c).await;
+        assert!(
+            matches!(events.try_recv(), Ok(Event::RecoveredMessage(m)) if m.peer == PeerId(6) && m.id == MessageId(60) && m.edited && m.text == "latest")
+        );
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn restricted_basic_group_original_revokes_the_previous_projection() {
+    for slice in [false, true] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut row = text(60);
+        row.peer_id = t::PeerChat { chat_id: 42 }.into();
+        let group = chats::peer_id(&row.peer_id).unwrap();
+        let edit = t::UpdateEditMessage {
+            message: row.clone().into(),
+            pts: 14,
+            pts_count: 1,
+        };
+        row.noforwards = true;
+        let data = reply(slice, vec![row.into()], vec![edit.into()]);
+        let mut c = authorized_fixture(&a, scripted(vec![(COMMON, Ok(data))])).await;
+        recover(&mut c).await;
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Deleted { peer:Some(p), ids }) if p == group && ids == [MessageId(60)])
+        );
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn single_restricted_group_snapshot_revokes_text_and_expiring_attachment() {
+    for slice in [false, true] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut row = text(60);
+        row.peer_id = t::PeerChat { chat_id: 42 }.into();
+        row.noforwards = true;
+        let group = chats::peer_id(&row.peer_id).unwrap();
+        let mut attachment = row.clone();
+        attachment.id = 61;
+        attachment.noforwards = false;
+        let mut media = t::MessageMediaDocument::from_bytes(&[0; 4]).unwrap();
+        media.ttl_seconds = Some(10);
+        media.document = Some(t::DocumentEmpty { id: 20 }.into());
+        attachment.media = Some(media.into());
+        let data = reply(slice, vec![row.into(), attachment.into()], vec![]);
+        let mut c = authorized_fixture(&a, scripted(vec![(COMMON, Ok(data))])).await;
+        recover(&mut c).await;
+        for id in [60, 61] {
+            assert!(
+                matches!(events.try_recv(), Ok(Event::Deleted { peer:Some(p), ids }) if p == group && ids == [MessageId(id)])
+            );
+        }
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn newer_empty_caption_revokes_the_previous_text_instead_of_replaying_an_edit() {
+    for slice in [false, true] {
+        for target in [peer(), t::PeerChat { chat_id: 42 }.into()] {
+            let (a, mut events) = account(Arc::new(TestVault::default()));
+            let peer = chats::peer_id(&target).unwrap();
+            let mut latest = text(60);
+            latest.peer_id = target;
+            latest.edit_date = Some(8);
+            let edit = t::UpdateEditMessage {
+                message: latest.clone().into(),
+                pts: 14,
+                pts_count: 1,
+            };
+            latest.message.clear();
+            latest.edit_date = Some(10);
+            let data = reply(slice, vec![latest.into()], vec![edit.into()]);
+            let mut c = authorized_fixture(&a, scripted(vec![(COMMON, Ok(data))])).await;
+            recover(&mut c).await;
+            assert!(
+                matches!(events.try_recv(), Ok(Event::Deleted { peer: Some(p), ids }) if p == peer && ids == [MessageId(60)])
+            );
+            assert!(events.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_the_edit_with_a_new_incoming_update_is_recovered() {
+    for slice in [false, true] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let changes = vec![new(60, 11), edit(60, 12, "new"), edit(61, 13, "old")];
+        let data = reply(slice, vec![], changes);
+        let mut c = authorized_fixture(&a, scripted(vec![(COMMON, Ok(data))])).await;
+        recover(&mut c).await;
+        assert!(
+            matches!(events.try_recv(), Ok(Event::RecoveredMessage(m)) if m.id == MessageId(60) && m.edited && m.text == "new")
+        );
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(61) && m.edited && m.text == "old")
+        );
+        assert!(events.try_recv().is_err());
+    }
+}
+
+fn revision(mut row: t::Message) -> crate::Message {
+    row.edit_date = Some(8);
+    chats::project(row.into(), None).unwrap().unwrap()
+}
+
+#[test]
+fn evidence_is_page_peer_id_and_direction_specific() {
+    let mut group = text(60);
+    group.peer_id = t::PeerChat { chat_id: 42 }.into();
+    let mut outgoing = text(61);
+    outgoing.out = true;
+    let mut conflict = text(62);
+    conflict.out = true;
+    let rows = vec![group.clone().into(), outgoing.into(), conflict.into()];
+    let page = common_page(true, rows, vec![new(62, 11), new(63, 10), new(64, 16)]);
+    let evidence = NewIncoming::common(&page, 10);
+    let mut current = revision(group);
+    assert!(evidence.contains(&current));
+    assert!(!NewIncoming::default().contains(&current));
+    assert!(!NewIncoming::common(&page, 15).contains(&current));
+    current.outgoing = true;
+    assert!(!evidence.contains(&current));
+    current.outgoing = false;
+    current.id = MessageId(61);
+    assert!(!evidence.contains(&current));
+    for id in 60..=64 {
+        assert!(!evidence.contains(&revision(text(id))));
+    }
+}
+
+#[test]
+fn channel_evidence_excludes_stale_posts_and_mixed_common_updates() {
+    let post = |id| {
+        let mut row = text(id);
+        row.peer_id = t::PeerChannel { channel_id: 42 }.into();
+        row
+    };
+    let update = |id, pts| {
+        e::Update::NewChannelMessage(t::UpdateNewChannelMessage {
+            message: post(id).into(),
+            pts,
+            pts_count: 1,
+        })
+    };
+    let mixed = common_page(false, vec![], vec![update(60, 11)]);
+    assert!(!NewIncoming::common(&mixed, 10).contains(&revision(post(60))));
+    for last in [false, true] {
+        let page = e::updates::ChannelDifference::Difference(t::updates::ChannelDifference {
+            r#final: last,
+            pts: 503,
+            timeout: None,
+            new_messages: vec![post(60).into()],
+            other_updates: vec![update(61, 501), update(62, 500)],
+            chats: vec![],
+            users: vec![],
+        });
+        let evidence = NewIncoming::channel(&page, 500);
+        assert!(evidence.contains(&revision(post(60))));
+        assert!(evidence.contains(&revision(post(61))));
+        assert!(!evidence.contains(&revision(post(62))));
+        assert!(!evidence.contains(&revision(text(60))));
+        let mut elsewhere = post(61);
+        elsewhere.peer_id = t::PeerChannel { channel_id: 43 }.into();
+        assert!(!evidence.contains(&revision(elsewhere)));
+    }
+}
+
+#[test]
+fn an_oversized_page_cannot_supply_partial_evidence() {
+    let update = t::UpdateChannelTooLong {
+        channel_id: 42,
+        pts: None,
+    };
+    let mut page = common_page(false, vec![text(60).into()], vec![update.into(); 10_000]);
+    assert!(!NewIncoming::common(&page, 10).contains(&revision(text(60))));
+    assert_eq!(
+        super::super::common_updates::reconcile(&mut page),
+        Err(Failure::Protocol)
+    );
+}

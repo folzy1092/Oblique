@@ -23,6 +23,7 @@ mod retention;
 mod scaling;
 #[cfg(test)]
 mod type_ahead;
+mod unread_recovery;
 
 // Keep the existing Unicode scalar limits without allocating an intermediate
 // String or copying the rest of a long message.
@@ -359,6 +360,7 @@ pub struct Model {
     pub send_requested: HashMap<PeerId, Sending>,
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
     reads: HashMap<PeerId, Reading>,
+    recent: unread_recovery::Recent,
     next_history_request: u64,
     next_history_epoch: u64,
     // At most one entry per loaded dialog awaiting a first page after a
@@ -413,6 +415,7 @@ impl Model {
             send_requested: HashMap::new(),
             draft_versions: HashMap::new(),
             reads: HashMap::new(),
+            recent: Default::default(),
             next_history_request: 0,
             next_history_epoch: 0,
             live_heads: HashMap::new(),
@@ -889,6 +892,7 @@ impl Model {
         dialog.read_inbox_max_id = through;
         if let Some(count) = unread {
             dialog.unread = count;
+            self.recent.reconcile(peer, through, count);
         } else if through.0 >= dialog.top_message.0 {
             dialog.unread = 0;
         } else if dialog.unread != 0
@@ -903,13 +907,13 @@ impl Model {
             let later = t
                 .rows
                 .range(end..)
-                .filter(|m| !m.outgoing)
+                .filter(|m| self.recent.countable(m))
                 .take(unread)
                 .count();
             let read = t
                 .rows
                 .range(start..end)
-                .filter(|m| !m.outgoing)
+                .filter(|m| self.recent.countable(m))
                 .take(unread - later)
                 .count();
             dialog.unread -= read as u32;
@@ -931,12 +935,11 @@ impl Model {
             && m.id.0 >= self.dialogs[index].top_message.0
         {
             let dialog = &mut self.dialogs[index];
-            if !m.outgoing
-                && !m.edited
+            if m.outgoing
+                && m.text_kind == oblique_telegram::TextKind::Acknowledged
                 && m.id.0 > dialog.top_message.0
-                && m.id.0 > dialog.read_inbox_max_id.0
             {
-                dialog.unread = dialog.unread.saturating_add(1);
+                self.recent.sent(m.peer, m.id, dialog.top_message);
             }
             dialog.top_message = m.id;
             if let Some(live) = self.live_heads.get_mut(&m.peer) {
@@ -1012,6 +1015,7 @@ impl Model {
         if self.scope != scope {
             return;
         }
+        let recovered = matches!(&event, Event::RecoveredMessage(_));
         match event {
             Event::Auth(auth) => {
                 if auth != Auth::Authorized {
@@ -1057,6 +1061,7 @@ impl Model {
                     self.send_options = HashMap::new();
                     self.send_requested = HashMap::new();
                     self.reads = HashMap::new();
+                    self.recent = Default::default();
                     self.replies = HashMap::new();
                     self.commands = Vec::new();
                 }
@@ -1203,6 +1208,7 @@ impl Model {
                         dialog.preview.clear();
                     }
                     if matches!(*info, oblique_telegram::GroupInfo::Unavailable) {
+                        self.recent.reset(Some(peer));
                         dialog.unread_mark = None;
                         dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
                         // A forbidden peer revokes the local history and any
@@ -1249,6 +1255,7 @@ impl Model {
                 }
             }
             Event::HistoryReset { peer } => {
+                self.recent.reset(peer);
                 self.pairs.revoke(peer, None);
                 for &p in self.replies.keys() {
                     if peer.is_none_or(|target| target == p) && self.resume.view.second(p).is_some()
@@ -1260,7 +1267,8 @@ impl Model {
             }
             Event::History { peer, .. } | Event::Search { peer, .. }
                 if self.group_unavailable(peer) => {}
-            Event::Message(ref message) if self.group_unavailable(message.peer) => (),
+            Event::Message(ref message) | Event::RecoveredMessage(ref message)
+                if self.group_unavailable(message.peer) => {}
             Event::History {
                 peer,
                 request,
@@ -1335,11 +1343,15 @@ impl Model {
                 ticket,
                 bytes,
             } => crate::attachment::received(self, document, ticket, bytes),
-            Event::Message(m) => {
+            Event::Message(m) | Event::RecoveredMessage(m) => {
+                if (recovered || !m.edited) && self.recent.removed(m.peer, m.id) {
+                    return;
+                }
                 if !m.outgoing && !m.edited {
                     let now = std::time::Instant::now();
                     self.typing.apply(m.peer, false, now, now);
                 }
+                self.count_incoming(&m, recovered);
                 self.update_preview(&m);
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
                     t.remove_matches(|r| r.id == m.id);
