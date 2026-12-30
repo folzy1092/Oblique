@@ -3,6 +3,8 @@ use super::*;
 use oblique_migration as mig;
 use std::{fs, sync::atomic::AtomicBool};
 
+mod loaded_slots;
+
 #[test]
 fn pre_vault_sparse_undo_keeps_later_layout_edits_and_seven_slot_order_on_recovery() {
     let temp = tempfile::tempdir().unwrap();
