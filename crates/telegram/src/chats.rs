@@ -187,10 +187,10 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
             } else {
                 Kind::user(Some(user.bot), Some(user.contact))
             };
-            if let Some(previous) = result.get(&PeerId(user.id)) {
-                if previous.kind != kind {
-                    kind = Kind::Unknown;
-                }
+            if let Some(previous) = result.get(&PeerId(user.id))
+                && previous.kind != kind
+            {
+                kind = Kind::Unknown;
             }
             let name = [
                 user.first_name.unwrap_or_default(),

@@ -999,6 +999,7 @@ impl<'a> Connected<'a> {
         }
         self.typing.inspect(users, observed.map(|(date, _)| date));
         chats::cache(&self.wire, users, chats).await?;
+        let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
         let (metadata, changed_folders) = self
             .folder_metadata
             .observe(users, updates.iter().map(|(update, _)| update));
@@ -1010,7 +1011,6 @@ impl<'a> Connected<'a> {
                 self.account.emit(Event::FolderMetadata(metadata)).await?;
             }
         }
-        let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
         if let Some(event) = self.calls.changes(&mut batch, owner) {
             self.account.emit(event).await?;
         }

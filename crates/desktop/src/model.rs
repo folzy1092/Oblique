@@ -560,18 +560,18 @@ impl Model {
                 for peer in visible.peers {
                     if let Some(&i) = self.indices.get(&peer) {
                         let dialog = &self.dialogs[i];
-                        let local = match self.dialog_filter {
-                            DialogFilter::Pinned => self.folders.book.is_pinned(self.scope, peer),
-                            DialogFilter::Unread => has_unread(dialog),
-                            DialogFilter::All => true,
+                        let local = if self.dialog_filter == DialogFilter::Pinned {
+                            self.folders.book.is_pinned(self.scope, peer)
+                                && DialogFilter::All.matches(
+                                    dialog,
+                                    dialog.archived,
+                                    &self.filter_lower,
+                                )
+                        } else {
+                            self.dialog_filter
+                                .matches(dialog, dialog.archived, &self.filter_lower)
                         };
-                        if local
-                            && DialogFilter::All.matches(
-                                dialog,
-                                dialog.archived,
-                                &self.filter_lower,
-                            )
-                        {
+                        if local {
                             self.filtered.push(i);
                         }
                     }

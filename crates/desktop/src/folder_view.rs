@@ -20,6 +20,7 @@ pub enum Action {
 enum Surface {
     Hidden,
     Refresh,
+    Empty,
     Loading,
     Failure,
     Tabs,
@@ -32,7 +33,7 @@ fn surface(book: &FolderBook, scope: Scope) -> Surface {
         LoadStatus::Loading => Surface::Loading,
         LoadStatus::Failed => Surface::Failure,
         LoadStatus::Ready if book.tabs(scope).len() > 1 => Surface::Tabs,
-        LoadStatus::Ready => Surface::Refresh,
+        LoadStatus::Ready => Surface::Empty,
     }
 }
 
@@ -131,6 +132,15 @@ pub fn show(ui: &mut Ui, book: &FolderBook, scope: Scope) -> Option<Action> {
             .small_button("Папки Telegram")
             .clicked()
             .then_some(Action::Refresh(scope)),
+        Surface::Empty => {
+            ui.horizontal(|ui| {
+                ui.label("Нет пользовательских папок");
+                ui.small_button("Обновить")
+                    .clicked()
+                    .then_some(Action::Refresh(scope))
+            })
+            .inner
+        }
         Surface::Loading => {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -191,6 +201,30 @@ pub fn loaded_hint(ui: &mut Ui, unknown: usize, more_pages: bool, limited: bool)
     }
 }
 
+/// The ordinary tab keeps the exact historical scroll-ID hash. A custom
+/// folder adds its own ID without changing global/archive scroll restoration.
+#[derive(Clone, Copy)]
+pub(crate) struct ScrollSalt {
+    pub scope: Scope,
+    pub archived: bool,
+    pub filter: crate::model::DialogFilter,
+    pub custom: Option<TabId>,
+}
+
+impl std::hash::Hash for ScrollSalt {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self.custom {
+            Some(id) => std::hash::Hash::hash(
+                &("dialogs-folder", self.scope, self.archived, self.filter, id),
+                state,
+            ),
+            None => {
+                std::hash::Hash::hash(&("dialogs", self.scope, self.archived, self.filter), state)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,29 +251,5 @@ mod tests {
         assert!(book.activate(b));
         assert!(surface(&book, a) == Surface::Hidden);
         assert!(surface(&book, b) == Surface::Refresh);
-    }
-}
-
-/// The ordinary tab keeps the exact historical scroll-ID hash. A custom
-/// folder adds its own ID without changing global/archive scroll restoration.
-#[derive(Clone, Copy)]
-pub(crate) struct ScrollSalt {
-    pub scope: Scope,
-    pub archived: bool,
-    pub filter: crate::model::DialogFilter,
-    pub custom: Option<TabId>,
-}
-
-impl std::hash::Hash for ScrollSalt {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match self.custom {
-            Some(id) => std::hash::Hash::hash(
-                &("dialogs-folder", self.scope, self.archived, self.filter, id),
-                state,
-            ),
-            None => {
-                std::hash::Hash::hash(&("dialogs", self.scope, self.archived, self.filter), state)
-            }
-        }
     }
 }
