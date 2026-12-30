@@ -15,10 +15,18 @@ const REPLIES: i64 = 1_271_266_957;
 const VERIFY_CODES: i64 = 489_000;
 const LIMIT: usize = 4096;
 const NAME: usize = 128;
+const CHANNELS: i64 = 1_000_000_000_000;
+const DELETED: &str = "Удалённый аккаунт";
 
 /// Names from the latest replies of this account.
 #[derive(Default)]
-pub(crate) struct Names(HashMap<PeerId, Author>);
+pub(crate) struct Names(HashMap<PeerId, Known>);
+
+struct Known {
+    author: Author,
+    /// A channel that shows who wrote each post.
+    profiles: bool,
+}
 
 impl Names {
     pub(crate) fn learn(&mut self, users: &[e::User], chats: &[e::Chat]) {
@@ -28,13 +36,17 @@ impl Names {
         for user in users {
             let e::User::User(user) = user else { continue };
             let id = PeerId(user.id);
+            if user.deleted {
+                self.add(id, DELETED, None, false);
+                continue;
+            }
             // A reduced record can lack the name this account sees.
             if user.min && self.0.contains_key(&id) {
                 continue;
             }
             let full = [&user.first_name, &user.last_name]
-                .map(|part| part.as_deref().unwrap_or_default().trim());
-            let full = match full {
+                .map(|part| clean(part.as_deref().unwrap_or_default()));
+            let full = match full.each_ref().map(String::as_str) {
                 [first, ""] => first.to_owned(),
                 ["", last] => last.to_owned(),
                 [first, last] => format!("{first} {last}"),
@@ -44,7 +56,7 @@ impl Names {
             } else {
                 full
             };
-            self.add(id, &name, user.color.as_ref());
+            self.add(id, &name, user.color.as_ref(), false);
         }
         for chat in chats {
             let (id, title, color) = match chat {
@@ -55,33 +67,49 @@ impl Names {
                 _ => continue,
             };
             if let Ok(id) = id {
-                self.add(id, title, color);
+                let profiles = match chat {
+                    // A reduced record does not carry this setting.
+                    e::Chat::Channel(c) if c.min => self.0.get(&id).is_some_and(|k| k.profiles),
+                    e::Chat::Channel(c) => c.signature_profiles,
+                    _ => false,
+                };
+                self.add(id, title, color, profiles);
             }
         }
     }
 
-    fn add(&mut self, id: PeerId, name: &str, color: Option<&e::PeerColor>) {
-        if self.0.len() < LIMIT {
+    fn add(&mut self, id: PeerId, name: &str, color: Option<&e::PeerColor>, profiles: bool) {
+        if self.0.len() < LIMIT || self.0.contains_key(&id) {
             let color = match color {
                 Some(e::PeerColor::Color(c)) => c.color.and_then(|n| u8::try_from(n % 7).ok()),
                 _ => None,
             };
             let color = color.unwrap_or_else(|| default_color(id));
-            let name = limited(name);
+            let name = clean(name);
             // Rows share one allocation until the name really changes.
-            let known = self.0.get(&id);
-            if known.is_none_or(|old| *old.name != *name || old.color != color) {
-                let name = name.into();
-                self.0.insert(id, Author { name, color });
+            if let Some(known) = self.0.get_mut(&id)
+                && *known.author.name == *name
+                && known.author.color == color
+            {
+                known.profiles = profiles;
+                return;
             }
+            let author = Author {
+                name: name.into(),
+                color,
+            };
+            self.0.insert(id, Known { author, profiles });
         }
     }
 
     fn author(&self, id: PeerId) -> Author {
-        self.0.get(&id).cloned().unwrap_or_else(|| Author {
-            name: "".into(),
-            color: default_color(id),
-        })
+        match self.0.get(&id) {
+            Some(known) => known.author.clone(),
+            None => Author {
+                name: "".into(),
+                color: default_color(id),
+            },
+        }
     }
 
     /// The server's date and the author of a message that this reply confirms.
@@ -133,50 +161,66 @@ impl Names {
             return Byline::default();
         };
         let direct = peer.0 > 0;
+        let is = |id: Option<PeerId>, other: i64| id == Some(PeerId(other));
+        // Unknown settings hide the administrator, like a channel without
+        // profiles does. The server may still have sent the account.
+        let hiding = m.post && !self.0.get(&peer).is_some_and(|known| known.profiles);
         let from = match &m.from_id {
-            Some(id) => peer_id(id).ok(),
-            None if direct && m.out => Some(PeerId(owner)),
+            Some(id) if !hiding => peer_id(id).ok(),
+            // The transport rebuilds a short reply to our own message without
+            // the sender. Basic groups have no anonymous administrators.
+            None if m.out && !m.post && !channel_id(peer) => Some(PeerId(owner)),
             // An anonymous administrator or a channel speaks as the chat.
-            None => Some(peer),
+            _ => Some(peer),
         };
+        let guest = m.guestchat_via_from.is_some();
         let forwarded = m.fwd_from.as_ref().map(|e::MessageFwdHeader::Header(f)| f);
         let foreign =
             forwarded.filter(|f| f.imported || [owner, REPLIES, VERIFY_CODES].contains(&peer.0));
+        let known = |id: &Option<e::Peer>| id.as_ref().and_then(|id| peer_id(id).ok());
+        let origin = foreign.and_then(|f| known(&f.from_id));
+        let saved = foreign.and_then(|f| known(&f.saved_from_id));
+        let again =
+            foreign.is_some_and(|f| f.saved_from_id.is_some() || f.saved_from_name.is_some());
         let (sender, hidden) = match foreign {
-            Some(f) if f.saved_from_id.is_some() || f.saved_from_name.is_some() => {
-                (f.saved_from_id.as_ref(), f.saved_from_name.as_deref())
-            }
-            Some(f) => (f.from_id.as_ref(), f.from_name.as_deref()),
-            None => (None, None),
+            Some(f) if again => (saved, f.saved_from_name.as_deref()),
+            Some(f) => (origin, f.from_name.as_deref()),
+            None => (from, None),
         };
-        let sender = match foreign {
-            Some(_) => sender.and_then(|id| peer_id(id).ok()),
-            None => from,
+        // Message::hasOutLayout. Only such a row can stay without a name in a
+        // group: a post, or a message that someone else imported, cannot.
+        let outgoing = match foreign {
+            Some(f) if peer.0 == owner && again => is(saved, owner) || f.saved_out,
+            Some(_) if peer.0 == owner => is(origin, owner),
+            None if peer.0 == owner => true,
+            Some(f) if !f.imported || !is(origin, owner) => false,
+            _ => m.out && !m.post && !guest,
         };
-        let own = sender == Some(PeerId(owner)) || foreign.is_some_and(|f| f.saved_out);
-        let shown = if foreign.is_some() {
-            !own && sender != Some(peer)
+        let shown = if outgoing && !from.is_some_and(channel_id) {
+            peer.0 == owner && saved.is_some_and(channel_id)
+        } else if !direct || guest {
+            true
         } else {
-            !direct && !(m.out && from.is_some_and(|id| id.0 > 0))
+            foreign.is_some_and(|f| !(f.imported && origin == Some(peer)))
         };
         let author = shown.then(|| match (sender, hidden) {
             (Some(id), _) => self.author(id),
             (None, name) => {
                 let name = name.unwrap_or_default();
                 Author {
-                    name: limited(name).into(),
-                    color: (key(&name) % 7) as u8,
+                    name: clean(name).into(),
+                    color: hidden_color(name),
                 }
             }
         });
-        // A post without a profile never joins its neighbours, nor does a
+        // A post that hides its author never joins its neighbours, nor does a
         // reply through a guest bot or a message sent as a channel.
-        let alone = (m.post && m.from_id.is_none())
-            || m.guestchat_via_from.is_some()
-            || (foreign.is_none() && !direct && m.out && from.is_some_and(|id| id.0 < 0))
+        let alone = hiding
+            || guest
+            || (channel_id(peer) && outgoing && from.is_some_and(channel_id))
             || (sender.is_none() && hidden.is_none());
         // Anonymous administrators differ only by the title they show.
-        let title = (from == Some(peer) && !direct)
+        let title = (from == Some(peer) && !direct && !m.post)
             .then_some(m.post_author.as_deref())
             .flatten();
         let group = if alone {
@@ -198,11 +242,35 @@ fn key(value: &impl Hash) -> u64 {
     hasher.finish()
 }
 
-fn limited(name: &str) -> &str {
-    match name.char_indices().nth(NAME) {
-        Some((end, _)) => &name[..end],
-        None => name,
+/// One line without direction controls. Empty if nothing would be visible.
+fn clean(name: &str) -> String {
+    let line: String = name
+        .chars()
+        .filter(|c| {
+            !matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}')
+        })
+        .map(|c| match c {
+            '\u{2028}' | '\u{2029}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .take(NAME)
+        .collect();
+    let blank = |c: char| {
+        c.is_whitespace()
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{200b}'..='\u{200d}'
+                | '\u{2060}'..='\u{2064}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}' | '\u{ffa0}')
+    };
+    if line.chars().all(blank) {
+        return String::new();
     }
+    line.trim().to_owned()
+}
+
+fn channel_id(id: PeerId) -> bool {
+    id.0 <= -CHANNELS
 }
 
 fn group(id: i64) -> Result<PeerId, crate::Failure> {
@@ -215,13 +283,29 @@ fn channel(id: i64) -> Result<PeerId, crate::Failure> {
 
 /// Data::DecideColorIndex works on the ID without the chat type.
 fn default_color(id: PeerId) -> u8 {
-    const CHANNELS: i64 = 1_000_000_000_000;
     let bare = match id.0 {
         id if id >= 0 => id,
         id if id > -CHANNELS => -id,
         id => -id - CHANNELS,
     };
     (bare % 7) as u8
+}
+
+/// Data::FakePeerIdForJustName. The hash is CRC-32 of the UTF-16 name.
+fn hidden_color(name: &str) -> u8 {
+    let mut crc = u32::MAX;
+    for byte in name.encode_utf16().flat_map(u16::to_le_bytes) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    let base = if name.is_empty() {
+        777
+    } else {
+        i64::from((!crc as i32).unsigned_abs())
+    };
+    default_color(PeerId((0xfe << 32) + base))
 }
 
 fn topic(m: &t::Message) -> i32 {

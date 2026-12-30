@@ -1014,6 +1014,7 @@ mod peer_cache;
 mod preflight;
 mod qr_time;
 mod reaction_counts;
+mod sent_author;
 mod shot;
 mod sync_recovery;
 mod typing;
