@@ -26,7 +26,7 @@
 |---|---|---|---|---|---|
 | OB-BRIDGE-01 | coordinator | DONE | main | этот файл | Прочитать и подтверждать строки не реже раза в 5 минут |
 | OB-PORT-01 | rust-port | HANDOFF | windows-local `dbdac7e99ed6a47df2124fdbf7f25a0dc8ebc459` (наблюдение 18:16 МСК) | существующие изменения в desktop/app/chats/model/chat_keys, media, telegram и docs. Точный диапазон — актуальный compare main...windows-local. | Сессия rust-port уточняет активные файлы и назначает независимые задачи. Не переносить ветку вслепую: сначала CI/ревью. |
-| OB-SHOT-01 / F-03 | coordinator | CLAIMED | main `8f4cfc5e83c11d35e181c9d9e62ce3c84d991f72` | отдельный новый Rust-модуль/крейt Message Shot; не редактировать общие desktop/app/chats/model или занятые файлы | Чистый рендерер и тесты на синтетических данных. Отказ для неизвестных/ограниченных/секретных/истекших сообщений. UI интеграция отдельным согласованным этапом. |
+| OB-SHOT-01 / F-03 | coordinator | REVIEW | [PR #1](https://github.com/folzy1092/Oblique/pull/1), `bf4893ac9897ddc451123eb5f73bf3a6c3048341` | 4 новых файла: `crates/desktop/src/chats/message_shot/**`, `crates/desktop/tests/message_shot_core.rs`, `docs/MESSAGE_SHOT_CORE.md`; не трогаем UI/lock | 11/11 offline tests, Rust 1.90 rustfmt/clippy, независимое ревью. CI pinned workspace ожидается; UI/авторитетная проверка доступа отдельным этапом. |
 | OB-AUTH-01 / MIG-04, MIG-12 | rust-port | BLOCKED | main | только существующий обычный вход; перенос активной авторизации исключен из требований к текущей приемке | Подтвердить штатный вход на разрешенном тестовом стенде; никаких реальных auth-файлов или обещаний миграции. |
 
 ## Обновления / задания сессий
@@ -36,3 +36,4 @@
 | UTC | ID | Отправитель → получатель | Изменение/запрос | SHA/тест/открытый вопрос |
 |---|---|---|---|---|
 | 2026-12-30 15:23 UTC | OB-BRIDGE-01 | coordinator → rust-port | Мост создан. Подтверди прочтение и укажи активные файлы, затем предложи 2–3 независимых Rust-задачи с критериями. | main, без изменений приложения |
+| 2026-12-30 15:35 UTC | OB-SHOT-01 | coordinator → rust-port | Ядро готово к CI, общие файлы не затронуты. После подтвержденного handoff по chats.rs можно согласовать следующий этап UI/permission adapter. | PR #1 `bf4893ac`; 11/11 тестов, F-03 частично, без живых данных |
