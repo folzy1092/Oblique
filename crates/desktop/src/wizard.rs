@@ -1,10 +1,13 @@
 //! Local-only import. The wizard does not have a transport or vault handle.
 mod coverage;
+#[cfg(test)]
+mod interaction;
+mod review;
 use crate::picker::Picker;
 use crate::profile::Settings;
 use crate::theme::{DoubleClick, Mode, Palette, Theme};
 use eframe::egui::{self, RichText};
-use oblique_migration::{self as mig, MawGramVersion, Plan, Profile, Style, Summary};
+use oblique_migration::{self as mig, MawGramVersion, Plan, Profile, Style};
 use std::{
     path::PathBuf,
     sync::{
@@ -31,7 +34,9 @@ fn appearance(active: &Settings) -> Settings {
     Settings {
         theme: active.theme,
         wallpaper: active.wallpaper,
+        compact: active.compact,
         quick: active.quick,
+        profile: active.profile,
         paste_guard: active.paste_guard,
         ..Default::default()
     }
@@ -58,93 +63,140 @@ fn gesture_changes(ui: &mut egui::Ui, active: Theme, preview: Theme) {
 }
 
 fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
-    ui.label(format!(
-        "Стиль  {} → {}",
-        active.theme.mode.name(),
-        preview.theme.mode.name()
-    ));
-    ui.label(format!(
-        "Акцент  {} → {}",
-        rgb(active.theme.accent),
-        rgb(preview.theme.accent)
-    ));
-    ui.label(format!(
-        "Форма аватара  {} → {}",
-        active.theme.shape, preview.theme.shape
-    ));
-    for (label, current, projected) in [
-        (
-            "Единый фон в режиме стекла",
-            active.theme.unified_background,
-            preview.theme.unified_background,
-        ),
-        (
-            "Обводка в режиме стекла",
-            active.theme.glass_border,
-            preview.theme.glass_border,
-        ),
-        (
-            "Анимации",
-            active.theme.motion_enabled(),
-            preview.theme.motion_enabled(),
-        ),
-        (
-            "Анимация при наведении",
-            active.theme.motion,
-            preview.theme.motion,
-        ),
-        (
-            "Статичный фон",
-            active.wallpaper.still(),
-            preview.wallpaper.still(),
-        ),
-        (
-            "Счётчик символов",
-            active.theme.chars_counter,
-            preview.theme.chars_counter,
-        ),
-        (
-            "Значок правки",
-            active.theme.edited_icon,
-            preview.theme.edited_icon,
-        ),
+    if !active.appearance_differs(preview) {
+        ui.label("Оформление, действия в чате и проверка перед отправкой совпадают.");
+        return;
+    }
+    let (a, b) = (active.theme, preview.theme);
+    let (wa, wb) = (active.wallpaper, preview.wallpaper);
+    let scheme = |night| match night {
+        Some(true) => "Тёмная",
+        Some(false) => "Светлая",
+        None => "Система",
+    };
+    let intensity = |level| match level {
+        0 => "выкл.",
+        1 => "плавные",
+        _ => "выразительные",
+    };
+    let shape = |n: u8| crate::avatar::LABELS[usize::from(n.min(8))];
+    let wall = |n| match n {
+        -1 => "случайно".to_owned(),
+        0 => "выкл.".to_owned(),
+        _ => format!("№{n}"),
+    };
+    for (label, before, after) in [
+        ("Стиль", a.mode.name(), b.mode.name()),
+        ("Тема", scheme(a.night), scheme(b.night)),
+        ("Форма аватара", shape(a.shape), shape(b.shape)),
+        ("Эффекты", intensity(a.intensity), intensity(b.intensity)),
     ] {
-        if current != projected {
-            ui.label(format!(
-                "{label}  {} → {}",
-                state(current),
-                state(projected)
-            ));
+        if before != after {
+            ui.label(format!("{label}  {before} → {after}"));
         }
     }
-    if active.theme.intensity != preview.theme.intensity {
-        let name = |level| match level {
-            0 => "выкл.",
-            1 => "плавные",
-            _ => "выразительные",
-        };
-        ui.label(format!(
-            "Эффекты  {} → {}",
-            name(active.theme.intensity),
-            name(preview.theme.intensity)
-        ));
+    if a.accent != b.accent {
+        ui.label(format!("Акцент  {} → {}", rgb(a.accent), rgb(b.accent)));
     }
-    if active.theme.speed != preview.theme.speed {
-        ui.label(format!(
-            "Скорость наведения  {} % → {} %",
-            active.theme.speed, preview.theme.speed
-        ));
+    if wa.style() != wb.style() {
+        ui.label(format!("Обои  {} → {}", wall(wa.style()), wall(wb.style())));
     }
-    ui.label(format!(
-        "Проверка перед отправкой  {} → {}",
-        state(active.paste_guard),
-        state(preview.paste_guard)
-    ));
+    for (label, before, after, unit) in [
+        (
+            "Плотность стекла",
+            u32::from(a.opacity),
+            u32::from(b.opacity),
+            " %",
+        ),
+        (
+            "Плотность панелей",
+            a.panel_opacity.into(),
+            b.panel_opacity.into(),
+            " %",
+        ),
+        ("Скругление", a.radius.into(), b.radius.into(), ""),
+        ("Скорость наведения", a.speed.into(), b.speed.into(), " %"),
+        ("Частота обоев", wa.fps(), wb.fps(), " кадров/с"),
+        ("Размер обоев", wa.resolution(), wb.resolution(), " пикс."),
+    ] {
+        if before != after {
+            ui.label(format!("{label}  {before}{unit} → {after}{unit}"));
+        }
+    }
+    for (label, before, after) in [
+        (
+            "Единый фон в режиме стекла",
+            a.unified_background,
+            b.unified_background,
+        ),
+        ("Обводка в режиме стекла", a.glass_border, b.glass_border),
+        ("Анимации", a.animations, b.animations),
+        ("Анимация при наведении", a.motion, b.motion),
+        ("Статичный фон", wa.still(), wb.still()),
+        ("Вращение аватара", a.spin, b.spin),
+        ("Скрывать аватары в списке", a.hide_avatars, b.hide_avatars),
+        ("Секунды в сообщениях", a.seconds, b.seconds),
+        ("Счётчик символов", a.chars_counter, b.chars_counter),
+        ("Значок правки", a.edited_icon, b.edited_icon),
+        (
+            "Скруглять выделение",
+            a.rounded_selection,
+            b.rounded_selection,
+        ),
+        ("Узкое боковое меню", a.compact_rail, b.compact_rail),
+        ("Имена в быстрых чатах", a.quick_names, b.quick_names),
+        ("Панель быстрых чатов", active.quick, preview.quick),
+        ("Компактный список", active.compact, preview.compact),
+        ("Сведения о чате справа", active.profile, preview.profile),
+        (
+            "Проверка перед отправкой",
+            active.paste_guard,
+            preview.paste_guard,
+        ),
+    ] {
+        if before != after {
+            ui.label(format!("{label}  {} → {}", state(before), state(after)));
+        }
+    }
+    if a.mode == b.mode && a.style_flags() != b.style_flags() {
+        ui.label("Различаются настройки MD3, скрытые текущим стилем.");
+    }
+    if a.navigation != b.navigation {
+        ui.label("Настройки боковой панели различаются.");
+        let (top, bottom) = a.navigation.visible();
+        let (new_top, new_bottom) = b.navigation.visible();
+        for (label, before, after) in [("Сверху", top, new_top), ("Снизу", bottom, new_bottom)]
+        {
+            if before != after {
+                let [left, right] = [before, after].map(|items| {
+                    let titles: Vec<_> = items
+                        .into_iter()
+                        .flatten()
+                        .map(|item| item.title())
+                        .collect();
+                    if titles.is_empty() {
+                        "пусто".into()
+                    } else {
+                        titles.join(", ")
+                    }
+                });
+                ui.label(format!("{label}  {left} → {right}"));
+            }
+        }
+    }
 }
 
-fn saved_values(ui: &mut egui::Ui, set: &mig::Preferences) {
-    for key in set.explicit_keys() {
-        let value = if let Some(flag) = set.bool(key) {
+fn saved_values<'a>(
+    ui: &mut egui::Ui,
+    set: &mig::Preferences,
+    keys: impl IntoIterator<Item = &'a str>,
+) {
+    for key in keys {
+        let value = if matches!(key, "double_click_incoming" | "double_click_outgoing") {
+            let n = set.integer(key).unwrap_or(5);
+            let action = DoubleClick::from_legacy(n).label(key == "double_click_outgoing");
+            format!("{n} · {action}")
+        } else if let Some(flag) = set.bool(key) {
             state(flag).to_owned()
         } else if let Some(n) = set.integer(key) {
             n.to_string()
@@ -195,8 +247,12 @@ enum Step {
     Undone(Option<Profile>),
     Source,
     Preview(Plan),
-    Finished(Option<Profile>, Option<mig::Preferences>),
-    Saved,
+    Finished(
+        Option<Profile>,
+        Option<mig::Preferences>,
+        Option<Box<Profile>>,
+    ),
+    Saved(&'static str),
 }
 enum Selection {
     Folder(PathBuf),
@@ -206,6 +262,8 @@ enum Selection {
 #[derive(Default)]
 pub struct Wizard {
     picker: Option<Picker<Selection>>,
+    export_review: Option<Box<review::Export>>,
+    section: review::Section,
     plan: Option<Plan>,
     pub current: Option<Profile>,
     selected: Option<[u8; 32]>,
@@ -315,6 +373,8 @@ fn space_label(disk: mig::StorageEstimate) -> String {
 
 impl Wizard {
     pub fn select(&mut self, profile: Option<Profile>) -> Option<Profile> {
+        self.picker = None;
+        self.export_review = None;
         self.recovery = None;
         self.selected = profile.as_ref().and_then(|p| p.selection_digest().ok());
         self.valid_selection = profile.is_none() || self.selected.is_some();
@@ -380,6 +440,8 @@ impl Wizard {
             return false;
         }
         self.picker = None;
+        self.export_review = None;
+        self.section = Default::default();
         self.plan = None;
         self.undo = None;
         self.confirmed_closed = false;
@@ -397,12 +459,18 @@ impl Wizard {
     fn selected_file(&mut self, ctx: &egui::Context, selection: Selection, destination: PathBuf) {
         match selection {
             Selection::Export(path) => {
-                let Some(profile) = self.current.clone() else {
+                // Only the snapshot shown for this picker may be published.
+                let Some(review) = self.export_review.take() else {
                     return;
                 };
                 self.run(ctx, move |cancel| {
-                    mig::export_settings_if(&profile, &path, || !cancel.load(Ordering::Acquire))?;
-                    Ok(Step::Saved)
+                    mig::export_settings_outside_journal_if(
+                        review.profile(),
+                        &path,
+                        &destination,
+                        || !cancel.load(Ordering::Acquire),
+                    )?;
+                    Ok(Step::Saved(review.saved_notice()))
                 });
             }
             Selection::Folder(path) => self.preview(ctx, destination, move |cancel| {
@@ -476,10 +544,7 @@ impl Wizard {
             && profile.summary().loaded_preset() == Some(index)
             && profile.presets().get(index).is_some_and(|set| {
                 preview.overlay(set);
-                preview.theme != active.theme
-                    || preview.wallpaper != active.wallpaper
-                    || preview.quick != active.quick
-                    || preview.paste_guard != active.paste_guard
+                active.appearance_differs(&preview)
             });
         self.run(ctx, move |_| {
             profile
@@ -498,7 +563,7 @@ impl Wizard {
         self.rx = None;
         let undo = matches!(response, Ok(Step::Undone(_)));
         let response = match response {
-            Ok(Step::Undone(profile)) => Ok(Step::Finished(profile, None)),
+            Ok(Step::Undone(profile)) => Ok(Step::Finished(profile, None, None)),
             other => other,
         };
         match response {
@@ -514,7 +579,7 @@ impl Wizard {
             Ok(Step::Preview(plan)) if !self.cancel.load(Ordering::Acquire) => {
                 self.plan = Some(plan)
             }
-            Ok(Step::Finished(profile, patch)) => {
+            Ok(Step::Finished(profile, patch, predecessor)) => {
                 self.status = Some(
                     if profile.is_none() {
                         "Перенос отменён. Исходные настройки остались на месте."
@@ -530,7 +595,14 @@ impl Wizard {
                     }
                     .into(),
                 );
-                let previous = self.select(profile).map(Box::new);
+                let old_report = self.select(profile);
+                // After "start fresh" a retry may be several steps ahead of
+                // the vault. Bind its checkpoint to the journal's undo target.
+                let previous = if undo {
+                    old_report.map(Box::new)
+                } else {
+                    predecessor
+                };
                 self.plan = None;
                 self.undo = None;
                 return Some(Action::Changed {
@@ -539,7 +611,7 @@ impl Wizard {
                     patch,
                 });
             }
-            Ok(Step::Saved) => self.status = Some("Файл настроек сохранён.".into()),
+            Ok(Step::Saved(notice)) => self.status = Some(notice.into()),
             Ok(_) => (),
             Err(mig::Error::ProfileConflict) => {
                 self.recovery = None;
@@ -553,11 +625,13 @@ impl Wizard {
 
     fn summary(
         ui: &mut egui::Ui,
-        s: &Summary,
-        style: Mode,
+        profile: &Profile,
+        settings: &Settings,
+        preview: bool,
         p: Palette,
         space: Option<mig::StorageEstimate>,
     ) {
+        let s = profile.summary();
         egui::Frame::new()
             .inner_margin(16)
             .corner_radius(p.round)
@@ -569,7 +643,14 @@ impl Wizard {
                     ui.strong(format!("Сохранённый набор №{}", index + 1));
                 }
                 for (label, value) in [
-                    ("Оформление", style.name().to_owned()),
+                    (
+                        if preview {
+                            "После переноса"
+                        } else {
+                            "Сейчас в Oblique"
+                        },
+                        settings.theme.mode.name().to_owned(),
+                    ),
                     (
                         if saved.is_some() {
                             "Параметров в наборе"
@@ -584,8 +665,10 @@ impl Wizard {
                     (
                         if saved.is_some() {
                             "Размер набора"
+                        } else if s.accounts > 0 {
+                            "Размер примера"
                         } else {
-                            "Прочитано"
+                            "Файлы настроек"
                         },
                         format!("{} Б", s.source_bytes),
                     ),
@@ -603,6 +686,11 @@ impl Wizard {
                 }
                 if s.retained > 0 {
                     ui.label(format!("Сохранено из предыдущего набора — {}.", s.retained));
+                }
+                if let Some(display) = profile.display() {
+                    ui.collapsing("Интерфейс Oblique в журнале", |ui| {
+                        review::display_fields(ui, display);
+                    });
                 }
                 if let Some(skipped) = s.skipped_by_class {
                     ui.collapsing("Какие настройки пропущены", |ui| {
@@ -633,17 +721,15 @@ impl Wizard {
                 } else if s.skipped > 0 {
                     ui.weak("В этом отчёте есть только общее число пропусков.");
                 }
-                if s.accounts == 0 && saved.is_none() {
-                    ui.label("Число аккаунтов неизвестно. Файлы авторизации не открывались.");
-                }
                 #[cfg(feature = "lab")]
-                if s.accounts > 0 {
+                if let Some(initial) = s.active {
+                    let selected = if preview {
+                        u64::from(initial) + 1
+                    } else {
+                        settings.active
+                    };
                     ui.separator();
-                    ui.label(format!(
-                        "Стенд • {} слотов, активный №{}",
-                        s.accounts,
-                        s.active.unwrap_or_default() + 1
-                    ));
+                    ui.label(format!("Стенд • {} мест, выбрано №{selected}", s.accounts));
                 }
             });
     }
@@ -670,6 +756,22 @@ impl Wizard {
         }
     }
 
+    fn review_export(&mut self, ui: &mut egui::Ui, result: Result<review::Export, mig::Error>) {
+        self.confirmed_closed = false;
+        self.status = None;
+        match result {
+            Ok(export) => self.export_review = Some(Box::new(export)),
+            Err(err) => self.status = Some(crate::errors::migration(err)),
+        }
+        // The export buttons may be well below the fold in the report.
+        ui.scroll_to_rect_animation(
+            ui.min_rect(),
+            Some(egui::Align::Min),
+            egui::style::ScrollAnimation::none(),
+        );
+        ui.ctx().request_repaint();
+    }
+
     pub fn render(
         &mut self,
         ui: &mut egui::Ui,
@@ -680,6 +782,48 @@ impl Wizard {
         first: bool,
     ) -> Option<Action> {
         let ctx = ui.ctx().clone();
+        if let Some(picker) = &mut self.picker {
+            ui.heading(if self.export_review.is_some() {
+                "Сохранение настроек"
+            } else {
+                "Выбор источника"
+            });
+            if let Poll::Ready(selection) = picker.show(ui) {
+                self.picker = None;
+                if !lab && let Some(choice) = selection {
+                    self.selected_file(&ctx, choice, destination);
+                }
+                self.export_review = None;
+            }
+            return None;
+        }
+        if self.busy() {
+            ui.heading("Обработка настроек");
+            ui.spinner();
+            if self.cancel.load(Ordering::Acquire) {
+                ui.label("Проверяем, можно ли ещё отменить операцию…");
+            } else if p.action(ui, "Отменить операцию", false).clicked() {
+                self.cancel.store(true, Ordering::Release);
+            }
+            return None;
+        }
+        let unlocked = !lab && !first;
+        if let Some(export) = &self.export_review {
+            export.show(ui, active, p);
+            if p.action(ui, "Сохранить файл…", true).clicked() {
+                self.picker = Some(Picker::new(&ctx, async {
+                    let file = rfd::AsyncFileDialog::new()
+                        .add_filter("Oblique", &["obliquepreset"])
+                        .set_file_name("Oblique.obliquepreset")
+                        .save_file()
+                        .await?;
+                    Some(Selection::Export(file.path().to_owned()))
+                }));
+            } else if p.action(ui, "Отменить экспорт", false).clicked() {
+                self.export_review = None;
+            }
+            return None;
+        }
         let saved = self
             .plan
             .as_ref()
@@ -689,7 +833,7 @@ impl Wizard {
             ui.weak("Набор уже сохранён в Oblique. Исходная папка не нужна. Сеансы Telegram останутся без изменений.");
         } else {
             let title = "Открыть мастер переноса";
-            if self.plan.is_none() && self.picker.is_none() && !self.busy() && self.undo.is_none() {
+            if self.plan.is_none() && self.undo.is_none() {
                 let mut back = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.heading(title);
@@ -705,13 +849,7 @@ impl Wizard {
                 // its own cancellation action at the bottom of the card.
                 ui.heading(title);
             }
-            if first
-                && !lab
-                && self.current.is_none()
-                && self.plan.is_none()
-                && self.picker.is_none()
-                && !self.busy()
-                && !self.settings_only
+            if first && !lab && self.current.is_none() && self.plan.is_none() && !self.settings_only
             {
                 // This page also appears after undoing the last entry. The
                 // user may already have selected a folder in this process.
@@ -719,13 +857,14 @@ impl Wizard {
                     ui.label(RichText::new(info).color(p.primary));
                 }
                 ui.colored_label(p.danger, "Перенос без повторного входа недоступен");
-                ui.label("Oblique не может продолжить сеансы из версии 0.7.0. Если важно сохранить вход во все аккаунты, оставьте их в прежнем клиенте.");
-                ui.weak("Для проверки совместимости не требуется открывать папку tdata или подключаться к Telegram.");
+                ui.label("Сеансы версии 0.7.0 останутся в прежнем клиенте. Для каждого аккаунта в Oblique нужен новый вход в Telegram.");
+                ui.weak("Для проверки совместимости не нужны папка tdata и подключение к сети.");
+                review::scope(ui, &mut self.section, active, first);
                 if p.action(ui, "Оставить всё как есть", true).clicked() {
                     return Some(Action::Return { proceed: false });
                 }
                 ui.separator();
-                ui.label("Можно отдельно перенести оформление, проверенные настройки и пресеты. Аккаунты, чаты и черновики останутся в прежнем клиенте. Вход по QR или телефону создаст новый сеанс для каждого аккаунта.");
+                ui.label("Можно отдельно перенести оформление, проверенные настройки и пресеты.");
                 if p.action(ui, "Перенести только настройки", false).clicked()
                 {
                     self.settings_only = true;
@@ -733,41 +872,24 @@ impl Wizard {
                 }
                 return None;
             }
-            ui.label(RichText::new("Только локальные настройки и пресеты версии 0.7.0. Исходные файлы останутся без изменений.").color(p.muted));
-            ui.add_space(4.);
-            if first || lab {
-                ui.label(RichText::new("Для каждого аккаунта потребуется новый вход в Telegram. Старый сеанс останется в прежнем клиенте.").color(p.danger));
+            if lab {
+                ui.weak("Тестовые аккаунты и данные. Сеть отключена.");
             } else {
-                ui.label("Сеансы и порядок аккаунтов в Oblique сохранятся. Авторизации из других клиентов не переносятся.");
+                ui.weak("Только настройки и пресеты. Исходные файлы останутся без изменений.");
+                if first {
+                    ui.colored_label(
+                        p.danger,
+                        "Для каждого аккаунта нужен новый вход в Telegram.",
+                    );
+                } else {
+                    ui.label("Сеансы Oblique сохранятся. Продолжить сеансы прежнего клиента здесь нельзя.");
+                }
+                review::scope(ui, &mut self.section, active, first);
             }
-            ui.collapsing("Что останется в прежнем клиенте", |ui| {
-                ui.label("Аккаунты и их порядок, локальные черновики, медиа и загрузки не копируются. Сохраните исходную папку.");
-                ui.label("Плагины и их разрешения не переносятся. Пароли, ключи и данные кошелька не нужны для этого шага.");
-                ui.label("Блокировка приложения и облачный пароль Telegram действуют отдельно. Для возврата закройте Oblique и откройте прежний клиент.");
-            });
         }
         if let Some(info) = &self.status {
             ui.label(RichText::new(info).color(p.primary));
         }
-        if let Some(picker) = &mut self.picker {
-            if let Poll::Ready(selection) = picker.show(ui) {
-                self.picker = None;
-                if !lab && let Some(choice) = selection {
-                    self.selected_file(&ctx, choice, destination.clone());
-                }
-            }
-            return None;
-        }
-        if self.busy() {
-            ui.spinner();
-            if self.cancel.load(Ordering::Acquire) {
-                ui.label("Проверяем, можно ли ещё отменить операцию…");
-            } else if p.action(ui, "Отменить операцию", false).clicked() {
-                self.cancel.store(true, Ordering::Release);
-            }
-            return None;
-        }
-        let unlocked = !lab && !first;
         let mismatch = unlocked && self.mismatch(active);
         if mismatch {
             ui.colored_label(
@@ -794,21 +916,33 @@ impl Wizard {
             }
         }
         if let Some(plan) = &self.plan {
-            let mut preview = appearance(active);
-            // Preview never needs an undo checkpoint or a digest of all presets.
-            if mismatch || self.current.as_ref() != Some(plan.profile()) {
-                preview.preview_change(Some(plan.profile()), plan.sparse_overrides(), unlocked);
+            // Match Settings::apply_change. A matching publication can still
+            // need a retry if it was never applied to the unlocked profile.
+            if !mismatch && self.current.as_ref() == Some(plan.profile()) {
+                ui.strong("Этот набор уже сохранён в журнале.");
+                ui.label(
+                    "Текущее оформление и ручные изменения сохранятся. Повторная запись не нужна.",
+                );
+                if p.action(ui, "Вернуться без изменений", true).clicked() {
+                    self.plan = None;
+                }
+                return None;
             }
+            let mut preview = appearance(active);
+            preview.preview_change(Some(plan.profile()), plan.sparse_overrides(), unlocked);
             Self::summary(
                 ui,
-                plan.summary(),
-                preview.theme.mode,
+                plan.profile(),
+                &preview,
+                true,
                 p,
                 plan.storage_estimate(),
             );
             ui.label("Профиль сохранит проверенные значения. Клиент применит часть настроек оформления, чатов и защиты сообщений.");
             if plan.replaces_from_export() {
-                if plan.profile().uses_native_defaults() {
+                if plan.profile().display().is_some() {
+                    ui.label("Файл v3 заменит основной набор и настройки интерфейса Oblique. Для отсутствующих параметров действуют стандартные значения Oblique.");
+                } else if plan.profile().uses_native_defaults() {
                     ui.label("Файл заменит основной набор. Для отсутствующих параметров будут использованы стандартные настройки Oblique.");
                 } else {
                     ui.label("Файл v1 заменит основной набор. Для отсутствующих параметров будут использованы стандартные настройки версии 0.7.0. Проверьте оформление перед переносом.");
@@ -827,7 +961,6 @@ impl Wizard {
                 if let Some(set) = plan.sparse_overrides() {
                     ui.collapsing("Все параметры набора", |ui| {
                         coverage::explain(ui, set);
-                        saved_values(ui, set)
                     });
                 }
             } else {
@@ -848,6 +981,9 @@ impl Wizard {
                         ui.label("В основном наборе изменятся только явно заданные параметры.");
                     }
                     if let Some(previous) = &self.current {
+                        if previous.display().is_some() && plan.profile().display().is_none() {
+                            ui.label("Новая запись журнала не будет содержать дополнительные настройки интерфейса Oblique.");
+                        }
                         if previous.uses_native_defaults() != plan.profile().uses_native_defaults()
                         {
                             ui.label(if plan.profile().uses_native_defaults() {
@@ -880,16 +1016,14 @@ impl Wizard {
                 .is_some_and(|space| !space.sufficient())
             {
                 ui.colored_label(p.danger,"Места для записи в журнал недостаточно. Освободите место и откройте предпросмотр заново.");
-            } else if saved && !mismatch && self.current.as_ref() == Some(plan.profile()) {
-                ui.weak("Этот набор уже применён.");
             } else if p.action(ui, label, true).clicked() {
                 let plan = self.plan.take()?;
                 self.run(&ctx, move |cancel| {
                     let patch = plan.sparse_overrides().cloned();
-                    plan.commit_when(&destination, &cancel, || {
+                    plan.commit_with_predecessor(&destination, &cancel, || {
                         check_first_run(&destination, first)
                     })
-                    .map(|v| Step::Finished(Some(v), patch))
+                    .map(|(v, prior)| Step::Finished(Some(v), patch, prior.map(Box::new)))
                 });
                 return None;
             }
@@ -899,7 +1033,7 @@ impl Wizard {
             return None;
         }
         if let Some(profile) = &self.current {
-            Self::summary(ui, profile.summary(), active.theme.mode, p, None);
+            Self::summary(ui, profile, active, false, p, None);
             #[cfg(feature = "lab")]
             if lab && self.undo.is_none() {
                 ui.collapsing("Проверка по аккаунтам", |ui| {
@@ -908,7 +1042,7 @@ impl Wizard {
                             ui.strong(format!(
                                 "Аккаунт №{}{}",
                                 slot + 1,
-                                if profile.active() == Some(*slot) {
+                                if active.active == u64::from(*slot) + 1 {
                                     " · активный"
                                 } else {
                                     ""
@@ -1007,31 +1141,38 @@ impl Wizard {
                 });
                 return None;
             }
-            if !lab && !profile.has_main_settings() {
-                ui.weak("Для экспорта сначала примените один из сохранённых наборов. Основной набор пока пуст.");
-            }
-            if !lab
-                && profile.has_main_settings()
-                && p.action(ui, "Экспортировать настройки", false).clicked()
+        }
+        if !lab {
+            if unlocked
+                && p.action(ui, "Экспортировать текущее оформление", false)
+                    .clicked()
             {
-                self.confirmed_closed = false;
-                self.picker = Some(Picker::new(&ctx, async {
-                    let file = rfd::AsyncFileDialog::new()
-                        .add_filter("Oblique", &["obliquepreset"])
-                        .set_file_name("Oblique.obliquepreset")
-                        .save_file()
-                        .await?;
-                    Some(Selection::Export(file.path().to_owned()))
-                }));
+                let result = active
+                    .appearance_profile(self.current.as_ref())
+                    .map(review::Export::Current);
+                self.review_export(ui, result);
                 return None;
             }
-            if !lab {
-                ui.collapsing(
-                    "Какие настройки основного набора поддерживаются",
-                    |ui| {
-                        coverage::explain(ui, profile.preferences());
-                    },
-                );
+            if let Some(profile) = &self.current {
+                if profile.has_main_settings() {
+                    let label = if unlocked {
+                        "Экспортировать набор из журнала"
+                    } else {
+                        "Экспортировать настройки"
+                    };
+                    if p.action(ui, label, false).clicked() {
+                        self.review_export(ui, Ok(review::Export::Journal(profile.clone())));
+                        return None;
+                    }
+                    ui.collapsing(
+                        "Какие настройки основного набора поддерживаются",
+                        |ui| {
+                            coverage::explain(ui, profile.preferences());
+                        },
+                    );
+                } else {
+                    ui.weak("Для экспорта из журнала сначала примените один из сохранённых наборов. Основной набор пока пуст.");
+                }
             }
         }
         ui.add_space(6.);
@@ -1167,7 +1308,7 @@ mod tests {
                 )
             };
             assert_eq!(shown("Экспортировать настройки"), enabled);
-            assert_eq!(shown("Для экспорта сначала примените"), !enabled);
+            assert_eq!(shown("Для экспорта из журнала сначала примените"), !enabled);
             frame.drop_without_applying_deltas();
         }
     }
@@ -1240,7 +1381,7 @@ mod tests {
             rx: Some(rx),
             ..Default::default()
         };
-        tx.send(Ok(Step::Finished(Some(profile.clone()), None)))
+        tx.send(Ok(Step::Finished(Some(profile.clone()), None, None)))
             .unwrap();
         assert!(!wizard.leave());
         assert!(matches!(wizard.poll(), Some(Action::Changed { .. })));

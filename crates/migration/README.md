@@ -23,7 +23,7 @@ All source paths below are relative to Telegram/SourceFiles in that revision.
   app. `extera/exd_settings_sync.cpp` stores optional local settings collections
   in `exd_presets.json` (4 MiB and 64 presets). Retain each compatible settings
   set anonymously. No searches for other files, account hashes or OS profiles.
-* The Oblique interchange extension is `.obliquepreset`. Both versions
+* The Oblique interchange extension is `.obliquepreset`. All three versions
   replace the main set and preserve saved sets. `oblique-preferences-v1`
   continues to use MawGram defaults for missing keys. Its SHA-256 covers
   the canonical JSON of the explicit settings. When the reviewed set uses
@@ -33,6 +33,20 @@ All source paths below are relative to Telegram/SourceFiles in that revision.
   Older Oblique builds reject v2. A v1 file exported from sparse overrides
   before this change cannot reveal which defaults were originally intended.
   Review the preview or re-export the original set with the current build.
+  `oblique-display-v3` adds the current interface layout. Its digest covers
+  the ASCII format tag, a zero byte, the canonical `Display` object in Rust
+  declaration order, a zero byte and the canonical explicit preferences.
+  It uses Oblique defaults. The closed display object holds system/light/dark
+  selection, compact chat rows, chat details, archive visibility and optional
+  player position and small radius. Those last two values are cleared when
+  a later legacy preset explicitly changes the top rail or radius respectively.
+  The v1 and v2 encodings are unchanged. Old readers reject v3.
+
+  The unlocked wizard can export current choices without a previous import.
+  It starts from the reviewed main preferences and overwrites only the typed
+  controls supported by the client. Inactive compatible keys remain intact.
+  Replaying the snapshot must reproduce the current appearance before the
+  save dialog can open. Export from the journal remains a separate action.
   Export omits accounts, source path, report and named presets.
   Use `export_settings_to` for exclusive creation. The selected file must
   be new and outside tdata. Windows publishes the checked stage using a
@@ -127,7 +141,8 @@ keys. It performs no new file import. The worker checks the exact selection
 under the journal lock, so changing the collection invalidates a preview.
 Reapplying the same set after editing the affected native choices creates a
 separate undo step. Retrying the same transaction creates none. Only the
-merged main set enters a subsequent settings export.
+merged main set enters a subsequent export from the journal. Exporting
+current choices instead also includes edits made after the last import.
 
 ### Publication and rollback
 

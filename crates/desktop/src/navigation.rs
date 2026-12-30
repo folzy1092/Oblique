@@ -114,6 +114,69 @@ impl Navigation {
         // field does not represent the user's current choice.
     }
 
+    /// Preserve dormant shortcuts from the last imported lists, while reordering
+    /// the actual actions. A fallback button is never a user's saved shortcut.
+    pub fn write(
+        self,
+        out: &mut Preferences,
+    ) -> Result<(bool, Option<u8>), oblique_migration::Error> {
+        out.set_number(
+            "maw_rail_nav_pos",
+            match self.placement {
+                Placement::Top => 0,
+                Placement::Bottom => 1,
+                Placement::Hidden => 2,
+            },
+        )?;
+        out.set_switch("maw_rail_show_theme", self.toggle)?;
+        for (bottom, list) in [(false, self.main), (true, self.bottom)] {
+            let mut live = list.into_iter().flatten().filter_map(|item| match item {
+                Item::Chats => Some("chats"),
+                Item::Search => Some("search"),
+                Item::Archive => Some("archive"),
+                Item::Settings => Some("settings"),
+                Item::Night => Some("night"),
+                Item::Player => None,
+            });
+            let mut result = Vec::new();
+            let key = if bottom {
+                "maw_rail_bottom_items"
+            } else {
+                "maw_rail_items"
+            };
+            if out.contains_explicit(key) {
+                for item in out.rail_items(bottom) {
+                    match item {
+                        "plugins" => result.push("plugins"),
+                        "contacts" => result.push("contacts"),
+                        "calls" => result.push("calls"),
+                        "saved" => result.push("saved"),
+                        _ => result.extend(live.next()),
+                    }
+                }
+            }
+            result.extend(live);
+            out.set_rail(bottom, &result)?;
+        }
+        let player = self
+            .main
+            .iter()
+            .position(|item| *item == Some(Item::Player));
+        Ok((self.hide_archive, player.map(|n| n as u8)))
+    }
+
+    pub fn apply_display(&mut self, extra: oblique_migration::Display) {
+        self.hide_archive = extra.hide_archive;
+        if let Some(index) = extra.player_index {
+            // The migration layer bounds this to the active shortcuts.
+            let index = usize::from(index);
+            if index < self.main.len() && !self.main.contains(&Some(Item::Player)) {
+                self.main[index..].rotate_right(1);
+                self.main[index] = Some(Item::Player);
+            }
+        }
+    }
+
     pub fn visible(self) -> (Items, Items) {
         let main = if self.placement == Placement::Hidden {
             [None; 6]

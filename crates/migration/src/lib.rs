@@ -28,14 +28,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 pub use diagnostics::FrameReport;
-pub use export::{export_settings_if, export_settings_to};
+pub use export::{export_settings_if, export_settings_outside_journal_if, export_settings_to};
 #[cfg(feature = "fixtures")]
 pub use fixtures::{FixtureView, preview_fixture, write_fixture};
 pub use journal::{
     PublishedUndo, UndoPlan, preview_undo, reopen, reopen_for_vault, rollback, rollback_if,
     rollback_when, with_fresh_vault, with_selection, with_selection_history,
 };
-pub use settings::{Preferences, Skipped, Style};
+pub use settings::{Display, Preferences, Scheme, Skipped, Style};
 pub use source::{MawGramVersion, preview_mawgram, preview_preset};
 
 /// No variant here grants access to a Telegram session.
@@ -105,6 +105,8 @@ pub struct Profile {
     // consisting only of overlays must use the original Oblique defaults.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     native_base: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display: Option<Display>,
     preferences: Preferences,
     presets: Vec<Preferences>,
     #[cfg(feature = "fixtures")]
@@ -116,6 +118,43 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Construct a detached snapshot for the same review and atomic export
+    /// path as a saved profile. No copied journal, account or vault fields.
+    pub fn display_snapshot(preferences: Preferences, display: Display) -> Result<Self, Error> {
+        let bytes = preferences.export(true, Some(display))?;
+        let mut profile = Self {
+            summary: Summary {
+                accounts: 0,
+                active: None,
+                auth: AuthStatus::Unsupported,
+                accepted: preferences.len(),
+                skipped: 0,
+                skipped_by_class: None,
+                retained: 0,
+                adjusted: 0,
+                presets: 0,
+                loaded: None,
+                source_bytes: bytes.len() as u64,
+                required_bytes: 0,
+            },
+            native_base: true,
+            display: Some(display),
+            preferences,
+            presets: Vec::new(),
+            #[cfg(feature = "fixtures")]
+            slots: Vec::new(),
+            #[cfg(feature = "fixtures")]
+            views: Vec::new(),
+        };
+        profile.summary.required_bytes = journal::estimate(&profile)?;
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    pub fn display(&self) -> Option<Display> {
+        self.display
+    }
+
     /// Local correlation for an encrypted UI undo record. Only validated
     /// non-secret import fields enter this digest. Never an authentication ID.
     pub fn selection_digest(&self) -> Result<[u8; 32], Error> {
@@ -187,6 +226,7 @@ impl Profile {
             _ => 0,
         };
         let mut profile = self.clone();
+        profile.display = self.display.map(|d| d.overlay(patch));
         profile.preferences = patch.clone();
         profile.preferences.retain_missing(&self.preferences);
         profile.summary = Summary {
@@ -219,7 +259,7 @@ impl Profile {
     /// Export the reviewed main preferences only. No account slots, identity,
     /// diagnostics, presets or paths are present in this interchange format.
     pub fn export_settings(&self) -> Result<Vec<u8>, Error> {
-        self.preferences.export(self.native_base)
+        self.preferences.export(self.native_base, self.display)
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -245,6 +285,13 @@ impl Profile {
             return Err(Error::CorruptJournal);
         }
         self.preferences.validate()?;
+        if let Some(display) = self.display
+            && (!self.native_base
+                || s.auth != AuthStatus::Unsupported
+                || display.validate(&self.preferences).is_err())
+        {
+            return Err(Error::CorruptJournal);
+        }
         for preset in &self.presets {
             if preset.len() == 0 {
                 return Err(Error::CorruptJournal);
@@ -358,7 +405,7 @@ impl Plan {
         self.sparse.as_ref()
     }
 
-    /// Both Oblique interchange versions replace the reviewed main set.
+    /// All Oblique interchange versions replace the reviewed main set.
     /// A selected .mawpreset or an already saved preset is a sparse edit.
     pub fn replaces_from_export(&self) -> bool {
         matches!(&self.input, Input::Files(source, _) if source.is_preset() && !source.applies_explicit_only())
@@ -390,6 +437,7 @@ impl Plan {
             let profile = &mut self.profile;
             if source.applies_explicit_only() || profile.preferences.len() == 0 {
                 profile.native_base = previous.native_base;
+                profile.display = previous.display.map(|d| d.overlay(&profile.preferences));
                 let incoming = profile.preferences.len();
                 profile.preferences.retain_missing(&previous.preferences);
                 profile.summary.retained += profile.preferences.len() - incoming;
@@ -423,6 +471,19 @@ impl Plan {
         cancel: &AtomicBool,
         check: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Profile, Error> {
+        self.commit_with_predecessor(destination, cancel, check)
+            .map(|(selected, _)| selected)
+    }
+
+    /// Return the direct undo target from the same locked journal. A retry
+    /// can have a predecessor that was never applied to the encrypted vault.
+    /// The report currently displayed by the UI may already be the result.
+    pub fn commit_with_predecessor(
+        &self,
+        destination: &Path,
+        cancel: &AtomicBool,
+        check: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(Profile, Option<Profile>), Error> {
         check_cancel(cancel)?;
         let path = paths::checked_path(destination, false)?;
         let destination = path.as_path();
@@ -472,7 +533,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), Error> {
 pub enum Error {
     #[error("Choose the exact supported source or an exported MawGram preset.")]
     UnsupportedSource,
-    #[error("Choose MawGram 0.7.0 settings, a MawGram v1 preset or an Oblique v1/v2 export.")]
+    #[error("Choose MawGram 0.7.0 settings, a MawGram v1 preset or an Oblique v1/v2/v3 export.")]
     UnsupportedSchema,
     #[error("Choose a separate local directory without links, aliases or parent traversal.")]
     UnsafePath,
@@ -492,6 +553,8 @@ pub enum Error {
     NoSettings,
     #[error("Choose a new file name. An existing export will never be overwritten.")]
     ExportExists,
+    #[error("Choose an export directory outside the Oblique recovery journal.")]
+    JournalDestination,
     #[error("The settings checksum is incorrect.")]
     Checksum,
     #[error("The source changed after preview. Review a new preview.")]

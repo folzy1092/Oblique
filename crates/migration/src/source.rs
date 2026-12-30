@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     AuthStatus, Error, Plan, Preferences, Profile, Summary, journal,
     paths::{self, Identity, Input},
-    settings::{Counts, PORTABLE, PORTABLE_NATIVE, parse_rgb},
+    settings::{Counts, Display, PORTABLE, PORTABLE_DISPLAY, PORTABLE_NATIVE, parse_rgb},
 };
 
 const MAX_CONFIG: u64 = 1024 * 1024;
@@ -182,6 +182,7 @@ impl Source {
         let mut counts = Counts::default();
         let mut collection = Vec::new();
         let mut native_export = false;
+        let mut display = None;
         let root = parse_map(&inputs[0].data)?;
         #[cfg(feature = "fixtures")]
         let mut fixture = None;
@@ -213,7 +214,8 @@ impl Source {
                 Preferences::parse(root, &mut counts)?
             }
             Kind::Preset { portable, .. } => {
-                let (set, native) = parse_preset(root, *portable, &mut counts)?;
+                let (set, native, extra) = parse_preset(root, *portable, &mut counts)?;
+                display = extra;
                 native_export = native;
                 set
             }
@@ -246,6 +248,7 @@ impl Source {
                 required_bytes: 0,
             },
             native_base: native_export || overlay,
+            display,
             preferences,
             presets: collection,
             #[cfg(feature = "fixtures")]
@@ -355,21 +358,40 @@ fn parse_preset(
     mut root: RawMap<'_>,
     portable: bool,
     counts: &mut Counts,
-) -> Result<(Preferences, bool), Error> {
-    let native = portable
-        && root.get("format").is_some_and(|value| {
-            serde_json::from_str::<&str>(value.get()).ok() == Some(PORTABLE_NATIVE)
-        });
-    format_is(
-        &mut root,
-        if native {
-            PORTABLE_NATIVE
-        } else if portable {
-            PORTABLE
-        } else {
-            "mawgram-preset-v1"
-        },
-    )?;
+) -> Result<(Preferences, bool, Option<Display>), Error> {
+    let format = if portable {
+        match root
+            .get("format")
+            .and_then(|value| serde_json::from_str::<&str>(value.get()).ok())
+        {
+            Some(PORTABLE_DISPLAY) => PORTABLE_DISPLAY,
+            Some(PORTABLE_NATIVE) => PORTABLE_NATIVE,
+            _ => PORTABLE,
+        }
+    } else {
+        "mawgram-preset-v1"
+    };
+    format_is(&mut root, format)?;
+    let native = matches!(format, PORTABLE_NATIVE | PORTABLE_DISPLAY);
+    let display = if format == PORTABLE_DISPLAY {
+        let raw = take(&mut root, "display")?;
+        if raw.get().len() > 1024 {
+            return Err(Error::TooLarge);
+        }
+        // Serde also accepts externally tagged unit variants as objects,
+        // and explicit null for Option. Neither spelling is a V3 display.
+        let fields = raw_object(raw)?;
+        if fields
+            .get("scheme")
+            .is_none_or(|v| !v.get().starts_with('"'))
+            || fields.values().any(|v| v.get() == "null")
+        {
+            return Err(Error::InvalidSetting);
+        }
+        Some(serde_json::from_str::<Display>(raw.get()).map_err(|_| Error::InvalidSetting)?)
+    } else {
+        None
+    };
     let settings = take(&mut root, "settings")?;
     let prefs = Preferences::parse(raw_object(settings)?, counts)?;
     if portable {
@@ -378,7 +400,7 @@ fn parse_preset(
             || counts.skipped.total() != 0
             || counts.adjusted != 0
             || serde_json::from_str::<&str>(digest.get()).ok()
-                != Some(&prefs.portable_digest(native)?)
+                != Some(&prefs.portable_digest(native, display)?)
         {
             return Err(Error::Checksum);
         }
@@ -407,5 +429,5 @@ fn parse_preset(
             }
         }
     }
-    Ok((prefs, native))
+    Ok((prefs, native, display))
 }

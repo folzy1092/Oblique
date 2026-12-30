@@ -51,7 +51,7 @@ pub fn migration(error: oblique_migration::Error) -> String {
     use oblique_migration::Error::*;
     match error {
         UnsupportedSource => "Выберите папку tdata с extera.json или файл настроек.",
-        UnsupportedSchema => "Выберите extera.json версии 0.7.0, пресет .mawpreset v1 или файл Oblique v1 либо v2.",
+        UnsupportedSchema => "Выберите extera.json версии 0.7.0, пресет .mawpreset v1 или файл Oblique v1, v2 или v3.",
         UnsafePath => "Выберите отдельную локальную папку без ссылок и точек повторной обработки.",
         Missing => "Папка или файл не найден. Выберите папку tdata с extera.json или экспортированный пресет.",
         Permission => "Проверьте доступ к исходным файлам и права на личную папку Oblique.",
@@ -60,6 +60,7 @@ pub fn migration(error: oblique_migration::Error) -> String {
         Malformed => "Файл настроек повреждён. Сохраните оригинал и экспортируйте пресет заново.",
         InvalidSetting => "Один из параметров имеет неверный тип или значение.",
         NoSettings => "Совместимые настройки не найдены.",
+        JournalDestination => "Выберите обычную папку вне журнала восстановления Oblique.",
         ExportExists => "Выберите новое имя. Существующий файл сохранён.",
         Checksum => "Контрольная сумма файла настроек не совпадает.",
         SourceChanged => "Исходные файлы изменились. Откройте их заново и проверьте список.",

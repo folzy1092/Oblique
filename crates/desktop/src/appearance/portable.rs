@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Map only portable, typed controls. Never serialize Settings, even briefly.
+//! It also holds the account roster, local checkpoints and proxy address.
+use crate::{profile::Settings, theme::DoubleClick};
+use oblique_migration::{Display, Error, Profile, Scheme};
+
+fn gesture(action: DoubleClick) -> i32 {
+    match action {
+        DoubleClick::Reply => 0,
+        DoubleClick::Reaction => 1,
+        DoubleClick::Edit => 2,
+        DoubleClick::Copy => 3,
+        DoubleClick::Forward => 4,
+        DoubleClick::Disabled => 5,
+    }
+}
+
+impl Settings {
+    pub fn appearance_profile(&self, prior: Option<&Profile>) -> Result<Profile, Error> {
+        let mut out = prior
+            .map(|profile| profile.preferences().clone())
+            .unwrap_or_default();
+        let t = self.theme;
+        let wp = self.wallpaper;
+        let (glass, md3, base) = t.style_flags();
+        for (key, enabled) in [
+            ("maw_glass", glass),
+            ("md3", md3),
+            ("maw_base_md3", base),
+            ("maw_glass_border", t.glass_border),
+            ("maw_glass_unified_bg", t.unified_background),
+            ("maw_anim_enabled", t.animations),
+            ("maw_anim_hover", t.motion),
+            ("maw_avatar_rotate", t.spin),
+            ("maw_hide_chatlist_avatars", t.hide_avatars),
+            ("time_with_seconds", t.seconds),
+            ("chars_counter", t.chars_counter),
+            ("edited_icon", t.edited_icon),
+            ("maw_quick_bar_show_names", t.quick_names),
+            ("maw_rail_compact", t.compact_rail),
+            ("md3_rounded_selection", t.rounded_selection),
+            ("maw_quick_bar_enabled", self.quick),
+            ("exd_paste_guard", self.paste_guard),
+            ("maw_opt_static_md3e", wp.still()),
+        ] {
+            out.set_switch(key, enabled)?;
+        }
+        for (key, value) in [
+            ("maw_glass_bubble_opacity", t.opacity.into()),
+            ("maw_glass_radius", t.radius.max(8).into()),
+            ("maw_glass_opacity", t.panel_opacity.into()),
+            ("maw_anim_intensity", t.intensity.into()),
+            ("maw_anim_speed", t.speed.into()),
+            ("maw_avatar_shape", t.shape.into()),
+            ("double_click_incoming", gesture(t.double_click_incoming)),
+            ("double_click_outgoing", gesture(t.double_click_outgoing)),
+            ("maw_studio_bg_style", wp.style().into()),
+            ("maw_studio_bg_fps", wp.fps() as i32),
+            ("maw_studio_bg_res", wp.resolution() as i32),
+        ] {
+            out.set_number(key, value)?;
+        }
+        out.set_accent(t.accent)?;
+        let (hide_archive, player_index) = t.navigation.write(&mut out)?;
+        let display = Display {
+            compact: self.compact,
+            profile: self.profile,
+            scheme: match t.night {
+                None => Scheme::System,
+                Some(true) => Scheme::Dark,
+                Some(false) => Scheme::Light,
+            },
+            player_index,
+            hide_archive,
+            small_radius: (t.radius < 8).then_some(t.radius),
+        };
+        let snapshot = Profile::display_snapshot(out, display)?;
+        // Fail closed if an old vault contains an unrepresentable value.
+        let mut check = Settings::default();
+        check.restore_import(Some(&snapshot));
+        if self.appearance_differs(&check) {
+            return Err(Error::InvalidSetting);
+        }
+        Ok(snapshot)
+    }
+
+    pub fn appearance_differs(&self, check: &Self) -> bool {
+        check.theme != self.theme
+            || check.wallpaper != self.wallpaper
+            || check.quick != self.quick
+            || check.paste_guard != self.paste_guard
+            || check.compact != self.compact
+            || check.profile != self.profile
+    }
+
+    pub(super) fn apply_display(&mut self, extra: Display) {
+        self.compact = extra.compact;
+        self.profile = extra.profile;
+        self.theme.night = match extra.scheme {
+            Scheme::System => None,
+            Scheme::Light => Some(false),
+            Scheme::Dark => Some(true),
+        };
+        self.theme.navigation.apply_display(extra);
+        if let Some(radius) = extra.small_radius {
+            self.theme.radius = radius;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{profile::Local, theme::Mode};
+    use oblique_migration::{
+        AuthStatus, export_settings_if, export_settings_to, preview_preset, reopen, rollback_if,
+    };
+    use std::{fs, sync::atomic::AtomicBool};
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn every_native_style_and_radius_survives_without_an_import_history() {
+        let mut source = Settings::default();
+        let original = source.appearance_profile(None).unwrap();
+        assert_eq!(original.preferences().explicit_keys().count(), 34);
+        for (mode, night, radius) in [
+            (Mode::Classic, None, 3),
+            (Mode::Base, Some(true), 7),
+            (Mode::Expressive, Some(false), 8),
+            (Mode::Glass, Some(true), 28),
+        ] {
+            source.theme.select_mode(mode);
+            source.theme.night = night;
+            source.theme.radius = radius;
+            source.theme.accent = [0, 126, 255];
+            source.theme.double_click_incoming = DoubleClick::Reaction;
+            source.theme.double_click_outgoing = DoubleClick::Forward;
+            let snapshot = source.appearance_profile(None).unwrap();
+            let mut restored = Settings::default();
+            restored.restore_import(Some(&snapshot));
+            assert!(source.theme == restored.theme);
+            assert_eq!(
+                snapshot.display().unwrap().small_radius,
+                (radius < 8).then_some(radius)
+            );
+            assert_eq!(
+                source.appearance_profile(Some(&snapshot)).unwrap(),
+                snapshot
+            );
+        }
+        source.theme.radius = 2;
+        assert_eq!(source.appearance_profile(None), Err(Error::InvalidSetting));
+    }
+
+    #[test]
+    fn native_display_round_trip_keeps_dormant_shortcuts_and_never_serializes_the_roster() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = crate::lab_dir(&tmp).unwrap().join("sample.mawpreset");
+        fs::write(
+            &path,
+            br#"{"format":"mawgram-preset-v1","settings":{
+            "maw_rail_items":"contacts,search,saved,chats,calls",
+            "maw_rail_bottom_items":"archive,plugins,settings",
+            "maw_rail_nav_pos":2,"maw_glass_blur":17,
+            "maw_glass":true,"md3":false,"maw_base_md3":true,
+            "maw_video_bg_path":"private-example","maw_anim_speed":95}}"#,
+        )
+        .unwrap();
+        let prior = preview_preset(&path).unwrap();
+        let mut source = Settings::default();
+        source.restore_import(Some(prior.profile()));
+        source.theme.speed = 168;
+        let export = || source.appearance_profile(Some(prior.profile())).unwrap();
+        let before = export();
+        assert_eq!(before.integer("maw_glass_blur"), Some(17));
+        assert_eq!(before.integer("maw_anim_speed"), Some(168));
+        assert_eq!(
+            before.preferences().rail_items(false).collect::<Vec<_>>(),
+            ["contacts", "search", "saved", "chats", "calls"]
+        );
+        assert_eq!(
+            before.preferences().rail_items(true).collect::<Vec<_>>(),
+            ["archive", "plugins", "settings"]
+        );
+        assert_eq!(before.summary().auth, AuthStatus::Unsupported);
+        assert_eq!(before.active(), None);
+        assert!(before.slots().is_empty() && before.presets().is_empty());
+        let bytes = before.export_settings().unwrap();
+        source.active = 7;
+        source.slots = vec![6, 4, 7, 1, 5, 3, 2];
+        source.proxy = Some("192.0.2.27:1000".parse().unwrap());
+        source.use_ipv6 = !source.use_ipv6;
+        assert_eq!(
+            bytes,
+            source
+                .appearance_profile(Some(prior.profile()))
+                .unwrap()
+                .export_settings()
+                .unwrap()
+        );
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("private-example"));
+        assert!(!text.contains("192.0.2."));
+    }
+
+    #[test]
+    fn seven_slots_keep_their_local_order_and_active_choice_through_cancel_import_restart_and_undo()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&tmp).unwrap();
+        let vault = root.join("vault");
+        let dest = vault.join("import");
+        let file = root.join("sample.obliquepreset");
+        let open = |create| {
+            Local::unlock(
+                &vault,
+                Zeroizing::new("fixture display restart".into()),
+                create,
+                Settings {
+                    slots: vec![5, 2, 3, 1, 7, 4, 6],
+                    active: 4,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .unwrap()
+        };
+        let mut edited = Settings {
+            compact: true,
+            profile: false,
+            quick: false,
+            paste_guard: false,
+            wallpaper: oblique_wallpaper::Settings::from_legacy(6, 120, 1920),
+            ..Default::default()
+        };
+        edited.wallpaper.set_still(true);
+        edited.theme.night = Some(false);
+        edited.theme.set_style_flags(true, false, true);
+        edited.theme.radius = 5;
+        let snapshot = edited.appearance_profile(None).unwrap();
+        assert_eq!(
+            export_settings_if(&snapshot, &file, || false),
+            Err(Error::Cancelled)
+        );
+        assert!(!file.exists());
+        export_settings_to(&snapshot, &file).unwrap();
+        let (local, mut active) = open(true);
+        let original = serde_json::to_vec(&active).unwrap();
+        let plan = preview_preset(&file).unwrap().review_against(None).unwrap();
+        assert_eq!(plan.profile(), &snapshot);
+        assert_eq!(
+            plan.commit(&dest, &AtomicBool::new(true)),
+            Err(Error::Cancelled)
+        );
+        assert!(reopen(&dest).unwrap().is_none());
+        let ok = AtomicBool::new(false);
+        let published = plan.commit(&dest, &ok).unwrap();
+        assert!(active.apply_change(None, Some(&published), false, None, true));
+        local.settings(&active).unwrap();
+        local.finish();
+        let (local, mut restored) = open(false);
+        assert_eq!(restored.slots, [5, 2, 3, 1, 7, 4, 6]);
+        assert_eq!(restored.active, 4);
+        assert!(restored.theme == edited.theme && restored.compact && !restored.profile);
+        assert!(!restored.quick && !restored.paste_guard);
+        assert_eq!(restored.wallpaper, edited.wallpaper);
+        let current = reopen(&dest).unwrap().unwrap();
+        assert_eq!(current, snapshot);
+        assert_eq!(rollback_if(&dest, &current, &ok).unwrap(), None);
+        assert!(restored.apply_change(Some(&current), None, true, None, true));
+        local.settings(&restored).unwrap();
+        local.finish();
+        let (local, final_state) = open(false);
+        assert_eq!(serde_json::to_vec(&final_state).unwrap(), original);
+        assert!(reopen(&dest).unwrap().is_none());
+        local.finish();
+    }
+}

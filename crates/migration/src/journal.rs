@@ -378,7 +378,7 @@ pub(crate) fn commit(
     selection: &Selection,
     cancel: &AtomicBool,
     before_publish: impl FnOnce() -> Result<(), Error>,
-) -> Result<Profile, Error> {
+) -> Result<(Profile, Option<Profile>), Error> {
     profile.validate()?;
     let journal = Journal::open(destination, Access::Commit)?.ok_or(Error::Io)?;
     let latest = journal.latest()?.map(|r| r.record);
@@ -388,9 +388,14 @@ pub(crate) fn commit(
         }
         if let Some(previous) = &record.profile {
             if previous == profile {
+                let predecessor = record
+                    .undo
+                    .map(|id| journal.previous(id, profile))
+                    .transpose()?
+                    .and_then(|r| r.record.profile);
                 before_publish()?;
                 journal.check_binding(destination)?;
-                return Ok(previous.clone());
+                return Ok((previous.clone(), predecessor));
             }
             if !same_slots(previous, profile) {
                 return Err(Error::ProfileConflict);
@@ -411,11 +416,13 @@ pub(crate) fn commit(
         version: VERSION,
         revision: journal.next,
         auth: profile.summary.auth,
-        undo: latest.and_then(|r| r.profile.map(|_| r.revision)),
+        undo: latest
+            .as_ref()
+            .and_then(|r| r.profile.as_ref().map(|_| r.revision)),
         profile: Some(profile.clone()),
     };
     journal.append(destination, &record, cancel, before_publish)?;
-    Ok(profile.clone())
+    Ok((profile.clone(), latest.and_then(|r| r.profile)))
 }
 
 /// Reopen only a committed and validated profile. A missing destination or
@@ -696,6 +703,7 @@ mod tests {
             &AtomicBool::new(false),
             before_publish,
         )
+        .map(|(selected, _)| selected)
     }
 
     fn temporary_root(dir: &tempfile::TempDir) -> std::path::PathBuf {

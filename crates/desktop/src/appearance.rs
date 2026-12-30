@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Overlay sparse MawGram presets on the actual active appearance. Keep the
 //! previous native choices with the encrypted preferences, never the export.
+mod portable;
 use crate::{profile::Settings, theme::Theme, wizard};
 use oblique_migration::{Preferences, Profile};
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,10 @@ pub struct Checkpoint {
     theme: Theme,
     wallpaper: oblique_wallpaper::Settings,
     quick: bool,
+    // Existing checkpoints predate native layout imports. They must not
+    // revert choices the corresponding operation could not have changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<[bool; 2]>,
     #[serde(default = "crate::paste_guard::default_enabled")]
     paste_guard: bool,
 }
@@ -25,6 +30,7 @@ impl Settings {
             theme: self.theme,
             wallpaper: self.wallpaper,
             quick: self.quick,
+            layout: Some([self.compact, self.profile]),
             paste_guard: self.paste_guard,
         }
     }
@@ -38,22 +44,39 @@ impl Settings {
     ) -> Result<(), oblique_migration::Error> {
         let mut undo = Vec::new();
         let mut next = None;
-        let mut prior = Settings::default();
         for profile in history {
             let profile = profile?;
             let id = profile.selection_digest()?;
-            if let Some(after) = next {
+            if let Some((after, display)) = next {
+                let mut prior = Settings::default();
                 prior.restore_import(Some(&profile));
-                undo.push(prior.checkpoint(Some(id), after));
+                undo.push(prior.first_checkpoint(Some(id), after, display));
             }
-            next = Some(id);
+            next = Some((id, profile.display()));
         }
-        if let Some(after) = next {
-            undo.push(Settings::default().checkpoint(None, after));
+        if let Some((after, display)) = next {
+            undo.push(Settings::default().first_checkpoint(None, after, display));
         }
         undo.reverse();
         self.import_undo = undo;
         Ok(())
+    }
+
+    fn first_checkpoint(
+        &self,
+        before: Option<[u8; 32]>,
+        after: [u8; 32],
+        display: Option<oblique_migration::Display>,
+    ) -> Checkpoint {
+        let mut result = self.checkpoint(before, after);
+        let defaults = Settings::default();
+        if display.is_none() && (self.compact, self.profile) == (defaults.compact, defaults.profile)
+        {
+            // A v1/v2 import over the initial layout did not select either
+            // setting. Preserve manual layout edits when undoing it later.
+            result.layout = None;
+        }
+        result
     }
 
     pub fn applied_selection(&self) -> Option<[u8; 32]> {
@@ -79,6 +102,10 @@ impl Settings {
             self.theme = step.theme;
             self.wallpaper = step.wallpaper;
             self.quick = step.quick;
+            if let Some([compact, profile]) = step.layout {
+                self.compact = compact;
+                self.profile = profile;
+            }
             self.paste_guard = step.paste_guard;
             return true;
         }
@@ -128,7 +155,16 @@ impl Settings {
             if self.import_undo.len() == 1024 {
                 self.import_undo.remove(0);
             }
-            self.import_undo.push(self.checkpoint(before, after));
+            let display = current.and_then(Profile::display);
+            let mut step = if unlocked {
+                self.checkpoint(before, after)
+            } else {
+                self.first_checkpoint(before, after, display)
+            };
+            if unlocked && (sparse.is_some() || display.is_none()) {
+                step.layout = None;
+            }
+            self.import_undo.push(step);
         }
         self.preview_change(current, sparse, unlocked);
         true
@@ -145,6 +181,13 @@ impl Settings {
         if unlocked && let Some(patch) = sparse {
             self.overlay(patch);
         } else {
+            if !unlocked {
+                // Before a vault exists only the current selection survives a
+                // restart. Older files do not provide native layout choices.
+                let defaults = Settings::default();
+                self.compact = defaults.compact;
+                self.profile = defaults.profile;
+            }
             self.restore_import(current);
         }
     }
@@ -157,6 +200,9 @@ impl Settings {
         if let Some(profile) = current {
             if profile.uses_native_defaults() {
                 self.overlay(profile.preferences());
+                if let Some(extra) = profile.display() {
+                    self.apply_display(extra);
+                }
             } else {
                 self.theme = wizard::imported(profile);
                 self.wallpaper = wizard::wallpaper(profile.preferences());

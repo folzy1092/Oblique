@@ -69,9 +69,7 @@ pub(super) fn explain(ui: &mut egui::Ui, set: &Preferences) {
     ] {
         if !keys.is_empty() {
             ui.collapsing(title, |ui| {
-                for key in keys {
-                    ui.monospace(key);
-                }
+                super::saved_values(ui, set, keys);
             });
         }
     }

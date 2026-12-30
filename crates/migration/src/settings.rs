@@ -15,6 +15,66 @@ pub(crate) const PORTABLE: &str = "oblique-preferences-v1";
 /// cannot be recovered from old files which omitted all style switches.
 pub(crate) const PORTABLE_NATIVE: &str = "oblique-native-preferences-v2";
 
+pub(crate) const PORTABLE_DISPLAY: &str = "oblique-display-v3";
+
+/// Oblique's additional display settings have a separate, closed schema. They
+/// are never read from a legacy config, a plugin or arbitrary JSON metadata.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scheme {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Display {
+    pub scheme: Scheme,
+    pub compact: bool,
+    pub profile: bool,
+    pub hide_archive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub player_index: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub small_radius: Option<u8>,
+}
+
+impl Display {
+    pub(crate) fn validate(self, prefs: &Preferences) -> Result<(), Error> {
+        if !prefs.contains_explicit("maw_rail_items")
+            || !prefs.contains_explicit("maw_glass_radius")
+            || self.small_radius.is_some_and(|value| {
+                !(3..8).contains(&value) || prefs.integer("maw_glass_radius") != Some(8)
+            })
+            || self.player_index.is_some_and(|index| {
+                let actions = prefs
+                    .rail_items(false)
+                    .filter(|item| {
+                        matches!(*item, "chats" | "archive" | "search" | "settings" | "night")
+                    })
+                    .count();
+                usize::from(index) > actions
+            })
+        {
+            return Err(Error::InvalidSetting);
+        }
+        Ok(())
+    }
+
+    // An explicit legacy patch takes precedence over an earlier native choice,
+    // including when the fallback (eight pixels) happens to match the patch.
+    pub(crate) fn overlay(mut self, patch: &Preferences) -> Self {
+        if patch.contains_explicit("maw_glass_radius") {
+            self.small_radius = None;
+        }
+        if patch.contains_explicit("maw_rail_items") {
+            self.player_index = None;
+        }
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Style {
     GlassMd3e,
@@ -332,10 +392,66 @@ impl Preferences {
             .unwrap_or([0xA6, 0x97, 0x9C])
     }
 
-    pub(crate) fn portable_digest(&self, native: bool) -> Result<String, Error> {
+    /// Native controls may set only typed, in-range entries in the same
+    /// allowlist as the importer. Never truncate or coerce edits on export.
+    fn set(&mut self, key: &str, value: Value) -> Result<(), Error> {
+        let (key, spec) = rule(key).ok_or(Error::InvalidSetting)?;
+        let (checked, adjusted) = value.checked(spec)?;
+        if adjusted {
+            return Err(Error::InvalidSetting);
+        }
+        self.0.insert(key.into(), checked);
+        Ok(())
+    }
+
+    pub fn set_switch(&mut self, key: &str, value: bool) -> Result<(), Error> {
+        self.set(key, Value::Switch(value))
+    }
+
+    pub fn set_number(&mut self, key: &str, value: i32) -> Result<(), Error> {
+        self.set(key, Value::Number(value))
+    }
+
+    pub fn set_rail(&mut self, bottom: bool, items: &[&str]) -> Result<(), Error> {
+        if items.len() > 9
+            || items
+                .iter()
+                .any(|s| s.is_empty() || s.len() > 8 || s.contains(','))
+        {
+            return Err(Error::InvalidSetting);
+        }
+        let key = if bottom {
+            "maw_rail_bottom_items"
+        } else {
+            "maw_rail_items"
+        };
+        self.set(key, Value::Text(items.join(",")))
+    }
+
+    pub fn set_accent(&mut self, [r, g, b]: [u8; 3]) -> Result<(), Error> {
+        self.set(
+            "maw_accent_color",
+            Value::Text(format!("#{r:02X}{g:02X}{b:02X}")),
+        )
+    }
+
+    pub(crate) fn portable_digest(
+        &self,
+        native: bool,
+        display: Option<Display>,
+    ) -> Result<String, Error> {
         let bytes = serde_json::to_vec(self).map_err(|_| Error::Malformed)?;
         let mut digest = Sha256::new();
-        if native {
+        if let Some(extra) = display {
+            if !native {
+                return Err(Error::InvalidSetting);
+            }
+            extra.validate(self)?;
+            digest.update(PORTABLE_DISPLAY.as_bytes());
+            digest.update([0]);
+            digest.update(serde_json::to_vec(&extra).map_err(|_| Error::Malformed)?);
+            digest.update([0]);
+        } else if native {
             // Include the interpretation in the integrity check. Keep the
             // original byte sequence for every previously valid V1 file.
             digest.update(PORTABLE_NATIVE.as_bytes());
@@ -345,7 +461,7 @@ impl Preferences {
         Ok(format!("{:x}", digest.finalize()))
     }
 
-    pub(crate) fn export(&self, native: bool) -> Result<Vec<u8>, Error> {
+    pub(crate) fn export(&self, native: bool, display: Option<Display>) -> Result<Vec<u8>, Error> {
         self.validate()?;
         if self.0.is_empty() {
             return Err(Error::NoSettings);
@@ -354,12 +470,21 @@ impl Preferences {
         struct Portable<'a> {
             format: &'static str,
             settings: &'a Preferences,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            display: Option<Display>,
             sha256: String,
         }
         serde_json::to_vec(&Portable {
-            format: if native { PORTABLE_NATIVE } else { PORTABLE },
+            format: if display.is_some() {
+                PORTABLE_DISPLAY
+            } else if native {
+                PORTABLE_NATIVE
+            } else {
+                PORTABLE
+            },
             settings: self,
-            sha256: self.portable_digest(native)?,
+            display,
+            sha256: self.portable_digest(native, display)?,
         })
         .map_err(|_| Error::Malformed)
     }

@@ -78,8 +78,17 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 При экспорте основного набора в `.obliquepreset` Oblique сохраняет, какие
 стандартные значения использовать для пропущенных полей. Файлы v1 используют
 стандартные настройки версии 0.7.0, v2 — Oblique. В старых файлах v1 исходный
-выбор мог быть утрачен. Сверьте оформление в предпросмотре. Если перенесены
-только сохранённые наборы, для экспорта сначала примените нужный набор.
+выбор мог быть утрачен. Сверьте оформление в предпросмотре.
+
+После разблокировки откройте **Настройки → Перенос настроек**. Выберите
+**Экспортировать текущее оформление**, чтобы сохранить и ручные изменения.
+Файл v3 включает тему, обои Studio, расположение кнопок, вид списка чатов,
+действия двойного щелчка и предупреждения перед отправкой. Старые версии
+Oblique этот файл не откроют. **Экспортировать набор из журнала** сохраняет
+последний перенесённый основной набор без последующих правок. Если перенесена
+только коллекция, сначала примените нужный набор для экспорта из журнала.
+Оба варианта показывают состав файла перед сохранением. Файл не зашифрован.
+В него не входят аккаунты, переписка, адрес прокси и сохранённая коллекция.
 
 Определены правила для 222 настроек. Интерфейс применяет часть из них, включая
 режим, цвет, некоторые размеры и прозрачность, форму аватара и параметры
@@ -169,7 +178,12 @@ Keep your existing installation and data intact. The [importer][migration]
 accepts a selected version 0.7.0 test folder containing `extera.json` and
 optional `exd_presets.json`, a `.mawpreset` or an `.obliquepreset`.
 Check the preview before committing. Undo restores the preceding Oblique
-import. **Live authorization transfer is blocked.** The backend has no safe
+import. Once unlocked, the wizard can export either the last imported main
+set or the current appearance, including manual edits. The new v3 display file
+is unencrypted. It excludes the account roster, network address, local history
+and separate presets. Older builds cannot read v3.
+
+**Live authorization transfer is blocked.** The backend has no safe
 supported reader for existing Qt sessions. Account rosters, messages, media
 and drafts in migration tests are generated. Never place Oblique in a real
 profile or copy authorization files. To switch back, close Oblique and
