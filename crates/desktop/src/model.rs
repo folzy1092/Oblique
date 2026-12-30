@@ -1866,6 +1866,23 @@ mod tests {
         assert!(!marked(&m));
         assert_eq!(asked(&mut m), 1);
         m.ingest(scope(), defaults(None));
+        assert_eq!(asked(&mut m), 0);
+        // Any of the three categories.
+        for i in 0..3 {
+            let known = |unknown| {
+                let of = |n| (unknown != Some(n)).then_some(MuteSetting::Audible);
+                Event::NotifyDefaults(NotifyDefaults {
+                    users: of(0),
+                    groups: of(1),
+                    channels: of(2),
+                    owner: None,
+                })
+            };
+            m.ingest(scope(), known(None));
+            assert_eq!(asked(&mut m), 0);
+            m.ingest(scope(), known(Some(i)));
+            assert_eq!(asked(&mut m), 1);
+        }
         m.ingest(scope(), Event::NotifyDefaultsFailed(Failure::Busy));
         assert_eq!(asked(&mut m), 0);
 
@@ -1915,7 +1932,8 @@ mod tests {
         assert!(m.notify_retry.0.is_none());
         assert_eq!(asked(&mut m), 0);
         assert!(m.notice.is_none() && !m.error, "nobody asked for it");
-        // The next connection starts again.
+        // The next connection starts again, without the wait of this one.
+        m.notify_retry = (Some(Instant::now() + minute), 2);
         m.ingest(scope(), Event::Auth(Auth::Offline));
         m.ingest(scope(), Event::Auth(Auth::Authorized));
         m.ingest(scope(), page(false, 1..=4, false));
