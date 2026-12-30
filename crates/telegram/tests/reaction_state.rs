@@ -611,3 +611,52 @@ fn reconcile_cannot_skip_pending_or_clear_unrelated_scope() {
         Err(Error::Closed)
     );
 }
+
+#[test]
+fn accepted_different_set_fences_until_terminal_reconcile() {
+    let key = key();
+    let mut state = state(key, &[]);
+    let action = state.begin(key, Change::Choose(FIRE)).unwrap().unwrap();
+    assert_eq!(
+        state.finish(
+            action.ticket(),
+            Completion::Accepted(snapshot(key, 2, &[LIKE]))
+        ),
+        Finish::RefreshRequired
+    );
+    assert!(state.needs_refresh());
+    assert!(state.confirmed().is_empty());
+    assert_eq!(
+        state.begin(key, Change::Choose(HEART)),
+        Err(Error::RefreshRequired)
+    );
+    assert_eq!(
+        state.observe(snapshot(key, 3, &[LIKE])),
+        Ok(Observation::Applied)
+    );
+    assert!(state.needs_refresh());
+    assert_eq!(state.reconcile(snapshot(key, 4, &[LIKE])), Ok(()));
+    assert!(state.begin(key, Change::Choose(HEART)).unwrap().is_some());
+}
+
+#[test]
+fn mismatched_ack_cannot_overwrite_newer_confirmation() {
+    let key = key();
+    let mut state = state(key, &[HEART]);
+    let action = state.begin(key, Change::Remove(HEART)).unwrap().unwrap();
+    state.observe(snapshot(key, 3, &[FIRE])).unwrap();
+    assert_eq!(
+        state.finish(
+            action.ticket(),
+            Completion::Accepted(snapshot(key, 2, &[LIKE]))
+        ),
+        Finish::RefreshRequired
+    );
+    assert_eq!(names(state.confirmed()), ["🔥"]);
+    assert!(state.needs_refresh());
+    assert_eq!(
+        state.reconcile(snapshot(key, 3, &[FIRE])),
+        Err(Error::InvalidRevision)
+    );
+    assert_eq!(state.reconcile(snapshot(key, 4, &[FIRE])), Ok(()));
+}

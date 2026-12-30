@@ -174,10 +174,19 @@ static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
 impl Ticket {
     fn next(key: Key) -> Result<Self, Error> {
-        let serial = NEXT_TICKET
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Error::TicketExhausted)?;
-        Ok(Self { key, serial })
+        let mut serial = NEXT_TICKET.load(Ordering::Relaxed);
+        loop {
+            let next = serial.checked_add(1).ok_or(Error::TicketExhausted)?;
+            match NEXT_TICKET.compare_exchange_weak(
+                serial,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(Self { key, serial }),
+                Err(actual) => serial = actual,
+            }
+        }
     }
 }
 
@@ -423,11 +432,10 @@ impl ReactionState {
         {
             return Finish::Ignored;
         }
-        let base_revision = self
+        let pending = self
             .pending
             .take()
-            .expect("ticket matched pending mutation")
-            .base_revision;
+            .expect("ticket matched pending mutation");
         match outcome {
             Completion::Rejected if self.refresh_required => Finish::RefreshRequired,
             Completion::Rejected => Finish::RolledBack,
@@ -436,7 +444,10 @@ impl ReactionState {
                 Finish::RefreshRequired
             }
             Completion::Accepted(snapshot) => {
-                if snapshot.key != self.key || snapshot.revision <= base_revision {
+                if snapshot.key != self.key
+                    || snapshot.revision <= pending.base_revision
+                    || snapshot.selected != pending.desired
+                {
                     self.refresh_required = true;
                     return Finish::RefreshRequired;
                 }
