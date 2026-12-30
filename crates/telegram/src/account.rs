@@ -679,7 +679,6 @@ impl<'a> Connected<'a> {
                     .wire
                     .session
                     .owner()?
-                    .and_then(Id::bot_api_dialog_id)
                     .map(PeerId)
                     .ok_or(Failure::Identity)?;
                 let response = self
