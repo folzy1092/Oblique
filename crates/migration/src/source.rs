@@ -2,7 +2,7 @@
 //! Exact versioned input formats. No directory enumeration or searching for
 //! legacy profiles. Dynamic JSON values remain borrowed from a wiped buffer.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt,
     fs::File,
@@ -181,6 +181,7 @@ impl Source {
         let (snapshot, inputs) = self.read()?;
         let mut counts = Counts::default();
         let mut collection = Vec::new();
+        let mut invalid_saved = BTreeSet::new();
         let mut native_export = false;
         let mut display = None;
         let root = parse_map(&inputs[0].data)?;
@@ -205,13 +206,14 @@ impl Source {
                         if name.is_empty() || name.encode_utf16().count() > 128 {
                             return Err(Error::Malformed);
                         }
-                        let prefs = Preferences::parse(raw_object(payload)?, &mut counts)?;
+                        let prefs = Preferences::parse(raw_object(payload)?, false, &mut counts)?;
                         if prefs.len() != 0 {
                             collection.push(prefs);
                         }
                     }
+                    invalid_saved = std::mem::take(&mut counts.invalid);
                 }
-                Preferences::parse(root, &mut counts)?
+                Preferences::parse(root, false, &mut counts)?
             }
             Kind::Preset { portable, .. } => {
                 let (set, native, extra) = parse_preset(root, *portable, &mut counts)?;
@@ -227,7 +229,11 @@ impl Source {
             }
         };
         if counts.accepted == 0 {
-            return Err(Error::NoSettings);
+            return Err(if counts.skipped.invalid > 0 {
+                Error::InvalidSetting
+            } else {
+                Error::NoSettings
+            });
         }
         // A portable export always replaces the reviewed main set. Its
         // default layer and the merge policy are independent choices.
@@ -268,6 +274,8 @@ impl Source {
             sparse: overlay.then(|| profile.preferences.clone()),
             input: crate::Input::Files(self, snapshot),
             selection: crate::Selection::Unspecified,
+            invalid: counts.invalid.into_iter().collect(),
+            invalid_saved: invalid_saved.into_iter().collect(),
             profile,
         })
     }
@@ -394,7 +402,7 @@ fn parse_preset(
         None
     };
     let settings = take(&mut root, "settings")?;
-    let prefs = Preferences::parse(raw_object(settings)?, counts)?;
+    let prefs = Preferences::parse(raw_object(settings)?, portable, counts)?;
     if portable {
         let digest = take(&mut root, "sha256")?;
         if !root.is_empty()

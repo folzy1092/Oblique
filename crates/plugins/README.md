@@ -53,7 +53,8 @@ Single-file headers allow comments, simple imports, top-level single or double
 quoted literals, boolean flags and bounded literal lists. The parser recognizes
 the SDK ID pattern, display name, version, SDK version, dependency presence
 and the nine legacy permission names. Unknown requests appear as `unknown`.
-Names and versions have a restricted character set. Expressions, escapes in
+Names and versions have a restricted character set. JSON escapes in Elyx
+metadata are decoded before every check. Expressions, escapes in
 Python header values, complex imports and unsupported declarations can fail
 review. A successful review says nothing about body syntax, standard-library
 name conflicts, native compatibility, or other SDK behavior.

@@ -21,8 +21,12 @@ upstream code or assets.
    rows. **Добавить предыдущее** adds the preceding eligible row in the
    loaded history, up to eight rows in total. **Убрать первое** removes
    the oldest selected row. The UI always omits sender names. **The text
-   itself may identify people.** Light or dark bubbles, background
-   transparency and timestamp visibility can be changed for this preview.
+   itself may identify people.** The colors follow the current appearance
+   unless a light or dark palette is chosen. They are fixed when the preview
+   opens, so its copy matches. Times follow the chat's seconds and edit mark
+   settings. A date separates rows of different days. Background
+   transparency and the visibility of dates and times can be changed. As in
+   MawGram, each choice is kept for the next snapshot, even after **Отмена**.
 2. Opening the preview, changing the selection or options, and requesting
    a copy each issue a new `CheckShot`. The [Telegram worker](../crates/telegram/src/shot.rs)
    uses [direct chat checks](../crates/telegram/src/documents.rs) and
@@ -63,7 +67,7 @@ preview data out of logs and telemetry. Use only synthetic data in tests.
 
 The [font adapter](../crates/desktop/src/chats/shot/raster.rs) uses a private
 egui atlas at one pixel per point. The `TextRasterizer` contract specifies
-20 px body text, 16 px sender names and 14 px timestamps. Missing glyphs,
+20 px body text, 16 px sender names and dates and 14 px timestamps. Missing glyphs,
 elided text and invalid or oversized coverage masks fail rendering.
 The desktop uses a 720 px image width and checks both dimensions against
 the device texture limit before preview or copy.

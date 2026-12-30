@@ -404,6 +404,7 @@ fn repeated_files_keep_edits_without_promising_an_apply_but_allow_a_missed_publi
         w.pick(Selection::Preset(file.clone()));
         let page = w.text();
         assert!(page.contains("уже сохранён в журнале") && page.contains("Текущее оформление"));
+        assert!(page.contains("«Откатить перенос»"));
         assert!(!page.contains("Перенести настройки") && !page.contains("заменит основной набор"));
         w.click("Вернуться без изменений");
         assert!(w.wizard.plan.is_none() && !w.wizard.busy());
@@ -474,6 +475,7 @@ fn fixture_report_follows_the_selected_slot_after_switching() {
 }
 
 mod recovery;
+mod undo;
 
 #[test]
 fn preset_polygon_preview_retains_the_exported_shape_and_only_warns_on_explicit_polygons() {
