@@ -96,10 +96,11 @@ EXCERPTS = {
 }
 
 
-def license_files(crate, revision=None, excerpts=None):
+def license_files(crate, revision=None, excerpts=None, inputs=None):
     """Read only distribution notices from a checksum-verified registry archive."""
     verified = revision is None
     required = dict(excerpts or {})
+    pending = dict(inputs or {})
     with tarfile.open(crate, "r|gz") as members:
         for member in members:
             path = PurePosixPath(member.name)
@@ -109,21 +110,31 @@ def license_files(crate, revision=None, excerpts=None):
                 source = json.loads(members.extractfile(member).read())["git"]
                 verified = source["sha1"] == revision and not source.get("dirty", False)
                 continue
-            if member.name in COPYING_MODULES:
+            if not member.isfile() or member.name in COPYING_MODULES:
                 continue
-            if not member.isfile() or not (license_text(path) or ATTRIBUTION.fullmatch(path.name)
-                                           or member.name in required):
+            printable = license_text(path) or ATTRIBUTION.fullmatch(path.name)
+            if not (printable or member.name in required or member.name in pending):
                 continue
-            if member.name in required:
-                first, last, expected = required.pop(member.name)
+            # Match whole upstream inputs, even when only the header is printed.
+            if member.name in pending:
+                require(member.size <= 128 * 1024, "Oversized notice input")
+                text = members.extractfile(member).read()
+                require(sha256(text).hexdigest() == pending.pop(member.name),
+                        f"Notice input changed: {member.name}")
+            elif member.name in required:
                 text = members.extractfile(member).read(65536)
-                text = b"".join(text.splitlines(keepends=True)[first - 1:last])
-                require(sha256(text).hexdigest() == expected, "Embedded license notice changed")
             else:
                 require(member.size <= 1024 * 1024, "Oversized crate notice")
                 text = members.extractfile(member).read()
+            if member.name in required:
+                first, last, expected = required.pop(member.name)
+                text = b"".join(text.splitlines(keepends=True)[first - 1:last])
+                require(sha256(text).hexdigest() == expected, "Embedded license notice changed")
+            elif not printable:
+                continue
             require(text.strip() and b"\0" not in text, "Empty or non-text crate notice")
             yield member.name, text
+    require(not pending, "Missing supplemental notice input")
     require(not required, "Missing embedded notices, review the pinned dependency version")
     require(verified, "Crate revision does not match the supplemental license source")
 
@@ -159,7 +170,8 @@ def component(package, build, checksums, notices):
     # AUTHORS and NOTICE files must travel with the package, but they cannot
     # establish that the underlying license text was included.
     has_license = bool(extra.get("texts"))
-    for path, text in license_files(archive, extra.get("commit"), EXCERPTS.get(name)):
+    for path, text in license_files(archive, extra.get("commit"), EXCERPTS.get(name),
+                                    extra.get("inputs")):
         has_license |= license_text(PurePosixPath(path))
         notices.write(f"\n--- {path} ---\n".encode() + text + b"\n")
     for filename, url in extra.get("texts", {}).items():

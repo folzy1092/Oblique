@@ -105,8 +105,9 @@ a release, tag, publication or signature.
 ## License evidence
 
 [The supplemental index](../packaging/licenses/index.toml) binds 50 registry
-package versions to 17 source revisions. It records upstream URLs and SHA-256
-for the unmodified license texts. The packager verifies the archive hash from
+package versions to 17 crate source revisions and the ANGLE submodule.
+It records upstream URLs and SHA-256 for the unmodified license texts.
+The packager verifies the archive hash from
 Cargo.lock, checks the clean revision in the archive's `.cargo_vcs_info.json`,
 and checks each supplemental text before using it. These files are local.
 Packaging does not fetch legal documents from moving branch heads.
@@ -126,10 +127,12 @@ cpubits README. A change to those inputs requires a review of the new ranges.
 The CycloneDX metadata records a SHA-256 of the exact aggregated notice file.
 Verify it against the SBOM in the checked artifact. This checks integrity only.
 
-On Windows, the khronos_api generator inputs include ANGLE XML headers that
-refer to a BSD license outside the registry crate. Review which inputs are used
-and the applicable ANGLE terms before distribution. Inclusion of a generator
-input notice does not indicate that the ANGLE runtime is bundled.
+On Windows, `khronos_api` embeds two ANGLE extension XML files. The published
+crate omits the BSD license they reference. The packager checks both files
+in full against the pinned submodule and includes its unmodified
+[license](../packaging/licenses/ANGLE-LICENSE.txt) alongside their headers.
+The reviewed EGL and WGL build scripts do not request those extensions.
+Review the applicable terms before distribution.
 
 Two macOS questions remain open for distribution review.
 
@@ -138,8 +141,9 @@ Two macOS questions remain open for distribution review.
   applicable Apple agreements and confirm the obligations before publication.
 * [dispatch 0.2.0](https://github.com/SSheldon/rust-dispatch/blob/82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748/Cargo.toml)
   declares MIT and credits Steven Sheldon. Its source revision has no license
-  text. The notices include the [original manifest](../packaging/licenses/dispatch-Cargo.toml.orig)
-  and identify the standard SPDX MIT template as a reference. Obtain
+  text. The packager checks the [original manifest](../packaging/licenses/dispatch-Cargo.toml.orig)
+  against the archive. The notices reproduce it and identify the standard
+  SPDX MIT template as a reference. Obtain
   confirmation of attribution requirements before distribution.
 
 The SBOM flags the affected dependencies. The [notice review](reviews/notices.md)

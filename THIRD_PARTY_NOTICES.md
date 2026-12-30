@@ -111,6 +111,16 @@ distributed packages, including for transitive dependencies.
 The native application uses the OpenGL implementation supplied by the OS
 or installed driver. This crate does not ship a graphics driver or Qt.
 
+# Windows graphics build inputs
+
+Copyright 2018 The ANGLE Project Authors. All rights reserved.
+The [khronos_api 3.1.0](https://crates.io/api/v1/crates/khronos_api/3.1.0/download)
+build dependency includes unmodified `scripts/egl_angle_ext.xml` and
+`scripts/gl_angle_ext.xml` from [ANGLE 7403dd2](https://github.com/google/angle/tree/7403dd2cd3764fe96660fe09892e764e9ae1dbca/scripts).
+Preserve the [three-clause BSD license](https://github.com/google/angle/blob/7403dd2cd3764fe96660fe09892e764e9ae1dbca/LICENSE)
+and disclaimer reproduced in the Windows `DEPENDENCY_NOTICES.txt`.
+Review applicability to generated and distributed material before publication.
+
 # macOS package authors
 
 The `package.authors` fields in the published `Cargo.toml` files credit

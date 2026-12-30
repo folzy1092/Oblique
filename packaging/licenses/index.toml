@@ -2,6 +2,7 @@
 # See docs/PACKAGING.md for the two macOS review items.
 
 [hashes]
+"ANGLE-LICENSE.txt" = "bf4da21bd20bcfb5b60b7ecc67fa864a79be049e21d6178076887f178dd6c71a"
 "SPDX-MIT-template.txt" = "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
 "accesskit-LICENSE-APACHE.txt" = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
 "accesskit-LICENSE-MIT.txt" = "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
@@ -83,6 +84,8 @@ crates = [
     "dispatch@0.2.0",
 ]
 review = "The rust-dispatch manifest names Steven Sheldon and declares MIT. No license file was supplied. The SPDX text is a reference template. Confirm attribution before distribution."
+[source.inputs]
+"dispatch-0.2.0/Cargo.toml.orig" = "05c60b829931ef7f1f130735843c11f5cf9cc69546eca5fc941d014781c68e31"
 [source.texts]
 "dispatch-Cargo.toml.orig" = "https://github.com/SSheldon/rust-dispatch/blob/82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748/Cargo.toml"
 "SPDX-MIT-template.txt" = "https://github.com/spdx/license-list-data/blob/76c9a79bb7d2bf851143b76b3935a4d7cbaa644b/text/MIT.txt"
@@ -134,8 +137,14 @@ commit = "f150967b1c44ae888e6676f93f639ebc82771bdc"
 crates = [
     "khronos_api@3.1.0",
 ]
+[source.inputs]
+"khronos_api-3.1.0/api_angle/scripts/egl_angle_ext.xml" = "98c60fa9fe46f50dd4e101c2262b4293adeeae48a18c39ad63dc085e639b6096"
+"khronos_api-3.1.0/api_angle/scripts/gl_angle_ext.xml" = "dcf1ca2ce9536bd2ea6cab6e93ce0a37821793a9ed12f280f005a3459e2905e8"
 [source.texts]
 "gl-rs-LICENSE.txt" = "https://github.com/rust-windowing/gl-rs/blob/f150967b1c44ae888e6676f93f639ebc82771bdc/LICENSE"
+# Gitlink khronos_api/api_angle in this gl-rs revision. Both extension XMLs
+# are checked in full against the blobs from the submodule revision.
+"ANGLE-LICENSE.txt" = "https://github.com/google/angle/blob/7403dd2cd3764fe96660fe09892e764e9ae1dbca/LICENSE"
 
 [[source]]
 commit = "e282618be4c3a3b9542957e0c8540e9588472ce8"

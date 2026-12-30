@@ -1,10 +1,39 @@
 # Dependency notice review
 
-**Two distribution questions remain open.** Review the applicable Apple SDK
-terms for the bindings and confirm the attribution required by the author
-of `dispatch` 0.2.0. Keep the GPL, upstream credits and corresponding source
+**Distribution review remains open.** Check the ANGLE terms for the Windows
+generator inputs, the Apple SDK terms for the bindings and the attribution
+required for `dispatch` 0.2.0. Keep the GPL, upstream credits and corresponding source
 with the distribution. The number of flags only measures the issues identified
 by the [notice generator](../../packaging/notices.py).
+
+## Windows generator inputs and macOS evidence at 420896d
+
+The [Windows build](https://github.com/folzy1092/Oblique/actions/runs/52743432442)
+lists `glutin_egl_sys` 0.7.1 and `glutin_wgl_sys` 0.6.1 as the only direct
+users of `gl_generator` 0.14.0. Their `build.rs` files request EGL and WGL
+bindings. Neither requests a `GL_ANGLE_` or `EGL_ANGLE_` extension. The
+[generator](https://github.com/rust-windowing/gl-rs/blob/ea503e8d5fb6d73c6030e6191ce738cd3bf3433e/gl_generator/registry/mod.rs#L148-L162)
+only parses the extra XML for these prefixes. Both XML files still enter
+the build through `include_bytes!` in `khronos_api` 3.1.0. The portable
+ZIP contains no DLLs. This static check cannot identify runtime drivers.
+
+The [gl-rs tree](https://github.com/rust-windowing/gl-rs/tree/f150967b1c44ae888e6676f93f639ebc82771bdc/khronos_api)
+pins `api_angle` to [google/angle 7403dd2](https://github.com/google/angle/tree/7403dd2cd3764fe96660fe09892e764e9ae1dbca).
+The two extension XMLs under `api_angle/scripts/` matched the upstream blobs byte for byte.
+
+| File in ANGLE | Git blob |
+|---|---|
+| `scripts/egl_angle_ext.xml` | `e1029bd0035bda38039545842323955fbcde3bf8` |
+| `scripts/gl_angle_ext.xml` | `121ec91966ef6a5ce9d9a92e4e82961ab22ba404` |
+| [LICENSE](../../packaging/licenses/ANGLE-LICENSE.txt) | `0f65fd60fd68d465a2283378849f16532f5ee4f1` |
+
+On macOS the same run lists the eleven flagged packages below, including
+`dispatch` 0.2.0 via `objc2-foundation` 0.2.2. The generator now verifies the
+archived `Cargo.toml.orig` against the pinned manifest before reproducing it.
+Replaying both inventories with 367 distinct checksum-verified registry
+archives retained all 325 Windows and 329 macOS registry SBOM records and
+their review flags (one and eleven). Only the Windows aggregate changed,
+adding the ANGLE license and source URL. Recheck each new native build.
 
 ## Archived development builds
 

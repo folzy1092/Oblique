@@ -391,7 +391,12 @@ class PackageRules(unittest.TestCase):
             self.assertRegex(group["commit"], r"^[a-f0-9]{40}$")
             for name, url in group["texts"].items():
                 self.assertTrue(url.startswith("https://"))
-                if name != "SPDX-MIT-template.txt":
+                if name == "ANGLE-LICENSE.txt":
+                    self.assertEqual(key, "khronos_api@3.1.0")
+                    self.assertEqual(group["commit"], "f150967b1c44ae888e6676f93f639ebc82771bdc")
+                    self.assertEqual(url, "https://github.com/google/angle/blob/"
+                                     "7403dd2cd3764fe96660fe09892e764e9ae1dbca/LICENSE")
+                elif name != "SPDX-MIT-template.txt":
                     self.assertIn(group["commit"], url)
         with tempfile.TemporaryDirectory() as root:
             archive = Path(root) / "source.crate"
@@ -403,6 +408,34 @@ class PackageRules(unittest.TestCase):
             self.assertEqual(list(notices.license_files(archive, COMMIT)), [])
             with self.assertRaises(RuntimeError):
                 list(notices.license_files(archive, "0" * 40))
+
+    def test_angle_source_and_license_are_pinned_separately_from_xml_headers(self):
+        group = notices.SUPPLEMENTS["khronos_api@3.1.0"]
+        self.assertIn("ANGLE-LICENSE.txt", group["texts"])
+        self.assertEqual(digest(notices.LICENSES / "ANGLE-LICENSE.txt"),
+                         "bf4da21bd20bcfb5b60b7ecc67fa864a79be049e21d6178076887f178dd6c71a")
+        inputs = group["inputs"]
+        self.assertEqual(set(inputs), {f"khronos_api-3.1.0/api_angle/scripts/{api}_angle_ext.xml"
+                                       for api in ("egl", "gl")})
+        with tempfile.TemporaryDirectory() as root:
+            archive = Path(root) / "source.crate"
+            header = (b"    Copyright 2018 The ANGLE Project Authors. All rights reserved.\n"
+                      b"    Use of this source code is governed by a BSD-style license that can be\n"
+                      b"    found in the LICENSE file.\n")
+            body = b"\n\n\n" + header + b"changed outside the header"
+            name = next(iter(inputs))
+            excerpts = {name: notices.EXCERPTS["khronos_api"][name]}
+            with tarfile.open(archive, "w:gz") as tar:
+                record = tarfile.TarInfo(name)
+                record.size = len(body)
+                tar.addfile(record, io.BytesIO(body))
+            self.assertEqual(list(notices.license_files(archive, excerpts=excerpts)), [(name, header)])
+            checked = notices.license_files(archive, excerpts=excerpts, inputs={name: verify.digest(body)})
+            self.assertEqual(list(checked), [(name, header)])
+            with self.assertRaisesRegex(RuntimeError, "Notice input changed"):
+                list(notices.license_files(archive, excerpts=excerpts, inputs=inputs))
+            with self.assertRaisesRegex(RuntimeError, "Missing supplemental"):
+                list(notices.license_files(archive, inputs={"absent": inputs[name]}))
 
     def test_apple_notice_evidence_and_review_flags(self):
         manifest = notices.LICENSES / "dispatch-Cargo.toml.orig"
@@ -421,6 +454,9 @@ class PackageRules(unittest.TestCase):
                 archive = Path(root) / f"cache/fixture/{base}.crate"
                 archive.parent.mkdir(parents=True)
                 files = {".cargo_vcs_info.json": json.dumps({"git": {"sha1": group["commit"]}}).encode()}
+                if name == "dispatch":
+                    files["Cargo.toml.orig"] = evidence
+                    self.assertEqual(group["inputs"], {f"{base}/Cargo.toml.orig": digest(manifest)})
                 if name == "objc2-foundation":
                     files.update({"src/copying.rs": b"code", "src/tests/copying.rs": b"test",
                                   "COPYING": b"Keep this notice"})
@@ -436,6 +472,8 @@ class PackageRules(unittest.TestCase):
                 item = notices.component(package, EXAMPLE, {(name, version): digest(archive)}, data)
                 body = data.getvalue()
                 self.assertIn(evidence, body)
+                if name == "dispatch":
+                    self.assertEqual(body.count(evidence), 1)
                 if name == "objc2-foundation":
                     self.assertEqual(list(notices.license_files(archive)),
                                      [(f"{base}/COPYING", files["COPYING"])])
