@@ -119,6 +119,18 @@ All targets passed the same source, license and RustSec checks with the media
 dependencies added. The desktop audio backend loads WASAPI on Windows and CoreAudio on macOS. Symphonia and its MPL-2.0 decoders are used unmodified.
 Download links and SHA-256 for their exact sources accompany the program.
 
+The packager includes plural notices, author lists and third-party attribution
+files. It also checks and reproduces pinned copyright and license excerpts from
+the Adobe glyph tables, Unicode property data, Khronos registry inputs and
+cpubits README. A change to those inputs requires a review of the new ranges.
+The CycloneDX metadata records a SHA-256 of the exact aggregated notice file.
+Verify it against the SBOM in the checked artifact. This checks integrity only.
+
+On Windows, the khronos_api generator inputs include ANGLE XML headers that
+refer to a BSD license outside the registry crate. Review which inputs are used
+and the applicable ANGLE terms before distribution. Inclusion of a generator
+input notice does not indicate that the ANGLE runtime is bundled.
+
 Two macOS questions remain open for distribution review.
 
 * The [objc2 license note](../packaging/licenses/objc2-LICENSE.md) discusses

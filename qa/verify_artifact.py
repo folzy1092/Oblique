@@ -232,6 +232,13 @@ def check_sbom(data, notices, manifest, lock):
                              for fields in headers) and
             sorted(b"\n".join(fields[:3]) for fields in headers) == sorted(expected),
             "Crate notice inventory mismatch")
+    for fields in headers:
+        parts = re.split(rb"^--- [^\n]+ ---\n", fields[3], flags=re.M)
+        require(len(parts) > 1 and not parts[0].strip() and all(p.strip() for p in parts[1:]),
+                "Empty crate notice")
+    require(sbom["metadata"].get("properties") == [
+        {"name": "oblique:dependency-notices-sha256", "value": digest(notices)}
+    ], "Crate notice digest mismatch")
     require(sorted(d["ref"] for d in sbom["dependencies"]) == sorted(records) and
             all(set(d["dependsOn"]) <= records for d in sbom["dependencies"]),
             "SBOM dependency mismatch")

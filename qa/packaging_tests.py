@@ -135,16 +135,19 @@ checksum = "{checksum}"
                "version": "1", "licenses": [{"expression": "MIT"}],
                "externalReferences": [{"type": "distribution", "url": url,
                                        "hashes": [{"alg": "SHA-256", "content": checksum}]}]}
+        header = f"=== fixture 1 | MIT ===\n{url}\nSHA-256 {checksum}\n"
+        self.texts = (header + "\n--- fixture/LICENSE ---\nTest notice\n"
+                      "\n--- fixture/NOTICES.md ---\nSecond notice\n").encode()
         self.sbom = json.dumps({
-            "bomFormat": "CycloneDX", "specVersion": "1.6", "metadata": {"component": root},
+            "bomFormat": "CycloneDX", "specVersion": "1.6",
+            "metadata": {"component": root, "properties": [
+                {"name": "oblique:dependency-notices-sha256", "value": verify.digest(self.texts)}]},
             "components": [lib], "dependencies": [
                 {"ref": root["bom-ref"], "dependsOn": [lib["bom-ref"]]},
                 {"ref": lib["bom-ref"], "dependsOn": []}]}).encode()
-        header = f"=== fixture 1 | MIT ===\n{url}\nSHA-256 {checksum}\n"
         self.payload = {Path(name).name: self.source[name] for name in verify.DOCUMENTS}
         self.payload.update({"BUILD.json": json.dumps(self.build).encode(), "oblique.exe": b"fixture",
-                             "SBOM.cdx.json": self.sbom, "DEPENDENCY_NOTICES.txt":
-                             (header + "\n--- fixture/LICENSE ---\nTest notice\n").encode()})
+                             "SBOM.cdx.json": self.sbom, "DEPENDENCY_NOTICES.txt": self.texts})
 
     def check_payload(self, changes):
         stream = io.BytesIO()
@@ -164,6 +167,9 @@ checksum = "{checksum}"
             ("BUILD.json", b"{}", "provenance"),
             ("LICENSE", b"different", "document mismatch"),
             ("DEPENDENCY_NOTICES.txt", b"placeholder", "notice inventory"),
+            ("DEPENDENCY_NOTICES.txt", self.texts.replace(b"Test notice", b"  "), "Empty crate"),
+            ("DEPENDENCY_NOTICES.txt", self.texts.split(b"--- fixture/NOTICES")[0], "notice digest"),
+            ("DEPENDENCY_NOTICES.txt", self.texts[:-6], "notice digest"),
             ("SBOM.cdx.json", self.sbom.replace(b"3" * 64, b"4" * 64), "Registry source"),
         ]:
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, error):
@@ -306,8 +312,9 @@ class PackageRules(unittest.TestCase):
             folder = Path(root)
             archive = folder / "cache/fixture/test-1.0.0.crate"
             archive.parent.mkdir(parents=True)
+            selected = ("LICENSE", "fonts/OFL.txt", "LiCeNcEs.md", "UnLiCeNcE", "AUTHORS")
             with tarfile.open(archive, "w:gz") as tar:
-                for name in ("LICENSE", "fonts/OFL.txt", "private.txt"):
+                for name in (*selected, "private.txt"):
                     record = tarfile.TarInfo("test-1.0.0/" + name)
                     record.size = len(name)
                     tar.addfile(record, io.BytesIO(name.encode()))
@@ -321,8 +328,62 @@ class PackageRules(unittest.TestCase):
             self.assertEqual(data.getvalue(), b"")
             item = notices.component(package, EXAMPLE, {key: digest(archive)}, data)
             self.assertEqual(item["licenses"], [{"expression": "MIT OR Apache-2.0"}])
-            self.assertIn(b"fonts/OFL.txt", data.getvalue())
+            self.assertNotIn("oblique:notice-review", [p["name"] for p in item.get("properties", [])])
+            for path in selected:
+                self.assertIn(f"\n--- test-1.0.0/{path} ---\n{path}\n".encode(), data.getvalue())
             self.assertNotIn(b"private.txt", data.getvalue())
+
+    def test_crate_attributions_preserve_bytes_and_require_license_review(self):
+        for name, version, path in [
+                ("cfg_aliases", "0.2.2", "NOTICES.md"),
+                ("linebender_resource_handle", "0.1.1", "AUTHORS"),
+                ("winit", "0.30.13", "docs/res/ATTRIBUTION.md"),
+                ("fixture", "1", "docs/CrEdItS-third-party.txt"),
+                ("fixture", "1", "cOnTrIbUtOrS_list"),
+                ("fixture", "1", "CoPyRiGhTs"),
+                ("fixture", "1", "fonts/AUTHORS.txt"),
+                ("fixture", "1", "THIRD_PARTY"),
+                ("fixture", "1", "THIRD-PARTY.md"),
+                ("fixture", "1", "AtTrIbUtIoNs.txt")]:
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as root:
+                base = f"{name}-{version}"
+                archive = Path(root) / f"cache/fixture/{base}.crate"
+                archive.parent.mkdir(parents=True)
+                text = b"\xc2\xa9 fixture\r\n  trailing spaces  "
+                with tarfile.open(archive, "w:gz") as tar:
+                    for filename in (path, "authorship.txt", "creditscore.md", "docs/NOTICES/readme.txt"):
+                        record = tarfile.TarInfo(f"{base}/{filename}")
+                        record.size = len(text)
+                        tar.addfile(record, io.BytesIO(text))
+                self.assertEqual(list(notices.license_files(archive)), [(f"{base}/{path}", text)])
+                package = {"name": name, "version": version, "license": "MIT",
+                           "manifest_path": Path(root) / f"src/fixture/{base}/Cargo.toml",
+                           "source": notices.REGISTRY}
+                data = io.BytesIO()
+                item = notices.component(package, EXAMPLE, {(name, version): digest(archive)}, data)
+                self.assertIn(f"\n--- {base}/{path} ---\n".encode() + text + b"\n", data.getvalue())
+                review = "No bundled license text. Review before publication."
+                self.assertIn({"name": "oblique:notice-review", "value": review},
+                              item.get("properties", []))
+                self.assertIn(review.encode(), data.getvalue())
+
+    def test_embedded_attribution_is_exact_bounded_and_required(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "source.crate"
+            header = b"Copyright example\r\nRedistribution terms\n"
+            body = b"Table\n" + header + b"x" * 1_100_000
+            name = "test-1/data/list.txt"
+            with tarfile.open(path, "w:gz") as tar:
+                record = tarfile.TarInfo(name)
+                record.size = len(body)
+                tar.addfile(record, io.BytesIO(body))
+            excerpt = (2, 3, verify.digest(header))
+            self.assertEqual(list(notices.license_files(path, excerpts={name: excerpt})),
+                             [(name, header)])
+            with self.assertRaisesRegex(RuntimeError, "notice changed"):
+                list(notices.license_files(path, excerpts={name: (1, 3, excerpt[2])}))
+            with self.assertRaisesRegex(RuntimeError, "Missing embedded"):
+                list(notices.license_files(path, excerpts={"other": excerpt}))
 
     def test_supplemental_licenses_require_matching_crate_revision(self):
         for key, group in notices.SUPPLEMENTS.items():
@@ -376,8 +437,10 @@ class PackageRules(unittest.TestCase):
                 body = data.getvalue()
                 self.assertIn(evidence, body)
                 if name == "objc2-foundation":
+                    self.assertEqual(list(notices.license_files(archive)),
+                                     [(f"{base}/COPYING", files["COPYING"])])
                     self.assertNotIn(b"copying.rs", body)
-                    self.assertIn(b"Keep this notice", body)
+                    self.assertIn(f"\n--- {base}/COPYING ---\nKeep this notice\n".encode(), body)
                 if review:
                     self.assertLess(body.index(evidence), body.index(template))
                     self.assertIn("reference template", group["review"])
