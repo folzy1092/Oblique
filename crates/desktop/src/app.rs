@@ -1093,6 +1093,10 @@ impl App {
                     };
                 }
                 self.model.ingest(self.model.scope, event);
+                // A Groups event can change which streamer category applies.
+                // Revoke between events so a later permitted projection in
+                // this batch cannot restore the old consent or ready link.
+                chats::message_link::revoke_hidden(&mut self.model, self.settings.theme.streamer);
                 if event_number == 63 {
                     ctx.request_repaint();
                 }

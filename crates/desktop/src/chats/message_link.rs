@@ -773,4 +773,51 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn hidden_category_during_event_batch_revokes_old_link_even_if_allowed_again() {
+        use crate::streamer::{SWITCHES, Streamer};
+        let bit = |key| SWITCHES.iter().find(|(k, _, _)| *k == key).unwrap().1;
+        let mode = bit("streamer_mode");
+        let everywhere = bit("streamer_everywhere");
+        for hide_bit in [bit("streamer_groups_name"), bit("streamer_groups_text")] {
+            let streamer = Streamer::from(mode | everywhere | hide_bit);
+            for ready in [false, true] {
+                let mut m = model();
+                let ctx = egui::Context::default();
+                let request = start(&ctx, &mut m);
+                let weak = Arc::downgrade(&m.message_link.as_ref().unwrap().ticket);
+                assert!(privacy_allowed(&m, PEER, streamer));
+                if ready {
+                    finished(&mut m, request, Ok(link()));
+                }
+                let GroupInfo::Active(mut hidden) = group(false) else {
+                    unreachable!()
+                };
+                hidden.kind = GroupKind::Supergroup;
+                m.ingest(
+                    m.scope,
+                    Event::Groups(vec![(PEER, Arc::new(GroupInfo::Active(hidden)))]),
+                );
+                // The row and permission remain valid; only category changes.
+                assert!(panel_allowed(&m, PEER));
+                assert!(!privacy_allowed(&m, PEER, streamer));
+                revoke_hidden(&mut m, streamer); // Immediately after ingress.
+                m.ingest(m.scope, Event::Groups(vec![(PEER, Arc::new(group(false)))]));
+                revoke_hidden(&mut m, streamer); // Same batch, now permitted.
+                assert!(privacy_allowed(&m, PEER, streamer));
+                assert!(weak.upgrade().is_none());
+                finished(&mut m, request, Ok(link()));
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ui| show(ui.ctx(), &mut m, false, true, None, streamer),
+                );
+                assert!(!copied(&output));
+                assert!(m.message_link.is_none() && m.commands.is_empty());
+            }
+        }
+    }
 }
