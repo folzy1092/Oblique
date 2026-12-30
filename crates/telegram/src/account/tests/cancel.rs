@@ -4,7 +4,10 @@
 use super::*;
 use tokio::sync::oneshot;
 
-fn handle(actor: &Account, events: mpsc::Receiver<Event>) -> (Telegram, mpsc::Receiver<Dispatch>) {
+pub(super) fn handle(
+    actor: &Account,
+    events: mpsc::Receiver<Event>,
+) -> (Telegram, mpsc::Receiver<Dispatch>) {
     let (commands, rx) = mpsc::channel(2);
     let client = Telegram {
         scope: Scope {
@@ -13,6 +16,7 @@ fn handle(actor: &Account, events: mpsc::Receiver<Event>) -> (Telegram, mpsc::Re
         },
         commands,
         observed: 0,
+        history_seen: 0,
         login: actor.login.clone(),
         cancelling: std::sync::atomic::AtomicUsize::new(0),
         events,

@@ -42,12 +42,18 @@ impl Model {
     }
 
     pub(super) fn history_failed(&mut self, peer: PeerId, request: u64, error: Failure) {
-        if self
-            .timelines
-            .get_mut(&peer)
-            .is_some_and(|t| t.finish_request(request))
+        if let Some(t) = self.timelines.get_mut(&peer)
+            && t.finish_request(request)
         {
-            self.network_error(error);
+            if t.refreshing_head {
+                self.error = true;
+                self.notice = Some(format!(
+                    "История не обновилась. {} Для повтора нажмите «Предыдущие сообщения».",
+                    crate::errors::network(error)
+                ));
+            } else {
+                self.network_error(error);
+            }
         }
     }
 
@@ -55,14 +61,26 @@ impl Model {
         &mut self,
         peer: PeerId,
         request: u64,
+        head: Option<MessageId>,
         next: Option<MessageId>,
-        messages: Vec<Message>,
+        mut messages: Vec<Message>,
     ) {
         let Some(t) = self.timelines.get_mut(&peer) else {
             return;
         };
         if !t.finish_request(request) {
             return;
+        }
+        let refreshing = t.before.is_none() && self.live_heads.contains_key(&peer);
+        t.refreshing_head = false;
+        // A filtered-out head must not borrow a visible older row, or even
+        // a live row at that ID that the snapshot no longer projects.
+        let snapshot = head.filter(|id| refreshing && id.0 >= 0).map(|id| {
+            let visible = id.0 > 0 && messages.iter().any(|m| m.peer == peer && m.id == id);
+            (id, visible)
+        });
+        if refreshing {
+            t.preserve_live_edits(peer, &mut messages);
         }
         let next = next.filter(|id| id.0 > 1 && t.before.is_none_or(|old| id.0 < old.0));
         t.end = next.is_none();
@@ -76,6 +94,9 @@ impl Model {
             t.history_followups -= 1;
             self.commands
                 .push(t.begin_history(peer, &mut self.next_history_request));
+        }
+        if let Some((head, visible)) = snapshot {
+            self.refresh_preview(peer, head, visible);
         }
     }
 }
@@ -125,6 +146,7 @@ mod tests {
             Event::History {
                 peer: PEER,
                 request: m.timelines[&PEER].history_request,
+                head: None,
                 next: offset.map(MessageId),
                 messages: rows.iter().copied().map(message).collect(),
             },
@@ -142,6 +164,7 @@ mod tests {
         let duplicate = || Event::History {
             peer: PEER,
             request: first,
+            head: None,
             next: Some(MessageId(451)),
             messages: vec![message(455), message(500)],
         };
@@ -191,6 +214,7 @@ mod tests {
             Event::History {
                 peer: side,
                 request: old,
+                head: None,
                 next: None,
                 messages: vec![],
             },
@@ -201,6 +225,7 @@ mod tests {
             Event::History {
                 peer: side,
                 request: new,
+                head: None,
                 next: None,
                 messages: vec![],
             },
@@ -337,6 +362,7 @@ mod tests {
             Event::History {
                 peer: PEER,
                 request: m.timelines[&PEER].history_request,
+                head: None,
                 next: Some(MessageId(451)),
                 messages: vec![],
             },

@@ -76,6 +76,16 @@ impl Targets {
         self.previous.remove(&key);
     }
 
+    pub(crate) fn reset_history(&mut self, peer: Option<PeerId>) {
+        if let Some(channel) = peer {
+            self.current.retain(|(id, _), _| *id != channel);
+            self.previous.retain(|(id, _), _| *id != channel);
+            // Document selections are only created for private users.
+        } else {
+            *self = Self::default();
+        }
+    }
+
     pub(crate) fn deleted(&mut self, peer: Option<PeerId>, ids: &[i32]) {
         self.documents.deleted(peer, ids);
         if let Some(peer) = peer {
@@ -343,6 +353,26 @@ pub(crate) async fn archive(wire: &Wire, peer: PeerId, archived: bool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_retires_both_generations_for_affected_peers() {
+        let mut targets = Targets::default();
+        let channel = PeerId(-1_000_000_000_042);
+        let direct = PeerId(6);
+        for id in 1..=WINDOW as i32 + 3 {
+            targets.remember(
+                (if id % 2 == 0 { channel } else { direct }, MessageId(id)),
+                "fixture",
+            );
+        }
+        targets.reset_history(Some(channel));
+        for map in [&targets.current, &targets.previous] {
+            assert!(!map.is_empty());
+            assert!(map.keys().all(|(p, _)| *p == direct));
+        }
+        targets.reset_history(None);
+        assert!(targets.previous.is_empty() && targets.current.is_empty());
+    }
 
     #[test]
     fn target_metadata_has_a_fixed_bound_and_purges_old_rows() {
