@@ -17,6 +17,8 @@ fn row(id: i32, body: &str, outgoing: bool) -> SelectedMessage<'_> {
         body,
         sender: Some("Собеседник"),
         timestamp: Some("12:34"),
+        pencil: false,
+        day: None,
     }
 }
 
@@ -221,6 +223,34 @@ fn validates_count_width_and_text_before_any_font_calls() {
 }
 
 #[test]
+fn only_dates_that_are_drawn_count_towards_the_text_limit() {
+    let body = "x".repeat(MAX_MESSAGE_BYTES - 6);
+    let accepted = |days: &[Option<&str>], hide_timestamps| {
+        let rows: Vec<_> = days
+            .iter()
+            .zip(1..)
+            .map(|(day, id)| SelectedMessage {
+                sender: None,
+                day: *day,
+                ..row(id, &body, false)
+            })
+            .collect();
+        let options = Options {
+            hide_timestamps,
+            ..Default::default()
+        };
+        selected_rows(&selected(&rows), options).is_ok()
+    };
+    let (first, second) = (Some("30 сентября 2026"), Some("1 октября 2026"));
+    assert!(accepted(&[first; 8], false));
+    let mut days = [first; 8];
+    days[4..].fill(second);
+    assert!(!accepted(&days, false));
+    assert!(accepted(&days, true));
+    assert!(!accepted(&[Some("\n"); 1], false));
+}
+
+#[test]
 fn hidden_metadata_never_reaches_font_and_body_is_unchanged() {
     let rows = [
         row(2, "Имя внутри текста\nстрока 2", true),
@@ -395,7 +425,7 @@ fn background_and_bubble_direction_are_observable_in_both_themes() {
     let rows = [row(1, "body", false), row(2, "two", true)];
     for theme in [Theme::Light, Theme::Dark] {
         let options = Options {
-            theme,
+            palette: Palette::of(theme),
             hide_names: true,
             hide_timestamps: true,
             ..Options::default()
@@ -427,6 +457,121 @@ fn background_and_bubble_direction_are_observable_in_both_themes() {
             pixel(&transparent, options.width - OUTER - 2, second),
             palette.outgoing.fill
         );
+    }
+}
+
+#[test]
+fn a_date_appears_only_between_different_days_and_hides_with_the_time() {
+    let dated = |id, day| SelectedMessage {
+        day: Some(day),
+        ..row(id, "body", id % 2 == 0)
+    };
+    // The caller's order must not matter.
+    let rows = [
+        dated(4, "3 мая 2026"),
+        dated(1, "1 мая 2026"),
+        dated(3, "3 мая 2026"),
+        dated(2, "1 мая 2026"),
+    ];
+    let render = |hide_timestamps| {
+        let mut font = FixtureFont::default();
+        let options = Options {
+            hide_names: true,
+            hide_timestamps,
+            ..Options::default()
+        };
+        let image = render_preview(&selected(&rows), options, &mut font).unwrap();
+        let days: Vec<_> = font
+            .calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| call.1 == TextRole::Day)
+            .map(|(index, call)| (index, call.0.clone()))
+            .collect();
+        (image, days)
+    };
+    let (hidden, days) = render(true);
+    assert!(days.is_empty());
+    let (image, days) = render(false);
+    // Two rows with a body and a time each come before the only date.
+    assert_eq!(days, [(4, "3 мая 2026".to_owned())]);
+    let [_, inset] = DAY_INSET;
+    let chip = TextRole::Day.font_px() + 2 * inset;
+    let bubble = 2 * INSET + TextRole::Body.font_px() + TEXT_GAP + TextRole::Timestamp.font_px();
+    assert_eq!(image.height(), 2 * OUTER + 4 * bubble + 4 * ROW_GAP + chip);
+    assert_eq!(
+        hidden.height(),
+        2 * OUTER + 4 * (2 * INSET + TextRole::Body.font_px()) + 3 * ROW_GAP
+    );
+    let top = OUTER + 2 * (bubble + ROW_GAP);
+    let fill = Palette::of(Theme::Dark).day.fill;
+    assert_eq!(pixel(&image, image.width() / 2, top + 1), fill);
+    let rows = [
+        dated(1, "1 мая 2026"),
+        SelectedMessage {
+            day: Some("a\nb"),
+            ..row(2, "body", true)
+        },
+    ];
+    let mut font = FixtureFont::default();
+    let result = render_preview(&selected(&rows), Options::default(), &mut font);
+    assert_eq!(result.err(), Some(ShotError::InvalidText));
+    assert!(font.calls.is_empty());
+}
+
+#[test]
+fn an_edit_mark_is_a_drawn_pencil_next_to_the_time_and_hides_with_it() {
+    let mark = pencil();
+    // The body, the eraser stroke and the gap between them are all present.
+    let at = |x: u32, y: u32| mark.coverage[(y * PENCIL_SIZE + x) as usize];
+    assert_eq!((at(6, 7), at(0, 0), at(13, 13)), (255, 0, 0));
+    assert!(at(11, 2) > 150 && at(2, 11) > 0);
+    let render = |pencil, hide_timestamps| {
+        let rows = [SelectedMessage {
+            pencil,
+            ..row(1, "a long enough body", false)
+        }];
+        let options = Options {
+            hide_names: true,
+            hide_timestamps,
+            ..Options::default()
+        };
+        let mut font = FixtureFont::default();
+        render_preview(&selected(&rows), options, &mut font).unwrap()
+    };
+    let (plain, edited) = (render(false, false), render(true, false));
+    assert_eq!(plain.height(), edited.height());
+    let bubble = OUTER + 18 * 8 + 2 * INSET;
+    let stamp = bubble - INSET - 5 * 8;
+    for y in 0..plain.height() {
+        for x in 0..plain.width() {
+            let changed = pixel(&plain, x, y) != pixel(&edited, x, y);
+            assert!(!changed || (stamp - PENCIL_SPACE..stamp).contains(&x));
+        }
+    }
+    assert!(plain.rgba() != edited.rgba());
+    assert!(render(false, true).rgba() == render(true, true).rgba());
+}
+
+#[test]
+fn a_narrow_edited_row_keeps_the_pencil_inside_the_bubble() {
+    let rows = [SelectedMessage {
+        pencil: true,
+        timestamp: Some("Длинная отметка времени"),
+        ..row(1, "a", true)
+    }];
+    let options = Options {
+        width: MIN_WIDTH,
+        hide_names: true,
+        ..Options::default()
+    };
+    let mut font = FixtureFont::default();
+    let image = render_preview(&selected(&rows), options, &mut font).unwrap();
+    let outside = Palette::of(Theme::Dark).background;
+    for y in 0..image.height() {
+        for x in (0..OUTER).chain(MIN_WIDTH - OUTER..MIN_WIDTH) {
+            assert_eq!(pixel(&image, x, y), outside);
+        }
     }
 }
 

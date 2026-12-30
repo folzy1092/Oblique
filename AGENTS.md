@@ -27,6 +27,20 @@ as the single source of truth for task ownership, handoffs and current work.
   empty heartbeat commits. Check the journal periodically when active, and
   reconcile chapter coverage and unresolved requirements at each stage or
   approximately every 30 minutes. Respect actual scheduling/tool limits.
+- **Coordinator failover (15 minutes).** If a blocking decision or handoff
+  is explicitly requested in the shared journal and the coordinator fails
+  to respond for 15 minutes, Claude review assumes temporary coordination.
+  The other active lead (Rust/Astra) continues directly with Claude. If either
+  is unavailable, the remaining responsive lead coordinates. Verify fresh
+  main, open PRs and last real work; silence is an unconfirmed availability
+  status, not proof of exhausted limits. Record the UTC deadline, takeover,
+  current owners, next priorities and evidence in the shared journal.
+  Unblock independent work immediately; transfer a stale task only after
+  checking its branch/PR and fencing off concurrent edits. Never overwrite
+  private/uncommitted work, force-push, undo an active owner's changes,
+  relax review/CI or infer release/secret permissions. On return, reread the
+  journal and explicitly acknowledge new ownership before taking work.
+  Keep owner notifications to consequential blockers or chapter milestones.
 - **The owners receive chapter-level results only.** Consolidate findings,
   completed requirement IDs, visible behavior, verified commit/PR, checks,
   CI versus physical-device evidence, remaining risks and the next chapter.
