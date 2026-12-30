@@ -443,26 +443,34 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     }
     let height = if s.compact { 54. } else { 68. };
     ui.spacing_mut().item_spacing.y = 3.;
+    let stride = height + ui.spacing().item_spacing.y;
+    let visible = ui.available_height().max(height);
     let mut picked = None;
     let n = m.filtered.len();
+    let rows = n + usize::from(m.page() != DialogPage::End);
     let salt = ("dialogs", m.scope, m.archived, m.dialog_filter());
     let mut dialogs_scroll_area = ScrollArea::vertical();
     if let Some(row) = reveal {
-        let top = row as f32 * (height + ui.spacing().item_spacing.y);
+        let top = row as f32 * stride;
         let bottom = top + height;
-        let offset = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(salt))
+        // ScrollArea converts the salt to IdSalt before making its widget ID.
+        let id = ui.make_persistent_id(egui::IdSalt::new(salt));
+        let offset = egui::scroll_area::State::load(ui.ctx(), id)
             .map_or(0., |state| state.clamped_offset().y);
-        let visible = ui.available_height().max(height);
         dialogs_scroll_area =
             dialogs_scroll_area.vertical_scroll_offset(offset.clamp(bottom - visible, top));
+    } else if let Some(offset) = m.shifted_dialog_offset(stride) {
+        let max = (rows as f32 * stride - ui.spacing().item_spacing.y - visible).max(0.);
+        dialogs_scroll_area = dialogs_scroll_area.vertical_scroll_offset(offset.min(max));
     }
-    dialogs_scroll_area
+    let scroll = dialogs_scroll_area
         .id_salt(salt)
         .auto_shrink([false, false])
         .show_rows(
             ui,
             height,
-            n + usize::from(m.page() != DialogPage::End),
+            // Include the same loading or retry row as the offset limit.
+            rows,
             |ui, range| {
                 m.prefetch_dialogs(range.end);
                 for row in range {
@@ -621,6 +629,8 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                 }
             },
         );
+    // Capture the next frame's position, including input processed after painting.
+    m.capture_dialog_anchor(scroll.state.clamped_offset().y, stride);
     if let Some((peer, pointer)) = picked {
         if pointer {
             m.open(peer);

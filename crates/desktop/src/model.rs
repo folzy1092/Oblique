@@ -227,6 +227,14 @@ impl DialogFilter {
     }
 }
 
+// Keep the first visible peer in the active model, separate from egui's
+// persisted pixel offset and the saved conversation view.
+struct DialogAnchor {
+    peer: PeerId,
+    row: usize,
+    within: f32,
+}
+
 pub struct Model {
     pub scope: Scope,
     #[cfg(feature = "lab")]
@@ -242,6 +250,7 @@ pub struct Model {
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
+    dialog_anchor: Option<DialogAnchor>,
     pub archived: bool,
     pub filtered: Vec<usize>,
     pub timelines: HashMap<PeerId, Timeline>,
@@ -283,6 +292,7 @@ impl Model {
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
+            dialog_anchor: None,
             archived: false,
             filtered: vec![],
             timelines: HashMap::new(),
@@ -331,6 +341,7 @@ impl Model {
     }
     pub fn select_folder(&mut self, archived: bool) {
         self.resume.cancel();
+        self.dialog_anchor = None;
         self.archived = archived;
         self.refilter();
         self.primary = None;
@@ -357,9 +368,32 @@ impl Model {
     }
     pub fn set_dialog_filter(&mut self, filter: DialogFilter) {
         if self.dialog_filter != filter {
+            self.dialog_anchor = None;
             self.dialog_filter = filter;
             self.refilter();
         }
+    }
+    pub fn capture_dialog_anchor(&mut self, offset: f32, stride: f32) {
+        let row = (offset / stride) as usize;
+        self.dialog_anchor = self.filtered.get(row).map(|&i| DialogAnchor {
+            peer: self.dialogs[i].peer,
+            row,
+            within: offset - row as f32 * stride,
+        });
+    }
+    pub fn shifted_dialog_offset(&self, stride: f32) -> Option<f32> {
+        let anchor = self.dialog_anchor.as_ref()?;
+        // Leave wheel, drag and momentum scrolling alone on ordinary frames.
+        if self
+            .filtered
+            .get(anchor.row)
+            .is_some_and(|&i| self.dialogs[i].peer == anchor.peer)
+        {
+            return None;
+        }
+        let index = self.indices.get(&anchor.peer)?;
+        let row = self.filtered.binary_search(index).ok()?;
+        Some(row as f32 * stride + anchor.within)
     }
     pub fn refilter(&mut self) {
         self.reset_filter(self.filter.trim().to_lowercase());
@@ -372,6 +406,7 @@ impl Model {
             return;
         }
         if q.starts_with(&self.filter_lower) {
+            self.dialog_anchor = None;
             self.filtered.retain(|&i| {
                 self.dialog_filter
                     .matches(&self.dialogs[i], self.archived, &q)
@@ -382,6 +417,10 @@ impl Model {
         }
     }
     fn reset_filter(&mut self, q: String) {
+        // A live pin/reorder also rebuilds this list, with the same query.
+        if q != self.filter_lower {
+            self.dialog_anchor = None;
+        }
         self.filter_lower = q;
         self.filtered.clear();
         self.extend_filter(0);
@@ -751,6 +790,7 @@ impl Model {
                     self.filter.zeroize();
                     self.filter_lower.zeroize();
                     self.dialog_filter = DialogFilter::All;
+                    self.dialog_anchor = None;
                     self.filtered = Vec::new();
                     self.indices = HashMap::new();
                     self.timelines = HashMap::new();
@@ -1265,6 +1305,31 @@ mod tests {
         m.prefetch_dialogs(3);
         assert!(m.commands.is_empty());
         assert_eq!(m.page(), DialogPage::Manual);
+    }
+
+    #[test]
+    fn dialog_filter_anchor_expires_with_the_query_folder_and_session() {
+        let mut m = setup();
+        m.capture_dialog_anchor(87.25, 71.);
+        assert_eq!(m.dialog_anchor.as_ref().unwrap().within, 16.25);
+        m.set_dialog_filter(DialogFilter::Unread);
+        assert!(m.dialog_anchor.is_none());
+        m.capture_dialog_anchor(0., 71.);
+        m.filter = "поход".into();
+        m.edit_filter();
+        assert!(m.dialog_anchor.is_none());
+        m.capture_dialog_anchor(0., 71.);
+        m.filter.clear();
+        m.refilter();
+        assert!(m.dialog_anchor.is_none());
+        m.capture_dialog_anchor(0., 71.);
+        m.select_folder(true);
+        assert!(m.dialog_anchor.is_none());
+        m.select_folder(false);
+        m.capture_dialog_anchor(87.25, 71.);
+        assert!(m.dialog_anchor.is_some());
+        m.ingest(m.scope, Event::Auth(Auth::Offline));
+        assert!(m.dialog_anchor.is_none());
     }
 
     #[test]

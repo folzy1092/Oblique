@@ -220,3 +220,72 @@ fn narrow_filter_caption_keeps_full_accessible_name_beside_long_search() {
     }
     assert!(m.commands.is_empty());
 }
+
+#[test]
+fn unread_filter_keeps_the_visible_peer_and_offset_across_updates() {
+    use oblique_telegram::{Event as Update, MessageId};
+    let ctx = Context::default();
+    let mut m = model(10_000);
+    m.set_dialog_filter(DialogFilter::Unread);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(289., 600.));
+    let settings = Settings::default();
+    let p = settings.theme.palette(false);
+    let render = |m: &mut Model, reveal, events| {
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                p.apply(ui);
+                list(ui, m, &settings, p, reveal);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(out.shapes.len() < 1000);
+        let vis = out.shapes.iter().find_map(|s| {
+            let egui::Shape::Text(t) = &s.shape else {
+                return None;
+            };
+            let r = crate::text_layout_bounds(t);
+            (t.galley.text().starts_with("Группа №") && s.clip_rect.expand(1.).contains_rect(r))
+                .then(|| (t.galley.text().to_owned(), r.top()))
+        });
+        vis.unwrap()
+    };
+    render(&mut m, Some(1800), vec![]);
+    let before = render(&mut m, None, vec![]);
+    let first = m.dialogs[m.filtered[0]].peer;
+    let inbox = |unread| Update::Inbox {
+        peer: first,
+        through: MessageId(6),
+        unread,
+    };
+    m.ingest(m.scope, inbox(0));
+    assert_eq!(render(&mut m, None, vec![]), before);
+    m.ingest(m.scope, inbox(1));
+    assert_eq!(render(&mut m, None, vec![]), before);
+    let peer = m.dialogs[m.filtered[2000]].peer;
+    m.ingest(m.scope, Update::DialogPinned { peer, pinned: true });
+    assert_eq!(render(&mut m, None, vec![]), before);
+
+    // A simultaneous keyboard jump wins over another off-screen removal.
+    m.ingest(m.scope, inbox(0));
+    let target = m.dialogs[m.filtered[500]].title.clone();
+    assert_eq!(render(&mut m, Some(500), vec![]).0, target);
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0., -500.),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    render(
+        &mut m,
+        None,
+        vec![Event::PointerMoved(pos2(120., 250.)), wheel],
+    );
+    assert_ne!(render(&mut m, None, vec![]).0, target);
+    assert!(m.commands.is_empty());
+}
