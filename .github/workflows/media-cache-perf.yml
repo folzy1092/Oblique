@@ -1,0 +1,61 @@
+name: Media cache native proof
+
+on:
+  pull_request:
+    paths:
+      - 'crates/media/**'
+      - 'crates/windows-shell/src/media_file_version.rs'
+      - 'crates/windows-shell/src/lib.rs'
+      - 'crates/windows-shell/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/media-cache-perf.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: media-cache-perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  media-cache-windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare disposable private test directory
+        shell: pwsh
+        run: |
+          $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $dir = Join-Path $env:RUNNER_TEMP ("oblique-media-tests-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+          $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+          $acl.SetOwner($user)
+          $acl.SetAccessRuleProtection($true, $false)
+          $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+            $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+          $acl.AddAccessRule($rule)
+          Set-Acl -LiteralPath $dir -AclObject $acl -ErrorAction Stop
+          foreach ($key in @('TMP', 'TEMP', 'TMPDIR')) {
+            "$key=$dir" >> $env:GITHUB_ENV
+          }
+      - name: Verify native MSVC toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -vV
+          rustc -vV | tr -d '\r' | grep -Fx 'host: x86_64-pc-windows-msvc'
+      - name: Paired release-mode media cache proof
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p oblique-media --lib decode::review::cache_hit_pair_release_windows -- --ignored --exact --nocapture --test-threads=1 2>&1 | tee media-cache-perf.log
+          grep -F 'running 1 test' media-cache-perf.log
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' media-cache-perf.log
