@@ -899,7 +899,12 @@ async fn a_recovered_interval_asserts_people_but_not_undated_statuses() {
             other_updates: vec![status(8, online(NOW + 300))],
             chats: vec![],
             users,
-            state: state().into(),
+            state: t::updates::State {
+                // Never earlier than the packet before it.
+                date: NOW + 8,
+                ..state()
+            }
+            .into(),
         });
         (
             f::updates::GetDifference::CONSTRUCTOR_ID,

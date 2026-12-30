@@ -15,7 +15,11 @@ fn model(n: usize) -> Model {
 }
 
 fn draw(ctx: &Context, m: &mut Model, size: Vec2, events: Vec<Event>) -> FullOutput {
-    let mut s = Settings::default();
+    // The side panel reads the details of every chat it shows.
+    let mut s = Settings {
+        profile: false,
+        ..Default::default()
+    };
     let mut frame = ctx.run_ui(
         RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),

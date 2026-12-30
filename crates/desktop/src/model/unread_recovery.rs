@@ -304,7 +304,11 @@ pub(super) mod tests {
 
     pub(crate) fn read_receipts(m: &mut Model) -> Vec<i32> {
         let ctx = egui::Context::default();
-        let mut s = crate::profile::Settings::default();
+        // The side panel reads the details of every chat it shows.
+        let mut s = crate::profile::Settings {
+            profile: false,
+            ..Default::default()
+        };
         for _ in 0..3 {
             ctx.run_ui(
                 egui::RawInput {
