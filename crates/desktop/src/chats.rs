@@ -2,6 +2,7 @@ mod bubbles;
 mod calls;
 mod details;
 mod double_click;
+mod emoji;
 mod filters;
 #[cfg(test)]
 mod inactive;
@@ -39,6 +40,7 @@ enum Glyph {
     Search,
     Back,
     Send,
+    Emoji,
     Split,
     Close,
     Info,
@@ -273,6 +275,18 @@ fn icon(ui: &mut Ui, glyph: Glyph, title: &str, selected: bool, p: Palette) -> e
             line(-8., 0., 8., 0.);
             line(-8., 0., -1., -7.);
             line(-8., 0., -1., 7.);
+        }
+        Glyph::Emoji => {
+            paint.circle_stroke(c, 10., stroke);
+            for x in [-3.5, 3.5] {
+                paint.circle_filled(c + vec2(x, -2.), 1.25, color);
+            }
+            paint.add(egui::Shape::line(
+                (-4..=4)
+                    .map(|x| c + vec2(x as f32, 5. - (x * x) as f32 / 7.))
+                    .collect(),
+                stroke,
+            ));
         }
         Glyph::Send => {
             line(-8., -9., 10., 0.);
@@ -1270,7 +1284,7 @@ fn pane(
                     ui.disable();
                 }
                 ui.horizontal(|ui| {
-                    let width = ui.available_width() - 55.;
+                    let width = ui.available_width() - 55. - 36. - ui.spacing().item_spacing.x;
                     let composer = p
                         .panel_frame(padding)
                         .corner_radius(p.round)
@@ -1283,6 +1297,7 @@ fn pane(
                                 .get_mut(&peer)
                                 .and_then(|t| t.restore_cursor.take())
                             {
+                                emoji::reset(ui.ctx(), id);
                                 let cursor = egui::text::CCursor::new(
                                     index.min(m.composer(peer).chars().count()),
                                 );
@@ -1313,6 +1328,7 @@ fn pane(
                             let mut state = output.state;
                             let was_transient = m.guard.transient(peer);
                             if response.changed() && m.drafts_ready {
+                                emoji::reset(ui.ctx(), id);
                                 m.update_composer(ui.ctx(), peer, draft.into_owned());
                             }
                             let transient = m.guard.transient(peer);
@@ -1344,6 +1360,7 @@ fn pane(
                                     ui.data_mut(|d| d.insert_temp(id, now));
                                 }
                             }
+                            state.cursor.char_range()
                         });
                     indicators::paint_count(
                         ui,
@@ -1352,6 +1369,7 @@ fn pane(
                         m.composer(peer),
                         p,
                     );
+                    emoji::button(ui, m, peer, p, composer.inner);
                     if icon(ui, Glyph::Send, "Отправить", false, p).clicked() {
                         m.request_send(peer);
                     }
