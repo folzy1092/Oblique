@@ -151,19 +151,23 @@ pub(crate) async fn resolve(wire: &Wire, peer: PeerId) -> Result<PeerRef, Failur
     wire.session.peer_ref(id).await?.ok_or(Failure::UnknownPeer)
 }
 
+fn peer_infos(users: &[e::User], chats: &[e::Chat]) -> Result<Vec<PeerInfo>, Failure> {
+    if users.len().saturating_add(chats.len()) > 10_000 {
+        return Err(Failure::Protocol);
+    }
+    Ok(users
+        .iter()
+        .map(cached_user)
+        .chain(chats.iter().map(PeerInfo::from))
+        .collect())
+}
+
 pub(crate) async fn cache(
     wire: &Wire,
     users: &[e::User],
     chats: &[e::Chat],
 ) -> Result<(), Failure> {
-    if users.len().saturating_add(chats.len()) > 10_000 {
-        return Err(Failure::Protocol);
-    }
-    let peers = users
-        .iter()
-        .map(cached_user)
-        .chain(chats.iter().map(PeerInfo::from));
-    wire.session.cache_peers(peers.collect()).await?;
+    wire.session.cache_peers(peer_infos(users, chats)?).await?;
     Ok(())
 }
 
@@ -310,7 +314,8 @@ pub(crate) async fn dialogs(
     if dialogs.len() > 1000 || messages.len() > 1000 {
         return Err(Failure::Protocol);
     }
-    cache(wire, &users, &chats).await?;
+    let peers = peer_infos(&users, &chats)?;
+    wire.session.validate_peers(&peers)?;
     let mut titles = names(users, chats);
     let mut latest = HashMap::new();
     for message in messages {
@@ -387,6 +392,10 @@ pub(crate) async fn dialogs(
             archived,
         });
     }
+    // Only successfully projected rows reserve space, not every participant
+    // or an unrelated dialog in a folder-scoped response.
+    wire.session
+        .cache_dialogs(peers, result.iter().map(|d| d.peer))?;
     let mut next = if !last && cursor == Cursor::Start {
         Cursor::Unpinned
     } else {
@@ -434,6 +443,7 @@ pub(crate) async fn history(
 ) -> Result<HistoryPage, Failure> {
     let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
     let input = resolve(wire, peer).await?;
+    wire.session.protect_open(peer)?;
     let offset_id = match &page {
         PageRequest::History(before) | PageRequest::Matches { before, .. } => {
             before.map_or(0, |id| id.0)
@@ -475,12 +485,14 @@ pub(crate) async fn history(
         })
         .await?
     };
-    let partial = matches!(&response,e::messages::Messages::Slice(m) if m.count>m.messages.len() as i32)
-        || matches!(&response,e::messages::Messages::ChannelMessages(m) if m.count>m.messages.len() as i32);
-    let (messages, users, chats) = match response {
-        e::messages::Messages::Messages(m) => (m.messages, m.users, m.chats),
-        e::messages::Messages::Slice(m) => (m.messages, m.users, m.chats),
-        e::messages::Messages::ChannelMessages(m) => (m.messages, m.users, m.chats),
+    let (messages, users, chats, total) = match response {
+        e::messages::Messages::Messages(m) => (m.messages, m.users, m.chats, None),
+        e::messages::Messages::Slice(m) => {
+            (m.messages, m.users, m.chats, Some((m.count, m.inexact)))
+        }
+        e::messages::Messages::ChannelMessages(m) => {
+            (m.messages, m.users, m.chats, Some((m.count, m.inexact)))
+        }
         e::messages::Messages::NotModified(_) => return Err(Failure::Protocol),
     };
     if messages.len()
@@ -517,8 +529,14 @@ pub(crate) async fn history(
     } else {
         None
     };
-    // Advance over a full page even if projection omits every result.
-    let full = searching && (partial || messages.len() >= PAGE as usize);
+    // History and search both advance by raw IDs, including omitted media,
+    // service messages and protected rows. A context window never paginates.
+    let len = messages.len() as i32;
+    let more = if regular {
+        total.map_or(len >= PAGE, |(count, inexact)| inexact || count > len)
+    } else {
+        searching && (len >= PAGE || total.is_some_and(|(count, _)| count > len))
+    };
     let mut next: Option<MessageId> = None;
     let mut result = Vec::with_capacity(messages.len());
     let mut revoked = Vec::new();
@@ -529,7 +547,7 @@ pub(crate) async fn history(
         {
             return Err(Failure::Protocol);
         }
-        if full && id > 0 && (offset_id == 0 || id < offset_id) && next.is_none_or(|n| id < n.0) {
+        if more && id > 0 && (offset_id == 0 || id < offset_id) && next.is_none_or(|n| id < n.0) {
             next = Some(MessageId(id));
         }
         if let e::Message::Message(m) = &raw
@@ -553,8 +571,11 @@ pub(crate) async fn history(
         revoked.dedup();
         result.retain(|m| revoked.binary_search(&m.id.0).is_err());
     }
-    if searching && offset_id != 0 {
+    if !window && offset_id != 0 {
         result.retain(|row| row.id.0 < offset_id);
+    }
+    if regular && next == Some(MessageId(1)) {
+        next = None;
     }
     Ok(HistoryPage {
         next,

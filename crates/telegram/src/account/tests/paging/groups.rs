@@ -117,9 +117,13 @@ async fn protected_pages_revoke_copy_and_conflicting_rows_before_history_or_sear
                 .await
                 .unwrap();
         }
-        c.command(Command::History { peer, before: None })
-            .await
-            .unwrap();
+        c.command(Command::History {
+            peer,
+            request: 1,
+            before: None,
+        })
+        .await
+        .unwrap();
         let Event::Groups(changes) = events.try_recv().unwrap() else {
             panic!()
         };

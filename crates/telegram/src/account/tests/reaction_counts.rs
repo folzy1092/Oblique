@@ -59,6 +59,7 @@ fn history_with_users(
 
 async fn load(c: &mut Connected<'_>) {
     c.command(Command::History {
+        request: 1,
         peer: DIRECT,
         before: None,
     })
@@ -123,7 +124,9 @@ async fn page_follows_history_and_keeps_only_final_plain_rows_without_conflicts(
     .await;
     load(&mut c).await;
     assert!(matches!(rx.try_recv(),Ok(Event::Deleted{ids,..}) if ids==[MessageId(2)]));
-    assert!(matches!(rx.try_recv(),Ok(Event::History{peer:DIRECT,messages}) if messages.len()==5));
+    assert!(
+        matches!(rx.try_recv(),Ok(Event::History{peer:DIRECT,messages,..}) if messages.len()==5)
+    );
     let Ok(Event::PageReactionCounts { peer: DIRECT, rows }) = rx.try_recv() else {
         panic!()
     };

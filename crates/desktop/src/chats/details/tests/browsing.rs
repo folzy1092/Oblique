@@ -26,13 +26,7 @@ fn history(m: &mut Model, peer: PeerId) {
         m.scope,
         Network::Groups(vec![(peer, GroupInfo::Active(group).into())]),
     );
-    m.ingest(
-        m.scope,
-        Network::History {
-            peer,
-            messages: (1..=140).map(|n| row(peer, n)).collect(),
-        },
-    );
+    crate::model::fixture::history(m, peer, None, (1..=140).map(|n| row(peer, n)).collect());
 }
 
 fn click(ctx: &Context, m: &mut Model, s: &mut Settings, size: Vec2, label: &str) -> FullOutput {

@@ -11,6 +11,7 @@ mod find;
 pub(crate) use find::Find;
 pub(crate) mod dialog_search;
 mod draft_versions;
+mod history;
 mod reaction_counts;
 mod retention;
 #[cfg(test)]
@@ -92,6 +93,8 @@ pub struct Timeline {
     pub at_bottom: bool,
     pub restore: bool,
     pub loading: bool,
+    history_request: u64,
+    history_followups: u8,
     pub end: bool,
     pub passive: bool,
     pub restore_cursor: Option<usize>,
@@ -137,6 +140,21 @@ impl Timeline {
         self.heights.reindex(self.rows.len(), anchor);
     }
 
+    fn confirm_before(&mut self, oldest: MessageId) {
+        if self.before.is_none() {
+            // A stale live edit can arrive before the initial page. Remove
+            // isolated older rows until their contiguous page is fetched.
+            let prefix = self.rows.partition_point(|m| m.id.0 < oldest.0);
+            if prefix > 0 {
+                self.drain_rows(0..prefix);
+                self.heights.discard_prefix(prefix);
+            }
+        }
+        if self.before.is_none_or(|id| oldest.0 < id.0) {
+            self.before = Some(oldest);
+        }
+    }
+
     pub fn page(&mut self, peer: PeerId, mut incoming: Vec<Message>) {
         incoming.retain(|row| row.peer == peer);
         if incoming.is_empty() {
@@ -153,19 +171,7 @@ impl Timeline {
                 .binary_search_by_key(&hit.id.0, |row| row.id.0)
                 .is_ok_and(|i| incoming[i].text != hit.text)
         });
-        let oldest = incoming[0].id;
-        if self.before.is_none() {
-            // A stale live edit can arrive before the initial page. Remove
-            // isolated older rows until their contiguous page is fetched.
-            let prefix = self.rows.partition_point(|m| m.id.0 < oldest.0);
-            if prefix > 0 {
-                self.drain_rows(0..prefix);
-                self.heights.discard_prefix(prefix);
-            }
-        }
-        if self.before.is_none_or(|id| oldest.0 < id.0) {
-            self.before = Some(oldest);
-        }
+        self.confirm_before(incoming[0].id);
         if self.rows.is_empty() {
             self.text_bytes = incoming.iter().map(|m| m.text.capacity()).sum();
             self.rows = incoming.into();
@@ -309,6 +315,7 @@ pub struct Model {
     pub send_requested: HashMap<PeerId, Sending>,
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
     reads: HashMap<PeerId, Reading>,
+    next_history_request: u64,
     next_request: u64,
 }
 
@@ -355,6 +362,7 @@ impl Model {
             send_requested: HashMap::new(),
             draft_versions: HashMap::new(),
             reads: HashMap::new(),
+            next_history_request: 0,
             next_request: 0,
         }
     }
@@ -577,10 +585,8 @@ impl Model {
             ..Default::default()
         });
         t.passive = false;
-        if !unavailable && t.rows.is_empty() && !t.loading {
-            t.before = None;
-            self.commands.push(Command::History { peer, before: None });
-            t.loading = true;
+        if !unavailable && t.rows.is_empty() {
+            self.request_history(peer);
         }
         self.timeline_order.retain(|&id| id != peer);
         self.timeline_order.push_back(peer);
@@ -610,9 +616,6 @@ impl Model {
             message.push_str(warning);
         }
         self.notice = Some(message);
-        for t in self.timelines.values_mut() {
-            t.loading = false;
-        }
     }
     pub(crate) fn enqueue_forward(
         &mut self,
@@ -1021,7 +1024,9 @@ impl Model {
                 self.network_error(error);
             }
             // A fatal failure may follow the worker's offline transition.
-            Event::SendFailed { error, .. } | Event::ReadFailed { error, .. }
+            Event::SendFailed { error, .. }
+            | Event::ReadFailed { error, .. }
+            | Event::HistoryFailed { error, .. }
                 if self.auth == Auth::Offline =>
             {
                 self.network_error(error)
@@ -1157,13 +1162,17 @@ impl Model {
             Event::History { peer, .. } | Event::Search { peer, .. }
                 if self.group_unavailable(peer) => {}
             Event::Message(ref message) if self.group_unavailable(message.peer) => (),
-            Event::History { peer, messages } => {
-                if let Some(t) = self.timelines.get_mut(&peer) {
-                    t.loading = false;
-                    t.end = messages.is_empty();
-                    t.page(peer, messages);
-                }
-            }
+            Event::History {
+                peer,
+                request,
+                next,
+                messages,
+            } => self.finish_history(peer, request, next, messages),
+            Event::HistoryFailed {
+                peer,
+                request,
+                error,
+            } => self.history_failed(peer, request, error),
             Event::Search {
                 peer,
                 request,
@@ -1398,6 +1407,30 @@ pub mod fixture {
         model.commands.clear();
         populate(model, peer, messages);
     }
+    pub fn history(
+        model: &mut Model,
+        peer: PeerId,
+        next: Option<MessageId>,
+        messages: Vec<Message>,
+    ) {
+        let Some(t) = model.timelines.get_mut(&peer) else {
+            return;
+        };
+        if !t.loading {
+            // Some fixtures inject a second page without drawing the button.
+            let _ = t.begin_history(peer, &mut model.next_history_request);
+        }
+        let request = t.history_request;
+        model.ingest(
+            model.scope,
+            Event::History {
+                peer,
+                request,
+                next,
+                messages,
+            },
+        );
+    }
     pub fn populate(model: &mut Model, peer: PeerId, n: usize) {
         let words = [
             "Смена начинается в десять?",
@@ -1423,7 +1456,7 @@ pub mod fixture {
                 edited: i % 17 == 5,
             })
             .collect();
-        model.ingest(model.scope, Event::History { peer, messages });
+        history(model, peer, None, messages);
         if let Some(t) = model.timelines.get_mut(&peer) {
             if let Some(last) = t.rows.back()
                 && let Some(&index) = model.indices.get(&peer)

@@ -407,13 +407,7 @@ mod tests {
         m.indices.clear();
         m.indices.insert(peer, 0);
         m.open(peer);
-        m.ingest(
-            m.scope,
-            Event::History {
-                peer,
-                messages: vec![row.clone()],
-            },
-        );
+        crate::model::fixture::history(&mut m, peer, None, vec![row.clone()]);
         m.commands.clear();
         let ctx = egui::Context::default();
         let editor = egui::Id::unique(("change", m.scope, peer, row.id)).with("edit");
