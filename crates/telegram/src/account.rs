@@ -533,6 +533,7 @@ impl<'a> Connected<'a> {
                     crate::FailureScope::Send(..)
                     | crate::FailureScope::Forward(..)
                     | crate::FailureScope::Shot(..)
+                    | crate::FailureScope::Poll(..)
                     | crate::FailureScope::Read(..)
                     | crate::FailureScope::History(..)
                     | crate::FailureScope::Search(..) => {
@@ -590,6 +591,9 @@ impl<'a> Connected<'a> {
         let outbound = match &command {
             Command::Send { peer, .. } => Some((send, *peer)),
             Command::Retry(id) => self.outbox.lookup(*id).map(|item| (send, item.peer)),
+            Command::VotePoll { view, .. } => {
+                Some((f::messages::SendVote::CONSTRUCTOR_ID, view.peer()))
+            }
             Command::Forward { destination, .. } => {
                 Some((f::messages::ForwardMessages::CONSTRUCTOR_ID, *destination))
             }
@@ -635,6 +639,36 @@ impl<'a> Connected<'a> {
                 return self.authorize(Proof::Password).await;
             }
             _ if self.auth != Auth::Authorized => return Err(Failure::State),
+            Command::OpenPoll {
+                request,
+                scope,
+                peer,
+                id,
+                ref ticket,
+            } => {
+                if scope.account != self.account.id {
+                    return Err(Failure::Stale);
+                }
+                let result = crate::polls::open(&self.wire, scope, peer, id, ticket).await;
+                Event::PollViewed { request, result }
+            }
+            Command::VotePoll {
+                request,
+                ref view,
+                ref indices,
+                ref ticket,
+            } => {
+                if view.scope().account != self.account.id {
+                    return Err(Failure::Stale);
+                }
+                // The exact scoped result goes to the UI; ambiguity holds the
+                // process-wide vote fence even if this connection disappears.
+                let result = crate::polls::vote(&self.wire, view, indices, ticket).await;
+                if let Err(Failure::FloodWait(seconds)) = result {
+                    self.scoped_wait(seconds, Some(view.peer()))?;
+                }
+                Event::PollViewed { request, result }
+            }
             Command::Dialogs { archived } => {
                 let index = usize::from(archived);
                 let cursor = self.cursors[index];
@@ -1082,6 +1116,14 @@ impl<'a> Connected<'a> {
                         .and_then(Id::bot_api_dialog_id)
                         .ok_or(Failure::Protocol)?;
                     self.deleted(Some(PeerId(peer)), u.messages).await?;
+                    continue;
+                }
+                MessagePoll(u) => {
+                    if u.poll_id != 0 {
+                        self.account
+                            .emit(Event::PollChanged { poll: u.poll_id })
+                            .await?;
+                    }
                     continue;
                 }
                 MessageId(u) => {
