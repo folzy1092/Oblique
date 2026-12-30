@@ -282,6 +282,10 @@ mod tests {
             generation: 3,
         });
         fixture::load(&mut m, 3, 10);
+        #[cfg(feature = "lab")]
+        {
+            m.offline_fixture = false;
+        }
         let row = &mut m.timelines.get_mut(&PeerId(1)).unwrap().rows[5];
         row.text_kind = TextKind::Poll;
         row.text = "Опрос · Открыть".into();
