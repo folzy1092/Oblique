@@ -122,8 +122,8 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 
 ## Когда собеседник печатает
 
-В заголовке личного чата рядом с именем появляется «печатает…», если
-в окне достаточно места.
+В заголовке личного чата под именем вместо времени посещения появляется
+«печатает…».
 Индикатор исчезает при отмене набора, получении нового входящего сообщения,
 потере фокуса окна или через шесть секунд после последнего события.
 В режиме двух чатов индикаторы независимы. Опоздавшие подсказки могут
@@ -132,6 +132,20 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 В автономном стенде откройте чат и нажмите F9, чтобы увидеть индикатор
 в основном чате. Повторное нажатие имитирует отмену. В обычной сборке
 эта клавиша не используется для имитации событий.
+
+## Сведения о чате и время посещения
+
+Под названием личного чата видно, когда собеседник был в сети: «в сети»,
+«был(а) 5 минут назад» или приблизительно, если он скрывает точное время.
+Под названием группы или канала указано число участников. Нажмите
+на название или на кнопку «Сведения», чтобы увидеть описание, имена
+пользователя, телефон, если Telegram его сообщает, и число общих групп
+или участников. Чего Telegram не сообщил, то названо неизвестным.
+
+Сведения запрашиваются один раз при открытии и ещё раз по кнопке
+«Обновить». Они хранятся только в памяти, пока открыты. Время посещения
+отсчитывается по часам компьютера. Изменить профиль, посмотреть его
+фотографии и список участников пока нельзя.
 
 ## Счётчики реакций
 
@@ -166,7 +180,8 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 в список диалогов, под именем будет пометка, и открыть его пока нельзя.
 
 Oblique не читает адресную книгу компьютера и не сохраняет контакты на диск.
-Время последнего посещения, добавление и удаление контактов пока недоступны.
+Время последнего посещения видно только в открытом чате. Добавление
+и удаление контактов пока недоступны.
 
 ## Быстрое переключение аккаунтов
 
@@ -362,7 +377,14 @@ Distribution builds reject lab flags. Standard builds run with
 The address book button in the side rail lists this account's Telegram
 contacts, with a search by name. A contact opens its chat once that chat is in
 the loaded list. Oblique never reads the computer's address book and keeps the
-contacts in memory only. Last seen times, adding and removing are not available.
+contacts in memory only. Adding and removing are not available.
+
+The line under an open chat's title shows when the person was last seen, or
+the number of members. Select the title or the information button for the
+description, usernames, the phone number if Telegram gives one, and counts.
+Oblique asks for these once when they open and again on **Обновить**, keeps
+them in memory only and calls missing values unknown. Profile editing, photos
+and member lists are not available.
 
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded

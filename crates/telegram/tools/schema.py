@@ -29,6 +29,7 @@ ROUTES = {
     "documents.rs": "users.getFullUser upload.getFile",
     "forward.rs": "messages.forwardMessages",
     "contacts.rs": "contacts.getContacts",
+    "profile.rs": "messages.getFullChat channels.getFullChannel updateUserStatus",
     "actions.rs": """
         messages.getMessages channels.getMessages messages.editMessage messages.deleteMessages
         messages.toggleDialogPin folders.editPeerFolders
