@@ -509,6 +509,58 @@ fn staging_interrupted_at_any_step_can_be_repeated_without_losing_the_floor() {
 }
 
 #[test]
+fn recovery_interrupted_between_its_removals_can_be_repeated() {
+    for earlier in [false, true] {
+        for left in [state::Step::PayloadCreated, state::Step::PayloadSaved] {
+            let mut f = Fixture::new(Platform::WINDOWS);
+            if earlier {
+                f.verify().unwrap().stage().unwrap();
+                f.verifier.discard_staged(&f.dir, "0.1.0-alpha.2").unwrap();
+                f.prepare("0.1.0-alpha.3", 3);
+            }
+            f.interrupt(left);
+            f.interrupt(state::Step::PayloadRemoved);
+            // The receipt that explains the removed payload is still here.
+            let names = f.names();
+            assert!(names.iter().any(|name| name == TEMP));
+            assert!(!names.iter().any(|name| name == state::PAYLOAD));
+            assert_eq!(f.verifier.staged_version(&f.dir).unwrap(), None);
+            f.verify().unwrap().stage().unwrap();
+            assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+        }
+    }
+}
+
+#[test]
+fn failed_cleanup_keeps_the_receipt_next_to_a_payload_it_did_not_create() {
+    let f = Fixture::new(Platform::WINDOWS);
+    let result = f.verify().unwrap().commit(|step| {
+        if step == state::Step::ReceiptSaved {
+            f.write_private(state::PAYLOAD, b"");
+        }
+    });
+    assert_eq!(result, Err(Error::State));
+    assert!(f.names().iter().any(|name| name == TEMP));
+    f.verify().unwrap().stage().unwrap();
+    assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+}
+
+#[test]
+fn a_first_copy_signed_by_a_retired_key_does_not_block_updates() {
+    let mut f = Fixture::new(Platform::MAC_ARM);
+    f.interrupt(state::Step::PayloadSaved);
+    f.key = ephemeral();
+    let pin = f.key.public_key().as_ref().try_into().unwrap();
+    f.verifier = Verifier::new(&[pin], Some(Platform::MAC_ARM), "0.1.0-alpha.1").unwrap();
+    f.sign(&f.json);
+    f.verify().unwrap().stage().unwrap();
+    // Once a release is committed, its receipt must stay trusted.
+    let pin = ephemeral().public_key().as_ref().try_into().unwrap();
+    let other = Verifier::new(&[pin], Some(Platform::MAC_ARM), "0.1.0-alpha.1").unwrap();
+    assert_eq!(other.staged_version(&f.dir), Err(Error::State));
+}
+
+#[test]
 fn a_partly_written_receipt_or_payload_is_replaced_by_the_next_stage() {
     for length in [0, 1, 64, 200] {
         let f = Fixture::new(Platform::MAC_ARM);
@@ -542,10 +594,27 @@ fn a_different_newer_release_can_replace_an_interrupted_copy() {
 #[test]
 fn a_committed_payload_is_never_mistaken_for_an_interrupted_one() {
     // No operation leaves these states, so nothing may be removed.
-    let f = Fixture::new(Platform::WINDOWS);
+    let mut f = Fixture::new(Platform::WINDOWS);
     f.verify().unwrap().stage().unwrap();
     let receipt = fs::read(f.dir.join(RECEIPT)).unwrap();
-    for unexpected in [&receipt[..], &receipt[..100], b"", &[1; 300]] {
+    // Not even a trusted receipt of a later release makes the payload partial.
+    let committed = std::mem::replace(&mut f.data, vec![7; 1000]);
+    f.json["bytes"] = json!(f.data.len());
+    f.json["sha256"] = json!(hex::encode(digest::digest(&digest::SHA256, &f.data)));
+    let mut signed = |version, sequence| {
+        f.prepare(version, sequence);
+        [fs::read(&f.sig).unwrap(), fs::read(&f.raw).unwrap()].concat()
+    };
+    let (newer, older) = (signed("0.1.0-alpha.3", 3), signed("0.1.0-alpha.1", 3));
+    signed("0.1.0-alpha.3", 3);
+    for unexpected in [
+        &receipt[..],
+        &receipt[..100],
+        b"",
+        &[1; 300],
+        &newer,
+        &older,
+    ] {
         f.write_private(TEMP, unexpected);
         assert_eq!(f.verifier.staged_version(&f.dir), Err(Error::State));
         assert_eq!(f.verify().err(), Some(Error::State));
@@ -553,7 +622,7 @@ fn a_committed_payload_is_never_mistaken_for_an_interrupted_one() {
             f.verifier.discard_staged(&f.dir, "0.1.0-alpha.2"),
             Err(Error::State)
         );
-        assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+        assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), committed);
     }
     fs::remove_file(f.dir.join(TEMP)).unwrap();
     assert!(f.verifier.staged_version(&f.dir).unwrap().is_some());

@@ -75,7 +75,13 @@ impl Verifier {
                 match access {
                     Access::Preview => return Ok(Snapshot::default()),
                     Access::Discard => return Err(Error::State),
-                    Access::Commit => files::create(dir, LOCK)?,
+                    Access::Commit => {
+                        // Every later file is only recognized next to the lock,
+                        // so its name must not reach the disk after theirs.
+                        let lock = files::create(dir, LOCK)?;
+                        files::sync_dir(dir)?;
+                        lock
+                    }
                 }
             }
             Err(err) => return Err(err.into()),
@@ -106,16 +112,17 @@ impl Verifier {
             }
         }
         if let Some(bytes) = unfinished {
-            // The copy starts only after a complete receipt is on disk. A torn
-            // receipt next to a payload, or one that is not newer than the
-            // committed release, was not left by an interrupted operation.
-            if state.pending {
+            // Before the first commit there is nothing to lose, even if this
+            // build no longer trusts the key that signed the unfinished copy.
+            // After it, the copy starts only once a complete newer receipt is
+            // on disk and the committed payload is gone. Anything else was not
+            // left by an interrupted operation.
+            if state.pending
+                && let Some(last) = &state.last
+            {
                 let next = self.receipt(&bytes)?;
-                if state
-                    .last
-                    .as_ref()
-                    .is_some_and(|last| next.sequence <= last.sequence)
-                {
+                // Two releases with the same bytes are the same payload.
+                if !follows(&next, last)? || (next.sha256 != last.sha256 && committed(dir, last)?) {
                     return Err(Error::State);
                 }
             }
@@ -142,19 +149,32 @@ impl Verifier {
         if candidate <= self.installed {
             return Err(Error::Replay);
         }
-        if let Some(last) = &state.last {
-            let (floor, _) = version(&last.version).ok_or(Error::State)?;
-            if candidate <= floor
-                || next.sequence <= last.sequence
-                || next.issued_at < last.issued_at
-            {
-                return Err(Error::Replay);
-            }
+        if let Some(last) = &state.last
+            && !follows(next, last)?
+        {
+            return Err(Error::Replay);
         }
         if state.pending {
             return Err(Error::Pending);
         }
         next.check_time(now()?)
+    }
+}
+
+/// The version, the sequence and the issue time may only move forward.
+fn follows(next: &Release, last: &Release) -> Result<bool, Error> {
+    let (candidate, _) = version(&next.version).ok_or(Error::Metadata)?;
+    let (floor, _) = version(&last.version).ok_or(Error::State)?;
+    Ok(candidate > floor && next.sequence > last.sequence && next.issued_at >= last.issued_at)
+}
+
+/// Whether the payload is the complete one that `last` describes.
+fn committed(dir: &Dir, last: &Release) -> Result<bool, Error> {
+    let mut file = files::private_file(dir, PAYLOAD)?;
+    match check_bytes(&mut file, last, std::io::sink()) {
+        Ok(()) => Ok(true),
+        Err(Error::Integrity) => Ok(false),
+        Err(err) => Err(err),
     }
 }
 
@@ -164,10 +184,15 @@ fn read_receipt(dir: &Dir, name: &str) -> Result<Vec<u8>, Error> {
 }
 
 /// Remove TEMP last, so a second interruption leaves the same known state.
-fn remove_uncommitted(dir: &Dir, payload: bool) -> Result<(), Error> {
+fn remove_uncommitted(dir: &Dir, payload: bool, step: &mut impl FnMut(Step)) -> Result<(), Error> {
     if payload {
         dir.remove_file(PAYLOAD)?;
         files::sync_dir(dir)?;
+        step(Step::PayloadRemoved);
+    } else if !matches!(dir.symlink_metadata(PAYLOAD), Err(e) if e.kind() == ErrorKind::NotFound) {
+        // Creation failed but left a file behind, for example when Windows
+        // refused its access list. Without TEMP it would block updates.
+        return Err(Error::State);
     }
     dir.remove_file(TEMP)?;
     files::sync_dir(dir)
@@ -175,6 +200,7 @@ fn remove_uncommitted(dir: &Dir, payload: bool) -> Result<(), Error> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Step {
+    PayloadRemoved,
     ReceiptCreated,
     ReceiptSaved,
     PayloadCreated,
@@ -195,7 +221,7 @@ impl VerifiedUpdate {
         // recognized above. No input name or JSON field participates in any
         // write, rename or remove operation.
         if let Some(left) = state.interrupted {
-            remove_uncommitted(dir, left.payload)?;
+            remove_uncommitted(dir, left.payload, &mut step)?;
         }
         let mut temp = files::create(dir, TEMP)?;
         let mut created_payload = false;
@@ -220,12 +246,14 @@ impl VerifiedUpdate {
         // Windows cannot rename or remove a file while this handle is open.
         drop(temp);
         if let Err(err) = publish.and_then(|()| Ok(dir.rename(TEMP, dir, RECEIPT)?)) {
-            remove_uncommitted(dir, created_payload)?;
+            remove_uncommitted(dir, created_payload, &mut step)?;
             return Err(err);
         }
         step(Step::Published);
         // Never clean up after successful publication, even on a sync error.
-        // A missing receipt after a successful stage must block further use.
+        // A missing receipt after a successful stage must block further use, so
+        // the marker must not reach the disk before the receipt does.
+        files::sync_dir(dir)?;
         let lock = state.lock.as_ref().ok_or(Error::State)?;
         lock.set_len(1)?;
         lock.sync_all()?;

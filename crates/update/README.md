@@ -31,6 +31,11 @@ intact staged copy. Its receipt remains the minimum accepted version and
 sequence, even after expiry. A stale preview cannot replace a newer stage.
 After an interrupted write, a preview ignores the unfinished files and the
 next confirmed `stage()` replaces them. Until then they keep their disk space.
+Before the first commit this also works if the build no longer trusts the key
+that signed the unfinished copy. After it, the committed receipt must stay
+trusted by the installed build, so rotate keys with an overlap.
+On Unix the directory is synced before each step that depends on the previous
+one. Windows has no such barrier here, so power loss there needs a device test.
 Any other unexpected file or invalid state requires manual review. Keep the
 directory intact on error. This protects against replay from an untrusted
 mirror assuming protected local state and an accurate system clock. A local
