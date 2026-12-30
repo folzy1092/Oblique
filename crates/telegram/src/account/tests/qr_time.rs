@@ -78,3 +78,23 @@ async fn server_expiry_and_wait_are_never_overridden() {
         assert!(rx.try_recv().is_err());
     }
 }
+
+#[tokio::test]
+async fn correcting_wall_time_cannot_extend_a_qr_past_refresh() {
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let server = now() - 600;
+    let mut c = fixture(&a, scripted(vec![export(server + 30), config(server)]));
+    c.auth = Auth::Login;
+    c.command(Command::LoginQr).await.unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Event::Auth(Auth::Qr))));
+    let Event::Qr(mut image) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(c.refresh, Some(image.deadline));
+    assert!(image.dark(4, 4));
+    // Simulate the wall clock moving back while the monotonic timer fires.
+    image.expires = SystemTime::now() + Duration::from_secs(600);
+    image.deadline = Instant::now();
+    assert!(image.expired());
+    assert!(!image.dark(4, 4));
+}

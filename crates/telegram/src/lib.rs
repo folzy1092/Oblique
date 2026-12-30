@@ -431,6 +431,7 @@ pub struct QrImage {
     side: usize,
     pixels: Zeroizing<Vec<u8>>,
     expires: SystemTime,
+    deadline: std::time::Instant,
 }
 
 impl QrImage {
@@ -439,7 +440,7 @@ impl QrImage {
     }
 
     pub fn expired(&self) -> bool {
-        SystemTime::now() >= self.expires
+        std::time::Instant::now() >= self.deadline || SystemTime::now() >= self.expires
     }
 
     pub fn dark(&self, x: usize, y: usize) -> bool {

@@ -222,6 +222,7 @@ async fn login_image(
 }
 
 fn qr_image(bytes: &[u8], expires: SystemTime) -> Result<QrImage, Failure> {
+    let started = std::time::Instant::now();
     let remaining = expires
         .duration_since(SystemTime::now())
         .map_err(|_| Failure::Expired)?;
@@ -243,6 +244,7 @@ fn qr_image(bytes: &[u8], expires: SystemTime) -> Result<QrImage, Failure> {
         side,
         pixels,
         expires,
+        deadline: started + remaining,
     })
 }
 
