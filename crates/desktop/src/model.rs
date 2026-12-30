@@ -11,6 +11,7 @@ mod find;
 pub(crate) use find::Find;
 pub(crate) mod dialog_search;
 mod draft_versions;
+mod reaction_counts;
 mod retention;
 #[cfg(test)]
 mod scaling;
@@ -77,6 +78,7 @@ pub struct Pending {
 #[derive(Default)]
 pub struct Timeline {
     pub rows: VecDeque<Message>,
+    reactions: HashMap<MessageId, oblique_telegram::ReactionCounts>,
     // Only confirmed history pages advance the cursor. Live edits can arrive first.
     pub before: Option<MessageId>,
     // Sum of retained String capacities, maintained at the row mutation sites.
@@ -191,6 +193,9 @@ impl Timeline {
         self.shared_revision = self.shared_revision.wrapping_add(1);
         match self.rows.binary_search_by_key(&m.id.0, |row| row.id.0) {
             Ok(index) => {
+                // A fresh projection supersedes the whole row. Its optional
+                // aggregates can arrive separately or be omitted altogether.
+                self.reactions.remove(&m.id);
                 self.text_bytes -= self.rows[index].text.capacity();
                 self.rows[index] = m;
             }
@@ -259,6 +264,7 @@ pub struct Model {
     pub shot: Option<crate::chats::shot::Shot>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
+    pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
@@ -304,6 +310,7 @@ impl Model {
             shot: None,
             auth: Auth::Offline,
             qr: None,
+            typing: Default::default(),
             incoming_call: None,
             dialogs: vec![],
             indices: HashMap::new(),
@@ -339,6 +346,21 @@ impl Model {
     pub fn dialog(&self, peer: PeerId) -> Option<&Dialog> {
         self.indices.get(&peer).map(|&i| &self.dialogs[i])
     }
+    /// Only confirmed mute policies get a badge. No category defaults are
+    /// assumed while the adapter has no verified category snapshot.
+    pub(crate) fn dialog_muted_until(&self, peer: PeerId, now: i64) -> Option<i64> {
+        use oblique_telegram::dialog_mute::{MuteState, UnixTime};
+        if self.auth != Auth::Authorized || self.group_unavailable(peer) {
+            return None;
+        }
+        let dialog = self.dialog(peer)?;
+        match dialog.mute.effective(None, UnixTime::new(now).ok()?) {
+            MuteState::MutedForever => Some(i64::MAX),
+            MuteState::MutedUntil(at) => Some(at.seconds()),
+            MuteState::Audible | MuteState::Unknown => None,
+        }
+    }
+
     pub fn group_unavailable(&self, peer: PeerId) -> bool {
         matches!(
             self.dialog(peer).and_then(|d| d.group.as_deref()),
@@ -487,6 +509,13 @@ impl Model {
             // Overlapping pages must not undo a later live pin, move or edit.
             if dialog.archived != archived || self.indices.contains_key(&dialog.peer) {
                 continue;
+            }
+            let mut dialog = dialog;
+            if matches!(
+                dialog.group.as_deref(),
+                Some(oblique_telegram::GroupInfo::Unavailable)
+            ) {
+                dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
             }
             pinned |= dialog.pinned;
             self.indices.insert(dialog.peer, self.dialogs.len());
@@ -888,6 +917,7 @@ impl Model {
                 if auth != Auth::Authorized {
                     crate::chats::forward::cancel(self);
                     self.shot = None;
+                    self.typing.clear();
                     self.incoming_call = None;
                     self.settle_consumed(None);
                     self.suspend_view();
@@ -929,8 +959,23 @@ impl Model {
                 crate::chats::forward::cancel(self);
                 self.shot = None;
                 self.incoming_call = None;
+                self.typing.clear();
                 self.auth = Auth::Qr;
                 self.qr = Some(image);
+            }
+            Event::Typing {
+                peer,
+                active,
+                observed,
+            } => {
+                if self.auth == Auth::Authorized
+                    && (self.primary == Some(peer) || self.secondary == Some(peer))
+                    && self.dialog(peer).is_some_and(|d| d.group.is_none())
+                {
+                    self.typing
+                        .apply(peer, active, observed, std::time::Instant::now());
+                }
+                return;
             }
             Event::IncomingCall(hint) => {
                 if self.auth == Auth::Authorized {
@@ -1033,6 +1078,7 @@ impl Model {
                         refilter = true;
                     }
                     if matches!(*info, oblique_telegram::GroupInfo::Unavailable) {
+                        dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
                         // A forbidden peer revokes the local history and any
                         // attachment selection. Keep the user's own draft.
                         if let Some(timeline) = self.timelines.get_mut(&peer) {
@@ -1081,6 +1127,13 @@ impl Model {
                 request,
                 error,
             } => self.find_failed(peer, request, error),
+            Event::DialogMute { peer, mute } => {
+                if let Some(&i) = self.indices.get(&peer)
+                    && !self.group_unavailable(peer)
+                {
+                    self.dialogs[i].mute = mute;
+                }
+            }
             Event::DialogPinned { peer, pinned } => {
                 if let Some(&i) = self.indices.get(&peer) {
                     self.dialogs[i].pinned = pinned;
@@ -1108,10 +1161,26 @@ impl Model {
                 bytes,
             } => crate::attachment::received(self, document, ticket, bytes),
             Event::Message(m) => {
+                if !m.outgoing && !m.edited {
+                    let now = std::time::Instant::now();
+                    self.typing.apply(m.peer, false, now, now);
+                }
                 self.update_preview(&m);
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
                     t.remove_matches(|r| r.id == m.id);
                     t.live(m);
+                }
+            }
+            Event::ReactionCounts { peer, id, counts } => {
+                if let Some(t) = self.reaction_timeline(peer) {
+                    t.set_reaction_counts(id, counts);
+                }
+            }
+            Event::PageReactionCounts { peer, rows } => {
+                if let Some(t) = self.reaction_timeline(peer) {
+                    for (id, counts) in rows {
+                        t.set_reaction_counts(id, counts);
+                    }
                 }
             }
             Event::Deleted { peer, ids } => self.deleted(peer, ids),
@@ -1220,6 +1289,13 @@ pub mod fixture {
         ];
         let (archive, inbox): (Vec<_>, Vec<_>) = (0..dialogs)
             .map(|i| Dialog {
+                mute: if i == 1 {
+                    oblique_telegram::dialog_mute::DialogMute::Explicit(
+                        oblique_telegram::dialog_mute::MuteSetting::Forever,
+                    )
+                } else {
+                    oblique_telegram::dialog_mute::DialogMute::Unknown
+                },
                 group: None,
                 peer: PeerId(i as i64 + 1),
                 title: if i < names.len() {
@@ -1314,6 +1390,7 @@ mod tests {
             archived,
             dialogs: range
                 .map(|id| Dialog {
+                    mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
                     group: None,
                     peer: PeerId(id),
                     title: format!("Dialog {id}"),
@@ -1327,6 +1404,90 @@ mod tests {
                 .collect(),
             more,
         }
+    }
+
+    #[test]
+    fn restored_group_needs_new_notification_evidence_after_loss_of_access() {
+        use oblique_telegram::{
+            GroupInfo,
+            dialog_mute::{DialogMute, MuteSetting},
+        };
+        let mut m = setup();
+        let peer = PeerId(-8);
+        let mut group = m.dialog(PeerId(1)).unwrap().clone();
+        group.peer = peer;
+        group.group = Some(GroupInfo::Unavailable.into());
+        group.mute = DialogMute::Explicit(MuteSetting::Forever);
+        let update = || Event::DialogMute {
+            peer,
+            mute: DialogMute::Explicit(MuteSetting::Forever),
+        };
+        let available = || Event::Groups(vec![(peer, GroupInfo::Partial.into())]);
+        m.ingest(
+            scope(),
+            Event::Dialogs {
+                archived: false,
+                dialogs: vec![group],
+                more: false,
+            },
+        );
+        m.ingest(scope(), available());
+        assert_eq!(m.dialog_muted_until(peer, 50), None);
+        m.ingest(scope(), update());
+        assert_eq!(m.dialog_muted_until(peer, 50), Some(i64::MAX));
+        m.ingest(
+            scope(),
+            Event::Groups(vec![(peer, GroupInfo::Unavailable.into())]),
+        );
+        m.ingest(scope(), update());
+        m.ingest(scope(), available());
+        assert_eq!(m.dialog_muted_until(peer, 50), None);
+    }
+
+    #[test]
+    fn mute_badge_follows_the_peer_and_deadline_without_affecting_unread_or_sending() {
+        use oblique_telegram::dialog_mute::{DialogMute, MuteSetting};
+        let mut m = setup();
+        let peer = PeerId(3);
+        let unread = m.dialog(peer).unwrap().unread;
+        let update = |mute| Event::DialogMute { peer, mute };
+        let until = DialogMute::Explicit(MuteSetting::from_protocol(1200).unwrap());
+        assert_eq!(m.dialog_muted_until(PeerId(2), 1200), Some(i64::MAX));
+        assert_eq!(m.dialog_muted_until(peer, 1199), None);
+        for stale in [
+            Scope {
+                generation: 7,
+                ..scope()
+            },
+            Scope {
+                account: AccountId(1),
+                ..scope()
+            },
+        ] {
+            m.ingest(stale, update(until));
+            assert_eq!(m.dialog_muted_until(peer, 1199), None);
+        }
+        m.ingest(scope(), update(until));
+        m.ingest(scope(), Event::DialogPinned { peer, pinned: true });
+        m.ingest(scope(), page(false, 1..=4, false));
+        assert_eq!(m.dialog_muted_until(peer, -1), None);
+        assert_eq!(m.dialog_muted_until(peer, 1199), Some(1200));
+        assert_eq!(m.dialog_muted_until(peer, 1200), None);
+        for muted in [
+            DialogMute::Inherit,
+            DialogMute::Unknown,
+            DialogMute::Explicit(MuteSetting::Audible),
+        ] {
+            m.ingest(scope(), update(DialogMute::Explicit(MuteSetting::Forever)));
+            assert_eq!(m.dialog_muted_until(peer, 1201), Some(i64::MAX));
+            m.ingest(scope(), update(muted));
+            assert_eq!(m.dialog_muted_until(peer, 1201), None);
+        }
+        assert_eq!(m.dialog(peer).unwrap().unread, unread);
+        assert!(m.commands.is_empty() && m.send_options.is_empty());
+        m.ingest(scope(), Event::Auth(Auth::Offline));
+        m.ingest(scope(), update(until));
+        assert!(m.dialogs.is_empty());
     }
 
     #[test]

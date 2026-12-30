@@ -13,11 +13,12 @@ const KEEP_ROWS: usize = 50;
 
 impl Timeline {
     fn history_bytes(&self) -> usize {
-        self.rows.capacity() * size_of::<Message>() + self.text_bytes
+        self.rows.capacity() * size_of::<Message>() + self.text_bytes + self.reaction_bytes()
     }
 
     pub(super) fn drain_rows(&mut self, range: Range<usize>) {
         for row in self.rows.drain(range) {
+            self.reactions.remove(&row.id);
             self.text_bytes -= row.text.capacity();
         }
         // A bulk delete can leave an empty multi-megabyte queue. Leave
@@ -25,6 +26,10 @@ impl Timeline {
         let len = self.rows.len();
         if self.rows.capacity() >= 1024 && len <= self.rows.capacity() / 2 {
             self.rows.shrink_to(len + len / 8);
+        }
+        if self.reactions.capacity() >= 256 && self.reactions.len() < self.reactions.capacity() / 4
+        {
+            self.reactions.shrink_to_fit();
         }
         self.restore = true;
     }

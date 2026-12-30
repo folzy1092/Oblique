@@ -101,6 +101,20 @@ fn preset_avatar(ui: &mut egui::Ui, plan: &Plan, p: Palette) {
     ui.weak("При импорте этого файла MawGram 0.7.0 выберет «Солнце».");
 }
 
+fn scheme(night: Option<bool>) -> &'static str {
+    match night {
+        Some(true) => "Тёмная",
+        Some(false) => "Светлая",
+        None => "Система",
+    }
+}
+
+/// Every reviewed difference, including actions that have their own wording.
+fn changes(ui: &mut egui::Ui, active: &Settings, result: &Settings) {
+    compare(ui, active, result);
+    gesture_changes(ui, active.theme, result.theme);
+}
+
 fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
     if !active.appearance_differs(preview) {
         ui.label("Оформление, действия в чате и проверка перед отправкой совпадают.");
@@ -108,11 +122,6 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
     }
     let (a, b) = (active.theme, preview.theme);
     let (wa, wb) = (active.wallpaper, preview.wallpaper);
-    let scheme = |night| match night {
-        Some(true) => "Тёмная",
-        Some(false) => "Светлая",
-        None => "Система",
-    };
     let intensity = |level| match level {
         0 => "выкл.",
         1 => "плавные",
@@ -848,6 +857,17 @@ impl Wizard {
             });
     }
 
+    fn undo_changes(ui: &mut egui::Ui, active: &Settings) {
+        if let Some(night) = active.undo_keeps_night() {
+            ui.label(format!("Выбранная вами тема останется — {}", scheme(night)));
+        }
+        if let Some(result) = active.undo_result() {
+            ui.collapsing("Что изменится после отката", |ui| {
+                changes(ui, active, &result);
+            });
+        }
+    }
+
     fn undo_effects(
         ui: &mut egui::Ui,
         active: &Settings,
@@ -1042,6 +1062,7 @@ impl Wizard {
             if recovering {
                 ui.label("Можно восстановить оформление, действия в чате и проверку перед отправкой по резервной копии в этом профиле.");
                 Self::undo_effects(ui, active, p, active.undo_effects(), active.undo_layout());
+                Self::undo_changes(ui, active);
                 if p.action(ui, "Завершить прерванный откат", true).clicked()
                 {
                     self.status = None;
@@ -1078,6 +1099,14 @@ impl Wizard {
                 p,
                 plan.storage_estimate(),
             );
+            if !plan.invalid_settings().is_empty() {
+                ui.collapsing("Отброшенные параметры", |ui| {
+                    ui.label("В исходном файле у них неверное значение. Останется текущее или стандартное.");
+                    for key in plan.invalid_settings() {
+                        ui.monospace(*key);
+                    }
+                });
+            }
             ui.label("Профиль сохранит проверенные значения. Клиент применит часть настроек оформления, чатов и защиты сообщений.");
             if plan.replaces_from_export() {
                 if plan.profile().display().is_some() {
@@ -1218,7 +1247,7 @@ impl Wizard {
                     ui.label("Вернуть предыдущий набор настроек Oblique? Подключённые сеансы останутся на месте.");
                     if !lab {
                         if unlocked {
-                            ui.label("Обои, тема, быстрые чаты, действия в чате и предупреждения вернутся к сохранённому состоянию.");
+                            ui.label("Обои, оформление, быстрые чаты, действия в чате и предупреждения вернутся к сохранённому состоянию.");
                         }
                         let layout = if unlocked {
                             active.undo_layout()
@@ -1226,13 +1255,8 @@ impl Wizard {
                             Some(review.first_layout)
                         };
                         Self::undo_effects(ui, active, p, effects, layout);
-                        if unlocked && let Some(result) = active.undo_result() {
-                            ui.collapsing(
-                                "Что изменится после отката",
-                                |ui| {
-                                    compare(ui, active, &result);
-                                },
-                            );
+                        if unlocked {
+                            Self::undo_changes(ui, active);
                         }
                     }
                 }

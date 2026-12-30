@@ -474,6 +474,7 @@ fn fixture_report_follows_the_selected_slot_after_switching() {
 }
 
 mod recovery;
+mod undo;
 
 #[test]
 fn preset_polygon_preview_retains_the_exported_shape_and_only_warns_on_explicit_polygons() {

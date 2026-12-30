@@ -285,13 +285,15 @@ fn lock_error(error: TryLockError) -> Error {
 
 /// Files that Finder and Explorer add to any folder a user opens. They hold
 /// view settings only. Ignore a plain file by name, never open or remove it.
+/// The system can also delete one while the folder is being listed.
 pub(crate) fn folder_metadata(dir: &Dir, name: &OsStr) -> bool {
     [".DS_Store", "desktop.ini", "Thumbs.db"]
         .iter()
         .any(|known| name.eq_ignore_ascii_case(known))
-        && dir
-            .symlink_metadata(name)
-            .is_ok_and(|meta| meta.is_file() && !is_link(&meta))
+        && match dir.symlink_metadata(name) {
+            Ok(meta) => meta.is_file() && !is_link(&meta),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
 }
 
 pub(crate) const JOURNAL_LOCK: &str = "oblique-migration-v1.lock";
@@ -372,5 +374,19 @@ mod tests {
         assert_eq!(ensure_space(&dir, 0), Ok(()));
         assert_eq!(ensure_space(&dir, u64::MAX), Err(Error::NoSpace));
         assert!(dir.entries().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn a_view_file_deleted_during_the_scan_is_not_a_conflict() {
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let dir = open_dir(&temp.path().canonicalize().unwrap()).unwrap();
+        #[cfg(not(unix))]
+        let dir = open_dir(temp.path()).unwrap();
+        // The entry was listed, then the system removed it before this check.
+        assert!(folder_metadata(&dir, OsStr::new(".DS_Store")));
+        assert!(!folder_metadata(&dir, OsStr::new("notes.txt")));
+        dir.create_dir("Thumbs.db").unwrap();
+        assert!(!folder_metadata(&dir, OsStr::new("Thumbs.db")));
     }
 }

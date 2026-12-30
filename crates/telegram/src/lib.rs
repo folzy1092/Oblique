@@ -8,15 +8,20 @@ mod actions;
 mod auth;
 mod calls;
 mod chats;
+pub mod dialog_mute;
 mod documents;
 mod forward;
 mod groups;
+mod mute;
 pub use calls::IncomingCall;
 pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 mod outbox;
+mod reaction_counts;
+pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 mod session;
 mod shot;
+mod typing;
 mod vault;
 mod wire;
 
@@ -307,6 +312,11 @@ pub enum Event {
         archived: bool,
         error: Failure,
     },
+    /// Presentation only. Never changes notification delivery or send options.
+    DialogMute {
+        peer: PeerId,
+        mute: dialog_mute::DialogMute,
+    },
     DialogPinned {
         peer: PeerId,
         pinned: bool,
@@ -331,6 +341,26 @@ pub enum Event {
         error: Failure,
     },
     Message(Message),
+    /// Display only, scoped to a previously projected ordinary direct text.
+    /// Empty counts revoke the display. They never authorize a reaction.
+    ReactionCounts {
+        peer: PeerId,
+        id: MessageId,
+        counts: ReactionCounts,
+    },
+    /// Replacements after a history page or a batch, including evictions.
+    PageReactionCounts {
+        peer: PeerId,
+        rows: Vec<(MessageId, ReactionCounts)>,
+    },
+    /// Transient private-chat activity, in queue order. Observed already
+    /// accounts for the outer packet's age. A cancel wins time ties.
+    /// Expire after six seconds from this instant even if Cancel is lost.
+    Typing {
+        peer: PeerId,
+        active: bool,
+        observed: std::time::Instant,
+    },
     Forwarded {
         request: u64,
         result: Result<(), Failure>,
@@ -427,6 +457,7 @@ pub struct Dialog {
     pub read_inbox_max_id: MessageId,
     pub unread: u32,
     pub pinned: bool,
+    pub mute: dialog_mute::DialogMute,
     pub archived: bool,
 }
 

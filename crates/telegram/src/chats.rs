@@ -78,19 +78,57 @@ pub(crate) fn check_update_peers(updates: &[e::Update]) -> Result<(), Failure> {
     Ok(())
 }
 
-pub(crate) fn check_socket_update(update: &UpdatesLike) -> Result<(), Failure> {
-    let updates = match update {
+/// Only keys and sequence numbers, never message bodies. The message box may
+/// hold updates across packets until an earlier missing sequence is restored.
+pub(crate) type PrivateRestrictions = HashMap<(i64, i32), i32>;
+
+pub(crate) fn check_socket_update(
+    update: &UpdatesLike,
+    restrictions: &mut PrivateRestrictions,
+) -> Result<(), Failure> {
+    let packet = match update {
         UpdatesLike::Updates(batch) => batch,
         UpdatesLike::InvitedUsers(batch) => &batch.updates,
         UpdatesLike::ChatInviteJoinResult(batch) => &batch.updates,
         _ => return Ok(()),
     };
-    match updates {
-        e::Updates::UpdateShort(u) => check_update_peers(std::slice::from_ref(&u.update)),
-        e::Updates::Updates(batch) => check_update_peers(&batch.updates),
-        e::Updates::Combined(batch) => check_update_peers(&batch.updates),
-        _ => Ok(()),
+    let updates: &[e::Update] = match packet {
+        e::Updates::UpdateShort(u) => std::slice::from_ref(&u.update),
+        e::Updates::Updates(batch) => &batch.updates,
+        e::Updates::Combined(batch) => &batch.updates,
+        _ => return Ok(()),
+    };
+    check_update_peers(updates)?;
+    // Equal pts can cause one conflicting copy to be dropped by the message
+    // box. Keep a negative policy until the common pts checkpoint catches up.
+    for update in updates {
+        if let Some((peer, m, pts)) = direct_message(update)
+            && restricted(m)
+        {
+            let through = restrictions.entry((peer, m.id)).or_default();
+            *through = (*through).max(pts);
+            if restrictions.len() > 40_000 {
+                // Never evict a pending restriction to accept fresh input.
+                return Err(Failure::Protocol);
+            }
+        }
     }
+    Ok(())
+}
+
+pub(crate) fn direct_message(update: &e::Update) -> Option<(i64, &t::Message, i32)> {
+    let (raw, pts) = match update {
+        e::Update::NewMessage(u) => (&u.message, u.pts),
+        e::Update::EditMessage(u) => (&u.message, u.pts),
+        _ => return None,
+    };
+    let e::Message::Message(m) = raw else {
+        return None;
+    };
+    let e::Peer::User(user) = &m.peer_id else {
+        return None;
+    };
+    Some((user.user_id, m, pts))
 }
 
 pub(crate) async fn resolve(wire: &Wire, peer: PeerId) -> Result<PeerRef, Failure> {
@@ -182,7 +220,7 @@ pub(crate) fn visible(message: &t::Message) -> bool {
     !message.message.is_empty() && message.message.len() <= 64 * 1024 && !restricted(message)
 }
 
-fn restricted(message: &t::Message) -> bool {
+pub(crate) fn restricted(message: &t::Message) -> bool {
     message.noforwards
         || message.ttl_period.is_some()
         || message.restriction_reason.is_some()
@@ -275,7 +313,7 @@ pub(crate) async fn dialogs(
         };
         latest.insert(key, (date, preview));
     }
-    let mut result = Vec::with_capacity(dialogs.len());
+    let mut result: Vec<Dialog> = Vec::with_capacity(dialogs.len());
     let mut anchors = Vec::new();
     for dialog in dialogs {
         let e::Dialog::Dialog(dialog) = dialog else {
@@ -296,7 +334,15 @@ pub(crate) async fn dialogs(
         if !last && !dialog.pinned && dialog.top_message > 0 && date > 0 {
             anchors.push((peer, dialog.top_message, date));
         }
+        let mute = crate::mute::project(&dialog.notify_settings);
         let Some(Identity { title, group }) = titles.remove(&peer) else {
+            // Keep the first row and pagination anchors, but two conflicting
+            // overrides in this folder's page cannot establish a mute hint.
+            if let Some(row) = result.iter_mut().find(|row| row.peer == peer)
+                && row.mute != mute
+            {
+                row.mute = crate::dialog_mute::DialogMute::Unknown;
+            }
             continue;
         };
         if let (e::Peer::Channel(c), Some(pts)) = (&dialog.peer, dialog.pts)
@@ -317,6 +363,7 @@ pub(crate) async fn dialogs(
             read_inbox_max_id: MessageId(dialog.read_inbox_max_id),
             unread: u32::try_from(dialog.unread_count).map_err(|_| Failure::Protocol)?,
             pinned: dialog.pinned,
+            mute,
             archived,
         });
     }
@@ -353,6 +400,7 @@ pub(crate) enum PageRequest {
 pub(crate) struct HistoryPage {
     pub next: Option<MessageId>,
     pub messages: Vec<Message>,
+    pub reactions: Option<crate::reaction_counts::Page>,
     pub revoked: Vec<i32>,
     pub chats: Vec<e::Chat>,
 }
@@ -360,6 +408,7 @@ pub(crate) struct HistoryPage {
 pub(crate) async fn history(
     wire: &Wire,
     targets: &mut Targets,
+    hints: &mut crate::typing::Ingress,
     peer: PeerId,
     page: PageRequest,
 ) -> Result<HistoryPage, Failure> {
@@ -371,6 +420,7 @@ pub(crate) async fn history(
         }
         PageRequest::Around(id) => id.0,
     };
+    let regular = matches!(page, PageRequest::History(_));
     let searching = matches!(page, PageRequest::Matches { .. });
     let window = matches!(page, PageRequest::Around(_));
     let response = if let PageRequest::Matches { query, .. } = page {
@@ -424,7 +474,29 @@ pub(crate) async fn history(
     {
         return Err(Failure::Protocol);
     }
+    // A cached PeerInfo can retain the old hash of a deleted or restricted
+    // user. Inspect the direct participant before this lossy conversion,
+    // including search replies, without granting access from an undated page.
+    if peer.0 > 0 && peer.0 != owner && users.len() <= 10_000 {
+        let mut matching = users.iter().filter(|u| u.id() == peer.0);
+        if let Some(raw) = matching.next() {
+            if matching.next().is_some() {
+                // Inspect the entire ambiguous input to catch conflicting
+                // duplicates and any terminal deletion, in either order.
+                hints.inspect(&users, None);
+            } else {
+                hints.inspect(std::slice::from_ref(raw), None);
+            }
+        }
+    }
     cache(wire, &users, &chats).await?;
+    // Keep only aggregate snapshots until the normal projection, revocation
+    // and deduplication steps determine which rows actually reach the UI.
+    let reactions = if regular && peer.0 > 0 && peer.0 != owner && hints.allows(peer.0) {
+        crate::reaction_counts::Page::collect(&wire.session, peer, &messages, owner).await
+    } else {
+        None
+    };
     // Advance over a full page even if projection omits every result.
     let full = searching && (partial || messages.len() >= PAGE as usize);
     let mut next: Option<MessageId> = None;
@@ -467,6 +539,7 @@ pub(crate) async fn history(
     Ok(HistoryPage {
         next,
         messages: result,
+        reactions,
         revoked,
         chats,
     })

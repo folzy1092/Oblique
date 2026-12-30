@@ -72,10 +72,17 @@ All source paths below are relative to Telegram/SourceFiles in that revision.
   `Preferences::differences` applies MawGram defaults on both sides.
   A known MawGram setting with a value of the wrong type or range is dropped
   on its own and counted, as in `maw_presets_store.cpp::Sanitize`. The other
-  settings stay available and the preview shows the count before confirming.
+  settings stay available. The preview shows the count and the names of the
+  dropped settings before confirming. The journal keeps the count alone.
+  Qt reads `20.0` or `2e1` as 20, so whole numbers are accepted in any JSON
+  spelling, and rail lists in any letter case. Two differences are deliberate.
+  A fraction or an out-of-range number is dropped where Qt would read zero.
+  A wrong type in `extera.json` is dropped and reported, although MawGram
+  itself reads such a value as off or zero without a message.
   An unknown but well-formed side rail ID is skipped the same way as in
-  `maw_side_rail.cpp::ActiveIds` and counts as an adjustment. A file whose
-  known settings are all invalid is refused. A `.obliquepreset` is an exact
+  `maw_side_rail.cpp::ActiveIds` and counts as an adjustment. An input
+  without a single valid known setting is refused. For a directory this
+  includes the saved collection. A `.obliquepreset` is an exact
   checksummed export, so one invalid value still refuses the whole file.
   Unknown and excluded values are left in the source. New reports retain
   counts only, grouped by plugin, connection, local, restricted and other
@@ -181,10 +188,13 @@ indistinguishable from a full v3 selection retains the original full-layout
 undo behavior. Check the preview before confirming. Never edit the journal
 to remove the marker.
 
-An undo restores the checkpoint taken before the import. MawGram presets
-have no light or dark choice, so undoing one keeps the theme selected by
-hand after it. A v3 file does choose the theme and its undo restores it.
-The dialog lists the resulting changes before confirmation.
+An undo restores the checkpoint taken before the import. If that import did
+not change the light or dark choice, a theme selected by hand after it
+stays, and the dialog says so. This always holds for a MawGram preset. A
+directory import and a v3 file can change the theme, and then the undo
+restores it. The dialog lists the resulting changes before confirmation.
+A profile with such a checkpoint stores `keep_night`. Builds without this
+field refuse to open that profile, so do not go back to an older build.
 
 ### Publication and rollback
 
