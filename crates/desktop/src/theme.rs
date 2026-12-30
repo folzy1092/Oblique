@@ -660,6 +660,7 @@ impl Palette {
         v.faint_bg_color = self.panel;
         v.extreme_bg_color = self.high;
         v.hyperlink_color = self.primary;
+        v.error_fg_color = self.danger;
         v.widgets.inactive.bg_fill = self.high;
         v.widgets.inactive.weak_bg_fill = self.high;
         v.widgets.inactive.bg_stroke = Stroke::NONE;
@@ -689,6 +690,43 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_errors_use_the_active_theme_and_remain_legible_on_form_surfaces() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            for mode in Mode::ALL {
+                for dark in [false, true] {
+                    for accent in [
+                        [166, 151, 156],
+                        [0; 3],
+                        [255; 3],
+                        [255, 0, 0],
+                        [0, 255, 0],
+                        [0, 0, 255],
+                        [255, 255, 0],
+                        [255, 0, 255],
+                        [0, 255, 255],
+                    ] {
+                        let palette = Theme {
+                            mode,
+                            accent,
+                            night: Some(dark),
+                            ..Default::default()
+                        }
+                        .palette(!dark);
+                        palette.apply(ui);
+                        let error = ui.visuals().error_fg_color;
+                        assert_eq!(error, palette.danger);
+                        for surface in [palette.surface, palette.low, palette.high] {
+                            assert!(contrast(error, surface) >= 4.5, "{error:?} on {surface:?}");
+                        }
+                    }
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
 
     #[test]
     fn studio_glass_remains_legible_from_black_to_white_without_changing_solid_fills() {
