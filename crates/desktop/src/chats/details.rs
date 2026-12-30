@@ -1,5 +1,6 @@
 //! One read-only details view, docked when space allows and modal in a
-//! narrow window or split chat. It never queues a Telegram command.
+//! narrow window or split chat. Opening never queues a Telegram command;
+//! explicit topic discovery may request a read-only directory.
 mod shared;
 pub(crate) use shared::dismiss as forget_filter;
 
@@ -144,7 +145,9 @@ fn permissions(ui: &mut Ui, p: Palette, info: &GroupDetails) {
 }
 
 fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) -> bool {
-    let Some(d) = m.dialog(peer) else { return true };
+    if m.dialog(peer).is_none() {
+        return true;
+    }
     let close = ui
         .allocate_ui_with_layout(
             vec2(ui.available_width(), 42.),
@@ -152,17 +155,24 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
             |ui| icon(ui, Glyph::Close, "Закрыть сведения", false, p).clicked(),
         )
         .inner;
-    let group = d.group.as_deref();
     let mut jump = None;
     ScrollArea::vertical()
         .id_salt(("details", m.scope, peer))
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            let Some(d) = m.dialog(peer) else { return };
+            let group = d.group.as_deref();
+            let hide = p.streamer.elsewhere(peer, group);
             ui.vertical_centered(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(98.), Sense::hover());
-                avatar(ui, r.center(), 46., d.peer, &d.title, p);
+                if hide.avatar {
+                    crate::streamer::avatar(ui, r.center(), 46., p);
+                } else {
+                    let title = if hide.name { "" } else { &d.title };
+                    avatar(ui, r.center(), 46., d.peer, title, p);
+                }
                 ui.add_space(8.);
-                ui.label(RichText::new(&d.title).size(18.).strong());
+                ui.label(RichText::new(hide.name(&d.title)).size(18.).strong());
                 if let Some(group) = group {
                     match group {
                         GroupInfo::Active(info) => {
@@ -209,7 +219,12 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 }
             });
             ui.add_space(16.);
-            jump = shared::show(ui, m, p, peer);
+            // File names and links come from the hidden messages.
+            if hide.text {
+                shared::dismiss(ui.ctx());
+            } else {
+                jump = shared::show(ui, m, p, peer);
+            }
             if let Some(GroupInfo::Active(info)) = group {
                 permissions(ui, p, info);
             }
@@ -226,6 +241,13 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                             .to_string(),
                     );
                 });
+            }
+            // Topic discovery remains explicit; the ordinary details panel
+            // never fetches on open or substitutes peer history for a topic.
+            if close || jump.is_some() {
+                super::forum_topics::close(m);
+            } else {
+                super::forum_topics::present(ui, m, peer, modal, !hide.name && !hide.text);
             }
         });
     if let Some(id) = jump {

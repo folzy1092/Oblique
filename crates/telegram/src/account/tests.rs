@@ -1009,6 +1009,8 @@ mod contacts;
 mod documents;
 mod empty_channel;
 mod encrypted;
+mod forum_history;
+mod forum_topics;
 mod forward;
 mod history_cursor;
 mod mutations;

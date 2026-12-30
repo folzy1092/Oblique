@@ -230,6 +230,7 @@ impl App {
             self.model.qr = None;
         }
         if page != Page::Chats {
+            chats::forum_topics::close(&mut self.model);
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
@@ -385,6 +386,7 @@ impl App {
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
             self.model.change = None;
+            chats::forum_topics::close(&mut self.model);
             self.model.save_document = None;
             self.model.typing.clear();
             self.model.shot = None;
@@ -572,6 +574,7 @@ impl App {
         self.model.qr = None;
         self.model.change = None;
         self.model.save_document = None;
+        chats::forum_topics::close(&mut self.model);
         self.model.typing.clear();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
@@ -885,6 +888,16 @@ impl App {
                     ref query,
                     before,
                 } => self.model.fixture_find(peer, request, Some(query), before),
+                Command::ForumTopics { key, ref ticket } => {
+                    let result = chats::forum_topics::lab::reply(&self.model, key, ticket);
+                    self.model
+                        .ingest(scope, tg::Event::ForumTopics { key, result });
+                }
+                Command::ForumHistory { key, ref ticket } => {
+                    let result = chats::forum_topics::lab::reply_history(&self.model, key, ticket);
+                    self.model
+                        .ingest(scope, tg::Event::ForumHistory { key, result });
+                }
                 Command::SearchContext {
                     peer,
                     request,
@@ -921,6 +934,25 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
+        // Raw Escape/focus/close revokes history before worker ingress, even
+        // if another widget consumes Escape later this frame.
+        if !ctx.input(chats::forum_history::active_frame) {
+            self.model.forum_history.close();
+        }
+        // Never publish late topic labels while the protected UI is covered,
+        // unfocused, or not showing this feature.
+        if self.page != Page::Chats
+            || self.pending.is_some()
+            || self.protection.is_some()
+            || self.shield.is_some()
+            || self.joining
+            || !ctx.input(chats::forum_topics::active_frame)
+        {
+            chats::forum_topics::close(&mut self.model);
+        } else {
+            chats::forum_topics::check_surface(&mut self.model, self.settings.profile, false);
+        }
         if let Some(rx) = &self.job {
             let res = match rx.try_recv() {
                 Ok(res) => Some(res),
@@ -1035,6 +1067,9 @@ impl App {
         if self.pending.is_some() {
             return;
         }
+        // Unlock/switch completion may have replaced settings since the initial
+        // check. Revalidate the actual policy at the worker ingress boundary.
+        chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         if let Some(client) = &mut self.client {
             if self.model.auth == Auth::Qr {
                 ctx.request_repaint_after(Duration::from_secs(1));
@@ -1382,6 +1417,7 @@ impl App {
             dirty |= self.settings.theme.motion_controls(ui);
         });
         ui.strong("Безопасность сообщений");
+        dirty |= self.settings.theme.streamer.controls(ui);
         dirty |= ui
             .checkbox(
                 &mut self.settings.paste_guard,
@@ -1871,6 +1907,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.diagnostics.begin_frame();
+        self.settings.theme.streamer.protect(ctx);
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
         if ctx.input(|i| i.viewport().close_requested())
@@ -1895,8 +1932,10 @@ impl eframe::App for App {
         }
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.model.forum_topics.begin_frame();
         let ctx = ui.ctx().clone();
         if self.pending.is_some() || self.protection.is_some() || self.joining {
+            chats::forum_topics::close(&mut self.model);
             // A panicking worker may not get to issue a repaint.
             ctx.request_repaint_after(Duration::from_millis(150));
             egui::CentralPanel::default().show(ui, |ui| {
@@ -1905,6 +1944,7 @@ impl eframe::App for App {
             return;
         }
         if let Some(action) = self.shield {
+            chats::forum_topics::close(&mut self.model);
             self.shield_ui(ui, action);
             return;
         }
@@ -2017,6 +2057,16 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Синтетический стенд   •   сеть отключена");
+                        #[cfg(feature = "lab")]
+                        if self.page == Page::Chats
+                            && self.model.offline_fixture
+                            && self.model.auth == Auth::Authorized
+                        {
+                            let button = ui.small_button("Тестовый форум");
+                            if button.clicked() && ui.input(chats::forum_topics::active_frame) {
+                                chats::forum_topics::lab::open(&mut self.model, button.id);
+                            }
+                        }
                     });
                 });
         }
@@ -2065,6 +2115,7 @@ impl eframe::App for App {
         }
         // A retry in the banner can start a barrier during this frame.
         if self.pending == Some(AfterSave::ConfirmProfile) {
+            chats::forum_topics::close(&mut self.model);
             ui.label("Сохранение…");
             ctx.request_repaint();
             return;
@@ -2149,6 +2200,14 @@ impl eframe::App for App {
         }
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
+        chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
+        chats::forum_topics::check_surface(&mut self.model, self.settings.profile, true);
+        self.model.commands.retain(|cmd| match cmd {
+            Command::ForumTopics { ticket, .. } | Command::ForumHistory { ticket, .. } => {
+                ticket.strong_count() > 0
+            }
+            _ => true,
+        });
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);
@@ -2190,6 +2249,7 @@ mod tests {
     mod login;
     mod migration_layout;
     mod network;
+    mod streamer;
 
     struct Lab {
         ctx: egui::Context,
@@ -2306,6 +2366,243 @@ mod tests {
             self.draw(vec![]);
         }
     }
+    #[test]
+    fn deferred_account_change_revokes_topic_lease_before_the_save_barrier() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&temp).unwrap().join("forum-defer"), false);
+        for action in [AfterSave::Switch(2), AfterSave::Add(3)] {
+            let lease = chats::forum_topics::lab::pending_for_test(&mut lab.app.model);
+            lab.app.save_error = true; // Leave the old model in place to observe revocation.
+            lab.app.defer(action);
+            assert!(lease.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn forum_lab_runs_through_the_real_details_modal_without_a_connection() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&temp).unwrap().join("forum-ui"), false);
+        lab.app.model.offline_fixture = true;
+        lab.app.model.auth = Auth::Authorized;
+        lab.app.page = Page::Chats;
+        lab.viewport = vec2(540., 800.);
+        lab.click("Тестовый форум");
+        lab.click("Показать темы форума");
+        lab.click("Следующая страница");
+        lab.click("Архив тем · Закрыта");
+        let out = lab.draw(vec![]);
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()=="Выбранная тема"))
+        );
+        assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
+    }
+
+    #[test]
+    fn forum_history_lab_opens_only_the_selected_topic_in_native_modal() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(
+            crate::lab_dir(&temp).unwrap().join("forum-history-ui"),
+            false,
+        );
+        lab.app.model.offline_fixture = true;
+        lab.app.model.auth = Auth::Authorized;
+        lab.app.page = Page::Chats;
+        lab.viewport = vec2(740., 800.);
+        lab.click("Тестовый форум");
+        let text = "Синтетическое сообщение выбранной темы";
+        let archived = "Синтетическое сообщение архивной темы";
+        let visible = |out: &egui::FullOutput, label: &str| {
+            out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.text() == label && s.clip_rect.contains(crate::text_layout_bounds(t).center())))
+        };
+        // Unlike the generic fixture helper, a modal control may have a
+        // galley outside its actual clip rectangle. Scroll before clicking it.
+        let reveal = |lab: &mut Lab, label: &str, down: bool| {
+            for _ in 0..12 {
+                let out = lab.draw(vec![]);
+                if visible(&out, label) {
+                    return;
+                }
+                lab.draw(vec![
+                    Event::PointerMoved(Pos2::new(lab.viewport.x / 2., lab.viewport.y / 2.)),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0., if down { -200. } else { 200. }),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+            panic!("clipped or absent modal label: {label}");
+        };
+        let click_visible = |lab: &mut Lab, label: &str, down: bool| {
+            reveal(lab, label, down);
+            let out = lab.draw(vec![]);
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| {
+                    let Shape::Text(t) = &s.shape else {
+                        return None;
+                    };
+                    let pos = crate::text_layout_bounds(t).center();
+                    (t.galley.text() == label && s.clip_rect.contains(pos)).then_some(pos)
+                })
+                .expect("visible modal control");
+            let button = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            lab.draw(vec![Event::PointerMoved(pos), button(true)]);
+            lab.draw(vec![button(false)]);
+            lab.draw(vec![]);
+        };
+        let expect_revealed = |lab: &mut Lab, label: &str| {
+            for _ in 0..8 {
+                if visible(&lab.draw(vec![]), label) {
+                    return;
+                }
+            }
+            panic!("initial accepted history page was not automatically revealed: {label}");
+        };
+        click_visible(&mut lab, "Показать темы форума", true);
+        click_visible(&mut lab, "Вопросы", true);
+        let before = lab.draw(vec![]);
+        assert!(!visible(&before, text));
+        assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+        click_visible(&mut lab, "Открыть историю темы", true);
+        assert_eq!(lab.app.model.forum_history.fixture_rows().len(), 1);
+        assert_eq!(lab.app.model.forum_history.fixture_rows()[0].text, text);
+        // Verify actual paint within the scroll viewport, not just row state.
+        expect_revealed(&mut lab, text);
+        let after = lab.draw(vec![]);
+        assert!(visible(&after, text));
+        assert!(!visible(&after, archived));
+        // A later manual upward scroll must not snap back to the accepted history.
+        reveal(&mut lab, "По последним данным Telegram", false);
+        for _ in 0..4 {
+            let top = lab.draw(vec![]);
+            assert!(visible(&top, "По последним данным Telegram"));
+            assert!(!visible(&top, text));
+        }
+        click_visible(&mut lab, "Закрыть историю", true);
+        assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+        assert!(!visible(&lab.draw(vec![]), text));
+        click_visible(&mut lab, "Следующая страница", false);
+        click_visible(&mut lab, "Архив тем · Закрыта", true);
+        assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+        click_visible(&mut lab, "Открыть историю темы", true);
+        assert_eq!(lab.app.model.forum_history.fixture_rows().len(), 1);
+        assert_eq!(lab.app.model.forum_history.fixture_rows()[0].text, archived);
+        expect_revealed(&mut lab, archived);
+        let reopened = lab.draw(vec![]);
+        assert!(visible(&reopened, archived));
+        assert!(!visible(&reopened, text));
+        click_visible(&mut lab, "Закрыть историю", false);
+        assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+        assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
+    }
+
+    #[test]
+    fn actual_streamer_policy_revokes_forum_history_before_ingress_and_paint() {
+        use crate::streamer::{SWITCHES, Streamer};
+        let temp = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&temp).unwrap().join("forum-streamer"), false);
+        lab.ctx.enable_accesskit();
+        lab.app.page = Page::Chats;
+        lab.viewport = vec2(740., 800.);
+        let bit = |key| SWITCHES.iter().find(|(k, _, _)| *k == key).unwrap().1;
+        let mode = bit("streamer_mode");
+        let everywhere = bit("streamer_everywhere");
+        let name = bit("streamer_groups_name");
+        let text = bit("streamer_groups_text");
+        let avatar = bit("streamer_groups_avatar");
+        let secrets = ["Вопросы", "Синтетическое сообщение выбранной темы"];
+        for (bits, hidden) in [
+            (0, false),
+            (mode | name | text, false),
+            (mode | everywhere | avatar, false),
+            (mode | everywhere | name, true),
+            (mode | everywhere | text, true),
+            (mode | bit("streamer_full"), true),
+        ] {
+            lab.app.settings.theme.streamer = Streamer::from(0);
+            let pending = chats::forum_topics::lab::history_for_test(&mut lab.app.model);
+            let key = pending.key;
+            let page =
+                chats::forum_topics::lab::reply_history(&lab.app.model, key, &pending.ticket)
+                    .unwrap();
+            let result =
+                chats::forum_topics::lab::reply_history(&lab.app.model, key, &pending.ticket)
+                    .unwrap();
+            let scope = lab.app.model.scope;
+            lab.app.settings.theme.streamer = Streamer::from(bits);
+            // Apply the actual production pre-ingress gate with normal focused input.
+            let _ = lab.ctx.run_ui(
+                RawInput {
+                    focused: true,
+                    ..Default::default()
+                },
+                |_| lab.app.poll(&lab.ctx),
+            );
+            assert_eq!(pending.ticket.upgrade().is_none(), hidden);
+            lab.app.model.ingest(
+                scope,
+                tg::Event::ForumHistory {
+                    key,
+                    result: Ok(page),
+                },
+            );
+            assert_eq!(
+                lab.app.model.forum_history.fixture_rows().is_empty(),
+                hidden
+            );
+            let mut out = lab.draw(vec![]);
+            if !hidden {
+                // A page already loaded while allowed must disappear upon a
+                // subsequent effective hide as well, not merely pending RPCs.
+                assert_eq!(lab.app.model.forum_history.fixture_rows().len(), 1);
+                lab.app.settings.theme.streamer = Streamer::from(mode | everywhere | text);
+                out = lab.draw(vec![]);
+                assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+            }
+            for secret in secrets {
+                assert!(!out.shapes.iter().any(
+                    |s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(secret))
+                ));
+                let tree = out
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .expect("accessibility tree");
+                assert!(
+                    !tree
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.label().is_some_and(|s| s.contains(secret)))
+                );
+            }
+            lab.app.settings.theme.streamer = Streamer::from(0);
+            lab.app.model.ingest(
+                scope,
+                tg::Event::ForumHistory {
+                    key,
+                    result: Ok(result),
+                },
+            );
+            assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+            lab.draw(vec![]);
+            assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+            assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
+            chats::forum_topics::close(&mut lab.app.model);
+        }
+    }
+
     #[test]
     fn saved_preset_preview_cancel_explicit_load_and_undo_restore_native_choices() {
         use oblique_migration::{MawGramVersion, preview_mawgram, reopen};

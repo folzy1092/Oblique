@@ -230,10 +230,22 @@ impl Model {
 pub fn warning(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
     if let Some((first, second)) = m.draft_pair(peer) {
         let mut keep = None;
+        let group = m.dialog(peer).and_then(|d| d.group.as_deref());
+        let hide = p.streamer.elsewhere(peer, group).text;
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(p.danger, "Два черновика");
             ui.menu_button("Выбрать черновик", |ui| {
                 ui.set_width(268.);
+                if hide {
+                    // Nobody should delete a text without seeing it.
+                    ui.label(
+                        "Тексты скрыты режимом стримера. Выключите его, чтобы выбрать черновик.",
+                    );
+                    if ui.button("Закрыть").clicked() {
+                        ui.close();
+                    }
+                    return;
+                }
                 for (title, text) in [("Первый", first), ("Второй · в поле", second)]
                 {
                     ui.strong(title);
@@ -325,10 +337,11 @@ pub fn confirm(ctx: &Context, m: &mut Model, split: bool, p: Palette) {
         ui.set_width((ctx.content_rect().width() - 64.).clamp(210., 396.));
         ui.heading("Отправить секрет?");
         if let Some(chat) = m.dialog(peer) {
+            let hide = p.streamer.elsewhere(peer, chat.group.as_deref());
             ui.strong(format!(
                 "Аккаунт №{} · {}",
                 m.scope.account.0,
-                crate::model::short_line(&chat.title, 60)
+                crate::model::short_line(hide.name(&chat.title), 60)
             ));
         }
         if let Some(date) = prompt.selected.schedule_date {

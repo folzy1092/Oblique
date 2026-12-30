@@ -156,8 +156,20 @@ pub fn revoke_if_stale(m: &mut Model) {
 
 /// Run after split geometry has settled. A hidden secondary pane must
 /// not keep a preview alive or dispatch a new request.
-pub fn show_preview(ctx: &egui::Context, m: &mut Model, split: bool) {
+pub fn show_preview(
+    ctx: &egui::Context,
+    m: &mut Model,
+    split: bool,
+    streamer: crate::streamer::Streamer,
+) {
     revoke_if_stale(m);
+    let Some(save) = &m.save_document else {
+        return;
+    };
+    // The mode may have been turned on while the picture was loading.
+    let peer = save.document.message().0;
+    let group = m.dialog(peer).and_then(|d| d.group.as_deref());
+    let veiled = streamer.elsewhere(peer, group).text;
     let Some(save) = &mut m.save_document else {
         return;
     };
@@ -169,6 +181,7 @@ pub fn show_preview(ctx: &egui::Context, m: &mut Model, split: bool) {
         || m.change.is_some()
         || m.details.is_some()
         || m.guard.pending.is_some()
+        || veiled
         || !ctx.input(crate::chats::active_window)
         || image.show(
             ctx,
