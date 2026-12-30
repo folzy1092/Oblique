@@ -2904,6 +2904,16 @@ mod tests {
         second.click("Завершить прерванный откат");
         assert!(!second.app.settings.paste_guard);
         assert_eq!(second.app.settings.import_undo.len(), 1);
+        // Rejecting a stale restoration must not re-enable imports or exports.
+        second.wait_for_labels(
+            "Назад",
+            &[
+                ("Завершить прерванный откат", 1),
+                ("Открыть файл пресета", 0),
+                ("Выбрать папку tdata", 0),
+                ("Экспортировать текущее оформление", 0),
+            ],
+        );
         let local = second.app.local.take().unwrap();
         let mut different = prefs.clone();
         different.paste_guard = true;
@@ -2918,6 +2928,135 @@ mod tests {
             .unwrap();
         assert_eq!(stored.as_slice(), serde_json::to_vec(&prefs).unwrap());
         local.finish();
+    }
+
+    #[test]
+    fn interrupted_undo_to_a_saved_report_blocks_other_actions_until_recovered() {
+        use oblique_migration::{MawGramVersion, preview_mawgram, reopen, rollback_if};
+        use std::{fs, sync::atomic::AtomicBool};
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::lab_dir(&temp).unwrap();
+        let root = base.join("profile");
+        oblique_store::private_directory(&root).unwrap();
+        let dest = root.join("import");
+        let source = base.join("tdata");
+        fs::create_dir(&source).unwrap();
+        let main = br##"{"maw_accent_color":"#113355","exd_paste_guard":true}"##;
+        let preset = br##"{"one":{"maw_accent_color":"#2468AC","exd_paste_guard":false}}"##;
+        fs::write(source.join("extera.json"), main).unwrap();
+        fs::write(source.join("exd_presets.json"), preset).unwrap();
+        let cancel = AtomicBool::new(false);
+        let first = preview_mawgram(&source, MawGramVersion::V0_7_0)
+            .unwrap()
+            .review_against(None)
+            .unwrap()
+            .commit(&dest, &cancel)
+            .unwrap();
+        let mut prefs: Settings =
+            serde_json::from_slice(include_bytes!("../../../qa/seven-oblique.json")).unwrap();
+        let original = serde_json::to_vec(&prefs).unwrap();
+        assert!(prefs.apply_change(None, Some(&first), false, None, true));
+        assert!(prefs.paste_guard);
+        let prior = serde_json::to_vec(&prefs).unwrap();
+        let plan = first.preview_saved_preset(0, false).unwrap();
+        let second = plan.commit(&dest, &cancel).unwrap();
+        assert!(prefs.apply_change(
+            Some(&first),
+            Some(&second),
+            false,
+            plan.sparse_overrides(),
+            true
+        ));
+        assert!(!prefs.paste_guard);
+        assert_eq!(prefs.import_undo.len(), 2);
+        let applied = serde_json::to_vec(&prefs).unwrap();
+        let pass = "disposable test material";
+        let (local, _) = Local::unlock(
+            &root,
+            Zeroizing::new(pass.into()),
+            true,
+            prefs,
+            Default::default(),
+        )
+        .unwrap();
+        local.finish();
+
+        // Interrupt B → A after publishing the journal but before saving the vault.
+        assert_eq!(
+            rollback_if(&dest, &second, &cancel).unwrap().as_ref(),
+            Some(&first)
+        );
+        let unlock = || {
+            let mut lab = Lab::new(root.clone(), false);
+            lab.app.startup.lab = false;
+            lab.viewport.y = 2600.;
+            lab.app.entry.push_str(pass);
+            lab.click("Разблокировать");
+            wait_for_slot(&mut lab);
+            assert_eq!(lab.app.page, Page::Login);
+            assert_eq!(lab.app.settings.slots, [1, 4, 2, 7, 6, 5, 3]);
+            assert_eq!(lab.app.settings.active, 7);
+            let store = &lab.app.local.as_ref().unwrap().store;
+            assert!((1..=7).all(|n| store.vacant(n).unwrap()));
+            assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
+            lab
+        };
+        let check_actions = |lab: &mut Lab, recovering: bool| {
+            assert_eq!(lab.app.page, Page::Wizard);
+            let available = usize::from(!recovering);
+            lab.wait_for_labels(
+                "Назад",
+                &[
+                    ("Завершить прерванный откат", usize::from(recovering)),
+                    ("Откатить перенос", available),
+                    ("Посмотреть набор №1", available),
+                    ("Продолжить", available),
+                    ("Экспортировать текущее оформление", available),
+                    ("Экспортировать набор из журнала", available),
+                    ("Выбрать папку tdata", available),
+                    ("Открыть файл пресета", available),
+                    ("Подтвердить откат", 0),
+                    ("Перенести настройки", 0),
+                    ("Применить набор", 0),
+                ],
+            );
+        };
+        let mut resumed = unlock();
+        assert_eq!(resumed.app.wizard.current.as_ref(), Some(&first));
+        assert_eq!(serde_json::to_vec(&resumed.app.settings).unwrap(), applied);
+        resumed.click("Проверить перенос");
+        check_actions(&mut resumed, true);
+        resumed.click("Назад");
+        assert_eq!(resumed.app.page, Page::Login);
+        resumed.click("Настройки");
+        resumed.click("Наборы настроек");
+        check_actions(&mut resumed, true);
+        assert_eq!(reopen(&dest).unwrap().as_ref(), Some(&first));
+        assert_eq!(serde_json::to_vec(&saved_slot(&resumed)).unwrap(), applied);
+        resumed.click("Завершить прерванный откат");
+        check_actions(&mut resumed, false);
+        assert_eq!(serde_json::to_vec(&resumed.app.settings).unwrap(), prior);
+        assert_eq!(serde_json::to_vec(&saved_slot(&resumed)).unwrap(), prior);
+        resumed.app.local.take().unwrap().finish();
+        drop(resumed);
+
+        // Only the original A → empty undo should remain after another restart.
+        let mut cold = unlock();
+        assert_eq!(cold.app.wizard.current.as_ref(), Some(&first));
+        assert!(!cold.app.wizard.mismatch(&cold.app.settings));
+        assert_eq!(serde_json::to_vec(&cold.app.settings).unwrap(), prior);
+        cold.click("Настройки");
+        cold.click("Наборы настроек");
+        check_actions(&mut cold, false);
+        cold.click("Откатить перенос");
+        cold.click("Подтвердить откат");
+        assert!(reopen(&dest).unwrap().is_none());
+        assert_eq!(serde_json::to_vec(&saved_slot(&cold)).unwrap(), original);
+        assert!(cold.app.client.is_none() && cold.app.model.commands.is_empty());
+        cold.app.local.take().unwrap().finish();
+        assert_eq!(fs::read(source.join("extera.json")).unwrap(), main);
+        assert_eq!(fs::read(source.join("exd_presets.json")).unwrap(), preset);
     }
 
     #[test]

@@ -621,7 +621,9 @@ impl Wizard {
             Ok(Step::Saved(notice)) => self.status = Some(notice.into()),
             Ok(_) => (),
             Err(mig::Error::ProfileConflict) => {
-                self.recovery = None;
+                // Only a confirmed restoration, a fresh unlock or a new
+                // selection can clear proof of a pending interrupted undo.
+                // A refused or stale write must not unlock journal edits.
                 self.undo = None;
                 self.status = Some("Профиль изменился или несовместим. Перезапустите Oblique и проверьте набор перед повторной попыткой.".into());
             }
@@ -789,6 +791,21 @@ impl Wizard {
         first: bool,
     ) -> Option<Action> {
         let ctx = ui.ctx().clone();
+        let unlocked = !lab && !first;
+        let recovering = unlocked
+            && self.valid_selection
+            && self.recovery.is_some()
+            && active.can_finish_undo(self.selected);
+        if recovering {
+            // The journal's latest two publications are the proof needed to
+            // restore this vault. A second commit would replace that proof.
+            // Discard any transient selections before a picker can run.
+            self.picker = None;
+            self.export_review = None;
+            self.plan = None;
+            self.undo = None;
+            self.confirmed_closed = false;
+        }
         if let Some(picker) = &mut self.picker {
             ui.heading(if self.export_review.is_some() {
                 "Сохранение настроек"
@@ -814,7 +831,6 @@ impl Wizard {
             }
             return None;
         }
-        let unlocked = !lab && !first;
         if let Some(export) = &self.export_review {
             export.show(ui, active, p);
             if p.action(ui, "Сохранить файл…", true).clicked() {
@@ -903,12 +919,7 @@ impl Wizard {
                 p.danger,
                 "Отчёт о переносе расходится с сохранёнными настройками.",
             );
-            if self.valid_selection
-                && self.recovery.is_some()
-                && active.can_finish_undo(self.selected)
-                && self.plan.is_none()
-                && self.undo.is_none()
-            {
+            if recovering {
                 ui.label("Можно восстановить оформление, действия в чате и проверку перед отправкой по резервной копии в этом профиле.");
                 Self::undo_effects(ui, active, p, active.undo_effects());
                 if p.action(ui, "Завершить прерванный откат", true).clicked()
@@ -916,6 +927,8 @@ impl Wizard {
                     self.status = None;
                     return Some(Action::FinishUndo);
                 }
+                ui.weak("Другие операции станут доступны после восстановления. Можно вернуться назад и завершить откат позже.");
+                return None;
             } else if self.valid_selection {
                 ui.label("Проверьте и повторите импорт, чтобы применить его.");
             } else {
