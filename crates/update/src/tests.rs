@@ -614,6 +614,43 @@ fn an_unreadable_leftover_does_not_block_a_later_release() {
     assert_eq!(fs::read(&path).unwrap(), f.data);
 }
 
+/// Like the payload above, but the creation failed one step earlier.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_empty_receipt_does_not_block_a_later_release() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(Platform::WINDOWS);
+    f.interrupt(state::Step::ReceiptCreated);
+    let path = f.dir.join(TEMP);
+    let kept = f.names();
+    let leave = |bytes: &[u8]| {
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    };
+    // Content under foreign permissions is not a failed creation.
+    leave(b"other");
+    assert_eq!(f.verify().err(), Some(Error::UnsafePath));
+    assert_eq!(fs::read(&path).unwrap(), b"other");
+    // Nor is an empty folder or a link to an empty file.
+    fs::remove_file(&path).unwrap();
+    let other = f.dir.parent().unwrap().join("other");
+    fs::write(&other, b"").unwrap();
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    assert_eq!(f.verify().err(), Some(Error::UnsafePath));
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(f.verify().err(), Some(Error::UnsafePath));
+    fs::remove_dir(&path).unwrap();
+    // It cannot vouch for a payload either.
+    leave(b"");
+    f.write_private(state::PAYLOAD, &f.data);
+    assert_eq!(f.verify().err(), Some(Error::State));
+    fs::remove_file(f.dir.join(state::PAYLOAD)).unwrap();
+    assert_eq!(f.names(), kept);
+    f.verify().unwrap().stage().unwrap();
+    assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+}
+
 #[test]
 fn a_first_copy_signed_by_a_retired_key_does_not_block_updates() {
     let mut f = Fixture::new(Platform::MAC_ARM);
