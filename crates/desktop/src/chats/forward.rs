@@ -142,6 +142,12 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
     let mut f = m.forward.take().unwrap();
     let group = m.dialog(f.source.peer).and_then(|d| d.group.as_deref());
     let source = streamer.elsewhere(f.source.peer, group);
+    // A hidden recipient cannot be checked, so it can be neither picked nor
+    // confirmed. The number of a chat would give it away as well.
+    let hidden = |peer| streamer.elsewhere(peer, None).name;
+    if f.pending.is_none() && f.recipient.as_ref().is_some_and(|r| hidden(r.peer)) {
+        f.recipient = None;
+    }
     let mut close = false;
     let mut confirm = false;
     let dialog = egui::Modal::new(egui::Id::unique((
@@ -161,7 +167,9 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
                     .truncate()
                     .selectable(false),
             );
-            ui.monospace(format!("ID {}", r.peer.0));
+            if !hide.name {
+                ui.monospace(format!("ID {}", r.peer.0));
+            }
             ui.weak("Telegram может показать имя автора и ссылку на его профиль.");
             egui::ScrollArea::vertical()
                 .max_height(height)
@@ -206,6 +214,7 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
                         .iter()
                         .filter(|d| {
                             eligible(d, f.source.peer)
+                                && !hidden(d.peer)
                                 && (query.is_empty() || dialog_search::contains(&d.title, &query))
                         })
                         .take(51)
@@ -216,11 +225,10 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
                             break;
                         }
                         empty = false;
-                        let title = streamer.elsewhere(d.peer, None).name(&d.title);
                         if ui
                             .add_sized(
                                 [ui.available_width(), 30.],
-                                egui::Button::new(format!("{} · {title}", d.peer.0)).truncate(),
+                                egui::Button::new(format!("{} · {}", d.peer.0, d.title)).truncate(),
                             )
                             .clicked()
                         {
@@ -230,7 +238,11 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
                             });
                         }
                     }
-                    if empty {
+                    if m.dialogs.iter().any(|d| eligible(d, f.source.peer) && hidden(d.peer)) {
+                        ui.label(
+                            "Имена скрыты режимом стримера. Выключите его, чтобы выбрать получателя.",
+                        );
+                    } else if empty {
                         ui.weak("Подходящих чатов нет.");
                     }
                 });

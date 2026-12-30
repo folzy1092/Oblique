@@ -341,18 +341,44 @@ fn the_menu_of_a_hidden_message_makes_no_snapshot() {
         let offers = ["Ответить", "Снимок сообщения…"]
             .map(|label| x.spots.iter().any(|(text, _)| text == label));
         assert_eq!(offers, [true, allowed]);
+        if allowed {
+            x.click("Снимок сообщения…");
+            x.settle();
+            assert!(x.m.shot.is_some());
+            x.s.theme.streamer.0 = MODE | FULL;
+            x.settle();
+            assert!(x.m.shot.is_none(), "an open snapshot outlived the mode");
+        }
     }
 }
 
 #[test]
-fn the_forward_confirmation_hides_both_chats() {
+fn nothing_is_forwarded_to_a_chat_whose_name_is_hidden() {
+    let numbered = |x: &Screen| {
+        x.text
+            .iter()
+            .any(|t| t.contains("ID 2") || t.starts_with("2 · "))
+    };
+    let explained = |x: &Screen| x.text.iter().any(|t| t.starts_with("Имена скрыты режимом"));
     let mut x = Screen::new(MODE | FULL);
     chats::forward::begin(&mut x.m, PEER, MessageId(1));
     x.settle();
+    assert!(explained(&x) && !numbered(&x), "{:?}", x.text);
+    assert!(x.secrets().is_empty(), "{:?}", x.secrets());
+
+    x.s.theme.streamer.set(MODE, false);
+    x.settle();
+    assert!(!explained(&x));
     let target = x.spots.iter().find(|(text, _)| text.starts_with("2 · "));
     let target = target.expect("a chat to forward to").0.clone();
     x.click(&target);
-    assert!(x.text.iter().any(|t| t.contains("ID 2")), "{:?}", x.text);
+    assert!(numbered(&x) && x.spots.iter().any(|(text, _)| text == "Переслать"));
+
+    // Turned on over the question, which can no longer be checked.
+    x.s.theme.streamer.set(MODE, true);
+    x.settle();
+    assert!(explained(&x) && !numbered(&x), "{:?}", x.text);
+    assert!(!x.spots.iter().any(|(text, _)| text == "Переслать"));
     assert!(x.secrets().is_empty(), "{:?}", x.secrets());
 }
 
