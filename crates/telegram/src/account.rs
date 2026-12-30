@@ -646,7 +646,8 @@ impl<'a> Connected<'a> {
                 let index = usize::from(archived);
                 let cursor = self.cursors[index];
                 let (mut dialogs, next, folder_metadata) =
-                    chats::dialogs(&self.wire, archived, cursor, &mut self.boxes).await?;
+                    chats::dialogs_with_metadata(&self.wire, archived, cursor, &mut self.boxes)
+                        .await?;
                 let received = SystemTime::now();
                 if cursor != Cursor::End {
                     self.dirty = true;

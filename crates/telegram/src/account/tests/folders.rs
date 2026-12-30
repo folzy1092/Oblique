@@ -124,6 +124,7 @@ async fn offline_and_wrong_account_cannot_fetch_folders() {
     assert!(
         matches!(events.try_recv(), Ok(Event::Folders { ticket, result: Err(Failure::Offline), .. }) if ticket == request)
     );
+    let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut c = authorized_fixture(&a, scripted(vec![])).await;
     assert!(matches!(
         c.command(Command::Folders { ticket: ticket(3) }).await,

@@ -294,7 +294,20 @@ pub(crate) fn project(
     }))
 }
 
+// Existing page-level tests retain the original two-field contract. The
+// production worker consumes the same projection plus folder metadata.
+#[cfg(test)]
 pub(crate) async fn dialogs(
+    wire: &Wire,
+    archived: bool,
+    cursor: Cursor,
+    boxes: &mut MessageBoxes,
+) -> Result<(Vec<Dialog>, Cursor), Failure> {
+    let (rows, next, _) = dialogs_with_metadata(wire, archived, cursor, boxes).await?;
+    Ok((rows, next))
+}
+
+pub(crate) async fn dialogs_with_metadata(
     wire: &Wire,
     archived: bool,
     cursor: Cursor,

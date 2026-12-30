@@ -203,7 +203,7 @@ pub fn loaded_hint(ui: &mut Ui, unknown: usize, more_pages: bool, limited: bool)
 
 /// The ordinary tab keeps the exact historical scroll-ID hash. A custom
 /// folder adds its own ID without changing global/archive scroll restoration.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ScrollSalt {
     pub scope: Scope,
     pub archived: bool,
