@@ -21,6 +21,7 @@ mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 mod session;
 mod shot;
+mod transfer_plan;
 mod typing;
 mod unread_mark;
 mod vault;
