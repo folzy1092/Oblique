@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+use decode::Mp3Analysis;
 use output::Backend;
 use queue::{Id, Queue};
 use tags::Tags;
@@ -96,6 +97,10 @@ struct State {
     position: u64,
     duration: Option<u64>,
     tags: Arc<Tags>,
+    analysis: Option<Mp3Analysis>,
+    // Ownership is the generation that accepted the first PCM. An old
+    // failure may evict only its own entry, never a later accepted one.
+    analysis_owner: u64,
     revision: u64,
     shutdown: bool,
 }
@@ -123,6 +128,13 @@ impl State {
         self.position = 0;
         self.duration = None;
         self.tags = Arc::default();
+        self.analysis = None;
+    }
+
+    fn invalidate_analysis(&mut self, ticket: u64) {
+        if self.analysis_owner == ticket {
+            self.analysis = None;
+        }
     }
 
     /// `true` invalidates any in-flight file open, decoder and render callback.
@@ -139,6 +151,7 @@ impl State {
             Action::Stop if self.status != Status::Ready => {
                 self.status = Status::Ready;
                 self.position = 0;
+                self.analysis = None;
             }
             Action::Play if !self.status.active() && self.queue.current.is_some() => {
                 if matches!(
@@ -250,7 +263,7 @@ impl Control {
 
     fn run(&self, backend: Backend) {
         loop {
-            let (ticket, path, start) = {
+            let (ticket, path, start, previous) = {
                 let mut state = self.lock();
                 while !state.shutdown && state.status != Status::Loading {
                     state = self
@@ -265,13 +278,23 @@ impl Control {
                     state.reset(Status::Ready);
                     continue;
                 };
-                (state.revision, current.path.clone(), state.position)
+                // A superseded or failed open cannot put an analysis back.
+                // Ordinary pause/seek of an already accepted track can use it.
+                (
+                    state.revision,
+                    current.path.clone(),
+                    state.position,
+                    state.analysis.take(),
+                )
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                output::play(self, backend, ticket, &path, start)
+                output::play(self, backend, ticket, &path, start, previous)
             }))
             .unwrap_or(Err(Failure::Format));
             let mut state = self.lock();
+            if result.is_err_and(|e| e != Failure::Cancelled) {
+                state.invalidate_analysis(ticket);
+            }
             if state.revision != ticket {
                 continue;
             }
@@ -284,7 +307,10 @@ impl Control {
                     state.status = Status::Finished;
                     state.duration = Some(state.position);
                 }
-                Err(e) => state.status = Status::Failed(e),
+                Err(e) => {
+                    state.analysis = None;
+                    state.status = Status::Failed(e);
+                }
             }
         }
     }

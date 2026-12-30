@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Non-interactive decorations for the active composer and visible history.
-use crate::theme::Palette;
+use crate::{message_shot, theme::Palette};
 use eframe::egui::{self, Align2, FontId, Galley, Margin, Rect, Stroke, Ui, pos2, vec2};
 use std::sync::Arc;
 
@@ -85,22 +85,14 @@ pub(super) fn paint_stamp(ui: &Ui, bubble: Rect, stamp: Arc<Galley>, p: Palette)
         );
         // A small vector pencil avoids emoji substitution and missing glyphs.
         let center = bounds.left_center() - vec2(8.5, 0.);
-        let point = |x, y| center + vec2(x, y);
+        let point = |[x, y]: [f32; 2]| center + vec2(x, y);
         painter.add(egui::Shape::convex_polygon(
-            vec![
-                point(-5., 5.),
-                point(-4.5, 2.),
-                point(1.5, -4.),
-                point(4., -1.5),
-                point(-2., 4.5),
-            ],
+            message_shot::PENCIL.map(point).to_vec(),
             p.muted,
             Stroke::NONE,
         ));
-        painter.line_segment(
-            [point(3., -4.5), point(4.5, -3.)],
-            Stroke::new(1.6, p.muted),
-        );
+        let (ends, width) = message_shot::ERASER;
+        painter.line_segment(ends.map(point), Stroke::new(width, p.muted));
     } else {
         painter.galley(right - vec2(stamp.size().x, 0.), stamp, p.muted);
     }

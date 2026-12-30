@@ -348,6 +348,7 @@ pub struct Model {
     pub draft_changed: bool,
     pub replies: HashMap<PeerId, MessageId>,
     pub pending: Vec<Pending>,
+    pub sync_delayed: bool,
     pub notice: Option<String>,
     pub error: bool,
     pub pages: [DialogPage; 2],
@@ -401,6 +402,7 @@ impl Model {
             draft_changed: false,
             replies: HashMap::new(),
             pending: vec![],
+            sync_delayed: false,
             notice: None,
             error: false,
             pages: Default::default(),
@@ -1013,6 +1015,7 @@ impl Model {
         match event {
             Event::Auth(auth) => {
                 if auth != Auth::Authorized {
+                    self.sync_delayed = false;
                     crate::chats::forward::cancel(self);
                     self.shot = None;
                     self.typing.clear();
@@ -1085,6 +1088,9 @@ impl Model {
                     self.incoming_call = hint.filter(|h| !h.remaining().is_zero());
                 }
                 return;
+            }
+            Event::SyncDelayed(delayed) => {
+                self.sync_delayed = delayed && self.auth == Auth::Authorized;
             }
             Event::Failed(err) => self.fail_action(crate::errors::network(err)),
             Event::LoginFailed(err) => self.fail_action(format!(
@@ -1643,6 +1649,24 @@ mod tests {
         fixture::load(&mut m, 10, 100);
         m
     }
+    #[test]
+    fn sync_warning_survives_other_notices_but_not_disconnection() {
+        let mut m = setup();
+        m.notice = Some("pending".into());
+        m.ingest(scope(), Event::SyncDelayed(true));
+        assert!(m.sync_delayed);
+        assert_eq!(m.notice.as_deref(), Some("pending"));
+        m.ingest(scope(), Event::SyncDelayed(false));
+        assert!(!m.sync_delayed);
+        assert_eq!(m.notice.as_deref(), Some("pending"));
+        m.ingest(scope(), Event::SyncDelayed(true));
+        m.ingest(scope(), Event::Auth(Auth::Offline));
+        assert!(!m.sync_delayed);
+        m.ingest(scope(), Event::SyncDelayed(true));
+        m.ingest(scope(), Event::Auth(Auth::Authorized));
+        assert!(!m.sync_delayed);
+    }
+
     fn page(archived: bool, range: std::ops::RangeInclusive<i64>, more: bool) -> Event {
         Event::Dialogs {
             archived,

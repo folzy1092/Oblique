@@ -484,7 +484,7 @@ fn reset_drops_only_affected_revision_bound_actions_and_ignores_offline_events()
     for variant in 0..3 {
         let mut m = setup();
         match variant {
-            0 => crate::chats::shot::begin(&mut m, A, MessageId(1), false),
+            0 => crate::chats::shot::begin(&mut m, A, MessageId(1)),
             1 => crate::chats::forward::begin(&mut m, A, MessageId(1)),
             _ => {
                 m.change = crate::actions::Change::new(

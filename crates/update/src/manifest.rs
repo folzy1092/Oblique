@@ -93,9 +93,24 @@ fn lower_hex(text: &str, length: usize) -> bool {
 }
 
 impl Verifier {
+    /// A new release must stay on the installed prerelease track.
+    pub(super) fn authenticate(&self, raw: &[u8], sig: &[u8]) -> Result<Release, Error> {
+        let release = self.authenticate_any_channel(raw, sig)?;
+        if release.channel != self.channel {
+            return Err(Error::Identity);
+        }
+        Ok(release)
+    }
+
     /// Check the signature on the *original bytes* before parsing. There is
     /// no algorithm negotiation, key lookup or path resolution from JSON.
-    pub(super) fn authenticate(&self, raw: &[u8], sig: &[u8]) -> Result<Release, Error> {
+    /// Only our own earlier receipt may name another track. A person can
+    /// install a beta by hand over an alpha and must keep the same floor.
+    pub(super) fn authenticate_any_channel(
+        &self,
+        raw: &[u8],
+        sig: &[u8],
+    ) -> Result<Release, Error> {
         if raw.is_empty() || raw.len() as u64 > MAX_JSON {
             return Err(Error::Metadata);
         }
@@ -119,8 +134,7 @@ impl Verifier {
             || m.platform != self.platform.name
             || m.architecture != self.platform.architecture
             || m.target != self.platform.target
-            || m.channel != self.channel
-            || version(&m.version).map(|(_, channel)| channel) != Some(self.channel)
+            || version(&m.version).map(|(_, channel)| channel) != Some(m.channel.as_str())
         {
             return Err(Error::Identity);
         }

@@ -3,9 +3,11 @@
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod media_file_version;
 mod permissions;
 mod publication;
 mod space;
+pub use media_file_version::{MediaFileRead, MediaFileVersion};
 #[cfg(feature = "lab")]
 pub use permissions::check_private as lab_require_private;
 pub use permissions::{require_local_drive, require_private};
@@ -32,14 +34,67 @@ pub fn set_identity() -> Result<(), i32> {
 /// permission check rejected it. Do not follow or re-resolve its pathname.
 /// The caller opens a fresh file using CREATE_NEW and DELETE access.
 pub fn discard_empty_stage(file: std::fs::File) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-    };
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() != 0 {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
+    discard_handle(file)
+}
+
+/// Identify a private profile stage opened without sharing. Retain the full
+/// file ID (including on ReFS), volume and creation time across restarts.
+pub fn private_stage_id(file: &std::fs::File) -> std::io::Result<[u8; 32]> {
+    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    };
+    require_private(file)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: both calls borrow the live handle and write to the matching
+    // fixed-size output structure. Neither retains a pointer.
+    unsafe {
+        if GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) == 0
+            || GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&raw mut id).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    let created = file.metadata()?.creation_time();
+    if info.nNumberOfLinks != 1
+        || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || id.FileId.Identifier == [0; 16]
+        || created == 0
+    {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut result = [0; 32];
+    result[..8].copy_from_slice(&id.VolumeSerialNumber.to_le_bytes());
+    result[8..24].copy_from_slice(&id.FileId.Identifier);
+    result[24..].copy_from_slice(&created.to_le_bytes());
+    Ok(result)
+}
+
+/// The caller holds the exclusive creation marker and supplies the identity
+/// recorded before the stage received data. Never reopen the checked name.
+pub fn discard_private_stage(file: std::fs::File, expected: [u8; 32]) -> std::io::Result<()> {
+    if private_stage_id(&file)? != expected {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    discard_handle(file)
+}
+
+fn discard_handle(file: std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: the owned file and fixed-layout input remain live for this
     // synchronous call. Disposition affects only the supplied file handle.

@@ -188,7 +188,13 @@ impl Wallpaper {
         {
             return;
         }
-        let Some(size) = size(rect, painter.pixels_per_point(), settings.resolution()) else {
+        let (edge, fps) = settings.limits();
+        let edge = if self.software() {
+            settings.still_edge()
+        } else {
+            edge
+        };
+        let Some(size) = size(rect, painter.pixels_per_point(), edge) else {
             return;
         };
         let scene = Scene {
@@ -203,7 +209,8 @@ impl Wallpaper {
             return;
         }
         let phase = if motion && !settings.still() {
-            let (phase, delay) = self.clock.tick(now, settings.fps(), focused);
+            let running = focused || !settings.pause();
+            let (phase, delay) = self.clock.tick(now, fps, running);
             if let Some(delay) = delay {
                 ctx.request_repaint_after(delay);
             }
