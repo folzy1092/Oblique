@@ -227,6 +227,7 @@ impl App {
             self.model.qr = None;
         }
         if page != Page::Chats {
+            self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
@@ -365,6 +366,7 @@ impl App {
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
             self.model.save_document = None;
+            self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
         }
@@ -548,6 +550,7 @@ impl App {
         self.login_form = Default::default();
         self.model.qr = None;
         self.model.save_document = None;
+        self.model.typing.clear();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
         self.player = Default::default();
@@ -1853,6 +1856,30 @@ impl eframe::App for App {
                     self.model.split_pick = true;
                     self.model.open(tg::PeerId(2));
                 }
+            }
+            if self.model.offline_fixture
+                && let Some(peer) = self.model.primary
+                && ctx.input(|i| {
+                    chats::active_window(i)
+                        && i.events.iter().any(|e| {
+                            matches!(e, egui::Event::Key {
+                        key: Key::F9, pressed:true, repeat:false, modifiers, ..
+                    } if modifiers.is_none())
+                        })
+                })
+                && ctx.memory(|m| m.top_modal_layer().is_none())
+                && !egui::Popup::is_any_open(&ctx)
+            {
+                let observed = Instant::now();
+                let active = self.model.typing.remaining(peer, observed).is_none();
+                self.model.ingest(
+                    self.model.scope,
+                    tg::Event::Typing {
+                        peer,
+                        active,
+                        observed,
+                    },
+                );
             }
         }
         let p = self
@@ -3446,6 +3473,31 @@ mod tests {
             m.commands.as_slice(),
             [Command::Dialogs { archived: false }]
         ));
+    }
+
+    #[test]
+    fn lab_typing_key_ignores_repeats_and_never_queues_a_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("lab"), false);
+        crate::model::fixture::load(&mut lab.app.model, 3, 10);
+        lab.app.go(Page::Chats);
+        let key = |repeat, pressed| Event::Key {
+            key: egui::Key::F9,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers: Default::default(),
+        };
+        let shown = |f: egui::FullOutput| {
+            f.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()=="печатает…"))
+        };
+        assert!(!shown(lab.draw(vec![])));
+        assert!(shown(lab.draw(vec![key(false, true)])));
+        assert!(shown(lab.draw(vec![key(true, true), key(false, false)])));
+        assert!(!shown(lab.draw(vec![key(false, true)])));
+        assert!(lab.app.model.commands.is_empty() && lab.app.client.is_none());
     }
 
     #[test]
