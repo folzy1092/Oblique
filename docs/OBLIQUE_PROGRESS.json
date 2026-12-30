@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
-  "base_sha": "dd0402298a3d60627fe1cd27fd1e6a33ceb8e213",
-  "observed_at": "2026-12-30T21:45:24.685Z",
+  "base_sha": "b6778cd08ebaf1b77949a8253b870d2610f6e5ee",
+  "observed_at": "2026-12-30T21:49:04.283Z",
   "method": "docs/RUST_PORT.md 20-scenario rubric (0–4); owner removed active-auth transfer #12. Equal weights; actual merged main only. This is expert implementation estimate, not lines of Rust or formal acceptance. Core subset 01–10,15,16,18,19. Update only with reviewed evidence for a new main milestone, preserve stable IDs and never infer from PR count.",
   "scenarios": [
     {
       "id": 1,
       "title": "Диалоги, закрепы и архив",
       "score": 2,
-      "evidence": "Список, закрепление и архив работают на стенде; новое сообщение не всегда поднимает строку."
+      "evidence": "Список, закрепление и архив работают на стенде. Добавлены реальные фильтры групп и каналов (#28 b6778cd0, CI 52844281729 зеленый). Новое сообщение не всегда поднимает строку, полный сценарий еще ограничен."
     },
     {
       "id": 2,
