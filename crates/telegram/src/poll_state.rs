@@ -199,7 +199,7 @@ impl VoteIntent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Observed {
     Updated,
-    DesiredObserved,
+    ChoiceMatchesIntent,
     IneligiblePending,
     UnsentInvalidated,
 }
@@ -450,7 +450,7 @@ impl PollState {
         }
         if desired {
             // This is a UI event, NOT terminal acknowledgment.
-            return Ok(Observed::DesiredObserved);
+            return Ok(Observed::ChoiceMatchesIntent);
         }
         Ok(Observed::Updated)
     }
