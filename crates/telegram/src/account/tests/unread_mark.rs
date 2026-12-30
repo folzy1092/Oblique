@@ -166,7 +166,7 @@ async fn scoped_live_marks_removals_replays_and_conflicts_do_not_send_receipts()
     .await
     .unwrap();
     c.process(change(99, true)).await.unwrap();
-    assert!(events.try_recv().is_err());
+    expect(&mut events, PeerId(ID), None);
     c.process(packet(102, vec![valid.clone().into(); 512], vec![]))
         .await
         .unwrap();
@@ -377,4 +377,27 @@ async fn bounded_watches_never_evict_a_visible_mark() {
     assert!(events.try_recv().is_err());
     c.process(change(103, true)).await.unwrap();
     expect(&mut events, PeerId(ID), Some(true));
+}
+
+#[tokio::test]
+async fn fast_snapshot_clock_cannot_keep_a_stale_unread_dot() {
+    let mut page = paging::slice(1..=1);
+    row(&mut page, 0).unread_mark = true;
+    row(&mut page, 0).unread_count = 0;
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![reply(page)])).await;
+    let (mut rows, _) = chats::dialogs(&c.wire, false, Cursor::Start, &mut c.boxes)
+        .await
+        .unwrap();
+    c.unread_marks.watch(&mut rows, stamp(700));
+    c.process(change(99, true)).await.unwrap();
+    assert!(events.try_recv().is_err());
+    c.process(change(100, false)).await.unwrap();
+    expect(&mut events, PeerId(ID), None);
+    c.process(change(101, true)).await.unwrap();
+    assert!(events.try_recv().is_err());
+    c.process(change(701, true)).await.unwrap();
+    expect(&mut events, PeerId(ID), Some(true));
+    c.process(change(699, false)).await.unwrap();
+    assert!(events.try_recv().is_err());
 }

@@ -252,7 +252,6 @@ async fn incomplete_or_ambiguous_raw_users_need_a_fresh_complete_record() {
     let e::User::User(mut partial) = user(6, false) else {
         panic!()
     };
-    partial.min = true;
     partial.access_hash = None;
     for users in [
         vec![partial.into()],
@@ -399,4 +398,136 @@ fn packet_age_reduces_lifetime_and_time_ties_survive_clock_skew() {
         ingress.observed(&combined, now + half, wall + half),
         Some((101, now))
     );
+}
+
+fn partial_user(id: i64) -> t::User {
+    let e::User::User(mut partial) = user(id, false) else {
+        panic!()
+    };
+    partial.min = true;
+    partial.access_hash = None;
+    partial
+}
+
+#[tokio::test]
+async fn incidental_min_must_not_make_a_known_bot_eligible() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let id = 100_001;
+    let mut page = paging::slice(1..=1);
+    let e::User::User(bot) = &mut page.users[0] else {
+        panic!()
+    };
+    bot.bot = true;
+    bot.bot_info_version = Some(1);
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![(
+            f::messages::GetDialogs::CONSTRUCTOR_ID,
+            Ok(e::messages::Dialogs::Slice(page).to_bytes()),
+        )]),
+    )
+    .await;
+    c.command(Command::Dialogs { archived: false })
+        .await
+        .unwrap();
+    assert!(
+        matches!(events.try_recv(),Ok(Event::Dialogs{dialogs,..}) if dialogs[0].peer==PeerId(id))
+    );
+    c.process(incoming(vec![private(id, Typing).into()], vec![]))
+        .await
+        .unwrap();
+    assert!(events.try_recv().is_err());
+    c.process(incoming(
+        vec![private(id, Typing).into()],
+        vec![partial_user(id).into()],
+    ))
+    .await
+    .unwrap();
+    assert!(
+        !matches!(
+            events.try_recv(),
+            Ok(Event::Typing {
+                peer: PeerId(100_001),
+                ..
+            })
+        ),
+        "bot acquired a typing hint after a min user"
+    );
+}
+
+#[tokio::test]
+async fn incidental_min_record_does_not_disable_known_private_hints() {
+    let page = e::messages::Messages::Slice(t::messages::MessagesSlice {
+        inexact: false,
+        count: 1,
+        next_rate: None,
+        offset_id_offset: None,
+        search_flood: None,
+        messages: vec![text(7).into()],
+        topics: vec![],
+        chats: vec![],
+        users: vec![user(6, false)],
+    });
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![(
+            f::messages::GetHistory::CONSTRUCTOR_ID,
+            Ok(page.to_bytes()),
+        )]),
+    )
+    .await;
+    c.process(incoming(
+        vec![
+            t::UpdateUserStatus {
+                user_id: 6,
+                status: e::UserStatus::Empty,
+            }
+            .into(),
+        ],
+        vec![partial_user(6).into()],
+    ))
+    .await
+    .unwrap();
+    c.command(Command::History {
+        peer: PeerId(6),
+        before: None,
+    })
+    .await
+    .unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::History { .. })));
+    c.process(short(Typing)).await.unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::Typing {
+            peer: PeerId(6),
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn a_min_record_neither_grants_access_nor_clears_earlier_restrictions() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let mut other = partial_user(45);
+    other.access_hash = Some(120);
+    let mut blocked = partial_user(6);
+    blocked.restricted = true;
+    blocked.restriction_reason = Some(vec![]);
+    c.process(incoming_at(
+        vec![private(45, Typing).into(), private(6, Typing).into()],
+        vec![other.into(), blocked.into()],
+        epoch_second() - 1,
+    ))
+    .await
+    .unwrap();
+    c.process(incoming(
+        vec![private(6, Typing).into()],
+        vec![partial_user(6).into()],
+    ))
+    .await
+    .unwrap();
+    c.process(short(Typing)).await.unwrap();
+    assert!(events.try_recv().is_err());
 }

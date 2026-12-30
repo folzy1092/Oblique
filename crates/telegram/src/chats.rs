@@ -131,6 +131,21 @@ pub(crate) fn direct_message(update: &e::Update) -> Option<(i64, &t::Message, i3
     Some((user.user_id, m, pts))
 }
 
+// Grammers clears access hashes for min records but exports bot=false as
+// known. Merging that with a cached bot hash could enable private hints.
+// Negative flags on an incomplete participant are not new evidence.
+fn cached_user(raw: &e::User) -> PeerInfo {
+    let mut info = PeerInfo::from(raw);
+    if let e::User::User(user) = raw
+        && user.min
+        && let PeerInfo::User { bot, is_self, .. } = &mut info
+    {
+        *bot = user.bot.then_some(true);
+        *is_self = user.is_self.then_some(true);
+    }
+    info
+}
+
 pub(crate) async fn resolve(wire: &Wire, peer: PeerId) -> Result<PeerRef, Failure> {
     let id = Id::from_bot_api_dialog_id(peer.0).ok_or(Failure::UnknownPeer)?;
     wire.session.peer_ref(id).await?.ok_or(Failure::UnknownPeer)
@@ -146,7 +161,7 @@ pub(crate) async fn cache(
     }
     let peers = users
         .iter()
-        .map(PeerInfo::from)
+        .map(cached_user)
         .chain(chats.iter().map(PeerInfo::from));
     wire.session.cache_peers(peers.collect()).await?;
     Ok(())
