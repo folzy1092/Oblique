@@ -27,8 +27,15 @@ impl Panel {
             && m.auth == Auth::Authorized
             && (m.primary == Some(self.peer) || m.secondary == Some(self.peer))
             && may_copy(m, self.peer)
+            && m.change.is_none()
+            && m.guard.pending.is_none()
+            && m.details.is_none()
+            && m.save_document.is_none()
+            && m.forward.is_none()
+            && m.shot.is_none()
+            && !m.split_pick
             && shot::loaded(m, self.peer, self.id)
-                .is_some_and(|(_, row)| row.text_kind == TextKind::Poll)
+                .is_some_and(|(_, row)| row.peer == self.peer && row.text_kind == TextKind::Poll)
     }
     fn request(&mut self, commands: &mut Vec<Command>, vote: bool) {
         if self.pending.is_some() {
@@ -103,6 +110,20 @@ pub(crate) fn revoke(m: &mut Model) {
         cancel(m);
     }
 }
+/// A reset replaces the authoritative history interval. Drop our weak
+/// capability and only our affected queued commands before requesting history.
+pub(crate) fn history_reset(m: &mut Model, peer: Option<PeerId>) {
+    let affected = |p| peer.is_none_or(|target| target == p);
+    if m.poll.as_ref().is_some_and(|p| affected(p.peer)) {
+        cancel(m);
+    }
+    m.commands.retain(|c| match c {
+        Command::OpenPoll { peer, .. } => !affected(*peer),
+        Command::VotePoll { view, .. } => !affected(view.peer()),
+        _ => true,
+    });
+}
+
 pub(crate) fn changed(m: &mut Model, poll: i64) {
     if let Some(p) = m.poll.as_mut()
         && p.view.as_ref().is_some_and(|v| v.poll_id() == poll)
@@ -349,5 +370,55 @@ mod tests {
                     .all(|c| !matches!(c, Command::VotePoll { .. }))
             );
         }
+    }
+
+    #[test]
+    fn history_reset_drops_affected_modal_and_queued_poll_not_the_other_peer() {
+        let mut m = model();
+        begin(&mut m, PeerId(1), MessageId(6));
+        let Some(Command::OpenPoll {
+            request, ticket, ..
+        }) = m.commands.first()
+        else {
+            panic!("poll open was not queued");
+        };
+        let request = *request;
+        let ticket = ticket.clone();
+        let scope = m.scope;
+        m.ingest(
+            scope,
+            Event::HistoryReset {
+                peer: Some(PeerId(2)),
+            },
+        );
+        assert!(m.poll.is_some());
+        assert_eq!(ticket.strong_count(), 1);
+        assert!(
+            m.commands
+                .iter()
+                .any(|c| matches!(c, Command::OpenPoll { request: r, .. } if *r == request))
+        );
+        m.ingest(
+            scope,
+            Event::HistoryReset {
+                peer: Some(PeerId(1)),
+            },
+        );
+        assert!(m.poll.is_none());
+        assert_eq!(ticket.strong_count(), 0);
+        assert!(
+            !m.commands
+                .iter()
+                .any(|c| matches!(c, Command::OpenPoll { .. } | Command::VotePoll { .. }))
+        );
+        // A late response cannot resurrect the invalidated dialog.
+        m.ingest(
+            scope,
+            Event::PollViewed {
+                request,
+                result: Err(Failure::Stale),
+            },
+        );
+        assert!(m.poll.is_none());
     }
 }
