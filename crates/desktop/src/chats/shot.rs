@@ -24,9 +24,17 @@ pub struct Prefs {
     /// MawGram's list: current, classic, day, tinted, night. Apart from the
     /// current colors the renderer has one light and one dark palette. Keep
     /// the exact number for an export.
+    #[serde(deserialize_with = "known_theme")]
     pub theme: u8,
     pub background: bool,
     pub hide_date: bool,
+}
+
+/// Read a number that no version writes as the default, so that it cannot
+/// block every later export.
+fn known_theme<'de, D: serde::Deserializer<'de>>(from: D) -> Result<u8, D::Error> {
+    let theme = u8::deserialize(from)?;
+    Ok(if theme <= 4 { theme } else { 0 })
 }
 
 impl Default for Prefs {
@@ -53,10 +61,12 @@ impl Prefs {
     }
 
     pub fn theme_label(self) -> &'static str {
-        match self.dark() {
-            None => "как в приложении",
-            Some(false) => "светлая",
-            Some(true) => "тёмная",
+        match self.theme {
+            1 => "светлая (классическая)",
+            2 => "светлая (дневная)",
+            3 => "тёмная (с оттенком)",
+            4 => "тёмная (ночная)",
+            _ => "как в приложении",
         }
     }
 

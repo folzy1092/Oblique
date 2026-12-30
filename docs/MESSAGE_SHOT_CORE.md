@@ -25,8 +25,8 @@ upstream code or assets.
    unless a light or dark palette is chosen. They are fixed when the preview
    opens, so its copy matches. Times follow the chat's seconds and edit mark
    settings. A date separates rows of different days. Background
-   transparency and the visibility of dates and times can be changed. These
-   choices are kept for the next snapshot.
+   transparency and the visibility of dates and times can be changed. As in
+   MawGram, each choice is kept for the next snapshot, even after **Отмена**.
 2. Opening the preview, changing the selection or options, and requesting
    a copy each issue a new `CheckShot`. The [Telegram worker](../crates/telegram/src/shot.rs)
    uses [direct chat checks](../crates/telegram/src/documents.rs) and

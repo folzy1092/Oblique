@@ -250,6 +250,84 @@ mod tests {
     }
 
     #[test]
+    fn undo_returns_snapshot_options_only_if_the_import_changed_them() {
+        use crate::chats::shot::Prefs;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = crate::lab_dir(&tmp).unwrap().join("sparse.mawpreset");
+        let plan = |field: &str| {
+            let text = format!(r#"{{"format":"mawgram-preset-v1","settings":{{{field}}}}}"#);
+            fs::write(&path, text).unwrap();
+            preview_preset(&path).unwrap().review_against(None).unwrap()
+        };
+        let before = Prefs {
+            theme: 1,
+            ..Default::default()
+        };
+        let later = Prefs {
+            theme: 4,
+            background: false,
+            hide_date: true,
+        };
+        let radius = plan(r#""maw_glass_radius":12"#);
+        let theme = plan(r#""exd_shot_theme":3"#);
+        for (plan, old_record, expected) in [
+            (&radius, false, later),
+            (&radius, true, later),
+            (&theme, false, before),
+        ] {
+            let mut active = Settings::default();
+            active.theme.shot = before;
+            let sparse = plan.sparse_overrides();
+            assert!(active.apply_change(None, Some(plan.profile()), false, sparse, true));
+            // The next choice is made in the snapshot window.
+            active.theme.shot = later;
+            let mut stored = serde_json::to_value(&active).unwrap();
+            let step = &mut stored["import_undo"][0];
+            assert_eq!(step.get("restore_shot").is_some(), expected == before);
+            if old_record {
+                step["theme"].as_object_mut().unwrap().remove("shot");
+            }
+            let mut active: Settings = serde_json::from_value(stored).unwrap();
+            let shown = active.undo_result().unwrap().theme.shot;
+            assert!(active.apply_change(Some(plan.profile()), None, true, None, true));
+            assert!(active.theme.shot == expected && shown == expected);
+            assert_eq!(active.theme.radius, Settings::default().theme.radius);
+        }
+    }
+
+    #[test]
+    fn undo_before_the_first_vault_follows_the_journal_for_snapshot_options() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = crate::lab_dir(&tmp).unwrap().join("sparse.mawpreset");
+        let text = r#"{"format":"mawgram-preset-v1","settings":{"exd_shot_theme":3}}"#;
+        fs::write(&path, text).unwrap();
+        let plan = preview_preset(&path).unwrap().review_against(None).unwrap();
+        let profile = plan.profile();
+        for replay in [false, true] {
+            let mut active = Settings::default();
+            if replay {
+                active.restore_import(Some(profile));
+                let mut history = [Ok(profile.clone())].into_iter();
+                active.prepare_first_undo(&mut history).unwrap();
+            } else {
+                let sparse = plan.sparse_overrides();
+                assert!(active.apply_change(None, Some(profile), false, sparse, false));
+            }
+            assert_eq!(active.theme.shot.theme, 3);
+            assert!(active.undo_result().unwrap().theme.shot.is_default());
+            assert!(active.apply_change(Some(profile), None, true, None, false));
+            assert!(active.theme.shot.is_default());
+        }
+        // A cold start knows only the restored selection.
+        let mut active = Settings::default();
+        let other = Settings::default().appearance_profile(None).unwrap();
+        assert!(active.apply_change(Some(&other), Some(profile), true, None, false));
+        assert_eq!(active.theme.shot.theme, 3);
+        assert!(active.apply_change(Some(profile), None, true, None, false));
+        assert!(active.theme.shot.is_default());
+    }
+
+    #[test]
     fn sparse_background_and_motion_choices_change_only_themselves() {
         let tmp = tempfile::tempdir().unwrap();
         let path = crate::lab_dir(&tmp).unwrap().join("sparse.mawpreset");

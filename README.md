@@ -194,12 +194,15 @@ Oblique этот файл не откроют. **Экспортировать н
 Оба варианта показывают состав файла перед сохранением. Файл не зашифрован.
 В него не входят аккаунты, переписка, адрес прокси и сохранённая коллекция.
 
-Для 222 настроек есть правила переноса. С интерфейсом связаны 39 из них, включая
+Для 222 настроек есть правила переноса. С интерфейсом связаны 45 из них, включая
 режим, акцент имени, точный счётчик непрочитанных, форму и скругление аватара,
 некоторые размеры, прозрачность и параметры
 анимированных обоев. В разделе «Ввод и правки» можно убрать уголок сообщения.
-В ранее созданном профиле Oblique проверьте эту опцию вручную. Старые версии
-могли сохранить её в журнале, не применяя к оформлению.
+Тема, фон и время на снимке сообщений выбираются в окне снимка.
+Если вы переносили настройки в более старой версии Oblique, проверьте вручную
+уголок сообщения, параметры снимка, пружинное движение, остановку фона
+в неактивном окне и облегчённый фон. Старая версия могла сохранить их в журнале,
+не применяя к оформлению.
 
 У входящих и исходящих сообщений есть отдельные действия
 по двойному щелчку. На обычном тексте в доступном чате можно открыть ответ,
@@ -376,8 +379,14 @@ set or the current appearance, including manual edits. The new v3 display file
 is unencrypted. It excludes the account roster, network address, local history
 and separate presets. Older builds cannot read v3. Use separate test OS users
 across versions. Older readers may reject an overlay journal from this build.
-39 of the 222 typed preferences have runtime bindings. In an older profile,
-check the message tail setting under **Ввод и правки** manually.
+45 of the 222 typed preferences have runtime bindings. If you imported
+settings with an older build, check these manually. That build may have only
+recorded them:
+
+- the message tail under **Ввод и правки**
+- the theme, background and time options in the snapshot window
+- spring motion, pausing the wallpaper in an inactive window and the light
+  wallpaper mode
 
 **Sign in manually for each new account.** Oblique does not import
 existing authorizations. Account rosters, messages, media

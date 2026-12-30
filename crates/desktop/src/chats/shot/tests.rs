@@ -280,6 +280,18 @@ fn a_saved_choice_changes_the_image_and_a_new_one_requires_another_check() {
 }
 
 #[test]
+fn stored_themes_have_distinct_labels_and_an_unknown_one_becomes_the_default() {
+    let read = |theme: u8| {
+        let text = format!(r#"{{"theme":{theme},"background":false}}"#);
+        serde_json::from_str::<Prefs>(&text).unwrap()
+    };
+    let labels: std::collections::BTreeSet<_> = (0..=4).map(|n| read(n).theme_label()).collect();
+    assert_eq!(labels.len(), 5);
+    assert_eq!([0, 4, 5, 255].map(|n| read(n).theme), [0, 4, 0, 0]);
+    assert!(!read(9).background);
+}
+
+#[test]
 fn the_current_look_reaches_the_image_and_stays_until_the_shot_closes() {
     use crate::theme::{Mode, Theme};
     let ctx = Context::default();

@@ -27,6 +27,10 @@ pub struct Checkpoint {
     // hand after it. Older records omit this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     keep_night: bool,
+    // The import changed the snapshot options. Without this its undo leaves
+    // them alone, also for records older than the options themselves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restore_shot: bool,
 }
 
 impl Settings {
@@ -40,6 +44,7 @@ impl Settings {
             layout: Some([self.compact, self.profile]),
             paste_guard: self.paste_guard,
             keep_night: false,
+            restore_shot: false,
         }
     }
 
@@ -57,18 +62,21 @@ impl Settings {
             let id = profile.selection_digest()?;
             let mut prior = Settings::default();
             prior.restore_import(Some(&profile));
-            let night = prior.theme.night;
-            if let Some((after, display, sparse, selected)) = next {
+            let Theme { night, shot, .. } = prior.theme;
+            if let Some((after, display, sparse, selected, taken)) = next {
                 let mut step = prior.first_checkpoint(Some(id), after, display, sparse);
                 step.keep_night = night == selected;
+                step.restore_shot = shot != taken;
                 undo.push(step);
             }
-            next = Some((id, profile.display(), profile.inherits_display(), night));
+            let sparse = profile.inherits_display();
+            next = Some((id, profile.display(), sparse, night, shot));
         }
-        if let Some((after, display, _, selected)) = next {
+        if let Some((after, display, _, selected, taken)) = next {
             let initial = Settings::default();
             let mut step = initial.first_checkpoint(None, after, display, false);
             step.keep_night = initial.theme.night == selected;
+            step.restore_shot = initial.theme.shot != taken;
             undo.push(step);
         }
         undo.reverse();
@@ -137,10 +145,13 @@ impl Settings {
     }
 
     fn restore_checkpoint(&mut self, step: &Checkpoint) {
-        let night = self.theme.night;
+        let Theme { night, shot, .. } = self.theme;
         self.theme = step.theme;
         if step.keep_night {
             self.theme.night = night;
+        }
+        if !step.restore_shot {
+            self.theme.shot = shot;
         }
         self.wallpaper = step.wallpaper;
         self.quick = step.quick;
@@ -201,8 +212,9 @@ impl Settings {
             if let Some(after) = after {
                 // A cold restart knew only the latest selection. Keep the
                 // restored one paired until the first vault worker replays it.
-                self.import_undo
-                    .push(Settings::default().checkpoint(None, after));
+                let mut step = Settings::default().checkpoint(None, after);
+                step.restore_shot = true;
+                self.import_undo.push(step);
             }
         } else if let Some(after) = after {
             // An unapplied publication can sit between two matching changes.
@@ -221,14 +233,14 @@ impl Settings {
             }
             self.import_undo.push(step);
         }
-        let night = self.theme.night;
+        let Theme { night, shot, .. } = self.theme;
         self.preview_change(current, sparse, unlocked);
-        if unlocked
-            && !undo
+        if !undo
             && after.is_some()
             && let Some(step) = self.import_undo.last_mut()
         {
-            step.keep_night = night == self.theme.night;
+            step.keep_night = unlocked && night == self.theme.night;
+            step.restore_shot = shot != self.theme.shot;
         }
         true
     }
