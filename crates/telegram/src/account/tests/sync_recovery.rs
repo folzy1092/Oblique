@@ -90,6 +90,7 @@ async fn idle_actor_catches_up_after_restore_and_each_gap_notice() {
             if restore {
                 tx.send(Dispatch {
                     observed: 1,
+                    history_seen: 0,
                     command: send(6),
                 })
                 .await

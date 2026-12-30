@@ -12,6 +12,7 @@ pub(crate) use find::Find;
 pub(crate) mod dialog_search;
 mod draft_versions;
 mod history;
+mod history_reset;
 mod reaction_counts;
 mod retention;
 #[cfg(test)]
@@ -93,6 +94,9 @@ pub struct Timeline {
     pub at_bottom: bool,
     pub restore: bool,
     pub loading: bool,
+    // A different scroll area after a gap must not inherit egui's old offset.
+    pub(crate) history_epoch: u64,
+    refreshing_head: bool,
     history_request: u64,
     history_followups: u8,
     pub end: bool,
@@ -317,6 +321,10 @@ pub struct Model {
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
     reads: HashMap<PeerId, Reading>,
     next_history_request: u64,
+    next_history_epoch: u64,
+    // At most one entry per loaded dialog awaiting a first page after a
+    // gap. True if the current top already came from a post-gap live event.
+    live_heads: HashMap<PeerId, bool>,
     next_request: u64,
 }
 
@@ -365,6 +373,8 @@ impl Model {
             draft_versions: HashMap::new(),
             reads: HashMap::new(),
             next_history_request: 0,
+            next_history_epoch: 0,
+            live_heads: HashMap::new(),
             next_request: 0,
         }
     }
@@ -582,12 +592,20 @@ impl Model {
         }
         self.split_pick = false;
         let unavailable = self.group_unavailable(peer);
-        let t = self.timelines.entry(peer).or_insert_with(|| Timeline {
-            restore_cursor: self.resume.view.cursor(peer),
-            ..Default::default()
+        let t = self.timelines.entry(peer).or_insert_with(|| {
+            // After a gap even an evicted pane may have a cached scroll offset.
+            if self.next_history_epoch != 0 {
+                self.next_history_epoch += 1;
+            }
+            Timeline {
+                history_epoch: self.next_history_epoch,
+                refreshing_head: self.live_heads.contains_key(&peer),
+                restore_cursor: self.resume.view.cursor(peer),
+                ..Default::default()
+            }
         });
         t.passive = false;
-        if !unavailable && t.rows.is_empty() {
+        if !unavailable && (t.rows.is_empty() || t.refreshing_head) {
             self.request_history(peer);
         }
         self.timeline_order.retain(|&id| id != peer);
@@ -869,6 +887,9 @@ impl Model {
                 dialog.unread = dialog.unread.saturating_add(1);
             }
             dialog.top_message = m.id;
+            if let Some(live) = self.live_heads.get_mut(&m.peer) {
+                *live = true;
+            }
             if !dialog
                 .group
                 .as_deref()
@@ -980,6 +1001,7 @@ impl Model {
                     self.dialog_anchor = None;
                     self.filtered = Vec::new();
                     self.indices = HashMap::new();
+                    self.live_heads = HashMap::new();
                     self.timelines = HashMap::new();
                     self.timeline_order = VecDeque::new();
                     self.pending = Vec::new();
@@ -1169,15 +1191,17 @@ impl Model {
                     self.refilter();
                 }
             }
+            Event::HistoryReset { peer } => self.reset_history(peer),
             Event::History { peer, .. } | Event::Search { peer, .. }
                 if self.group_unavailable(peer) => {}
             Event::Message(ref message) if self.group_unavailable(message.peer) => (),
             Event::History {
                 peer,
                 request,
+                head,
                 next,
                 messages,
-            } => self.finish_history(peer, request, next, messages),
+            } => self.finish_history(peer, request, head, next, messages),
             Event::HistoryFailed {
                 peer,
                 request,
@@ -1437,6 +1461,7 @@ pub mod fixture {
             Event::History {
                 peer,
                 request,
+                head: None,
                 next,
                 messages,
             },

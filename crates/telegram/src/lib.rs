@@ -357,10 +357,18 @@ pub enum Event {
     History {
         peer: PeerId,
         request: u64,
+        /// Newest raw ID before projecting displayable rows. Zero confirms
+        /// an empty dialog. Older pages and ambiguous responses carry None.
+        head: Option<MessageId>,
         /// Exclusive offset from the raw page. A filtered page can have
         /// no visible messages and still lead to older history.
         next: Option<MessageId>,
         messages: Vec<Message>,
+    },
+    /// The server skipped updates. The affected timelines are no longer
+    /// continuous. None covers the account, Some names one channel.
+    HistoryReset {
+        peer: Option<PeerId>,
     },
     HistoryFailed {
         peer: PeerId,
@@ -601,6 +609,7 @@ pub enum Failure {
 /// with an unchanged account and worker scope cannot rebind an old action.
 struct Dispatch {
     observed: u64,
+    history_seen: u64,
     command: Command,
 }
 
@@ -608,6 +617,7 @@ pub struct Telegram {
     scope: Scope,
     commands: mpsc::Sender<Dispatch>,
     observed: u64,
+    history_seen: u64,
     login: account::LoginControl,
     cancelling: AtomicUsize,
     events: mpsc::Receiver<Event>,
@@ -694,6 +704,7 @@ impl Telegram {
             scope,
             commands,
             observed: 0,
+            history_seen: 0,
             login,
             cancelling: AtomicUsize::new(0),
             events,
@@ -732,6 +743,7 @@ impl Telegram {
             &self.commands,
             Dispatch {
                 observed: self.observed,
+                history_seen: self.history_seen,
                 command,
             },
         )
@@ -771,6 +783,9 @@ impl Telegram {
             }
             if matches!(event, Event::Auth(Auth::Authorized)) {
                 self.observed = self.observed.checked_add(1).ok_or(Failure::Stopped)?;
+                self.history_seen = 0;
+            } else if matches!(event, Event::HistoryReset { .. }) {
+                self.history_seen = self.history_seen.checked_add(1).ok_or(Failure::Stopped)?;
             }
             return Ok(Some(event));
         }
