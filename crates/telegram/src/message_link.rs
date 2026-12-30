@@ -23,7 +23,9 @@
 //! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //! SOFTWARE.
 
-use crate::{Failure, GroupInfo, GroupKind, Message, TextKind, actions, chats, wire::Wire};
+use crate::{
+    Failure, GroupAction, GroupInfo, GroupKind, Message, TextKind, actions, chats, wire::Wire,
+};
 use grammers_client::tl::{enums as e, functions as f, types as t};
 use grammers_session::types::{PeerId as Id, PeerKind, PeerRef};
 use std::{sync::Weak, time::Duration};
@@ -130,6 +132,10 @@ async fn preflight(
     };
     if group.protected
         || group.role.is_none()
+        || [group.personal.as_ref(), group.defaults.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|limits| limits.actions.contains(&GroupAction::ViewMessages))
         || !matches!(group.kind, GroupKind::Broadcast | GroupKind::Supergroup)
     {
         return Err(Failure::Denied);

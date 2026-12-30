@@ -5,7 +5,7 @@ use super::{Route, active_window, may_copy, shot};
 use crate::model::Model;
 use eframe::egui;
 use oblique_telegram::{
-    Failure, GroupInfo, GroupKind, Message, MessageId, PeerId, Scope, TextKind,
+    Failure, GroupAction, GroupInfo, GroupKind, Message, MessageId, PeerId, Scope, TextKind,
 };
 use std::{
     sync::Arc,
@@ -53,6 +53,8 @@ pub(crate) fn panel_allowed(m: &Model, peer: PeerId) -> bool {
         Some(GroupInfo::Active(group))
             if !group.protected
                 && group.role.is_some()
+                && ![group.personal.as_ref(), group.defaults.as_ref()].into_iter().flatten()
+                    .any(|limits| limits.actions.contains(&GroupAction::ViewMessages))
                 && matches!(group.kind, GroupKind::Broadcast | GroupKind::Supergroup)
     )
 }
@@ -96,7 +98,14 @@ pub(crate) fn available(m: &Model, peer: PeerId, id: MessageId) -> bool {
 /// Escape and a close request revoke consent even if another widget consumes
 /// the key or the application later cancels the close to save local state.
 pub(crate) fn input_allowed(input: &egui::InputState) -> bool {
-    active_window(input)
+    input.raw.viewport_id == egui::ViewportId::ROOT
+        && active_window(input)
+        && input.viewport().focused != Some(false)
+        && !input
+            .raw
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::WindowFocused(false)))
         && !input.viewport().close_requested()
         && !input.key_pressed(egui::Key::Escape)
 }
@@ -405,7 +414,7 @@ mod tests {
 
     #[test]
     fn same_frame_navigation_close_and_consumed_escape_revoke_ready_link() {
-        for reason in 0..5 {
+        for reason in 0..8 {
             let mut m = model();
             let ctx = egui::Context::default();
             let request = start(&ctx, &mut m);
@@ -432,6 +441,19 @@ mod tests {
                     modifiers: egui::Modifiers::NONE,
                 });
             }
+            if reason == 5 {
+                input.events.extend([
+                    egui::Event::WindowFocused(false),
+                    egui::Event::WindowFocused(true),
+                ]);
+            }
+            if reason == 6 {
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .focused = Some(false);
+            }
             let route = match reason {
                 0 => Some(Route::Player),
                 1 => Some(Route::Settings),
@@ -439,7 +461,19 @@ mod tests {
                 _ => None,
             };
             let output = ctx.run_ui(input, |ui| {
-                let allowed = ui.ctx().input(input_allowed);
+                // Synthesize the auxiliary viewport input at the predicate
+                // without creating an actual secondary OS window.
+                let allowed = if reason == 7 {
+                    ui.ctx().input_mut(|i| {
+                        let old = i.raw.viewport_id;
+                        i.raw.viewport_id = egui::ViewportId::from_hash_of("auxiliary-fixture");
+                        let allowed = input_allowed(i);
+                        i.raw.viewport_id = old;
+                        allowed
+                    })
+                } else {
+                    ui.ctx().input(input_allowed)
+                };
                 if reason == 4 {
                     ui.ctx()
                         .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -449,6 +483,38 @@ mod tests {
             assert!(!copied(&output), "{reason}");
             assert!(m.message_link.is_none());
             assert!(weak.upgrade().is_none());
+            finished(&mut m, request, Ok(link()));
+            assert!(!copied(&frame(&ctx, &mut m, true)));
+        }
+    }
+
+    #[test]
+    fn personal_or_default_view_restriction_revokes_ready_and_future_links() {
+        for personal in [false, true] {
+            let mut m = model();
+            let ctx = egui::Context::default();
+            let request = start(&ctx, &mut m);
+            let weak = Arc::downgrade(&m.message_link.as_ref().unwrap().ticket);
+            finished(&mut m, request, Ok(link()));
+            let GroupInfo::Active(mut details) = group(false) else {
+                unreachable!()
+            };
+            let restricted = Some(oblique_telegram::Limits {
+                actions: Box::new([GroupAction::ViewMessages]),
+                until_date: 0,
+            });
+            if personal {
+                details.personal = restricted;
+            } else {
+                details.defaults = restricted;
+            }
+            let i = m.indices[&PEER];
+            m.dialogs[i].group = Some(Arc::new(GroupInfo::Active(details)));
+            assert!(!panel_allowed(&m, PEER));
+            assert!(!copied(&frame(&ctx, &mut m, true)));
+            assert!(m.message_link.is_none());
+            assert!(weak.upgrade().is_none());
+            assert!(!available(&m, PEER, ID));
             finished(&mut m, request, Ok(link()));
             assert!(!copied(&frame(&ctx, &mut m, true)));
         }

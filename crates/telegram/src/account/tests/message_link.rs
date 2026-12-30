@@ -21,6 +21,12 @@ fn channel() -> t::Channel {
     c
 }
 
+fn deny_view() -> e::ChatBannedRights {
+    let mut rights = t::ChatBannedRights::from_bytes(&[0; 8]).unwrap();
+    rights.view_messages = true;
+    rights.into()
+}
+
 fn row() -> t::Message {
     let mut r = text(42);
     r.peer_id = t::PeerChannel { channel_id: ID }.into();
@@ -98,7 +104,7 @@ async fn public_link_uses_exact_checked_tl_and_revalidates_before_return() {
 async fn preflight_denies_private_protected_unknown_changed_and_duplicates() {
     let (a, _) = account(Arc::new(TestVault::default()));
     let ticket = Arc::new(());
-    for i in 0..12 {
+    for i in 0..14 {
         let mut ch = channel();
         let mut r = row();
         match i {
@@ -112,6 +118,8 @@ async fn preflight_denies_private_protected_unknown_changed_and_duplicates() {
             7 => r.ttl_period = Some(60),
             8 => r.message = "changed".into(),
             9 => r.peer_id = t::PeerChannel { channel_id: ID + 1 }.into(),
+            12 => ch.default_banned_rights = Some(deny_view()),
+            13 => ch.banned_rights = Some(deny_view()),
             _ => {}
         }
         let groups = match i {
@@ -177,13 +185,15 @@ async fn malformed_or_unrelated_export_never_returns_a_link() {
 async fn changed_permission_or_username_after_export_withholds_link() {
     let (a, _) = account(Arc::new(TestVault::default()));
     let ticket = Arc::new(());
-    for i in 0..3 {
+    for i in 0..5 {
         let mut ch = channel();
         let mut r = row();
         match i {
             0 => ch.noforwards = true,
             1 => ch.username = Some("renamed".into()),
-            _ => r.message = "changed".into(),
+            2 => r.message = "changed".into(),
+            3 => ch.default_banned_rights = Some(deny_view()),
+            _ => ch.banned_rights = Some(deny_view()),
         }
         let c = live(
             &a,
