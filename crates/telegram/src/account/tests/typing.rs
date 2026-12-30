@@ -410,6 +410,52 @@ fn partial_user(id: i64) -> t::User {
 }
 
 #[tokio::test]
+async fn incidental_min_must_not_make_a_known_bot_eligible() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let id = 100_001;
+    let mut page = paging::slice(1..=1);
+    let e::User::User(bot) = &mut page.users[0] else {
+        panic!()
+    };
+    bot.bot = true;
+    bot.bot_info_version = Some(1);
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![(
+            f::messages::GetDialogs::CONSTRUCTOR_ID,
+            Ok(e::messages::Dialogs::Slice(page).to_bytes()),
+        )]),
+    )
+    .await;
+    c.command(Command::Dialogs { archived: false })
+        .await
+        .unwrap();
+    assert!(
+        matches!(events.try_recv(),Ok(Event::Dialogs{dialogs,..}) if dialogs[0].peer==PeerId(id))
+    );
+    c.process(incoming(vec![private(id, Typing).into()], vec![]))
+        .await
+        .unwrap();
+    assert!(events.try_recv().is_err());
+    c.process(incoming(
+        vec![private(id, Typing).into()],
+        vec![partial_user(id).into()],
+    ))
+    .await
+    .unwrap();
+    assert!(
+        !matches!(
+            events.try_recv(),
+            Ok(Event::Typing {
+                peer: PeerId(100_001),
+                ..
+            })
+        ),
+        "bot acquired a typing hint after a min user"
+    );
+}
+
+#[tokio::test]
 async fn incidental_min_record_does_not_disable_known_private_hints() {
     let page = e::messages::Messages::Slice(t::messages::MessagesSlice {
         inexact: false,
