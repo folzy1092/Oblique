@@ -30,7 +30,15 @@ struct Known {
 
 impl Names {
     pub(crate) fn learn(&mut self, users: &[e::User], chats: &[e::Chat]) {
-        if self.0.len() + users.len() + chats.len() > LIMIT {
+        let people = users.iter().filter_map(|user| match user {
+            e::User::User(user) => Some(PeerId(user.id)),
+            e::User::Empty(_) => None,
+        });
+        let new = people
+            .chain(chats.iter().filter_map(chat_id))
+            .filter(|id| !self.0.contains_key(id))
+            .count();
+        if self.0.len() + new > LIMIT {
             self.0.clear();
         }
         for user in users {
@@ -59,20 +67,15 @@ impl Names {
             self.add(id, &name, user.color.as_ref(), false);
         }
         for chat in chats {
-            let (id, title, color) = match chat {
-                e::Chat::Chat(c) => (group(c.id), &c.title, None),
-                e::Chat::Forbidden(c) => (group(c.id), &c.title, None),
-                e::Chat::Channel(c) => (channel(c.id), &c.title, c.color.as_ref()),
-                e::Chat::ChannelForbidden(c) => (channel(c.id), &c.title, None),
+            let (title, color, profiles) = match chat {
+                e::Chat::Chat(c) => (&c.title, None, false),
+                e::Chat::Forbidden(c) => (&c.title, None, false),
+                // data_session.cpp takes this setting from reduced records too.
+                e::Chat::Channel(c) => (&c.title, c.color.as_ref(), c.signature_profiles),
+                e::Chat::ChannelForbidden(c) => (&c.title, None, false),
                 _ => continue,
             };
-            if let Ok(id) = id {
-                let profiles = match chat {
-                    // A reduced record does not carry this setting.
-                    e::Chat::Channel(c) if c.min => self.0.get(&id).is_some_and(|k| k.profiles),
-                    e::Chat::Channel(c) => c.signature_profiles,
-                    _ => false,
-                };
+            if let Some(id) = chat_id(chat) {
                 self.add(id, title, color, profiles);
             }
         }
@@ -178,7 +181,11 @@ impl Names {
         let foreign =
             forwarded.filter(|f| f.imported || [owner, REPLIES, VERIFY_CODES].contains(&peer.0));
         let known = |id: &Option<e::Peer>| id.as_ref().and_then(|id| peer_id(id).ok());
-        let origin = foreign.and_then(|f| known(&f.from_id));
+        // A header that names nobody leaves the message to its own sender.
+        let origin = foreign.and_then(|f| match (&f.from_id, f.from_name.as_deref()) {
+            (None, None | Some("")) => from,
+            (id, _) => known(id),
+        });
         let saved = foreign.and_then(|f| known(&f.saved_from_id));
         let again =
             foreign.is_some_and(|f| f.saved_from_id.is_some() || f.saved_from_name.is_some());
@@ -220,7 +227,7 @@ impl Names {
             || (channel_id(peer) && outgoing && from.is_some_and(channel_id))
             || (sender.is_none() && hidden.is_none());
         // Anonymous administrators differ only by the title they show.
-        let title = (from == Some(peer) && !direct && !m.post)
+        let title = (from == Some(peer) && !direct && !m.post && foreign.is_none())
             .then_some(m.post_author.as_deref())
             .flatten();
         let group = if alone {
@@ -233,6 +240,16 @@ impl Names {
             author,
             end: end(m),
         }
+    }
+}
+
+fn chat_id(chat: &e::Chat) -> Option<PeerId> {
+    match chat {
+        e::Chat::Chat(c) => group(c.id).ok(),
+        e::Chat::Forbidden(c) => group(c.id).ok(),
+        e::Chat::Channel(c) => channel(c.id).ok(),
+        e::Chat::ChannelForbidden(c) => channel(c.id).ok(),
+        _ => None,
     }
 }
 
