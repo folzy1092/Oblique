@@ -9,6 +9,8 @@ use zeroize::Zeroize;
 mod deleted;
 mod find;
 pub(crate) use find::Find;
+#[cfg(test)]
+mod dialog_filter_tests;
 pub(crate) mod dialog_search;
 mod draft_versions;
 mod history;
@@ -240,6 +242,8 @@ pub enum DialogFilter {
     All,
     Unread,
     Pinned,
+    Groups,
+    Channels,
 }
 
 fn has_unread(dialog: &Dialog) -> bool {
@@ -256,14 +260,33 @@ pub(crate) fn unread_label(dialog: &Dialog, disable_rounding: bool) -> Option<St
 }
 
 impl DialogFilter {
-    fn matches(self, dialog: &Dialog, archived: bool, query: &str) -> bool {
-        let included = match self {
+    fn includes(self, dialog: &Dialog) -> bool {
+        use oblique_telegram::{GroupInfo, GroupKind};
+        match self {
             Self::All => true,
             Self::Unread => has_unread(dialog),
             Self::Pinned => dialog.pinned,
-        };
-        included
-            && dialog.archived == archived
+            // Both supergroups and broadcast channels have channel IDs.
+            // Require a known, active kind from this authorization.
+            Self::Groups | Self::Channels => {
+                let Some(GroupInfo::Active(group)) = dialog.group.as_deref() else {
+                    return false;
+                };
+                match group.kind {
+                    GroupKind::Group
+                    | GroupKind::Supergroup
+                    | GroupKind::Forum
+                    | GroupKind::Gigagroup => self == Self::Groups,
+                    GroupKind::Broadcast => self == Self::Channels,
+                    GroupKind::Community => false,
+                }
+            }
+        }
+    }
+
+    fn matches(self, dialog: &Dialog, archived: bool, query: &str) -> bool {
+        dialog.archived == archived
+            && self.includes(dialog)
             && (query.is_empty()
                 || dialog_search::contains(&dialog.title, query)
                 || dialog_search::contains(&dialog.preview, query))
@@ -1160,6 +1183,7 @@ impl Model {
                 more,
             } => self.append_dialogs(archived, dialogs, more),
             Event::Groups(changes) => {
+                let single = changes.len() == 1;
                 let mut refilter = false;
                 for (peer, info) in changes {
                     let Some(&index) = self.indices.get(&peer) else {
@@ -1169,14 +1193,14 @@ impl Model {
                     if dialog.group.is_none() {
                         continue;
                     }
-                    if info.hide_preview() && !dialog.preview.is_empty() {
+                    let included = self.dialog_filter.includes(dialog);
+                    let clear_preview = info.hide_preview() && !dialog.preview.is_empty();
+                    if clear_preview {
                         dialog.preview.clear();
-                        refilter = true;
                     }
                     if matches!(*info, oblique_telegram::GroupInfo::Unavailable) {
                         dialog.unread_mark = None;
                         dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
-                        refilter |= self.dialog_filter == DialogFilter::Unread;
                         // A forbidden peer revokes the local history and any
                         // attachment selection. Keep the user's own draft.
                         if let Some(timeline) = self.timelines.get_mut(&peer) {
@@ -1198,10 +1222,20 @@ impl Model {
                         }
                     }
                     dialog.group = Some(info);
+                    if dialog.archived == self.archived
+                        && (included != self.dialog_filter.includes(dialog)
+                            || (clear_preview && !self.filter_lower.is_empty()))
+                    {
+                        // One row can be patched directly. For a batch, avoid
+                        // shifting the filtered list once per changed peer.
+                        if single {
+                            self.refresh_filter_row(index);
+                        } else {
+                            refilter = true;
+                        }
+                    }
                 }
-                if refilter
-                    && (!self.filter.is_empty() || self.dialog_filter == DialogFilter::Unread)
-                {
+                if refilter {
                     self.refilter();
                 }
             }
@@ -1386,6 +1420,17 @@ pub mod fixture {
         load_at(model, dialogs, messages, PeerId(1));
     }
     pub fn load_at(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId) {
+        load_rows(model, dialogs, messages, peer, false);
+    }
+
+    // Imported fixture views refer to numbered users. Only the standalone
+    // lab can replace individual positions with group or channel peers.
+    #[cfg(feature = "lab")]
+    pub fn demo(model: &mut Model, dialogs: usize, messages: usize) {
+        load_rows(model, dialogs, messages, PeerId(1), true);
+    }
+
+    fn load_rows(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId, demo: bool) {
         #[cfg(feature = "lab")]
         {
             model.offline_fixture = true;
@@ -1438,6 +1483,36 @@ pub mod fixture {
                 unread: if i % 3 == 2 { (i % 10 + 1) as u32 } else { 0 },
                 pinned: i == 0,
                 archived: i % 17 == 16,
+            })
+            .map(|mut row| {
+                use oblique_telegram::{GroupDetails, GroupInfo, GroupKind};
+                if demo {
+                    let kind = match row.peer.0 {
+                        3 => GroupKind::Group,
+                        5 => GroupKind::Supergroup,
+                        7 => GroupKind::Broadcast,
+                        9 => GroupKind::Forum,
+                        _ => return row,
+                    };
+                    row.peer = if kind == GroupKind::Group {
+                        PeerId(-row.peer.0)
+                    } else {
+                        PeerId(-1_000_000_000_000 - row.peer.0)
+                    };
+                    row.group = Some(
+                        GroupInfo::Active(GroupDetails {
+                            kind,
+                            members: None,
+                            role: None,
+                            protected: false,
+                            admin: Box::new([]),
+                            personal: None,
+                            defaults: None,
+                        })
+                        .into(),
+                    );
+                }
+                row
             })
             .partition(|d| d.archived);
         model.auth = Auth::Authorized;
@@ -1498,12 +1573,13 @@ pub mod fixture {
             "Забронировала переговорную на первом этаже.",
             "Договорились, до встречи.",
         ];
+        let shift = peer.0.rem_euclid(words.len() as i64) as usize;
         let messages = (0..n)
             .map(|i| Message {
                 document: None,
                 peer,
                 id: MessageId(i as i32 + 1),
-                text: words[(i + peer.0 as usize) % words.len()].into(),
+                text: words[(i + shift) % words.len()].into(),
                 date: 1_800_000_000 + (i as i32) * 45,
                 outgoing: i % 5 == 1 || i % 5 == 2,
                 text_kind: oblique_telegram::TextKind::Plain,
@@ -1512,14 +1588,17 @@ pub mod fixture {
             .collect();
         history(model, peer, None, messages);
         if let Some(t) = model.timelines.get_mut(&peer) {
+            t.end = true;
             if let Some(last) = t.rows.back()
                 && let Some(&index) = model.indices.get(&peer)
             {
                 let dialog = &mut model.dialogs[index];
                 dialog.preview.clone_from(&last.text);
                 dialog.top_message = last.id;
+                if !model.filter_lower.is_empty() {
+                    model.refresh_filter_row(index);
+                }
             }
-            t.end = true;
         }
     }
 }

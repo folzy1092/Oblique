@@ -327,8 +327,10 @@ impl App {
             .as_ref()
             .and_then(|p| p.fixture_view((slot - 1) as u8));
         let peer = tg::PeerId(view.map_or(1, |v| i64::from(v.dialog)));
-        crate::model::fixture::load_at(&mut self.model, 10_000, 100_000, peer);
-        if view.is_none() {
+        if view.is_some() {
+            crate::model::fixture::load_at(&mut self.model, 10_000, 100_000, peer);
+        } else {
+            crate::model::fixture::demo(&mut self.model, 10_000, 100_000);
             self.model.ingest(
                 self.model.scope,
                 tg::Event::DialogUnreadMark {
