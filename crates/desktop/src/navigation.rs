@@ -116,9 +116,12 @@ impl Navigation {
 
     /// Preserve dormant shortcuts from the last imported lists, while reordering
     /// the actual actions. A fallback button is never a user's saved shortcut.
+    /// `legacy` tells that MawGram's default lists were in use before, so an
+    /// absent list still names shortcuts that have no button here.
     pub fn write(
         self,
         out: &mut Preferences,
+        legacy: bool,
     ) -> Result<(bool, Option<u8>), oblique_migration::Error> {
         out.set_number(
             "maw_rail_nav_pos",
@@ -144,7 +147,7 @@ impl Navigation {
             } else {
                 "maw_rail_items"
             };
-            if out.contains_explicit(key) {
+            if legacy || out.contains_explicit(key) {
                 for item in out.rail_items(bottom) {
                     match item {
                         "plugins" => result.push("plugins"),
@@ -183,7 +186,13 @@ impl Navigation {
         } else {
             self.main
         };
-        let include = |i: &Item| !self.hide_archive || *i != Item::Archive;
+        // window_filters_menu.cpp draws the theme button below all others. One
+        // button for the same action is enough, so a shortcut to it moves there.
+        let include = |i: &Item| match i {
+            Item::Archive => !self.hide_archive,
+            Item::Night => !self.toggle,
+            _ => true,
+        };
         let top = if self.placement == Placement::Top {
             ordered(main.into_iter().flatten().filter(include))
         } else {
@@ -196,11 +205,11 @@ impl Navigation {
                 .flatten()
                 .flatten()
                 .chain(self.bottom.into_iter().flatten())
-                .chain(self.toggle.then_some(Item::Night))
                 // Keep essential actions reachable with disabled or unsupported shortcuts.
                 .chain([Item::Chats, Item::Archive, Item::Player, Item::Settings])
                 .filter(include)
-                .filter(|item| !top.contains(&Some(*item))),
+                .filter(|item| !top.contains(&Some(*item)))
+                .chain(self.toggle.then_some(Item::Night)),
         );
         (top, bottom)
     }
@@ -272,7 +281,7 @@ mod tests {
             nav.visible(),
             (
                 ordered([Search, Archive, Settings, Chats]),
-                ordered([Night, Player])
+                ordered([Player, Night])
             )
         );
         nav.read(&load(r#""maw_rail_nav_pos":1,"hide_archive":true"#), true);
@@ -282,7 +291,7 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&nav).unwrap()).unwrap();
         assert_eq!(
             reopened.visible(),
-            ([None; 6], ordered([Search, Settings, Chats, Night, Player]))
+            ([None; 6], ordered([Search, Settings, Chats, Player, Night]))
         );
         nav.read(&load(r#""maw_rail_nav_pos":2,"hide_archive":false"#), true);
         assert!(nav.hide_archive);
@@ -291,9 +300,31 @@ mod tests {
             nav.visible(),
             (
                 [None; 6],
-                ordered([Night, Archive, Search, Chats, Player, Settings])
+                ordered([Archive, Search, Chats, Player, Settings, Night])
             )
         );
+        // The theme button is the lowest one wherever else it is listed.
+        for fields in [
+            r#""maw_rail_bottom_items":"archive""#,
+            r#""maw_rail_bottom_items":"night,archive""#,
+            r#""maw_rail_items":"night,search""#,
+        ] {
+            for position in 0..3 {
+                let mut nav = nav;
+                nav.read(&load(fields), true);
+                nav.read(&load(&format!(r#""maw_rail_nav_pos":{position}"#)), true);
+                let (top, bottom) = nav.visible();
+                assert!(!top.contains(&Some(Night)), "{fields} {position}");
+                assert_eq!(bottom.into_iter().flatten().last(), Some(Night));
+            }
+        }
+        // Without the separate button, a listed shortcut keeps its place.
+        let mut plain = nav;
+        plain.read(
+            &load(r#""maw_rail_show_theme":false,"maw_rail_bottom_items":"night,archive""#),
+            true,
+        );
+        assert_eq!(plain.visible().1[0], Some(Night));
         nav.read(&load(r#""maw_rail_nav_pos":0"#), true);
         assert_eq!(nav.visible().0, ordered([Search, Archive, Settings, Chats]));
     }

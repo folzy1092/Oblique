@@ -146,11 +146,43 @@ fn hidden_inactive_and_reduced_motion_views_do_not_tick() {
     let (callbacks, delay) = frame(s, true, screen(), false, false, true);
     assert_eq!(callbacks, 1);
     assert!(delay > Duration::ZERO && delay <= Duration::from_millis(34));
+    // An inactive window animates only by choice, a hidden one never does.
+    s.set_pause(false);
+    let (_, delay) = frame(s, true, screen(), false, false, false);
+    assert!(delay <= Duration::from_millis(34));
+    assert_eq!(frame(s, true, screen(), true, false, false), idle);
+    assert_eq!(frame(s, true, screen(), false, true, false), idle);
+    // Both clocks last ticked on the frame at 67 ms.
+    let mut fast = Settings::from_legacy(4, 60, 1024);
+    assert!(frame(fast, true, screen(), false, false, true).1 <= Duration::from_millis(17));
+    fast.set_lite(true);
+    assert!(frame(fast, true, screen(), false, false, true).1 > Duration::from_millis(30));
     s.set_still(true);
     assert_eq!(
         frame(s, true, screen(), false, false, true),
         (1, Duration::MAX)
     );
+}
+
+#[test]
+fn lite_limits_the_work_and_keeps_the_chosen_values() {
+    let mut s = Settings::from_legacy(3, 60, 1600);
+    assert_eq!(s.limits(), (1600, 60));
+    s.set_lite(true);
+    assert_eq!((s.limits(), s.fps(), s.resolution()), ((720, 20), 60, 1600));
+    assert_eq!(s.still_edge(), 1600);
+    let mut low = Settings::from_legacy(3, 15, 480);
+    low.set_lite(true);
+    assert_eq!((low.limits(), low.still_edge()), ((480, 15), 960));
+    // Records written before these choices keep their meaning, and unchanged
+    // defaults are not written.
+    let old = r#"{"style":3,"fps":60,"resolution":1600,"still":false}"#;
+    let read: Settings = serde_json::from_str(old).unwrap();
+    assert!(read.pause() && !read.lite());
+    assert_eq!(serde_json::to_string(&read).unwrap(), old);
+    s.set_pause(false);
+    let bytes = serde_json::to_vec(&s).unwrap();
+    assert_eq!(serde_json::from_slice::<Settings>(&bytes).unwrap(), s);
 }
 
 struct Picker {
@@ -227,6 +259,9 @@ fn real_settings_ui_changes_preview_fps_resolution_and_stillness() {
     assert!(picker.click("1280"));
     assert!(picker.click("45"));
     assert_eq!(picker.settings, Settings::from_legacy(2, 45, 1280));
+    assert!(picker.click(Settings::LITE));
+    assert!(picker.click(Settings::PAUSE));
+    assert!(picker.settings.lite() && !picker.settings.pause());
     assert!(picker.click("Неподвижный фон"));
     assert!(picker.settings.still());
     assert!(picker.click("Случайно"));

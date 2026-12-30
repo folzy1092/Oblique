@@ -276,6 +276,8 @@ impl Profile {
             storage: None,
             sparse: Some(patch.clone()),
             selection: Selection::Reviewed(Some(Box::new(self.clone()))),
+            invalid: vec![],
+            invalid_saved: vec![],
             profile,
         })
     }
@@ -383,6 +385,8 @@ pub struct Plan {
     storage: Option<(std::path::PathBuf, StorageEstimate)>,
     sparse: Option<Preferences>,
     selection: Selection,
+    invalid: Vec<&'static str>,
+    invalid_saved: Vec<&'static str>,
     profile: Profile,
 }
 
@@ -422,6 +426,18 @@ impl Plan {
         let estimate = journal::storage_estimate(&path, previous.as_deref(), self.profile())?;
         self.storage = Some((path, estimate));
         Ok(self)
+    }
+
+    /// Known main settings whose value this review dropped. The names come
+    /// from the reviewed rules, not from the file, and expire with the plan.
+    pub fn invalid_settings(&self) -> &[&'static str] {
+        &self.invalid
+    }
+
+    /// The same for the saved sets beside extera.json, without repeats. The
+    /// main set can hold a valid value for a setting that is named here.
+    pub fn invalid_saved_settings(&self) -> &[&'static str] {
+        &self.invalid_saved
     }
 
     pub fn storage_estimate(&self) -> Option<StorageEstimate> {
