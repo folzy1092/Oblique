@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! F-03: isolated, in-memory composition for explicitly selected ordinary text.
-//! The live chat/permission adapter and its font integration are not wired yet.
+//! The desktop adapter in chats/shot.rs handles permission checks and supplies
+//! the egui font rasterizer from chats/shot/raster.rs.
 use std::collections::BTreeSet;
 
 pub const MAX_MESSAGES: usize = 64;

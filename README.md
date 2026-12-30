@@ -9,14 +9,16 @@
 · [Участие в разработке][contributing] · [Решение проблем][troubleshooting]
 
 **Альфа-версия для изолированного тестирования.** Сохраните прежний клиент и его
-профиль. Подключение семи действующих сеансов без повторного входа
-заблокировано. Не используйте личные данные, не копируйте файлы авторизации
+профиль. Действующие сеансы не переносятся. Для первого входа
+в каждый профиль используйте QR-код или номер телефона.
+Не используйте личные данные, не копируйте файлы авторизации
 и не запускайте оба приложения с одним профилем.
 
-[Какие сеансы сохраняются и как это проверено][sessions].
 В разделе «Аккаунты» видны только локальные записи Oblique. Список можно
-переупорядочить без смены активного аккаунта. Для новых подключений нужен
-отдельный вход в Telegram.
+переупорядочить без смены активного аккаунта. После перезапуска Oblique
+проверит собственный сохранённый сеанс при подключении к Telegram.
+[Прежняя проверка совместимости сеансов][sessions] относится к историческим
+требованиям. [Текущий план приёмки](PLAN.md) предусматривает ручной вход.
 
 ## Быстрый запуск на Windows x64
 
@@ -26,16 +28,16 @@
 Откройте PowerShell в папке для проектов и выполните
 
 ```powershell
-git clone --branch windows-local https://github.com/folzy1092/Oblique.git Oblique-local
+git clone --branch main https://github.com/folzy1092/Oblique.git Oblique-local
 Set-Location Oblique-local
 cargo run --locked -p oblique --features lab -- --lab
 ```
 
-Если проект уже открыт на ветке `windows-local`, достаточно последней команды
+Если проект уже открыт и обновлён, достаточно последней команды
 из корня проекта. При первом запуске Cargo загрузит зависимости.
 Откроется окно с тестовыми чатами во временном профиле без подключения к Telegram.
 
-В этой ветке можно попробовать поиск по страницам сообщений, переход к контексту
+На стенде можно попробовать поиск по страницам сообщений, переход к контексту
 старого сообщения, вставку эмодзи и панель недавних эмодзи. Фильтры в профиле
 ищут имена файлов и домены в загруженной истории. В [плеере](crates/media/README.md)
 можно искать по имени файла, менять порядок очереди и выбирать следующий трек.
@@ -45,14 +47,16 @@ cargo run --locked -p oblique --features lab -- --lab
 Откройте папку `Oblique-local` в локальном режиме и вставьте этот текст.
 
 > Продолжай разработку Oblique локально на Windows x64 в текущей рабочей копии.
-> Прочитай AGENTS.md, PLAN.md, SCOPE.tsv и PARITY_MATRIX.tsv. Сохрани текущие
-> изменения и сверь ветку с origin/main. Запусти клиент на синтетических чатах
+> Сохрани текущие изменения. Выполни git fetch origin и прочитай
+> docs/OBLIQUE_AGENT_BRIDGE.md из origin/main. Проверь занятые файлы,
+> AGENTS.md, PLAN.md, SCOPE.tsv и PARITY_MATRIX.tsv. Сверь ветку с origin/main. Запусти клиент на синтетических чатах
 > командой `cargo run --locked -p oblique --features lab -- --lab`.
 > Исправляй ошибки запуска. Не трогай MawGram, реальные аккаунты, tdata и личные данные.
 > Перенос аккаунтов исключён. Целевые платформы — Windows x64 и macOS arm64.
 > Используй максимум полезных параллельных подагентов в отдельных рабочих деревьях.
-> Сначала реализуй тихую отправку и отключение превью ссылок с сохранением выбора
-> при повторной отправке. Затем продолжай остальные применимые задачи из каталога.
+> Продолжай применимые задачи из каталога с учётом свежего журнала.
+> Перепроверяй его каждые пять минут и меняй только свои строки.
+> До слияния нужны тесты и независимое ревью.
 > Приоритеты — работающие сценарии, визуальный паритет и производительность.
 > Проверяй затронутые сценарии, сохраняй изменения в Git и не публикуй релиз.
 
@@ -194,9 +198,13 @@ Oblique этот файл не откроют. **Экспортировать н
 перезапуска. Автоматической повторной отправки нет. Старые сборки
 могут не открыть очередь с новыми параметрами.
 
-В меню «Отложить» выберите 10 минут, час, сутки или неделю и нажмите
-отправку. Время указано в UTC. При ручном повторе сохраняется исходная
-дата. После её истечения автоматической отправки не будет.
+В меню «Отложить» выберите 10 минут, час, сутки или неделю. Для точного
+времени откройте «Дата и время…», выберите день, час и минуту в UTC
+и нажмите «Применить». Допустимый срок — от минуты до 30 суток.
+«Отмена» или Esc оставляет прежний выбор. Время хранится отдельно
+для каждого чата. Чтобы отправить сообщение, нажмите кнопку отправки.
+При ручном повторе сохраняется исходная дата. После её истечения
+автоматической отправки не будет.
 
 ## Действия в личном чате
 
@@ -237,6 +245,10 @@ Oblique этот файл не откроют. **Экспортировать н
   двухэтапной проверки относятся к Telegram. У движка нет поддерживаемого
   способа открыть сеанс из профиля Qt. Вход через QR или телефон
   создаёт новый сеанс. Проверки транспорта здесь используют локальные ответы.
+* Телефон можно ввести с начальным плюсом, пробелами, скобками и дефисами.
+  Вставляйте номер одной строкой. Для кода Telegram и облачного пароля
+  пробелы сохраняются. Пока клиент ждёт ответ, кнопка «Отмена» доступна
+  вверху формы. В режиме `--lab` подключение отключено.
 * При ошибках сети проверьте доступность соединения, IPv6 и адрес SOCKS5 в
   настройках. Для смены маршрута заблокируйте и разблокируйте Oblique.
   До подключения откройте «Настройки» → «Сеть». Сохраните прокси и
@@ -303,7 +315,9 @@ preview suppression. Use Command on macOS. Choices stay in memory until
 queued. Explicit retries keep the original choices across a restart.
 Older builds may reject queued messages with these options.
 
-**Отложить** schedules text in UTC. The context menu for ordinary direct
+**Отложить** schedules text in UTC. Choose a preset or use **Дата и время…**
+to select a day, hour and minute up to 30 days ahead. **Применить** updates
+the draft's schedule. Press Send separately. The context menu for ordinary direct
 text opens either a recipient picker with a separate forward confirmation
 or an image preview of up to eight adjacent messages. Clipboard copy
 requires another access check. Select a small PNG or JPEG document to
@@ -329,8 +343,8 @@ across versions. Older readers may reject an overlay journal from this build.
 39 of the 222 typed preferences have runtime bindings. In an older profile,
 check the message tail setting under **Ввод и правки** manually.
 
-**Live authorization transfer is blocked.** The backend has no safe
-supported reader for existing Qt sessions. Account rosters, messages, media
+**Sign in manually for each new account.** Oblique does not import
+existing authorizations. Account rosters, messages, media
 and drafts in migration tests are generated. Never place Oblique in a real
 profile or copy authorization files. To switch back, close Oblique and
 use the unchanged original installation.
