@@ -648,7 +648,12 @@ pub(crate) mod lab {
                 id: key.target.topic + 100,
                 date: 123,
                 outgoing: false,
-                text: "Синтетическое сообщение выбранной темы".into(),
+                text: match key.target.topic {
+                    2 => "Синтетическое сообщение выбранной темы",
+                    5 => "Синтетическое сообщение архивной темы",
+                    _ => return Err(Failure::Input),
+                }
+                .into(),
             }],
             omitted: 0,
             next: None,

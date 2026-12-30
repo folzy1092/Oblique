@@ -36,6 +36,7 @@ enum Page {
     Player,
     SignOut,
     Accounts,
+    Contacts,
     About,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -730,6 +731,11 @@ impl App {
                     ref ticket,
                 } => {
                     crate::attachment::fixture::deliver(&mut self.model, document, ticket);
+                }
+                Command::Contacts { request } => {
+                    let contacts = crate::model::fixture::contacts(&self.model);
+                    self.model
+                        .ingest(scope, tg::Event::Contacts { request, contacts });
                 }
                 Command::History { peer, .. } => {
                     crate::model::fixture::populate(&mut self.model, peer, 35)
@@ -1848,6 +1854,16 @@ impl App {
                 }
             }
             Page::Accounts => self.accounts(ui, p),
+            Page::Contacts => {
+                use crate::contacts::Choice;
+                match crate::contacts::show(ui, &mut self.model, p) {
+                    Some(Choice::Open(peer)) if self.model.open_contact(peer) => {
+                        self.go(Page::Chats);
+                    }
+                    Some(Choice::Back) => self.back(),
+                    _ => (),
+                }
+            }
             Page::Login => self.login(ui, p),
             Page::Settings => self.settings(ui, p),
             Page::About => self.about(ui, p),
@@ -2012,7 +2028,12 @@ impl eframe::App for App {
         p.apply(ui);
         if matches!(
             self.page,
-            Page::Settings | Page::About | Page::Accounts | Page::Player | Page::SignOut
+            Page::Settings
+                | Page::About
+                | Page::Accounts
+                | Page::Contacts
+                | Page::Player
+                | Page::SignOut
         ) && self.model.change.is_none()
             && self.job.is_none()
             && !self.wizard.busy()
@@ -2123,6 +2144,7 @@ impl eframe::App for App {
             match action {
                 Some(chats::Route::Player) => self.go(Page::Player),
                 Some(chats::Route::Accounts) => self.go(Page::Accounts),
+                Some(chats::Route::Contacts) => self.go(Page::Contacts),
                 Some(chats::Route::Settings) => self.go(Page::Settings),
                 Some(chats::Route::Save) => self.dirty(&ctx),
                 None => (),
@@ -2141,6 +2163,8 @@ impl eframe::App for App {
                         Page::Unlock if self.setup.is_some() => 575.,
                         Page::Unlock | Page::Login => 385.,
                         Page::About => 370.,
+                        // The list takes the whole height by itself.
+                        Page::Contacts => ui.available_height(),
                         _ => 740.,
                     };
                     let offset = ((ui.available_height() - target) * 0.44).max(12.);
@@ -2214,6 +2238,7 @@ mod tests {
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
 
     mod account_keys;
+    mod contacts;
     mod login;
     mod migration_layout;
     mod network;
@@ -2376,18 +2401,102 @@ mod tests {
         lab.app.model.offline_fixture = true;
         lab.app.model.auth = Auth::Authorized;
         lab.app.page = Page::Chats;
-        lab.viewport = vec2(740., 1100.);
+        lab.viewport = vec2(740., 800.);
         lab.click("Тестовый форум");
-        lab.click("Показать темы форума");
-        lab.click("Вопросы");
+        let text = "Синтетическое сообщение выбранной темы";
+        let archived = "Синтетическое сообщение архивной темы";
+        let visible = |out: &egui::FullOutput, label: &str| {
+            out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.text() == label && s.clip_rect.contains(crate::text_layout_bounds(t).center())))
+        };
+        // Unlike the generic fixture helper, a modal control may have a
+        // galley outside its actual clip rectangle. Scroll before clicking it.
+        let reveal = |lab: &mut Lab, label: &str, down: bool| {
+            for _ in 0..12 {
+                let out = lab.draw(vec![]);
+                if visible(&out, label) {
+                    return;
+                }
+                lab.draw(vec![
+                    Event::PointerMoved(Pos2::new(lab.viewport.x / 2., lab.viewport.y / 2.)),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0., if down { -200. } else { 200. }),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+            panic!("clipped or absent modal label: {label}");
+        };
+        let click_visible = |lab: &mut Lab, label: &str, down: bool| {
+            reveal(lab, label, down);
+            let out = lab.draw(vec![]);
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| {
+                    let Shape::Text(t) = &s.shape else {
+                        return None;
+                    };
+                    let pos = crate::text_layout_bounds(t).center();
+                    (t.galley.text() == label && s.clip_rect.contains(pos)).then_some(pos)
+                })
+                .expect("visible modal control");
+            let button = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            lab.draw(vec![Event::PointerMoved(pos), button(true)]);
+            lab.draw(vec![button(false)]);
+            lab.draw(vec![]);
+        };
+        let expect_revealed = |lab: &mut Lab, label: &str| {
+            for _ in 0..8 {
+                if visible(&lab.draw(vec![]), label) {
+                    return;
+                }
+            }
+            panic!("initial accepted history page was not automatically revealed: {label}");
+        };
+        click_visible(&mut lab, "Показать темы форума", true);
+        click_visible(&mut lab, "Вопросы", true);
         let before = lab.draw(vec![]);
-        assert!(!before.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()=="Синтетическое сообщение выбранной темы")));
-        lab.click("Открыть историю темы");
+        assert!(!visible(&before, text));
+        assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+        click_visible(&mut lab, "Открыть историю темы", true);
+        assert_eq!(lab.app.model.forum_history.fixture_rows().len(), 1);
+        assert_eq!(lab.app.model.forum_history.fixture_rows()[0].text, text);
+        // Verify actual paint within the scroll viewport, not just row state.
+        expect_revealed(&mut lab, text);
         let after = lab.draw(vec![]);
-        assert!(after.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()=="Синтетическое сообщение выбранной темы")));
-        lab.click("Закрыть историю");
-        let closed = lab.draw(vec![]);
-        assert!(!closed.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()=="Синтетическое сообщение выбранной темы")));
+        assert!(visible(&after, text));
+        assert!(!visible(&after, archived));
+        // A later manual upward scroll must not snap back to the accepted history.
+        reveal(&mut lab, "По последним данным Telegram", false);
+        for _ in 0..4 {
+            let top = lab.draw(vec![]);
+            assert!(visible(&top, "По последним данным Telegram"));
+            assert!(!visible(&top, text));
+        }
+        click_visible(&mut lab, "Закрыть историю", true);
+        assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+        assert!(!visible(&lab.draw(vec![]), text));
+        click_visible(&mut lab, "Следующая страница", false);
+        click_visible(&mut lab, "Архив тем · Закрыта", true);
+        assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+        click_visible(&mut lab, "Открыть историю темы", true);
+        assert_eq!(lab.app.model.forum_history.fixture_rows().len(), 1);
+        assert_eq!(lab.app.model.forum_history.fixture_rows()[0].text, archived);
+        expect_revealed(&mut lab, archived);
+        let reopened = lab.draw(vec![]);
+        assert!(visible(&reopened, archived));
+        assert!(!visible(&reopened, text));
+        click_visible(&mut lab, "Закрыть историю", false);
+        assert!(lab.app.model.forum_history.fixture_rows().is_empty());
         assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
     }
 

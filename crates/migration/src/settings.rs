@@ -51,7 +51,10 @@ impl Display {
                 let actions = prefs
                     .rail_items(false)
                     .filter(|item| {
-                        matches!(*item, "chats" | "archive" | "search" | "settings" | "night")
+                        matches!(
+                            *item,
+                            "chats" | "contacts" | "archive" | "search" | "settings" | "night"
+                        )
                     })
                     .count();
                 usize::from(index) > actions

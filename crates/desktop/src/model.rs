@@ -6,6 +6,7 @@ use oblique_telegram::{
 use std::collections::{HashMap, VecDeque};
 use zeroize::Zeroize;
 
+pub(crate) mod contacts;
 mod deleted;
 mod find;
 pub(crate) use find::Find;
@@ -334,6 +335,7 @@ pub struct Model {
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
+    pub contacts: contacts::Contacts,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -392,6 +394,7 @@ impl Model {
             incoming_call: None,
             dialogs: vec![],
             indices: HashMap::new(),
+            contacts: contacts::Contacts::new(scope),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -1054,6 +1057,7 @@ impl Model {
                     }
                 } else {
                     self.pages = Default::default();
+                    self.contacts.suspend();
                     self.change = None;
                     self.details = None;
                     self.guard = Default::default();
@@ -1117,6 +1121,7 @@ impl Model {
                 "{} Вход не подтверждён в Oblique. Проверьте «Устройства» в Telegram.",
                 crate::errors::network(err)
             )),
+            Event::Contacts { request, contacts } => self.contacts.loaded(request, &contacts),
             Event::DialogsFailed { archived, error } => {
                 let page = &mut self.pages[usize::from(archived)];
                 if *page == DialogPage::Loading {
@@ -1129,10 +1134,12 @@ impl Model {
             | Event::EditFailed { error, .. }
             | Event::ReadFailed { error, .. }
             | Event::HistoryFailed { error, .. }
+            | Event::ContactsFailed { error, .. }
                 if self.auth == Auth::Offline =>
             {
                 self.network_error(error)
             }
+            Event::ContactsFailed { request, error } => self.contacts.failed(request, error),
             _ if self.auth != Auth::Authorized => (),
             Event::EditChecked { peer, id, request } => {
                 crate::actions::edit_checked(self, peer, id, request)
@@ -1488,6 +1495,21 @@ pub mod fixture {
     #[cfg(test)]
     pub fn load(model: &mut Model, dialogs: usize, messages: usize) {
         load_at(model, dialogs, messages, PeerId(1));
+    }
+    /// Three people with loaded chats and two without.
+    #[cfg(any(test, feature = "lab"))]
+    pub fn contacts(model: &Model) -> Vec<oblique_telegram::Contact> {
+        let known = [2, 4, 8].into_iter().filter_map(|id| {
+            let dialog = model.dialog(PeerId(id))?;
+            Some((dialog.peer, dialog.title.clone()))
+        });
+        known
+            .chain([
+                (PeerId(900_001), "Анна Синтетическая".to_owned()),
+                (PeerId(900_002), String::new()),
+            ])
+            .map(|(peer, name)| oblique_telegram::Contact { peer, name })
+            .collect()
     }
     pub fn load_at(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId) {
         load_rows(model, dialogs, messages, peer, false);

@@ -996,6 +996,7 @@ mod channel_recovery;
 mod channel_updates;
 mod common_updates;
 mod confirmation;
+mod contacts;
 mod documents;
 mod empty_channel;
 mod encrypted;

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize, Debug)]
 pub enum Item {
     Chats,
+    Contacts,
     Archive,
     Search,
     Player,
@@ -19,6 +20,7 @@ impl Item {
     pub fn title(self) -> &'static str {
         match self {
             Self::Chats => "Чаты",
+            Self::Contacts => "Контакты",
             Self::Archive => "Архив",
             Self::Search => "Поиск диалога",
             Self::Player => "Локальный плеер",
@@ -28,10 +30,24 @@ impl Item {
     }
 }
 
-type Items = [Option<Item>; 6];
+type Items = [Option<Item>; 7];
+
+/// Older settings hold one shortcut less. Accept them, but nothing longer.
+fn items<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Items, D::Error> {
+    let saved = Vec::<Option<Item>>::deserialize(input)?;
+    let mut result: Items = [None; 7];
+    if saved.len() > result.len() {
+        return Err(serde::de::Error::invalid_length(
+            saved.len(),
+            &"7 shortcuts",
+        ));
+    }
+    result[..saved.len()].copy_from_slice(&saved);
+    Ok(result)
+}
 
 fn ordered(items: impl IntoIterator<Item = Item>) -> Items {
-    let mut result = [None; 6];
+    let mut result = [None; 7];
     let mut next = 0;
     for item in items {
         if !result.contains(&Some(item)) {
@@ -46,6 +62,7 @@ fn compatible(set: &Preferences, bottom: bool) -> Items {
     ordered(set.rail_items(bottom).filter_map(|key| {
         Some(match key {
             "chats" => Item::Chats,
+            "contacts" => Item::Contacts,
             "archive" => Item::Archive,
             "search" => Item::Search,
             "settings" => Item::Settings,
@@ -66,7 +83,9 @@ enum Placement {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Navigation {
+    #[serde(deserialize_with = "items")]
     main: Items,
+    #[serde(deserialize_with = "items")]
     bottom: Items,
     placement: Placement,
     toggle: bool,
@@ -76,7 +95,7 @@ pub struct Navigation {
 impl Default for Navigation {
     fn default() -> Self {
         Self {
-            main: ordered([Item::Chats, Item::Archive, Item::Player]),
+            main: ordered([Item::Chats, Item::Contacts, Item::Archive, Item::Player]),
             bottom: ordered([Item::Settings]),
             placement: Placement::Top,
             toggle: false,
@@ -132,9 +151,17 @@ impl Navigation {
             },
         )?;
         out.set_switch("maw_rail_show_theme", self.toggle)?;
+        // Settings saved before the contact page never list it. Its shortcut in
+        // the original list then still has to survive as an unknown one.
+        let contacts = self.lists_contacts();
+        let mut player = self
+            .main
+            .iter()
+            .position(|item| *item == Some(Item::Player));
         for (bottom, list) in [(false, self.main), (true, self.bottom)] {
             let mut live = list.into_iter().flatten().filter_map(|item| match item {
                 Item::Chats => Some("chats"),
+                Item::Contacts => Some("contacts"),
                 Item::Search => Some("search"),
                 Item::Archive => Some("archive"),
                 Item::Settings => Some("settings"),
@@ -151,7 +178,7 @@ impl Navigation {
                 for item in out.rail_items(bottom) {
                     match item {
                         "plugins" => result.push("plugins"),
-                        "contacts" => result.push("contacts"),
+                        "contacts" if !contacts => result.push("contacts"),
                         "calls" => result.push("calls"),
                         "saved" => result.push("saved"),
                         _ => result.extend(live.next()),
@@ -160,11 +187,17 @@ impl Navigation {
             }
             result.extend(live);
             out.set_rail(bottom, &result)?;
+            // The player is counted among the buttons a reader will draw, and
+            // it will draw the contacts even where these settings do not.
+            if let Some(player) = &mut player
+                && !contacts
+                && !bottom
+                && let Some(at) = result.iter().position(|item| *item == "contacts")
+            {
+                let drawn = |item: &&&str| !matches!(**item, "plugins" | "calls" | "saved");
+                *player += usize::from(result[..at].iter().filter(drawn).count() < *player);
+            }
         }
-        let player = self
-            .main
-            .iter()
-            .position(|item| *item == Some(Item::Player));
         Ok((self.hide_archive, player.map(|n| n as u8)))
     }
 
@@ -180,9 +213,22 @@ impl Navigation {
         }
     }
 
+    pub fn lists_contacts(&self) -> bool {
+        [&self.main, &self.bottom]
+            .iter()
+            .any(|list| list.contains(&Some(Item::Contacts)))
+    }
+
+    pub fn forget_contacts(&mut self) {
+        for list in [&mut self.main, &mut self.bottom] {
+            let rest = list.iter().flatten().copied();
+            *list = ordered(rest.filter(|item| *item != Item::Contacts));
+        }
+    }
+
     pub fn visible(self) -> (Items, Items) {
         let main = if self.placement == Placement::Hidden {
-            [None; 6]
+            [None; 7]
         } else {
             self.main
         };
@@ -196,7 +242,7 @@ impl Navigation {
         let top = if self.placement == Placement::Top {
             ordered(main.into_iter().flatten().filter(include))
         } else {
-            [None; 6]
+            [None; 7]
         };
         let lower = (self.placement == Placement::Bottom).then_some(main);
         let bottom = ordered(
@@ -206,7 +252,13 @@ impl Navigation {
                 .flatten()
                 .chain(self.bottom.into_iter().flatten())
                 // Keep essential actions reachable with disabled or unsupported shortcuts.
-                .chain([Item::Chats, Item::Archive, Item::Player, Item::Settings])
+                .chain([
+                    Item::Chats,
+                    Item::Contacts,
+                    Item::Archive,
+                    Item::Player,
+                    Item::Settings,
+                ])
                 .filter(include)
                 .filter(|item| !top.contains(&Some(*item)))
                 .chain(self.toggle.then_some(Item::Night)),
@@ -224,7 +276,7 @@ impl Navigation {
             });
             ui.checkbox(&mut self.toggle,"Кнопка ночного режима внизу");
             ui.checkbox(&mut self.hide_archive,"Скрыть архив на панели");
-            ui.weak("Чаты, плеер и настройки остаются доступны. Контакты, звонки, плагины и избранное пока недоступны как ярлыки.");
+            ui.weak("Чаты, плеер и настройки остаются доступны. Звонки, плагины и избранное пока недоступны как ярлыки.");
             for (name, items) in [("Основная группа", &mut self.main),("Нижняя группа", &mut self.bottom)] {
                 ui.strong(name);
                 let mut swap = None;
@@ -281,7 +333,7 @@ mod tests {
             nav.visible(),
             (
                 ordered([Search, Archive, Settings, Chats]),
-                ordered([Player, Night])
+                ordered([Contacts, Player, Night])
             )
         );
         nav.read(&load(r#""maw_rail_nav_pos":1,"hide_archive":true"#), true);
@@ -291,7 +343,10 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&nav).unwrap()).unwrap();
         assert_eq!(
             reopened.visible(),
-            ([None; 6], ordered([Search, Settings, Chats, Player, Night]))
+            (
+                [None; 7],
+                ordered([Search, Settings, Chats, Contacts, Player, Night])
+            )
         );
         nav.read(&load(r#""maw_rail_nav_pos":2,"hide_archive":false"#), true);
         assert!(nav.hide_archive);
@@ -299,10 +354,43 @@ mod tests {
         assert_eq!(
             nav.visible(),
             (
-                [None; 6],
-                ordered([Archive, Search, Chats, Player, Settings, Night])
+                [None; 7],
+                ordered([Archive, Search, Chats, Contacts, Player, Settings, Night])
             )
         );
+        // Settings saved before the contact page hold six places and no contacts.
+        let mut old = serde_json::to_value(Navigation {
+            main: ordered([Chats, Archive, Player]),
+            ..Navigation::default()
+        })
+        .unwrap();
+        for list in ["main", "bottom"] {
+            old[list].as_array_mut().unwrap().truncate(6);
+        }
+        let old: Navigation = serde_json::from_value(old).unwrap();
+        let mut set = load(r#""maw_rail_items":"contacts,chats,calls,archive""#);
+        let (hide_archive, player_index) = old.write(&mut set, true).unwrap();
+        assert_eq!(
+            set.rail_items(false).collect::<Vec<_>>(),
+            ["contacts", "chats", "calls", "archive"]
+        );
+        let mut moved = Navigation::from_legacy(&set);
+        moved.apply_display(oblique_migration::Display {
+            scheme: oblique_migration::Scheme::System,
+            compact: false,
+            profile: false,
+            hide_archive,
+            player_index,
+            small_radius: None,
+        });
+        assert_eq!(moved.main, ordered([Contacts, Chats, Archive, Player]));
+        let mut long = serde_json::to_value(nav).unwrap();
+        long["main"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::Value::Null);
+        assert!(serde_json::from_value::<Navigation>(long).is_err());
+
         // The theme button is the lowest one wherever else it is listed.
         for fields in [
             r#""maw_rail_bottom_items":"archive""#,

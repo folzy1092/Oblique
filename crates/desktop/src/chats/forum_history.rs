@@ -22,6 +22,7 @@ pub(crate) struct HistoryPanel {
     selected: Option<Target>,
     pager: Pager,
     pending: Option<(PageKey, Arc<()>, Instant)>,
+    reveal: bool,
 }
 
 pub(crate) fn active_frame(input: &egui::InputState) -> bool {
@@ -44,6 +45,7 @@ impl HistoryPanel {
         self.selected = None;
         self.pending = None;
         self.pager.clear();
+        self.reveal = false;
     }
     pub(crate) fn invalidate_peer(&mut self, peer: PeerId) {
         if self.selected.is_some_and(|s| s.peer == peer) {
@@ -105,9 +107,17 @@ impl HistoryPanel {
         }
         self.pending = None;
         match result {
-            Some(page) => self.pager.apply(key, page),
+            Some(page) => {
+                let applied = self.pager.apply(key, page);
+                self.reveal = applied && key.before == 0;
+                applied
+            }
             None => self.pager.fail(key),
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_rows(&self) -> &[oblique_telegram::forum_history::Row] {
+        self.pager.rows()
     }
     /// Must be called under the directory's authoritative selected row and
     /// current visible target. No request on selection or paint alone.
@@ -178,7 +188,7 @@ impl HistoryPanel {
                     ));
                 }
                 let zone = jiff::tz::TimeZone::system();
-                ScrollArea::vertical()
+                let history_area = ScrollArea::vertical()
                     .id_salt(("history", target.scope, target.peer, target.topic))
                     .max_height(280.)
                     .show(ui, |ui| {
@@ -211,6 +221,18 @@ impl HistoryPanel {
                             });
                         }
                     });
+                // The details surface has its own vertical viewport. The first
+                // explicitly requested page can extend below its fold. Reveal
+                // the new bounded history area once, outside its inner scroll,
+                // instead of moving the user's scroll position on every frame.
+                if std::mem::take(&mut self.reveal) {
+                    ui.scroll_to_rect_animation(
+                        history_area.inner_rect,
+                        None,
+                        egui::style::ScrollAnimation::none(),
+                    );
+                    ui.ctx().request_repaint();
+                }
                 if let Some((_, _, started)) = &self.pending {
                     ui.ctx().request_repaint_after(
                         Duration::from_secs(25).saturating_sub(started.elapsed()),
