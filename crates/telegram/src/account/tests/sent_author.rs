@@ -137,3 +137,59 @@ async fn both_copies_of_a_short_reply_name_the_owner_in_every_plain_chat() {
         assert!(full.author.is_none() && full.group != 0);
     }
 }
+
+/// A row that arrives through recovery names its author like a live one.
+#[tokio::test]
+async fn a_recovered_edit_keeps_the_author_in_a_group() {
+    let mut row = text(60);
+    row.out = false;
+    row.peer_id = t::PeerChat { chat_id: 34 }.into();
+    row.from_id = Some(t::PeerUser { user_id: 7 }.into());
+    let mut edited = row.clone();
+    edited.edit_date = Some(8);
+    edited.message = "changed".into();
+    let mut next = row.clone();
+    next.id = 61;
+    let page = e::updates::Difference::Difference(t::updates::Difference {
+        new_messages: vec![row.into(), next.into()],
+        new_encrypted_messages: vec![],
+        other_updates: vec![
+            t::UpdateEditMessage {
+                message: edited.into(),
+                pts: 14,
+                pts_count: 1,
+            }
+            .into(),
+        ],
+        users: vec![user(7, false)],
+        chats: vec![e::Chat::Chat(small_group(34))],
+        state: t::updates::State { pts: 14, ..state() }.into(),
+    });
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![(
+            f::updates::GetDifference::CONSTRUCTOR_ID,
+            Ok(page.to_bytes()),
+        )]),
+    )
+    .await;
+    c.process(Input::Update(Box::new(UpdatesLike::ConnectionClosed)))
+        .await
+        .unwrap();
+    c.recover().await.unwrap();
+    let mut rows = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            Event::RecoveredMessage(m) => rows.push((true, m)),
+            Event::Message(m) => rows.push((false, m)),
+            _ => {}
+        }
+    }
+    let [(true, first), (false, second)] = &rows[..] else {
+        panic!("one recovered edit and one ordinary row");
+    };
+    assert_eq!((&*first.text, first.peer), ("changed", PeerId(-34)));
+    assert!(first.byline.author.is_some());
+    assert_eq!(first.byline.group, second.byline.group);
+}

@@ -3,6 +3,7 @@
 //! difference requests are possible. No notification operations.
 use super::*;
 use crate::dialog_mute::{DialogMute, MuteSetting, UnixTime};
+use crate::mute::Stamp;
 use DialogMute::{Explicit, Inherit, Unknown};
 use MuteSetting::{Audible, Forever, Until};
 
@@ -246,8 +247,10 @@ async fn old_packets_cannot_replace_snapshots_and_ties_revoke_before_emission() 
     let (mut rows, _) = chats::dialogs(&c.wire, false, Cursor::Start, &mut c.boxes)
         .await
         .unwrap();
-    c.mutes
-        .watch(&mut rows, SystemTime::UNIX_EPOCH + Duration::from_secs(100));
+    c.mutes.watch(
+        &mut rows,
+        Stamp::uncertain(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
+    );
     let change = |date, value| packet(date, vec![personal(target(ID), value)]);
     c.process(change(99, Some(0))).await.unwrap();
     assert!(events.try_recv().is_err());
@@ -326,7 +329,7 @@ async fn rejoined_group_needs_a_new_snapshot_even_for_the_previous_value() {
     rows[0].peer = peer;
     rows[0].group = Some(crate::GroupInfo::Partial.into());
     let clock = |sec| SystemTime::UNIX_EPOCH + Duration::from_secs(sec);
-    c.mutes.watch(&mut rows, clock(100));
+    c.mutes.watch(&mut rows, Stamp::uncertain(clock(100)));
     let change = |date| {
         packet(
             date,
@@ -357,14 +360,287 @@ async fn rejoined_group_needs_a_new_snapshot_even_for_the_previous_value() {
 }
 
 #[tokio::test]
+async fn server_state_allows_live_mute_with_a_slow_clock_but_not_older_or_future_packets() {
+    for behind in [3, 600] {
+        let server = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i32
+            + behind;
+        let reply = e::updates::Difference::Empty(t::updates::DifferenceEmpty {
+            date: server,
+            seq: 3,
+        });
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut c = authorized_fixture(
+            &a,
+            scripted(vec![
+                (
+                    f::updates::GetDifference::CONSTRUCTOR_ID,
+                    Ok(reply.to_bytes()),
+                ),
+                page(&[Some(0)]),
+            ]),
+        )
+        .await;
+        c.process(Input::Update(Box::new(UpdatesLike::ConnectionClosed)))
+            .await
+            .unwrap();
+        c.recover().await.unwrap();
+        c.command(Command::Dialogs { archived: false })
+            .await
+            .unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::Dialogs { .. })));
+        let change = |date, value| packet(date, vec![personal(target(ID), Some(value))]);
+        c.process(change(server + 1, i32::MAX)).await.unwrap();
+        expect(&mut events, Explicit(Forever));
+        c.process(change(server, 0)).await.unwrap();
+        assert!(events.try_recv().is_err());
+        c.process(change(server + 1, 0)).await.unwrap();
+        expect(&mut events, Unknown);
+        c.process(change(server + 60, i32::MAX)).await.unwrap();
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn page_before_server_sample_requires_a_strictly_newer_change_for_both_badges() {
+    for local in [100, 1300] {
+        let diff = e::updates::Difference::Difference(t::updates::Difference {
+            new_messages: vec![],
+            new_encrypted_messages: vec![],
+            other_updates: vec![],
+            chats: vec![],
+            users: vec![],
+            state: t::updates::State {
+                date: 700,
+                ..state()
+            }
+            .into(),
+        });
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut c = authorized_fixture(
+            &a,
+            scripted(vec![
+                page(&[Some(0)]),
+                (
+                    f::updates::GetDifference::CONSTRUCTOR_ID,
+                    Ok(diff.to_bytes()),
+                ),
+            ]),
+        )
+        .await;
+        let (mut rows, _) = chats::dialogs(&c.wire, false, Cursor::Start, &mut c.boxes)
+            .await
+            .unwrap();
+        rows[0].unread_mark = Some(false);
+        let stamp = Stamp::uncertain(SystemTime::UNIX_EPOCH + Duration::from_secs(local));
+        c.mutes.watch(&mut rows, stamp);
+        c.unread_marks.watch(&mut rows, stamp);
+        c.process(Input::Update(Box::new(UpdatesLike::ConnectionClosed)))
+            .await
+            .unwrap();
+        c.recover().await.unwrap();
+        let both = |date| {
+            packet(
+                date,
+                vec![
+                    personal(target(ID), Some(i32::MAX)),
+                    t::UpdateDialogUnreadMark {
+                        peer: t::DialogPeer { peer: target(ID) }.into(),
+                        saved_peer_id: None,
+                        unread: true,
+                    }
+                    .into(),
+                ],
+            )
+        };
+        for date in [699, 700, 701] {
+            c.process(both(date)).await.unwrap();
+            if date == 700 {
+                assert!(events.try_recv().is_err());
+                continue;
+            }
+            let expected = if date == 701 {
+                Explicit(Forever)
+            } else {
+                Unknown
+            };
+            assert!(
+                matches!(events.try_recv(), Ok(Event::DialogMute { peer:PeerId(ID), mute }) if mute == expected)
+            );
+            assert!(
+                matches!(events.try_recv(), Ok(Event::DialogUnreadMark { peer: PeerId(ID), marked }) if marked == (date == 701).then_some(true))
+            );
+            assert!(events.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn badge_clock_uses_elapsed_time_and_never_takes_a_reference_from_the_packet() {
+    let mut mutes = crate::mute::Loaded::default();
+    let start = Instant::now();
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    let live = |date| {
+        let Input::Update(u) = packet(date, vec![personal(target(ID), Some(0))]) else {
+            unreachable!()
+        };
+        u
+    };
+    for bad in [0, -1, i32::MAX] {
+        mutes.observe_server(bad, start);
+        assert_eq!(mutes.stamp(wall, start).date, 100);
+    }
+    let mut page = mutes.stamp(wall, start);
+    let sample = |date| page.live(&live(date));
+    assert_eq!(sample(700).date, 100);
+    mutes.observe_server(700, start);
+    let after = start + Duration::from_secs(5);
+    mutes.observe_server(703, after);
+    let now = mutes.stamp(SystemTime::UNIX_EPOCH, after);
+    assert_eq!(now.date, 705);
+    for date in [0, -1, 707, i32::MAX] {
+        assert_eq!(
+            page.reconcile(now.live(&live(date)), Some(false), Some(true), None),
+            None
+        );
+    }
+    assert_eq!(
+        page.reconcile(now.live(&live(706)), None, Some(true), None),
+        Some(true)
+    );
+    assert_eq!(page.reconcile(now, Some(true), Some(true), None), None);
+    assert_eq!(
+        page.reconcile(now.live(&live(705)), None, Some(false), None),
+        None
+    );
+    assert_eq!(page.date, 706);
+}
+
+#[tokio::test]
+async fn rejoining_after_clock_correction_rejects_both_badges_from_before_reentry() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![page(&[Some(0)])])).await;
+    let (mut rows, _) = chats::dialogs(&c.wire, false, Cursor::Start, &mut c.boxes)
+        .await
+        .unwrap();
+    let peer = PeerId(-42);
+    rows[0].peer = peer;
+    rows[0].group = Some(crate::GroupInfo::Partial.into());
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1300);
+    let stamp = Stamp::uncertain(wall);
+    c.mutes.watch(&mut rows, stamp);
+    c.unread_marks.watch(&mut rows, stamp);
+    let start = Instant::now();
+    c.mutes.observe_server(700, start);
+    let at = |seconds| start + Duration::from_secs(seconds);
+    for (elapsed, info) in [
+        (10, crate::GroupInfo::Unavailable),
+        (20, crate::GroupInfo::Partial),
+    ] {
+        let event = Event::Groups(vec![(peer, info.into())]);
+        let stamp = c.mutes.stamp(wall, at(elapsed));
+        c.mutes.groups(&event, stamp);
+        c.unread_marks.groups(&event, stamp);
+    }
+    for date in [719, 720, 721] {
+        let chat = || t::PeerChat { chat_id: 42 }.into();
+        let updates = vec![
+            personal(chat(), Some(i32::MAX)),
+            t::UpdateDialogUnreadMark {
+                peer: t::DialogPeer { peer: chat() }.into(),
+                saved_peer_id: None,
+                unread: true,
+            }
+            .into(),
+        ];
+        let Input::Update(input) = packet(date, updates) else {
+            unreachable!()
+        };
+        let stamp = c.mutes.stamp(wall, at(21)).live(&input);
+        let batch = c.boxes.process_updates(*input).unwrap();
+        assert_eq!(
+            c.mutes.changes(&batch, stamp).len(),
+            usize::from(date == 721)
+        );
+        assert_eq!(
+            c.unread_marks.changes(&batch, stamp).len(),
+            usize::from(date == 721)
+        );
+    }
+}
+
+#[tokio::test]
+async fn waiting_for_storage_does_not_move_the_dialog_snapshot_past_an_update() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![page(&[Some(0)])])).await;
+    let (mut rows, _) = chats::dialogs(&c.wire, false, Cursor::Start, &mut c.boxes)
+        .await
+        .unwrap();
+    let start = Instant::now();
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    c.mutes.observe_server(700, start);
+    let received = c.mutes.stamp(wall, start);
+    let after_flush = c.mutes.stamp(wall, start + Duration::from_secs(3));
+    c.mutes.watch(&mut rows, received);
+    let Input::Update(input) = packet(701, vec![personal(target(ID), Some(i32::MAX))]) else {
+        unreachable!()
+    };
+    let stamp = after_flush.live(&input);
+    let batch = c.boxes.process_updates(*input).unwrap();
+    assert!(matches!(
+        c.mutes.changes(&batch, stamp).as_slice(),
+        [Event::DialogMute {
+            peer: PeerId(ID),
+            mute: Explicit(Forever)
+        }]
+    ));
+}
+
+#[tokio::test]
+async fn only_a_fresh_login_can_use_the_get_state_date() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let users = || {
+        (
+            f::users::GetUsers::CONSTRUCTOR_ID,
+            Ok(vec![user(5, true)].to_bytes()),
+        )
+    };
+    let fresh = e::updates::State::State(t::updates::State {
+        date: 700,
+        ..state()
+    });
+    let mut c = prepared_fixture(
+        &a,
+        5,
+        scripted(vec![
+            users(),
+            (f::updates::GetState::CONSTRUCTOR_ID, Ok(fresh.to_bytes())),
+            users(),
+        ]),
+    )
+    .await;
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    c.authorize(Proof::SignedIn(5)).await.unwrap();
+    assert_eq!(c.mutes.stamp(wall, Instant::now()).date, 700);
+    c.transition(Auth::Login).await.unwrap();
+    assert_eq!(c.mutes.stamp(wall, Instant::now()).date, 100);
+    c.restore().await.unwrap();
+    assert_eq!(c.mutes.stamp(wall, Instant::now()).date, 100);
+}
+
+#[tokio::test]
 async fn fast_snapshot_clock_cannot_keep_a_stale_mute() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut c = authorized_fixture(&a, scripted(vec![page(&[Some(i32::MAX)])])).await;
     let (mut rows, _) = chats::dialogs(&c.wire, false, Cursor::Start, &mut c.boxes)
         .await
         .unwrap();
-    c.mutes
-        .watch(&mut rows, SystemTime::UNIX_EPOCH + Duration::from_secs(700));
+    c.mutes.watch(
+        &mut rows,
+        Stamp::uncertain(SystemTime::UNIX_EPOCH + Duration::from_secs(700)),
+    );
     let change = |date, value| packet(date, vec![personal(target(ID), Some(value))]);
     c.process(change(99, i32::MAX)).await.unwrap();
     assert!(events.try_recv().is_err());

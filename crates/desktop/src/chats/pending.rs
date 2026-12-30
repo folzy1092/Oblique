@@ -15,7 +15,8 @@ pub(super) fn row_height(ui: &Ui) -> f32 {
 pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, p: Palette) {
     let items = || m.pending.iter().filter(|item| item.peer == peer);
     let count = items().count();
-    if count == 0 {
+    let preparing = m.send_requested.get(&peer);
+    if count == 0 && preparing.is_none() {
         return;
     }
     // Reserve at most two rows even when the server is unreachable. The
@@ -23,12 +24,24 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
     let row = row_height(ui);
     // Keep room for history in short windows with a reply or warning.
     let pair = 2. * row + ui.spacing().item_spacing.y;
-    let single = count == 1 || ui.available_height() < pair + row;
+    let single = preparing.is_some() || count == 1 || ui.available_height() < pair + row;
     let height = if single { row } else { pair };
+    // Keep preparation visible outside the scroll area. Only stored
+    // intents have an id and can be retried or removed.
+    let strip = if preparing.is_some() {
+        let line = ui.text_style_height(&TextStyle::Body);
+        if count == 0 {
+            line
+        } else {
+            line + ui.spacing().item_spacing.y + row
+        }
+    } else {
+        height
+    };
     // Lay out this strip above the editor. An arriving or acknowledged
     // intent must not move the editor or its send button under the pointer.
     Panel::bottom(("pending", m.scope, peer))
-        .exact_size(height)
+        .exact_size(strip)
         .show_separator_line(false)
         .frame(
             Frame::new()
@@ -36,6 +49,23 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                 .inner_margin(Margin::symmetric(9, 0)),
         )
         .show(ui, |ui| {
+            if let Some(submitted) = preparing {
+                let mut status = String::from("Подготовка…");
+                if !unavailable
+                    && let Some(text) = submitted.preparing_preview()
+                {
+                    status.push_str("  ");
+                    status.push_str(&short_line(text, 36));
+                }
+                ui.add(
+                    Label::new(RichText::new(status).color(p.muted))
+                        .truncate()
+                        .selectable(false),
+                );
+                if count == 0 {
+                    return;
+                }
+            }
             // Discard the previous offset immediately when the queue shrinks
             // to fit. Otherwise the sole remaining row disappears for a frame.
             let mut area = ScrollArea::vertical().id_salt(("queue", m.scope, peer));
@@ -201,6 +231,139 @@ mod tests {
             })
             .next_back()
             .expect("fully visible button")
+    }
+
+    fn prepare(ctx: &Context, model: &mut Model, text: &str) -> oblique_telegram::Command {
+        model.update_composer(ctx, CHAT, text.into());
+        model.request_send(CHAT);
+        model.confirm_send();
+        let cmd = model.commands.pop().unwrap();
+        assert!(matches!(
+            &cmd,
+            oblique_telegram::Command::Send { peer: CHAT, .. }
+        ));
+        cmd
+    }
+
+    fn labels(frame: &egui::FullOutput) -> impl Iterator<Item = &str> {
+        frame.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn preparing_hands_off_one_preview_to_pending_without_moving_the_editor() {
+        let ctx = Context::default();
+        let mut m = queue(0);
+        let editor = chat_keys::composer_id(m.scope, CHAT);
+        for _ in 0..3 {
+            render(&ctx, &mut m, vec![]).drop_without_applying_deltas();
+        }
+        let original = ctx.read_response(editor).unwrap().rect;
+        let cmd = prepare(&ctx, &mut m, "Первая\nстрока");
+        m.update_composer(&ctx, CHAT, "Следующая".into());
+        let frame = render(&ctx, &mut m, vec![]);
+        hit(&frame, "Подготовка…  Первая строка");
+        assert!(!labels(&frame).any(|s| matches!(s, "Повторить" | "Отменить повтор")));
+        assert_eq!(ctx.read_response(editor).unwrap().rect, original);
+        frame.drop_without_applying_deltas();
+        let oblique_telegram::Command::Send {
+            request,
+            text,
+            options,
+            ..
+        } = &cmd
+        else {
+            unreachable!()
+        };
+        m.ingest(
+            m.scope,
+            Event::Pending {
+                options: *options,
+                request: Some(*request),
+                peer: CHAT,
+                random_id: 7,
+                text: text.clone(),
+            },
+        );
+        let frame = render(&ctx, &mut m, vec![]);
+        hit(&frame, "Ожидает подтверждения  Первая строка");
+        hit(&frame, "Повторить");
+        assert!(!labels(&frame).any(|s| s.starts_with("Подготовка…")));
+        assert_eq!(labels(&frame).filter(|s| s.contains("Первая")).count(), 1);
+        assert_eq!(ctx.read_response(editor).unwrap().rect, original);
+        assert!(m.commands.is_empty());
+        frame.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn a_private_submission_stays_hidden_after_new_input_and_a_refusal_clears_the_status() {
+        for secret in ["pin=0000", "фрагмент"] {
+            private_submission(secret);
+        }
+    }
+
+    fn private_submission(secret: &str) {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut m = queue(0);
+        // Even a fragment no longer matching a signature stays volatile.
+        m.update_composer(&ctx, CHAT, "pin=0000".into());
+        let cmd = prepare(&ctx, &mut m, secret);
+        assert!(m.guard.transient(CHAT));
+        m.update_composer(&ctx, CHAT, "Обычное сообщение".into());
+        assert!(!m.guard.transient(CHAT));
+        let mut frame = render(&ctx, &mut m, vec![]);
+        hit(&frame, "Подготовка…");
+        assert!(!labels(&frame).any(|s| s.contains(secret)));
+        let nodes = frame.platform_output.accesskit_update.take().unwrap().nodes;
+        for (_, node) in nodes {
+            assert!(
+                ![node.label(), node.value(), node.description()]
+                    .into_iter()
+                    .flatten()
+                    .any(|s| s.contains(secret))
+            );
+        }
+        frame.drop_without_applying_deltas();
+        m.ingest(
+            m.scope,
+            cmd.failure_scope().failed(oblique_telegram::Failure::Busy),
+        );
+        let frame = render(&ctx, &mut m, vec![]);
+        assert!(!labels(&frame).any(|s| s.contains(secret) || s.starts_with("Подготовка…")));
+        assert_eq!(m.composer(CHAT), "Обычное сообщение");
+        assert!(m.commands.is_empty());
+        frame.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn preparing_is_short_and_visible_above_a_long_queue_only_in_its_chat() {
+        let ctx = Context::default();
+        let mut m = queue(128);
+        let text = format!("Старт{}Хвост", "\n".repeat(34));
+        let _cmd = prepare(&ctx, &mut m, &text);
+        for _ in 0..2 {
+            render(&ctx, &mut m, vec![]).drop_without_applying_deltas();
+        }
+        let frame = render(&ctx, &mut m, vec![]);
+        let status = hit(&frame, "Подготовка…  Старт…");
+        let retry = hit(&frame, "Повторить");
+        assert!(status.y < retry.y);
+        hit(&frame, "Отменить повтор");
+        assert!(m.commands.is_empty());
+        frame.drop_without_applying_deltas();
+        m.dialogs.iter_mut().find(|d| d.peer == CHAT).unwrap().group =
+            Some(oblique_telegram::GroupInfo::Unavailable.into());
+        let frame = render(&ctx, &mut m, vec![]);
+        hit(&frame, "Подготовка…");
+        assert!(!labels(&frame).any(|s| s.starts_with("Подготовка…  Старт")));
+        frame.drop_without_applying_deltas();
+        m.open(PeerId(2));
+        let frame = render(&ctx, &mut m, vec![]);
+        assert!(!labels(&frame).any(|s| s.starts_with("Подготовка…")));
+        frame.drop_without_applying_deltas();
     }
 
     #[test]

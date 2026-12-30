@@ -218,7 +218,13 @@ async fn difference_revokes_without_replaying_and_inbox_does_not_change_the_mark
         other_updates: vec![mark(target(ID), false).into()],
         users: vec![],
         chats: vec![],
-        state: state().into(),
+        // The inbox packet below has already advanced the common cursor.
+        state: t::updates::State {
+            pts: 11,
+            date: 101,
+            ..state()
+        }
+        .into(),
     });
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut c = authorized_fixture(
@@ -266,7 +272,9 @@ async fn difference_revokes_without_replaying_and_inbox_does_not_change_the_mark
     ))))
     .await
     .unwrap();
+    assert_eq!(c.boxes.get_difference().unwrap().pts, 11);
     c.process(Input::Deadline).await.unwrap();
+    assert_eq!(c.boxes.session_state().pts, 11);
     expect(&mut events, PeerId(ID), None);
 }
 

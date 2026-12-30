@@ -51,8 +51,7 @@ pub(crate) fn row_key(raw: &e::Message) -> (Option<&e::Peer>, i32) {
 }
 
 // Grammers 0.12's message box assumes these TL variants have matching
-// scopes. Validate before dispatch to its accounting code. A missing peer
-// can identify a non-channel row only.
+// scopes. Validate before dispatch to its accounting code.
 pub(crate) fn check_update_peers(updates: &[e::Update]) -> Result<(), Failure> {
     if updates.len() > 10_000 {
         return Err(Failure::Protocol);
@@ -61,7 +60,15 @@ pub(crate) fn check_update_peers(updates: &[e::Update]) -> Result<(), Failure> {
         let (peer, channel) = match update {
             e::Update::NewMessage(u) => (row_key(&u.message).0, false),
             e::Update::EditMessage(u) => (row_key(&u.message).0, false),
-            e::Update::NewChannelMessage(u) => (row_key(&u.message).0, true),
+            e::Update::NewChannelMessage(u) => {
+                // Grammers ignores the pts of a peerless messageEmpty. It
+                // projects no row. A peerless edit could revoke unrelated
+                // rows, so it still requires a channel below.
+                let Some(peer) = row_key(&u.message).0 else {
+                    continue;
+                };
+                (Some(peer), true)
+            }
             e::Update::EditChannelMessage(u) => (row_key(&u.message).0, true),
             e::Update::ReadHistoryInbox(u) => (Some(&u.peer), false),
             e::Update::ReadHistoryOutbox(u) => (Some(&u.peer), false),
