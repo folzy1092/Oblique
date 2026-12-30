@@ -24,6 +24,7 @@ mod profile;
 mod roster;
 mod setup;
 mod theme;
+mod typing_state;
 mod updates;
 mod view;
 mod wizard;
