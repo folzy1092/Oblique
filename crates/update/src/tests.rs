@@ -614,6 +614,27 @@ fn an_unreadable_leftover_does_not_block_a_later_release() {
     assert_eq!(fs::read(&path).unwrap(), f.data);
 }
 
+#[test]
+fn an_empty_file_with_another_name_is_not_a_leftover() {
+    for (at, name) in [
+        (state::Step::ReceiptCreated, TEMP),
+        (state::Step::PayloadCreated, state::PAYLOAD),
+    ] {
+        let f = Fixture::new(Platform::WINDOWS);
+        f.interrupt(at);
+        let path = f.dir.join(name);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        let other = f.dir.parent().unwrap().join("other");
+        fs::hard_link(&path, &other).unwrap();
+        let result = f.verify().and_then(|update| update.stage());
+        assert_eq!(result, Err(Error::UnsafePath));
+        assert!(path.exists() && other.exists());
+        fs::remove_file(&other).unwrap();
+        f.verify().unwrap().stage().unwrap();
+        assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+    }
+}
+
 /// Like the payload above, but the creation failed one step earlier.
 #[cfg(unix)]
 #[test]

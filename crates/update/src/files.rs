@@ -180,15 +180,29 @@ pub(super) fn private_file(dir: &Dir, name: &str) -> Result<File, Error> {
 
 /// Whether a file of an unfinished copy may be removed. Creation can fail
 /// after the file exists but before it has its access list. It is then still
-/// empty and gives no handle to read. Keep anything else that is not an
-/// ordinary private file.
+/// empty, has one name and gives no handle to read. Keep anything else that
+/// is not an ordinary private file.
 pub(super) fn leftover(dir: &Dir, name: &str) -> Result<Option<File>, Error> {
     let meta = dir.symlink_metadata(name)?;
     ordinary(&meta)?;
-    if meta.is_file() && meta.len() == 0 {
-        return Ok(None);
+    if !meta.is_file() || meta.len() != 0 {
+        return private_file(dir, name).map(Some);
     }
-    private_file(dir, name).map(Some)
+    // Only a handle knows the number of names here. Ask for no access to the
+    // data, which the refused access list may not grant.
+    #[cfg(windows)]
+    let meta = {
+        use cap_std::fs::OpenOptionsExt;
+        let mut options = OpenOptions::new();
+        options.access_mode(0).follow(FollowSymlinks::No);
+        let after = dir.open_with(name, &options)?.metadata()?;
+        unchanged(&meta, &after)?;
+        after
+    };
+    if !meta.is_file() || meta.len() != 0 || meta.nlink() != 1 {
+        return Err(Error::UnsafePath);
+    }
+    Ok(None)
 }
 
 pub(super) fn create(dir: &Dir, name: &str) -> Result<File, Error> {
