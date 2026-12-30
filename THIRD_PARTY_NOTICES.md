@@ -4,13 +4,14 @@ Oblique is an independent unofficial Telegram client, licensed GPL-3.0-or-later.
 The Telegram Desktop Authors (2014–2026), MawGram, exDesktop, exteraGram and
 AyuGram contributors retain the rights to their respective work. We use
 [MawGram 0.7.0](https://github.com/folzy1092/MawGram/tree/005e8da85278b1840fb67e38e31a21a6d253cd76)
-as a behavioural and settings compatibility reference. `LEGAL` and
-`LICENSE.MawGram` preserve its upstream notices verbatim. The source tree
-keeps `LICENSE.MawGram` in `docs/`. Packaged builds put it beside this file.
+as a behavioural and settings compatibility reference. [LEGAL](LEGAL) and
+[LICENSE.MawGram](https://github.com/folzy1092/MawGram/blob/005e8da85278b1840fb67e38e31a21a6d253cd76/LICENSE)
+preserve its upstream notices verbatim. The license is at `docs/LICENSE.MawGram`
+in the source tree and `LICENSE.MawGram` beside this file in packaged builds.
 The upstream OpenSSL exception concerns the covered upstream code only.
 No Telegram logo, upstream application credentials, Python SDK or compiled
-MawGram client is included. See docs/mawgram.gitlinks for the reference tree's
-submodules. Those gitlinks are inventory data, not linked libraries.
+MawGram client is included. The Oblique source file `docs/mawgram.gitlinks`
+lists the reference tree's submodules for inventory purposes only.
 
 The HSL palette in crates/desktop/src/theme.rs adapts the tonal roles from
 [mawwki/lib_ui, style_core.cpp](https://github.com/mawwki/lib_ui/blob/71a6895cd9a525109865867744d6479470082fab/ui/style/style_core.cpp)
@@ -20,11 +21,21 @@ The user interface and settings rules were written for Oblique. Their
 reference is the MawGram snapshot above, including extera_config.cpp and
 maw_presets_store.cpp. They do not include the original executable.
 
-The Rust hover interpolation and optional Glass outlines in
-`crates/desktop/src/chats.rs` and `theme.rs` use the SpatialDefault curve
-parameters from `Telegram/SourceFiles/extera/maw_motion.h` and outline
-colors from `maw_glass.cpp` in the same MawGram 0.7.0 snapshot. Credit to
-the MawGram contributors under GPL-3.0-or-later.
+The Rust chat view and theme in `crates/desktop/src/chats.rs` and `theme.rs`
+adapt the following details from `Telegram/SourceFiles/` in MawGram 0.7.0
+(`005e8da`). Credit to the MawGram contributors and The Telegram Desktop
+Authors under GPL-3.0-or-later.
+
+* Hover interpolation uses the SpatialDefault curve parameters from
+  `extera/maw_motion.h`.
+* Glass bubble fills and optional outline colors follow `PaintGlassBubble`
+  in [extera/maw_glass.cpp](https://github.com/folzy1092/MawGram/blob/005e8da85278b1840fb67e38e31a21a6d253cd76/Telegram/SourceFiles/extera/maw_glass.cpp#L1203-L1287).
+  Standalone bubbles use `CornerRadius` from that file and the rule for
+  large corners in [ui/chat/message_bubble.cpp](https://github.com/folzy1092/MawGram/blob/005e8da85278b1840fb67e38e31a21a6d253cd76/Telegram/SourceFiles/ui/chat/message_bubble.cpp#L353-L369).
+* [ui/chat/chat.style](https://github.com/folzy1092/MawGram/blob/005e8da85278b1840fb67e38e31a21a6d253cd76/Telegram/SourceFiles/ui/chat/chat.style)
+  defines `bubbleRadiusLarge` (16px) and `msgMaxWidth` (430px). Oblique
+  adapts the default width limit for plain text bubbles from
+  [history/view/history_view_message.cpp](https://github.com/folzy1092/MawGram/blob/005e8da85278b1840fb67e38e31a21a6d253cd76/Telegram/SourceFiles/history/view/history_view_message.cpp#L6989-L6997).
 
 The local secret classifier in `crates/desktop/src/paste_guard/detect.rs`
 adapts [MawGram's LooksLikeSecret](https://github.com/folzy1092/MawGram/blob/005e8da85278b1840fb67e38e31a21a6d253cd76/Telegram/SourceFiles/extera/exd_safety.cpp)

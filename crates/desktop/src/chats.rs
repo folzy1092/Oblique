@@ -878,7 +878,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut clicked = None;
     let mut save = None;
     let width = ui.available_width();
-    let bubble_width = (width * 0.81).clamp(150., 670.);
+    // MawGram 005e8da8, ui/chat/chat.style msgMaxWidth. The history
+    // renders text, without the wide-post and media layout exceptions.
+    let bubble_width = (width * 0.81).clamp(150., 430.);
     t.heights.prepare(bubble_width, t.rows.len());
     let mut area = ScrollArea::vertical()
         .id_salt(("history", m.scope, peer))
@@ -924,10 +926,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 break;
             }
             let message = &t.rows[index];
+            let colors = if message.outgoing {
+                p.outgoing
+            } else {
+                p.incoming
+            };
             let suffix = message_clock(message.date, message.edited, p.seconds, &zone);
-            let stamp = ui
-                .painter()
-                .layout_no_wrap(suffix, FontId::proportional(11.5), p.muted);
+            let stamp =
+                ui.painter()
+                    .layout_no_wrap(suffix, FontId::proportional(11.5), colors.stamp);
             let space = stamp.size().x + 39.;
             let label = match &message.document {
                 Some(file) => format!(
@@ -942,7 +949,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             let galley = ui.painter().layout(
                 label,
                 FontId::proportional(15.),
-                p.text,
+                colors.text,
                 (bubble_width - space).max(70.),
             );
             let size = vec2(
@@ -1030,26 +1037,24 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             }
             ui.painter().rect(
                 bubble,
-                p.bubble,
-                if message.outgoing { p.selected } else { p.high },
-                if message.outgoing {
-                    p.outgoing_border
-                } else {
-                    p.incoming_border
-                },
+                p.bubble_radius,
+                colors.fill,
+                colors.border,
                 egui::StrokeKind::Inside,
             );
             if highlighted == Some(message.id.0) {
                 ui.painter().rect_stroke(
                     bubble,
-                    p.bubble,
+                    p.bubble_radius,
                     Stroke::new(2., p.primary),
                     egui::StrokeKind::Inside,
                 );
             }
             ui.painter_at(bubble)
-                .galley(bubble.min + vec2(13., 9.), galley, p.text);
-            indicators::paint_stamp(ui, bubble, stamp, p);
+                .galley(bubble.min + vec2(13., 9.), galley, colors.text);
+            let mut stamp_palette = p;
+            stamp_palette.muted = colors.stamp;
+            indicators::paint_stamp(ui, bubble, stamp, stamp_palette);
         }
         ui.set_height(t.heights.top(n));
     });
@@ -1607,6 +1612,70 @@ mod appearance_tests {
     }
 
     #[test]
+    fn long_messages_wrap_inside_the_width_limit_and_leave_room_for_the_stamp() {
+        let mut model = Model::new(Scope {
+            account: AccountId(1),
+            generation: 1,
+        });
+        let peer = PeerId(1);
+        fixture::load(&mut model, 2, 2);
+        let timeline = model.timelines.get_mut(&peer).unwrap();
+        timeline.passive = true;
+        let text = "Ш".repeat(120);
+        timeline.rows[1].text = text.clone();
+        timeline.rows[1].edited = true;
+        for width in [320., 1440.] {
+            let mut size = None;
+            for edited_icon in [false, true] {
+                let theme = Theme {
+                    mode: Mode::Glass,
+                    opacity: 95,
+                    edited_icon,
+                    seconds: true,
+                    ..Default::default()
+                };
+                let p = theme.palette(true);
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 720.))),
+                    ..Default::default()
+                };
+                let frame = Context::default().run_ui(input, |ui| {
+                    p.apply(ui);
+                    history(ui, &mut model, peer, p, theme);
+                });
+                let bubble = frame
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Rect(r) if r.fill == p.outgoing.fill => Some(r.rect),
+                        _ => None,
+                    })
+                    .unwrap();
+                let limit = (width * 0.81).min(430.);
+                assert!((limit - 20. ..=limit).contains(&bubble.width()));
+                assert_eq!(*size.get_or_insert(bubble), bubble);
+                let mut labels = frame.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Text(t) if bubble.contains_rect(t.visual_bounding_rect()) => Some(t),
+                    _ => None,
+                });
+                let body = labels.next().unwrap();
+                let clock = labels.next().unwrap();
+                assert_eq!(body.galley.text(), text);
+                assert!(body.galley.rows.len() > 1);
+                assert_eq!(clock.galley.text().matches(':').count(), 2);
+                assert_eq!(
+                    clock.galley.text().starts_with(indicators::EDITED),
+                    !edited_icon
+                );
+                assert_eq!(clock.galley.job.sections[0].format.color, p.outgoing.stamp);
+                assert!(body.visual_bounding_rect().right() < clock.visual_bounding_rect().left());
+                frame.drop_without_applying_deltas();
+            }
+        }
+        assert!(model.timelines[&peer].passive && model.commands.is_empty());
+    }
+
+    #[test]
     fn glass_edges_follow_theme_without_reflow_or_commands() {
         let mut model = Model::new(Scope {
             account: AccountId(1),
@@ -1668,7 +1737,10 @@ mod appearance_tests {
                                     _ => None,
                                 })
                                 .unwrap();
-                            get(if msg.outgoing { p.selected } else { p.high }, center)
+                            let colors = if msg.outgoing { p.outgoing } else { p.incoming };
+                            let bubble = get(colors.fill, center);
+                            assert_eq!(bubble.corner_radius, p.bubble_radius.into());
+                            bubble
                         })
                         .collect::<Vec<_>>();
                     let size = (field, composer.rect, bubbles[0].rect, bubbles[1].rect);

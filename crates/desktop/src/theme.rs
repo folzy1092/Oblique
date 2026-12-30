@@ -1,6 +1,6 @@
 //! HSL roles adapted from mawwki/lib_ui 71a6895, ui/style/style_core.cpp.
-//! Motion timing and Glass strokes follow MawGram 005e8da8,
-//! extera/maw_motion.h and extera/maw_glass.cpp.
+//! Motion, Glass and message bubbles follow MawGram 005e8da8,
+//! extera/maw_motion.h, extera/maw_glass.cpp and ui/chat/message_bubble.cpp.
 //! Copyright (c) 2014-2026 The Telegram Desktop Authors. GPL-3.0-or-later.
 use eframe::egui::{self, Color32 as Color, RichText, Stroke};
 use serde::{Deserialize, Serialize};
@@ -157,7 +157,9 @@ pub struct Palette {
     pub muted: Color,
     pub danger: Color,
     pub round: u8,
-    pub bubble: u8,
+    pub bubble_radius: u8,
+    pub incoming: Bubble,
+    pub outgoing: Bubble,
     pub expressive: bool,
     pub shape: u8,
     pub spin: bool,
@@ -168,8 +170,58 @@ pub struct Palette {
     pub motion: bool,
     pub hover: Option<Hover>,
     panel_border: Stroke,
-    pub incoming_border: Stroke,
-    pub outgoing_border: Stroke,
+}
+
+#[derive(Clone, Copy)]
+pub struct Bubble {
+    pub fill: Color,
+    pub border: Stroke,
+    pub text: Color,
+    pub stamp: Color,
+}
+
+fn contrast(a: Color, b: Color) -> f32 {
+    let luminance = |c| {
+        let [r, g, b, _] = egui::Rgba::from(c).to_array();
+        0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    a.max(b) / a.min(b)
+}
+
+impl Bubble {
+    fn new(fill: Color, surface: Color, text: Color, muted: Color) -> Self {
+        // Evaluate the composited solid surface once per palette. Studio
+        // wallpaper pixels vary independently and are not sampled here.
+        let background = surface.blend(fill);
+        let text = if contrast(text, background) >= 4.5 {
+            text
+        } else if contrast(Color::WHITE, background) >= 4.5 {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        };
+        let stamp = if contrast(muted, background) >= 4.5 {
+            muted
+        } else {
+            text
+        };
+        Self {
+            fill,
+            border: Stroke::NONE,
+            text,
+            stamp,
+        }
+    }
+}
+
+// Maw::Glass::BlendColors truncates each sRGB channel before setting alpha.
+fn blend(a: [u8; 3], b: [u8; 3], t: f64) -> Color {
+    let [r, g, b] = std::array::from_fn(|i| {
+        let x = f64::from(a[i]);
+        (x + (f64::from(b[i]) - x) * t) as u8
+    });
+    Color::from_rgb(r, g, b)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -325,6 +377,37 @@ impl Theme {
         before != *self
     }
 
+    // PaintGlassBubble, normal messages. The history has no Telegram
+    // selection ranges or per-chat color files. Use the built-in msgInBg
+    // from ui/colors.palette and Resources/night.tdesktop-theme.
+    fn bubble_fills(self, dark: bool, high: Color, selected: Color) -> (Color, Color) {
+        match self.mode {
+            Mode::Glass => {
+                let alpha = f32::from(self.opacity.clamp(20, 95)) / 100.;
+                let incoming = if dark {
+                    blend([34, 32, 40], [24, 37, 51], 0.25)
+                } else {
+                    Color::WHITE
+                };
+                let outgoing = blend([255; 3], self.accent, if dark { 0.22 } else { 0.35 });
+                let out_alpha = alpha * if dark { 0.42 } else { 0.72 };
+                (
+                    incoming.gamma_multiply((alpha - 0.08).max(0.28)),
+                    outgoing.gamma_multiply(out_alpha.clamp(0.16, 0.72)),
+                )
+            }
+            Mode::Base if dark => (
+                blend([28, 27, 34], self.accent, 0.08),
+                blend([38, 34, 46], self.accent, 0.38),
+            ),
+            Mode::Base => (
+                blend([248, 247, 252], self.accent, 0.08),
+                blend([234, 228, 242], self.accent, 0.30),
+            ),
+            Mode::Expressive | Mode::Classic => (high, selected),
+        }
+    }
+
     pub fn palette(self, system_dark: bool) -> Palette {
         let dark = self.night.unwrap_or(system_dark);
         let motion = self.motion_enabled();
@@ -348,7 +431,7 @@ impl Theme {
                 (a * 1.36, 0.845),
             ]
         };
-        let [surface, low, panel, high, highest] = std::array::from_fn(|i| {
+        let [mut surface, mut low, mut panel, mut high, highest] = std::array::from_fn(|i| {
             let (sat, l) = tones[i];
             hsl(
                 h,
@@ -360,27 +443,60 @@ impl Theme {
                 l,
             )
         });
+        let mut primary = if dark {
+            hsl(h, (p * 1.15).clamp(0.20, 0.78), 0.76)
+        } else {
+            hsl(h, (p * 1.12).clamp(0.22, 0.76), 0.44)
+        };
+        let mut selected = if dark {
+            hsl(h, (s * 0.8 + 0.08).clamp(0.14, 0.52), 0.27)
+        } else {
+            hsl(h, (s * 0.85 + 0.1).clamp(0.16, 0.58), 0.87)
+        };
+        if self.mode == Mode::Classic {
+            surface = if dark {
+                Color::from_rgb(14, 22, 33)
+            } else {
+                Color::from_rgb(207, 226, 222)
+            };
+            low = if dark {
+                Color::from_rgb(23, 33, 43)
+            } else {
+                Color::WHITE
+            };
+            panel = low;
+            high = if dark {
+                Color::from_rgb(36, 47, 61)
+            } else {
+                Color::from_gray(240)
+            };
+            primary = if dark {
+                Color::from_rgb(100, 181, 239)
+            } else {
+                Color::from_rgb(26, 114, 172)
+            };
+            selected = if dark {
+                Color::from_rgb(43, 82, 120)
+            } else {
+                Color::from_rgb(210, 234, 250)
+            };
+        }
+        let text = hsl(h, a * 0.55, if dark { 0.97 } else { 0.10 });
+        let muted = hsl(h, a * 0.75, if dark { 0.73 } else { 0.34 });
+        let (incoming, outgoing) = self.bubble_fills(dark, high, selected);
         let mut pal = Palette {
             surface,
             low,
             panel,
             high,
             highest,
-            primary: if dark {
-                hsl(h, (p * 1.15).clamp(0.20, 0.78), 0.76)
-            } else {
-                hsl(h, (p * 1.12).clamp(0.22, 0.76), 0.44)
-            },
+            primary,
             on_primary: if dark {
                 hsl(h, p * 0.55, 0.14)
             } else {
                 Color::WHITE
             },
-            selected: if dark {
-                hsl(h, (s * 0.8 + 0.08).clamp(0.14, 0.52), 0.27)
-            } else {
-                hsl(h, (s * 0.85 + 0.1).clamp(0.16, 0.58), 0.87)
-            },
+            selected,
             secondary: if dark {
                 hsl(h + 0.05, (s * 0.55 + 0.05).clamp(0.1, 0.36), 0.22)
             } else {
@@ -392,8 +508,8 @@ impl Theme {
                 hsl(h + 0.1, (s * 0.68 + 0.08).clamp(0.14, 0.48), 0.88)
             },
             outline: hsl(h, a * 1.15, if dark { 0.46 } else { 0.52 }),
-            text: hsl(h, a * 0.55, if dark { 0.97 } else { 0.10 }),
-            muted: hsl(h, a * 0.75, if dark { 0.73 } else { 0.34 }),
+            text,
+            muted,
             danger: if dark {
                 Color::from_rgb(255, 183, 167)
             } else {
@@ -404,7 +520,15 @@ impl Theme {
                 Mode::Base => 11,
                 _ => 20,
             },
-            bubble: self.radius.min(32),
+            // Standalone rows use Large corners. chat.style sets the
+            // normal radius to 16, and only MD3E raises that floor to 22.
+            bubble_radius: match self.mode {
+                Mode::Expressive => self.radius.clamp(22, 28),
+                Mode::Glass | Mode::Base => self.radius.clamp(16, 28),
+                Mode::Classic => 9,
+            },
+            incoming: Bubble::new(incoming, surface, text, muted),
+            outgoing: Bubble::new(outgoing, surface, text, muted),
             shape: self.shape.min(8),
             spin: self.spin && motion,
             seconds: self.seconds,
@@ -418,45 +542,11 @@ impl Theme {
                 speed: self.speed,
             }),
             panel_border: Stroke::NONE,
-            incoming_border: Stroke::NONE,
-            outgoing_border: Stroke::NONE,
         };
-        if self.mode == Mode::Classic {
-            pal.surface = if dark {
-                Color::from_rgb(14, 22, 33)
-            } else {
-                Color::from_rgb(207, 226, 222)
-            };
-            pal.low = if dark {
-                Color::from_rgb(23, 33, 43)
-            } else {
-                Color::WHITE
-            };
-            pal.panel = pal.low;
-            pal.high = if dark {
-                Color::from_rgb(36, 47, 61)
-            } else {
-                Color::from_gray(240)
-            };
-            pal.primary = if dark {
-                Color::from_rgb(100, 181, 239)
-            } else {
-                Color::from_rgb(26, 114, 172)
-            };
-            pal.selected = if dark {
-                Color::from_rgb(43, 82, 120)
-            } else {
-                Color::from_rgb(210, 234, 250)
-            };
-            pal.bubble = 9;
-        }
         if self.mode == Mode::Glass {
-            let alpha = (self.opacity.clamp(20, 100) as f32) / 100.;
             pal.panel = pal
                 .panel
                 .gamma_multiply(self.panel_opacity.clamp(15, 95) as f32 / 100.);
-            pal.selected = pal.selected.gamma_multiply(alpha);
-            pal.high = pal.high.gamma_multiply(alpha);
             if self.glass_border {
                 let [r, g, b] = self
                     .accent
@@ -464,9 +554,9 @@ impl Theme {
                     .map(|v| v as u8);
                 pal.panel_border =
                     Stroke::new(1., Color::from_white_alpha(if dark { 28 } else { 110 }));
-                pal.incoming_border =
+                pal.incoming.border =
                     Stroke::new(1., Color::from_white_alpha(if dark { 36 } else { 125 }));
-                pal.outgoing_border = Stroke::new(
+                pal.outgoing.border = Stroke::new(
                     1.,
                     Color::from_rgba_unmultiplied(r, g, b, if dark { 70 } else { 120 }),
                 );
@@ -529,6 +619,112 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_opacity_changes_only_message_colors() {
+        let glass = Theme {
+            mode: Mode::Glass,
+            glass_border: true,
+            panel_opacity: 42,
+            opacity: 54,
+            ..Default::default()
+        };
+        // Color32 stores premultiplied bytes. At the MawGram default the
+        // incoming alpha is 46%, outgoing is 22.68% at night or 38.88% by day.
+        for (dark, incoming, outgoing) in [
+            (true, [14, 15, 19, 117], [53, 53, 53, 58]),
+            (false, [117; 4], [87, 85, 86, 99]),
+        ] {
+            let p = glass.palette(dark);
+            assert_eq!(p.incoming.fill.to_array(), incoming);
+            assert_eq!(p.outgoing.fill.to_array(), outgoing);
+            assert_eq!((p.high.a(), p.selected.a(), p.panel.a()), (255, 255, 107));
+            for (opacity, in_a, out_a) in [
+                (0, 71, 41),
+                (20, 71, 41),
+                (95, 222, if dark { 102 } else { 174 }),
+                (255, 222, if dark { 102 } else { 174 }),
+            ] {
+                let changed = Theme { opacity, ..glass }.palette(dark);
+                assert_eq!(changed.incoming.fill.a(), in_a);
+                assert_eq!(changed.outgoing.fill.a(), out_a);
+                assert_eq!(changed.panel, p.panel);
+                assert_eq!(changed.high, p.high);
+                assert_eq!(changed.selected, p.selected);
+                assert_eq!(changed.incoming.border, p.incoming.border);
+                assert_eq!(changed.outgoing.border, p.outgoing.border);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_bubbles_have_distinct_mode_fills_and_large_corner_limits() {
+        for (radius, expected) in [
+            (3, [16, 22, 16, 9]),
+            (18, [18, 22, 18, 9]),
+            (25, [25, 25, 25, 9]),
+            (255, [28, 28, 28, 9]),
+        ] {
+            for (mode, expected) in Mode::ALL.into_iter().zip(expected) {
+                for dark in [false, true] {
+                    let p = Theme {
+                        mode,
+                        radius,
+                        ..Default::default()
+                    }
+                    .palette(dark);
+                    assert_eq!(p.bubble_radius, expected);
+                    let fills = (p.incoming.fill, p.outgoing.fill);
+                    match mode {
+                        Mode::Glass => (),
+                        Mode::Base if dark => assert_eq!(
+                            fills,
+                            (Color::from_rgb(39, 36, 43), Color::from_rgb(86, 78, 87))
+                        ),
+                        Mode::Base => assert_eq!(
+                            fills,
+                            (
+                                Color::from_rgb(241, 239, 244),
+                                Color::from_rgb(213, 204, 216)
+                            )
+                        ),
+                        Mode::Expressive | Mode::Classic => assert_eq!(fills, (p.high, p.selected)),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bubble_text_and_clocks_keep_contrast_on_the_composited_surface() {
+        assert!((contrast(Color::WHITE, Color::BLACK) - 21.).abs() < 0.00001);
+        for mode in Mode::ALL {
+            for dark in [false, true] {
+                for accent in [
+                    [166, 151, 156],
+                    [0; 3],
+                    [255; 3],
+                    [255, 255, 0],
+                    [0, 0, 255],
+                ] {
+                    for opacity in [20, 54, 95] {
+                        let p = Theme {
+                            mode,
+                            accent,
+                            opacity,
+                            ..Default::default()
+                        }
+                        .palette(dark);
+                        for b in [p.incoming, p.outgoing] {
+                            let bg = p.surface.blend(b.fill);
+                            assert!(contrast(b.text, bg) >= 4.5);
+                            assert!(contrast(b.stamp, bg) >= 4.5);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fn click_control(
         controls: fn(&mut Theme, &mut egui::Ui) -> bool,

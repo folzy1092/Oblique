@@ -2,38 +2,47 @@
 
 Независимый неофициальный клиент Telegram на Rust. Авторы порта и
 сопровождающие — **@matveykurtov и @cocainemodel**. Лицензия GPL-3.0-or-later.
-[English](#english) · [План](PLAN.md) · [Объём и проверки](SCOPE.tsv)
-· [Сборка](docs/PACKAGING.md) · [Защита данных](SECURITY_REGISTER.md)
+[English](#english) · [План][plan] · [Объём и проверки][scope]
+· [Сборка][packaging] · [Защита данных][security]
+· [Лицензии](#license-and-attribution)
 
 **Альфа-версия для изолированного тестирования.** Сохраните MawGram и его
 профиль. Подключение семи действующих сеансов без повторного входа
 заблокировано. Не используйте личные данные, не копируйте файлы авторизации
 и не запускайте оба приложения с одним профилем.
 
-[Какие сеансы сохраняются и как это проверено](docs/reviews/session-compatibility.md).
+[Какие сеансы сохраняются и как это проверено][sessions].
 В разделе «Аккаунты» видны только локальные записи Oblique. Список можно
 переупорядочить без смены активного аккаунта. Для новых подключений нужен
 отдельный вход в Telegram.
 
 ## Проверка установщика без входа
 
-После [проверки архива](docs/PACKAGING.md#check-a-download-before-opening-it)
-выберите один из двух сценариев. Для каждого используйте новую тестовую
-учётную запись ОС. Если профиль уже создан, Oblique откроет экран разблокировки.
+**Документы вашей сборки.** Ссылки на инструкции ведут в ветку `main`
+[проекта на GitHub][repo]. В пакете рядом с этим README лежит `BUILD.json`.
+В нём `source` ведёт к исходникам сборки, а `source_commit` содержит полный
+хеш коммита. Без сети распакуйте архив исходников из комплекта сборки.
+Его имя указано в `source_archive.file`. В обоих случаях откройте
+`docs/PACKAGING.md` для проверки и `docs/FIRST_RUN.md` для первого запуска.
+Тестовый пресет лежит в `qa/first-run.mawpreset`.
+
+После [проверки архива][verify] выберите один из двух сценариев. Для каждого
+используйте новую тестовую учётную запись ОС. Если профиль уже создан,
+Oblique откроет экран разблокировки.
 
 * **Новый профиль.** Выберите «Начать с нуля», дважды введите локальную фразу
   длиной от 12 символов и нажмите «Создать локальный профиль». Без подключения
   доступны «Настройки», «Аккаунты», «Локальный плеер» и «Заблокировать».
   Для доступа к чатам нужна авторизация.
 * **Перенос и откат.** Начните с «Перенести из MawGram» по
-  [инструкции с тестовым пресетом](docs/FIRST_RUN.md). Для проверки семи
+  [инструкции с тестовым пресетом][first-run]. Для проверки семи
   пустых мест не нужны MawGram, данные Telegram или ключи API.
 
 ## Стенд из исходного кода
 
 На Apple Silicon, включая M5, собирайте нативный arm64. На Windows используйте
 x64 и инструменты MSVC. Установите Git, rustup и средства разработки своей ОС
-из [инструкции по сборке](docs/PACKAGING.md). Версия Rust закреплена в
+из [инструкции по сборке][packaging]. Версия Rust закреплена в
 `rust-toolchain.toml`. Из корня свежей рабочей копии выполните
 
 ```sh
@@ -47,8 +56,8 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
    седьмой слот с диалогом 601. Убедитесь, что черновики разделены между
    аккаунтами. Можно изменить стиль в настройках или клавишами F1–F4.
 3. Для повторяемой проверки отката и восстановления используйте
-   [сценарий с окнами](docs/NATIVE_CAPTURES.md) и
-   [тесты с перезапуском процесса](crates/migration/README.md).
+   [сценарий с окнами][captures] и
+   [тесты с перезапуском процесса][migration].
    Стенд хранит данные во временной папке и отключает сеть. Закрытие окна
    завершает временный сеанс.
 
@@ -65,7 +74,7 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 | Активные сеансы, ключи, аккаунты и личные чаты | Доступ к этим данным старого клиента отсутствует. Синтетический сценарий работает отдельно |
 | Плагины | Можно выбрать один файл для проверки описания. Сохранение отключённой копии в зашифрованном карантине требует отдельного согласия |
 
-В [таблице совместимости](MIGRATION_MATRIX.tsv) собраны ключи и форматы.
+В [таблице совместимости][matrix] собраны ключи и форматы.
 При экспорте основного набора в `.obliquepreset` Oblique сохраняет, какие
 стандартные значения использовать для пропущенных полей. Файлы v1 используют
 стандартные настройки MawGram, v2 — Oblique. В старых файлах v1 исходный
@@ -110,11 +119,11 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
   После тайм-аута проверьте результат операции до повтора. При ошибке прав
   используйте отдельную личную папку на локальном диске.
 * Локальный проигрыватель поддерживает WAV, MP3 и FLAC в пределах
-  [поддерживаемых форматов](crates/media/README.md). Проверяйте тип файла и
+  [поддерживаемых форматов][media]. Проверяйте тип файла и
   доступность аудиоустройства. Передача медиа, звонки, Mini Apps,
   расширенное администрирование и выполнение старых плагинов остаются
-  незавершёнными. [Каталог функций](PARITY_MATRIX.tsv) и
-  [методика замеров](BENCHMARKS.md) описывают объём предстоящих проверок.
+  незавершёнными. [Каталог функций][parity] и
+  [методика замеров][benchmarks] описывают объём предстоящих проверок.
 * Сборки для разработки не подписаны владельцем. На Mac используется
   локальная подпись ad hoc без нотариального заверения. Сохраняйте проверки
   Gatekeeper, SmartScreen и антивируса включёнными. Публичного выпуска нет.
@@ -126,7 +135,15 @@ Apple Silicon macOS (arm64, including M5) and Windows x64. Rust port authors
 and maintainers are **@matveykurtov and @cocainemodel**. The UI currently uses
 Russian. Use only synthetic profiles in an isolated OS account.
 
-For a [verified development package](docs/PACKAGING.md#check-a-download-before-opening-it),
+**Documentation for your build.** The guide links point to the `main` branch
+of [Oblique on GitHub][repo]. In the package, open `BUILD.json` beside this
+README. The `source` URL points to the exact commit listed in `source_commit`.
+Offline, extract the archive named in `source_archive.file` from the build
+artifacts. In either source tree, see `docs/PACKAGING.md` for verification
+and `docs/FIRST_RUN.md` for the installer checklist. The test preset is
+`qa/first-run.mawpreset`.
+
+For a [verified development package][verify],
 open Oblique without arguments. Use a new disposable OS account for each
 of the following tests. An existing profile opens the unlock screen.
 
@@ -135,20 +152,20 @@ of the following tests. An existing profile opens the unlock screen.
   Settings, empty account slots, the local player and locking work offline.
   Chat access requires authorization.
 * **Import and rollback.** Start with **Перенести из MawGram** and follow
-  the [installer checklist](docs/FIRST_RUN.md#english) to check seven empty
+  the [installer checklist][first-run-en] to check seven empty
   slots without a Telegram account, project credentials or MawGram.
 
-For the separate lab, install Git, rustup and the [native build tools](docs/PACKAGING.md). Run
+For the separate lab, install Git, rustup and the [native build tools][packaging]. Run
 `cargo run --locked -p oblique --features lab -- --lab-wizard` from a clean
 checkout. Select the first-run import button, the seven-account test profile
 and the transfer button. Continuing opens slot seven and dialog 601.
 The lab disables networking and uses a disposable directory. Use
-[the capture harness](docs/NATIVE_CAPTURES.md) to repeat cancel, reopen
+[the capture harness][captures] to repeat cancel, reopen
 and rollback. Use `--lab` for the chat fixture and F1–F4 to change styles.
 Distribution builds reject lab flags. Standard builds run with
 `cargo run --locked -p oblique`.
 
-Keep your existing installation and data intact. The [importer](crates/migration/README.md)
+Keep your existing installation and data intact. The [importer][migration]
 accepts a selected MawGram 0.7.0 test folder containing `extera.json` and
 optional `exd_presets.json`, a `.mawpreset` or an `.obliquepreset`.
 Check the preview before committing. Undo restores the preceding Oblique
@@ -158,7 +175,7 @@ and drafts in migration tests are generated. Never place Oblique in a real
 profile or copy authorization files. To return to MawGram, close Oblique and
 use the unchanged original installation.
 
-The [transport](crates/telegram/ADR.md) needs the project's own API identity
+The [transport][transport] needs the project's own API identity
 in the OS credential store under the service and entry names above. Owner
 provisioning and an approved test account are required for live verification.
 QR or phone login creates a new session. The local vault passphrase is
@@ -167,12 +184,40 @@ IPv6 and the SOCKS5 endpoint, then reconnect. Check the outcome before
 retrying an uncertain operation. If local playback fails, check the output
 device and WAV, FLAC or MP3 type. Media transfer, calls, Mini Apps, group
 administration, plugin execution and device parity remain open. See
-[security](SECURITY_REGISTER.md), [the feature inventory](PARITY_MATRIX.tsv)
-and [benchmarks](BENCHMARKS.md). Keep OS security checks enabled.
+[security][security], [the feature inventory][parity]
+and [benchmarks][benchmarks]. Keep OS security checks enabled.
 There is no owner signature, Apple notarization or public release.
 
 ## License and attribution
 
 [GPL-3.0-or-later](LICENSE) · [Authors](AUTHORS.md) · [LEGAL](LEGAL)
-· [Third-party notices](THIRD_PARTY_NOTICES.md) · [Original notices](docs/LICENSE.MawGram)
-· [Reference revision](docs/BASELINE.md) · [Design decisions](DECISIONS.md)
+· [Third-party notices](THIRD_PARTY_NOTICES.md)
+· [Reference revision][baseline] · [Design decisions][decisions]
+
+В исходниках [лицензия MawGram][maw-license] лежит в `docs/LICENSE.MawGram`,
+в пакете — в `LICENSE.MawGram` рядом с этим README.
+
+The [original MawGram license][maw-license] is in `docs/LICENSE.MawGram`
+in the source tree and `LICENSE.MawGram` beside the packaged README.
+On Windows these notices are beside `oblique.exe`. On macOS look in
+`Oblique.app/Contents/Resources/Notices/`.
+
+[repo]: https://github.com/folzy1092/Oblique
+[plan]: https://github.com/folzy1092/Oblique/blob/main/PLAN.md
+[scope]: https://github.com/folzy1092/Oblique/blob/main/SCOPE.tsv
+[packaging]: https://github.com/folzy1092/Oblique/blob/main/docs/PACKAGING.md
+[verify]: https://github.com/folzy1092/Oblique/blob/main/docs/PACKAGING.md#check-a-download-before-opening-it
+[security]: https://github.com/folzy1092/Oblique/blob/main/SECURITY_REGISTER.md
+[sessions]: https://github.com/folzy1092/Oblique/blob/main/docs/reviews/session-compatibility.md
+[first-run]: https://github.com/folzy1092/Oblique/blob/main/docs/FIRST_RUN.md
+[first-run-en]: https://github.com/folzy1092/Oblique/blob/main/docs/FIRST_RUN.md#english
+[captures]: https://github.com/folzy1092/Oblique/blob/main/docs/NATIVE_CAPTURES.md
+[migration]: https://github.com/folzy1092/Oblique/blob/main/crates/migration/README.md
+[matrix]: https://github.com/folzy1092/Oblique/blob/main/MIGRATION_MATRIX.tsv
+[media]: https://github.com/folzy1092/Oblique/blob/main/crates/media/README.md
+[parity]: https://github.com/folzy1092/Oblique/blob/main/PARITY_MATRIX.tsv
+[benchmarks]: https://github.com/folzy1092/Oblique/blob/main/BENCHMARKS.md
+[transport]: https://github.com/folzy1092/Oblique/blob/main/crates/telegram/ADR.md
+[baseline]: https://github.com/folzy1092/Oblique/blob/main/docs/BASELINE.md
+[decisions]: https://github.com/folzy1092/Oblique/blob/main/DECISIONS.md
+[maw-license]: https://github.com/folzy1092/MawGram/blob/005e8da85278b1840fb67e38e31a21a6d253cd76/LICENSE
