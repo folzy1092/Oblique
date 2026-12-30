@@ -23,6 +23,9 @@ impl Settings {
             .unwrap_or_default();
         let t = self.theme;
         let wp = self.wallpaper;
+        for (key, bit, _) in crate::streamer::SWITCHES {
+            out.set_switch(key, t.streamer.switch(bit))?;
+        }
         let (glass, md3, base) = t.style_flags();
         for (key, enabled) in [
             ("maw_glass", glass),
@@ -69,6 +72,7 @@ impl Settings {
             ("maw_studio_bg_fps", wp.fps() as i32),
             ("maw_studio_bg_res", wp.resolution() as i32),
             ("exd_shot_theme", t.shot.theme.into()),
+            ("streamer_capture", t.streamer.capture_mode().into()),
         ] {
             out.set_number(key, value)?;
         }
@@ -134,7 +138,7 @@ mod tests {
     fn every_native_style_and_radius_survives_without_an_import_history() {
         let mut source = Settings::default();
         let original = source.appearance_profile(None).unwrap();
-        assert_eq!(original.preferences().explicit_keys().count(), 45);
+        assert_eq!(original.preferences().explicit_keys().count(), 61);
         for (mode, night, radius) in [
             (Mode::Classic, None, 3),
             (Mode::Base, Some(true), 7),

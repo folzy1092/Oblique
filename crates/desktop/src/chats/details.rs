@@ -153,6 +153,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
         )
         .inner;
     let group = d.group.as_deref();
+    let hide = p.streamer.elsewhere(peer, group);
     let mut jump = None;
     ScrollArea::vertical()
         .id_salt(("details", m.scope, peer))
@@ -160,9 +161,14 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
         .show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(98.), Sense::hover());
-                avatar(ui, r.center(), 46., d.peer, &d.title, p);
+                if hide.avatar {
+                    crate::streamer::avatar(ui, r.center(), 46., p);
+                } else {
+                    let title = if hide.name { "" } else { &d.title };
+                    avatar(ui, r.center(), 46., d.peer, title, p);
+                }
                 ui.add_space(8.);
-                ui.label(RichText::new(&d.title).size(18.).strong());
+                ui.label(RichText::new(hide.name(&d.title)).size(18.).strong());
                 if let Some(group) = group {
                     match group {
                         GroupInfo::Active(info) => {
@@ -209,7 +215,12 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 }
             });
             ui.add_space(16.);
-            jump = shared::show(ui, m, p, peer);
+            // File names and links come from the hidden messages.
+            if hide.text {
+                shared::dismiss(ui.ctx());
+            } else {
+                jump = shared::show(ui, m, p, peer);
+            }
             if let Some(GroupInfo::Active(info)) = group {
                 permissions(ui, p, info);
             }

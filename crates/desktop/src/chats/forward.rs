@@ -2,6 +2,7 @@
 //! A single explicit, attributed forward. Never queue a retry.
 use super::{active_window, shot};
 use crate::model::{Model, dialog_search};
+use crate::streamer::Streamer;
 use eframe::egui;
 use oblique_telegram::{Dialog, Failure, Message, MessageId, PeerId, Scope};
 use std::sync::Arc;
@@ -128,7 +129,7 @@ pub(crate) fn finished(m: &mut Model, request: u64, result: Result<(), Failure>)
     );
 }
 
-pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
+pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: Streamer) {
     revoke(m);
     let Some(f) = m.forward.as_ref() else { return };
     if !ctx.input(active_window)
@@ -139,6 +140,8 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
         return;
     }
     let mut f = m.forward.take().unwrap();
+    let group = m.dialog(f.source.peer).and_then(|d| d.group.as_deref());
+    let source = streamer.elsewhere(f.source.peer, group);
     let mut close = false;
     let mut confirm = false;
     let dialog = egui::Modal::new(egui::Id::unique((
@@ -152,8 +155,9 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
         let height = (ctx.content_rect().height() - 295.).clamp(65., 350.);
         if let Some(r) = &f.recipient {
             ui.heading("Переслать сообщение?");
+            let hide = streamer.elsewhere(r.peer, None);
             ui.add(
-                egui::Label::new(egui::RichText::new(r.title.as_str()).strong())
+                egui::Label::new(egui::RichText::new(hide.name(&r.title)).strong())
                     .truncate()
                     .selectable(false),
             );
@@ -163,7 +167,7 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
                 .max_height(height)
                 .show(ui, |ui| {
                     ui.add(
-                        egui::Label::new(f.source.text.as_str())
+                        egui::Label::new(source.text(&f.source.text))
                             .wrap()
                             .selectable(false),
                     );
@@ -212,10 +216,11 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
                             break;
                         }
                         empty = false;
+                        let title = streamer.elsewhere(d.peer, None).name(&d.title);
                         if ui
                             .add_sized(
                                 [ui.available_width(), 30.],
-                                egui::Button::new(format!("{} · {}", d.peer.0, d.title)).truncate(),
+                                egui::Button::new(format!("{} · {title}", d.peer.0)).truncate(),
                             )
                             .clicked()
                         {

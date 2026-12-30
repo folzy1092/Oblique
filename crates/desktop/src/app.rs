@@ -1348,6 +1348,7 @@ impl App {
             dirty |= self.settings.theme.motion_controls(ui);
         });
         ui.strong("Безопасность сообщений");
+        dirty |= self.settings.theme.streamer.controls(ui);
         dirty |= ui
             .checkbox(
                 &mut self.settings.paste_guard,
@@ -1827,6 +1828,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.diagnostics.begin_frame();
+        self.settings.theme.streamer.protect(ctx);
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
         if ctx.input(|i| i.viewport().close_requested())

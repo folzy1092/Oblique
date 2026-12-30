@@ -24,6 +24,7 @@ use crate::chat_keys;
 use crate::heights;
 use crate::model::{DialogPage, Model, text_prefix};
 use crate::profile::Settings;
+use crate::streamer;
 use crate::theme::{Hover, Palette};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, FontId, Frame, Layout, Panel, Pos2, Rect, RichText,
@@ -53,6 +54,7 @@ enum Glyph {
     Split,
     Close,
     Info,
+    Veil,
 }
 
 /// One transition per visible control. A reversal or a change in speed starts
@@ -217,6 +219,19 @@ fn icon(ui: &mut Ui, glyph: Glyph, title: &str, selected: bool, p: Palette) -> e
         )
     };
     match glyph {
+        Glyph::Veil => {
+            let lid = |sign: f32| {
+                let points = (0..=12).map(|i| {
+                    let x = i as f32 / 6. - 1.;
+                    c + vec2(10. * x, sign * 6. * (1. - x * x))
+                });
+                paint.add(egui::Shape::line(points.collect(), stroke));
+            };
+            lid(-1.);
+            lid(1.);
+            paint.circle_stroke(c, 2.6, stroke);
+            line(-8., 8., 8., -8.);
+        }
         Glyph::Night => {
             paint.circle_stroke(c, 9.5, stroke);
             paint.add(egui::Shape::line(
@@ -391,12 +406,17 @@ fn rail(ui: &mut Ui, m: &mut Model, p: Palette, s: &mut Settings) -> Option<Rout
         for action in top.into_iter().flatten() {
             item(ui, action);
         }
-        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+        let reveal = ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(8.);
             for action in bottom.into_iter().rev().flatten() {
                 item(ui, action);
             }
+            p.streamer.on() && icon(ui, Glyph::Veil, "Выключить режим стримера", true, p).clicked()
         });
+        if reveal.inner {
+            s.theme.streamer.turn_off();
+            route = Some(Route::Save);
+        }
     });
     route
 }
@@ -518,6 +538,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     }
                     let d = &m.dialogs[m.filtered[row]];
                     let selected = Some(d.peer) == m.primary || Some(d.peer) == m.secondary;
+                    let hide = p.streamer.list(d.peer, d.group.as_deref());
                     let (_, r) = ui.allocate_space(vec2(ui.available_width(), height));
                     let response =
                         ui.interact(r, chat_keys::row_id(m.scope, d.peer), Sense::click());
@@ -526,7 +547,11 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                             egui::Role::Button,
                             true,
                             selected,
-                            d.title.as_str(),
+                            if hide.name {
+                                "Скрытый чат"
+                            } else {
+                                &d.title
+                            },
                         )
                     });
                     if response.clicked() {
@@ -597,9 +622,25 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     let x = if s.theme.hide_avatars {
                         r.left() + 11.
                     } else {
-                        avatar(ui, center, radius, d.peer, &d.title, p);
+                        if hide.avatar {
+                            streamer::avatar(ui, center, radius, p);
+                        } else if hide.name {
+                            avatar(ui, center, radius, d.peer, "", p);
+                        } else {
+                            avatar(ui, center, radius, d.peer, &d.title, p);
+                        }
                         center.x + radius + 11.
                     };
+                    let mut painter = ui.painter_at(Rect::from_min_max(
+                        pos2(x, r.top()),
+                        pos2(r.right() - 10., r.bottom()),
+                    ));
+                    if hide.all() {
+                        // No pin, mute or unread marks either, as in MawGram.
+                        streamer::line(&painter, pos2(x, center.y - 10.), 0.4, p.muted);
+                        streamer::line(&painter, pos2(x, center.y + 12.), 0.66, p.muted);
+                        continue;
+                    }
                     if d.pinned {
                         ui.painter().circle_filled(
                             pos2(r.right() - 19., center.y - 11.),
@@ -607,10 +648,6 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                             p.primary,
                         );
                     }
-                    let mut painter = ui.painter_at(Rect::from_min_max(
-                        pos2(x, r.top()),
-                        pos2(r.right() - 10., r.bottom()),
-                    ));
                     let mut preview_clip = painter.clip_rect();
                     if ui.is_rect_visible(r)
                         && let Some(until) = mutes
@@ -626,14 +663,22 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         preview_clip.max.x = preview_clip.max.x.min(right);
                         painter.shrink_clip_rect(preview_clip);
                     }
-                    painter.text(
-                        pos2(x, center.y - 10.),
-                        Align2::LEFT_CENTER,
-                        text_prefix(&d.title, 80),
-                        FontId::proportional(16.),
-                        p.chat_name,
-                    );
+                    if hide.name {
+                        streamer::line(&painter, pos2(x, center.y - 10.), 0.6, p.muted);
+                    } else {
+                        painter.text(
+                            pos2(x, center.y - 10.),
+                            Align2::LEFT_CENTER,
+                            text_prefix(&d.title, 80),
+                            FontId::proportional(16.),
+                            p.chat_name,
+                        );
+                    }
                     painter.set_clip_rect(preview_clip);
+                    if hide.text {
+                        streamer::line(&painter, pos2(x, center.y + 12.), 0.66, p.muted);
+                        continue;
+                    }
                     let draft = m.drafts.get(&d.peer.0).filter(|d| !d.is_empty());
                     let preview = if m.guard.transient(d.peer) {
                         Cow::Borrowed("Черновик только в памяти")
@@ -807,6 +852,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let dialog = m.dialog(peer);
     let can_copy = may_copy(m, peer);
     let direct = can_copy && peer.0 > 0 && dialog.is_some_and(|d| d.group.is_none());
+    let hide = p
+        .streamer
+        .elsewhere(peer, dialog.and_then(|d| d.group.as_deref()));
     let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
     if m.timelines.get(&peer).is_some_and(|t| !t.loading && !t.end)
@@ -824,7 +872,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut jump = None;
     if chat_keys::search_open(ui.ctx(), m.scope, peer) {
         t.passive = true;
-        match find::panel(ui, t, m.scope, peer, p, can_copy) {
+        match find::panel(ui, t, m.scope, peer, p, can_copy, hide.text) {
             Some(find::Pick::Jump(id)) => jump = Some(id),
             Some(find::Pick::Request(action)) => {
                 m.find(peer, action);
@@ -1059,9 +1107,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             response.widget_info(|| {
                 // Every row names its author here, not only the first one.
                 let author = message.byline.author.as_ref();
+                let text = if hide.text {
+                    "Скрытое сообщение"
+                } else {
+                    galley.text()
+                };
                 let label = match author.filter(|a| !a.name.trim().is_empty()) {
-                    Some(author) => format!("{}: {}", author.name, galley.text()),
-                    None => galley.text().to_owned(),
+                    Some(_) if p.streamer.authors() => text.to_owned(),
+                    Some(author) => format!("{}: {text}", author.name),
+                    None => text.to_owned(),
                 };
                 egui::WidgetInfo::labeled(
                     if message.document.is_some() {
@@ -1125,7 +1179,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     forward_id = Some(message.id);
                     ui.close();
                 }
-                if can_copy && shot::candidate(message) && ui.button("Снимок сообщения…").clicked()
+                if can_copy
+                    && shot::candidate(message)
+                    && ui
+                        .add_enabled(!hide.text, Button::new("Снимок сообщения…"))
+                        .on_disabled_hover_text("Сообщения этого чата скрыты режимом стримера.")
+                        .clicked()
                 {
                     snapshot = Some(message.id);
                     ui.close();
@@ -1150,7 +1209,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if let Some(name) = name {
                 painter.galley(origin, name, colors.text);
             }
-            painter.galley(origin + vec2(0., name_size.y), galley, colors.text);
+            let origin = origin + vec2(0., name_size.y);
+            if hide.text {
+                streamer::lines(&painter, origin, &galley, colors.text);
+            } else {
+                painter.galley(origin, galley, colors.text);
+            }
             let mut stamp_palette = p;
             stamp_palette.muted = colors.stamp;
             indicators::paint_stamp(ui, bubble, stamp, stamp_palette);
@@ -1253,7 +1317,11 @@ fn pane(
 ) -> Option<Route> {
     let p = style.palette;
     let mut route = None;
-    let title = m.dialog(peer).map(|d| d.title.clone()).unwrap_or_default();
+    let title = m.dialog(peer).map(|d| {
+        let hide = p.streamer.elsewhere(peer, d.group.as_deref());
+        hide.name(&d.title).to_owned()
+    });
+    let title = title.unwrap_or_default();
     let unavailable = m.group_unavailable(peer);
     Panel::top(("heading", peer))
         .resizable(false)
@@ -1622,7 +1690,10 @@ pub fn render(
                 ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for d in m.dialogs.iter().filter(|d| !d.archived).take(10) {
-                            let title = if s.theme.quick_names {
+                            let hide = p.streamer.list(d.peer, d.group.as_deref());
+                            let title = if hide.name {
+                                streamer::HIDDEN.to_owned()
+                            } else if s.theme.quick_names {
                                 let short = text_prefix(&d.title, 36);
                                 if short.len() < d.title.len() {
                                     format!("{short}…")
@@ -1644,7 +1715,7 @@ pub fn render(
                                         p.panel
                                     },
                                 ))
-                                .on_hover_text(&d.title);
+                                .on_hover_text(hide.name(&d.title));
                             if response.clicked() {
                                 pick = Some((
                                     d.peer,
@@ -1739,7 +1810,7 @@ pub fn render(
     crate::attachment::show_preview(ui.ctx(), m, split);
     details::modal(ui.ctx(), m, p, split);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
-    forward::show(ui.ctx(), m, split);
+    forward::show(ui.ctx(), m, split, p.streamer);
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
     }

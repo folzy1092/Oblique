@@ -242,6 +242,20 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
             ui.label(format!("{label}  {} → {}", state(before), state(after)));
         }
     }
+    for (_, bit, label) in crate::streamer::SWITCHES {
+        let (before, after) = (a.streamer.switch(bit), b.streamer.switch(bit));
+        if before != after {
+            ui.label(format!("{label}  {} → {}", state(before), state(after)));
+        }
+    }
+    let [before, after] = [a, b].map(|t| match t.streamer.capture_mode() {
+        0 => "показывать",
+        1 => "чёрный прямоугольник",
+        _ => "не показывать",
+    });
+    if before != after {
+        ui.label(format!("Окно на записи экрана  {before} → {after}"));
+    }
     let (before, after) = (a.shot.theme_label(), b.shot.theme_label());
     if before != after {
         ui.label(format!("Тема снимка  {before} → {after}"));
@@ -447,6 +461,7 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
             background: profile.bool("exd_shot_background").unwrap_or(true),
             hide_date: profile.bool("exd_shot_hide_date").unwrap_or(false),
         },
+        streamer: crate::streamer::Streamer::read(profile, None),
         night: None,
     }
 }
@@ -908,6 +923,12 @@ impl Wizard {
                     "После отката предупреждения перед отправкой паролей и ключей отключатся.",
                 );
             }
+            if active.theme.streamer.reveals(theme.streamer) {
+                ui.colored_label(
+                    p.danger,
+                    "После отката режим стримера будет скрывать меньше, чем сейчас.",
+                );
+            }
         }
     }
 
@@ -1143,6 +1164,12 @@ impl Wizard {
                 ui.colored_label(
                     p.danger,
                     "После переноса предупреждения перед отправкой паролей и ключей отключатся.",
+                );
+            }
+            if active.theme.streamer.reveals(preview.theme.streamer) {
+                ui.colored_label(
+                    p.danger,
+                    "После переноса режим стримера будет скрывать меньше, чем сейчас.",
                 );
             }
             if saved {
