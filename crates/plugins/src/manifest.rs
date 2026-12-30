@@ -3,15 +3,31 @@
 //! a dependency or follow Elyx references. All strings here are untrusted.
 use crate::{Error, Format, Metadata, Permission};
 use oblique_migration::plugin::{MAX_MANIFEST_BYTES, MAX_SOURCE_BYTES};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, collections::BTreeSet, str::Lines};
 
 const MAX_LIST: usize = 64;
 
-/// JSON escapes need an owned copy. Every check applies to the decoded text.
+/// JSON escapes need an owned copy. Every check applies to the decoded text,
+/// including the control characters of a field that is otherwise ignored.
 #[derive(Deserialize)]
-struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+struct Text<'a>(#[serde(borrow, deserialize_with = "decoded")] Cow<'a, str>);
+
+fn decoded<'de: 'a, 'a, D: Deserializer<'de>>(source: D) -> Result<Cow<'a, str>, D::Error> {
+    #[derive(Deserialize)]
+    struct Raw<'a>(#[serde(borrow)] Cow<'a, str>);
+    let Raw(text) = Raw::deserialize(source)?;
+    if has_control(&text) {
+        return Err(D::Error::custom("control character"));
+    }
+    Ok(text)
+}
+
+fn has_control(text: &str) -> bool {
+    text.bytes()
+        .any(|b| b.is_ascii_control() && !matches!(b, b'\r' | b'\n' | b'\t'))
+}
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -224,10 +240,7 @@ pub(crate) fn parse(format: Format, bytes: &[u8], generation: [u8; 16]) -> Resul
     }
     let text = std::str::from_utf8(bytes).map_err(|_| Error::Manifest)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if text
-        .bytes()
-        .any(|b| b.is_ascii_control() && !matches!(b, b'\r' | b'\n' | b'\t'))
-    {
+    if has_control(text) {
         return Err(Error::Manifest);
     }
     let fields = if elyx {
@@ -249,7 +262,13 @@ pub(crate) fn parse(format: Format, bytes: &[u8], generation: [u8; 16]) -> Resul
     {
         return Err(Error::Manifest);
     }
-    let name = fields.name.as_ref().map_or(id, |name| &name.0).trim();
+    let name = fields.name.as_ref().map_or(id, |name| &name.0);
+    // Trimming must not hide an escaped line break or tab. Raw ones never get
+    // here, so this cannot reject a name that is already in quarantine.
+    if name.bytes().any(|b| b.is_ascii_control()) {
+        return Err(Error::Manifest);
+    }
+    let name = name.trim();
     if !(1..=80).contains(&name.chars().count())
         || !name
             .chars()
