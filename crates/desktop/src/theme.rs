@@ -96,6 +96,9 @@ pub struct Theme {
     pub intensity: u8,
     pub speed: u8,
     pub animation_fps: u8,
+    /// MawGram's md3_expressive. It matters only for smooth animations.
+    #[serde(skip_serializing_if = "Clone::clone")]
+    pub md3_spring: bool,
     /// Hover preference. Keep the serialized name from the first vault format.
     pub motion: bool,
     pub panel_opacity: u8,
@@ -138,6 +141,7 @@ impl Default for Theme {
             intensity: 2,
             speed: 100,
             animation_fps: 144,
+            md3_spring: true,
             motion: true,
             panel_opacity: 70,
             hide_avatars: false,
@@ -286,13 +290,16 @@ fn blend(a: [u8; 3], b: [u8; 3], t: f64) -> Color {
 #[derive(Clone, Copy, PartialEq)]
 pub struct Hover {
     pub cadence: Cadence,
+    /// Follow a spring instead of an even deceleration.
     pub expressive: bool,
+    /// Only the expressive level also takes longer.
+    pub longer: bool,
     pub speed: u8,
 }
 
 impl Hover {
     pub fn seconds(self, base_ms: f32) -> f32 {
-        let scale = if self.expressive { 1.12 } else { 1. };
+        let scale = if self.longer { 1.12 } else { 1. };
         (base_ms * scale * 100. / f32::from(self.speed.clamp(50, 180))).round() / 1000.
     }
 }
@@ -376,6 +383,7 @@ impl Theme {
         }
     }
 
+    pub const MD3_SPRING: &str = "Пружинное движение в стилях MD3";
     pub const REMOVE_TAIL: &str = "Убрать хвост сообщения";
     pub const NAME_ACCENT: &str = "Выделять названия чатов цветом";
     pub const EXACT_UNREAD: &str = "Точное число непрочитанных";
@@ -429,6 +437,11 @@ impl Theme {
         before != *self
     }
 
+    /// maw_motion.h, IsExpressive below the expressive level.
+    fn springs_when_smooth(self) -> bool {
+        self.md3_spring && self.style_flags().1
+    }
+
     pub fn motion_enabled(self) -> bool {
         self.animations && self.intensity > 0
     }
@@ -447,6 +460,9 @@ impl Theme {
                 ui.selectable_value(&mut self.intensity, 1, "Плавные");
                 ui.selectable_value(&mut self.intensity, 2, "Выразительные");
             });
+            if self.intensity == 1 && self.style_flags().1 {
+                ui.checkbox(&mut self.md3_spring, Self::MD3_SPRING);
+            }
             ui.add(
                 egui::Slider::new(&mut self.animation_fps, 30..=240)
                     .suffix(" кадр/с")
@@ -621,7 +637,9 @@ impl Theme {
             outgoing: Bubble::new(outgoing, surface, text, muted),
             shape: self.shape.min(8),
             avatar_corners: self.avatar_corners.min(crate::avatar::MAX_CORNERS),
-            rotation: (self.spin && motion).then_some(Cadence(self.animation_fps)),
+            // maw_glass.cpp never turns the plain shape, whatever its corners.
+            rotation: (self.spin && self.shape > 0 && motion)
+                .then_some(Cadence(self.animation_fps)),
             seconds: self.seconds,
             chars_counter: self.chars_counter,
             edited_icon: self.edited_icon,
@@ -630,7 +648,8 @@ impl Theme {
             motion,
             hover: (motion && self.motion).then_some(Hover {
                 cadence: Cadence(self.animation_fps),
-                expressive: self.intensity >= 2,
+                expressive: self.intensity >= 2 || self.springs_when_smooth(),
+                longer: self.intensity >= 2,
                 speed: self.speed,
             }),
             panel_border: Stroke::NONE,
@@ -1101,11 +1120,59 @@ mod tests {
             Hover {
                 cadence: Cadence(144),
                 expressive: true,
+                longer: true,
                 speed: 100
             }
             .seconds(260.),
             0.291
         );
+        assert!(stored.md3_spring);
+        assert!(!serde_json::to_string(&stored).unwrap().contains("spring"));
+    }
+
+    // maw_motion.h, IsExpressive and Duration. exd_md3.cpp, SetExpressive.
+    #[test]
+    fn smooth_motion_uses_a_spring_only_with_md3_and_keeps_its_duration() {
+        for (md3, spring, intensity, expected) in [
+            (true, true, 1, (true, false)),
+            (true, false, 1, (false, false)),
+            (false, true, 1, (false, false)),
+            (true, false, 2, (true, true)),
+            (false, false, 2, (true, true)),
+        ] {
+            for glass in [false, true] {
+                let mut theme = Theme {
+                    md3_spring: spring,
+                    intensity,
+                    ..Default::default()
+                };
+                theme.set_style_flags(glass, md3, false);
+                let hover = theme.palette(false).hover.unwrap();
+                assert_eq!((hover.expressive, hover.longer), expected);
+                assert_eq!(hover.seconds(100.), if expected.1 { 0.112 } else { 0.1 });
+            }
+        }
+        let click = click_control(Theme::motion_controls);
+        let mut theme = Theme {
+            intensity: 1,
+            ..Default::default()
+        };
+        assert!(click(&mut theme, Theme::MD3_SPRING));
+        assert!(!theme.md3_spring);
+    }
+
+    #[test]
+    fn a_plain_avatar_never_turns_whatever_its_corners() {
+        for (shape, corners, turns) in [(0, 0, false), (0, 28, false), (1, 28, true), (8, 0, true)]
+        {
+            let theme = Theme {
+                spin: true,
+                shape,
+                avatar_corners: corners,
+                ..Default::default()
+            };
+            assert_eq!(theme.palette(true).rotation.is_some(), turns, "{shape}");
+        }
     }
     #[test]
     fn neutral_and_muted_seeds_stay_muted() {

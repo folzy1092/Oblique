@@ -192,7 +192,10 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
         ("Обводка в режиме стекла", a.glass_border, b.glass_border),
         ("Анимации", a.animations, b.animations),
         ("Анимация при наведении", a.motion, b.motion),
+        (Theme::MD3_SPRING, a.md3_spring, b.md3_spring),
         ("Статичный фон", wa.still(), wb.still()),
+        (oblique_wallpaper::Settings::PAUSE, wa.pause(), wb.pause()),
+        (oblique_wallpaper::Settings::LITE, wa.lite(), wb.lite()),
         ("Вращение аватара", a.spin, b.spin),
         ("Скрывать аватары в списке", a.hide_avatars, b.hide_avatars),
         (Theme::NAME_ACCENT, a.name_accent, b.name_accent),
@@ -386,6 +389,8 @@ pub fn wallpaper(profile: &mig::Preferences) -> oblique_wallpaper::Settings {
         profile.integer("maw_studio_bg_res").unwrap_or(1024).into(),
     );
     settings.set_still(profile.bool("maw_opt_static_md3e").unwrap_or(false));
+    settings.set_pause(profile.bool("maw_opt_pause_bg").unwrap_or(true));
+    settings.set_lite(profile.bool("maw_opt_lite_glass").unwrap_or(false));
     settings
 }
 
@@ -416,6 +421,7 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         speed: profile.integer("maw_anim_speed").unwrap_or(100) as u8,
         animation_fps: profile.integer("maw_anim_fps").unwrap_or(144) as u8,
         motion: profile.bool("maw_anim_hover").unwrap_or(true),
+        md3_spring: profile.bool("md3_expressive").unwrap_or(true),
         shape: profile.integer("maw_avatar_shape").unwrap_or(1) as u8,
         avatar_corners: profile.integer("avatar_corners").unwrap_or(28) as u8,
         name_accent: profile.bool("name_accent").unwrap_or(false),

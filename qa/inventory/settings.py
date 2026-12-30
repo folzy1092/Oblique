@@ -384,6 +384,7 @@ def policy(key, mapped, visibility):
             "maw_quick_bar_enabled", "maw_quick_bar_show_names", "maw_hide_chatlist_avatars",
             "maw_avatar_shape", "maw_avatar_rotate", "maw_glass_radius", "maw_glass_bubble_opacity",
             "maw_glass_opacity", "maw_opt_static_md3e", "maw_anim_hover", "md3_rounded_selection",
+            "maw_opt_pause_bg", "maw_opt_lite_glass", "md3_expressive",
             "maw_studio_bg_style", "maw_studio_bg_fps", "maw_studio_bg_res", "time_with_seconds",
             "chars_counter", "edited_icon", "remove_message_tail",
             "avatar_corners", "name_accent", "disable_number_rounding",
@@ -396,7 +397,7 @@ def policy(key, mapped, visibility):
         elif key in {"double_click_incoming", "double_click_outgoing"}:
             reason = "UI-06 · direct text forwarding requires confirmation, unsupported reactions remain inert"
         elif key in {"exd_shot_background", "exd_shot_hide_date", "exd_shot_theme"}:
-            reason = "F-03 · affects message snapshots, only one light and one dark palette"
+            reason = "F-03 · affects message snapshots, current colors or one light and one dark palette"
         elif key == "exd_paste_guard":
             reason = "MIG-06 · imported choice controls local warnings and confirmation"
         if key in ORPHANS or key in REDIRECTS or key in ("wide_posts_group", "maw_live_wallpaper"):

@@ -307,6 +307,7 @@ impl Settings {
         t.unified_background = flag("maw_glass_unified_bg", t.unified_background);
         t.animations = flag("maw_anim_enabled", t.animations);
         t.motion = flag("maw_anim_hover", t.motion);
+        t.md3_spring = flag("md3_expressive", t.md3_spring);
         if has("maw_anim_intensity") {
             t.intensity = next.intensity;
         }
@@ -371,6 +372,10 @@ impl Settings {
         );
         let still = flag("maw_opt_static_md3e", old.still());
         self.wallpaper.set_still(still);
+        let pause = flag("maw_opt_pause_bg", old.pause());
+        self.wallpaper.set_pause(pause);
+        let lite = flag("maw_opt_lite_glass", old.lite());
+        self.wallpaper.set_lite(lite);
     }
 }
 

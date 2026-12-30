@@ -74,7 +74,21 @@ fn only_known_direct_text_senders_join_across_uninterrupted_local_history() {
             markers.palette.bubble_radius,
             Theme::default(),
         );
-        assert_eq!(geometry.corners, markers.palette.bubble_radius.into());
+        // A caption, a forward or a message still being confirmed keeps its
+        // tail. Only its neighbours cannot be known to share the sender.
+        let mut corners = CornerRadius::same(markers.palette.bubble_radius);
+        *(if later.outgoing {
+            &mut corners.se
+        } else {
+            &mut corners.sw
+        }) = 4;
+        assert_eq!(geometry.corners, corners);
+        let removed = Theme {
+            remove_message_tail: true,
+            ..Default::default()
+        };
+        let geometry = shape(&later, false, false, 18, removed);
+        assert_eq!(geometry.corners, CornerRadius::same(18));
     }
     later.text_kind = TextKind::Plain;
     later.id = MessageId(0);

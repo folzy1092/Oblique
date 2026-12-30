@@ -14,6 +14,12 @@ pub struct Settings {
     fps: u32,
     resolution: u32,
     still: bool,
+    /// Stop while another application is in front.
+    #[serde(skip_serializing_if = "Clone::clone")]
+    pause: bool,
+    /// Limit the work without forgetting the chosen size and rate.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    lite: bool,
 }
 
 #[derive(Deserialize)]
@@ -23,6 +29,8 @@ struct Stored {
     fps: i64,
     resolution: i64,
     still: bool,
+    pause: bool,
+    lite: bool,
 }
 
 impl Default for Stored {
@@ -32,6 +40,8 @@ impl Default for Stored {
             fps: 30,
             resolution: 1024,
             still: false,
+            pause: true,
+            lite: false,
         }
     }
 }
@@ -48,6 +58,8 @@ impl From<Stored> for Settings {
             fps: value.fps.clamp(10, 120) as u32,
             resolution: value.resolution.clamp(480, 1920) as u32,
             still: value.still,
+            pause: value.pause,
+            lite: value.lite,
         }
     }
 }
@@ -59,13 +71,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub const PAUSE: &str = "Останавливать фон, когда окно неактивно";
+    pub const LITE: &str = "Облегчённый фон";
+
     /// Map maw_studio_bg_style, maw_studio_bg_fps and maw_studio_bg_res.
     pub fn from_legacy(style: i64, fps: i64, resolution: i64) -> Self {
         Stored {
             style,
             fps,
             resolution,
-            still: false,
+            ..Default::default()
         }
         .into()
     }
@@ -94,6 +109,31 @@ impl Settings {
 
     pub fn set_still(&mut self, still: bool) {
         self.still = still;
+    }
+
+    pub fn pause(self) -> bool {
+        self.pause
+    }
+
+    pub fn set_pause(&mut self, pause: bool) {
+        self.pause = pause;
+    }
+
+    pub fn lite(self) -> bool {
+        self.lite
+    }
+
+    pub fn set_lite(&mut self, lite: bool) {
+        self.lite = lite;
+    }
+
+    /// The long edge and frame rate to use, as limited in maw_studio_bg.cpp.
+    pub(super) fn limits(self) -> (u32, u32) {
+        if self.lite {
+            (self.resolution.min(720), self.fps.min(20))
+        } else {
+            (self.resolution, self.fps)
+        }
     }
 
     pub(super) fn effect(self, random: Effect) -> Option<Effect> {
@@ -162,6 +202,10 @@ impl Wallpaper {
             if settings.style == -1 {
                 ui.weak(format!("Сейчас выбраны «{}»", self.random.title()));
             }
+            ui.checkbox(&mut settings.lite, Settings::LITE)
+                .on_hover_text(
+                    "Не более 720 пикс. и 20 кадров/с. Выбранные ниже значения сохранятся.",
+                );
             ui.label(format!(
                 "Разрешение по длинной стороне до {} пикс.",
                 settings.resolution
@@ -190,6 +234,7 @@ impl Wallpaper {
                             ui.selectable_value(&mut settings.fps, fps, fps.to_string());
                         }
                     });
+                    ui.checkbox(&mut settings.pause, Settings::PAUSE);
                 });
             });
         });

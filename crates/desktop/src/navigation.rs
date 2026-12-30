@@ -116,9 +116,12 @@ impl Navigation {
 
     /// Preserve dormant shortcuts from the last imported lists, while reordering
     /// the actual actions. A fallback button is never a user's saved shortcut.
+    /// `legacy` tells that MawGram's default lists were in use before, so an
+    /// absent list still names shortcuts that have no button here.
     pub fn write(
         self,
         out: &mut Preferences,
+        legacy: bool,
     ) -> Result<(bool, Option<u8>), oblique_migration::Error> {
         out.set_number(
             "maw_rail_nav_pos",
@@ -144,7 +147,7 @@ impl Navigation {
             } else {
                 "maw_rail_items"
             };
-            if out.contains_explicit(key) {
+            if legacy || out.contains_explicit(key) {
                 for item in out.rail_items(bottom) {
                     match item {
                         "plugins" => result.push("plugins"),
@@ -196,9 +199,10 @@ impl Navigation {
                 .flatten()
                 .flatten()
                 .chain(self.bottom.into_iter().flatten())
-                .chain(self.toggle.then_some(Item::Night))
                 // Keep essential actions reachable with disabled or unsupported shortcuts.
                 .chain([Item::Chats, Item::Archive, Item::Player, Item::Settings])
+                // window_filters_menu.cpp puts the theme button below the others.
+                .chain(self.toggle.then_some(Item::Night))
                 .filter(include)
                 .filter(|item| !top.contains(&Some(*item))),
         );
@@ -293,6 +297,12 @@ mod tests {
                 [None; 6],
                 ordered([Night, Archive, Search, Chats, Player, Settings])
             )
+        );
+        // The separate theme button is always the lowest one.
+        nav.read(&load(r#""maw_rail_bottom_items":"archive""#), true);
+        assert_eq!(
+            nav.visible().1,
+            ordered([Archive, Chats, Player, Settings, Night])
         );
         nav.read(&load(r#""maw_rail_nav_pos":0"#), true);
         assert_eq!(nav.visible().0, ordered([Search, Archive, Settings, Chats]));

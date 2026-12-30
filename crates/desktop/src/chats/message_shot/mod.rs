@@ -50,6 +50,11 @@ pub struct SelectedMessage<'a> {
     pub body: &'a str,
     pub sender: Option<&'a str>,
     pub timestamp: Option<&'a str>,
+    /// Draw a pencil before the timestamp. Hidden together with it.
+    pub pencil: bool,
+    /// The local date, drawn above the first row of another day than the row
+    /// before it. Hidden together with the timestamps.
+    pub day: Option<&'a str>,
 }
 
 pub struct Selection<'a> {
@@ -67,7 +72,7 @@ pub enum Theme {
 #[derive(Clone, Copy)]
 pub struct Options {
     pub width: u32,
-    pub theme: Theme,
+    pub palette: Palette,
     pub transparent: bool,
     pub hide_names: bool,
     pub hide_timestamps: bool,
@@ -77,7 +82,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             width: 720,
-            theme: Theme::Dark,
+            palette: Palette::of(Theme::Dark),
             transparent: false,
             hide_names: false,
             hide_timestamps: false,
@@ -101,13 +106,14 @@ pub enum TextRole {
     Body,
     Sender,
     Timestamp,
+    Day,
 }
 
 impl TextRole {
     pub fn font_px(self) -> u32 {
         match self {
             Self::Body => 20,
-            Self::Sender => 16,
+            Self::Sender | Self::Day => 16,
             Self::Timestamp => 14,
         }
     }
@@ -236,6 +242,11 @@ fn selected_rows<'a>(
         {
             total += valid_text(timestamp, 64, false)?;
         }
+        if !options.hide_timestamps
+            && let Some(day) = row.day
+        {
+            total += valid_text(day, 64, false)?;
+        }
         if total > MAX_TEXT_BYTES {
             return Err(ShotError::Limit);
         }
@@ -250,9 +261,12 @@ const INSET: u32 = 14;
 const ROW_GAP: u32 = 10;
 const TEXT_GAP: u32 = 5;
 const RADIUS: u32 = 16;
+const DAY_INSET: [u32; 2] = [12, 5];
 
 struct RowLayout {
     outgoing: bool,
+    day: Option<TextMask>,
+    pencil: bool,
     name: Option<TextMask>,
     body: TextMask,
     stamp: Option<TextMask>,
@@ -305,7 +319,20 @@ fn render(
     let mut layouts = Vec::with_capacity(rows.len());
     let mut used = OUTER;
 
+    // Rows are in chat order here, so the caller's order cannot repeat a date.
+    let mut shown = None;
     for row in rows {
+        let starts = shown.is_some_and(|day| day != row.day);
+        shown = Some(row.day);
+        let day = match (options.hide_timestamps || !starts, row.day) {
+            (false, Some(day)) => {
+                let budget = remaining_text_height(used, width)?;
+                let mask = mask(font, day, TextRole::Day, text_width, budget)?;
+                used += mask.height + 2 * DAY_INSET[1] + ROW_GAP;
+                Some(mask)
+            }
+            _ => None,
+        };
         let budget = remaining_text_height(used, width)?;
         let name = match (options.hide_names, row.sender) {
             (false, Some(name)) => Some(mask(font, name, TextRole::Sender, text_width, budget)?),
@@ -325,24 +352,26 @@ fn render(
                 font,
                 stamp,
                 TextRole::Timestamp,
-                text_width,
+                text_width - PENCIL_SPACE,
                 budget
                     .checked_sub(body_height + TEXT_GAP)
                     .ok_or(ShotError::Limit)?,
             )?),
             _ => None,
         };
+        let pencil = row.pencil && stamp.is_some();
         let text_height = body_height + stamp.as_ref().map_or(0, |m| m.height + TEXT_GAP);
-        let bubble_width = (body
-            .width
-            .max(name.as_ref().map_or(0, |m| m.width))
-            .max(stamp.as_ref().map_or(0, |m| m.width))
-            + 2 * INSET)
-            .max(72);
+        let bubble_width =
+            (body.width.max(name.as_ref().map_or(0, |m| m.width)).max(
+                stamp.as_ref().map_or(0, |m| m.width) + if pencil { PENCIL_SPACE } else { 0 },
+            ) + 2 * INSET)
+                .max(72);
         let height = text_height + 2 * INSET;
         used += height + ROW_GAP;
         layouts.push(RowLayout {
             outgoing: row.outgoing,
+            day,
+            pencil,
             name,
             body,
             stamp,
@@ -361,7 +390,7 @@ fn render(
     rgba.try_reserve_exact(length)
         .map_err(|_| ShotError::Limit)?;
     rgba.resize(length, 0);
-    let palette = Palette::of(options.theme);
+    let palette = options.palette;
     if !options.transparent {
         let (pixels, remainder) = rgba.as_chunks_mut::<4>();
         debug_assert!(remainder.is_empty()); // length is area * 4 above.
@@ -376,6 +405,14 @@ fn render(
     };
     let mut top = OUTER;
     for row in layouts {
+        if let Some(day) = row.day {
+            let [x, y] = DAY_INSET;
+            let (chip, high) = (day.width + 2 * x, day.height + 2 * y);
+            let left = (width - chip) / 2;
+            rounded_rect(&mut image, left, top, chip, high, palette.day.fill);
+            paint_text(&mut image, left + x, top + y, &day, palette.day.text);
+            top += high + ROW_GAP;
+        }
         let left = if row.outgoing {
             width - OUTER - row.width
         } else {
@@ -395,38 +432,42 @@ fn render(
         paint_text(&mut image, left + INSET, y, &row.body, colors.text);
         y += row.body.height;
         if let Some(stamp) = row.stamp {
-            paint_text(
-                &mut image,
-                left + row.width - INSET - stamp.width,
-                y + TEXT_GAP,
-                &stamp,
-                colors.stamp,
-            );
+            let (x, y) = (left + row.width - INSET - stamp.width, y + TEXT_GAP);
+            paint_text(&mut image, x, y, &stamp, colors.stamp);
+            if row.pencil {
+                let mark = pencil();
+                let y = y + stamp.height / 2 - mark.height / 2;
+                paint_text(&mut image, x - PENCIL_SPACE, y, &mark, colors.stamp);
+            }
         }
         top += row.height + ROW_GAP;
     }
     Ok(image)
 }
 
-type Color = [u8; 4];
+/// Straight-alpha RGBA.
+pub type Color = [u8; 4];
 
-#[derive(Clone, Copy)]
-struct BubbleColors {
-    fill: Color,
-    text: Color,
-    stamp: Color,
+/// `stamp` is the color of the time in a bubble. A date label does not use it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BubbleColors {
+    pub fill: Color,
+    pub text: Color,
+    pub stamp: Color,
 }
 
-struct Palette {
-    background: Color,
-    incoming: BubbleColors,
-    outgoing: BubbleColors,
+/// Opaque colors for transparent exports as well as solid backgrounds. Text
+/// and stamp colors must be readable against the fill of their own bubble.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub background: Color,
+    pub incoming: BubbleColors,
+    pub outgoing: BubbleColors,
+    pub day: BubbleColors,
 }
 
 impl Palette {
-    // Opaque colors for transparent exports as well as solid backgrounds;
-    // separate text/stamp colors remain readable against the actual bubble.
-    fn of(theme: Theme) -> Self {
+    pub fn of(theme: Theme) -> Self {
         match theme {
             Theme::Light => Self {
                 background: [207, 226, 222, 255],
@@ -440,6 +481,11 @@ impl Palette {
                     text: [25, 30, 35, 255],
                     stamp: [63, 76, 88, 255],
                 },
+                day: BubbleColors {
+                    fill: [236, 244, 242, 255],
+                    text: [25, 30, 35, 255],
+                    stamp: [25, 30, 35, 255],
+                },
             },
             Theme::Dark => Self {
                 background: [14, 22, 33, 255],
@@ -452,6 +498,11 @@ impl Palette {
                     fill: [43, 82, 120, 255],
                     text: [248, 249, 250, 255],
                     stamp: [224, 234, 244, 255],
+                },
+                day: BubbleColors {
+                    fill: [30, 41, 54, 255],
+                    text: [248, 249, 250, 255],
+                    stamp: [248, 249, 250, 255],
                 },
             },
         }
@@ -514,6 +565,49 @@ fn paint_text(image: &mut Preview, x: u32, y: u32, text: &TextMask, color: Color
             let coverage = text.coverage[(dy * text.width + dx) as usize];
             blend_pixel(image, x + dx, y + dy, color, coverage);
         }
+    }
+}
+
+/// The edit mark of the chat history, in points around its center. A vector
+/// shape cannot be replaced by an emoji font or fail as a missing glyph.
+pub const PENCIL: [[f32; 2]; 5] = [[-5., 5.], [-4.5, 2.], [1.5, -4.], [4., -1.5], [-2., 4.5]];
+/// Ends of the eraser stroke and its width.
+pub const ERASER: ([[f32; 2]; 2], f32) = ([[3., -4.5], [4.5, -3.]], 1.6);
+const PENCIL_SIZE: u32 = 14;
+const PENCIL_SPACE: u32 = PENCIL_SIZE + 3;
+
+fn pencil() -> TextMask {
+    // The history draws it for text of 11.5 points.
+    let scale = TextRole::Timestamp.font_px() as f32 / 11.5;
+    let ([a, b], stroke) = ERASER;
+    let inside = |x: f32, y: f32| {
+        let body = (0..PENCIL.len()).all(|i| {
+            let ([ax, ay], [bx, by]) = (PENCIL[i], PENCIL[(i + 1) % PENCIL.len()]);
+            (bx - ax) * (y - ay) - (by - ay) * (x - ax) >= 0.
+        });
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let t = ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy);
+        let (ex, ey) = (x - a[0] - t * dx, y - a[1] - t * dy);
+        body || ((0. ..=1.).contains(&t) && ex.hypot(ey) <= stroke / 2.)
+    };
+    let half = PENCIL_SIZE as f32 / 2.;
+    let mut coverage = Vec::with_capacity((PENCIL_SIZE * PENCIL_SIZE) as usize);
+    for y in 0..PENCIL_SIZE {
+        for x in 0..PENCIL_SIZE {
+            let mut hits = 0;
+            for sy in [0.125, 0.375, 0.625, 0.875] {
+                for sx in [0.125, 0.375, 0.625, 0.875] {
+                    let point = |v: u32, s: f32| (v as f32 + s - half) / scale;
+                    hits += u32::from(inside(point(x, sx), point(y, sy)));
+                }
+            }
+            coverage.push((hits * 255 / 16) as u8);
+        }
+    }
+    TextMask {
+        width: PENCIL_SIZE,
+        height: PENCIL_SIZE,
+        coverage,
     }
 }
 
