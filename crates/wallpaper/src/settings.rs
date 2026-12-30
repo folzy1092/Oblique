@@ -136,6 +136,12 @@ impl Settings {
         }
     }
 
+    /// The long edge of the still image drawn without a GPU. The light mode
+    /// does not apply to it in maw_studio_bg.cpp.
+    pub(super) fn still_edge(self) -> u32 {
+        self.resolution.max(960)
+    }
+
     pub(super) fn effect(self, random: Effect) -> Option<Effect> {
         match self.style {
             -1 => Some(random),

@@ -906,6 +906,10 @@ mod tests {
                         mode == Mode::Base
                     )
                 );
+                // MawGram's picker writes both with the style, so a profile
+                // imported from its Telegram style gets them back here.
+                let md3 = mode != Mode::Classic;
+                assert_eq!((choice.md3_spring, choice.rounded_selection), (md3, md3));
             }
         }
     }

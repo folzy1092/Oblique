@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Text and file bubble corners. MawGram 005e8da8, Message::countMessageRounding,
+//! Plain text bubble corners. MawGram 005e8da8, Message::countMessageRounding,
 //! Element::computeIsAttachToPrevious, and Ui::PaintBubble.
 use crate::theme::{Bubble, Mode, Theme};
 use eframe::egui::{Color32, CornerRadius, Mesh, Painter, Rect, Stroke, StrokeKind, vec2};
@@ -49,9 +49,7 @@ pub(super) fn shape(
     let mut pointed = false;
     if joined_below {
         *bottom = 6;
-    } else if !theme.remove_message_tail {
-        // Every row here is text or a file. MawGram omits the tail only for
-        // media that fills the bubble's bottom edge and for bot keyboards.
+    } else if !theme.remove_message_tail && ordinary(row) {
         // Only Classic extends beyond the bubble. Glass and both MD3 modes
         // represent the same tail with a tighter corner, inside the border.
         pointed = theme.mode == Mode::Classic;

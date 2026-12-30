@@ -360,14 +360,16 @@ impl Theme {
         self.masked_base = (glass || !md3) && base;
     }
 
-    // Explicit native selections set all three flags, as in MawGram's
-    // style picker. An unrelated sparse preset must leave them alone.
+    // Explicit native selections set these flags, as in MawGram's style
+    // picker. An unrelated sparse preset must leave them alone.
     pub fn select_mode(&mut self, mode: Mode) {
         self.set_style_flags(
             mode == Mode::Glass,
             mode != Mode::Classic,
             mode == Mode::Base,
         );
+        self.rounded_selection = mode != Mode::Classic;
+        self.md3_spring = mode != Mode::Classic;
     }
 
     /// MawGram 0.7.0 MawGlass::ShouldUseAtmosphericWallpaper.

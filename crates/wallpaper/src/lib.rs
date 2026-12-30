@@ -189,6 +189,11 @@ impl Wallpaper {
             return;
         }
         let (edge, fps) = settings.limits();
+        let edge = if self.software() {
+            settings.still_edge()
+        } else {
+            edge
+        };
         let Some(size) = size(rect, painter.pixels_per_point(), edge) else {
             return;
         };

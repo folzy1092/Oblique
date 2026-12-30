@@ -170,9 +170,10 @@ fn lite_limits_the_work_and_keeps_the_chosen_values() {
     assert_eq!(s.limits(), (1600, 60));
     s.set_lite(true);
     assert_eq!((s.limits(), s.fps(), s.resolution()), ((720, 20), 60, 1600));
+    assert_eq!(s.still_edge(), 1600);
     let mut low = Settings::from_legacy(3, 15, 480);
     low.set_lite(true);
-    assert_eq!(low.limits(), (480, 15));
+    assert_eq!((low.limits(), low.still_edge()), ((480, 15), 960));
     // Records written before these choices keep their meaning, and unchanged
     // defaults are not written.
     let old = r#"{"style":3,"fps":60,"resolution":1600,"still":false}"#;
