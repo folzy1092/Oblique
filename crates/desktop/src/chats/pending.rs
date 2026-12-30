@@ -18,6 +18,8 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
     if count == 0 {
         return;
     }
+    let group = m.dialog(peer).and_then(|d| d.group.as_deref());
+    let hide = p.streamer.elsewhere(peer, group);
     // Reserve at most two rows even when the server is unreachable. The
     // preview is display-only. Retry always refers to the complete intent.
     let row = row_height(ui);
@@ -68,7 +70,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                                 Label::new(
                                     RichText::new(format!(
                                         "{time}{status}  {}",
-                                        short_line(&item.text, 36)
+                                        hide.text(&short_line(&item.text, 36))
                                     ))
                                     .color(p.muted),
                                 )
