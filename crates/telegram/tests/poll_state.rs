@@ -227,7 +227,7 @@ fn fresh_updates_and_late_ack_do_not_duplicate_vote() {
     assert!(matches!(s.request_vote(), Err(Error::Busy)));
     let mut o = observation(3);
     o.chosen = Some(vec![id(3)]);
-    assert_eq!(s.observe(o), Ok(Observed::DesiredObserved));
+    assert_eq!(s.observe(o), Ok(Observed::ChoiceMatchesIntent));
     assert!(s.pending());
     assert!(matches!(s.request_vote(), Err(Error::Busy)));
     let mut terminal = observation(4);
@@ -405,7 +405,7 @@ fn malformed_and_reopened_poll_keep_exact_fence_until_terminal_proof() {
     assert!(s.pending());
     let mut reopen = observation(4);
     reopen.chosen = Some(vec![id(1)]);
-    assert_eq!(s.observe(reopen), Ok(Observed::DesiredObserved));
+    assert_eq!(s.observe(reopen), Ok(Observed::ChoiceMatchesIntent));
     assert!(s.pending());
     assert_eq!(s.toggle(&id(2)), Err(Error::Uncertain));
     // Terminal proof with unknown choice releases the execution fence but
