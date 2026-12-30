@@ -3,8 +3,12 @@
 //! request correlation, dialog metadata and the existing chat-list rendering.
 
 use eframe::egui::{ScrollArea, Ui};
-use oblique_telegram::Scope;
-use oblique_telegram::folder_projection::{FolderBook, LoadStatus, Tab, TabId};
+use oblique_telegram::folder_projection::{
+    DialogFacts, DialogMetadata, FolderBook, Kind, LoadStatus, MAX_DIALOGS, Tab, TabId, Visible,
+};
+use oblique_telegram::{Dialog, GroupInfo, GroupKind, PeerId, Scope};
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -29,6 +33,90 @@ fn surface(book: &FolderBook, scope: Scope) -> Surface {
         LoadStatus::Failed => Surface::Failure,
         LoadStatus::Ready if book.tabs(scope).len() > 1 => Surface::Tabs,
         LoadStatus::Ready => Surface::Refresh,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct FolderState {
+    pub book: FolderBook,
+    metadata: HashMap<PeerId, DialogMetadata>,
+    pub unknown: usize,
+    pub limited: bool,
+}
+
+impl FolderState {
+    pub fn clear(&mut self, scope: Scope) {
+        self.book.suspend(scope);
+        self.metadata = HashMap::new();
+        self.unknown = 0;
+        self.limited = false;
+    }
+
+    pub fn custom(&self, scope: Scope) -> bool {
+        matches!(self.book.selected(scope), Some(TabId::Folder(_)))
+    }
+
+    pub fn update(&mut self, rows: Vec<DialogMetadata>) {
+        for row in rows {
+            if self.metadata.len() < MAX_DIALOGS || self.metadata.contains_key(&row.peer) {
+                self.metadata.insert(row.peer, row);
+            }
+        }
+    }
+
+    pub fn project(&mut self, scope: Scope, dialogs: &[Dialog]) -> Option<Visible> {
+        self.unknown = 0;
+        self.limited = false;
+        if dialogs.len() > MAX_DIALOGS {
+            self.limited = true;
+            return None;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .and_then(|n| oblique_telegram::dialog_mute::UnixTime::new(n).ok());
+        let facts: Vec<_> = dialogs
+            .iter()
+            .map(|d| {
+                let metadata = self.metadata.get(&d.peer);
+                let kind = match d.group.as_deref() {
+                    Some(GroupInfo::Active(g)) => match g.kind {
+                        GroupKind::Broadcast => Kind::Channel,
+                        GroupKind::Community => Kind::Community,
+                        _ => Kind::Group,
+                    },
+                    Some(_) => Kind::Unknown,
+                    None => metadata.map_or(Kind::Unknown, |m| m.kind),
+                };
+                let muted = now.and_then(|now| d.mute.effective(None, now).is_muted());
+                let read = if d.unread > 0 || d.unread_mark == Some(true) {
+                    Some(false)
+                } else if d.unread_mark == Some(false) {
+                    Some(true)
+                } else {
+                    None
+                };
+                DialogFacts {
+                    peer: d.peer,
+                    kind,
+                    archived: Some(d.archived),
+                    muted,
+                    read,
+                    has_unread_mention: metadata.and_then(|m| m.has_unread_mention),
+                }
+            })
+            .collect();
+        match self.book.visible(scope, &facts)? {
+            Ok(visible) => {
+                self.unknown = visible.unknown;
+                Some(visible)
+            }
+            Err(_) => {
+                self.limited = true;
+                None
+            }
+        }
     }
 }
 
@@ -91,7 +179,10 @@ pub fn show(ui: &mut Ui, book: &FolderBook, scope: Scope) -> Option<Action> {
 
 /// The folder list is only as complete as the locally loaded dialog pages.
 /// A zero-row folder is not an authoritative empty server folder.
-pub fn loaded_hint(ui: &mut Ui, unknown: usize, more_pages: bool) {
+pub fn loaded_hint(ui: &mut Ui, unknown: usize, more_pages: bool, limited: bool) {
+    if limited {
+        ui.small("Слишком много загруженных чатов для безопасного фильтра");
+    }
     if unknown > 0 {
         ui.small("Некоторые чаты не удалось отнести к папке");
     }
@@ -126,5 +217,29 @@ mod tests {
         assert!(book.activate(b));
         assert!(surface(&book, a) == Surface::Hidden);
         assert!(surface(&book, b) == Surface::Refresh);
+    }
+}
+
+/// The ordinary tab keeps the exact historical scroll-ID hash. A custom
+/// folder adds its own ID without changing global/archive scroll restoration.
+#[derive(Clone, Copy)]
+pub(crate) struct ScrollSalt {
+    pub scope: Scope,
+    pub archived: bool,
+    pub filter: crate::model::DialogFilter,
+    pub custom: Option<TabId>,
+}
+
+impl std::hash::Hash for ScrollSalt {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self.custom {
+            Some(id) => std::hash::Hash::hash(
+                &("dialogs-folder", self.scope, self.archived, self.filter, id),
+                state,
+            ),
+            None => {
+                std::hash::Hash::hash(&("dialogs", self.scope, self.archived, self.filter), state)
+            }
+        }
     }
 }

@@ -453,6 +453,9 @@ impl FolderBook {
     /// and stale account switches rather than showing old rows.
     pub fn activate(&mut self, scope: Scope) -> bool {
         if self.active == Some(scope) {
+            if self.status == LoadStatus::Inactive {
+                self.status = LoadStatus::Idle;
+            }
             return true;
         }
         if !(1..=100).contains(&scope.account.0) || scope.generation <= self.max_generation {
@@ -473,8 +476,36 @@ impl FolderBook {
         self.status = LoadStatus::Inactive;
     }
 
+    /// A disconnected worker can reauthorize in the same model scope.
+    /// Drop all private presentation and pending results but do not reset
+    /// the request counter or accept old tickets.
+    pub fn suspend(&mut self, scope: Scope) {
+        if self.active == Some(scope) {
+            self.pending = None;
+            self.snapshot = None;
+            self.selected = None;
+            self.status = LoadStatus::Inactive;
+        }
+    }
+
+    pub fn invalidate(&mut self, scope: Scope) {
+        if self.active == Some(scope) && self.status != LoadStatus::Inactive {
+            self.pending = None;
+            self.snapshot = None;
+            self.selected = None;
+            self.status = LoadStatus::Idle;
+        }
+    }
+
+    pub fn is_pinned(&self, scope: Scope, peer: PeerId) -> bool {
+        let Some(TabId::Folder(id)) = self.selected(scope) else {
+            return false;
+        };
+        self.tabs(scope).iter().any(|tab| matches!(tab, Tab::Folder(folder) if folder.id == id && folder.pin_rank.contains_key(&peer)))
+    }
+
     pub fn begin(&mut self, scope: Scope) -> Option<Ticket> {
-        if self.active != Some(scope) {
+        if self.active != Some(scope) || self.status == LoadStatus::Inactive {
             return None;
         }
         let next = self.request.checked_add(1)?;
@@ -563,5 +594,208 @@ impl FolderBook {
     ) -> Option<Result<Visible, Invalid>> {
         let selected = self.selected(scope)?;
         Some(self.snapshot.as_ref()?.select(selected, loaded))
+    }
+}
+
+/// The authoritative entity/mention subset attached to a loaded dialog page.
+/// No access hashes, titles, phone numbers or message contents are retained.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DialogMetadata {
+    pub peer: PeerId,
+    pub kind: Kind,
+    pub has_unread_mention: Option<bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct MetadataCache {
+    rows: HashMap<PeerId, DialogMetadata>,
+}
+
+impl MetadataCache {
+    /// Overlapping pages never undo a later live observation.
+    pub(crate) fn page(&mut self, rows: Vec<DialogMetadata>) -> Vec<DialogMetadata> {
+        let mut added = Vec::new();
+        for row in rows {
+            if self.rows.len() == MAX_DIALOGS {
+                break;
+            }
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.rows.entry(row.peer) {
+                slot.insert(row);
+                added.push(row);
+            }
+        }
+        added
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<DialogMetadata> {
+        self.rows.values().copied().collect()
+    }
+
+    /// The public dialog view receives no raw messages or mention IDs.
+    /// When a relevant accepted update does not establish a new exact count,
+    /// invalidate the old positive/negative fact rather than assume zero.
+    pub(crate) fn observe<'a>(
+        &mut self,
+        users: &[e::User],
+        updates: impl IntoIterator<Item = &'a e::Update>,
+    ) -> (Vec<DialogMetadata>, bool) {
+        let mut user_kinds = HashMap::new();
+        for user in users {
+            if let e::User::User(user) = user
+                && !user.min
+                && self.rows.contains_key(&PeerId(user.id))
+            {
+                let kind = Kind::user(Some(user.bot), Some(user.contact));
+                user_kinds
+                    .entry(PeerId(user.id))
+                    .and_modify(|previous| {
+                        if *previous != kind {
+                            *previous = Kind::Unknown;
+                        }
+                    })
+                    .or_insert(kind);
+            }
+        }
+        let mut changed = HashSet::new();
+        let mut clear = HashSet::new();
+        let mut clear_all = false;
+        let mut filters_changed = false;
+        for update in updates {
+            use e::Update::*;
+            match update {
+                DialogFilter(_) | DialogFilterOrder(_) | DialogFilters => filters_changed = true,
+                User(u) => {
+                    let peer = PeerId(u.user_id);
+                    user_kinds.entry(peer).or_insert(Kind::Unknown);
+                }
+                PeerSettings(u) => {
+                    if let e::Peer::User(user) = &u.peer {
+                        user_kinds
+                            .entry(PeerId(user.user_id))
+                            .or_insert(Kind::Unknown);
+                    }
+                }
+                ReadMessagesContents(_) | DeleteMessages(_) => clear_all = true,
+                ReadHistoryInbox(u) => {
+                    if let Some(peer) = metadata_peer(&u.peer) {
+                        clear.insert(peer);
+                    }
+                }
+                ReadChannelInbox(u) => {
+                    if let Some(peer) = metadata_channel(u.channel_id) {
+                        clear.insert(peer);
+                    }
+                }
+                ChannelReadMessagesContents(u) => {
+                    if let Some(peer) = metadata_channel(u.channel_id) {
+                        clear.insert(peer);
+                    }
+                }
+                DeleteChannelMessages(u) => {
+                    if let Some(peer) = metadata_channel(u.channel_id) {
+                        clear.insert(peer);
+                    }
+                }
+                NewMessage(u) => {
+                    if let Some(peer) = message_peer(&u.message) {
+                        clear.insert(peer);
+                    }
+                }
+                NewChannelMessage(u) => {
+                    if let Some(peer) = message_peer(&u.message) {
+                        clear.insert(peer);
+                    }
+                }
+                EditMessage(u) => {
+                    if let Some(peer) = message_peer(&u.message) {
+                        clear.insert(peer);
+                    }
+                }
+                EditChannelMessage(u) => {
+                    if let Some(peer) = message_peer(&u.message) {
+                        clear.insert(peer);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (peer, kind) in user_kinds {
+            if let Some(row) = self.rows.get_mut(&peer)
+                && row.kind != kind
+            {
+                row.kind = kind;
+                changed.insert(peer);
+            }
+        }
+        if clear_all {
+            for row in self.rows.values_mut() {
+                if row.has_unread_mention.take().is_some() {
+                    changed.insert(row.peer);
+                }
+            }
+        } else {
+            for peer in clear {
+                if let Some(row) = self.rows.get_mut(&peer)
+                    && row.has_unread_mention.take().is_some()
+                {
+                    changed.insert(peer);
+                }
+            }
+        }
+        (
+            changed
+                .into_iter()
+                .filter_map(|peer| self.rows.get(&peer).copied())
+                .collect(),
+            filters_changed,
+        )
+    }
+}
+
+fn metadata_channel(id: i64) -> Option<PeerId> {
+    (id > 0 && id.checked_add(1_000_000_000_000).is_some())
+        .then(|| Id::channel(id))
+        .flatten()
+        .and_then(Id::bot_api_dialog_id)
+        .map(PeerId)
+}
+
+fn metadata_peer(peer: &e::Peer) -> Option<PeerId> {
+    match peer {
+        e::Peer::User(u) if u.user_id > 0 => Some(PeerId(u.user_id)),
+        e::Peer::Chat(c) if c.chat_id > 0 => Id::chat(c.chat_id)
+            .and_then(Id::bot_api_dialog_id)
+            .map(PeerId),
+        e::Peer::Channel(c) => metadata_channel(c.channel_id),
+        _ => None,
+    }
+}
+
+fn message_peer(message: &e::Message) -> Option<PeerId> {
+    match message {
+        e::Message::Message(m) => metadata_peer(&m.peer_id),
+        e::Message::Service(m) => metadata_peer(&m.peer_id),
+        e::Message::Empty(m) => m.peer_id.as_ref().and_then(metadata_peer),
+    }
+}
+
+/// Synthetic keyboard/viewport test input, excluded from production builds.
+#[cfg(feature = "lab")]
+pub fn lab_ordered_folder(pins: &[PeerId]) -> FolderSet {
+    let pinned = pins.to_vec();
+    let pin_rank = pinned.iter().enumerate().map(|(i, p)| (*p, i)).collect();
+    FolderSet {
+        tabs: vec![
+            Tab::All,
+            Tab::Folder(Box::new(Folder {
+                id: 2,
+                title: "Тестовая папка".into(),
+                pinned,
+                pin_rank,
+                include: HashSet::new(),
+                exclude: HashSet::new(),
+                rules: Rules::default(),
+            })),
+        ],
     }
 }

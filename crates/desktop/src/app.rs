@@ -713,6 +713,14 @@ impl App {
                 } => {
                     crate::attachment::fixture::deliver(&mut self.model, document, ticket);
                 }
+                Command::Folders { ticket } => self.model.ingest(
+                    scope,
+                    tg::Event::Folders {
+                        ticket,
+                        result: Err(tg::Failure::State),
+                        metadata: vec![],
+                    },
+                ),
                 Command::History { peer, .. } => {
                     crate::model::fixture::populate(&mut self.model, peer, 35)
                 }

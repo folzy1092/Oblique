@@ -435,3 +435,77 @@ fn mention_exceptions_and_community_are_not_replaced_by_simple_type_flags() {
         Membership::Included
     );
 }
+
+#[test]
+fn same_scope_reauthorization_does_not_reuse_old_request_and_invalidates() {
+    let a = scope(1, 1);
+    let mut book = FolderBook::default();
+    assert!(book.activate(a));
+    let old = book.begin(a).unwrap();
+    book.suspend(a);
+    assert_eq!(book.status(a), LoadStatus::Inactive);
+    assert!(book.begin(a).is_none());
+    assert!(book.activate(a));
+    let new = book.begin(a).unwrap();
+    assert!(new.request_id() > old.request_id());
+    assert!(!book.complete(old, Ok(project(Vec::new()))));
+    assert!(book.complete(new, Ok(project(vec![e::DialogFilter::Filter(filter(2))]))));
+    assert!(book.choose(a, TabId::Folder(2)));
+    assert!(!book.is_pinned(a, PeerId(3)));
+    book.invalidate(a);
+    assert_eq!(book.status(a), LoadStatus::Idle);
+    assert!(book.tabs(a).is_empty());
+}
+
+#[test]
+fn metadata_page_overlap_and_live_invalidation_do_not_guess_mentions() {
+    let mut cache = MetadataCache::default();
+    let row = DialogMetadata {
+        peer: PeerId(7),
+        kind: Kind::Contact,
+        has_unread_mention: Some(true),
+    };
+    assert_eq!(cache.page(vec![row]).len(), 1);
+    assert!(
+        cache
+            .page(vec![DialogMetadata {
+                has_unread_mention: Some(false),
+                ..row
+            }])
+            .is_empty()
+    );
+    assert_eq!(cache.snapshot()[0].has_unread_mention, Some(true));
+    let updates = [
+        e::Update::ReadMessagesContents(t::UpdateReadMessagesContents {
+            messages: vec![1],
+            pts: 2,
+            pts_count: 1,
+            date: None,
+        }),
+        e::Update::DialogFilters,
+    ];
+    let (changes, invalidated) = cache.observe(&[], &updates);
+    assert!(invalidated);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].has_unread_mention, None);
+    assert_eq!(cache.snapshot()[0].kind, Kind::Contact);
+}
+
+#[cfg(feature = "lab")]
+#[test]
+fn lab_ordered_fixture_is_scoped_and_keeps_pin_order() {
+    let a = scope(1, 1);
+    let mut book = FolderBook::default();
+    book.activate(a);
+    let ticket = book.begin(a).unwrap();
+    book.complete(ticket, Ok(lab_ordered_folder(&[PeerId(7), PeerId(2)])));
+    book.choose(a, TabId::Folder(2));
+    assert!(book.is_pinned(a, PeerId(7)));
+    assert_eq!(
+        book.visible(a, &[facts(2, Kind::Unknown), facts(7, Kind::Unknown)])
+            .unwrap()
+            .unwrap()
+            .peers,
+        vec![PeerId(7), PeerId(2)]
+    );
+}

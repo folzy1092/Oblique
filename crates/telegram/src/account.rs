@@ -47,6 +47,8 @@ struct Connected<'a> {
     groups: crate::groups::Loaded,
     mutes: crate::mute::Loaded,
     unread_marks: crate::unread_mark::Loaded,
+    folder_metadata: crate::folder_projection::MetadataCache,
+    folders_requested: bool,
     typing: crate::typing::Ingress,
     reactions: crate::reaction_counts::Watches,
     restrictions: chats::PrivateRestrictions,
@@ -381,6 +383,8 @@ impl<'a> Connected<'a> {
             groups: Default::default(),
             mutes: Default::default(),
             unread_marks: Default::default(),
+            folder_metadata: Default::default(),
+            folders_requested: false,
             typing: Default::default(),
             reactions: Default::default(),
             restrictions: Default::default(),
@@ -452,6 +456,8 @@ impl<'a> Connected<'a> {
             self.groups = Default::default();
             self.mutes = Default::default();
             self.unread_marks = Default::default();
+            self.folder_metadata = Default::default();
+            self.folders_requested = false;
             self.typing = Default::default();
             self.reactions = Default::default();
             self.restrictions = Default::default();
@@ -535,7 +541,8 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Shot(..)
                     | crate::FailureScope::Read(..)
                     | crate::FailureScope::History(..)
-                    | crate::FailureScope::Search(..) => {
+                    | crate::FailureScope::Search(..)
+                    | crate::FailureScope::Folders(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }
                     _ => Ok(()),
@@ -638,7 +645,7 @@ impl<'a> Connected<'a> {
             Command::Dialogs { archived } => {
                 let index = usize::from(archived);
                 let cursor = self.cursors[index];
-                let (mut dialogs, next) =
+                let (mut dialogs, next, folder_metadata) =
                     chats::dialogs(&self.wire, archived, cursor, &mut self.boxes).await?;
                 let received = SystemTime::now();
                 if cursor != Cursor::End {
@@ -653,10 +660,39 @@ impl<'a> Connected<'a> {
                 }
                 self.unread_marks
                     .watch(&mut dialogs, crate::mute::Stamp::uncertain(received));
-                Event::Dialogs {
+                let metadata = self.folder_metadata.page(folder_metadata);
+                let event = Event::Dialogs {
                     archived,
                     dialogs,
                     more: next != Cursor::End,
+                };
+                if self.folders_requested && !metadata.is_empty() {
+                    self.account.emit(Event::FolderMetadata(metadata)).await?;
+                }
+                event
+            }
+            Command::Folders { ticket } => {
+                if ticket.scope().account != self.account.id {
+                    return Err(Failure::Stale);
+                }
+                let own = self
+                    .wire
+                    .session
+                    .owner()?
+                    .and_then(Id::bot_api_dialog_id)
+                    .map(PeerId)
+                    .ok_or(Failure::Identity)?;
+                let response = self
+                    .wire
+                    .invoke(&crate::folder_projection::request())
+                    .await?;
+                let result = crate::folder_projection::FolderSet::from_tl(response, own)
+                    .map_err(|_| Failure::Protocol)?;
+                self.folders_requested = true;
+                Event::Folders {
+                    ticket,
+                    result: Ok(result),
+                    metadata: self.folder_metadata.snapshot(),
                 }
             }
             Command::History {
@@ -964,6 +1000,17 @@ impl<'a> Connected<'a> {
         }
         self.typing.inspect(users, observed.map(|(date, _)| date));
         chats::cache(&self.wire, users, chats).await?;
+        let (metadata, changed_folders) = self
+            .folder_metadata
+            .observe(users, updates.iter().map(|(update, _)| update));
+        if self.folders_requested {
+            if changed_folders {
+                self.account.emit(Event::FoldersInvalidated).await?;
+            }
+            if !metadata.is_empty() {
+                self.account.emit(Event::FolderMetadata(metadata)).await?;
+            }
+        }
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
         if let Some(event) = self.calls.changes(&mut batch, owner) {
             self.account.emit(event).await?;

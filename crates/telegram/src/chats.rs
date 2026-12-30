@@ -9,6 +9,7 @@ use grammers_session::types::{PeerId as Id, PeerInfo, PeerKind, PeerRef};
 use grammers_session::updates::{MessageBoxes, UpdatesLike};
 
 use crate::actions::Targets;
+use crate::folder_projection::{DialogMetadata, Kind};
 use crate::outbox::Intent;
 use crate::session::{channel_id, chat_id};
 use crate::wire::Wire;
@@ -174,12 +175,23 @@ pub(crate) async fn cache(
 struct Identity {
     title: String,
     group: Option<Arc<GroupInfo>>,
+    kind: Kind,
 }
 
 fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> {
-    let mut result = HashMap::with_capacity(users.len() + chats.len());
+    let mut result: HashMap<PeerId, Identity> = HashMap::with_capacity(users.len() + chats.len());
     for user in users {
         if let e::User::User(user) = user {
+            let mut kind = if user.min {
+                Kind::Unknown
+            } else {
+                Kind::user(Some(user.bot), Some(user.contact))
+            };
+            if let Some(previous) = result.get(&PeerId(user.id)) {
+                if previous.kind != kind {
+                    kind = Kind::Unknown;
+                }
+            }
             let name = [
                 user.first_name.unwrap_or_default(),
                 user.last_name.unwrap_or_default(),
@@ -195,6 +207,7 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
                 Identity {
                     title: label,
                     group: None,
+                    kind,
                 },
             );
         }
@@ -227,6 +240,7 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
             Identity {
                 title: label,
                 group,
+                kind: Kind::Unknown,
             },
         );
     }
@@ -285,11 +299,11 @@ pub(crate) async fn dialogs(
     archived: bool,
     cursor: Cursor,
     boxes: &mut MessageBoxes,
-) -> Result<(Vec<Dialog>, Cursor), Failure> {
+) -> Result<(Vec<Dialog>, Cursor, Vec<DialogMetadata>), Failure> {
     let (offset_peer, offset_id, offset_date) = match cursor {
         Cursor::Start | Cursor::Unpinned => (e::InputPeer::Empty, 0, 0),
         Cursor::After { peer, id, date } => (peer.into(), id, date),
-        Cursor::End => return Ok((Vec::new(), Cursor::End)),
+        Cursor::End => return Ok((Vec::new(), Cursor::End, Vec::new())),
     };
     let folder = i32::from(archived);
     let reply = wire
@@ -334,6 +348,7 @@ pub(crate) async fn dialogs(
         latest.insert(key, (date, preview));
     }
     let mut result: Vec<Dialog> = Vec::with_capacity(dialogs.len());
+    let mut folder_metadata: Vec<DialogMetadata> = Vec::with_capacity(dialogs.len());
     let mut anchors = Vec::new();
     for dialog in dialogs {
         let e::Dialog::Dialog(dialog) = dialog else {
@@ -355,7 +370,9 @@ pub(crate) async fn dialogs(
             anchors.push((peer, dialog.top_message, date));
         }
         let mute = crate::mute::project(&dialog.notify_settings);
-        let Some(Identity { title, group }) = titles.remove(&peer) else {
+        let mention =
+            (dialog.unread_mentions_count >= 0).then_some(dialog.unread_mentions_count > 0);
+        let Some(Identity { title, group, kind }) = titles.remove(&peer) else {
             // Keep the first row and pagination anchors. Conflicting copies
             // invalidate only the corresponding hint in this folder's page.
             if let Some(row) = result.iter_mut().find(|row| row.peer == peer) {
@@ -365,6 +382,11 @@ pub(crate) async fn dialogs(
                 if row.unread_mark != Some(dialog.unread_mark) {
                     row.unread_mark = None;
                 }
+                if let Some(meta) = folder_metadata.iter_mut().find(|meta| meta.peer == peer)
+                    && meta.has_unread_mention != mention
+                {
+                    meta.has_unread_mention = None;
+                }
             }
             continue;
         };
@@ -373,6 +395,11 @@ pub(crate) async fn dialogs(
         {
             boxes.try_set_channel_state(c.channel_id, pts);
         }
+        folder_metadata.push(DialogMetadata {
+            peer,
+            kind,
+            has_unread_mention: mention,
+        });
         result.push(Dialog {
             peer,
             title,
@@ -415,7 +442,7 @@ pub(crate) async fn dialogs(
         }
         break;
     }
-    Ok((result, next))
+    Ok((result, next, folder_metadata))
 }
 
 pub(crate) enum PageRequest {
