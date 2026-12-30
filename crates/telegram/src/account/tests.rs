@@ -995,6 +995,7 @@ mod cancel;
 mod channel_recovery;
 mod confirmation;
 mod documents;
+mod empty_channel;
 mod encrypted;
 mod forward;
 mod history_cursor;
