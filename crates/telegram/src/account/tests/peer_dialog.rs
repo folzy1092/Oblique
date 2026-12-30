@@ -411,6 +411,18 @@ async fn an_incomplete_person_keeps_the_reference_which_has_just_worked() {
 }
 
 #[tokio::test]
+async fn a_deleted_account_has_a_title() {
+    let mut deleted = answer();
+    let person = person_of(&mut deleted);
+    person.deleted = true;
+    (person.first_name, person.last_name) = (None, None);
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let mut c = after_contacts(&a, &mut rx, vec![reply(deleted)]).await;
+    c.command(find(PERSON)).await.unwrap();
+    assert_eq!(found(&mut rx).title, "Удалённый аккаунт");
+}
+
+#[tokio::test]
 async fn only_the_owner_may_carry_the_owners_flag() {
     let mut own = answer();
     let peer: e::Peer = t::PeerUser { user_id: 5 }.into();

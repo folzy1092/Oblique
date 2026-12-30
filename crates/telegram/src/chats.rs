@@ -185,7 +185,11 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
                 user.last_name.unwrap_or_default(),
             ]
             .join(" ");
-            let label = if name.trim().is_empty() {
+            // Telegram sends such an account without a name. MawGram gives it
+            // the same stub in every list (data/data_session.cpp).
+            let label = if user.deleted {
+                "Удалённый аккаунт".to_owned()
+            } else if name.trim().is_empty() {
                 user.username.unwrap_or_default()
             } else {
                 name.trim().to_owned()
