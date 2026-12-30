@@ -344,10 +344,17 @@ impl Account {
                         connection.transition(Auth::Login).await?;
                     }
                 }
-                let transient = matches!(
-                    failure,
-                    Failure::Offline | Failure::Timeout | Failure::Proxy | Failure::Server
-                );
+                // A single edit RPC deadline says nothing about whether the
+                // write landed. Keep the editor until the user can check it.
+                // An actual disconnect or session error still revokes it.
+                let edit_timeout = authorized
+                    && matches!(scope, crate::FailureScope::Edit(..))
+                    && failure == Failure::Timeout;
+                let transient = !edit_timeout
+                    && matches!(
+                        failure,
+                        Failure::Offline | Failure::Timeout | Failure::Proxy | Failure::Server
+                    );
                 // Telegram may already have accepted a new sign-in. Even a
                 // normally retryable error cannot reuse the old challenge.
                 let fatal = unconfirmed
@@ -571,6 +578,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Forward(..)
                     | crate::FailureScope::Shot(..)
                     | crate::FailureScope::Read(..)
+                    | crate::FailureScope::Edit(..)
                     | crate::FailureScope::History(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
@@ -831,11 +839,29 @@ impl<'a> Connected<'a> {
                 return self.send(id).await;
             }
             Command::Retry(id) => return self.send(id).await,
+            Command::CheckEdit { peer, .. } | Command::Edit { peer, .. }
+                if self.groups.unavailable(peer) =>
+            {
+                return Err(Failure::UnknownPeer);
+            }
+            Command::CheckEdit {
+                request,
+                peer,
+                id,
+                ref expected,
+                ref ticket,
+            } => {
+                self.targets
+                    .check_edit(&self.wire, peer, id, expected, ticket)
+                    .await?;
+                Event::EditChecked { peer, id, request }
+            }
             Command::Edit {
                 peer,
                 id,
                 ref expected,
                 ref text,
+                ..
             } => Event::Message(
                 self.targets
                     .edit(&self.wire, peer, id, expected, text)
@@ -987,6 +1013,7 @@ impl<'a> Connected<'a> {
         stamp: crate::mute::Stamp,
     ) -> Result<(), Failure> {
         self.mutes.groups(&event, stamp);
+        self.targets.edit_permissions(&event);
         self.unread_marks.groups(&event, stamp);
         self.account.emit(event).await
     }

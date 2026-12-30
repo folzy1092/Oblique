@@ -60,6 +60,7 @@ impl Model {
             | Command::SearchContext { peer, .. }
             | Command::Read { peer, .. }
             | Command::Edit { peer, .. }
+            | Command::CheckEdit { peer, .. }
             | Command::DeleteForMe { peer, .. } => !affected(*peer),
             Command::Download { document, .. } => !affected(document.message().0),
             Command::Forward { source, .. } => !affected(source.peer),
