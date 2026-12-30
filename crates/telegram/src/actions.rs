@@ -15,6 +15,13 @@ use crate::{Event, Failure, Message, MessageId, PeerId, valid_text};
 
 type Key = (PeerId, MessageId);
 
+#[derive(PartialEq, Eq)]
+enum Intent {
+    CheckEdit,
+    Edit,
+    Delete,
+}
+
 // Two generations of metadata only. Re-opening a conversation refreshes old
 // targets. A local hash rejects stale UI submissions before network access.
 // It is never persisted and never authorizes a change on its own.
@@ -24,6 +31,9 @@ pub(crate) struct Targets {
     pub(crate) documents: crate::documents::Selections,
     current: HashMap<Key, u64>,
     previous: HashMap<Key, u64>,
+    // At most one modal can ask to refresh a consumed revision. This hash
+    // can authorize a read only, never another edit or deletion.
+    consumed_edit: Option<(Key, u64)>,
     hasher: RandomState,
 }
 
@@ -71,15 +81,32 @@ pub(crate) fn plain_text(m: &t::Message) -> bool {
 }
 
 impl Targets {
+    pub(crate) fn edit_permissions(&mut self, event: &Event) {
+        if let Some(((peer, _), _)) = self.consumed_edit
+            && let Event::Groups(groups) = event
+            && groups
+                .iter()
+                .any(|(id, info)| *id == peer && info.hide_preview())
+        {
+            self.consumed_edit = None;
+        }
+    }
+
     fn forget(&mut self, key: Key) {
         self.current.remove(&key);
         self.previous.remove(&key);
+        if self.consumed_edit.is_some_and(|(k, _)| k == key) {
+            self.consumed_edit = None;
+        }
     }
 
     pub(crate) fn reset_history(&mut self, peer: Option<PeerId>) {
         if let Some(channel) = peer {
             self.current.retain(|(id, _), _| *id != channel);
             self.previous.retain(|(id, _), _| *id != channel);
+            if self.consumed_edit.is_some_and(|((id, _), _)| id == channel) {
+                self.consumed_edit = None;
+            }
             // Document selections are only created for private users.
         } else {
             *self = Self::default();
@@ -100,6 +127,12 @@ impl Targets {
         };
         self.current.retain(keep);
         self.previous.retain(keep);
+        if self
+            .consumed_edit
+            .is_some_and(|((peer, id), _)| peer.0 > -1_000_000_000_000 && ids.contains(&id.0))
+        {
+            self.consumed_edit = None;
+        }
     }
 
     pub(crate) fn remember(&mut self, key: Key, text: &str) {
@@ -130,13 +163,13 @@ impl Targets {
         wire: &Wire,
         key: Key,
         expected: &str,
-        deleting: bool,
-    ) -> Result<(PeerRef, i64), Failure> {
+        intent: Intent,
+    ) -> Result<(PeerRef, i64, String), Failure> {
         let (peer, id) = key;
         let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
         let reference = resolve(wire, peer).await?;
         let channel = reference.id.kind() == PeerKind::Channel;
-        if deleting && (channel || peer.0 == owner) {
+        if intent == Intent::Delete && (channel || peer.0 == owner) {
             return Err(Failure::Unsupported);
         }
         if channel
@@ -150,12 +183,22 @@ impl Targets {
         {
             return Err(Failure::Unsupported);
         }
-        if self.current.get(&key).or_else(|| self.previous.get(&key))
-            != Some(&self.hasher.hash_one(expected))
-        {
-            return Err(Failure::Changed);
-        }
+        let revision = self
+            .current
+            .get(&key)
+            .or_else(|| self.previous.get(&key))
+            .copied()
+            .or_else(|| {
+                self.consumed_edit
+                    .filter(|(candidate, _)| intent == Intent::CheckEdit && *candidate == key)
+                    .map(|(_, hash)| hash)
+            })
+            .filter(|hash| *hash == self.hasher.hash_one(expected))
+            .ok_or(Failure::Changed)?;
         self.forget(key);
+        if intent != Intent::Delete {
+            self.consumed_edit = Some((key, revision));
+        }
         let ids = vec![t::InputMessageId { id: id.0 }.into()];
         let response = if channel {
             wire.invoke(&f::channels::GetMessages {
@@ -166,25 +209,57 @@ impl Targets {
         } else {
             wire.invoke(&f::messages::GetMessages { id: ids }).await?
         };
-        let rows = match response {
+        // After a reply that contradicts or cannot confirm the original,
+        // only a new observation can make this revision eligible again.
+        if intent != Intent::Delete {
+            self.consumed_edit = None;
+        }
+        let mut rows = match response {
             e::messages::Messages::Messages(batch) => batch.messages,
             e::messages::Messages::Slice(batch) => batch.messages,
             e::messages::Messages::ChannelMessages(batch) if channel => batch.messages,
             _ => return Err(Failure::Changed),
         };
-        let [e::Message::Message(row)] = rows.as_slice() else {
+        if rows.len() != 1 {
+            return Err(Failure::Changed);
+        }
+        let Some(e::Message::Message(row)) = rows.pop() else {
             return Err(Failure::Changed);
         };
         if row.id != id.0
             || peer_id(&row.peer_id)? != peer
-            || !own_plain(row, owner)
+            || !own_plain(&row, owner)
             || row.message != expected
         {
             return Err(Failure::Changed);
         }
-        // Permit biased worker shutdown between the read and the sole write.
+        if intent == Intent::Edit {
+            self.consumed_edit = Some((key, revision));
+        }
+        // Permit biased worker shutdown and check cancellation after the read.
         tokio::task::yield_now().await;
-        Ok((reference, owner))
+        Ok((reference, owner, row.message))
+    }
+
+    pub(crate) async fn check_edit(
+        &mut self,
+        wire: &Wire,
+        peer: PeerId,
+        id: MessageId,
+        expected: &str,
+        ticket: &std::sync::Weak<()>,
+    ) -> Result<(), Failure> {
+        if ticket.strong_count() == 0 {
+            return Err(Failure::Stale);
+        }
+        let (_, _, verified) = self
+            .preflight(wire, (peer, id), expected, Intent::CheckEdit)
+            .await?;
+        if ticket.strong_count() == 0 {
+            return Err(Failure::Stale);
+        }
+        self.remember((peer, id), &verified);
+        Ok(())
     }
 
     pub(crate) async fn edit(
@@ -195,7 +270,9 @@ impl Targets {
         expected: &str,
         text: &str,
     ) -> Result<Message, Failure> {
-        let (reference, owner) = self.preflight(wire, (peer, id), expected, false).await?;
+        let (reference, owner, _) = self
+            .preflight(wire, (peer, id), expected, Intent::Edit)
+            .await?;
         let request = EditRequest(f::messages::EditMessage {
             no_webpage: true,
             invert_media: false,
@@ -242,7 +319,8 @@ impl Targets {
         id: MessageId,
         expected: &str,
     ) -> Result<(), Failure> {
-        self.preflight(wire, (peer, id), expected, true).await?;
+        self.preflight(wire, (peer, id), expected, Intent::Delete)
+            .await?;
         let e::messages::AffectedMessages::Messages(ack) = wire
             .invoke(&f::messages::DeleteMessages {
                 revoke: false,
@@ -353,6 +431,24 @@ pub(crate) async fn archive(wire: &Wire, peer: PeerId, archived: bool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_revokes_only_affected_edit_rechecks() {
+        let channel = PeerId(-1_000_000_000_042);
+        let other = PeerId(-1_000_000_000_043);
+        let consumed = Some(((channel, MessageId(5)), 17));
+        let mut targets = Targets {
+            consumed_edit: consumed,
+            ..Default::default()
+        };
+        targets.reset_history(Some(other));
+        assert_eq!(targets.consumed_edit, consumed);
+        targets.reset_history(Some(channel));
+        assert_eq!(targets.consumed_edit, None);
+        targets.consumed_edit = consumed;
+        targets.reset_history(None);
+        assert_eq!(targets.consumed_edit, None);
+    }
 
     #[test]
     fn reset_retires_both_generations_for_affected_peers() {

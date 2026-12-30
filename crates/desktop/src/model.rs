@@ -637,6 +637,10 @@ impl Model {
         }
         self.notice = Some(message);
     }
+    pub(crate) fn next_edit_request(&mut self) -> u64 {
+        self.next_request += 1;
+        self.next_request
+    }
     pub(crate) fn enqueue_forward(
         &mut self,
         source: Message,
@@ -954,7 +958,7 @@ impl Model {
         });
     }
 
-    fn network_error(&mut self, error: oblique_telegram::Failure) {
+    pub(crate) fn network_error(&mut self, error: oblique_telegram::Failure) {
         self.error = true;
         self.notice = Some(crate::errors::network(error));
     }
@@ -1057,6 +1061,7 @@ impl Model {
             }
             // A fatal failure may follow the worker's offline transition.
             Event::SendFailed { error, .. }
+            | Event::EditFailed { error, .. }
             | Event::ReadFailed { error, .. }
             | Event::HistoryFailed { error, .. }
                 if self.auth == Auth::Offline =>
@@ -1064,6 +1069,15 @@ impl Model {
                 self.network_error(error)
             }
             _ if self.auth != Auth::Authorized => (),
+            Event::EditChecked { peer, id, request } => {
+                crate::actions::edit_checked(self, peer, id, request)
+            }
+            Event::EditFailed {
+                peer,
+                id,
+                request,
+                error,
+            } => crate::actions::edit_failed(self, peer, id, request, error),
             Event::Read {
                 peer,
                 request,
@@ -1353,6 +1367,7 @@ impl Model {
         }
         self.restore_view();
         self.trim_timelines();
+        crate::actions::revoke(self);
         crate::attachment::revoke_if_stale(self);
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
