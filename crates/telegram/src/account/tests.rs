@@ -995,6 +995,7 @@ mod channel_recovery;
 mod confirmation;
 mod documents;
 mod encrypted;
+mod forum_topics;
 mod forward;
 mod history_cursor;
 mod mutations;

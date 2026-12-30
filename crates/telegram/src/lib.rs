@@ -10,6 +10,9 @@ mod calls;
 mod chats;
 pub mod dialog_mute;
 mod documents;
+pub mod forum_topics;
+#[path = "forum_topics/wire.rs"]
+mod forum_topics_wire;
 mod forward;
 mod groups;
 mod mute;
@@ -213,6 +216,11 @@ pub enum Command {
         before: Option<MessageId>,
         query: String,
     },
+    /// One explicitly requested topic directory page. Never marks history read.
+    ForumTopics {
+        key: forum_topics::PageKey,
+        ticket: std::sync::Weak<()>,
+    },
     /// A bounded, read-only window. Its rows must not advance the history cursor.
     SearchContext {
         peer: PeerId,
@@ -308,6 +316,13 @@ pub enum Event {
         dialogs: Vec<Dialog>,
         more: bool,
     },
+    ForumTopics {
+        key: forum_topics::PageKey,
+        result: Result<forum_topics::TopicPage, Failure>,
+    },
+    /// Only the forum directory became unavailable; this says nothing about
+    /// other chat operations. Revoke any selected topic and pending ticket.
+    ForumUnavailable(PeerId),
     /// Membership and permissions for dialogs already loaded by this generation.
     Groups(Vec<(PeerId, Arc<GroupInfo>)>),
     DialogsFailed {
@@ -635,6 +650,7 @@ impl Telegram {
         let (outgoing, events) = mpsc::channel(64);
         let (stop, stopped) = oneshot::channel();
         let mut actor = account::Account::new(scope.account, vault, credentials, network, outgoing);
+        actor.generation = Some(scope.generation);
         actor.wake = Some(wake.clone());
         let login = actor.login.clone();
         let worker = std::thread::Builder::new()
@@ -676,7 +692,9 @@ impl Telegram {
     }
 
     pub fn submit(&self, scope: Scope, command: Command) -> Result<(), Failure> {
-        if scope != self.scope {
+        if scope != self.scope
+            || matches!(&command, Command::ForumTopics { key, .. } if key.scope != self.scope)
+        {
             return Err(Failure::Stale);
         }
         command.validate()?;
@@ -777,6 +795,7 @@ fn valid_text(text: &str) -> bool {
 pub enum FailureScope {
     General,
     Forward(u64),
+    ForumTopics(forum_topics::PageKey),
     Shot(u64),
     Dialogs(bool),
     History(PeerId, u64),
@@ -791,6 +810,10 @@ impl FailureScope {
             Self::General => Event::Failed(error),
             Self::Forward(request) => Event::Forwarded {
                 request,
+                result: Err(error),
+            },
+            Self::ForumTopics(key) => Event::ForumTopics {
+                key,
                 result: Err(error),
             },
             Self::Shot(request) => Event::ShotChecked {
@@ -830,6 +853,7 @@ impl Command {
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Forward { request, .. } => FailureScope::Forward(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
+            Self::ForumTopics { key, .. } => FailureScope::ForumTopics(key),
             Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
                 FailureScope::Search(peer, request)
             }
@@ -855,6 +879,12 @@ impl Command {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
             }
             Self::SearchContext { around, .. } => around.0 > 0,
+            Self::ForumTopics { key, .. } => {
+                forum_topics::valid_target(key.scope, key.peer)
+                    && key.request != 0
+                    && (key.cursor == forum_topics::TopicCursor::default()
+                        || key.cursor.valid_after())
+            }
             Self::Forward {
                 request,
                 source,

@@ -25,6 +25,9 @@ pub(crate) use login::LoginControl;
 
 pub(crate) struct Account {
     id: AccountId,
+    // Bound by the Telegram handle, never by a forum command. An unbound
+    // worker must not project directory results for any generation.
+    pub(crate) generation: Option<u64>,
     vault: Arc<dyn Vault>,
     credentials: Credentials,
     network: Network,
@@ -74,6 +77,7 @@ impl Account {
     ) -> Self {
         Self {
             id,
+            generation: None,
             vault,
             credentials,
             network,
@@ -533,6 +537,7 @@ impl<'a> Connected<'a> {
                     crate::FailureScope::Send(..)
                     | crate::FailureScope::Forward(..)
                     | crate::FailureScope::Shot(..)
+                    | crate::FailureScope::ForumTopics(..)
                     | crate::FailureScope::Read(..)
                     | crate::FailureScope::History(..)
                     | crate::FailureScope::Search(..) => {
@@ -742,6 +747,37 @@ impl<'a> Connected<'a> {
                 Event::Forwarded {
                     request,
                     result: Ok(()),
+                }
+            }
+            Command::ForumTopics { key, ref ticket } => {
+                let active = crate::Scope {
+                    account: self.account.id,
+                    generation: self.account.generation.ok_or(Failure::Stale)?,
+                };
+                if active != key.scope {
+                    return Err(Failure::Stale);
+                }
+                let grant = self
+                    .groups
+                    .eligible_forum(key.peer)
+                    .ok_or(Failure::Denied)?;
+                let page =
+                    match crate::forum_topics_wire::fetch(&self.wire, active, key, grant, ticket)
+                        .await
+                    {
+                        Err(Failure::Denied) => {
+                            // An explicit directory refusal or contradictory target
+                            // revokes only this operation, never general chat rights.
+                            if self.groups.disable_forum(key.peer) {
+                                self.account.emit(Event::ForumUnavailable(key.peer)).await?;
+                            }
+                            return Err(Failure::Denied);
+                        }
+                        other => other?,
+                    };
+                Event::ForumTopics {
+                    key,
+                    result: Ok(page),
                 }
             }
             Command::CheckShot {
@@ -968,7 +1004,7 @@ impl<'a> Connected<'a> {
         if let Some(event) = self.calls.changes(&mut batch, owner) {
             self.account.emit(event).await?;
         }
-        if let Some(event) = self.groups.changes(&batch, owner) {
+        for event in self.groups.changes(&batch, owner) {
             self.group_update(event, stamp).await?;
         }
         for event in self.mutes.changes(&batch, stamp) {

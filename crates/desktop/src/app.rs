@@ -227,6 +227,7 @@ impl App {
             self.model.qr = None;
         }
         if page != Page::Chats {
+            self.model.forum_topics.close();
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
@@ -372,6 +373,7 @@ impl App {
         // Revoke an unfinished document transfer as soon as the user
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
+            self.model.forum_topics.close();
             self.model.save_document = None;
             self.model.typing.clear();
             self.model.shot = None;
@@ -557,6 +559,7 @@ impl App {
         self.login_form = Default::default();
         self.model.qr = None;
         self.model.save_document = None;
+        self.model.forum_topics.close();
         self.model.typing.clear();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
@@ -837,6 +840,11 @@ impl App {
                     ref query,
                     before,
                 } => self.model.fixture_find(peer, request, Some(query), before),
+                Command::ForumTopics { key, ref ticket } => {
+                    let result = chats::forum_topics::lab::reply(&self.model, key, ticket);
+                    self.model
+                        .ingest(scope, tg::Event::ForumTopics { key, result });
+                }
                 Command::SearchContext {
                     peer,
                     request,
@@ -873,6 +881,19 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        // Never publish late topic labels while the protected UI is covered,
+        // unfocused, or not showing this feature.
+        if self.page != Page::Chats
+            || self.pending.is_some()
+            || self.protection.is_some()
+            || self.shield.is_some()
+            || self.joining
+            || !ctx.input(chats::forum_topics::active_frame)
+        {
+            self.model.forum_topics.close();
+        } else {
+            chats::forum_topics::check_surface(&mut self.model, self.settings.profile, false);
+        }
         if let Some(rx) = &self.job {
             let res = match rx.try_recv() {
                 Ok(res) => Some(res),
@@ -1820,8 +1841,10 @@ impl eframe::App for App {
         }
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.model.forum_topics.begin_frame();
         let ctx = ui.ctx().clone();
         if self.pending.is_some() || self.protection.is_some() || self.joining {
+            self.model.forum_topics.close();
             // A panicking worker may not get to issue a repaint.
             ctx.request_repaint_after(Duration::from_millis(150));
             egui::CentralPanel::default().show(ui, |ui| {
@@ -1830,6 +1853,7 @@ impl eframe::App for App {
             return;
         }
         if let Some(action) = self.shield {
+            self.model.forum_topics.close();
             self.shield_ui(ui, action);
             return;
         }
@@ -1937,6 +1961,16 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Синтетический стенд   •   сеть отключена");
+                        #[cfg(feature = "lab")]
+                        if self.page == Page::Chats
+                            && self.model.offline_fixture
+                            && self.model.auth == Auth::Authorized
+                        {
+                            let button = ui.small_button("Тестовый форум");
+                            if button.clicked() && ui.input(chats::forum_topics::active_frame) {
+                                chats::forum_topics::lab::open(&mut self.model, button.id);
+                            }
+                        }
                     });
                 });
         }
@@ -1975,6 +2009,7 @@ impl eframe::App for App {
         }
         // A retry in the banner can start a barrier during this frame.
         if self.pending == Some(AfterSave::ConfirmProfile) {
+            self.model.forum_topics.close();
             ui.label("Сохранение…");
             ctx.request_repaint();
             return;
@@ -2055,6 +2090,7 @@ impl eframe::App for App {
                 });
         }
         crate::attachment::revoke_if_stale(&mut self.model);
+        chats::forum_topics::check_surface(&mut self.model, self.settings.profile, true);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);
@@ -2211,6 +2247,39 @@ mod tests {
             self.draw(vec![]);
         }
     }
+    #[test]
+    fn deferred_account_change_revokes_topic_lease_before_the_save_barrier() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(temp.path().join("forum-defer"), false);
+        for action in [AfterSave::Switch(2), AfterSave::Add(3)] {
+            let lease = chats::forum_topics::lab::pending_for_test(&mut lab.app.model);
+            lab.app.save_error = true; // Leave the old model in place to observe revocation.
+            lab.app.defer(action);
+            assert!(lease.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn forum_lab_runs_through_the_real_details_modal_without_a_connection() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(temp.path().join("forum-ui"), false);
+        lab.app.model.offline_fixture = true;
+        lab.app.model.auth = Auth::Authorized;
+        lab.app.page = Page::Chats;
+        lab.viewport = vec2(540., 800.);
+        lab.click("Тестовый форум");
+        lab.click("Показать темы форума");
+        lab.click("Следующая страница");
+        lab.click("Архив тем · Закрыта");
+        let out = lab.draw(vec![]);
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()=="Выбранная тема"))
+        );
+        assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
+    }
+
     #[test]
     fn saved_preset_preview_cancel_explicit_load_and_undo_restore_native_choices() {
         use oblique_migration::{MawGramVersion, preview_mawgram, reopen};

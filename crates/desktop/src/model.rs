@@ -280,6 +280,7 @@ pub struct Model {
     pub offline_fixture: bool,
     pub change: Option<crate::actions::Change>,
     pub details: Option<(PeerId, eframe::egui::Id)>,
+    pub(crate) forum_topics: crate::chats::forum_topics::TopicPanel,
     pub save_document: Option<crate::attachment::Save>,
     pub forward: Option<crate::chats::forward::Forward>,
     pub shot: Option<crate::chats::shot::Shot>,
@@ -327,6 +328,7 @@ impl Model {
             offline_fixture: false,
             change: None,
             details: None,
+            forum_topics: Default::default(),
             save_document: None,
             forward: None,
             shot: None,
@@ -940,6 +942,7 @@ impl Model {
         if self.scope != scope {
             return;
         }
+        crate::chats::forum_topics::before_event(self, &event);
         match event {
             Event::Auth(auth) => {
                 if auth != Auth::Authorized {
@@ -1188,6 +1191,10 @@ impl Model {
                 request,
                 error,
             } => self.find_failed(peer, request, error),
+            Event::ForumUnavailable(peer) => self.forum_topics.invalidate_peer(peer),
+            Event::ForumTopics { key, result } => {
+                crate::chats::forum_topics::receive(self, key, result.ok());
+            }
             Event::DialogUnreadMark { peer, marked } => {
                 if let Some(&index) = self.indices.get(&peer)
                     && !self.group_unavailable(peer)
@@ -1320,6 +1327,7 @@ impl Model {
         self.restore_view();
         self.trim_timelines();
         crate::attachment::revoke_if_stale(self);
+        crate::chats::forum_topics::revoke_if_stale(self);
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
     }

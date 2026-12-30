@@ -7,6 +7,7 @@ mod double_click;
 pub(crate) mod emoji;
 mod filters;
 mod find;
+pub(crate) mod forum_topics;
 pub(crate) mod forward;
 #[cfg(test)]
 mod inactive;

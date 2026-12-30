@@ -1,5 +1,6 @@
 //! One read-only details view, docked when space allows and modal in a
-//! narrow window or split chat. It never queues a Telegram command.
+//! narrow window or split chat. Opening never queues a Telegram command;
+//! explicit topic discovery may request a read-only directory.
 mod shared;
 pub(crate) use shared::dismiss as forget_filter;
 
@@ -144,7 +145,9 @@ fn permissions(ui: &mut Ui, p: Palette, info: &GroupDetails) {
 }
 
 fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) -> bool {
-    let Some(d) = m.dialog(peer) else { return true };
+    if m.dialog(peer).is_none() {
+        return true;
+    }
     let close = ui
         .allocate_ui_with_layout(
             vec2(ui.available_width(), 42.),
@@ -152,12 +155,13 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
             |ui| icon(ui, Glyph::Close, "Закрыть сведения", false, p).clicked(),
         )
         .inner;
-    let group = d.group.as_deref();
     let mut jump = None;
     ScrollArea::vertical()
         .id_salt(("details", m.scope, peer))
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            let Some(d) = m.dialog(peer) else { return };
+            let group = d.group.as_deref();
             ui.vertical_centered(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(98.), Sense::hover());
                 avatar(ui, r.center(), 46., d.peer, &d.title, p);
@@ -226,6 +230,13 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                             .to_string(),
                     );
                 });
+            }
+            // Topic discovery remains explicit; the ordinary details panel
+            // never fetches on open or substitutes peer history for a topic.
+            if close || jump.is_some() {
+                m.forum_topics.close();
+            } else {
+                super::forum_topics::present(ui, m, peer, modal, true);
             }
         });
     if let Some(id) = jump {
