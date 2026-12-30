@@ -143,6 +143,7 @@ impl Verifier {
         if snapshot.staged_version(&dir)?.as_deref() != Some(version) {
             return Err(Error::State);
         }
+        snapshot.mark_committed(&dir)?;
         dir.remove_file(state::PAYLOAD)?;
         files::sync_dir(&dir)
     }

@@ -546,6 +546,43 @@ fn failed_cleanup_keeps_the_receipt_next_to_a_payload_it_did_not_create() {
 }
 
 #[test]
+fn a_crash_right_after_publication_cannot_leave_a_lost_receipt_unnoticed() {
+    let f = Fixture::new(Platform::WINDOWS);
+    f.interrupt(state::Step::Published);
+    let marker = || {
+        fs::metadata(f.dir.join("oblique-update-v1.lock"))
+            .unwrap()
+            .len()
+    };
+    assert_eq!(marker(), 0);
+    f.verifier.discard_staged(&f.dir, "0.1.0-alpha.2").unwrap();
+    assert_eq!(marker(), 1);
+    fs::remove_file(f.dir.join(RECEIPT)).unwrap();
+    assert_eq!(f.verify().err(), Some(Error::State));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_leftover_does_not_block_a_later_release() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new(Platform::MAC_ARM);
+    f.verify().unwrap().stage().unwrap();
+    f.verifier.discard_staged(&f.dir, "0.1.0-alpha.2").unwrap();
+    f.prepare("0.1.0-alpha.3", 3);
+    f.json["sha256"] = json!("b".repeat(64));
+    f.sign(&f.json);
+    let signed = [fs::read(&f.sig).unwrap(), fs::read(&f.raw).unwrap()].concat();
+    f.write_private(TEMP, &signed);
+    f.write_private(state::PAYLOAD, b"");
+    let path = f.dir.join(state::PAYLOAD);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    f.json["sha256"] = json!(hex::encode(digest::digest(&digest::SHA256, &f.data)));
+    f.sign(&f.json);
+    f.verify().unwrap().stage().unwrap();
+    assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
+}
+
+#[test]
 fn a_first_copy_signed_by_a_retired_key_does_not_block_updates() {
     let mut f = Fixture::new(Platform::MAC_ARM);
     f.interrupt(state::Step::PayloadSaved);

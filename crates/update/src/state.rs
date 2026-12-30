@@ -54,6 +54,18 @@ impl Snapshot {
         check_bytes(&mut file, release, std::io::sink())?;
         Ok(Some(release.version.clone()))
     }
+
+    /// From here on a missing receipt blocks updates. The receipt's own name
+    /// must reach the disk first. A crash can leave the marker behind it.
+    pub(super) fn mark_committed(&self, dir: &Dir) -> Result<(), Error> {
+        files::sync_dir(dir)?;
+        let lock = self.lock.as_ref().ok_or(Error::State)?;
+        if lock.metadata()?.len() != 1 {
+            lock.set_len(1)?;
+            lock.sync_all()?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Snapshot {
@@ -170,6 +182,10 @@ fn follows(next: &Release, last: &Release) -> Result<bool, Error> {
 
 /// Whether the payload is the complete one that `last` describes.
 fn committed(dir: &Dir, last: &Release) -> Result<bool, Error> {
+    // A file left by a failed creation may not even pass the access check.
+    if dir.symlink_metadata(PAYLOAD)?.len() != last.bytes {
+        return Ok(false);
+    }
     let mut file = files::private_file(dir, PAYLOAD)?;
     match check_bytes(&mut file, last, std::io::sink()) {
         Ok(()) => Ok(true),
@@ -217,6 +233,13 @@ impl VerifiedUpdate {
         let state = self.verifier.snapshot(dir, Access::Commit)?;
         self.verifier.check_newer(&self.release, &state)?;
 
+        // A discarded payload may still be on disk after a crash. It must be
+        // gone before TEMP appears, or it would look committed next to it.
+        if state.last.is_some() {
+            state.mark_committed(dir)?;
+        } else {
+            files::sync_dir(dir)?;
+        }
         // Only remove files of an unfinished transaction, this one or the one
         // recognized above. No input name or JSON field participates in any
         // write, rename or remove operation.
@@ -251,12 +274,6 @@ impl VerifiedUpdate {
         }
         step(Step::Published);
         // Never clean up after successful publication, even on a sync error.
-        // A missing receipt after a successful stage must block further use, so
-        // the marker must not reach the disk before the receipt does.
-        files::sync_dir(dir)?;
-        let lock = state.lock.as_ref().ok_or(Error::State)?;
-        lock.set_len(1)?;
-        lock.sync_all()?;
-        files::sync_dir(dir)
+        state.mark_committed(dir)
     }
 }
