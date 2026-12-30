@@ -656,6 +656,9 @@ fn a_different_newer_release_can_replace_an_interrupted_copy() {
     f.json["bytes"] = json!(f.data.len());
     f.json["sha256"] = json!(hex::encode(digest::digest(&digest::SHA256, &f.data)));
     f.prepare("0.1.0-alpha.3", 3);
+    // The old parts must be gone before the new digest is written. In the
+    // other order a stop here leaves files that no operation recognizes.
+    f.interrupt(state::Step::CopyRecorded);
     f.verify().unwrap().stage().unwrap();
     assert_eq!(fs::read(f.dir.join(state::PAYLOAD)).unwrap(), f.data);
 }
