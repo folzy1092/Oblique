@@ -70,13 +70,7 @@ fn an_empty_answer_differs_from_a_refusal_and_only_the_user_retries() {
     m.open_contacts();
     let request = asked(&mut m);
     let error = Failure::FloodWait(9);
-    m.ingest(
-        SCOPE,
-        Event::ContactsFailed {
-            request,
-            error: error.clone(),
-        },
-    );
+    m.ingest(SCOPE, Event::ContactsFailed { request, error });
     assert_eq!(m.contacts.state(), State::Failed(error));
     m.open_contacts();
     assert!(m.commands.is_empty());

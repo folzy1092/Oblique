@@ -48,7 +48,7 @@ impl Contacts {
 
     pub fn state(&self) -> State {
         match (self.list.status(self.scope), &self.error) {
-            (_, Some(error)) => State::Failed(error.clone()),
+            (_, Some(error)) => State::Failed(*error),
             (Status::Loading, _) => State::Loading,
             (Status::Ready, _) => State::Ready,
             _ => State::Idle,
