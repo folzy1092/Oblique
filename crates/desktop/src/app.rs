@@ -232,6 +232,7 @@ impl App {
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
+            crate::chats::poll::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
         }
@@ -387,6 +388,7 @@ impl App {
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
+            crate::chats::poll::cancel(&mut self.model);
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
@@ -572,6 +574,7 @@ impl App {
         self.model.typing.clear();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
+        crate::chats::poll::cancel(&mut self.model);
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -2121,6 +2124,7 @@ impl eframe::App for App {
                 });
         }
         crate::attachment::revoke_if_stale(&mut self.model);
+        crate::chats::poll::revoke(&mut self.model);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);

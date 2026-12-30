@@ -243,7 +243,8 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
 /// The text-only projection must never leak restricted, expiring or paid
 /// content to a view which cannot enforce the corresponding restrictions.
 pub(crate) fn visible(message: &t::Message) -> bool {
-    !message.message.is_empty() && message.message.len() <= 64 * 1024 && !restricted(message)
+    (!message.message.is_empty() && message.message.len() <= 64 * 1024 && !restricted(message))
+        || crate::polls::row_marker(message)
 }
 
 pub(crate) fn restricted(message: &t::Message) -> bool {
@@ -271,15 +272,22 @@ pub(crate) fn project(
     if message.id <= 0 || message.date < 0 {
         return Err(Failure::Protocol);
     }
+    let poll = crate::polls::row_marker(&message);
     Ok(Some(Message {
         peer: peer_id(&message.peer_id)?,
         id: MessageId(message.id),
-        text_kind: if document.is_none() && crate::actions::plain_text(&message) {
+        text_kind: if poll {
+            crate::TextKind::Poll
+        } else if document.is_none() && crate::actions::plain_text(&message) {
             crate::TextKind::Plain
         } else {
             crate::TextKind::Other
         },
-        text: message.message,
+        text: if poll {
+            "Опрос · Открыть".into()
+        } else {
+            message.message
+        },
         document,
         outgoing: message.out,
         date: message.date,
