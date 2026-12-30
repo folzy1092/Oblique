@@ -1173,7 +1173,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         forward::begin(m, peer, id);
     }
     if let Some(id) = snapshot {
-        shot::begin(m, peer, id, p.dark);
+        shot::begin(m, peer, id);
     }
 }
 
@@ -1719,12 +1719,14 @@ pub fn render(
                 }
             });
     }
-    let route = pane(ui, m, peer, false, &mut style, s, split).or(route);
+    let mut route = pane(ui, m, peer, false, &mut style, s, split).or(route);
     crate::attachment::show_preview(ui.ctx(), m, split);
     details::modal(ui.ctx(), m, p, split);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split);
-    shot::show(ui.ctx(), m, split);
+    if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
+        route = route.or(Some(Route::Save));
+    }
     route
 }
 
@@ -1799,6 +1801,8 @@ mod appearance_tests {
             let theme = Theme {
                 intensity,
                 speed,
+                // Compare the two curves, not only their durations.
+                md3_spring: false,
                 ..Default::default()
             };
             let ctx = Context::default();

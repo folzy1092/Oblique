@@ -14,13 +14,36 @@ pub fn may_copy(peer: PeerId, group: Option<&GroupInfo>) -> bool {
     }
 }
 
-fn day(seconds: i32, zone: &TimeZone) -> Option<Date> {
+pub(super) fn day(seconds: i32, zone: &TimeZone) -> Option<Date> {
     if seconds <= 0 {
         return None;
     }
     Some(
         zone.to_datetime(Timestamp::from_second(seconds.into()).ok()?)
             .date(),
+    )
+}
+
+pub(super) fn day_label(date: Date) -> String {
+    let months = [
+        "января",
+        "февраля",
+        "марта",
+        "апреля",
+        "мая",
+        "июня",
+        "июля",
+        "августа",
+        "сентября",
+        "октября",
+        "ноября",
+        "декабря",
+    ];
+    format!(
+        "{} {} {}",
+        date.day(),
+        months[date.month() as usize - 1],
+        date.year()
     )
 }
 
@@ -38,29 +61,7 @@ fn boundary(
         && read.is_some_and(|id| {
             id.0 >= 0 && row.id.0 > id.0 && previous.map_or(complete, |prev| prev.id.0 <= id.0)
         });
-    let date = date.map(|d| {
-        let months = [
-            "января",
-            "февраля",
-            "марта",
-            "апреля",
-            "мая",
-            "июня",
-            "июля",
-            "августа",
-            "сентября",
-            "октября",
-            "ноября",
-            "декабря",
-        ];
-        format!(
-            "{} {} {}",
-            d.day(),
-            months[d.month() as usize - 1],
-            d.year()
-        )
-    });
-    match (date, unread) {
+    match (date.map(day_label), unread) {
         (Some(title), true) => Some(format!("{title} · Непрочитанные")),
         (Some(title), false) => Some(title),
         (None, true) => Some("Непрочитанные".into()),

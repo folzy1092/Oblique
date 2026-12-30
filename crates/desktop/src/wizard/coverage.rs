@@ -25,7 +25,10 @@ fn bound(key: &str) -> bool {
             | "maw_glass_bubble_opacity"
             | "maw_glass_opacity"
             | "maw_opt_static_md3e"
+            | "maw_opt_pause_bg"
+            | "maw_opt_lite_glass"
             | "maw_anim_hover"
+            | "md3_expressive"
             | "md3_rounded_selection"
             | "maw_studio_bg_style"
             | "maw_studio_bg_fps"
@@ -47,6 +50,9 @@ fn bound(key: &str) -> bool {
             | "double_click_incoming"
             | "double_click_outgoing"
             | "exd_paste_guard"
+            | "exd_shot_background"
+            | "exd_shot_hide_date"
+            | "exd_shot_theme"
     )
 }
 
@@ -107,7 +113,7 @@ mod tests {
         assert_eq!(count, Preferences::supported_keys().len());
         assert_eq!(
             Preferences::supported_keys().filter(|k| bound(k)).count(),
-            39
+            45
         );
     }
 }
