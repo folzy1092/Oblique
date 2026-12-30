@@ -259,6 +259,7 @@ pub struct Model {
     pub shot: Option<crate::chats::shot::Shot>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
+    pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
@@ -304,6 +305,7 @@ impl Model {
             shot: None,
             auth: Auth::Offline,
             qr: None,
+            typing: Default::default(),
             incoming_call: None,
             dialogs: vec![],
             indices: HashMap::new(),
@@ -888,6 +890,7 @@ impl Model {
                 if auth != Auth::Authorized {
                     crate::chats::forward::cancel(self);
                     self.shot = None;
+                    self.typing.clear();
                     self.incoming_call = None;
                     self.settle_consumed(None);
                     self.suspend_view();
@@ -929,8 +932,23 @@ impl Model {
                 crate::chats::forward::cancel(self);
                 self.shot = None;
                 self.incoming_call = None;
+                self.typing.clear();
                 self.auth = Auth::Qr;
                 self.qr = Some(image);
+            }
+            Event::Typing {
+                peer,
+                active,
+                observed,
+            } => {
+                if self.auth == Auth::Authorized
+                    && (self.primary == Some(peer) || self.secondary == Some(peer))
+                    && self.dialog(peer).is_some_and(|d| d.group.is_none())
+                {
+                    self.typing
+                        .apply(peer, active, observed, std::time::Instant::now());
+                }
+                return;
             }
             Event::IncomingCall(hint) => {
                 if self.auth == Auth::Authorized {
@@ -1108,6 +1126,10 @@ impl Model {
                 bytes,
             } => crate::attachment::received(self, document, ticket, bytes),
             Event::Message(m) => {
+                if !m.outgoing && !m.edited {
+                    let now = std::time::Instant::now();
+                    self.typing.apply(m.peer, false, now, now);
+                }
                 self.update_preview(&m);
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
                     t.remove_matches(|r| r.id == m.id);

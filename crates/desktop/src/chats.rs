@@ -14,6 +14,7 @@ mod markers;
 mod pending;
 pub(crate) mod schedule;
 pub(crate) mod shot;
+pub(crate) mod typing;
 
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
@@ -1231,17 +1232,36 @@ fn pane(
                             m.primary = m.secondary.take();
                         }
                     }
+                    let width = (ui.available_width()
+                        - if wide && !secondary { 133. } else { 48. })
+                    .max(0.);
+                    let remaining = m.typing.remaining(peer, std::time::Instant::now());
+                    let hint = if remaining.is_some() && width >= 150. {
+                        78.
+                    } else {
+                        0.
+                    };
                     let title_button = ui.add_sized(
-                        [
-                            ui.available_width() - if wide && !secondary { 133. } else { 48. },
-                            33.,
-                        ],
+                        [(width - hint).max(0.), 33.],
                         egui::Label::new(
                             RichText::new(&title).size(16.).strong().color(p.chat_name),
                         )
                         .truncate()
                         .sense(Sense::click()),
                     );
+                    if let Some(ttl) = remaining {
+                        ui.ctx().request_repaint_after(ttl);
+                        if hint > 0. {
+                            ui.add_sized(
+                                [hint - ui.spacing().item_spacing.x, 33.],
+                                egui::Label::new(
+                                    RichText::new("печатает…").size(12.).color(p.primary),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        }
+                    }
                     let mut opener = title_button.clicked().then_some(title_button.id);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if wide && !secondary {
@@ -1534,6 +1554,7 @@ pub fn render(
         m.guard.pending = None;
     }
     if !active || m.primary.is_none() {
+        m.typing.clear();
         forward::cancel(m);
         m.shot = None;
     }
@@ -1629,6 +1650,15 @@ pub fn render(
         return route;
     };
     let split = ui.available_width() >= 720.;
+    if active && m.auth == oblique_telegram::Auth::Authorized {
+        let direct = |peer: &PeerId| m.dialog(*peer).is_some_and(|d| d.group.is_none());
+        let visible = m.primary.filter(direct);
+        let side = m.secondary.filter(|peer| split && direct(peer));
+        m.typing
+            .sync(m.scope, visible, side, std::time::Instant::now());
+    } else {
+        m.typing.clear();
+    }
     keys.focus_panes(ui.ctx(), m, split);
     let mut style = ChatAppearance {
         palette: p,

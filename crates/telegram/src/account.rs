@@ -45,6 +45,7 @@ struct Connected<'a> {
     boxes: MessageBoxes,
     cursors: [Cursor; 2],
     groups: crate::groups::Loaded,
+    typing: crate::typing::Ingress,
     calls: crate::calls::Monitor,
     targets: Targets,
     last_sync: Instant,
@@ -83,10 +84,14 @@ impl Account {
             .send(event)
             .await
             .map_err(|_| Failure::Stopped)?;
+        self.notify();
+        Ok(())
+    }
+
+    fn notify(&self) {
         if let Some(wake) = &self.wake {
             wake();
         }
-        Ok(())
     }
 
     async fn connect(
@@ -349,6 +354,7 @@ impl<'a> Connected<'a> {
             boxes: MessageBoxes::new(),
             cursors: Default::default(),
             groups: Default::default(),
+            typing: Default::default(),
             calls: Default::default(),
             targets: Targets::default(),
             last_sync: Instant::now(),
@@ -393,6 +399,7 @@ impl<'a> Connected<'a> {
             self.targets = Targets::default();
             self.cursors = Default::default();
             self.groups = Default::default();
+            self.typing = Default::default();
             self.calls = Default::default();
         }
         if state != Auth::Code {
@@ -480,9 +487,13 @@ impl<'a> Connected<'a> {
                 }
             }
             Input::Update(update) if self.auth == Auth::Authorized => {
+                // Stamp live activity before sorting, caching or waiting for the UI.
+                let observed = self
+                    .typing
+                    .observed(&update, Instant::now(), SystemTime::now());
                 chats::check_socket_update(&update)?;
                 if let Ok(batch) = self.boxes.process_updates(*update) {
-                    self.batch(batch).await?;
+                    self.batch(batch, observed).await?;
                 }
                 Ok(())
             }
@@ -784,11 +795,16 @@ impl<'a> Connected<'a> {
         Ok(())
     }
 
-    async fn batch(&mut self, mut batch: UpdateAndPeers) -> Result<(), Failure> {
+    async fn batch(
+        &mut self,
+        mut batch: UpdateAndPeers,
+        observed: Option<(i32, Instant)>,
+    ) -> Result<(), Failure> {
         let (updates, users, chats) = &batch;
-        if updates.len() > 10_000 {
+        if updates.len() > 10_000 || users.len() > 10_000 {
             return Err(Failure::Protocol);
         }
+        self.typing.inspect(users, observed.map(|(date, _)| date));
         chats::cache(&self.wire, users, chats).await?;
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
         if let Some(event) = self.calls.changes(&mut batch, owner) {
@@ -805,6 +821,22 @@ impl<'a> Connected<'a> {
                 NewChannelMessage(u) => u.message,
                 EditMessage(u) => u.message,
                 EditChannelMessage(u) => u.message,
+                UserTyping(u) => {
+                    if let Some((_, at)) = observed
+                        && self.typing.allows(u.user_id)
+                        && crate::typing::enqueue(
+                            &self.account.events,
+                            &self.wire.session,
+                            owner,
+                            u,
+                            at,
+                        )
+                        .await?
+                    {
+                        self.account.notify();
+                    }
+                    continue;
+                }
                 ReadHistoryInbox(u) => {
                     // A thread-local receipt must never clear a whole dialog.
                     if u.top_msg_id.is_none() {
@@ -987,7 +1019,8 @@ impl<'a> Connected<'a> {
             return Ok(());
         };
         self.next_difference = Instant::now() + Duration::from_millis(250);
-        self.batch(batch).await
+        // Recovery can replay old updates. Never restart typing from a difference.
+        self.batch(batch, None).await
     }
 }
 

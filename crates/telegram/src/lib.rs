@@ -17,6 +17,7 @@ pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Lim
 mod outbox;
 mod session;
 mod shot;
+mod typing;
 mod vault;
 mod wire;
 
@@ -331,6 +332,14 @@ pub enum Event {
         error: Failure,
     },
     Message(Message),
+    /// Transient private-chat activity, in queue order. Observed already
+    /// accounts for the outer packet's age. A cancel wins time ties.
+    /// Expire after six seconds from this instant even if Cancel is lost.
+    Typing {
+        peer: PeerId,
+        active: bool,
+        observed: std::time::Instant,
+    },
     Forwarded {
         request: u64,
         result: Result<(), Failure>,
