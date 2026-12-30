@@ -726,7 +726,19 @@ impl Wizard {
                     });
                 }
                 if s.retained > 0 {
-                    ui.label(format!("Сохранено из предыдущего набора — {}.", s.retained));
+                    if saved.is_some() {
+                        // A validated saved load has every accepted key in the
+                        // main set. The collection keeps its own copy of the
+                        // loaded patch, including values also in the main set.
+                        let main = profile.preferences().explicit_keys().count() - s.accepted;
+                        let collection = s.retained - main;
+                        ui.label(format!("Из основного набора сохранено — {main}"));
+                        ui.label(format!("В сохранённых наборах — {collection}"));
+                    } else {
+                        // Legacy journal totals do not distinguish a main-set
+                        // replacement from a collection-only directory import.
+                        ui.label(format!("Сохранено из прежнего профиля — {}", s.retained));
+                    }
                 }
                 if let Some(display) = profile.display() {
                     ui.collapsing("Интерфейс Oblique в журнале", |ui| {

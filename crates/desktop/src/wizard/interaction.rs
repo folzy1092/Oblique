@@ -579,3 +579,74 @@ fn saved_polygons_use_the_full_config_range_without_a_portable_file_warning() {
     assert!(text.contains("Шестиугольник"));
     assert!(!text.contains("MawGram 0.7.0 · Солнце"));
 }
+
+#[test]
+fn loading_a_saved_set_separates_retained_main_fields_from_collection_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::lab_dir(&tmp).unwrap();
+    let source = root.join("tdata");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("extera.json"),
+        br#"{"md3":false,"maw_glass_radius":18,"maw_anim_fps":120}"#,
+    )
+    .unwrap();
+    fs::write(
+        source.join("exd_presets.json"),
+        br#"{"a":{"maw_glass_radius":12},"b":{"maw_glass_radius":12,"md3":true}}"#,
+    )
+    .unwrap();
+    let original = mig::preview_mawgram(&source, MawGramVersion::V0_7_0)
+        .unwrap()
+        .review_against(None)
+        .unwrap()
+        .commit(&root.join("import"), &AtomicBool::new(false))
+        .unwrap();
+    let slot = original
+        .presets()
+        .iter()
+        .position(|p| p.explicit_keys().count() == 1)
+        .unwrap();
+    let mut w = Window::open(&root, true);
+    let expect = |w: &mut Window| {
+        let mut text = w.text();
+        for _ in 0..8 {
+            w.scroll_down();
+            text.push_str(&w.text());
+        }
+        assert!(text.contains("Из основного набора сохранено — 2"));
+        assert!(text.contains("В сохранённых наборах — 3"));
+        assert!(!text.contains("Сохранено из предыдущего набора"));
+    };
+    for cancel in [true, false] {
+        w.click(&format!("Посмотреть набор №{}", slot + 1));
+        assert!(w.wait().is_none());
+        let summary = w.wizard.plan.as_ref().unwrap().summary();
+        assert_eq!((summary.accepted, summary.retained), (1, 5));
+        expect(&mut w);
+        if cancel {
+            w.click("Отменить");
+            assert_eq!(mig::reopen(&w.dest).unwrap().as_ref(), Some(&original));
+            w = Window::open(&root, true);
+        }
+    }
+    w.click("Применить набор");
+    assert!(matches!(
+        w.wait(),
+        Some(Action::Changed { undo: false, .. })
+    ));
+    drop(w);
+    let mut cold = Window::open(&root, true);
+    assert_eq!(cold.active.theme.radius, 12);
+    expect(&mut cold);
+    let file = root.join("sparse.mawpreset");
+    fs::write(
+        &file,
+        br#"{"format":"mawgram-preset-v1","settings":{"maw_glass_radius":14}}"#,
+    )
+    .unwrap();
+    let mut fresh = Window::open(&root, true);
+    fresh.click("Открыть файл пресета");
+    fresh.pick(Selection::Preset(file));
+    assert!(fresh.text().contains("Сохранено из прежнего профиля — 5"));
+}
