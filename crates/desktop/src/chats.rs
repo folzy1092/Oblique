@@ -1,13 +1,19 @@
 mod bubbles;
 mod calls;
 mod details;
+pub(crate) use details::forget_filter;
 mod double_click;
+pub(crate) mod emoji;
 mod filters;
+mod find;
+pub(crate) mod forward;
 #[cfg(test)]
 mod inactive;
 pub(crate) mod indicators;
 mod markers;
 mod pending;
+pub(crate) mod schedule;
+pub(crate) mod shot;
 
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
@@ -39,6 +45,7 @@ enum Glyph {
     Search,
     Back,
     Send,
+    Emoji,
     Split,
     Close,
     Info,
@@ -274,6 +281,18 @@ fn icon(ui: &mut Ui, glyph: Glyph, title: &str, selected: bool, p: Palette) -> e
             line(-8., 0., -1., -7.);
             line(-8., 0., -1., 7.);
         }
+        Glyph::Emoji => {
+            paint.circle_stroke(c, 10., stroke);
+            for x in [-3.5, 3.5] {
+                paint.circle_filled(c + vec2(x, -2.), 1.25, color);
+            }
+            paint.add(egui::Shape::line(
+                (-4..=4)
+                    .map(|x| c + vec2(x as f32, 5. - (x * x) as f32 / 7.))
+                    .collect(),
+                stroke,
+            ));
+        }
         Glyph::Send => {
             line(-8., -9., 10., 0.);
             line(10., 0., -8., 9.);
@@ -306,6 +325,7 @@ fn avatar(ui: &Ui, c: Pos2, r: f32, id: PeerId, title: &str, p: Palette) {
         c,
         r,
         p.shape,
+        p.avatar_corners,
         p.rotation,
         Color32::from_rgb(red, green, blue),
     );
@@ -577,22 +597,25 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     };
                     let mut right = r.right() - 10.;
                     if d.unread > 0 {
-                        let label = if d.unread >= 1000 {
+                        let label = if d.unread >= 1000 && !s.theme.disable_number_rounding {
                             "999+".into()
                         } else {
                             d.unread.to_string()
                         };
-                        let width = 14. + label.len() as f32 * 7.5;
+                        let galley = ui.painter().layout_no_wrap(
+                            label,
+                            FontId::proportional(12.),
+                            p.on_primary,
+                        );
+                        let width = (14. + galley.size().x).max(22.);
                         let badge = Rect::from_center_size(
                             pos2(right - width * 0.5, center.y + 10.),
                             vec2(width, 22.),
                         );
                         ui.painter().rect_filled(badge, 11, p.primary);
-                        ui.painter().text(
-                            badge.center(),
-                            Align2::CENTER_CENTER,
-                            label,
-                            FontId::proportional(12.),
+                        ui.painter().galley(
+                            badge.center() - galley.size() * 0.5,
+                            galley,
                             p.on_primary,
                         );
                         right -= width + 6.;
@@ -613,7 +636,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         Align2::LEFT_CENTER,
                         text_prefix(&d.title, 80),
                         FontId::proportional(16.),
-                        p.text,
+                        p.chat_name,
                     );
                     let draft = m.drafts.get(&d.peer.0).filter(|d| !d.is_empty());
                     let preview = if m.guard.transient(d.peer) {
@@ -804,39 +827,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     let highlight = egui::Id::unique(("found-row", m.scope, peer));
     let mut jump = None;
-    if chat_keys::search_open(ui.ctx(), m.scope, peer) && !t.finding && !t.results.is_empty() {
-        p.panel_frame(9).corner_radius(12).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(format!("Найдено {}", t.results.len()));
-                if ui.button("Закрыть").clicked() {
-                    t.results.clear();
-                }
-            });
-            ScrollArea::vertical()
-                .id_salt(("results", m.scope, peer))
-                .max_height(124.)
-                .show(ui, |ui| {
-                    for row in &t.results {
-                        let available = row.peer == peer
-                            && row.id.0 > 0
-                            && !t.loading
-                            && t.rows
-                                .binary_search_by_key(&row.id.0, |msg| msg.id.0)
-                                .is_ok_and(|idx| t.rows[idx].peer == peer);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(available, Button::new("Перейти").small())
-                                .on_disabled_hover_text("Сначала загрузите историю этого периода")
-                                .clicked()
-                            {
-                                jump = Some(row.id);
-                            }
-                            // Selectable labels also publish PRIMARY on X11/Wayland.
-                            ui.add(egui::Label::new(&row.text).wrap().selectable(can_copy));
-                        });
-                    }
-                });
-        });
+    if chat_keys::search_open(ui.ctx(), m.scope, peer) {
+        t.passive = true;
+        match find::panel(ui, t, m.scope, peer, p, can_copy) {
+            Some(find::Pick::Jump(id)) => jump = Some(id),
+            Some(find::Pick::Request(action)) => {
+                m.find(peer, action);
+                return;
+            }
+            None => (),
+        }
     }
     // Merely opening an authorized session, restoring its layout, or
     // focusing the window is not an interaction with either conversation.
@@ -857,6 +857,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let now = ui.input(|i| i.time);
     if let Some(id) = jump {
         t.passive = true;
+        t.reset_search();
         t.anchor = Some((id, 0.));
         t.restore = true;
         chat_keys::show_search(ui.ctx(), m.scope, peer, false);
@@ -878,6 +879,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut reply = None;
     let mut clicked = None;
     let mut save = None;
+    let mut forward_id = None;
+    let mut snapshot = None;
     let width = ui.available_width();
     // MawGram 005e8da8, ui/chat/chat.style msgMaxWidth. The history
     // renders text, without the wide-post and media layout exceptions.
@@ -950,9 +953,14 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             let space = stamp.size().x + 39.;
             let label = match &message.document {
                 Some(file) => format!(
-                    "{} · {} Б · Сохранить…{}{}",
+                    "{} · {} Б · {}{}{}",
                     file.name(),
                     file.size(),
+                    if file.kind() == oblique_telegram::DocumentKind::Text {
+                        "Сохранить…"
+                    } else {
+                        "Посмотреть изображение"
+                    },
                     if message.text.is_empty() { "" } else { "\n" },
                     message.text
                 ),
@@ -1042,7 +1050,13 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             }
             response.context_menu(|ui| {
                 if let Some(file) = &message.document
-                    && ui.button("Сохранить текстовый файл…").clicked()
+                    && ui
+                        .button(if file.kind() == oblique_telegram::DocumentKind::Text {
+                            "Сохранить текстовый файл…"
+                        } else {
+                            "Посмотреть изображение"
+                        })
+                        .clicked()
                 {
                     save = Some(file.clone());
                     ui.close();
@@ -1065,6 +1079,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     && ui.button("Удалить у меня…").clicked()
                 {
                     m.change = Change::new(m.scope, message, Operation::Delete);
+                    ui.close();
+                }
+                if can_copy && shot::candidate(message) && ui.button("Переслать…").clicked()
+                {
+                    forward_id = Some(message.id);
+                    ui.close();
+                }
+                if can_copy && shot::candidate(message) && ui.button("Снимок сообщения…").clicked()
+                {
+                    snapshot = Some(message.id);
                     ui.close();
                 }
                 if can_copy && !message.text.is_empty() && ui.button("Копировать").clicked()
@@ -1115,6 +1139,55 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     if let Some(file) = save {
         crate::attachment::choose(ui.ctx(), m, file);
     }
+    if let Some(id) = forward_id {
+        forward::begin(m, peer, id);
+    }
+    if let Some(id) = snapshot {
+        shot::begin(m, peer, id, p.dark);
+    }
+}
+
+fn send_options(ui: &mut Ui, m: &mut Model, peer: PeerId) -> bool {
+    let editor = chat_keys::composer_id(m.scope, peer);
+    let mut return_focus = false;
+    let allowed = ui.input(active_window)
+        && m.auth == oblique_telegram::Auth::Authorized
+        && m.change.is_none()
+        && m.guard.pending.is_none()
+        && m.details.is_none()
+        && m.dialog(peer).is_some()
+        && m.timelines.contains_key(&peer);
+    ui.push_id(editor.with("send-options"), |ui| {
+        if !allowed {
+            ui.disable();
+        }
+        let mac = ui.ctx().os().is_mac();
+        let mut options = m.send_options(peer);
+        ui.horizontal_wrapped(|ui| {
+            let silent = ui
+                .checkbox(&mut options.silent, "Без звука")
+                .on_hover_text(if mac {
+                    "Отправить без звука уведомления (Cmd + Shift + Enter)"
+                } else {
+                    "Отправить без звука уведомления (Ctrl + Shift + Enter)"
+                });
+            let preview = ui
+                .checkbox(&mut options.no_webpage, "Без превью ссылок")
+                .on_hover_text(if mac {
+                    "Не добавлять карточку ссылки (Cmd + Shift + P)"
+                } else {
+                    "Не добавлять карточку ссылки (Ctrl + Shift + P)"
+                });
+            let changed = schedule::menu(ui, &mut options);
+            if silent.changed() || preview.changed() || changed {
+                m.set_send_options(peer, options);
+                return_focus = changed
+                    || silent.clicked_by(egui::PointerButton::Primary)
+                    || preview.clicked_by(egui::PointerButton::Primary);
+            }
+        });
+    });
+    return_focus
 }
 
 struct ChatAppearance<'a> {
@@ -1163,9 +1236,11 @@ fn pane(
                             ui.available_width() - if wide && !secondary { 133. } else { 48. },
                             33.,
                         ],
-                        egui::Label::new(RichText::new(&title).size(16.).strong())
-                            .truncate()
-                            .sense(Sense::click()),
+                        egui::Label::new(
+                            RichText::new(&title).size(16.).strong().color(p.chat_name),
+                        )
+                        .truncate()
+                        .sense(Sense::click()),
                     );
                     let mut opener = title_button.clicked().then_some(title_button.id);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1202,6 +1277,9 @@ fn pane(
                         let visible = chat_keys::search_open(ui.ctx(), m.scope, peer);
                         if icon(ui, Glyph::Search, "Поиск сообщений", visible, p).clicked()
                         {
+                            if visible && let Some(t) = m.timelines.get_mut(&peer) {
+                                t.reset_search()
+                            }
                             chat_keys::show_search(ui.ctx(), m.scope, peer, !visible);
                         }
                     });
@@ -1219,42 +1297,50 @@ fn pane(
                 && chat_keys::search_open(ui.ctx(), m.scope, peer)
                 && let Some(t) = m.timelines.get_mut(&peer)
             {
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [ui.available_width() - 84., 32.],
-                        TextEdit::singleline(&mut t.query)
-                            .id(chat_keys::search_id(m.scope, peer))
-                            .event_filter(chat_keys::EDIT_KEYS)
-                            .hint_text("Поиск в чате")
-                            .char_limit(256),
-                    );
-                    if ui
-                        .add_enabled(
+                let submitted = ui
+                    .horizontal(|ui| {
+                        if ui
+                            .add_sized(
+                                [ui.available_width() - 84., 32.],
+                                TextEdit::singleline(&mut t.query)
+                                    .id(chat_keys::search_id(m.scope, peer))
+                                    .event_filter(chat_keys::EDIT_KEYS)
+                                    .hint_text("Поиск в чате")
+                                    .char_limit(256),
+                            )
+                            .changed()
+                        {
+                            t.reset_search();
+                        }
+                        ui.add_enabled(
                             !t.finding && !t.query.trim().is_empty(),
                             Button::new("Найти"),
                         )
                         .clicked()
-                    {
-                        t.finding = true;
-                        m.commands.push(Command::Search {
-                            peer,
-                            query: t.query.clone(),
-                        });
-                    }
-                });
+                    })
+                    .inner;
+                if submitted {
+                    m.find(peer, crate::model::Find::First);
+                }
             }
         });
     let padding = indicators::composer_padding(p);
     let frame = Frame::new().fill(p.surface).inner_margin(9);
     let min_height = 28.;
-    // Egui initially reserves only one control and the panel frame. Include
-    // the editor's inner padding so the first frame fits before measurement.
+    // Reserve the options row and the editor's padding before the first
+    // measurement so the send button is visible from the first frame.
+    let options_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+    let insets = frame.total_margin().sum().y + padding.sum().y;
+    // Leave room for one pending row and history even with a long draft.
+    // The limit must not depend on whether a pending message just arrived.
+    let budget = ui.available_height() - insets - 2. * pending::row_height(ui);
     Panel::bottom(("compose", peer))
-        .default_size(frame.total_margin().sum().y + padding.sum().y + min_height)
+        .default_size(insets + min_height + options_height)
         .resizable(false)
         .show_separator_line(false)
         .frame(frame)
         .show(ui, |ui| {
+            let top = ui.available_rect_before_wrap().top();
             if let Some(reply) = m.replies.get(&peer).copied() {
                 ui.horizontal(|ui| {
                     ui.label(format!("Ответ на сообщение №{}", reply.0));
@@ -1269,8 +1355,11 @@ fn pane(
                     // A local warning can still discard a transient edit.
                     ui.disable();
                 }
+                let return_focus = send_options(ui, m, peer);
+                let controls = ui.available_rect_before_wrap().top() - top;
+                let max_height = (budget - controls).clamp(min_height, 126.);
                 ui.horizontal(|ui| {
-                    let width = ui.available_width() - 55.;
+                    let width = ui.available_width() - 55. - 36. - ui.spacing().item_spacing.x;
                     let composer = p
                         .panel_frame(padding)
                         .corner_radius(p.round)
@@ -1283,6 +1372,7 @@ fn pane(
                                 .get_mut(&peer)
                                 .and_then(|t| t.restore_cursor.take())
                             {
+                                emoji::reset(ui.ctx(), id);
                                 let cursor = egui::text::CCursor::new(
                                     index.min(m.composer(peer).chars().count()),
                                 );
@@ -1306,13 +1396,19 @@ fn pane(
                             let output = ScrollArea::vertical()
                                 .id_salt(("text", m.scope, peer))
                                 .min_scrolled_height(min_height)
-                                .max_height(126.)
+                                .max_height(max_height)
                                 .show(ui, |ui| edit.show(ui))
                                 .inner;
                             let response = output.response;
+                            // TextEdit surrenders focus on an outside click.
+                            // Restore it after the editor has seen that click.
+                            if return_focus {
+                                response.request_focus();
+                            }
                             let mut state = output.state;
                             let was_transient = m.guard.transient(peer);
                             if response.changed() && m.drafts_ready {
+                                emoji::reset(ui.ctx(), id);
                                 m.update_composer(ui.ctx(), peer, draft.into_owned());
                             }
                             let transient = m.guard.transient(peer);
@@ -1344,6 +1440,7 @@ fn pane(
                                     ui.data_mut(|d| d.insert_temp(id, now));
                                 }
                             }
+                            state.cursor.char_range()
                         });
                     indicators::paint_count(
                         ui,
@@ -1352,7 +1449,13 @@ fn pane(
                         m.composer(peer),
                         p,
                     );
-                    if icon(ui, Glyph::Send, "Отправить", false, p).clicked() {
+                    emoji::button(ui, m, peer, p, composer.inner);
+                    let action = if m.send_options(peer).schedule_date.is_some() {
+                        "Запланировать отправку"
+                    } else {
+                        "Отправить"
+                    };
+                    if icon(ui, Glyph::Send, action, false, p).clicked() {
                         m.request_send(peer);
                     }
                 });
@@ -1429,6 +1532,10 @@ pub fn render(
     m.guard.enabled = s.paste_guard;
     if !active || m.primary.is_none() || !s.paste_guard {
         m.guard.pending = None;
+    }
+    if !active || m.primary.is_none() {
+        forward::cancel(m);
+        m.shot = None;
     }
     calls::notice(ui, m, p);
     crate::attachment::status(ui, m);
@@ -1552,8 +1659,11 @@ pub fn render(
             });
     }
     let route = pane(ui, m, peer, false, &mut style, s, split).or(route);
+    crate::attachment::show_preview(ui.ctx(), m, split);
     details::modal(ui.ctx(), m, p, split);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
+    forward::show(ui.ctx(), m, split);
+    shot::show(ui.ctx(), m, split);
     route
 }
 

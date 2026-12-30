@@ -92,6 +92,7 @@ pub(super) fn handle(m: &mut Model, peer: PeerId, index: usize, response: &Respo
         DoubleClick::Edit if row.outgoing => {
             m.change = Change::new(m.scope, row, Operation::Edit);
         }
+        DoubleClick::Forward => super::forward::begin(m, peer, row.id),
         DoubleClick::Copy => ctx.copy_text(row.text.clone()),
         // In particular, an unavailable Edit must never toggle a reaction.
         _ => {}
@@ -295,6 +296,7 @@ mod tests {
             m.ingest(
                 m.scope,
                 Network::Pending {
+                    options: Default::default(),
                     peer: PEER,
                     request: None,
                     random_id: 7,
@@ -392,13 +394,27 @@ mod tests {
     }
 
     #[test]
+    fn forward_double_click_only_opens_the_recipient_picker() {
+        let mut chat = Chat::new(DoubleClick::Reply, DoubleClick::Forward);
+        let pos = chat.first_click(1);
+        assert!(chat.click(pos).is_empty());
+        assert!(chat.model.forward.is_some());
+        assert!(
+            !chat
+                .model
+                .commands
+                .iter()
+                .any(|c| matches!(c, oblique_telegram::Command::Forward { .. }))
+        );
+    }
+
+    #[test]
     fn copy_is_directional_and_unsupported_choices_have_no_fallback() {
         for (incoming, outgoing, index, copy) in [
             (DoubleClick::Copy, DoubleClick::Reply, 0, true),
             (DoubleClick::Reply, DoubleClick::Copy, 1, true),
             (DoubleClick::Edit, DoubleClick::Reply, 0, false),
             (DoubleClick::Reaction, DoubleClick::Reply, 0, false),
-            (DoubleClick::Reply, DoubleClick::Forward, 1, false),
             (DoubleClick::Reply, DoubleClick::Disabled, 1, false),
         ] {
             let mut chat = Chat::new(incoming, outgoing);

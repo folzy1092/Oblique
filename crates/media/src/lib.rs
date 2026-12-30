@@ -102,12 +102,16 @@ struct State {
 
 enum Action {
     Toggle,
+    Play,
+    Pause,
+    Stop,
     Seek(Id, u64),
     Select(Id),
+    PlayNext(Id),
     Next,
     Previous,
     Remove(Id),
-    Shift(Id, isize),
+    Swap(Id, Id),
     Repeat,
     Shuffle,
     Clear,
@@ -123,19 +127,27 @@ impl State {
 
     /// `true` invalidates any in-flight file open, decoder and render callback.
     fn apply(&mut self, action: Action) -> bool {
+        // Resolve toggles under the worker's lock. A stale Play button
+        // must never pause a track which has already started.
+        let action = match action {
+            Action::Toggle if self.status.active() => Action::Pause,
+            Action::Toggle => Action::Play,
+            other => other,
+        };
         match action {
-            Action::Toggle if self.queue.current.is_some() => {
-                if self.status.active() {
-                    self.status = Status::Paused;
-                } else {
-                    if matches!(
-                        self.status,
-                        Status::Finished | Status::Failed(Failure::Seek)
-                    ) {
-                        self.position = 0;
-                    }
-                    self.status = Status::Loading;
+            Action::Pause if self.status.active() => self.status = Status::Paused,
+            Action::Stop if self.status != Status::Ready => {
+                self.status = Status::Ready;
+                self.position = 0;
+            }
+            Action::Play if !self.status.active() && self.queue.current.is_some() => {
+                if matches!(
+                    self.status,
+                    Status::Finished | Status::Failed(Failure::Seek)
+                ) {
+                    self.position = 0;
                 }
+                self.status = Status::Loading;
             }
             Action::Select(id) if self.queue.select(id) => self.reset(Status::Loading),
             Action::Next if self.queue.advance(false) => self.reset(Status::Loading),
@@ -159,8 +171,12 @@ impl State {
                 }
                 self.reset(Status::Ready);
             }
-            Action::Shift(id, delta) => {
-                self.queue.shift(id, delta);
+            Action::Swap(id, neighbor) => {
+                self.queue.swap(id, neighbor);
+                return false;
+            }
+            Action::PlayNext(id) => {
+                self.queue.play_next(id);
                 return false;
             }
             Action::Repeat => {
@@ -285,6 +301,7 @@ pub struct Player {
     cover: Option<(Arc<Tags>, egui::TextureHandle)>,
     scrub: Option<(Id, u64)>,
     picker: Option<ui::Picker>,
+    queue_query: String,
 }
 
 impl Player {
@@ -307,6 +324,9 @@ impl Player {
         let mut state = self.control.lock();
         if !state.apply(action) {
             return;
+        }
+        if state.queue.items.is_empty() {
+            self.queue_query.clear();
         }
         self.scrub = None;
         self.control.invalidate(&mut state);

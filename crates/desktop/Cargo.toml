@@ -11,6 +11,7 @@ repository.workspace = true
 oblique-supporters = { path = "../supporters", optional = true, features = ["lab"] }
 oblique-wallpaper = { path = "../wallpaper" }
 oblique-plugins = { path = "../plugins" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 jiff = "=0.2.46"
 regex = "=1.13.2"
 eframe = { version = "=0.38.1", default-features = false, features = ["accesskit","default_fonts","system_fonts","glow","x11","wayland","clipboard"] }
@@ -19,6 +20,7 @@ directories = "6"
 serde = {version="1", features=["derive"]}
 serde_json = "1"
 zeroize = "1.8"
+unicode-segmentation = "=1.14.0"
 oblique-media = { path = "../media" }
 oblique-update = { path = "../update" }
 oblique-store = { path = "../store" }
@@ -29,7 +31,7 @@ png = { version = "0.18", optional = true }
 sha2 = { version = "0.10", optional = true }
 [features]
 default = []
-lab = ["oblique-store/lab","dep:oblique-supporters","oblique-migration/fixtures","dep:tempfile","dep:png","dep:sha2"]
+lab = ["oblique-telegram/lab","oblique-store/lab","dep:oblique-supporters","oblique-migration/fixtures","dep:tempfile","dep:png","dep:sha2"]
 [dev-dependencies]
 tempfile = "3"
 [target.'cfg(windows)'.dependencies]

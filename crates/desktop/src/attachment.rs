@@ -1,8 +1,14 @@
-//! One native save operation at a time. Losing the model, the selection,
+//! One explicit save or preview at a time. Losing the model, the selection,
 //! authorization, or the bound row also revokes pending worker consent.
+#[cfg(feature = "lab")]
+pub(crate) mod fixture;
+mod preview;
+#[cfg(all(test, feature = "lab"))]
+mod tests;
+
 use crate::{model::Model, picker::Picker};
 use eframe::egui::{self, Ui};
-use oblique_telegram::{Auth, Command, Document, Scope};
+use oblique_telegram::{Auth, Command, Document, DocumentKind, Scope};
 use std::{
     path::PathBuf,
     sync::{Arc, Weak, mpsc},
@@ -19,6 +25,7 @@ pub struct Save {
     stage: Stage,
 }
 enum Stage {
+    Image(preview::Preview),
     Choosing(Picker<PathBuf>),
     Downloading { path: PathBuf, started: Instant },
     Saving(mpsc::Receiver<ResultCode>),
@@ -43,6 +50,30 @@ pub fn choose(ctx: &egui::Context, m: &mut Model, document: Document) {
     if m.save_document.is_some() || m.auth != Auth::Authorized {
         return;
     }
+    if document.kind() != DocumentKind::Text {
+        if !ctx.input(crate::chats::active_window)
+            || m.details.is_some()
+            || m.change.is_some()
+            || m.guard.pending.is_some()
+        {
+            return;
+        }
+        let save = Save {
+            scope: m.scope,
+            document,
+            ticket: Arc::new(()),
+            stage: Stage::Image(preview::Preview::Downloading(Instant::now())),
+        };
+        if save.current(m) {
+            m.commands.push(Command::Download {
+                document: save.document.clone(),
+                ticket: Arc::downgrade(&save.ticket),
+            });
+            m.save_document = Some(save);
+            ctx.request_repaint();
+        }
+        return;
+    }
     let save = Save {
         scope: m.scope,
         document,
@@ -65,7 +96,7 @@ pub fn choose(ctx: &egui::Context, m: &mut Model, document: Document) {
 pub fn cancel_picker(m: &mut Model) {
     if matches!(
         m.save_document.as_ref().map(|s| &s.stage),
-        Some(Stage::Choosing(_))
+        Some(Stage::Choosing(_) | Stage::Image(_))
     ) {
         m.save_document = None;
     }
@@ -73,13 +104,27 @@ pub fn cancel_picker(m: &mut Model) {
 
 pub fn received(m: &mut Model, doc: Document, ticket: Weak<()>, bytes: Zeroizing<Vec<u8>>) {
     let Some(save) = &m.save_document else { return };
-    let Stage::Downloading { path, started } = &save.stage else {
-        return;
-    };
     if doc != save.document || !ticket.ptr_eq(&Arc::downgrade(&save.ticket)) {
         return;
     }
-    if !save.current(m) || started.elapsed() > Duration::from_secs(45) {
+    if !save.current(m) {
+        m.save_document = None;
+        return;
+    }
+    if let Stage::Image(preview::Preview::Downloading(started)) = &save.stage {
+        if started.elapsed() > Duration::from_secs(45) {
+            m.fail("Истекло время загрузки изображения.");
+        } else if let Some(decoding) = preview::start(doc, ticket, bytes) {
+            m.save_document.as_mut().unwrap().stage = Stage::Image(decoding);
+        } else {
+            m.fail("Не удалось начать обработку изображения.");
+        }
+        return;
+    }
+    let Stage::Downloading { path, started } = &save.stage else {
+        return;
+    };
+    if started.elapsed() > Duration::from_secs(45) {
         m.save_document = None;
         return;
     }
@@ -109,11 +154,43 @@ pub fn revoke_if_stale(m: &mut Model) {
     }
 }
 
+/// Run after split geometry has settled. A hidden secondary pane must
+/// not keep a preview alive or dispatch a new request.
+pub fn show_preview(ctx: &egui::Context, m: &mut Model, split: bool) {
+    revoke_if_stale(m);
+    let Some(save) = &mut m.save_document else {
+        return;
+    };
+    let Stage::Image(image) = &mut save.stage else {
+        return;
+    };
+    let (peer, id) = save.document.message();
+    if (m.secondary == Some(peer) && !split)
+        || m.change.is_some()
+        || m.details.is_some()
+        || m.guard.pending.is_some()
+        || !ctx.input(crate::chats::active_window)
+        || image.show(
+            ctx,
+            egui::Id::unique(("image-preview", m.scope, peer, id)),
+            save.document.name(),
+        )
+    {
+        m.save_document = None;
+        m.commands
+            .retain(|cmd| !matches!(cmd, Command::Download { .. }));
+        ctx.request_repaint();
+    }
+}
+
 pub fn status(ui: &mut Ui, m: &mut Model) {
     revoke_if_stale(m);
     let Some(save) = &mut m.save_document else {
         return;
     };
+    if matches!(save.stage, Stage::Image(_)) {
+        return;
+    }
     if let Stage::Choosing(picker) = &mut save.stage {
         let choice = egui::Panel::top("text-file-picker")
             .show(ui, |ui| picker.show(ui))

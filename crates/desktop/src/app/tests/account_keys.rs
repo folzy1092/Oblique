@@ -198,8 +198,11 @@ fn never_apply_a_choice_after_a_generation_change_or_new_prompt() {
                 choice.apply(app, ctx);
                 assert_eq!(app.settings.active, 1);
                 let choice = app.account_key(ctx).unwrap();
-                app.model.guard.pending =
-                    Some(crate::paste_guard::Prompt::new(&app.model, PeerId(1)));
+                app.model.guard.pending = Some(crate::paste_guard::Prompt::new(
+                    &app.model,
+                    PeerId(1),
+                    false,
+                ));
                 choice.apply(app, ctx);
                 assert_eq!(app.settings.active, 1);
                 assert!(app.model.guard.pending.is_some());
@@ -330,6 +333,7 @@ fn hidden_volatile_input_edit_requests_and_inflight_sends_survive_a_shortcut() {
     lab.app.model.ingest(
         source,
         tg::Event::Pending {
+            options: Default::default(),
             peer,
             request: Some(request),
             random_id: 37,

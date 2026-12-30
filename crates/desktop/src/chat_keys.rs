@@ -1,6 +1,6 @@
 //! In-window chat navigation. Only the authorized chat page calls this module.
 //! No global hooks or raw key logging. Submission requires a visible, focused composer.
-use crate::model::Model;
+use crate::model::{Find, Model};
 use eframe::egui::{self, Context, Event, Id, ImeEvent, Key, Modifiers};
 use oblique_telegram::{Auth, PeerId, Scope};
 
@@ -48,14 +48,60 @@ pub fn show_search(ctx: &Context, scope: Scope, peer: PeerId, open: bool) {
 enum Action {
     Search,
     List,
+    Folder { archived: bool },
+    Pinned(usize),
     Composer,
-    Submit(PeerId),
+    Compose(PeerId, Compose),
+    Find(PeerId, SearchKey),
     PickSecond,
     Dismiss,
     Previous,
     Next,
     First,
     Last,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Compose {
+    Submit,
+    Silent,
+    TogglePreview,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SearchKey {
+    Start,
+    Older,
+    Newer,
+}
+
+fn command_modifier(mods: Modifiers) -> Modifiers {
+    Modifiers::COMMAND
+        | if mods.mac_cmd {
+            Modifiers::MAC_CMD
+        } else {
+            Modifiers::CTRL
+        }
+}
+
+fn search_binding(key: Key, mods: Modifiers) -> Option<SearchKey> {
+    let command = command_modifier(mods);
+    match key {
+        Key::Enter if mods.is_none() => Some(SearchKey::Start),
+        Key::G if mods == command => Some(SearchKey::Older),
+        Key::G if mods == (command | Modifiers::SHIFT) => Some(SearchKey::Newer),
+        _ => None,
+    }
+}
+
+fn compose_binding(key: Key, mods: Modifiers) -> Option<Compose> {
+    let command = command_modifier(mods);
+    match key {
+        Key::Enter if mods == command => Some(Compose::Submit),
+        Key::Enter if mods == (command | Modifiers::SHIFT) => Some(Compose::Silent),
+        Key::P if mods == (command | Modifiers::SHIFT) => Some(Compose::TogglePreview),
+        _ => None,
+    }
 }
 
 fn binding(key: Key, mods: Modifiers, repeat: bool) -> Option<Action> {
@@ -68,6 +114,12 @@ fn binding(key: Key, mods: Modifiers, repeat: bool) -> Option<Action> {
     let action = match key {
         Key::F if mods.matches_exact(command) => Action::Search,
         Key::F if mods.matches_exact(command | Modifiers::SHIFT) => Action::List,
+        Key::A if mods.matches_exact(command | Modifiers::SHIFT) => {
+            Action::Folder { archived: true }
+        }
+        Key::M if mods.matches_exact(command | Modifiers::SHIFT) => {
+            Action::Folder { archived: false }
+        }
         Key::F6 if mods.matches_exact(command) => Action::Composer,
         Key::F6 if mods.matches_exact(command | Modifiers::SHIFT) => Action::PickSecond,
         Key::Escape if mods.is_none() => Action::Dismiss,
@@ -77,6 +129,22 @@ fn binding(key: Key, mods: Modifiers, repeat: bool) -> Option<Action> {
         Key::ArrowDown if mods == Modifiers::ALT => Action::Next,
         Key::Home if mods.matches_exact(command | Modifiers::ALT) => Action::First,
         Key::End if mods.matches_exact(command | Modifiers::ALT) => Action::Last,
+        // Plain Mod+digit belongs to the opt-in account selector.
+        _ if mods == (command_modifier(mods) | Modifiers::ALT) => {
+            let slot = [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+            ]
+            .iter()
+            .position(|&digit| key == digit)?;
+            Action::Pinned(slot)
+        }
         _ => return None,
     };
     (!repeat || matches!(action, Action::Next | Action::Previous)).then_some(action)
@@ -86,7 +154,9 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
     if m.auth != Auth::Authorized {
         return None;
     }
-    let overlay = m.change.is_some()
+    let overlay = m.forward.is_some()
+        || m.shot.is_some()
+        || m.change.is_some()
         || m.guard.pending.is_some()
         || ctx.memory(|mem| mem.top_modal_layer().is_some())
         || egui::Popup::is_any_open(ctx);
@@ -105,11 +175,6 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
     let caret_press = owner
         .and_then(|id| ctx.read_response(id))
         .is_some_and(|response| response.is_pointer_button_down_on());
-    let submit_chord = |key: Key, mods: Modifiers| {
-        key == Key::Enter
-            && (mods == Modifiers::CTRL.plus(Modifiers::COMMAND)
-                || mods == Modifiers::MAC_CMD.plus(Modifiers::COMMAND))
-    };
     let mac = ctx.os().is_mac();
     let pressed = ctx.input_mut(|input| {
         let mut blocked = overlay || !crate::chats::active_window(input) || owner.is_some();
@@ -167,7 +232,7 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
                 input.events.retain(|event| {
                     !matches!(event,
                     Event::Key { key, modifiers, pressed: true, .. }
-                        if submit_chord(*key, *modifiers))
+                        if *key == Key::Enter && compose_binding(*key, *modifiers).is_some())
                 });
             }
             return None;
@@ -176,12 +241,26 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
         // Keep Enter in the editor. Even a command chord is a send request
         // only in the exact composer which received it. Re-check visibility
         // after the resizable list has determined this frame's split geometry.
-        if submit_chord(key, mods) {
+        if let Some(search) = search_binding(key, mods)
+            && let Some(peer) = [m.primary, m.secondary]
+                .into_iter()
+                .flatten()
+                .find(|&peer| focus == Some(search_id(m.scope, peer)))
+        {
+            return Some((i, (!repeat).then_some(Action::Find(peer, search))));
+        }
+        if let Some(action) = compose_binding(key, mods) {
             let peer = [m.primary, m.secondary]
                 .into_iter()
                 .flatten()
                 .find(|&peer| focus == Some(composer_id(m.scope, peer)));
-            return Some((i, peer.filter(|_| !repeat).map(Action::Submit)));
+            if peer.is_none() && action == Compose::TogglePreview {
+                return None;
+            }
+            return Some((
+                i,
+                peer.filter(|_| !repeat).map(|p| Action::Compose(p, action)),
+            ));
         }
         Some((i, Some(binding(key, mods, repeat)?)))
     });
@@ -195,15 +274,21 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
     }
     let (i, action) = pressed?;
     let Some(action) = action else {
-        // Consume repeated or unfocused submit chords without activating any widget.
+        // Consume repeated or unfocused composer chords without activating any widget.
         ctx.input_mut(|input| input.events.remove(i));
         return None;
     };
-    // In particular, Option+Up/Down moves by paragraph on macOS. Do not
-    // consume these keys in any text editor, including the list filter.
+    // In particular, Option+Up/Down moves by paragraph on macOS. Keep
+    // folder navigation and selection chords out of every text editor,
+    // including the dialog filter and the message search.
     if matches!(
         action,
-        Action::Previous | Action::Next | Action::First | Action::Last
+        Action::Previous
+            | Action::Next
+            | Action::First
+            | Action::Last
+            | Action::Folder { .. }
+            | Action::Pinned(_)
     ) && focus.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
     {
         return None;
@@ -231,15 +316,48 @@ impl Navigation {
     // The split threshold depends on the actual width of the resizable list.
     pub fn focus_panes(&self, ctx: &Context, m: &mut Model, split: bool) {
         let Some(primary) = m.primary else { return };
-        if let Some(Action::Submit(peer)) = self.pane_action {
+        if let Some(Action::Find(peer, key)) = self.pane_action {
+            if (peer == primary || split && Some(peer) == m.secondary)
+                && !m.split_pick
+                && m.details.is_none()
+                && search_open(ctx, m.scope, peer)
+                && ctx.memory(|mem| mem.has_focus(search_id(m.scope, peer)))
+                && let Some(t) = m.timelines.get(&peer)
+            {
+                // Older/newer mirror the visible result-page controls.
+                // Never leave a context view or start a search with Mod+G.
+                if key != SearchKey::Start && (!t.search.shown || t.search.context.is_some()) {
+                    return;
+                }
+                m.find(
+                    peer,
+                    match key {
+                        SearchKey::Start => Find::First,
+                        SearchKey::Older => Find::Older,
+                        SearchKey::Newer => Find::Newer,
+                    },
+                );
+            }
+        } else if let Some(Action::Compose(peer, action)) = self.pane_action {
             if (peer == primary || (split && Some(peer) == m.secondary))
+                && m.drafts_ready
+                && !m.group_unavailable(peer)
+                && m.details.is_none()
                 && !m.split_pick
                 && !search_open(ctx, m.scope, peer)
                 && m.timelines.contains_key(&peer)
                 && m.dialog(peer).is_some()
                 && ctx.memory(|mem| mem.has_focus(composer_id(m.scope, peer)))
             {
-                m.request_send(peer);
+                match action {
+                    Compose::Submit => m.request_send(peer),
+                    Compose::Silent => m.send_silently(peer),
+                    Compose::TogglePreview => {
+                        let mut options = m.send_options(peer);
+                        options.no_webpage = !options.no_webpage;
+                        m.set_send_options(peer, options);
+                    }
+                }
             }
         } else if split && self.pane_action == Some(Action::PickSecond) {
             m.split_pick = !m.split_pick;
@@ -304,7 +422,15 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
                 ctx.memory_mut(|mem| mem.request_focus(list));
             }
         }
-        Action::Composer | Action::PickSecond | Action::Submit(_) => nav.pane_action = Some(action),
+        Action::Folder { archived } => {
+            if m.details.is_none() {
+                m.select_folder(archived);
+                ctx.memory_mut(|mem| mem.request_focus(list));
+            }
+        }
+        Action::Composer | Action::PickSecond | Action::Compose(..) | Action::Find(..) => {
+            nav.pane_action = Some(action)
+        }
         Action::Dismiss => {
             if focused(list) {
                 ctx.memory_mut(|mem| mem.surrender_focus(list));
@@ -317,6 +443,14 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
                 .flatten()
                 .find(|&peer| search_open(ctx, scope, peer))
             {
+                if let Some(t) = m.timelines.get_mut(&peer) {
+                    if t.search.context.is_some() {
+                        t.leave_context();
+                        ctx.memory_mut(|mem| mem.request_focus(search_id(scope, peer)));
+                        return nav;
+                    }
+                    t.reset_search();
+                }
                 show_search(ctx, scope, peer, false);
                 if m.drafts_ready {
                     ctx.memory_mut(|mem| mem.request_focus(composer_id(scope, peer)));
@@ -330,7 +464,7 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
                 m.primary = None;
             }
         }
-        Action::Previous | Action::Next | Action::First | Action::Last => {
+        Action::Previous | Action::Next | Action::First | Action::Last | Action::Pinned(_) => {
             if let Some(row) = jump(m, action, active) {
                 nav.reveal = Some(row);
                 if !compact {
@@ -348,6 +482,11 @@ fn jump(m: &mut Model, action: Action, active: Option<PeerId>) -> Option<usize> 
         .and_then(|peer| m.indices.get(&peer))
         .and_then(|i| m.filtered.binary_search(i).ok());
     let mut row = match action {
+        // Model::reorder keeps pinned dialogs first and filtering preserves
+        // that order. Resolve against this frame, including live unpins.
+        Action::Pinned(slot) if m.details.is_none() && m.dialogs[*m.filtered.get(slot)?].pinned => {
+            slot
+        }
         Action::First => 0,
         Action::Last => m.filtered.len().checked_sub(1)?,
         Action::Next => current.map_or(0, |i| i + 1),
@@ -357,6 +496,10 @@ fn jump(m: &mut Model, action: Action, active: Option<PeerId>) -> Option<usize> 
     let secondary = m.split_pick || (active.is_some() && active == m.secondary);
     let other = if secondary { m.primary } else { m.secondary };
     if Some(m.dialogs[*m.filtered.get(row)?].peer) == other {
+        // A numbered shortcut must never substitute the adjacent chat.
+        if matches!(action, Action::Pinned(_)) {
+            return None;
+        }
         row = if matches!(action, Action::Last | Action::Previous) {
             row.checked_sub(1)?
         } else {
@@ -570,6 +713,76 @@ mod tests {
     }
 
     #[test]
+    fn send_options_follow_only_the_focused_split_draft() {
+        use egui::os::OperatingSystem::{Mac, Windows};
+        for (os, command, primary) in [
+            (Windows, CTRL, Key::ControlLeft),
+            (Mac, CMD, Key::SuperLeft),
+        ] {
+            let ctx = Context::default();
+            ctx.set_os(os);
+            let mut m = model();
+            let first = PeerId(1);
+            let other = PeerId(2);
+            m.split_pick = true;
+            m.open(other);
+            fixture::populate(&mut m, other, 3);
+            m.timelines.get_mut(&other).unwrap().passive = true;
+            m.commands.clear();
+            m.drafts.insert(first.0, "Первый".into());
+            m.drafts.insert(other.0, "https://example.test".into());
+            let chord = |k| batch(k, command | Modifiers::SHIFT, &[primary, Key::ShiftRight]);
+            draw(&ctx, &mut m, chord(Key::P));
+            draw(&ctx, &mut m, chord(Key::Enter));
+            assert_eq!(m.send_options(first), Default::default());
+            assert!(m.commands.is_empty());
+
+            for _ in 0..2 {
+                draw(&ctx, &mut m, key(Key::F6, command));
+            }
+            for expected in [true, false, true] {
+                draw(&ctx, &mut m, chord(Key::P));
+                assert_eq!(m.send_options(other).no_webpage, expected);
+                assert!(ctx.memory(|mem| mem.has_focus(composer_id(m.scope, other))));
+            }
+            assert!(m.commands.is_empty());
+            draw(&ctx, &mut m, chord(Key::Enter));
+            assert!(matches!(m.commands.as_slice(),
+                [Command::Send {peer, options, ..}] if *peer == other && options.silent && options.no_webpage));
+            assert_eq!(m.send_options(first), Default::default());
+            assert_eq!(m.composer(first), "Первый");
+        }
+    }
+
+    #[test]
+    fn silent_send_and_preview_obey_ime_and_confirmation_guards() {
+        let ctx = Context::default();
+        let mut m = model();
+        let peer = PeerId(1);
+        let shift = CTRL | Modifiers::SHIFT;
+        m.drafts.insert(peer.0, "Черновик".into());
+        draw(&ctx, &mut m, key(Key::F6, CTRL));
+        for k in [Key::P, Key::Enter] {
+            let mut events = key(k, shift);
+            events.push(Event::Ime(ImeEvent::Commit("あ".into())));
+            draw(&ctx, &mut m, events);
+        }
+        assert!(m.send_requested.is_empty());
+        assert_eq!(m.send_options(peer), Default::default());
+        m.commands.clear();
+        m.update_composer(&ctx, peer, "пароль: А3бв".into());
+        draw(&ctx, &mut m, key(Key::Enter, shift));
+        assert!(m.commands.is_empty() && m.guard.pending.is_some());
+        draw(&ctx, &mut m, key(Key::P, shift));
+        draw(&ctx, &mut m, key(Key::Enter, shift));
+        assert!(m.commands.is_empty() && m.guard.pending.is_some());
+        assert!(!m.send_options(peer).no_webpage);
+        m.confirm_send();
+        assert!(matches!(m.commands.as_slice(),
+            [Command::Send { options, .. }] if options.silent && !options.no_webpage));
+    }
+
+    #[test]
     fn compose_shortcut_never_sends_an_ime_candidate_or_skips_confirmation() {
         let mut m = model();
         let ctx = Context::default();
@@ -634,6 +847,199 @@ mod tests {
         assert_eq!(binding(Key::F, CMD | Modifiers::CTRL, false), None);
         assert_eq!(binding(Key::Escape, Modifiers::NONE, true), None);
         assert_eq!(binding(Key::Escape, Modifiers::SHIFT, false), None);
+    }
+
+    #[test]
+    fn pinned_shortcuts_follow_visible_order_and_do_not_shadow_account_keys() {
+        use egui::os::OperatingSystem::{Mac, Windows};
+        use oblique_telegram::Event as Network;
+        for (os, command, primary) in [
+            (Windows, CTRL, Key::ControlLeft),
+            (Mac, CMD, Key::SuperLeft),
+        ] {
+            let ctx = Context::default();
+            ctx.set_os(os);
+            let mut m = model();
+            let mods = command | Modifiers::ALT;
+            let chord = |digit| batch(digit, mods, &[primary, Key::AltLeft]);
+            let pin = |id, pinned| Network::DialogPinned {
+                peer: PeerId(id),
+                pinned,
+            };
+            for id in (2..=8).chain([17]) {
+                m.ingest(m.scope, pin(id, true));
+            }
+            m.drafts.insert(1, "Черновик".into());
+            for (slot, digit) in [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(binding(digit, command, false), None);
+                assert_eq!(binding(digit, mods | Modifiers::SHIFT, false), None);
+                assert_eq!(binding(digit, mods, true), None);
+                draw(&ctx, &mut m, chord(digit));
+                let expected = PeerId(slot as i64 + 1);
+                assert_eq!(m.primary, Some(expected));
+                assert!(ctx.memory(|mem| mem.has_focus(row_id(m.scope, expected))));
+                if slot != 0 {
+                    assert!(
+                        matches!(m.commands.as_slice(), [Command::History{peer, ..}] if *peer == expected)
+                    );
+                    m.commands.clear();
+                    fixture::populate(&mut m, expected, 3);
+                }
+                assert!(m.timelines[&expected].passive);
+            }
+            assert_eq!(binding(Key::Num9, mods, false), None);
+            m.ingest(m.scope, pin(2, false));
+            draw(&ctx, &mut m, chord(Key::Num2));
+            assert_eq!(m.primary, Some(PeerId(3)));
+            // The first non-pinned row cannot become a numbered target.
+            draw(&ctx, &mut m, chord(Key::Num8));
+            assert_eq!(m.primary, Some(PeerId(3)));
+            m.filter = "Кирилл".into();
+            m.refilter();
+            draw(&ctx, &mut m, chord(Key::Num1));
+            assert_eq!(m.primary, Some(PeerId(4)));
+            assert_eq!(m.composer(PeerId(1)), "Черновик");
+            assert!(m.commands.is_empty());
+            m.filter.clear();
+            m.select_folder(true);
+            draw(&ctx, &mut m, chord(Key::Num1));
+            assert_eq!(m.primary, Some(PeerId(17)));
+            assert!(matches!(
+                m.commands.as_slice(),
+                [Command::History {
+                    peer: PeerId(17),
+                    ..
+                }]
+            ));
+        }
+    }
+
+    #[test]
+    fn pinned_shortcuts_preserve_the_other_pane_and_ignore_text_input() {
+        let ctx = Context::default();
+        let mut m = model();
+        for peer in [PeerId(2), PeerId(3)] {
+            m.ingest(
+                m.scope,
+                oblique_telegram::Event::DialogPinned { peer, pinned: true },
+            );
+        }
+        let chord = |digit| key(digit, CTRL | Modifiers::ALT);
+        draw(&ctx, &mut m, key(Key::F6, CTRL));
+        draw(&ctx, &mut m, chord(Key::Num2));
+        assert_eq!(m.primary, Some(PeerId(1)));
+        draw(&ctx, &mut m, key(Key::Escape, Modifiers::NONE));
+        let mut mixed = chord(Key::Num2);
+        mixed.push(Event::Text("@".into()));
+        draw(&ctx, &mut m, mixed);
+        assert_eq!(m.primary, Some(PeerId(1)));
+        draw(&ctx, &mut m, key(Key::F6, CTRL | Modifiers::SHIFT));
+        assert!(m.split_pick);
+        draw(&ctx, &mut m, chord(Key::Num1));
+        assert!(m.split_pick && m.secondary.is_none() && m.commands.is_empty());
+        draw(&ctx, &mut m, chord(Key::Num2));
+        assert_eq!((m.primary, m.secondary), (Some(PeerId(1)), Some(PeerId(2))));
+        m.commands.clear();
+        draw(&ctx, &mut m, chord(Key::Num1));
+        assert_eq!(m.secondary, Some(PeerId(2)));
+        assert!(m.commands.is_empty());
+        draw(&ctx, &mut m, chord(Key::Num3));
+        assert_eq!((m.primary, m.secondary), (Some(PeerId(1)), Some(PeerId(3))));
+        assert!(matches!(
+            m.commands.as_slice(),
+            [Command::History {
+                peer: PeerId(3),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn folder_shortcuts_preserve_drafts_and_filters_and_ignore_editors() {
+        use egui::os::OperatingSystem::{Mac, Windows};
+        for (os, command, primary) in [
+            (Windows, CTRL, Key::ControlLeft),
+            (Mac, CMD, Key::SuperLeft),
+        ] {
+            let ctx = Context::default();
+            ctx.set_os(os);
+            let mut m = model();
+            m.filter = "Группа".into();
+            m.refilter();
+            m.set_dialog_filter(crate::model::DialogFilter::Unread);
+            let first = PeerId(1);
+            let second = PeerId(2);
+            m.split_pick = true;
+            open_passive(&mut m, second);
+            fixture::populate(&mut m, second, 3);
+            m.commands.clear();
+            m.drafts.insert(first.0, "Первый".into());
+            m.drafts.insert(second.0, "Второй".into());
+            let shift = command | Modifiers::SHIFT;
+            let chord = |k| batch(k, shift, &[primary, Key::ShiftRight]);
+            draw(&ctx, &mut m, key(Key::F6, command));
+            draw(&ctx, &mut m, chord(Key::A));
+            assert_eq!((m.primary, m.secondary), (Some(first), Some(second)));
+            assert!(!m.archived);
+            draw(&ctx, &mut m, key(Key::Escape, Modifiers::NONE));
+            draw(&ctx, &mut m, chord(Key::A));
+            assert!(m.archived && m.primary.is_none() && m.secondary.is_none());
+            assert!(ctx.memory(|mem| mem.has_focus(list_id(m.scope))));
+            assert!(!m.filtered.is_empty());
+            assert!(m.filtered.iter().all(|&i| m.dialogs[i].archived));
+            // Leaving the editor is deliberate even when already in the list.
+            draw(&ctx, &mut m, chord(Key::M));
+            assert!(m.archived);
+            draw(&ctx, &mut m, key(Key::Escape, Modifiers::NONE));
+            draw(&ctx, &mut m, chord(Key::M));
+            assert!(!m.archived && ctx.memory(|mem| mem.has_focus(list_id(m.scope))));
+            assert_eq!(m.filter, "Группа");
+            assert_eq!(m.dialog_filter(), crate::model::DialogFilter::Unread);
+            assert_eq!(m.composer(first), "Первый");
+            assert_eq!(m.composer(second), "Второй");
+            assert!(m.commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn opening_the_archive_requests_only_its_first_page_and_never_retries_a_denial() {
+        use oblique_telegram::{Event as Network, Failure};
+        let ctx = Context::default();
+        let mut m = Model::new(model().scope);
+        m.auth = Auth::Authorized;
+        let shift = CTRL | Modifiers::SHIFT;
+        assert_eq!(binding(Key::A, shift, true), None);
+        assert_eq!(binding(Key::A, CTRL, false), None);
+        assert_eq!(binding(Key::M, shift | Modifiers::ALT, false), None);
+        draw(&ctx, &mut m, key(Key::A, shift));
+        assert!(matches!(
+            m.commands.as_slice(),
+            [Command::Dialogs { archived: true }]
+        ));
+        m.commands.clear();
+        m.ingest(
+            m.scope,
+            Network::DialogsFailed {
+                archived: true,
+                error: Failure::Denied,
+            },
+        );
+        draw(&ctx, &mut m, key(Key::Escape, Modifiers::NONE));
+        draw(&ctx, &mut m, key(Key::A, shift));
+        assert!(m.archived && m.commands.is_empty());
+        assert_eq!(m.page(), crate::model::DialogPage::Retry);
     }
 
     #[test]
@@ -704,6 +1110,75 @@ mod tests {
     }
 
     #[test]
+    fn search_page_shortcuts_use_the_focused_pane_and_only_available_pages() {
+        use oblique_telegram::{Event as Network, MessageId};
+        for command in [CTRL, CMD] {
+            let ctx = Context::default();
+            let mut m = model();
+            let peer = PeerId(2);
+            m.split_pick = true;
+            open_passive(&mut m, peer);
+            fixture::populate(&mut m, peer, 3);
+            m.commands.clear();
+            m.timelines.get_mut(&peer).unwrap().query = "Текст".into();
+            let shift = command | Modifiers::SHIFT;
+            let response = |m: &mut Model, offset, next| {
+                let [
+                    Command::Search {
+                        peer: target,
+                        request,
+                        query,
+                        before,
+                    },
+                ] = m.commands.as_slice()
+                else {
+                    panic!("expected exactly one search request")
+                };
+                assert_eq!((*target, query.as_str(), *before), (peer, "Текст", offset));
+                let request = *request;
+                m.commands.clear();
+                m.ingest(
+                    m.scope,
+                    Network::Search {
+                        peer,
+                        request,
+                        next,
+                        messages: vec![],
+                    },
+                );
+            };
+            show_search(&ctx, m.scope, peer, true);
+            draw(&ctx, &mut m, vec![]);
+            draw(&ctx, &mut m, key(Key::G, command));
+            assert!(m.commands.is_empty());
+            draw(&ctx, &mut m, key(Key::Enter, Modifiers::NONE));
+            response(&mut m, None, Some(MessageId(17)));
+            draw(&ctx, &mut m, key(Key::G, shift));
+            draw(&ctx, &mut m, key(Key::G, command | Modifiers::ALT));
+            let popup = Id::unique("search-shortcut-blocker");
+            egui::Popup::open_id(&ctx, popup);
+            draw(&ctx, &mut m, key(Key::G, command));
+            egui::Popup::close_id(&ctx, popup);
+            assert!(m.commands.is_empty());
+            draw(&ctx, &mut m, key(Key::G, command));
+            draw(&ctx, &mut m, key(Key::G, command));
+            response(&mut m, Some(MessageId(17)), None);
+            draw(&ctx, &mut m, key(Key::G, command));
+            assert!(m.commands.is_empty());
+            m.timelines.get_mut(&peer).unwrap().search.context = Some(MessageId(4));
+            draw(&ctx, &mut m, key(Key::G, shift));
+            assert!(m.commands.is_empty());
+            draw(&ctx, &mut m, key(Key::Escape, Modifiers::NONE));
+            draw(&ctx, &mut m, key(Key::G, shift));
+            response(&mut m, None, Some(MessageId(17)));
+            assert!(m.timelines[&peer].passive);
+            draw(&ctx, &mut m, key(Key::F6, command));
+            draw(&ctx, &mut m, key(Key::G, command));
+            assert!(m.commands.is_empty());
+        }
+    }
+
+    #[test]
     fn filter_focus_with_no_selection_and_disabled_drafts_stay_scoped() {
         let ctx = Context::default();
         let mut m = model();
@@ -751,6 +1226,7 @@ mod tests {
             };
             assert!(!draw_button(Vec::new()));
             assert!(!draw_button(key(Key::Enter, command)));
+            assert!(!draw_button(key(Key::Enter, command | Modifiers::SHIFT)));
             let mut mixed = key(Key::Enter, command);
             mixed.push(Event::Ime(ImeEvent::Commit("あ".into())));
             assert!(!draw_button(mixed));

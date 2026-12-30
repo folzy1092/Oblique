@@ -18,23 +18,69 @@ pub const LABELS: [&str; 9] = [
     "Шестиугольник",
 ];
 
+pub const MAX_CORNERS: u8 = 28;
+
+pub fn default_corners(value: &u8) -> bool {
+    *value == MAX_CORNERS
+}
+
+pub fn label(kind: u8, corners: u8) -> &'static str {
+    if kind == 0 && corners < MAX_CORNERS {
+        "Своя форма"
+    } else {
+        LABELS[usize::from(kind.min(8))]
+    }
+}
+
+pub fn corner_control(ui: &mut Ui, theme: &mut crate::theme::Theme) -> bool {
+    ui.label(label(theme.shape, theme.avatar_corners));
+    if theme.shape != 0 {
+        ui.weak("Чтобы настроить скругление, выберите первую форму.");
+        return false;
+    }
+    ui.add(egui::Slider::new(&mut theme.avatar_corners, 0..=MAX_CORNERS).text("Скругление аватара"))
+        .on_hover_text("От квадрата до круга. Остальные формы сохраняют свои очертания.")
+        .changed()
+}
+
+fn rounded(radius: f32) -> Vec<Vec2> {
+    let d = 1. - radius;
+    let mut points = Vec::with_capacity(36);
+    for (corner, center) in [vec2(d, d), vec2(-d, d), vec2(-d, -d), vec2(d, -d)]
+        .into_iter()
+        .enumerate()
+    {
+        if radius == 0. {
+            points.push(center);
+            continue;
+        }
+        for i in 0..=8 {
+            points
+                .push(center + Vec2::angled((corner as f32 + i as f32 / 8.) * FRAC_PI_2) * radius);
+        }
+    }
+    points
+}
+
+// Keep explicit decorative shapes independent of the plain avatar radius.
+// Cache only requested sizes, shared between list, profile and settings.
+fn outline(kind: u8, corners: u8) -> &'static [Vec2] {
+    static ROUNDED: [OnceLock<Vec<Vec2>>; MAX_CORNERS as usize] =
+        [const { OnceLock::new() }; MAX_CORNERS as usize];
+    if kind == 0 && corners < MAX_CORNERS {
+        ROUNDED[corners as usize]
+            .get_or_init(|| rounded(f32::from(corners) / f32::from(MAX_CORNERS)))
+    } else {
+        shape(kind)
+    }
+}
+
 fn build(kind: usize) -> Vec<Vec2> {
+    if matches!(kind, 1 | 2) {
+        return rounded(if kind == 1 { 0.48 } else { 0.08 });
+    }
     let mut points = Vec::with_capacity(96);
     match kind {
-        1 | 2 => {
-            let radius = if kind == 1 { 0.48 } else { 0.08 };
-            let d = 1. - radius;
-            for (corner, center) in [vec2(d, d), vec2(-d, d), vec2(-d, -d), vec2(d, -d)]
-                .into_iter()
-                .enumerate()
-            {
-                for i in 0..=8 {
-                    points.push(
-                        center + Vec2::angled((corner as f32 + i as f32 / 8.) * FRAC_PI_2) * radius,
-                    );
-                }
-            }
-        }
         3..=6 => {
             let (lobes, base, amp, phase, steps) = match kind {
                 3 => (10., 0.92, 0.08, 0., 80),
@@ -103,13 +149,14 @@ pub fn draw(
     center: Pos2,
     r: f32,
     kind: u8,
+    corners: u8,
     rotation: Option<crate::theme::Cadence>,
     color: Color32,
 ) {
     if !ui.is_rect_visible(egui::Rect::from_center_size(center, Vec2::splat(2. * r))) {
         return;
     }
-    let points = shape(kind);
+    let points = outline(kind, corners);
     if points.is_empty() {
         ui.painter().circle_filled(center, r, color);
         return;
@@ -128,6 +175,72 @@ pub fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_avatar_slider_changes_only_the_radius() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut theme = crate::theme::Theme {
+            shape: 0,
+            ..Default::default()
+        };
+        let mut draw = |events| {
+            let mut changed = false;
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    changed |= corner_control(ui, &mut theme);
+                },
+            );
+            frame.textures_delta.clear();
+            (
+                changed,
+                frame.platform_output.accesskit_update.unwrap().nodes,
+            )
+        };
+        let (changed, nodes) = draw(vec![]);
+        assert!(!changed);
+        let slider = nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Slider)
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        let pos = egui::pos2(
+            ((slider.x0 + slider.x1) * 0.5) as f32,
+            ((slider.y0 + slider.y1) * 0.5) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        let changed = draw(vec![egui::Event::PointerMoved(pos), button(true)]).0;
+        assert!(draw(vec![button(false)]).0 || changed);
+        assert_eq!(theme.shape, 0);
+        assert!((1..MAX_CORNERS).contains(&theme.avatar_corners));
+    }
+
+    #[test]
+    fn plain_avatar_corners_are_bounded_and_do_not_replace_decorative_shapes() {
+        assert!(outline(0, MAX_CORNERS).is_empty());
+        assert_eq!(outline(0, 0).len(), 4);
+        for corners in 0..MAX_CORNERS {
+            for kind in 1..=8 {
+                assert_eq!(outline(kind, corners), shape(kind));
+            }
+            let points = outline(0, corners);
+            assert!(points.iter().all(|p| p.x.abs() <= 1. && p.y.abs() <= 1.));
+            let mesh = fan(points, Pos2::ZERO, 20., PI, 1., Color32::BLUE);
+            assert!(mesh.is_valid());
+        }
+    }
+
     #[test]
     fn all_shapes_are_bounded_simple_fans() {
         for kind in 1..=8 {
@@ -184,6 +297,7 @@ mod rotation_wakeups {
                         c,
                         18.,
                         4,
+                        MAX_CORNERS,
                         Some(crate::theme::Cadence(144)),
                         Color32::BLUE,
                     );

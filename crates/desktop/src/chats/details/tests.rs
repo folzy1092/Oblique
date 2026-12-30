@@ -1,3 +1,5 @@
+mod browsing;
+
 use super::*;
 use crate::{chats, profile::Settings, theme::Mode};
 use egui::{Context, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, Rect, Shape};
@@ -19,6 +21,15 @@ fn forum() -> GroupDetails {
             until_date: 0,
         }),
     }
+}
+
+fn start_search(m: &mut Model) -> u64 {
+    m.timelines.get_mut(&FIRST).unwrap().query = "test".into();
+    m.find(FIRST, crate::model::Find::First);
+    let oblique_telegram::Command::Search { request, .. } = m.commands.pop().unwrap() else {
+        panic!()
+    };
+    request
 }
 
 fn model(split: bool) -> Model {
@@ -74,6 +85,18 @@ fn draw(
     size: Vec2,
     events: Vec<Event>,
 ) -> FullOutput {
+    let output = draw_with_actions(ctx, m, s, size, events);
+    assert!(m.commands.is_empty());
+    output
+}
+
+fn draw_with_actions(
+    ctx: &Context,
+    m: &mut Model,
+    s: &mut Settings,
+    size: Vec2,
+    events: Vec<Event>,
+) -> FullOutput {
     let mut output = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -88,7 +111,6 @@ fn draw(
         },
     );
     output.textures_delta.clear();
-    assert!(m.commands.is_empty());
     output
 }
 
@@ -279,7 +301,7 @@ fn revocation_evicts_only_this_scopes_preview_and_timeline_and_preserves_drafts(
     m.ingest(m.scope, Network::Message(message.clone()));
     m.drafts.insert(FIRST.0, "my draft".into());
     m.replies.insert(FIRST, MessageId(9));
-    m.guard.pending = Some(crate::paste_guard::Prompt::new(&m, FIRST));
+    m.guard.pending = Some(crate::paste_guard::Prompt::new(&m, FIRST, false));
     let revoke = || Network::Groups(vec![(FIRST, GroupInfo::Unavailable.into())]);
     m.ingest(
         Scope {
@@ -293,7 +315,7 @@ fn revocation_evicts_only_this_scopes_preview_and_timeline_and_preserves_drafts(
     m.ingest(m.scope, revoke());
     assert!(m.guard.pending.is_none());
     // Revalidation in the confirmation path also rejects a stale prompt.
-    m.guard.pending = Some(crate::paste_guard::Prompt::new(&m, FIRST));
+    m.guard.pending = Some(crate::paste_guard::Prompt::new(&m, FIRST, false));
     m.confirm_send();
     assert!(m.commands.is_empty());
     assert!(m.filtered.is_empty() && m.dialogs[0].preview.is_empty());
@@ -429,9 +451,12 @@ fn search_selection_can_only_reach_the_clipboards_while_copy_is_allowed() {
             m.scope,
             Network::Groups(vec![(FIRST, GroupInfo::Active(info).into())]),
         );
+        let request = start_search(&mut m);
         m.ingest(
             m.scope,
             Network::Search {
+                request,
+                next: None,
                 peer: FIRST,
                 messages: vec![oblique_telegram::Message {
                     peer: FIRST,
@@ -531,12 +556,16 @@ fn jump_to_search_result_is_passive_scoped_and_keeps_history_contiguous() {
     let ctx = Context::default();
     let mut settings = Settings::default();
     crate::chat_keys::show_search(&ctx, m.scope, FIRST, true);
-    let mut frame =
-        |model: &mut Model, events| draw(&ctx, model, &mut settings, vec2(620., 720.), events);
+    let mut frame = |model: &mut Model, events| {
+        draw_with_actions(&ctx, model, &mut settings, vec2(620., 720.), events)
+    };
     for (row, active) in [(earlier, false), (found, true)] {
+        let request = start_search(&mut m);
         m.ingest(
             m.scope,
             Network::Search {
+                request,
+                next: None,
                 peer: FIRST,
                 messages: vec![row],
             },
@@ -560,6 +589,25 @@ fn jump_to_search_result_is_passive_scoped_and_keeps_history_contiguous() {
         if active {
             assert!(position(&output, "Строка 150").is_some());
             assert_eq!(timeline.anchor.map(|a| a.0), Some(MessageId(150)));
+        } else {
+            let Some(oblique_telegram::Command::SearchContext {
+                request, around, ..
+            }) = m.commands.pop()
+            else {
+                panic!()
+            };
+            assert_eq!(around, MessageId(9999));
+            m.ingest(
+                m.scope,
+                Network::Search {
+                    peer: FIRST,
+                    request,
+                    next: None,
+                    messages: vec![],
+                },
+            );
+            assert!(m.timelines[&FIRST].search.unavailable);
         }
+        assert!(m.commands.is_empty());
     }
 }

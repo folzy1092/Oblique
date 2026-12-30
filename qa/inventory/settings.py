@@ -386,6 +386,7 @@ def policy(key, mapped, visibility):
             "maw_glass_opacity", "maw_opt_static_md3e", "maw_anim_hover", "md3_rounded_selection",
             "maw_studio_bg_style", "maw_studio_bg_fps", "maw_studio_bg_res", "time_with_seconds",
             "chars_counter", "edited_icon", "remove_message_tail",
+            "avatar_corners", "name_accent", "disable_number_rounding",
             "maw_anim_enabled", "maw_anim_intensity",
             "maw_anim_speed", "maw_anim_fps", "maw_glass_border", "maw_glass_unified_bg",
         }:
@@ -393,7 +394,7 @@ def policy(key, mapped, visibility):
         elif key in {"maw_rail_items", "maw_rail_bottom_items", "maw_rail_nav_pos", "maw_rail_show_theme"}:
             reason = "MIG-06 · compatible shortcuts only, core actions remain accessible"
         elif key in {"double_click_incoming", "double_click_outgoing"}:
-            reason = "UI-06 · plain text shortcuts, unsupported reactions and forwarding remain inert"
+            reason = "UI-06 · direct text forwarding requires confirmation, unsupported reactions remain inert"
         elif key == "exd_paste_guard":
             reason = "MIG-06 · imported choice controls local warnings and confirmation"
         if key in ORPHANS or key in REDIRECTS or key in ("wide_posts_group", "maw_live_wallpaper"):

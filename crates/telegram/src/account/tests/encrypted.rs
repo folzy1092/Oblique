@@ -67,7 +67,13 @@ async fn seed(store: &Arc<Store>, slot: u64) -> i64 {
         .unwrap();
     connection
         .outbox
-        .stage(PeerId(6), format!("pending-{slot}"), None, None)
+        .stage(
+            PeerId(6),
+            format!("pending-{slot}"),
+            None,
+            SendOptions::default(),
+            None,
+        )
         .unwrap()
 }
 
@@ -121,7 +127,7 @@ async fn verify(store: &Arc<Store>, pending: &[i64; 7], reject: Option<u64>) {
                 Ok(Event::Auth(Auth::Authorized))
             ));
             assert!(
-                matches!(events.try_recv(), Ok(Event::Pending { request: None, peer: PeerId(6), random_id, text })
+                matches!(events.try_recv(), Ok(Event::Pending { request: None, peer: PeerId(6), random_id, text, .. })
                 if random_id == pending[i] && text == format!("pending-{slot}"))
             );
             resumed += 1;

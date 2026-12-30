@@ -342,7 +342,16 @@ pub(crate) async fn dialogs(
     Ok((result, next))
 }
 
+pub(crate) enum PageRequest {
+    History(Option<MessageId>),
+    Matches {
+        before: Option<MessageId>,
+        query: String,
+    },
+    Around(MessageId),
+}
 pub(crate) struct HistoryPage {
+    pub next: Option<MessageId>,
     pub messages: Vec<Message>,
     pub revoked: Vec<i32>,
     pub chats: Vec<e::Chat>,
@@ -352,13 +361,19 @@ pub(crate) async fn history(
     wire: &Wire,
     targets: &mut Targets,
     peer: PeerId,
-    before: Option<MessageId>,
-    query: Option<String>,
+    page: PageRequest,
 ) -> Result<HistoryPage, Failure> {
     let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
     let input = resolve(wire, peer).await?;
-    let offset_id = before.map_or(0, |id| id.0);
-    let response = if let Some(query) = query {
+    let offset_id = match &page {
+        PageRequest::History(before) | PageRequest::Matches { before, .. } => {
+            before.map_or(0, |id| id.0)
+        }
+        PageRequest::Around(id) => id.0,
+    };
+    let searching = matches!(page, PageRequest::Matches { .. });
+    let window = matches!(page, PageRequest::Around(_));
+    let response = if let PageRequest::Matches { query, .. } = page {
         wire.invoke(&f::messages::Search {
             peer: input.into(),
             q: query,
@@ -382,35 +397,55 @@ pub(crate) async fn history(
             peer: input.into(),
             offset_id,
             offset_date: 0,
-            add_offset: 0,
-            limit: PAGE,
+            add_offset: if window { -11 } else { 0 },
+            limit: if window { 21 } else { PAGE },
             max_id: 0,
             min_id: 0,
             hash: 0,
         })
         .await?
     };
+    let partial = matches!(&response,e::messages::Messages::Slice(m) if m.count>m.messages.len() as i32)
+        || matches!(&response,e::messages::Messages::ChannelMessages(m) if m.count>m.messages.len() as i32);
     let (messages, users, chats) = match response {
         e::messages::Messages::Messages(m) => (m.messages, m.users, m.chats),
         e::messages::Messages::Slice(m) => (m.messages, m.users, m.chats),
         e::messages::Messages::ChannelMessages(m) => (m.messages, m.users, m.chats),
         e::messages::Messages::NotModified(_) => return Err(Failure::Protocol),
     };
-    if messages.len() > 100 {
+    if messages.len()
+        > if window {
+            21
+        } else if searching {
+            PAGE as usize
+        } else {
+            100
+        }
+    {
         return Err(Failure::Protocol);
     }
     cache(wire, &users, &chats).await?;
+    // Advance over a full page even if projection omits every result.
+    let full = searching && (partial || messages.len() >= PAGE as usize);
+    let mut next: Option<MessageId> = None;
     let mut result = Vec::with_capacity(messages.len());
     let mut revoked = Vec::new();
     for raw in messages {
-        if let e::Message::Message(m) = &raw {
-            if peer_id(&m.peer_id)? != peer {
-                return Err(Failure::Protocol);
-            }
-            if restricted(m) && m.id > 0 {
-                revoked.push(m.id);
-                continue;
-            }
+        let (source, id) = row_key(&raw);
+        if let Some(source) = source
+            && peer_id(source)? != peer
+        {
+            return Err(Failure::Protocol);
+        }
+        if full && id > 0 && (offset_id == 0 || id < offset_id) && next.is_none_or(|n| id < n.0) {
+            next = Some(MessageId(id));
+        }
+        if let e::Message::Message(m) = &raw
+            && restricted(m)
+            && m.id > 0
+        {
+            revoked.push(m.id);
+            continue;
         }
         targets.observe(&raw, owner)?;
         let document = targets.documents.get(&raw, wire.session.home_dc_id()?);
@@ -426,7 +461,11 @@ pub(crate) async fn history(
         revoked.dedup();
         result.retain(|m| revoked.binary_search(&m.id.0).is_err());
     }
+    if searching && offset_id != 0 {
+        result.retain(|row| row.id.0 < offset_id);
+    }
     Ok(HistoryPage {
+        next,
         messages: result,
         revoked,
         chats,
@@ -493,10 +532,12 @@ fn reply(id: MessageId) -> e::InputReplyTo {
 
 pub(crate) async fn send(wire: &Wire, item: &Intent) -> Result<MessageId, Failure> {
     let reference = resolve(wire, item.peer).await?;
+    // The intent may have waited for a connection, a UI slot or an explicit retry.
+    item.options.check_schedule()?;
     let response = wire
         .invoke(&f::messages::SendMessage {
-            no_webpage: false,
-            silent: false,
+            no_webpage: item.options.no_webpage,
+            silent: item.options.silent,
             background: false,
             clear_draft: false,
             noforwards: false,
@@ -509,7 +550,7 @@ pub(crate) async fn send(wire: &Wire, item: &Intent) -> Result<MessageId, Failur
             random_id: item.random_id,
             reply_markup: None,
             entities: None,
-            schedule_date: None,
+            schedule_date: item.options.schedule_date,
             schedule_repeat_period: None,
             send_as: None,
             quick_reply_shortcut: None,

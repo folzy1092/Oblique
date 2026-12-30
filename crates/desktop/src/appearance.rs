@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Overlay sparse MawGram presets on the actual active appearance. Keep the
 //! previous native choices with the encrypted preferences, never the export.
+#[cfg(test)]
+mod list;
 mod portable;
 use crate::{profile::Settings, theme::Theme, wizard};
 use oblique_migration::{Preferences, Profile};
@@ -267,6 +269,11 @@ impl Settings {
         if has("maw_avatar_shape") {
             t.shape = next.shape;
         }
+        if has("avatar_corners") {
+            t.avatar_corners = next.avatar_corners;
+        }
+        t.name_accent = flag("name_accent", t.name_accent);
+        t.disable_number_rounding = flag("disable_number_rounding", t.disable_number_rounding);
         t.spin = flag("maw_avatar_rotate", t.spin);
         t.hide_avatars = flag("maw_hide_chatlist_avatars", t.hide_avatars);
         t.seconds = flag("time_with_seconds", t.seconds);

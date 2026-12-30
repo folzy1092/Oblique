@@ -23,6 +23,19 @@ def progress(features, project):
     record("KEY.account1 KEY.account2 KEY.account3 KEY.account4 KEY.account5 KEY.account6",
            "crates/desktop/src/app/account_keys.rs",
            "optional in-window display positions 1 through 9 including the seventh, native input verification open")
+    record("KEY.pinned_chat1 KEY.pinned_chat2 KEY.pinned_chat3 KEY.pinned_chat4 "
+           "KEY.pinned_chat5 KEY.pinned_chat6 KEY.pinned_chat7 KEY.pinned_chat8",
+           "crates/desktop/src/chat_keys.rs",
+           "visible pinned positions in the filtered folder outside editors, native parity pending")
+    record("KEY.message_silently KEY.toggle_webpage_preview",
+           "crates/desktop/src/chat_keys.rs",
+           "focused composer, guarded confirmation and scripted retries, live delivery unverified")
+    record("KEY.show_archive KEY.all_chats KEY.search",
+           "docs/CHAT_KEYS.md",
+           "folder navigation outside editors and focused message search pages, native parity pending")
+    record("KEY.media_play KEY.media_pause KEY.media_stop KEY.media_playpause KEY.media_next KEY.media_previous",
+           "crates/media/src/ui.rs",
+           "full player only, local queue with mock audio, device checks pending")
     record("CFG.maw_avatar_shape CFG.maw_avatar_rotate", "crates/desktop/src/avatar.rs",
            "9 meshes, local rendering tests")
     record("""CFG.maw_glass CFG.maw_glass_radius CFG.maw_glass_bubble_opacity CFG.maw_glass_opacity
@@ -38,14 +51,19 @@ def progress(features, project):
            "composer and edit markers, sparse settings restore, device parity pending")
     record("CFG.remove_message_tail", "crates/desktop/src/chats/bubbles.rs",
            "plain text bubble corners and tails, adjacent direct-chat rows, device parity pending")
+    record("CFG.avatar_corners CFG.name_accent CFG.disable_number_rounding",
+           "crates/desktop/src/appearance/list.rs",
+           "avatar radius, title accent and exact unread count, synthetic frames, restore and undo")
     record("CFG.double_click_incoming CFG.double_click_outgoing", "crates/desktop/src/chats/double_click.rs",
-           "plain text gestures only, reactions and forwarding unavailable")
+           "direct text forwarding requires confirmation, reactions unavailable")
     record("CFG.maw_glass_unified_bg", "crates/desktop/src/chats.rs",
            "mode and unified-background gating of Studio wallpaper, paired GPU measurements pending")
     record("MOD.exd_md3 MOD.maw_glass PAGE.Appearance", "crates/desktop/src/theme.rs",
            "4 modes, synthetic light and dark frames")
     record("UI.split-third UI.split-quick MOD.maw_quick_chats_bar MOD.maw_side_rail",
            "crates/desktop/src/chats.rs", "split and single synthetic conversations")
+    record("MOD.exd_message_shot", "crates/desktop/src/chats/shot.rs",
+           "direct plain text preview and separately rechecked copy, export and native review pending")
     record("MOD.extera_full_player", "crates/media/README.md", "local audio only")
     record("MOD.extera_config MOD.exd_settings_sync", "crates/migration/README.md",
            "typed settings import, no network sync")
@@ -66,10 +84,12 @@ def progress(features, project):
     record("CFG.md3", "crates/desktop/src/wizard.rs", "local style resolution")
     record("CFG.maw_rail_items CFG.maw_rail_bottom_items CFG.maw_rail_nav_pos CFG.maw_rail_show_theme",
            "crates/desktop/src/navigation.rs", "ordered compatible shortcuts, app defaults and native undo")
+    record("RPC.api.messages.forwardMessages", "crates/telegram/src/forward.rs",
+           "one attributed plain text forward after rechecking both direct chats, scripted replies only")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",
-           "bounded explicit UTF-8 document download, no CDN or resume")
+           "explicit UTF-8 saves or PNG and JPEG previews up to 256 KiB, no CDN or resume")
     record("RPC.api.users.getFullUser", "crates/telegram/src/documents.rs",
-           "privacy recheck for text downloads only, synthetic replies")
+           "direct chat protection checks for documents, message snapshots and forwarding, synthetic replies")
     record("RPC.api.updates.getDifference RPC.api.updates.getChannelDifference",
            "crates/telegram/src/account.rs", "gap recovery requests, live synchronization unverified")
     record("RPC.api.auth.logOut", "crates/telegram/src/account.rs", "explicit logout, live verification pending")

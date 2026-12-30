@@ -9,12 +9,14 @@ mod auth;
 mod calls;
 mod chats;
 mod documents;
+mod forward;
 mod groups;
 pub use calls::IncomingCall;
-pub use documents::Document;
+pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 mod outbox;
 mod session;
+mod shot;
 mod vault;
 mod wire;
 
@@ -47,6 +49,47 @@ pub struct PeerId(pub i64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MessageId(pub i32);
+
+/// Per-message delivery choices. An explicit retry uses the original pair.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendOptions {
+    /// Ask Telegram to deliver without notification sound.
+    pub silent: bool,
+    /// Suppress the web page preview while preserving the original text.
+    pub no_webpage: bool,
+    /// Exact Unix second (UTC). None means send immediately.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "scheduled_second"
+    )]
+    pub schedule_date: Option<i32>,
+}
+
+// Only an absent field means immediate. Reject explicit null in the journal.
+fn scheduled_second<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i32>, D::Error> {
+    i32::deserialize(d).map(Some)
+}
+
+impl SendOptions {
+    /// Local safety margin, including retries. Never ask for a near-past
+    /// timestamp that could be interpreted as immediate delivery.
+    pub fn check_schedule(self) -> Result<(), Failure> {
+        let Some(date) = self.schedule_date else {
+            return Ok(());
+        };
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(|_| Failure::Schedule)?
+            .as_secs();
+        let delay = u64::try_from(date).unwrap_or_default().saturating_sub(now);
+        if date == i32::MAX || !(60..=30 * 86_400).contains(&delay) {
+            return Err(Failure::Schedule);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Record {
@@ -159,11 +202,34 @@ pub enum Command {
     },
     Search {
         peer: PeerId,
+        request: u64,
+        before: Option<MessageId>,
         query: String,
+    },
+    /// A bounded, read-only window. Its rows must not advance the history cursor.
+    SearchContext {
+        peer: PeerId,
+        request: u64,
+        around: MessageId,
     },
     /// The native view holds the only strong ticket until cancellation or completion.
     Download {
         document: Document,
+        ticket: std::sync::Weak<()>,
+    },
+    /// One explicitly confirmed forward. Revoking the ticket prevents submission
+    /// while checks run, but cannot retract an RPC already sent to Telegram.
+    Forward {
+        request: u64,
+        source: Message,
+        destination: PeerId,
+        silent: bool,
+        ticket: std::sync::Weak<()>,
+    },
+    /// Validate the complete, explicitly requested plain-text selection.
+    CheckShot {
+        request: u64,
+        rows: Vec<Message>,
         ticket: std::sync::Weak<()>,
     },
     Send {
@@ -171,6 +237,7 @@ pub enum Command {
         peer: PeerId,
         text: String,
         reply_to: Option<MessageId>,
+        options: SendOptions,
         /// Supplied by the native composer only. Never persisted in the journal.
         draft: Option<(oblique_store::DraftMark, oblique_store::PruneDrafts)>,
     },
@@ -254,9 +321,24 @@ pub enum Event {
     },
     Search {
         peer: PeerId,
+        request: u64,
+        next: Option<MessageId>,
         messages: Vec<Message>,
     },
+    SearchFailed {
+        peer: PeerId,
+        request: u64,
+        error: Failure,
+    },
     Message(Message),
+    Forwarded {
+        request: u64,
+        result: Result<(), Failure>,
+    },
+    ShotChecked {
+        request: u64,
+        result: Result<(), Failure>,
+    },
     Downloaded {
         document: Document,
         ticket: std::sync::Weak<()>,
@@ -274,6 +356,7 @@ pub enum Event {
         peer: PeerId,
         random_id: i64,
         text: String,
+        options: SendOptions,
     },
     SendFailed {
         peer: PeerId,
@@ -296,6 +379,12 @@ pub enum Event {
         peer: PeerId,
         through: MessageId,
         unread: u32,
+    },
+    /// Only the request was acknowledged. No ordinary timeline ID is available.
+    ScheduleAccepted {
+        peer: PeerId,
+        random_id: i64,
+        schedule_date: i32,
     },
     Sent {
         peer: PeerId,
@@ -371,6 +460,8 @@ pub struct Message {
 pub enum Failure {
     #[error("A different account or screen is active")]
     Stale,
+    #[error("Scheduled send must be between one minute and 30 days ahead")]
+    Schedule,
     #[error("Request queue full")]
     Busy,
     #[error("Network worker stopped")]
@@ -634,7 +725,10 @@ fn valid_text(text: &str) -> bool {
 #[derive(Clone, Copy)]
 pub enum FailureScope {
     General,
+    Forward(u64),
+    Shot(u64),
     Dialogs(bool),
+    Search(PeerId, u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
 }
@@ -643,6 +737,19 @@ impl FailureScope {
     pub fn failed(self, error: Failure) -> Event {
         match self {
             Self::General => Event::Failed(error),
+            Self::Forward(request) => Event::Forwarded {
+                request,
+                result: Err(error),
+            },
+            Self::Shot(request) => Event::ShotChecked {
+                request,
+                result: Err(error),
+            },
+            Self::Search(peer, request) => Event::SearchFailed {
+                peer,
+                request,
+                error,
+            },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
             Self::Send(peer, request) => Event::SendFailed {
                 peer,
@@ -663,6 +770,11 @@ impl Command {
     pub fn failure_scope(&self) -> FailureScope {
         match *self {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
+            Self::Forward { request, .. } => FailureScope::Forward(request),
+            Self::CheckShot { request, .. } => FailureScope::Shot(request),
+            Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
+                FailureScope::Search(peer, request)
+            }
             Self::Send { peer, request, .. } => FailureScope::Send(peer, request),
             Self::Read {
                 peer,
@@ -681,8 +793,29 @@ impl Command {
             }
             Self::SubmitCode(code) => (1..=128).contains(&code.len()) && !code.trim().is_empty(),
             Self::SubmitPassword(pass) => (1..=1024).contains(&pass.len()),
-            Self::Search { query, .. } => query.len() <= 1024 && !query.trim().is_empty(),
-            Self::Send { text, reply_to, .. } => {
+            Self::Search { query, before, .. } => {
+                before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
+            }
+            Self::SearchContext { around, .. } => around.0 > 0,
+            Self::Forward {
+                request,
+                source,
+                destination,
+                ..
+            } => {
+                *request > 0
+                    && destination.0 > 0
+                    && *destination != source.peer
+                    && shot::valid(std::slice::from_ref(source))
+            }
+            Self::CheckShot { rows, request, .. } => *request > 0 && shot::valid(rows),
+            Self::Send {
+                text,
+                reply_to,
+                options,
+                ..
+            } => {
+                options.check_schedule()?;
                 valid_text(text) && reply_to.is_none_or(|id| id.0 > 0)
             }
             Self::Edit {
@@ -702,6 +835,12 @@ impl Command {
 impl Drop for Command {
     fn drop(&mut self) {
         match self {
+            Self::Forward { source, .. } => source.text.zeroize(),
+            Self::CheckShot { rows, .. } => {
+                for row in rows {
+                    row.text.zeroize();
+                }
+            }
             Self::RequestCode(value)
             | Self::SubmitCode(value)
             | Self::SubmitPassword(value)

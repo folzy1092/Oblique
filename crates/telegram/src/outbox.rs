@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::session::MAX_RECORD;
-use crate::{AccountId, Event, Failure, MessageId, PeerId, Record, Vault, VaultError, valid_text};
+use crate::{
+    AccountId, Event, Failure, MessageId, PeerId, Record, SendOptions, Vault, VaultError,
+    valid_text,
+};
 
 const LIMIT: usize = 128;
 
@@ -21,6 +24,15 @@ pub(crate) struct Intent {
     pub(crate) random_id: i64,
     pub(crate) text: String,
     pub(crate) reply_to: Option<MessageId>,
+    // Original v1 journals have neither flag. Keep their shape for ordinary sends.
+    #[serde(default, skip_serializing_if = "SendOptions::is_default")]
+    pub(crate) options: SendOptions,
+}
+
+impl SendOptions {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Drop for Intent {
@@ -36,6 +48,7 @@ impl Intent {
             peer: self.peer,
             random_id: self.random_id,
             text: self.text.clone(),
+            options: self.options,
         }
     }
 }
@@ -78,6 +91,8 @@ impl Outbox {
                     item.random_id == 0
                         || !ids.insert(item.random_id)
                         || Id::from_bot_api_dialog_id(item.peer.0).is_none()
+                        // Expired dates remain visible for explicit local dismissal.
+                        || item.options.schedule_date.is_some_and(|date| date <= 0 || date == i32::MAX)
                         || !valid_text(&item.text)
                         || item.reply_to.is_some_and(|id| id.0 <= 0)
                 })
@@ -147,18 +162,8 @@ impl Outbox {
         self.data.pending.iter().find(|item| item.random_id == id)
     }
 
-    pub(crate) fn stage(
-        &mut self,
-        peer: PeerId,
-        text: String,
-        reply_to: Option<MessageId>,
-        draft: Option<(u64, (DraftMark, PruneDrafts))>,
-    ) -> Result<i64, Failure> {
-        let mut text = Zeroizing::new(text);
-        let owner = self.data.owner.ok_or(Failure::State)?;
-        if self.data.pending.len() >= LIMIT {
-            return Err(Failure::Busy);
-        }
+    // Forward receipts must never retire a pending text message.
+    pub(crate) fn fresh_id(&self) -> Result<i64, Failure> {
         let id = i64::from_ne_bytes(
             getrandom::u64()
                 .map_err(|_| Failure::Stopped)?
@@ -167,10 +172,29 @@ impl Outbox {
         if id == 0 || self.lookup(id).is_some() {
             return Err(Failure::Stopped);
         }
+        Ok(id)
+    }
+
+    pub(crate) fn stage(
+        &mut self,
+        peer: PeerId,
+        text: String,
+        reply_to: Option<MessageId>,
+        options: SendOptions,
+        draft: Option<(u64, (DraftMark, PruneDrafts))>,
+    ) -> Result<i64, Failure> {
+        let mut text = Zeroizing::new(text);
+        options.check_schedule()?;
+        let owner = self.data.owner.ok_or(Failure::State)?;
+        if self.data.pending.len() >= LIMIT {
+            return Err(Failure::Busy);
+        }
+        let id = self.fresh_id()?;
         self.data.pending.push(Intent {
             peer,
             text: std::mem::take(&mut text),
             reply_to,
+            options,
             random_id: id,
         });
         // Only a fresh composer send has a draft. Never retain its mark or

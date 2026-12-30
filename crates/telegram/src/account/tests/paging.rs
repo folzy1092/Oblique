@@ -224,3 +224,84 @@ async fn ten_thousand_dialogs_advance_one_bounded_request_at_a_time() {
 }
 
 mod groups;
+
+#[tokio::test]
+async fn search_pages_encode_offsets_and_context_without_read_receipts() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let counter = Rc::new(Cell::new(0));
+    let calls = counter.clone();
+    let script = Box::new(move |bytes: Vec<u8>| {
+        let n = calls.get();
+        calls.set(n + 1);
+        let ids = match n {
+            0 | 1 => {
+                let q = f::messages::Search::from_boxed_bytes(&bytes).unwrap();
+                assert_eq!(q.q, "поиск");
+                assert_eq!(q.offset_id, if n == 0 { 0 } else { 51 });
+                assert_eq!(q.limit, 50);
+                if n == 0 { 51..=100 } else { 49..=51 }
+            }
+            2 => {
+                let q = f::messages::GetHistory::from_boxed_bytes(&bytes).unwrap();
+                assert_eq!((q.offset_id, q.add_offset, q.limit), (49, -11, 21));
+                39..=59
+            }
+            _ => panic!("unexpected RPC"),
+        };
+        Ok(e::messages::Messages::Messages(t::messages::Messages {
+            messages: ids
+                .rev()
+                .map(|id| {
+                    let mut msg = text(id);
+                    if id == 51 {
+                        msg.message.clear();
+                    }
+                    msg.into()
+                })
+                .collect(),
+            chats: vec![],
+            topics: vec![],
+            users: vec![],
+        })
+        .to_bytes())
+    });
+    let mut c = authorized_fixture(&a, script).await;
+    let peer = PeerId(6);
+    for (request, before, expected_next, count) in [
+        (1, None, Some(MessageId(51)), 49),
+        (2, Some(MessageId(51)), None, 2),
+    ] {
+        c.command(Command::Search {
+            peer,
+            request,
+            before,
+            query: "поиск".into(),
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(events.try_recv(),Ok(Event::Search{request:r,peer:p,next,messages}) if p==peer && request==r && next==expected_next && messages.len()==count)
+        );
+    }
+    c.command(Command::SearchContext {
+        peer,
+        request: 3,
+        around: MessageId(49),
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(events.try_recv(),Ok(Event::Search{request:3,peer:p,next:None,messages}) if p==peer && messages.len()==20 && messages[10].id==MessageId(49))
+    );
+    assert!(matches!(
+        c.command(Command::SearchContext {
+            peer,
+            request: 4,
+            around: MessageId(0)
+        })
+        .await,
+        Err(Failure::Input)
+    ));
+    assert_eq!(counter.get(), 3);
+    assert!(events.try_recv().is_err());
+}

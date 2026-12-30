@@ -43,7 +43,7 @@ fn rows(row: Option<t::Message>) -> Vec<u8> {
     .to_bytes()
 }
 
-fn full(protected: bool) -> Vec<u8> {
+pub(super) fn full(protected: bool) -> Vec<u8> {
     let mut bare = vec![0; 8];
     bare.extend_from_slice(&6i64.to_le_bytes());
     bare.extend_from_slice(&t::PeerSettings::CONSTRUCTOR_ID.to_le_bytes());
@@ -286,5 +286,149 @@ async fn changed_permissions_bad_lengths_unknown_flags_and_cdn_never_release_byt
             "variant {kind}"
         );
         assert!(events.try_recv().is_err());
+    }
+}
+
+fn image_message(png: bool, size: usize, dims: (i32, i32)) -> t::Message {
+    let mut row = message(dc(), 1);
+    let Some(e::MessageMedia::Document(media)) = &mut row.media else {
+        panic!()
+    };
+    let Some(e::Document::Document(file)) = &mut media.document else {
+        panic!()
+    };
+    file.mime_type = if png { "image/png" } else { "image/jpeg" }.into();
+    file.size = size as i64;
+    file.attributes = vec![
+        t::DocumentAttributeImageSize {
+            w: dims.0,
+            h: dims.1,
+        }
+        .into(),
+        t::DocumentAttributeFilename {
+            file_name: if png { "Фото.png" } else { "Фото.jpg" }.into(),
+        }
+        .into(),
+    ];
+    row
+}
+
+#[tokio::test]
+async fn image_selection_rejects_mismatched_metadata_and_special_media() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    for variant in 0..10 {
+        let mut row = image_message(
+            true,
+            64,
+            match variant {
+                0 => (0, 10),
+                1 => (2049, 10),
+                2 => (2048, 2048),
+                _ => (20, 10),
+            },
+        );
+        let Some(e::MessageMedia::Document(media)) = &mut row.media else {
+            panic!()
+        };
+        let Some(e::Document::Document(file)) = &mut media.document else {
+            panic!()
+        };
+        match variant {
+            3 => file.mime_type = "image/jpeg".into(),
+            4 => file.attributes.push(e::DocumentAttribute::Animated),
+            5 => media.spoiler = true,
+            6 => row.noforwards = true,
+            7 => file.size = 256 * 1024 + 1,
+            8 => file.mime_type = "image/gif".into(),
+            9 => file.attributes.push(file.attributes[0].clone()),
+            _ => (),
+        }
+        let raw = row.into();
+        c.targets.observe(&raw, 5).unwrap();
+        assert!(
+            c.targets.documents.get(&raw, dc()).is_none(),
+            "variant {variant}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn image_download_checks_type_signature_and_permissions_before_release() {
+    use e::storage::FileType;
+    use image::{ExtendedColorType, ImageEncoder};
+    for png in [false, true] {
+        let mut picture = vec![];
+        if png {
+            image::codecs::png::PngEncoder::new(&mut picture)
+                .write_image(&[97; 18], 3, 2, ExtendedColorType::Rgb8)
+                .unwrap();
+        } else {
+            image::codecs::jpeg::JpegEncoder::new(&mut picture)
+                .write_image(&[97; 18], 3, 2, ExtendedColorType::Rgb8)
+                .unwrap();
+        }
+        for variant in 0..6 {
+            let (a, mut events) = account(Arc::new(TestVault::default()));
+            let original = image_message(png, picture.len(), (3, 2));
+            let changed = image_message(png, picture.len(), (2, 3));
+            let mut data = picture.clone();
+            if variant == 2 {
+                data[0] ^= 1;
+            }
+            let storage = if variant == 1 {
+                FileType::FileUnknown
+            } else if png {
+                FileType::FilePng
+            } else {
+                FileType::FileJpeg
+            };
+            let kind = if png {
+                crate::DocumentKind::Png
+            } else {
+                crate::DocumentKind::Jpeg
+            };
+            let file = e::upload::File::File(t::upload::File {
+                r#type: storage,
+                mtime: 123,
+                bytes: data,
+            })
+            .to_bytes();
+            let script = scripted(vec![
+                (USER, Ok(full(false))),
+                (ROW, Ok(rows(Some(original.clone())))),
+                (FILE, Ok(file)),
+                (USER, Ok(full(variant == 3))),
+                (
+                    ROW,
+                    Ok(rows(Some(if variant == 4 {
+                        changed
+                    } else {
+                        original.clone()
+                    }))),
+                ),
+            ]);
+            let consent = Arc::new(());
+            let mut c = authorized_fixture(&a, script).await;
+            let raw = original.into();
+            c.targets.observe(&raw, 5).unwrap();
+            let doc = c.targets.documents.get(&raw, dc()).unwrap();
+            assert_eq!(doc.kind(), kind);
+            assert_eq!(doc.dimensions(), Some((3, 2)));
+            let cmd = request(&doc, &consent);
+            if variant == 5 {
+                drop(consent);
+            }
+            let result = c.command(cmd).await;
+            if variant == 0 {
+                result.unwrap();
+                assert!(
+                    matches!(events.try_recv(),Ok(Event::Downloaded{document,bytes,..}) if document==doc && *bytes==picture)
+                );
+            } else {
+                assert!(result.is_err(), "variant {variant}");
+            }
+            assert!(events.try_recv().is_err());
+        }
     }
 }

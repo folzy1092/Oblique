@@ -173,6 +173,7 @@ fn a_rejection_in_the_other_pane_cannot_make_the_next_message_inherit_a_reply() 
     m.ingest(
         m.scope,
         Event::Pending {
+            options: Default::default(),
             peer: A,
             request: Some(request),
             random_id: 914,
@@ -192,6 +193,66 @@ fn a_rejection_in_the_other_pane_cannot_make_the_next_message_inherit_a_reply() 
             ..
         }]
     ));
+}
+
+#[test]
+fn consumed_receipt_without_pending_clears_only_the_submitted_choices() {
+    use oblique_telegram::{Failure, SendOptions};
+    use std::sync::Arc;
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::lab_dir(&temp).unwrap().join("native");
+    let store = Arc::new(
+        oblique_store::Store::create(&root, b"disposable test material", b"synthetic").unwrap(),
+    );
+    let lease = store.lease(SLOT).unwrap();
+    assert!(lease.publish_session(8004, b"synthetic").unwrap());
+    let mut m = model();
+    let selected = SendOptions {
+        silent: true,
+        no_webpage: true,
+        schedule_date: None,
+    };
+    for peer in [A, B] {
+        m.set_send_options(peer, selected);
+        m.request_send(peer);
+        let Some(Command::Send {
+            request,
+            draft: Some((ref mark, prune)),
+            ..
+        }) = m.commands.pop()
+        else {
+            panic!("missing send")
+        };
+        lease
+            .publish_intent(8004, peer.0, request, b"synthetic intent", mark, prune)
+            .unwrap();
+        if peer == B {
+            m.set_send_options(
+                peer,
+                SendOptions {
+                    silent: false,
+                    ..selected
+                },
+            );
+        }
+        m.ingest(
+            m.scope,
+            Event::SendFailed {
+                peer,
+                request,
+                error: Failure::Stopped,
+            },
+        );
+        assert!(m.composer(peer).is_empty());
+    }
+    assert_eq!(m.send_options(A), SendOptions::default());
+    assert_eq!(
+        m.send_options(B),
+        SendOptions {
+            silent: false,
+            ..selected
+        }
+    );
 }
 
 #[test]
@@ -228,6 +289,7 @@ fn identical_single_edit_gets_an_autosave_even_at_the_same_cursor() {
     m.ingest(
         m.scope,
         Event::Pending {
+            options: Default::default(),
             peer: A,
             request: Some(request),
             random_id: 915,
@@ -279,6 +341,7 @@ fn a_volatile_submission_never_consumes_the_safe_draft_under_it() {
     model.ingest(
         model.scope,
         Event::Pending {
+            options: Default::default(),
             peer: A,
             request: Some(request),
             random_id: 777,

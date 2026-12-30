@@ -17,6 +17,9 @@ fn bound(key: &str) -> bool {
             | "maw_quick_bar_show_names"
             | "maw_hide_chatlist_avatars"
             | "maw_avatar_shape"
+            | "avatar_corners"
+            | "name_accent"
+            | "disable_number_rounding"
             | "maw_avatar_rotate"
             | "maw_glass_radius"
             | "maw_glass_bubble_opacity"
@@ -104,7 +107,7 @@ mod tests {
         assert_eq!(count, Preferences::supported_keys().len());
         assert_eq!(
             Preferences::supported_keys().filter(|k| bound(k)).count(),
-            36
+            39
         );
     }
 }

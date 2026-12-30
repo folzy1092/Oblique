@@ -18,6 +18,7 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 mod account_keys;
+mod login;
 mod network;
 
 #[cfg(feature = "lab")]
@@ -53,6 +54,8 @@ fn clear_undo(response: egui::Response) {
     }
 }
 fn forget_inputs(ctx: &egui::Context) {
+    crate::chats::emoji::forget(ctx);
+    crate::chats::forget_filter(ctx);
     ctx.data_mut(|data| data.remove_by_type::<egui::text_edit::TextEditState>());
     // Labels and context menus have separate viewport state from TextEdit.
     ctx.plugin::<egui::text_selection::LabelSelectionState>()
@@ -102,6 +105,7 @@ pub struct App {
     client: Option<Telegram>,
     player: oblique_media::Player,
     job: Option<Receiver<JobResult>>,
+    login_form: login::Form,
     entry: Zeroizing<String>,
     repeat: Zeroizing<String>,
     proxy: String,
@@ -172,6 +176,7 @@ impl App {
             client: None,
             player: Default::default(),
             job: None,
+            login_form: Default::default(),
             entry: Default::default(),
             repeat: Default::default(),
             proxy: String::new(),
@@ -218,9 +223,12 @@ impl App {
         self.entry.zeroize();
         self.repeat.zeroize();
         if page != Page::Login {
+            self.login_form = Default::default();
             self.model.qr = None;
         }
         if page != Page::Chats {
+            self.model.shot = None;
+            crate::chats::forward::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
         }
@@ -318,6 +326,9 @@ impl App {
             .and_then(|p| p.fixture_view((slot - 1) as u8));
         let peer = tg::PeerId(view.map_or(1, |v| i64::from(v.dialog)));
         crate::model::fixture::load_at(&mut self.model, 10_000, 100_000, peer);
+        if view.is_none() {
+            crate::attachment::fixture::install(&mut self.model, peer);
+        }
         let restored = self.lab_drafts.remove(&slot);
         if let Some(v) = view {
             if let Some(t) = self.model.timelines.get_mut(&peer) {
@@ -354,6 +365,8 @@ impl App {
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
             self.model.save_document = None;
+            self.model.shot = None;
+            crate::chats::forward::cancel(&mut self.model);
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
@@ -532,8 +545,11 @@ impl App {
         self.switch_ticket = None;
         self.entry.zeroize();
         self.repeat.zeroize();
+        self.login_form = Default::default();
         self.model.qr = None;
         self.model.save_document = None;
+        self.model.shot = None;
+        crate::chats::forward::cancel(&mut self.model);
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -659,6 +675,34 @@ impl App {
         if self.startup.lab {
             let scope = self.model.scope;
             match command {
+                Command::Forward {
+                    request,
+                    ref ticket,
+                    ..
+                } if self.model.offline_fixture && ticket.strong_count() > 0 => {
+                    self.model.ingest(
+                        scope,
+                        tg::Event::Forwarded {
+                            request,
+                            result: Ok(()),
+                        },
+                    );
+                }
+                Command::CheckShot { request, .. } if self.model.offline_fixture => {
+                    self.model.ingest(
+                        scope,
+                        tg::Event::ShotChecked {
+                            request,
+                            result: Ok(()),
+                        },
+                    );
+                }
+                Command::Download {
+                    ref document,
+                    ref ticket,
+                } => {
+                    crate::attachment::fixture::deliver(&mut self.model, document, ticket);
+                }
                 Command::History { peer, .. } => {
                     crate::model::fixture::populate(&mut self.model, peer, 35)
                 }
@@ -675,11 +719,23 @@ impl App {
                     },
                 ),
                 Command::Send {
+                    options,
                     peer,
                     request,
                     ref text,
                     ..
                 } => {
+                    if let Err(error) = options.check_schedule() {
+                        self.model.ingest(
+                            scope,
+                            tg::Event::SendFailed {
+                                peer,
+                                request,
+                                error,
+                            },
+                        );
+                        return;
+                    }
                     let id = self.model.timelines[&peer]
                         .rows
                         .back()
@@ -687,20 +743,36 @@ impl App {
                     self.model.ingest(
                         scope,
                         tg::Event::Pending {
+                            options,
                             request: Some(request),
                             peer,
                             random_id: i64::from(id),
                             text: text.clone(),
                         },
                     );
-                    self.model.ingest(
-                        scope,
-                        tg::Event::Sent {
-                            peer,
-                            random_id: i64::from(id),
-                            id: tg::MessageId(id),
-                        },
-                    );
+                    let random_id = i64::from(id);
+                    if let Some(schedule_date) = options.schedule_date {
+                        self.model.ingest(
+                            scope,
+                            tg::Event::ScheduleAccepted {
+                                peer,
+                                random_id,
+                                schedule_date,
+                            },
+                        );
+                        let time = crate::chats::schedule::label(schedule_date);
+                        self.model.notice =
+                            Some(format!("Стенд · выбрано {time}. Доставки не будет."));
+                    } else {
+                        self.model.ingest(
+                            scope,
+                            tg::Event::Sent {
+                                peer,
+                                random_id,
+                                id: tg::MessageId(id),
+                            },
+                        );
+                    }
                 }
                 Command::Edit {
                     peer,
@@ -749,19 +821,17 @@ impl App {
                 Command::PinDialog { peer, pinned } => self
                     .model
                     .ingest(scope, tg::Event::DialogPinned { peer, pinned }),
-                Command::Search { peer, ref query } => {
-                    let query = query.to_lowercase();
-                    let messages = self.model.timelines[&peer]
-                        .rows
-                        .iter()
-                        .rev()
-                        .filter(|m| m.text.to_lowercase().contains(&query))
-                        .take(50)
-                        .cloned()
-                        .collect();
-                    self.model
-                        .ingest(scope, tg::Event::Search { peer, messages });
-                }
+                Command::Search {
+                    peer,
+                    request,
+                    ref query,
+                    before,
+                } => self.model.fixture_find(peer, request, Some(query), before),
+                Command::SearchContext {
+                    peer,
+                    request,
+                    around,
+                } => self.model.fixture_find(peer, request, None, Some(around)),
                 _ => (),
             }
             return;
@@ -782,6 +852,7 @@ impl App {
         // exposing reconnect so cached rows, requests and consent are revoked.
         self.client = None;
         self.player = Default::default();
+        self.login_form = Default::default();
         self.entry.zeroize();
         forget_inputs(ctx);
         self.model
@@ -903,6 +974,7 @@ impl App {
                     }
                 };
                 self.diagnostics.received(event_number == 63);
+                self.login_form.observe(&event);
                 if let tg::Event::Auth(auth) = &event {
                     // An auth event can change the local record and redirect
                     // directly, without going through go().
@@ -1158,7 +1230,8 @@ impl App {
         }
         ui.collapsing("Аватары", |ui| {
             ui.horizontal_wrapped(|ui| {
-                for (kind, name) in crate::avatar::LABELS.into_iter().enumerate() {
+                for kind in 0..crate::avatar::LABELS.len() {
+                    let name = crate::avatar::label(kind as u8, self.settings.theme.avatar_corners);
                     let (rect, response) =
                         ui.allocate_exact_size(Vec2::splat(39.), egui::Sense::click());
                     let selected = kind == usize::from(self.settings.theme.shape);
@@ -1167,6 +1240,7 @@ impl App {
                         rect.center(),
                         15.,
                         kind as u8,
+                        self.settings.theme.avatar_corners,
                         p.rotation.filter(|_| selected),
                         if selected { p.primary } else { p.muted },
                     );
@@ -1178,7 +1252,7 @@ impl App {
                     }
                 }
             });
-            ui.label(crate::avatar::LABELS[usize::from(self.settings.theme.shape.min(8))]);
+            dirty |= crate::avatar::corner_control(ui, &mut self.settings.theme);
             dirty |= ui
                 .checkbox(&mut self.settings.theme.spin, "Вращать форму аватара")
                 .changed();
@@ -1208,6 +1282,7 @@ impl App {
             dirty |= self.settings.theme.double_click_controls(ui);
         });
         ui.collapsing("Панели и анимация", |ui| {
+            dirty |= self.settings.theme.list_controls(ui);
             dirty |= ui
                 .checkbox(
                     &mut self.settings.theme.hide_avatars,
@@ -1297,8 +1372,8 @@ impl App {
         }
     }
     fn login(&mut self, ui: &mut Ui, p: Palette) {
-        ui.heading(format!("Место №{}", self.settings.active));
         if matches!(self.model.auth, Auth::Offline | Auth::RestoreRejected) {
+            ui.heading(format!("Место №{}", self.settings.active));
             if self.local.is_some() && self.wizard.mismatch(&self.settings) {
                 ui.colored_label(p.danger, "Перенос не согласован с профилем. До подключения проверьте настройки и предупреждения перед отправкой.");
                 if self.client.is_none() && p.action(ui, "Проверить перенос", false).clicked()
@@ -1382,69 +1457,21 @@ impl App {
             }
             return;
         }
-        if self.model.auth == Auth::Qr {
-            if let Some(qr) = self.model.qr.as_ref().filter(|q| !q.expired()) {
-                let side = qr.size();
-                let square = (ui.available_width().min(270.) / (side + 8) as f32).floor();
-                let (rect, _) = ui.allocate_exact_size(
-                    Vec2::splat(square * (side + 8) as f32),
-                    egui::Sense::hover(),
-                );
-                ui.painter().rect_filled(rect, 0, Color32::WHITE);
-                for y in 0..side {
-                    for x in 0..side {
-                        if qr.dark(x, y) {
-                            ui.painter().rect_filled(
-                                egui::Rect::from_min_size(
-                                    rect.min + vec2((x + 4) as f32, (y + 4) as f32) * square,
-                                    Vec2::splat(square),
-                                ),
-                                0,
-                                Color32::BLACK,
-                            );
-                        }
-                    }
-                }
-                ui.label("Откройте «Устройства» на телефоне и подтвердите подключение Oblique.");
-            } else {
-                self.model.qr = None;
-                if p.action(ui, "Получить новый QR-код", true).clicked() {
-                    self.submit(Command::LoginQr);
-                }
+        if let Some(command) = self
+            .login_form
+            .show(ui, p, &mut self.model, &mut self.entry)
+        {
+            let result = self
+                .client
+                .as_ref()
+                .filter(|_| !self.startup.lab)
+                .ok_or(tg::Failure::Offline)
+                .and_then(|client| client.submit(self.model.scope, command));
+            if let Err(error) = result {
+                self.login_form = Default::default();
+                self.model
+                    .ingest(self.model.scope, tg::Event::Failed(error));
             }
-        } else {
-            let (hint, button) = match self.model.auth {
-                Auth::Code => ("Код Telegram", "Подтвердить код"),
-                Auth::Password => ("Облачный пароль Telegram", "Войти"),
-                _ => ("Телефон с кодом страны", "Получить код"),
-            };
-            clear_undo(
-                ui.add_sized(
-                    [ui.available_width(), 38.],
-                    TextEdit::singleline(&mut *self.entry)
-                        .password(self.model.auth != Auth::Login)
-                        .hint_text(hint)
-                        .char_limit(1024)
-                        .id_salt(("login", self.model.scope.generation, hint)),
-                ),
-            );
-            if p.action(ui, button, true).clicked() {
-                let v = std::mem::take(&mut *self.entry);
-                self.submit(match self.model.auth {
-                    Auth::Code => Command::SubmitCode(v),
-                    Auth::Password => Command::SubmitPassword(v),
-                    _ => Command::RequestCode(v),
-                });
-            }
-            if self.model.auth == Auth::Login && p.action(ui, "Войти по QR-коду", false).clicked()
-            {
-                self.submit(Command::LoginQr);
-            }
-        }
-        if p.action(ui, "Отмена", false).clicked() {
-            self.model.qr = None;
-            self.entry.zeroize();
-            self.submit(Command::CancelLogin);
         }
     }
     fn unlock(&mut self, ui: &mut Ui, p: Palette) {
@@ -2008,6 +2035,7 @@ mod tests {
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
 
     mod account_keys;
+    mod login;
     mod migration_layout;
     mod network;
 
@@ -3355,6 +3383,45 @@ mod tests {
     }
 
     #[test]
+    fn lab_schedule_keeps_history_and_preview_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&tmp).unwrap().join("schedule"), false);
+        let peer = tg::PeerId(1);
+        let m = &mut lab.app.model;
+        crate::model::fixture::load(m, 2, 5);
+        let preview = m.dialog(peer).unwrap().preview.clone();
+        let rows = m.timelines[&peer].rows.len();
+        m.drafts.insert(1, "lab".into());
+        let mut options = tg::SendOptions {
+            silent: true,
+            no_webpage: true,
+            schedule_date: Some(1),
+        };
+        m.set_send_options(peer, options);
+        m.request_send(peer);
+        assert!(m.commands.is_empty() && m.error && m.send_requested.is_empty());
+        assert_eq!(m.composer(peer), "lab");
+        let date = i32::try_from(jiff::Timestamp::now().as_second() + 600).unwrap();
+        options.schedule_date = Some(date);
+        m.set_send_options(peer, options);
+        m.request_send(peer);
+        let cmd = m.commands.pop().unwrap();
+        lab.app.submit(cmd);
+        let m = &lab.app.model;
+        assert!(m.pending.is_empty() && m.send_requested.is_empty());
+        assert!(m.composer(peer).is_empty() && !m.error);
+        assert_eq!(m.send_options(peer), tg::SendOptions::default());
+        assert_eq!(m.timelines[&peer].rows.len(), rows);
+        assert_eq!(m.dialog(peer).unwrap().preview, preview);
+        assert!(
+            m.notice
+                .as_ref()
+                .unwrap()
+                .contains(&crate::chats::schedule::label(date))
+        );
+    }
+
+    #[test]
     fn lost_worker_drops_authorized_state_without_replaying_commands() {
         let tmp = tempfile::tempdir().unwrap();
         let mut lab = Lab::new(crate::lab_dir(&tmp).unwrap().join("worker"), false);
@@ -3379,6 +3446,17 @@ mod tests {
             m.commands.as_slice(),
             [Command::Dialogs { archived: false }]
         ));
+    }
+
+    #[test]
+    fn lock_revokes_shot_before_profile_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("lab"), false);
+        crate::model::fixture::load(&mut lab.app.model, 3, 10);
+        crate::chats::shot::begin(&mut lab.app.model, tg::PeerId(1), tg::MessageId(6), true);
+        assert!(lab.app.model.shot.is_some());
+        lab.app.lock(&lab.ctx);
+        assert!(lab.app.model.shot.is_none());
     }
 
     #[test]
@@ -3635,6 +3713,7 @@ mod tests {
         m.ingest(
             m.scope,
             tg::Event::Pending {
+                options: Default::default(),
                 request: Some(request),
                 peer,
                 random_id: 123,
@@ -3911,6 +3990,7 @@ mod tests {
         lab.app.model.ingest(
             scope,
             tg::Event::Pending {
+                options: Default::default(),
                 request: Some(request),
                 peer,
                 random_id: 123,
