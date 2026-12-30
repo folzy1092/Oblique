@@ -106,6 +106,7 @@ struct Page {
     hits: Vec<MessageId>,
     done: bool,
     bounds: (Option<MessageId>, Option<MessageId>),
+    revision: u64,
 }
 
 impl Page {
@@ -120,6 +121,7 @@ impl Page {
             hits: Vec::with_capacity(PAGE + 1),
             done: false,
             bounds: Self::bounds(t),
+            revision: t.shared_revision,
         }
     }
 
@@ -132,6 +134,7 @@ impl Page {
         self.hits.clear();
         self.done = false;
         self.bounds = Self::bounds(t);
+        self.revision = t.shared_revision;
     }
 
     fn filter(&mut self, ui: &mut Ui, p: Palette, t: &Timeline) {
@@ -169,7 +172,10 @@ impl Page {
 
     fn scan(&mut self, t: &Timeline, peer: PeerId, query: &str) {
         let bounds = Self::bounds(t);
-        if self.bounds.0 != bounds.0
+        // An edit can turn a previously skipped row into a match without
+        // moving either end. Keep the current filter and page boundary.
+        if self.revision != t.shared_revision
+            || self.bounds.0 != bounds.0
             || (self.previous.is_empty() && self.bounds.1 != bounds.1)
             || self.hits.iter().any(|&id| {
                 lookup(t, id)
@@ -381,6 +387,47 @@ mod tests {
             "nohttps://example.invalid",
         ] {
             assert_eq!(host(text, ""), None);
+        }
+    }
+
+    #[test]
+    fn edits_restart_a_sparse_filtered_scan_in_bounded_slices_only_once() {
+        let peer = PeerId(17);
+        let mut t = Timeline::default();
+        let count = (ROW_BUDGET * 2 + 7) as i32;
+        let row = |id, text: &str| Message {
+            peer,
+            id: MessageId(id),
+            text: text.into(),
+            text_kind: TextKind::Other,
+            outgoing: false,
+            date: 1,
+            edited: false,
+            document: None,
+        };
+        t.page(peer, (1..=count).map(|id| row(id, "text")).collect());
+        let mut page = Page::new(Id::unique("filtered"), Kind::Link, &t);
+        page.previous.push(MessageId(count));
+        page.reset(&t);
+        for _ in 0..3 {
+            page.scan(&t, peer, "match");
+        }
+        assert!(page.done && page.hits.is_empty());
+        t.upsert(row(count, "https://match.invalid/newer-page"));
+        t.upsert(row(6, "https://other.invalid"));
+        t.upsert(row(4, "https://match.invalid"));
+        for step in 1..=2 {
+            page.scan(&t, peer, "match");
+            assert!(!page.done && page.hits.is_empty());
+            assert_eq!(
+                page.before,
+                Some(MessageId(count - step * ROW_BUDGET as i32))
+            );
+        }
+        for _ in 0..3 {
+            page.scan(&t, peer, "match");
+            assert!(page.done);
+            assert_eq!(page.hits, [MessageId(4)]);
         }
     }
 

@@ -81,6 +81,8 @@ pub struct Timeline {
     pub before: Option<MessageId>,
     // Sum of retained String capacities, maintained at the row mutation sites.
     text_bytes: usize,
+    // The shared history index tracks changes at the ends separately.
+    pub(crate) shared_revision: u64,
     pub heights: crate::heights::Heights,
     pub anchor: Option<(MessageId, f32)>,
     pub at_bottom: bool,
@@ -186,6 +188,7 @@ impl Timeline {
             self.rows.push_back(m);
             return;
         }
+        self.shared_revision = self.shared_revision.wrapping_add(1);
         match self.rows.binary_search_by_key(&m.id.0, |row| row.id.0) {
             Ok(index) => {
                 self.text_bytes -= self.rows[index].text.capacity();

@@ -18,6 +18,7 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 mod account_keys;
+mod login;
 mod network;
 
 #[cfg(feature = "lab")]
@@ -104,6 +105,7 @@ pub struct App {
     client: Option<Telegram>,
     player: oblique_media::Player,
     job: Option<Receiver<JobResult>>,
+    login_form: login::Form,
     entry: Zeroizing<String>,
     repeat: Zeroizing<String>,
     proxy: String,
@@ -174,6 +176,7 @@ impl App {
             client: None,
             player: Default::default(),
             job: None,
+            login_form: Default::default(),
             entry: Default::default(),
             repeat: Default::default(),
             proxy: String::new(),
@@ -220,6 +223,7 @@ impl App {
         self.entry.zeroize();
         self.repeat.zeroize();
         if page != Page::Login {
+            self.login_form = Default::default();
             self.model.qr = None;
         }
         if page != Page::Chats {
@@ -541,6 +545,7 @@ impl App {
         self.switch_ticket = None;
         self.entry.zeroize();
         self.repeat.zeroize();
+        self.login_form = Default::default();
         self.model.qr = None;
         self.model.save_document = None;
         self.model.shot = None;
@@ -847,6 +852,7 @@ impl App {
         // exposing reconnect so cached rows, requests and consent are revoked.
         self.client = None;
         self.player = Default::default();
+        self.login_form = Default::default();
         self.entry.zeroize();
         forget_inputs(ctx);
         self.model
@@ -968,6 +974,7 @@ impl App {
                     }
                 };
                 self.diagnostics.received(event_number == 63);
+                self.login_form.observe(&event);
                 if let tg::Event::Auth(auth) = &event {
                     // An auth event can change the local record and redirect
                     // directly, without going through go().
@@ -1365,8 +1372,8 @@ impl App {
         }
     }
     fn login(&mut self, ui: &mut Ui, p: Palette) {
-        ui.heading(format!("Место №{}", self.settings.active));
         if matches!(self.model.auth, Auth::Offline | Auth::RestoreRejected) {
+            ui.heading(format!("Место №{}", self.settings.active));
             if self.local.is_some() && self.wizard.mismatch(&self.settings) {
                 ui.colored_label(p.danger, "Перенос не согласован с профилем. До подключения проверьте настройки и предупреждения перед отправкой.");
                 if self.client.is_none() && p.action(ui, "Проверить перенос", false).clicked()
@@ -1450,69 +1457,21 @@ impl App {
             }
             return;
         }
-        if self.model.auth == Auth::Qr {
-            if let Some(qr) = self.model.qr.as_ref().filter(|q| !q.expired()) {
-                let side = qr.size();
-                let square = (ui.available_width().min(270.) / (side + 8) as f32).floor();
-                let (rect, _) = ui.allocate_exact_size(
-                    Vec2::splat(square * (side + 8) as f32),
-                    egui::Sense::hover(),
-                );
-                ui.painter().rect_filled(rect, 0, Color32::WHITE);
-                for y in 0..side {
-                    for x in 0..side {
-                        if qr.dark(x, y) {
-                            ui.painter().rect_filled(
-                                egui::Rect::from_min_size(
-                                    rect.min + vec2((x + 4) as f32, (y + 4) as f32) * square,
-                                    Vec2::splat(square),
-                                ),
-                                0,
-                                Color32::BLACK,
-                            );
-                        }
-                    }
-                }
-                ui.label("Откройте «Устройства» на телефоне и подтвердите подключение Oblique.");
-            } else {
-                self.model.qr = None;
-                if p.action(ui, "Получить новый QR-код", true).clicked() {
-                    self.submit(Command::LoginQr);
-                }
+        if let Some(command) = self
+            .login_form
+            .show(ui, p, &mut self.model, &mut self.entry)
+        {
+            let result = self
+                .client
+                .as_ref()
+                .filter(|_| !self.startup.lab)
+                .ok_or(tg::Failure::Offline)
+                .and_then(|client| client.submit(self.model.scope, command));
+            if let Err(error) = result {
+                self.login_form = Default::default();
+                self.model
+                    .ingest(self.model.scope, tg::Event::Failed(error));
             }
-        } else {
-            let (hint, button) = match self.model.auth {
-                Auth::Code => ("Код Telegram", "Подтвердить код"),
-                Auth::Password => ("Облачный пароль Telegram", "Войти"),
-                _ => ("Телефон с кодом страны", "Получить код"),
-            };
-            clear_undo(
-                ui.add_sized(
-                    [ui.available_width(), 38.],
-                    TextEdit::singleline(&mut *self.entry)
-                        .password(self.model.auth != Auth::Login)
-                        .hint_text(hint)
-                        .char_limit(1024)
-                        .id_salt(("login", self.model.scope.generation, hint)),
-                ),
-            );
-            if p.action(ui, button, true).clicked() {
-                let v = std::mem::take(&mut *self.entry);
-                self.submit(match self.model.auth {
-                    Auth::Code => Command::SubmitCode(v),
-                    Auth::Password => Command::SubmitPassword(v),
-                    _ => Command::RequestCode(v),
-                });
-            }
-            if self.model.auth == Auth::Login && p.action(ui, "Войти по QR-коду", false).clicked()
-            {
-                self.submit(Command::LoginQr);
-            }
-        }
-        if p.action(ui, "Отмена", false).clicked() {
-            self.model.qr = None;
-            self.entry.zeroize();
-            self.submit(Command::CancelLogin);
         }
     }
     fn unlock(&mut self, ui: &mut Ui, p: Palette) {
@@ -2076,6 +2035,7 @@ mod tests {
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
 
     mod account_keys;
+    mod login;
     mod migration_layout;
     mod network;
 

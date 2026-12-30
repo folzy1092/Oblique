@@ -110,7 +110,7 @@ fn shared_links_follow_edits_deletes_restrictions_and_scope_changes() {
     m.ingest(m.scope, Network::Message(edit));
     assert!(!visible(&draw(&ctx, &mut m, &mut s, size, vec![])));
     m.ingest(m.scope, Network::Message(row(FIRST, 9)));
-    assert!(visible(&click(&ctx, &mut m, &mut s, size, "Обновить")));
+    assert!(visible(&draw(&ctx, &mut m, &mut s, size, vec![])));
     m.ingest(
         m.scope,
         Network::Deleted {
@@ -120,7 +120,7 @@ fn shared_links_follow_edits_deletes_restrictions_and_scope_changes() {
     );
     assert!(!visible(&draw(&ctx, &mut m, &mut s, size, vec![])));
     m.ingest(m.scope, Network::Message(row(FIRST, 9)));
-    assert!(visible(&click(&ctx, &mut m, &mut s, size, "Обновить")));
+    assert!(visible(&draw(&ctx, &mut m, &mut s, size, vec![])));
     m.scope.generation += 1;
     assert!(!visible(&draw(&ctx, &mut m, &mut s, size, vec![])));
     assert!(visible(&click(&ctx, &mut m, &mut s, size, "Ссылки")));
@@ -130,6 +130,29 @@ fn shared_links_follow_edits_deletes_restrictions_and_scope_changes() {
     );
     let out = draw(&ctx, &mut m, &mut s, size, vec![]);
     assert!(!visible(&out) && position(&out, "Ссылки").is_none());
+}
+
+#[test]
+fn shared_links_pick_up_a_new_domain_in_an_old_non_matching_row() {
+    let ctx = Context::default();
+    let mut m = model(false);
+    let mut s = Settings::default();
+    let size = vec2(1440., 960.);
+    history(&mut m, FIRST);
+    let out = click(&ctx, &mut m, &mut s, size, "Ссылки");
+    assert!(position(&out, "example.invalid").is_some());
+    assert!(position(&out, "new.invalid").is_none());
+    let mut edit = row(FIRST, 23);
+    edit.edited = true;
+    edit.text = "См. https://new.invalid/path?q=1".into();
+    m.ingest(m.scope, Network::Message(edit));
+    let out = draw(&ctx, &mut m, &mut s, size, vec![]);
+    let old = position(&out, "example.invalid").unwrap();
+    let new = position(&out, "new.invalid").unwrap();
+    assert!(new.y < old.y);
+    click(&ctx, &mut m, &mut s, size, "new.invalid");
+    assert_eq!(m.timelines[&FIRST].anchor.map(|a| a.0), Some(MessageId(23)));
+    assert!(m.timelines[&FIRST].passive);
 }
 
 #[test]
