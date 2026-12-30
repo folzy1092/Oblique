@@ -88,6 +88,35 @@ fn directory(root: &Path, create: bool) -> Result<Dir, Error> {
     checked_directory(root, create).map_err(|_| Error::Unavailable)
 }
 
+#[cfg(unix)]
+fn private_permissions(meta: &cap_std::fs::Metadata) -> bool {
+    use cap_std::fs::MetadataExt;
+    meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o077 == 0
+}
+
+// Permissions can change after traversal. Recheck the held directory, never
+// reopen it by path. This cannot make a subsequent Unix rename/unlink atomic
+// with the check against a hostile process running under the same UID.
+fn revalidate_directory(dir: &Dir) -> std::io::Result<()> {
+    let meta = dir.dir_metadata()?;
+    if !meta.is_dir() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(unix)]
+    if !private_permissions(&meta) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        oblique_windows_shell::require_private(dir)?;
+    }
+    Ok(())
+}
+
 /// Synthetic capture preflight. Expose a fixed stage and optional OS code
 /// only, never the input path, a formatted I/O error, or a descriptor.
 #[cfg(feature = "lab")]
@@ -181,9 +210,8 @@ fn checked_directory(root: &Path, create: bool) -> Result<Dir, (&'static str, Op
     }
     #[cfg(unix)]
     {
-        use cap_std::fs::MetadataExt;
         let meta = dir.dir_metadata().map_err(failed("inspect directory"))?;
-        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        if !private_permissions(&meta) {
             return Err(("owner or mode", None));
         }
     }
@@ -256,6 +284,8 @@ impl Store {
                 Self::initialize(&dir, file, passphrase, true, initial)
             });
         }
+        // Cleanup is optional, but the directory must still be private.
+        revalidate_directory(&dir).map_err(|_| Error::Unavailable)?;
         let file = dir
             .open_with(PROFILE_NAME, &staging::options(false, false))
             .map_err(|_| Error::Unavailable)?;

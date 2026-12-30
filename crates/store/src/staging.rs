@@ -2,7 +2,10 @@
 //! Interrupted profile creation. The marker is published and locked before
 //! redb writes anything. Older new-*.part files have no provenance and are
 //! never candidates. There is no directory scan or path read from disk.
-use super::{Dir, Error, FollowSymlinks, OpenOptions, OpenOptionsFollowExt, PROFILE_NAME, random};
+use super::{
+    Dir, Error, FollowSymlinks, OpenOptions, OpenOptionsFollowExt, PROFILE_NAME, random,
+    revalidate_directory,
+};
 use cap_std::fs::{File, OpenOptionsExt};
 use std::io::{self, Read, Write};
 
@@ -35,11 +38,7 @@ pub(super) fn options(create: bool, stage: bool) -> OpenOptions {
 #[cfg(unix)]
 fn identity(meta: &cap_std::fs::Metadata) -> io::Result<[u8; 32]> {
     use cap_std::fs::MetadataExt;
-    if !meta.is_file()
-        || meta.nlink() != 1
-        || meta.uid() != rustix::process::geteuid().as_raw()
-        || meta.mode() & 0o077 != 0
-        || meta.ino() == 0
+    if !meta.is_file() || meta.nlink() != 1 || !super::private_permissions(meta) || meta.ino() == 0
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -70,7 +69,9 @@ impl Part {
     }
 
     fn open(dir: &Dir, name: &str, create: bool) -> io::Result<Self> {
-        if !create {
+        if create {
+            revalidate_directory(dir)?;
+        } else {
             let meta = dir.symlink_metadata(name)?;
             if !meta.is_file() || meta.is_symlink() {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -112,26 +113,27 @@ impl Part {
     }
 
     fn discard(self, dir: &Dir, name: &str) -> io::Result<()> {
+        #[cfg(unix)]
+        self.check(dir, name)?;
+        revalidate_directory(dir)?;
         #[cfg(windows)]
         {
-            let _ = (dir, name);
+            let _ = name;
             oblique_windows_shell::discard_private_stage(self.file, self.id)
         }
         #[cfg(unix)]
-        {
-            self.check(dir, name)?;
-            dir.remove_file(name)
-        }
+        dir.remove_file(name)
     }
 
     fn publish(&self, dir: &Dir, name: &str, target: &str) -> io::Result<()> {
-        #[cfg(windows)]
-        {
-            let _ = (dir, name);
-            oblique_windows_shell::publish_stage(&self.file, target.as_ref())
-        }
         #[cfg(unix)]
         self.check(dir, name)?;
+        revalidate_directory(dir)?;
+        #[cfg(windows)]
+        {
+            let _ = name;
+            oblique_windows_shell::publish_stage(&self.file, target.as_ref())
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             rustix::fs::renameat_with(dir, name, dir, target, rustix::fs::RenameFlags::NOREPLACE)
@@ -140,6 +142,7 @@ impl Part {
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             dir.hard_link(name, dir, target)?;
+            revalidate_directory(dir)?;
             dir.remove_file(name)
         }
     }
@@ -222,6 +225,7 @@ pub(super) fn recover(dir: &Dir) {
 }
 
 fn recover_locked(dir: &Dir) -> io::Result<()> {
+    revalidate_directory(dir)?;
     let mut marker = Part::open(dir, MARKER, false)?;
     marker.file.try_lock().map_err(io::Error::from)?;
     let mut bytes = [0; 96];

@@ -93,6 +93,69 @@ fn private_stage_and_marker_keep_their_ids_across_write_and_reopen() {
     assert!(ids == (stage.id, marker.id));
 }
 
+#[test]
+fn held_directory_must_still_be_private_before_publication_discard_and_recovery() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = fixture();
+    let root = tmp.path().join("new");
+    let (stage, marker) = pending(&root);
+    let name = stage_name(TOKEN);
+    let unrelated = root.join("unknown.part");
+    fs::write(&unrelated, b"untouched").unwrap();
+    let trusted = directory(&root, false).unwrap();
+    let marker_bytes = [MAGIC, &TOKEN, &marker.id[..], &stage.id[..]].concat();
+
+    #[cfg(unix)]
+    let original = fs::metadata(&root).unwrap().permissions();
+    // Keep owner write and search access: only the privacy check should
+    // prevent publishing or deleting files through the already-open handle.
+    #[cfg(unix)]
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o750)).unwrap();
+    #[cfg(unix)]
+    let dir = &trusted;
+    #[cfg(windows)]
+    let dir = &{
+        use std::os::windows::fs::OpenOptionsExt;
+        // Read attributes without READ_CONTROL. The DACL cannot be verified
+        // through this handle. No changes to the test directory's ACL.
+        let file = fs::OpenOptions::new()
+            .access_mode(0x80) // FILE_READ_ATTRIBUTES
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(&root)
+            .unwrap();
+        let handle = Dir::from_std_file(file);
+        assert!(handle.dir_metadata().unwrap().is_dir());
+        assert!(oblique_windows_shell::require_private(&handle).is_err());
+        handle
+    };
+    let denied = |result: io::Result<()>| {
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    };
+    denied(stage.publish(dir, &name, PROFILE_NAME));
+    denied(stage.discard(dir, &name));
+    denied(marker.discard(dir, MARKER));
+    denied(recover_locked(dir));
+    recover(dir);
+    assert_eq!(
+        create::<()>(dir, |_| panic!("insecure directory accepted")),
+        Err(Error::Unavailable)
+    );
+    assert!(!root.join(PROFILE_NAME).exists());
+    assert_eq!(fs::read(root.join(&name)).unwrap(), DATA);
+    assert_eq!(fs::read(root.join(MARKER)).unwrap(), marker_bytes);
+    assert_eq!(fs::read(&unrelated).unwrap(), b"untouched");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+
+    #[cfg(unix)]
+    fs::set_permissions(&root, original).unwrap();
+    recover_locked(&trusted).unwrap();
+    assert!(!root.join(&name).exists() && !root.join(MARKER).exists());
+    assert_eq!(fs::read(&unrelated).unwrap(), b"untouched");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn shared_whole_file_lock_also_prevents_stage_cleanup() {
