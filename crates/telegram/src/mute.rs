@@ -171,6 +171,17 @@ impl Loaded {
         }
     }
 
+    // The server accepted this account's own change. A delayed packet from
+    // before it can only make the value doubtful, as after a page.
+    pub(crate) fn confirm(&mut self, peer: PeerId, mute: DialogMute, stamp: Stamp) {
+        if let Some(current) = self.rows.get_mut(&peer)
+            && !current.unavailable
+        {
+            current.mute = mute;
+            current.stamp.advance(stamp);
+        }
+    }
+
     // Loss of access also clears the desktop badge. Keep both sides in
     // sync so a later identical setting can be delivered after rejoining.
     pub(crate) fn groups(&mut self, event: &Event, stamp: Stamp) {

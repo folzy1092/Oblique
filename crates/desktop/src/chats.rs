@@ -12,6 +12,7 @@ pub(crate) mod forward;
 mod inactive;
 pub(crate) mod indicators;
 mod markers;
+mod mute_menu;
 mod pending;
 pub(crate) mod poll;
 mod reaction_counts;
@@ -554,6 +555,8 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     if response.clicked() {
                         picked = Some((d.peer, response.clicked_by(egui::PointerButton::Primary)));
                     }
+                    let now = mutes.now();
+                    let notifies = m.mute_state(d, now);
                     response.context_menu(|ui| {
                         if ui
                             .button(if d.pinned {
@@ -582,6 +585,12 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                                 archived: !d.archived,
                             });
                             ui.close();
+                        }
+                        if let Some(change) = mute_menu::show(ui, notifies, now) {
+                            m.commands.push(Command::Mute {
+                                peer: d.peer,
+                                change,
+                            });
                         }
                         let alongside = ui.button("Открыть рядом");
                         if alongside.clicked() {

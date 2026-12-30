@@ -482,6 +482,29 @@ impl Model {
         }
     }
 
+    /// Whether this chat notifies, for its menu. `None` when MawGram has no
+    /// such item: Saved Messages, a forum with its topics, a community, or a
+    /// group which is not available any more.
+    pub(crate) fn mute_state(
+        &self,
+        dialog: &Dialog,
+        now: Option<i64>,
+    ) -> Option<oblique_telegram::dialog_mute::MuteState> {
+        use oblique_telegram::{GroupInfo, GroupKind, dialog_mute::UnixTime};
+        let excluded = match dialog.group.as_deref() {
+            Some(GroupInfo::Unavailable) => true,
+            Some(GroupInfo::Active(group)) => {
+                matches!(group.kind, GroupKind::Forum | GroupKind::Community)
+            }
+            _ => self.notify_defaults.owner == Some(dialog.peer),
+        };
+        if self.auth != Auth::Authorized || excluded {
+            return None;
+        }
+        let now = UnixTime::new(now?).ok()?;
+        Some(dialog.mute.effective(self.mute_default(dialog), now))
+    }
+
     pub fn group_unavailable(&self, peer: PeerId) -> bool {
         matches!(
             self.dialog(peer).and_then(|d| d.group.as_deref()),

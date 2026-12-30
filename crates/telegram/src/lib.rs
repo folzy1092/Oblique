@@ -15,11 +15,13 @@ mod documents;
 mod forward;
 mod groups;
 mod mute;
+mod mute_change;
 mod notify_defaults;
 pub use calls::IncomingCall;
 pub use contacts::Contact;
 pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
+pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
 mod outbox;
 // The independently tested contract includes unsupported types and future
@@ -307,6 +309,11 @@ pub enum Command {
     PinDialog {
         peer: PeerId,
         pinned: bool,
+    },
+    /// Changes when one chat notifies and nothing else in its settings.
+    Mute {
+        peer: PeerId,
+        change: MuteChange,
     },
     Archive {
         peer: PeerId,
@@ -983,6 +990,7 @@ impl Command {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
             }
             Self::SearchContext { around, .. } => around.0 > 0,
+            Self::Mute { change, .. } => change.valid(),
             Self::Forward {
                 request,
                 source,

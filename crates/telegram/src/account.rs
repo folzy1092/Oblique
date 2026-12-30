@@ -983,6 +983,9 @@ impl<'a> Connected<'a> {
                 }
             }
             Command::PinDialog { peer, pinned } => actions::pin(&self.wire, peer, pinned).await?,
+            Command::Mute { peer, change } => {
+                crate::mute_change::set(&self.wire, &mut self.mutes, peer, change).await?
+            }
             Command::Archive { peer, archived } => {
                 actions::archive(&self.wire, peer, archived).await?
             }
