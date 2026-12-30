@@ -101,6 +101,20 @@ fn preset_avatar(ui: &mut egui::Ui, plan: &Plan, p: Palette) {
     ui.weak("При импорте этого файла MawGram 0.7.0 выберет «Солнце».");
 }
 
+fn scheme(night: Option<bool>) -> &'static str {
+    match night {
+        Some(true) => "Тёмная",
+        Some(false) => "Светлая",
+        None => "Система",
+    }
+}
+
+/// Every reviewed difference, including actions that have their own wording.
+fn changes(ui: &mut egui::Ui, active: &Settings, result: &Settings) {
+    compare(ui, active, result);
+    gesture_changes(ui, active.theme, result.theme);
+}
+
 fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
     if !active.appearance_differs(preview) {
         ui.label("Оформление, действия в чате и проверка перед отправкой совпадают.");
@@ -108,11 +122,6 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
     }
     let (a, b) = (active.theme, preview.theme);
     let (wa, wb) = (active.wallpaper, preview.wallpaper);
-    let scheme = |night| match night {
-        Some(true) => "Тёмная",
-        Some(false) => "Светлая",
-        None => "Система",
-    };
     let intensity = |level| match level {
         0 => "выкл.",
         1 => "плавные",
@@ -183,7 +192,10 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
         ("Обводка в режиме стекла", a.glass_border, b.glass_border),
         ("Анимации", a.animations, b.animations),
         ("Анимация при наведении", a.motion, b.motion),
+        (Theme::MD3_SPRING, a.md3_spring, b.md3_spring),
         ("Статичный фон", wa.still(), wb.still()),
+        (oblique_wallpaper::Settings::PAUSE, wa.pause(), wb.pause()),
+        (oblique_wallpaper::Settings::LITE, wa.lite(), wb.lite()),
         ("Вращение аватара", a.spin, b.spin),
         ("Скрывать аватары в списке", a.hide_avatars, b.hide_avatars),
         (Theme::NAME_ACCENT, a.name_accent, b.name_accent),
@@ -215,10 +227,24 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
             active.paste_guard,
             preview.paste_guard,
         ),
+        (
+            "Фон на снимке сообщений",
+            a.shot.background,
+            b.shot.background,
+        ),
+        (
+            "Время на снимке сообщений",
+            !a.shot.hide_date,
+            !b.shot.hide_date,
+        ),
     ] {
         if before != after {
             ui.label(format!("{label}  {} → {}", state(before), state(after)));
         }
+    }
+    let (before, after) = (a.shot.theme_label(), b.shot.theme_label());
+    if before != after {
+        ui.label(format!("Тема снимка  {before} → {after}"));
     }
     if a.mode == b.mode && a.style_flags() != b.style_flags() {
         ui.label("Различаются настройки MD3, скрытые текущим стилем.");
@@ -310,7 +336,7 @@ enum Step {
     UndoReview(Box<UndoReview>),
     Undone(Option<Profile>),
     Source,
-    Preview(Plan),
+    Preview(Box<Plan>),
     Finished(
         Option<Profile>,
         Option<mig::Preferences>,
@@ -363,6 +389,8 @@ pub fn wallpaper(profile: &mig::Preferences) -> oblique_wallpaper::Settings {
         profile.integer("maw_studio_bg_res").unwrap_or(1024).into(),
     );
     settings.set_still(profile.bool("maw_opt_static_md3e").unwrap_or(false));
+    settings.set_pause(profile.bool("maw_opt_pause_bg").unwrap_or(true));
+    settings.set_lite(profile.bool("maw_opt_lite_glass").unwrap_or(false));
     settings
 }
 
@@ -393,6 +421,7 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         speed: profile.integer("maw_anim_speed").unwrap_or(100) as u8,
         animation_fps: profile.integer("maw_anim_fps").unwrap_or(144) as u8,
         motion: profile.bool("maw_anim_hover").unwrap_or(true),
+        md3_spring: profile.bool("md3_expressive").unwrap_or(true),
         shape: profile.integer("maw_avatar_shape").unwrap_or(1) as u8,
         avatar_corners: profile.integer("avatar_corners").unwrap_or(28) as u8,
         name_accent: profile.bool("name_accent").unwrap_or(false),
@@ -413,6 +442,11 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         compact_rail: profile.bool("maw_rail_compact").unwrap_or(false),
         quick_names: profile.bool("maw_quick_bar_show_names").unwrap_or(true),
         rounded_selection: profile.bool("md3_rounded_selection").unwrap_or(true),
+        shot: crate::chats::shot::Prefs {
+            theme: profile.integer("exd_shot_theme").unwrap_or(0) as u8,
+            background: profile.bool("exd_shot_background").unwrap_or(true),
+            hide_date: profile.bool("exd_shot_hide_date").unwrap_or(false),
+        },
         night: None,
     }
 }
@@ -592,7 +626,7 @@ impl Wizard {
             }
             plan.review_against(current.as_ref())?
                 .inspect_storage(&destination)
-                .map(Step::Preview)
+                .map(|plan| Step::Preview(Box::new(plan)))
         });
     }
 
@@ -619,7 +653,7 @@ impl Wizard {
             profile
                 .preview_saved_preset(index, reapply)?
                 .inspect_storage(&destination)
-                .map(Step::Preview)
+                .map(|plan| Step::Preview(Box::new(plan)))
         });
     }
 
@@ -646,7 +680,7 @@ impl Wizard {
                 self.undo = Some(review);
             }
             Ok(Step::Preview(plan)) if !self.cancel.load(Ordering::Acquire) => {
-                self.plan = Some(plan)
+                self.plan = Some(*plan)
             }
             Ok(Step::Finished(profile, patch, predecessor)) => {
                 self.status = Some(
@@ -775,6 +809,17 @@ impl Wizard {
                         review::display_fields(ui, display);
                     });
                 }
+                if let Some(skipped) = s.skipped_by_class
+                    && skipped.invalid > 0
+                {
+                    ui.colored_label(
+                        p.danger,
+                        format!(
+                            "Отброшено значений неверного типа — {}. Остальные параметры прочитаны.",
+                            skipped.invalid
+                        ),
+                    );
+                }
                 if let Some(skipped) = s.skipped_by_class {
                     ui.collapsing("Какие настройки пропущены", |ui| {
                         for (count, label) in [
@@ -795,6 +840,7 @@ impl Wizard {
                                 "Исключённые функции и их прежние варианты",
                             ),
                             (skipped.other, "Прочие неподдерживаемые параметры"),
+                            (skipped.invalid, "Известные параметры с неверным значением"),
                         ] {
                             if count > 0 {
                                 ui.label(format!("{count} · {label}"));
@@ -815,6 +861,17 @@ impl Wizard {
                     ui.label(format!("Стенд • {} мест, выбрано №{selected}", s.accounts));
                 }
             });
+    }
+
+    fn undo_changes(ui: &mut egui::Ui, active: &Settings) {
+        if let Some(night) = active.undo_keeps_night() {
+            ui.label(format!("Выбранная вами тема останется — {}", scheme(night)));
+        }
+        if let Some(result) = active.undo_result() {
+            ui.collapsing("Что изменится после отката", |ui| {
+                changes(ui, active, &result);
+            });
+        }
     }
 
     fn undo_effects(
@@ -1011,6 +1068,7 @@ impl Wizard {
             if recovering {
                 ui.label("Можно восстановить оформление, действия в чате и проверку перед отправкой по резервной копии в этом профиле.");
                 Self::undo_effects(ui, active, p, active.undo_effects(), active.undo_layout());
+                Self::undo_changes(ui, active);
                 if p.action(ui, "Завершить прерванный откат", true).clicked()
                 {
                     self.status = None;
@@ -1032,6 +1090,7 @@ impl Wizard {
                 ui.label(
                     "Текущее оформление и ручные изменения сохранятся. Повторная запись не нужна.",
                 );
+                ui.weak("Чтобы применить набор заново, сначала выберите «Откатить перенос», затем откройте файл ещё раз.");
                 if p.action(ui, "Вернуться без изменений", true).clicked() {
                     self.plan = None;
                 }
@@ -1047,6 +1106,25 @@ impl Wizard {
                 p,
                 plan.storage_estimate(),
             );
+            let dropped = [
+                ("В основном наборе", plan.invalid_settings()),
+                ("В сохранённых наборах", plan.invalid_saved_settings()),
+            ];
+            if dropped.iter().any(|(_, keys)| !keys.is_empty()) {
+                ui.collapsing("Отброшенные параметры", |ui| {
+                    ui.label(
+                        "В исходном файле у них неверное значение, поэтому оно не переносится.",
+                    );
+                    for (title, keys) in dropped {
+                        if !keys.is_empty() {
+                            ui.label(title);
+                            for key in keys {
+                                ui.monospace(*key);
+                            }
+                        }
+                    }
+                });
+            }
             ui.label("Профиль сохранит проверенные значения. Клиент применит часть настроек оформления, чатов и защиты сообщений.");
             if plan.replaces_from_export() {
                 if plan.profile().display().is_some() {
@@ -1187,7 +1265,7 @@ impl Wizard {
                     ui.label("Вернуть предыдущий набор настроек Oblique? Подключённые сеансы останутся на месте.");
                     if !lab {
                         if unlocked {
-                            ui.label("Обои, тема, быстрые чаты, действия в чате и предупреждения вернутся к сохранённому состоянию.");
+                            ui.label("Обои, оформление, быстрые чаты, действия в чате и предупреждения вернутся к сохранённому состоянию.");
                         }
                         let layout = if unlocked {
                             active.undo_layout()
@@ -1195,6 +1273,9 @@ impl Wizard {
                             Some(review.first_layout)
                         };
                         Self::undo_effects(ui, active, p, effects, layout);
+                        if unlocked {
+                            Self::undo_changes(ui, active);
+                        }
                     }
                 }
                 if p.action(ui, "Подтвердить откат", true).clicked() {

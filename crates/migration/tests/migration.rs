@@ -257,6 +257,7 @@ fn dry_run_redacts_and_ignores_unselected_files() {
             local: 1,
             restricted: 1,
             other: 1,
+            invalid: 0,
         })
     );
     assert_eq!(plan.summary().presets, 1);
