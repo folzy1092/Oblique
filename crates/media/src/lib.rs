@@ -108,7 +108,7 @@ enum Action {
     Next,
     Previous,
     Remove(Id),
-    Shift(Id, isize),
+    Swap(Id, Id),
     Repeat,
     Shuffle,
     Clear,
@@ -160,8 +160,8 @@ impl State {
                 }
                 self.reset(Status::Ready);
             }
-            Action::Shift(id, delta) => {
-                self.queue.shift(id, delta);
+            Action::Swap(id, neighbor) => {
+                self.queue.swap(id, neighbor);
                 return false;
             }
             Action::PlayNext(id) => {

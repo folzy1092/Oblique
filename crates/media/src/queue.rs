@@ -45,6 +45,10 @@ impl Queue {
         for path in &paths {
             input::validate(path, input::AUDIO)?;
         }
+        // Keep the advertised next track (including an explicit choice or
+        // forward step after Previous) at the tail through an entire import.
+        // With no pending choice, shuffle the whole new batch normally.
+        let keep_next = usize::from(self.shuffle && !self.unplayed.is_empty());
         for path in paths {
             self.next_id += 1;
             let id = self.next_id;
@@ -58,8 +62,8 @@ impl Queue {
             if self.current.is_none() {
                 self.current = Some(id);
             } else if self.shuffle {
-                self.unplayed
-                    .insert(fastrand::usize(..=self.unplayed.len()), id);
+                let slot = fastrand::usize(..=self.unplayed.len() - keep_next);
+                self.unplayed.insert(slot, id);
             }
         }
         Ok(())
@@ -110,10 +114,12 @@ impl Queue {
         }
     }
 
-    pub fn shift(&mut self, id: Id, delta: isize) {
-        if let Some(from) = self.index(id)
-            && let Some(to) = from.checked_add_signed(delta)
-            && to < self.items.len()
+    // Both rows are identified by their stable IDs, including when a filter
+    // puts them next to each other on screen but far apart in the queue.
+    pub fn swap(&mut self, id: Id, neighbor: Id) {
+        if id != neighbor
+            && let Some(from) = self.index(id)
+            && let Some(to) = self.index(neighbor)
         {
             Arc::make_mut(&mut self.items).swap(from, to);
         }

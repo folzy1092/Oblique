@@ -356,7 +356,10 @@ impl Player {
             ui.strong(format!("Очередь · {}", state.queue.items.len()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add_enabled(self.queue_query.is_empty(), Button::new("Очистить").small())
+                    .add_enabled(
+                        self.queue_query.trim().is_empty(),
+                        Button::new("Очистить").small(),
+                    )
                     .on_disabled_hover_text("Сбросьте поиск, чтобы очистить всю очередь")
                     .clicked()
                 {
@@ -412,23 +415,26 @@ impl Player {
             scroll = scroll.vertical_scroll_offset(0.);
         }
         let next = state.queue.up_next();
+        let item_at = |row: usize| {
+            let i = filtered.as_ref().map_or(row, |indices| indices[row]);
+            &state.queue.items[i]
+        };
         scroll.show_rows(ui, 32., count, |ui, range| {
             for row in range {
-                let i = filtered.as_ref().map_or(row, |indices| indices[row]);
-                let item = &state.queue.items[i];
-                ui.push_id(item.id, |ui| {
+                let item = item_at(row);
+                // Keep keyboard focus on the same entry across reordering.
+                let row_scope = egui::UiBuilder::new().scope_id(search_id.with(("row", item.id)));
+                ui.scope_builder(row_scope, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.;
                         let button = Button::new(&item.name)
                             .truncate()
                             .corner_radius(12)
                             .selected(item.id == current.id);
-                        let controls = if filtered.is_some() { 66. } else { 132. };
-                        if ui
-                            .add_sized([ui.available_width() - controls, 32.], button)
-                            .on_hover_text(&item.name)
-                            .clicked()
-                        {
+                        let title = ui
+                            .add_sized([ui.available_width() - 132., 32.], button)
+                            .on_hover_text(&item.name);
+                        if title.clicked() {
                             self.apply(Action::Select(item.id));
                         }
                         let queued = next == Some(item.id);
@@ -447,21 +453,25 @@ impl Player {
                         {
                             self.apply(Action::PlayNext(item.id));
                         }
-                        // Moving one row while filtered could swap a hidden neighbor.
-                        if filtered.is_none() {
-                            if icon(ui, Icon::Up, 30., i > 0, "Поднять").clicked() {
-                                self.apply(Action::Shift(item.id, -1));
-                            }
-                            if icon(
-                                ui,
-                                Icon::Down,
-                                30.,
-                                i + 1 < state.queue.items.len(),
-                                "Опустить",
-                            )
-                            .clicked()
+                        let focused = title.has_focus() && self.accepts_shortcuts(ui);
+                        for (delta, key, kind, label) in [
+                            (-1, Key::ArrowUp, Icon::Up, "Поднять"),
+                            (1, Key::ArrowDown, Icon::Down, "Опустить"),
+                        ] {
+                            let neighbor = row.checked_add_signed(delta).filter(|&i| i < count);
+                            let arrow = icon(ui, kind, 30., neighbor.is_some(), label);
+                            if let Some(other) = neighbor
+                                && (arrow.clicked()
+                                    || focused
+                                        && ui.input_mut(|input| {
+                                            take_press(input, Modifiers::ALT, key)
+                                        }))
                             {
-                                self.apply(Action::Shift(item.id, 1));
+                                self.apply(Action::Swap(item.id, item_at(other).id));
+                                if focused || arrow.has_focus() {
+                                    let offset = delta as f32 * (32. + ui.spacing().item_spacing.y);
+                                    ui.scroll_to_rect(title.rect.translate(vec2(0., offset)), None);
+                                }
                             }
                         }
                         if icon(ui, Icon::Remove, 30., true, "Убрать из очереди").clicked()
@@ -552,15 +562,18 @@ impl Player {
         });
     }
 
+    fn accepts_shortcuts(&self, ui: &Ui) -> bool {
+        self.picker.is_none()
+            && ui.is_enabled()
+            && ui.memory(|m| m.top_modal_layer().is_none())
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.input(|input| input.focused)
+    }
+
     fn shortcuts(&mut self, ui: &Ui, state: &State, current: &Item, search_id: egui::Id) {
         // Never intercept keyboard input destined for a text field, slider,
         // navigation control or another part of the conversation.
-        if self.picker.is_some()
-            || !ui.is_enabled()
-            || ui.memory(|m| m.focused().is_some() || m.top_modal_layer().is_some())
-            || egui::Popup::is_any_open(ui.ctx())
-            || !ui.input(|input| input.focused)
-        {
+        if ui.memory(|m| m.focused().is_some()) || !self.accepts_shortcuts(ui) {
             return;
         }
         if ui.input_mut(|input| take_press(input, Modifiers::COMMAND, Key::F)) {
