@@ -1004,6 +1004,7 @@ mod mute;
 mod paging;
 mod peer_cache;
 mod peer_dialog;
+mod polls;
 mod preflight;
 mod qr_time;
 mod reaction_counts;

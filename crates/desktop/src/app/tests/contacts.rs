@@ -8,8 +8,12 @@ fn lab(temp: &tempfile::TempDir, viewport: Vec2) -> Lab {
     lab
 }
 
-/// Open the page with this many loaded chats as contacts.
+/// Open the page with this many contacts, whose chats are mostly loaded.
 fn fill(lab: &mut Lab, count: i64) {
+    fill_from(lab, 1, count);
+}
+
+fn fill_from(lab: &mut Lab, first: i64, count: i64) {
     lab.app.go(Page::Contacts);
     // Taken before App::submit answers it with the five fixture contacts.
     lab.app.model.open_contacts();
@@ -18,7 +22,7 @@ fn fill(lab: &mut Lab, count: i64) {
     };
     let contacts = (1..=count)
         .map(|i| tg::Contact {
-            peer: PeerId(i),
+            peer: PeerId(first + i - 1),
             name: format!("Имя {i:03}"),
         })
         .collect();
@@ -99,25 +103,29 @@ fn title_and_buttons_stay_visible_in_every_window() {
 
 #[test]
 fn tab_reaches_contacts_below_the_visible_part() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut lab = lab(&temp, vec2(900., 700.));
-    fill(&mut lab, 200);
-    for _ in 0..40 {
-        lab.draw(vec![Event::Key {
-            key: egui::Key::Tab,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Default::default(),
-        }]);
-        lab.draw(vec![]);
+    // The second list has no loaded chats, so none of its rows can be opened.
+    for first in [1, 100_000] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lab = lab(&temp, vec2(900., 700.));
+        fill_from(&mut lab, first, 200);
+        for _ in 0..40 {
+            lab.draw(vec![Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+            lab.draw(vec![]);
+        }
+        let texts = visible(&lab.draw(vec![]));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.as_str() > "Имя 030" && t.starts_with("Имя")),
+            "from {first}"
+        );
     }
-    let texts = visible(&lab.draw(vec![]));
-    assert!(
-        texts
-            .iter()
-            .any(|t| t.as_str() > "Имя 030" && t.starts_with("Имя"))
-    );
 }
 
 #[test]
