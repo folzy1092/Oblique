@@ -860,14 +860,13 @@ impl<'a> Connected<'a> {
             }
             Command::PeerDialog { request, peer } => {
                 let mut dialog = crate::peer_dialog::load(&self.wire, &self.contacts, peer).await?;
-                let received = SystemTime::now();
+                let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
                 // The row brings its person into the session, as a page does.
                 self.dirty = true;
                 self.flush().await?;
                 let row = std::slice::from_mut(&mut dialog);
-                self.mutes.watch(row, received);
-                self.unread_marks
-                    .watch(row, crate::mute::Stamp::uncertain(received));
+                self.mutes.watch(row, stamp);
+                self.unread_marks.watch(row, stamp);
                 Event::PeerDialog { request, dialog }
             }
             Command::Forward {
