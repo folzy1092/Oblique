@@ -50,6 +50,7 @@ enum Action {
     List,
     Composer,
     Submit(PeerId),
+    Find(PeerId),
     PickSecond,
     Dismiss,
     Previous,
@@ -176,6 +177,15 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
         // Keep Enter in the editor. Even a command chord is a send request
         // only in the exact composer which received it. Re-check visibility
         // after the resizable list has determined this frame's split geometry.
+        if key == Key::Enter
+            && mods.is_none()
+            && let Some(peer) = [m.primary, m.secondary]
+                .into_iter()
+                .flatten()
+                .find(|&peer| focus == Some(search_id(m.scope, peer)))
+        {
+            return Some((i, (!repeat).then_some(Action::Find(peer))));
+        }
         if submit_chord(key, mods) {
             let peer = [m.primary, m.secondary]
                 .into_iter()
@@ -231,7 +241,15 @@ impl Navigation {
     // The split threshold depends on the actual width of the resizable list.
     pub fn focus_panes(&self, ctx: &Context, m: &mut Model, split: bool) {
         let Some(primary) = m.primary else { return };
-        if let Some(Action::Submit(peer)) = self.pane_action {
+        if let Some(Action::Find(peer)) = self.pane_action {
+            if (peer == primary || split && Some(peer) == m.secondary)
+                && !m.split_pick
+                && search_open(ctx, m.scope, peer)
+                && ctx.memory(|mem| mem.has_focus(search_id(m.scope, peer)))
+            {
+                m.find(peer, crate::model::Find::First);
+            }
+        } else if let Some(Action::Submit(peer)) = self.pane_action {
             if (peer == primary || (split && Some(peer) == m.secondary))
                 && !m.split_pick
                 && !search_open(ctx, m.scope, peer)
@@ -304,7 +322,9 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
                 ctx.memory_mut(|mem| mem.request_focus(list));
             }
         }
-        Action::Composer | Action::PickSecond | Action::Submit(_) => nav.pane_action = Some(action),
+        Action::Composer | Action::PickSecond | Action::Submit(_) | Action::Find(_) => {
+            nav.pane_action = Some(action)
+        }
         Action::Dismiss => {
             if focused(list) {
                 ctx.memory_mut(|mem| mem.surrender_focus(list));
@@ -317,6 +337,14 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
                 .flatten()
                 .find(|&peer| search_open(ctx, scope, peer))
             {
+                if let Some(t) = m.timelines.get_mut(&peer) {
+                    if t.search.context.is_some() {
+                        t.leave_context();
+                        ctx.memory_mut(|mem| mem.request_focus(search_id(scope, peer)));
+                        return nav;
+                    }
+                    t.reset_search();
+                }
                 show_search(ctx, scope, peer, false);
                 if m.drafts_ready {
                     ctx.memory_mut(|mem| mem.request_focus(composer_id(scope, peer)));

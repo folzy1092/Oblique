@@ -4,6 +4,7 @@ mod details;
 mod double_click;
 mod emoji;
 mod filters;
+mod find;
 #[cfg(test)]
 mod inactive;
 pub(crate) mod indicators;
@@ -818,39 +819,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     let highlight = egui::Id::unique(("found-row", m.scope, peer));
     let mut jump = None;
-    if chat_keys::search_open(ui.ctx(), m.scope, peer) && !t.finding && !t.results.is_empty() {
-        p.panel_frame(9).corner_radius(12).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(format!("Найдено {}", t.results.len()));
-                if ui.button("Закрыть").clicked() {
-                    t.results.clear();
-                }
-            });
-            ScrollArea::vertical()
-                .id_salt(("results", m.scope, peer))
-                .max_height(124.)
-                .show(ui, |ui| {
-                    for row in &t.results {
-                        let available = row.peer == peer
-                            && row.id.0 > 0
-                            && !t.loading
-                            && t.rows
-                                .binary_search_by_key(&row.id.0, |msg| msg.id.0)
-                                .is_ok_and(|idx| t.rows[idx].peer == peer);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(available, Button::new("Перейти").small())
-                                .on_disabled_hover_text("Сначала загрузите историю этого периода")
-                                .clicked()
-                            {
-                                jump = Some(row.id);
-                            }
-                            // Selectable labels also publish PRIMARY on X11/Wayland.
-                            ui.add(egui::Label::new(&row.text).wrap().selectable(can_copy));
-                        });
-                    }
-                });
-        });
+    if chat_keys::search_open(ui.ctx(), m.scope, peer) {
+        t.passive = true;
+        match find::panel(ui, t, m.scope, peer, p, can_copy) {
+            Some(find::Pick::Jump(id)) => jump = Some(id),
+            Some(find::Pick::Request(action)) => {
+                m.find(peer, action);
+                return;
+            }
+            None => (),
+        }
     }
     // Merely opening an authorized session, restoring its layout, or
     // focusing the window is not an interaction with either conversation.
@@ -871,6 +849,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let now = ui.input(|i| i.time);
     if let Some(id) = jump {
         t.passive = true;
+        t.reset_search();
         t.anchor = Some((id, 0.));
         t.restore = true;
         chat_keys::show_search(ui.ctx(), m.scope, peer, false);
@@ -1216,6 +1195,9 @@ fn pane(
                         let visible = chat_keys::search_open(ui.ctx(), m.scope, peer);
                         if icon(ui, Glyph::Search, "Поиск сообщений", visible, p).clicked()
                         {
+                            if visible && let Some(t) = m.timelines.get_mut(&peer) {
+                                t.reset_search()
+                            }
                             chat_keys::show_search(ui.ctx(), m.scope, peer, !visible);
                         }
                     });
@@ -1233,29 +1215,31 @@ fn pane(
                 && chat_keys::search_open(ui.ctx(), m.scope, peer)
                 && let Some(t) = m.timelines.get_mut(&peer)
             {
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [ui.available_width() - 84., 32.],
-                        TextEdit::singleline(&mut t.query)
-                            .id(chat_keys::search_id(m.scope, peer))
-                            .event_filter(chat_keys::EDIT_KEYS)
-                            .hint_text("Поиск в чате")
-                            .char_limit(256),
-                    );
-                    if ui
-                        .add_enabled(
+                if ui
+                    .horizontal(|ui| {
+                        if ui
+                            .add_sized(
+                                [ui.available_width() - 84., 32.],
+                                TextEdit::singleline(&mut t.query)
+                                    .id(chat_keys::search_id(m.scope, peer))
+                                    .event_filter(chat_keys::EDIT_KEYS)
+                                    .hint_text("Поиск в чате")
+                                    .char_limit(256),
+                            )
+                            .changed()
+                        {
+                            t.reset_search();
+                        }
+                        ui.add_enabled(
                             !t.finding && !t.query.trim().is_empty(),
                             Button::new("Найти"),
                         )
                         .clicked()
-                    {
-                        t.finding = true;
-                        m.commands.push(Command::Search {
-                            peer,
-                            query: t.query.clone(),
-                        });
-                    }
-                });
+                    })
+                    .inner
+                {
+                    m.find(peer, crate::model::Find::First);
+                }
             }
         });
     let padding = indicators::composer_padding(p);
