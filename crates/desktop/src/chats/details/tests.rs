@@ -20,6 +20,7 @@ fn forum() -> GroupDetails {
             actions: Box::new([GroupAction::SendPolls]),
             until_date: 0,
         }),
+        community: false,
     }
 }
 
@@ -291,6 +292,7 @@ fn revocation_evicts_only_this_scopes_preview_and_timeline_and_preserves_drafts(
     m.filter = "preview".into();
     m.refilter();
     let message = oblique_telegram::Message {
+        byline: Default::default(),
         peer: FIRST,
         id: MessageId(9),
         text: "Local preview".into(),
@@ -464,6 +466,7 @@ fn search_selection_can_only_reach_the_clipboards_while_copy_is_allowed() {
                 next: None,
                 peer: FIRST,
                 messages: vec![oblique_telegram::Message {
+                    byline: Default::default(),
                     peer: FIRST,
                     id: MessageId(9),
                     text: BODY.into(),
@@ -537,6 +540,7 @@ fn jump_to_search_result_is_passive_scoped_and_keeps_history_contiguous() {
     let mut m = model(false);
     let rows: Vec<_> = (1..=2000)
         .map(|n| oblique_telegram::Message {
+            byline: Default::default(),
             peer: FIRST,
             id: MessageId(n),
             text: format!("Строка {n}"),

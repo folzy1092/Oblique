@@ -121,6 +121,7 @@ mod tests {
 
     fn row(id: i32, seconds: i32) -> Message {
         Message {
+            byline: Default::default(),
             peer: PeerId(1),
             id: MessageId(id),
             text: String::new(),
@@ -175,6 +176,7 @@ mod tests {
             admin: Box::default(),
             personal: None,
             defaults: None,
+            community: false,
         };
         assert!(!may_copy(group, Some(&GroupInfo::Active(details.clone()))));
         details.protected = false;

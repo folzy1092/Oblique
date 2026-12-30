@@ -735,6 +735,15 @@ impl App {
                 } => {
                     crate::attachment::fixture::deliver(&mut self.model, document, ticket);
                 }
+                Command::NotifyDefaults => self.model.ingest(
+                    scope,
+                    tg::Event::NotifyDefaults(tg::NotifyDefaults {
+                        users: Some(tg::dialog_mute::MuteSetting::Audible),
+                        groups: Some(tg::dialog_mute::MuteSetting::Forever),
+                        channels: Some(tg::dialog_mute::MuteSetting::Forever),
+                        owner: None,
+                    }),
+                ),
                 Command::Contacts { request } => {
                     let contacts = crate::model::fixture::contacts(&self.model);
                     self.model
@@ -2178,6 +2187,7 @@ impl eframe::App for App {
         }
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
+        self.model.request_notify_defaults();
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);
@@ -2220,6 +2230,7 @@ mod tests {
     mod migration_layout;
     mod network;
     mod new_group;
+    mod notify_defaults;
 
     struct Lab {
         ctx: egui::Context,

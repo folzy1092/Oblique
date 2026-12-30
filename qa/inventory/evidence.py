@@ -50,7 +50,7 @@ def progress(features, project):
     record("CFG.chars_counter CFG.edited_icon", "crates/desktop/src/chats.rs",
            "composer and edit markers, sparse settings restore, device parity pending")
     record("CFG.remove_message_tail", "crates/desktop/src/chats/bubbles.rs",
-           "plain text bubble corners and tails, adjacent direct-chat rows, device parity pending")
+           "corners and tails by author, topic and time in every chat, device parity pending")
     record("CFG.exd_shot_theme CFG.exd_shot_background CFG.exd_shot_hide_date",
            "crates/desktop/src/chats/shot.rs",
            "choices kept between snapshots, import, export and undo, two palettes for five themes")
@@ -91,6 +91,8 @@ def progress(features, project):
     record("CFG.md3", "crates/desktop/src/wizard.rs", "local style resolution")
     record("CFG.maw_rail_items CFG.maw_rail_bottom_items CFG.maw_rail_nav_pos CFG.maw_rail_show_theme",
            "crates/desktop/src/navigation.rs", "ordered compatible shortcuts, app defaults and native undo")
+    record("RPC.api.account.getNotifySettings", "crates/telegram/src/notify_defaults.rs",
+           "account-wide mute settings for the badges of chats without their own, scripted replies only")
     record("RPC.api.contacts.getContacts", "crates/telegram/src/contacts.rs",
            "read-only list in memory, search and opening a chat, scripted replies, no live acceptance")
     record("RPC.api.messages.getPeerDialogs", "crates/telegram/src/peer_dialog.rs",
