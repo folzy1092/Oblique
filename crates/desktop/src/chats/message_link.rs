@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! One explicit public-message link copy. The worker must confirm the
+//! authoritative row and public-channel permissions before returning a URL.
+use super::{active_window, may_copy, shot};
+use crate::model::Model;
+use eframe::egui;
+use oblique_telegram::{
+    Failure, GroupInfo, GroupKind, Message, MessageId, PeerId, Scope, TextKind,
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+pub(crate) struct PendingLink {
+    scope: Scope,
+    source: Message,
+    request: u64,
+    ticket: Arc<()>,
+    started: Instant,
+    result: Option<Zeroizing<String>>,
+}
+
+impl Drop for PendingLink {
+    fn drop(&mut self) {
+        self.source.text.zeroize();
+    }
+}
+
+/// Evaluate outside the mutable history borrow when rendering row menus.
+pub(crate) fn panel_allowed(m: &Model, peer: PeerId) -> bool {
+    if !may_copy(m, peer)
+        || m.forward.is_some()
+        || m.shot.is_some()
+        || m.change.is_some()
+        || m.save_document.is_some()
+        || m.guard.pending.is_some()
+        || m.details.is_some()
+        || m.split_pick
+    {
+        return false;
+    }
+    #[cfg(feature = "lab")]
+    if m.offline_fixture {
+        return false;
+    }
+    matches!(
+        m.dialog(peer).and_then(|d| d.group.as_deref()),
+        Some(GroupInfo::Active(group))
+            if !group.protected
+                && group.role.is_some()
+                && matches!(group.kind, GroupKind::Broadcast | GroupKind::Supergroup)
+    )
+}
+
+pub(crate) fn row_candidate(row: &Message, peer: PeerId) -> bool {
+    row.peer == peer
+        && row.id.0 > 0
+        && row.date > 0
+        && row.document.is_none()
+        && row.text_kind != TextKind::Acknowledged
+        && !row.text.trim().is_empty()
+        && row.text.len() <= 16_384
+        && row.text.encode_utf16().count() <= 4096
+}
+
+fn candidate(m: &Model, peer: PeerId, id: MessageId) -> Option<&Message> {
+    if !panel_allowed(m, peer) {
+        return None;
+    }
+    let (_, row) = shot::loaded(m, peer, id)?;
+    (row.id == id && row_candidate(row, peer)).then_some(row)
+}
+
+impl PendingLink {
+    fn current(&self, m: &Model) -> bool {
+        self.scope == m.scope
+            && self.started.elapsed() <= Duration::from_secs(25)
+            && candidate(m, self.source.peer, self.source.id).is_some_and(|row| row == &self.source)
+    }
+}
+
+/// Public-channel visibility itself is not in the local Dialog projection.
+/// The menu action explicitly checks it, without promising a link for a
+/// private channel. Never enable known protected/unknown-membership rows.
+pub(crate) fn available(m: &Model, peer: PeerId, id: MessageId) -> bool {
+    m.message_link.is_none() && candidate(m, peer, id).is_some()
+}
+
+pub(crate) fn begin(ctx: &egui::Context, m: &mut Model, peer: PeerId, id: MessageId) {
+    if !ctx.input(active_window) || !available(m, peer, id) {
+        return;
+    }
+    let Some(source) = candidate(m, peer, id).cloned() else {
+        return;
+    };
+    let ticket = Arc::new(());
+    let request = m.enqueue_message_link(source.clone(), Arc::downgrade(&ticket));
+    m.message_link = Some(PendingLink {
+        scope: m.scope,
+        source,
+        request,
+        ticket,
+        started: Instant::now(),
+        result: None,
+    });
+}
+
+pub(crate) fn cancel(m: &mut Model) {
+    m.message_link = None;
+}
+
+pub(crate) fn revoke(m: &mut Model) {
+    if m.message_link.as_ref().is_some_and(|p| !p.current(m)) {
+        cancel(m);
+    }
+}
+
+pub(crate) fn finished(m: &mut Model, request: u64, result: Result<Zeroizing<String>, Failure>) {
+    revoke(m);
+    let Some(pending) = m.message_link.as_mut() else {
+        return;
+    };
+    if pending.request != request || pending.result.is_some() {
+        return;
+    }
+    match result {
+        Ok(link) => pending.result = Some(link),
+        Err(_) => {
+            cancel(m);
+            m.error = true;
+            m.notice = Some("Публичная ссылка недоступна или права изменились.".into());
+        }
+    }
+}
+
+/// Only the active visible chat frame can consume a result. Scope/row/rights
+/// are checked again after the worker's final preflight. The result is taken
+/// once and never retained as a message property or a persistent setting.
+pub(crate) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
+    revoke(m);
+    let Some(pending) = m.message_link.as_ref() else {
+        return;
+    };
+    if !ctx.input(active_window)
+        || (!split && m.secondary == Some(pending.source.peer))
+        || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        cancel(m);
+        return;
+    }
+    if pending.result.is_none() {
+        ctx.request_repaint_after(
+            Duration::from_secs(25).saturating_sub(pending.started.elapsed()),
+        );
+        return;
+    }
+    let mut pending = m.message_link.take().unwrap();
+    let Some(link) = pending.result.take() else {
+        return;
+    };
+    // Strong ticket belongs entirely to this transient request, and dropping
+    // it after use revokes any delayed worker callback.
+    let _ticket = &pending.ticket;
+    ctx.copy_text(link.as_str().to_owned());
+    m.notice = Some("Ссылка скопирована.".into());
+    m.error = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::fixture;
+    use oblique_telegram::{AccountId, Auth, Dialog, Event, GroupDetails, GroupRole};
+
+    const PEER: PeerId = PeerId(-1_000_000_000_073);
+    const ID: MessageId = MessageId(42);
+
+    fn group(protected: bool) -> GroupInfo {
+        GroupInfo::Active(GroupDetails {
+            kind: GroupKind::Broadcast,
+            members: Some(12),
+            role: Some(GroupRole::Member),
+            protected,
+            admin: Box::new([]),
+            personal: None,
+            defaults: None,
+        })
+    }
+
+    fn model() -> Model {
+        let scope = Scope {
+            account: AccountId(1),
+            generation: 3,
+        };
+        let mut m = Model::new(scope);
+        m.auth = Auth::Authorized;
+        m.drafts_ready = true;
+        m.ingest(
+            scope,
+            Event::Dialogs {
+                archived: false,
+                dialogs: vec![Dialog {
+                    group: Some(Arc::new(group(false))),
+                    peer: PEER,
+                    title: "Synthetic channel".into(),
+                    preview: "Synthetic".into(),
+                    top_message: ID,
+                    read_inbox_max_id: ID,
+                    unread: 0,
+                    unread_mark: None,
+                    pinned: false,
+                    mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
+                    archived: false,
+                }],
+                more: false,
+            },
+        );
+        m.open(PEER);
+        m.commands.clear();
+        fixture::history(
+            &mut m,
+            PEER,
+            None,
+            vec![Message {
+                peer: PEER,
+                id: ID,
+                text: "Synthetic".into(),
+                text_kind: TextKind::Other,
+                outgoing: false,
+                date: 123,
+                edited: false,
+                document: None,
+            }],
+        );
+        m
+    }
+
+    fn frame(ctx: &egui::Context, m: &mut Model, focused: bool) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                focused,
+                ..Default::default()
+            },
+            |ui| show(ui.ctx(), m, false),
+        )
+    }
+
+    fn start(ctx: &egui::Context, m: &mut Model) -> u64 {
+        ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                ..Default::default()
+            },
+            |ui| begin(ui.ctx(), m, PEER, ID),
+        )
+        .drop_without_applying_deltas();
+        m.message_link.as_ref().unwrap().request
+    }
+
+    fn copied(out: &egui::FullOutput) -> bool {
+        out.platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
+    }
+
+    fn link() -> Zeroizing<String> {
+        Zeroizing::new("https://t.me/fixture_name/42".to_owned())
+    }
+
+    #[test]
+    fn only_exact_current_result_copies_once() {
+        let mut m = model();
+        let ctx = egui::Context::default();
+        let request = start(&ctx, &mut m);
+        assert!(m.message_link.is_some());
+        // A stale event cannot copy or clear the current request.
+        finished(&mut m, request + 1, Ok(link()));
+        assert!(!copied(&frame(&ctx, &mut m, true)));
+        finished(&mut m, request, Ok(link()));
+        assert!(copied(&frame(&ctx, &mut m, true)));
+        assert!(m.message_link.is_none());
+        assert!(!copied(&frame(&ctx, &mut m, true)));
+        finished(&mut m, request, Ok(link()));
+        assert!(!copied(&frame(&ctx, &mut m, true)));
+    }
+
+    #[test]
+    fn focus_account_group_row_and_window_changes_revoke_late_result() {
+        for reason in 0..5 {
+            let mut m = model();
+            let ctx = egui::Context::default();
+            let request = start(&ctx, &mut m);
+            let weak = Arc::downgrade(&m.message_link.as_ref().unwrap().ticket);
+            finished(&mut m, request, Ok(link()));
+            let focused = reason != 0;
+            match reason {
+                1 => m.scope.generation += 1,
+                2 => {
+                    let i = m.indices[&PEER];
+                    m.dialogs[i].group = Some(Arc::new(group(true)));
+                }
+                3 => m.timelines.get_mut(&PEER).unwrap().rows[0].text = "Changed".into(),
+                4 => m.primary = None,
+                _ => {}
+            }
+            assert!(!copied(&frame(&ctx, &mut m, focused)), "{reason}");
+            assert!(m.message_link.is_none());
+            assert!(weak.upgrade().is_none());
+            finished(&mut m, request, Ok(link()));
+            assert!(!copied(&frame(&ctx, &mut m, true)));
+        }
+    }
+
+    #[test]
+    fn error_creates_no_clipboard_output() {
+        let mut m = model();
+        let ctx = egui::Context::default();
+        let request = start(&ctx, &mut m);
+        finished(&mut m, request, Err(Failure::Denied));
+        assert!(m.error && m.message_link.is_none());
+        assert!(!copied(&frame(&ctx, &mut m, true)));
+    }
+}
