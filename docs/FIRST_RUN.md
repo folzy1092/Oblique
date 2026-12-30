@@ -36,16 +36,18 @@
 3. Ещё раз выберите файл. Нажмите «Перенести настройки» → «Продолжить» →
    «Семь» → «Последний». Дважды введите новую локальную фразу длиной
    от 12 символов и нажмите «Создать локальный профиль». Ожидается
-   «Аккаунт №7». Откройте «Аккаунты», проверьте семь пустых мест №1–7
-   и нажмите «Назад».
+   «Место №7» и «Место свободно. Вход не выполнен». Откройте «Аккаунты».
+   Убедитесь, что видны семь мест, ноль записей сеансов и отметка «Выбрано»
+   у места №7. Нажмите «Назад».
 4. В «Настройках» проверьте **baseMD3**. Не меняйте оформление вручную,
    так как откат отменит и эти изменения. Закройте Oblique, запустите снова
    и разблокируйте той же фразой. Проверьте номер 7 и **baseMD3**.
 5. В «Настройках» выберите «Перенос из MawGram» → «Откатить перенос» →
    проверьте будущий стиль и предупреждения → «Подтвердить откат».
    Дождитесь сообщения «Перенос отменён».
-   Перезапустите и разблокируйте Oblique. Проверьте активный номер 7,
-   в «Аккаунтах» снова проверьте места №1–7 и нажмите «Назад».
+   Перезапустите и разблокируйте Oblique. Снова проверьте «Место №7».
+   В «Аккаунтах» ожидаются 0 записей из 7 и отметка «Выбрано» у места №7.
+   Нажмите «Назад».
    В «Настройках» ожидается **MD3E**. Убедитесь, что файл пресета не изменился.
 
 Для возврата к MawGram закройте Oblique и откройте прежнее приложение.
@@ -78,15 +80,17 @@ Gatekeeper may reject this ad-hoc build. The platform paths are listed above.
 3. Repeat the preview. Choose **Перенести настройки** → **Продолжить** →
    **Семь** → **Последний**. Enter a new local passphrase of at least 12
    characters twice, then choose **Создать локальный профиль**. Expect
-   **Аккаунт №7**. Open **Аккаунты**, check for seven empty slots numbered
-   1–7 and choose **Назад**.
+   **Место №7** and **Место свободно. Вход не выполнен.** Open **Аккаунты**,
+   check for seven slots, zero session records and **Выбрано** next to
+   slot 7. Choose **Назад**.
 4. Check **baseMD3** in **Настройки**. Leave the appearance unchanged
    because rollback also undoes manual appearance changes. Close, reopen
    and unlock with the same passphrase. Verify slot 7 and **baseMD3**.
 5. In **Настройки**, choose **Перенос из MawGram** → **Откатить перенос** →
    review the restored style and warning setting → **Подтвердить откат**. Wait for **Перенос отменён**. Close, reopen and
-   unlock. Verify slot 7 is active. Open **Аккаунты**, check slots 1–7 again
-   and choose **Назад**. Verify **MD3E** in **Настройки**. The preset must
+   unlock. Verify **Место №7**. Open **Аккаунты**, check that there are zero
+   records out of seven and that slot 7 shows **Выбрано**. Choose **Назад**.
+   Verify **MD3E** in **Настройки**. The preset must
    remain unchanged.
 
 Keep both profiles intact. Close Oblique before returning to the original

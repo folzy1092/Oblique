@@ -769,6 +769,7 @@ impl App {
         forget_inputs(ctx);
         self.model
             .ingest(self.model.scope, tg::Event::Auth(Auth::Offline));
+        self.overview = Default::default();
         self.page = Page::Login;
         self.model.fail(crate::errors::network(error));
     }
@@ -890,6 +891,9 @@ impl App {
                 };
                 self.diagnostics.received(event_number == 63);
                 if let tg::Event::Auth(auth) = &event {
+                    // An auth event can change the local record and redirect
+                    // directly, without going through go().
+                    self.overview = Default::default();
                     if self.model.auth == Auth::Authorized && *auth != Auth::Authorized {
                         self.player = Default::default();
                         forget_inputs(ctx);
@@ -1299,7 +1303,7 @@ impl App {
         }
     }
     fn login(&mut self, ui: &mut Ui, p: Palette) {
-        ui.heading(format!("Аккаунт №{}", self.settings.active));
+        ui.heading(format!("Место №{}", self.settings.active));
         if matches!(self.model.auth, Auth::Offline | Auth::RestoreRejected) {
             if self.local.is_some() && self.wizard.mismatch(&self.settings) {
                 ui.colored_label(p.danger, "Перенос не согласован с профилем. До подключения проверьте настройки и предупреждения перед отправкой.");
@@ -1309,8 +1313,30 @@ impl App {
                     return;
                 }
             }
-            ui.label("Для входа нужны параметры API проекта Oblique в системном хранилище. Сеанс MawGram останется доступным.");
-            ui.weak("Без подключения можно изменить настройки, выбрать аккаунт и открыть локальный плеер.");
+            use crate::roster::OfflineStatus::{Failed, Known, Waiting};
+            use oblique_store::LocalStatus::{Bound, MissingOwner, SessionRecord, Unbound};
+            let status = if self.model.auth == Auth::Offline {
+                self.local
+                    .as_ref()
+                    .map(|local| self.overview.offline_status(local, self.settings.active))
+            } else {
+                None
+            };
+            if let Some(status) = &status {
+                ui.label(match status {
+                    Known(Unbound) => "Место свободно. Вход не выполнен.",
+                    Known(Bound) => "После выхода здесь может войти только прежний владелец.",
+                    Known(SessionRecord) => {
+                        "Есть запись Oblique. Telegram проверит сеанс при подключении."
+                    }
+                    Known(MissingOwner) => {
+                        "Нет привязки владельца. Выберите другое место в «Аккаунтах»."
+                    }
+                    Failed => "Не удалось проверить запись Oblique. Откройте «Аккаунты».",
+                    Waiting => "Проверяем локальную запись Oblique…",
+                });
+            }
+            ui.weak("Сеансы MawGram остаются в MawGram. Для подключения нужны параметры API Oblique в системном хранилище.");
             if self.model.auth == Auth::RestoreRejected && self.client.is_some() {
                 ui.push_id(("new-login", self.model.scope.generation), |ui| {
                     ui.collapsing("Войти заново в тот же аккаунт", |ui| {
@@ -1322,14 +1348,20 @@ impl App {
                     });
                 });
             }
-            if self.client.is_none() {
-                if p.action(ui, "Подключиться к Telegram", true).clicked() {
-                    self.connect(ui.ctx());
-                }
-            } else if p.action(ui, "Повторить подключение", true).clicked() {
-                self.submit(Command::Connect);
+            let unavailable = matches!(status, Some(Known(MissingOwner) | Failed));
+            if !unavailable {
+                ui.add_enabled_ui(!matches!(status, Some(Waiting)), |ui| {
+                    if self.client.is_none() {
+                        if p.action(ui, "Подключиться к Telegram", true).clicked() {
+                            self.connect(ui.ctx());
+                        }
+                    } else if p.action(ui, "Повторить подключение", true).clicked()
+                    {
+                        self.submit(Command::Connect);
+                    }
+                });
             }
-            if p.action(ui, "Аккаунты", false).clicked() {
+            if p.action(ui, "Аккаунты", unavailable).clicked() {
                 self.go(Page::Accounts);
             }
             if self.local.is_some() && p.action(ui, "Локальный плеер", false).clicked()
@@ -1977,6 +2009,46 @@ mod tests {
             out.textures_delta.clear();
             out
         }
+        fn wait_for_labels(&mut self, ready: &str, required: &[(&str, usize)]) {
+            let start = Instant::now();
+            loop {
+                let out = self.draw(vec![]);
+                let visible = |label: &str| {
+                    out.shapes
+                        .iter()
+                        .filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label))
+                        .count()
+                };
+                if visible(ready) > 0 {
+                    for &(label, count) in required {
+                        assert_eq!(visible(label), count, "{label}");
+                    }
+                    return;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "missing {ready}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn assert_selected_slot(&mut self, slot: u64) {
+            let out = self.draw(vec![]);
+            let center = |label: &str| {
+                out.shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.pos + t.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label}"))
+            };
+            let selected = center("Выбрано");
+            for n in 1..=7 {
+                let row = center(&format!("Место №{n}"));
+                assert!(selected.x > row.x);
+                assert_eq!((selected.y - row.y).abs() < 22., n == slot);
+            }
+        }
         fn click(&mut self, label: &str) {
             self.draw(vec![]);
             let out = self.draw(vec![]);
@@ -2464,19 +2536,21 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
             app.app.poll(&app.ctx);
         }
+        app.wait_for_labels(
+            "Есть запись Oblique. Telegram проверит сеанс при подключении.",
+            &[("Место №7", 1), ("Место свободно. Вход не выполнен.", 0)],
+        );
+        assert!(app.app.client.is_none() && app.app.model.commands.is_empty());
         app.click("Аккаунты");
-        let rendered = |lab: &mut Lab, expected: &str| {
-            for _ in 0..50 {
-                if lab.draw(vec![]).shapes.iter().any(
-                    |shape| matches!(&shape.shape, Shape::Text(t) if t.galley.text() == expected),
-                ) {
-                    return true;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            false
-        };
-        assert!(rendered(&mut app, "Записи сеансов Oblique  7 из 7"));
+        app.wait_for_labels(
+            "Записи сеансов Oblique  7 из 7",
+            &[
+                ("Запись сеанса", 7),
+                ("Выбрано", 1),
+                ("Вход не выполнен", 0),
+            ],
+        );
+        app.assert_selected_slot(7);
         app.click("Изменить порядок");
         app.click("Ниже");
         app.click("Отменить");
@@ -2484,6 +2558,8 @@ mod tests {
         app.click("Изменить порядок");
         app.click("Ниже");
         app.click("Сохранить порядок");
+        app.wait_for_labels("Записи сеансов Oblique  7 из 7", &[("Выбрано", 1)]);
+        app.assert_selected_slot(7);
         let reordered = [2, 7, 4, 3, 6, 5, 1];
         assert_eq!(app.app.settings.slots, reordered);
         assert_eq!(app.app.settings.active, 7);
@@ -2525,6 +2601,67 @@ mod tests {
         }
         local.finish();
     }
+    #[test]
+    fn offline_slot_without_an_owner_offers_a_switch_instead_of_connect() {
+        use oblique_store::Record;
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&temp).unwrap().join("synthetic");
+        let mut app = Lab::new(root.clone(), false);
+        app.app.startup.lab = false;
+        let initial = Settings {
+            slots: vec![1, 4, 2, 7, 6, 5, 3],
+            active: 7,
+            ..Default::default()
+        };
+        let (local, settings) = Local::unlock(
+            &root,
+            Zeroizing::new("synthetic test phrase".into()),
+            true,
+            initial,
+            app.ctx.clone(),
+        )
+        .unwrap();
+        app.app.local = Some(local);
+        app.app.settings = settings;
+        app.app.reset_slot(7);
+        let empty = "Место свободно. Вход не выполнен.";
+        app.wait_for_labels(empty, &[("Подключиться к Telegram", 1)]);
+        app.app
+            .local
+            .as_ref()
+            .unwrap()
+            .store
+            .write(Record::Session(7), b"synthetic orphan")
+            .unwrap();
+        // A worker can disappear without a page change. A previous snapshot
+        // must no longer describe this place as available after that event.
+        app.app.worker_lost(&app.ctx, tg::Failure::Stopped);
+        app.wait_for_labels(
+            "Нет привязки владельца. Выберите другое место в «Аккаунтах».",
+            &[
+                (empty, 0),
+                ("Подключиться к Telegram", 0),
+                ("Повторить подключение", 0),
+                ("Аккаунты", 1),
+            ],
+        );
+        app.click("Аккаунты");
+        app.wait_for_labels("Нет привязки", &[("Вход не выполнен", 6), ("Выбрано", 1)]);
+        app.assert_selected_slot(7);
+        assert!(app.app.client.is_none() && app.app.model.commands.is_empty());
+        let local = app.app.local.take().unwrap();
+        assert_eq!(
+            local
+                .store
+                .read(Record::Session(7))
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"synthetic orphan"
+        );
+        local.finish();
+    }
+
     #[test]
     fn interrupted_second_import_preserves_prior_checkpoint_and_seven_vault_slots() {
         use oblique_store::Record;
@@ -2847,6 +2984,18 @@ mod tests {
                 lab.app.settings.theme.opacity,
                 Settings::default().theme.opacity
             );
+            lab.wait_for_labels(
+                "Место свободно. Вход не выполнен.",
+                &[("Место №7", 1), ("Аккаунт №7", 0)],
+            );
+            lab.click("Аккаунты");
+            lab.wait_for_labels(
+                "Записи сеансов Oblique  0 из 7",
+                &[("Вход не выполнен", 7), ("Выбрано", 1), ("Активный", 0)],
+            );
+            lab.assert_selected_slot(7);
+            lab.click("Место №7");
+            assert_eq!(lab.app.page, Page::Login);
             assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
             let local = lab.app.local.take().unwrap();
             for slot in 1..=7 {

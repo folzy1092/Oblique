@@ -23,6 +23,12 @@ pub struct Overview {
     order: Option<Vec<u64>>,
 }
 
+pub enum OfflineStatus {
+    Known(LocalStatus),
+    Waiting,
+    Failed,
+}
+
 pub enum Choice {
     Switch(u64),
     SaveOrder(Vec<u64>),
@@ -57,6 +63,17 @@ fn next_free(snapshot: &[(u64, LocalStatus)], active: u64) -> Option<u64> {
 }
 
 impl Overview {
+    /// Unlocked Oblique vault only. Presence never proves validity or grants
+    /// access. The worker independently checks the owner at connection time.
+    pub fn offline_status(&mut self, local: &Local, slot: u64) -> OfflineStatus {
+        self.check(local, &[slot]);
+        match &self.check {
+            Check::Ready(snapshot) => OfflineStatus::Known(snapshot[0].1),
+            Check::Failed => OfflineStatus::Failed,
+            Check::New | Check::Waiting(_) => OfflineStatus::Waiting,
+        }
+    }
+
     fn check(&mut self, local: &Local, slots: &[u64]) {
         if matches!(&self.check, Check::Ready(data) if !data.iter().map(|&(s,_)|s).eq(slots.iter().copied()))
         {
@@ -89,9 +106,7 @@ impl Overview {
         can_add: bool,
     ) -> Option<Choice> {
         if let Some(order) = &mut self.order {
-            ui.label(
-                "Изменится только порядок в списке. Данные и активный аккаунт останутся на месте.",
-            );
+            ui.label("Изменится только порядок в списке. Данные и выбранное место сохранятся.");
             let mut cancel = false;
             let save = ui
                 .horizontal_wrapped(|ui| {
@@ -119,9 +134,9 @@ impl Overview {
                     {
                         change = Some((i, i + 1));
                     }
-                    ui.label(format!("Аккаунт №{slot}"));
+                    ui.label(format!("Место №{slot}"));
                     if slot == active {
-                        ui.strong("Активный");
+                        ui.strong("Выбрано");
                     }
                 });
             }
@@ -189,7 +204,7 @@ impl Overview {
             let label = match status {
                 Some(LocalStatus::SessionRecord) => "Запись сеанса",
                 Some(LocalStatus::Bound) => "Тот же владелец",
-                Some(LocalStatus::Unbound) => "Свободно",
+                Some(LocalStatus::Unbound) => "Вход не выполнен",
                 Some(LocalStatus::MissingOwner) => "Нет привязки",
                 None => "Не проверено",
             };
@@ -201,14 +216,14 @@ impl Overview {
                             egui::vec2(width, 44.),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
-                                p.action(ui, &format!("Аккаунт №{slot}"), slot == active)
+                                p.action(ui, &format!("Место №{slot}"), slot == active)
                                     .clicked()
                             },
                         )
                         .inner;
                     ui.vertical(|ui| {
                         if slot == active {
-                            ui.strong("Активный");
+                            ui.strong("Выбрано");
                         } else {
                             ui.add_space(
                                 (44. - ui.text_style_height(&egui::TextStyle::Body)) * 0.5,
