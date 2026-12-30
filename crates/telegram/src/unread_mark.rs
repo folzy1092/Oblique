@@ -13,7 +13,7 @@ use crate::{Dialog, Event, GroupInfo, PeerId, chats, mute::Stamp};
 const MAX_DIALOGS: usize = 40_000;
 
 struct Snapshot {
-    date: i32,
+    stamp: Stamp,
     marked: Option<bool>,
     unavailable: bool,
 }
@@ -36,7 +36,7 @@ impl Loaded {
                 self.0.insert(
                     dialog.peer,
                     Snapshot {
-                        date: stamp.date,
+                        stamp,
                         marked: dialog.unread_mark,
                         unavailable,
                     },
@@ -59,7 +59,9 @@ impl Loaded {
                 // the old value must be confirmed by a newer packet.
                 current.unavailable = unavailable;
                 current.marked = None;
-                current.date = current.date.max(stamp.date);
+                if stamp.date > current.stamp.date {
+                    current.stamp = stamp;
+                }
             }
         }
     }
@@ -83,16 +85,12 @@ impl Loaded {
             let Some(current) = self.0.get_mut(&peer) else {
                 continue;
             };
-            if current.unavailable || (stamp.live && stamp.date < current.date) {
+            if current.unavailable {
                 continue;
             }
-            // No pts on this update. Like mute overrides, compare the outer
-            // packet second against the snapshot, including no-op updates.
-            let mut next = Some(update.unread);
-            if !stamp.live || (stamp.date == current.date && current.marked != next) {
-                next = None;
-            }
-            current.date = current.date.max(stamp.date);
+            let next = current
+                .stamp
+                .reconcile(stamp, current.marked, Some(update.unread), None);
             if next != current.marked {
                 pending.entry(peer.0).or_insert(current.marked);
                 current.marked = next;

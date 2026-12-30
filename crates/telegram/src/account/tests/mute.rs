@@ -249,7 +249,7 @@ async fn old_packets_cannot_replace_snapshots_and_ties_revoke_before_emission() 
     c.mutes
         .watch(&mut rows, SystemTime::UNIX_EPOCH + Duration::from_secs(100));
     let change = |date, value| packet(date, vec![personal(target(ID), value)]);
-    c.process(change(99, Some(22))).await.unwrap();
+    c.process(change(99, Some(0))).await.unwrap();
     assert!(events.try_recv().is_err());
     c.process(change(100, Some(i32::MAX))).await.unwrap();
     expect(&mut events, Unknown);
@@ -353,5 +353,27 @@ async fn rejoined_group_needs_a_new_snapshot_even_for_the_previous_value() {
             mute: Explicit(Forever)
         })
     ));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn fast_snapshot_clock_cannot_keep_a_stale_mute() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![page(&[Some(i32::MAX)])])).await;
+    let (mut rows, _) = chats::dialogs(&c.wire, false, Cursor::Start, &mut c.boxes)
+        .await
+        .unwrap();
+    c.mutes
+        .watch(&mut rows, SystemTime::UNIX_EPOCH + Duration::from_secs(700));
+    let change = |date, value| packet(date, vec![personal(target(ID), Some(value))]);
+    c.process(change(99, i32::MAX)).await.unwrap();
+    assert!(events.try_recv().is_err());
+    c.process(change(100, 0)).await.unwrap();
+    expect(&mut events, Unknown);
+    c.process(change(101, i32::MAX)).await.unwrap();
+    assert!(events.try_recv().is_err());
+    c.process(change(701, 0)).await.unwrap();
+    expect(&mut events, Explicit(Audible));
+    c.process(change(699, i32::MAX)).await.unwrap();
     assert!(events.try_recv().is_err());
 }
