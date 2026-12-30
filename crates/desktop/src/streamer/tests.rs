@@ -84,6 +84,7 @@ fn an_uncertain_kind_of_chat_is_hidden_when_either_kind_is() {
             admin: Box::new([]),
             personal: None,
             defaults: None,
+            community: false,
         })
     };
     assert!(mode.list(PeerId(-7), Some(&known(GroupKind::Group))).all());

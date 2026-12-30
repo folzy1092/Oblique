@@ -30,6 +30,7 @@ fn group(kind: GroupKind) -> std::sync::Arc<GroupInfo> {
         admin: Box::new([]),
         personal: None,
         defaults: None,
+        community: false,
     })
     .into()
 }

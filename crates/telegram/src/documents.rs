@@ -1,6 +1,10 @@
 //! Explicit downloads of text and still image documents in ordinary user dialogs.
 //! No URL, filesystem path, file reference or access hash comes from the UI.
-use crate::{Event, Failure, MessageId, PeerId, chats, wire::Wire};
+use crate::{
+    Event, Failure, MessageId, PeerId, chats,
+    transfer_plan::{self, Observation, Permission, TransferPlan},
+    wire::Wire,
+};
 use grammers_client::tl::{enums as e, functions as f, types as t};
 use grammers_session::Session;
 use std::{
@@ -10,7 +14,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const LIMIT: i32 = 256 * 1024;
+const LIMIT: i32 = transfer_plan::MAX_BYTES as i32;
 const MAX_SELECTIONS: usize = 2048;
 type Key = (PeerId, MessageId);
 
@@ -26,6 +30,16 @@ impl DocumentKind {
     /// Apply the same bound to the decoder's actual header before allocating.
     pub fn valid_dimensions(w: u32, h: u32) -> bool {
         (1..=2048).contains(&w) && (1..=2048).contains(&h) && w * h <= 2 * 1024 * 1024
+    }
+
+    fn storage_matches(self, storage: &e::storage::FileType) -> bool {
+        use e::storage::FileType;
+        matches!(
+            (self, storage),
+            (Self::Text, FileType::FileUnknown)
+                | (Self::Png, FileType::FilePng)
+                | (Self::Jpeg, FileType::FileJpeg)
+        )
     }
 
     fn accepts(self, storage: e::storage::FileType, bytes: &[u8]) -> bool {
@@ -46,7 +60,7 @@ impl DocumentKind {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Metadata {
     key: Key,
     owner: i64,
@@ -277,7 +291,7 @@ impl Selections {
         {
             return Err(Failure::Changed);
         }
-        // Single bounded transfer on the existing account queue. No retries,
+        // One bounded transfer on the existing account queue. No retries,
         // authorization export, cross-DC migration, or parallel sender.
         let bytes = tokio::time::timeout(Duration::from_secs(15), fetch(wire, expected, ticket))
             .await
@@ -342,6 +356,9 @@ async fn revalidate(
 ) -> Result<t::InputDocumentFileLocation, Failure> {
     let (peer, id) = expected.key;
     active(ticket).await?;
+    if wire.session.home_dc_id()? != expected.dc {
+        return Err(Failure::Changed);
+    }
     check_direct(wire, peer, expected.owner).await?;
     active(ticket).await?;
     let batch = wire
@@ -356,7 +373,10 @@ async fn revalidate(
         return Err(Failure::Changed);
     };
     let (meta, file) = metadata(m, expected.owner).ok_or(Failure::Changed)?;
-    if &meta != expected {
+    if &meta != expected
+        || wire.session.owner()? != Some(expected.owner)
+        || wire.session.home_dc_id()? != expected.dc
+    {
         return Err(Failure::Changed);
     }
     Ok(t::InputDocumentFileLocation {
@@ -367,32 +387,94 @@ async fn revalidate(
     })
 }
 
+fn transfer_observation(expected: &Metadata) -> Observation<'_, Metadata> {
+    // Only called after a successful authenticated revalidation of this exact metadata.
+    Observation {
+        revision: expected,
+        size: Some(expected.size as u64),
+        permission: if expected.out {
+            Permission::OwnFile
+        } else {
+            Permission::OrdinaryAttachment
+        },
+    }
+}
+
+fn transfer_failure(error: transfer_plan::Error) -> Failure {
+    match error {
+        transfer_plan::Error::Denied => Failure::Denied,
+        transfer_plan::Error::Changed => Failure::Changed,
+        transfer_plan::Error::Stale | transfer_plan::Error::Terminal => Failure::Stale,
+        _ => Failure::Unsupported,
+    }
+}
+
 async fn fetch(
     wire: &Wire,
     expected: &Metadata,
     ticket: &Weak<()>,
 ) -> Result<Zeroizing<Vec<u8>>, Failure> {
-    let location = revalidate(wire, expected, ticket).await?;
-    active(ticket).await?;
-    let response = wire
-        .checked(&f::upload::GetFile {
-            precise: false,
-            cdn_supported: false,
-            location: location.into(),
-            offset: 0,
-            limit: LIMIT,
-        })
-        .await?;
-    let e::upload::File::File(file) = response else {
-        return Err(Failure::Unsupported);
-    };
-    let bytes = Zeroizing::new(file.bytes);
-    // Never infer a different type from a mismatched reply. The preview
+    let mut location = revalidate(wire, expected, ticket).await?;
+    let mut plan = TransferPlan::new(transfer_observation(expected)).map_err(transfer_failure)?;
+    // Capacity is fixed to the admitted size before any network file bytes arrive.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(expected.size));
+    let mut mtime = None;
+    let mut storage = None;
+    loop {
+        active(ticket).await?;
+        let Some(range) = plan
+            .next(transfer_observation(expected), bytes.len() as u64)
+            .map_err(transfer_failure)?
+        else {
+            break;
+        };
+        let response = wire
+            .checked(&f::upload::GetFile {
+                precise: false,
+                cdn_supported: false,
+                location: location.into(),
+                offset: range.offset() as i64,
+                limit: range.limit() as i32,
+            })
+            .await?;
+        let e::upload::File::File(file) = response else {
+            return Err(Failure::Unsupported);
+        };
+        let chunk = Zeroizing::new(file.bytes);
+        if !expected.kind.storage_matches(&file.r#type)
+            || chunk.len() != range.expected()
+            || mtime.is_some_and(|prior| prior != file.mtime)
+        {
+            return Err(Failure::Unsupported);
+        }
+        mtime = Some(file.mtime);
+        storage = Some(file.r#type);
+        // Postcheck this range; this exact refreshed proof also serves as the
+        // next range's precheck, with no intermediate external operation.
+        location = revalidate(wire, expected, ticket).await?;
+        active(ticket).await?;
+        plan.accept(
+            &range,
+            transfer_observation(expected),
+            bytes.len() as u64,
+            &chunk,
+            |offset, data| {
+                if offset != bytes.len() as u64 {
+                    return None;
+                }
+                bytes.extend_from_slice(data);
+                Some(bytes.len() as u64)
+            },
+        )
+        .map_err(transfer_failure)?;
+    }
+    plan.finish(transfer_observation(expected), bytes.len() as u64)
+        .map_err(transfer_failure)?;
+    // No bytes escape until the complete type/signature passes. The preview
     // worker must additionally decode the entire image before displaying it.
-    if bytes.len() != expected.size || !expected.kind.accepts(file.r#type, &bytes) {
+    if !storage.is_some_and(|kind| expected.kind.accepts(kind, &bytes)) {
         return Err(Failure::Unsupported);
     }
-    revalidate(wire, expected, ticket).await?;
     active(ticket).await?;
     Ok(bytes)
 }

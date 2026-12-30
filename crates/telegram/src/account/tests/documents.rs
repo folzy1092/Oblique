@@ -433,3 +433,155 @@ async fn image_download_checks_type_signature_and_permissions_before_release() {
         }
     }
 }
+
+const RANGE: usize = 64 * 1024;
+fn ranged_message(size: usize, reference: u8) -> t::Message {
+    let mut row = message(dc(), reference);
+    let Some(e::MessageMedia::Document(media)) = &mut row.media else {
+        panic!()
+    };
+    let Some(e::Document::Document(file)) = &mut media.document else {
+        panic!()
+    };
+    file.size = size as i64;
+    row
+}
+
+#[tokio::test]
+async fn bounded_ranges_refresh_reference_and_assemble_exact_tail() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for size in [1, RANGE - 1, RANGE, RANGE + 1, 4 * RANGE - 1, 4 * RANGE] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let expected = vec![b'x'; size];
+        let mut script = vec![
+            (USER, Ok(full(false))),
+            (ROW, Ok(rows(Some(ranged_message(size, 2))))),
+        ];
+        for (i, chunk) in expected.chunks(RANGE).enumerate() {
+            script.push((FILE, Ok(bytes(chunk))));
+            script.push((USER, Ok(full(false))));
+            script.push((ROW, Ok(rows(Some(ranged_message(size, 3 + i as u8))))));
+        }
+        let execute = scripted(script);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let rpc: Script = Box::new(move |raw| {
+            if u32::from_le_bytes(raw[..4].try_into().unwrap()) == FILE {
+                let req = f::upload::GetFile::from_boxed_bytes(&raw).unwrap();
+                let i = count.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(req.offset, (i * RANGE) as i64);
+                assert_eq!(
+                    req.limit,
+                    if size <= RANGE {
+                        4 * RANGE as i32
+                    } else {
+                        RANGE as i32
+                    }
+                );
+                assert!(!req.precise && !req.cdn_supported);
+                assert!(
+                    matches!(req.location,e::InputFileLocation::InputDocumentFileLocation(l) if l.id==42 && l.file_reference==[2+i as u8])
+                );
+            }
+            execute(raw)
+        });
+        let mut c = authorized_fixture(&a, rpc).await;
+        let raw = ranged_message(size, 1).into();
+        c.targets.observe(&raw, 5).unwrap();
+        let doc = c.targets.documents.get(&raw, dc()).unwrap();
+        let consent = Arc::new(());
+        c.command(request(&doc, &consent)).await.unwrap();
+        assert!(
+            matches!(events.try_recv(),Ok(Event::Downloaded{bytes,document,..}) if bytes.as_slice()==expected.as_slice() && document==doc)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), size.div_ceil(RANGE));
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn ranges_fail_closed_on_revocation_revision_mtime_type_tail_or_cancel() {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let size = RANGE + 2;
+    for variant in 0..7 {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let first = bytes(&vec![b'a'; RANGE]);
+        let raw = ranged_message(size, 1);
+        let row = rows(Some(ranged_message(size, 2)));
+        let mut script = vec![
+            (USER, Ok(full(false))),
+            (ROW, Ok(row.clone())),
+            (FILE, Ok(first)),
+        ];
+        if variant != 6 {
+            script.push((USER, Ok(full(variant == 0))));
+            if variant != 0 {
+                script.push((
+                    ROW,
+                    Ok(rows(Some(ranged_message(
+                        if variant == 1 { size + 1 } else { size },
+                        3,
+                    )))),
+                ));
+            }
+        }
+        if (2..=5).contains(&variant) {
+            script.push((
+                FILE,
+                Ok(e::upload::File::File(t::upload::File {
+                    r#type: if variant == 3 {
+                        e::storage::FileType::FilePng
+                    } else {
+                        e::storage::FileType::FileUnknown
+                    },
+                    mtime: if variant == 2 { 124 } else { 123 },
+                    bytes: if variant == 4 {
+                        vec![b'b']
+                    } else {
+                        vec![b'b'; 2]
+                    },
+                })
+                .to_bytes()),
+            ));
+            if variant == 5 {
+                script.push((USER, Ok(full(true))));
+            }
+        }
+        let execute = scripted(script);
+        let consent = Arc::new(Mutex::new(Some(Arc::new(()))));
+        let ticket = Arc::downgrade(consent.lock().unwrap().as_ref().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let holder = consent.clone();
+        let rpc: Script = Box::new(move |raw| {
+            if u32::from_le_bytes(raw[..4].try_into().unwrap()) == FILE {
+                count.fetch_add(1, Ordering::SeqCst);
+                if variant == 6 {
+                    holder.lock().unwrap().take();
+                }
+            }
+            execute(raw)
+        });
+        let mut c = authorized_fixture(&a, rpc).await;
+        let raw = raw.into();
+        c.targets.observe(&raw, 5).unwrap();
+        let doc = c.targets.documents.get(&raw, dc()).unwrap();
+        assert!(
+            c.command(Command::Download {
+                document: doc,
+                ticket
+            })
+            .await
+            .is_err(),
+            "variant {variant}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            if (2..=5).contains(&variant) { 2 } else { 1 }
+        );
+        assert!(events.try_recv().is_err());
+    }
+}
