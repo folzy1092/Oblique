@@ -63,6 +63,12 @@ fn next_free(snapshot: &[(u64, LocalStatus)], active: u64) -> Option<u64> {
 }
 
 impl Overview {
+    /// A failed answer or a pending receiver belongs to the old writer.
+    /// Keep any unconfirmed ordering until the user saves or cancels it.
+    pub fn refresh(&mut self) {
+        self.check = Check::New;
+    }
+
     /// Unlocked Oblique vault only. Presence never proves validity or grants
     /// access. The worker independently checks the owner at connection time.
     pub fn offline_status(&mut self, local: &Local, slot: u64) -> OfflineStatus {

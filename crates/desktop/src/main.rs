@@ -37,6 +37,17 @@ static LAB_BUILD: &[u8] = b"oblique-qa-v1 --lab";
 
 const ID: &str = "io.github.folzy1092.Oblique";
 
+/// Logical layout in viewport points. A galley's origin is the alignment
+/// anchor, which need not be its left edge. Do not substitute glyph ink
+/// extents here: whitespace still participates in layout and click targets.
+#[cfg(any(test, feature = "lab"))]
+fn text_layout_bounds(text: &egui::epaint::TextShape) -> egui::Rect {
+    text.galley
+        .rect
+        .rotate_bb(egui::emath::Rot2::from_angle(text.angle))
+        .translate(text.pos.to_vec2())
+}
+
 struct Startup {
     root: PathBuf,
     lab: bool,

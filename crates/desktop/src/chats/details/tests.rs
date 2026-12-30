@@ -100,7 +100,7 @@ fn position(output: &FullOutput, label: &str) -> Option<Pos2> {
             let Shape::Text(t) = &s.shape else {
                 return None;
             };
-            let rect = Rect::from_min_size(t.pos, t.galley.size());
+            let rect = crate::text_layout_bounds(t);
             (t.galley.text() == label && s.clip_rect.contains(rect.center()))
                 .then_some(rect.center())
         })

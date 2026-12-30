@@ -129,7 +129,22 @@ def trace(window, row, seconds, smoke):
         raise RuntimeError("Missing or invalid resource samples")
 
 
-def run_trial(root, display, path, cache, plan, smoke):
+def calibrate(root, display, binaries, records):
+    """One fresh home and cache per arm. Never share pixels or trial caches."""
+    headings = {}
+    for arm, binary in sorted(binaries.items()):
+        row = records[arm] = dict(phase="spawn", metrics={}, outcome="failed")
+        try:
+            with client(root, None, display, binary, row) as window:
+                headings[arm] = window.calibrate()
+        except Exception as error:
+            row["error"] = type(error).__name__
+            raise
+        row.update(phase="complete", outcome="ok")
+    return headings
+
+
+def run_trial(root, display, path, cache, plan, smoke, headings):
     case, block, pos, arm, duration = plan
     row = dict(case=case, block=block, position=pos, arm=arm, duration_s=duration,
                phase="spawn", outcome="ok", metrics={}, samples=[], invalid_samples=[])
@@ -138,7 +153,7 @@ def run_trial(root, display, path, cache, plan, smoke):
         row["cache_files_before"] = (sum(p.is_file() for p in cache.rglob("*"))
                                      if cache is not None else 0)
         with client(root, cache, display, path, row) as window:
-            window.launch()
+            window.launch(headings)
             if duration:
                 trace(window, row, duration, smoke)
             else:
@@ -180,6 +195,7 @@ def metadata(suite, builds, display):
                   python=platform.python_version(), pillow=PIL.__version__,
                   xdotool=version(["xdotool", "version"], r"([\d.]+)"),
                   xserver=version(["xdpyinfo"], r"vendor release number:\s*(\d+)")),
+        heading_protocol="per-arm calibration, exact source before click and target after click",
         display="private Xvfb 1920x1080x24 96 DPI", window=[WIDTH, HEIGHT],
         fixture="--lab offline, first slot, 10000 dialogs, 100000 messages in first chat",
         cache="fresh XDG directories per launch, only XDG_CACHE_HOME reused for warm traces",
@@ -223,10 +239,16 @@ def main():
     with TemporaryDirectory(prefix="oblique-perf-") as folder, \
             server(Path(folder)) as display, (out / "trials.jsonl").open("x") as log:
         save(out / "run.json", metadata(args.suite, builds, display))
+        records = {}
+        try:
+            headings = calibrate(Path(folder), display, binaries, records)
+        finally:
+            save(out / "calibration.json", records)
         for plan in schedule(args.suite, paired):
             case, _, _, arm, _ = plan
             cache = Path(folder) / ("cache-" + arm) if smoke or case != "cold" else None
-            row = run_trial(Path(folder), display, binaries[arm], cache, plan, smoke)
+            row = run_trial(Path(folder), display, binaries[arm], cache, plan, smoke,
+                            headings[arm])
             if case == ("cold" if smoke else "prime"):
                 if row["outcome"] == "ok":
                     primed.add(arm)

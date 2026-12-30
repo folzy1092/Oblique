@@ -7,11 +7,11 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from metrics import HZ, distribution, process_tree, resource_metrics, schedule, summarize
-from stand import LAB, environment, server
-from x11 import identify, run_trial, validate_pair
+from stand import LAB, ROW_ONE, ROW_TWO, Window, environment, server
+from x11 import calibrate, identify, run_trial, validate_pair
 
 
 class Protocol(unittest.TestCase):
@@ -52,7 +52,8 @@ class Protocol(unittest.TestCase):
 
     def test_timeout_redacts_exception_text(self):
         with patch("x11.client", side_effect=TimeoutError("private detail")):
-            row = run_trial(None, None, None, None, ("cold", 1, 1, "B", 0), True)
+            row = run_trial(None, None, None, None, ("cold", 1, 1, "B", 0), True,
+                            (b"first", b"second"))
         self.assertEqual(row["outcome"], "timeout")
         self.assertNotIn("private detail", json.dumps(row))
 
@@ -66,6 +67,109 @@ class Protocol(unittest.TestCase):
         samples[1]["ticks"] = -1
         with self.assertRaises(ValueError):
             resource_metrics(samples)
+
+
+class Headings(unittest.TestCase):
+    def setUp(self):
+        self.clock = 0.0
+        self.window = Window(None, {}, 0, {"metrics": {}})
+        self.window.window = "1"
+        self.window.first_content = Mock()
+        self.window.click_row = Mock()
+        self.window.xdo = Mock()
+
+        def advance(seconds):
+            self.clock += seconds
+
+        for name, action in (("monotonic", lambda: self.clock), ("sleep", advance)):
+            stub = patch("stand." + name, action)
+            stub.start()
+            self.addCleanup(stub.stop)
+
+    def test_layout_and_partial_frames_do_not_complete_click(self):
+        events = []
+
+        def observe(region):
+            state = next(states)
+            events.append(state)
+            return state
+
+        states = iter(["layout", "one", "partial", "two", "two", "partial", "one"])
+        self.window.digest = observe
+        self.window.click_row.side_effect = events.append
+        self.window.launch(("one", "two"))
+        self.assertEqual(events, ["layout", "one", ROW_TWO, "partial", "two",
+                                  "two", ROW_ONE, "partial", "one"])
+        metrics = self.window.row["metrics"]
+        self.assertAlmostEqual(metrics["open_chat_ms"], 5)
+        self.assertAlmostEqual(metrics["interactive_ms"], 10)
+        self.assertAlmostEqual(metrics["return_chat_ms"], 5)
+        self.assertNotIn("heading_check", self.window.row)
+
+    def test_prior_mismatch_times_out_without_click(self):
+        self.window.digest = lambda region: "two"
+        with self.assertRaises(TimeoutError):
+            self.window.launch(("one", "two"))
+        self.window.click_row.assert_not_called()
+        self.assertEqual(self.window.row["heading_check"], "before_click")
+        self.assertNotIn("open_chat_ms", self.window.row["metrics"])
+
+    def test_unrelated_change_after_click_is_not_success(self):
+        self.window.digest = lambda region: "animation" if self.window.click_row.called else "one"
+        with self.assertRaises(TimeoutError):
+            self.window.launch(("one", "two"))
+        self.window.click_row.assert_called_once_with(ROW_TWO)
+        self.assertEqual(self.window.row["heading_check"], "after_click")
+        self.assertNotIn("interactive_ms", self.window.row["metrics"])
+
+    def test_calibration_ignores_transient_and_slow_source(self):
+        clicks = []
+        self.window.click_row.side_effect = lambda row: clicks.append((row, self.clock))
+
+        def observe(region):
+            if not clicks:
+                return "layout" if self.clock < 0.15 else "one"
+            row, start = clicks[-1]
+            if self.clock - start < 0.5:
+                return "one" if row == ROW_TWO else "two"
+            return "two" if row == ROW_TWO else "one"
+
+        self.window.digest = observe
+        self.assertEqual(self.window.calibrate(), ("one", "two"))
+        self.assertEqual([r for r, _ in clicks], [ROW_TWO, ROW_ONE, ROW_TWO, ROW_ONE])
+        self.assertGreaterEqual(clicks[0][1], 0.5)
+
+    def test_degenerate_or_inconsistent_calibration_fails(self):
+        self.window.digest = lambda region: "one"
+        with self.assertRaises(TimeoutError):
+            self.window.calibrate()
+        self.window.stable_heading = Mock(side_effect=["one", "two", "one", "other"])
+        with self.assertRaises(RuntimeError):
+            self.window.calibrate()
+        with self.assertRaises(RuntimeError):
+            self.window.open_chat(ROW_ONE, "one", "one")
+
+    @patch("x11.client")
+    def test_each_arm_learns_its_own_pair_outside_trial_caches(self, client):
+        client.return_value.__enter__.return_value.calibrate.side_effect = [
+            ("a1", "a2"), ("b1", "b2")]
+        records = {}
+        results = calibrate("tmp", "display", {"B": 2, "A": 1}, records)
+        self.assertEqual(results, {"A": ("a1", "a2"), "B": ("b1", "b2")})
+        self.assertEqual([c.args[:4] for c in client.call_args_list],
+                         [("tmp", None, "display", i) for i in (1, 2)])
+        self.assertEqual([r["outcome"] for r in records.values()], ["ok", "ok"])
+        self.assertNotIn("a1", json.dumps(records))
+
+    @patch("x11.client", side_effect=TimeoutError("private"))
+    def test_calibration_failure_is_recorded_and_propagated(self, client):
+        records = {}
+        with self.assertRaises(TimeoutError):
+            calibrate("tmp", "display", {"A": 1, "B": 2}, records)
+        self.assertEqual(records["A"]["outcome"], "failed")
+        self.assertEqual(records["A"]["error"], "TimeoutError")
+        self.assertNotIn("private", json.dumps(records))
+        self.assertNotIn("B", records)
 
 
 class Isolation(unittest.TestCase):

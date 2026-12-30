@@ -401,7 +401,7 @@ fn picker_with_live_preview_and_completed_thumbnails() {
                 .any(|id| *id != TextureId::Managed(0));
             let header = output.shapes.iter().find_map(|s| match &s.shape {
                 Shape::Text(t) if t.galley.text() == "Анимированные обои" => {
-                    Some(t.pos + t.galley.size() * 0.5)
+                    Some(t.pos + t.galley.rect.center().to_vec2())
                 }
                 _ => None,
             });

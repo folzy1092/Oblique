@@ -189,7 +189,7 @@ impl Picker {
                 if let Shape::Text(text) = &s.shape
                     && text.galley.text() == label
                 {
-                    Some(text.pos + text.galley.size() * 0.5)
+                    Some(text.pos + text.galley.rect.center().to_vec2())
                 } else {
                     None
                 }

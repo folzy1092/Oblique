@@ -196,7 +196,7 @@ fn measure(output: &egui::FullOutput, next: Next, viewport: Rect) -> Check<Frame
         let egui::Shape::Text(text) = &shape.shape else {
             continue;
         };
-        let bounds = Rect::from_min_size(text.pos, text.galley.size());
+        let bounds = crate::text_layout_bounds(text);
         let clip = shape.clip_rect.intersect(viewport);
         if !bounds.intersects(clip) {
             continue;
@@ -212,6 +212,12 @@ fn measure(output: &egui::FullOutput, next: Next, viewport: Rect) -> Check<Frame
             profile_visible |= label == "Загружено сообщений";
             if let Click(target) = next
                 && label == target
+                && !text.galley.elided
+                && text.opacity_factor > 0.
+                && bounds.is_positive()
+                && clip
+                    .expand(0.5 / output.pixels_per_point)
+                    .contains_rect(bounds)
                 && click.replace(bounds.center()).is_some()
             {
                 return Err("Ambiguous wizard control");
@@ -637,6 +643,78 @@ mod tests {
     use super::*;
     use eframe::App as _;
     use egui::{Color32, ColorImage};
+
+    #[test]
+    fn aligned_layout_and_click_follow_the_drawn_galley_inside_its_clip() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(920., 520.));
+        for (align, offset) in [
+            (egui::Align::LEFT, 0.),
+            (egui::Align::Center, 0.5),
+            (egui::Align::RIGHT, 1.),
+        ] {
+            let mut expected = Rect::NOTHING;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.label(LAB);
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        "17 КиБ / 2739 МиБ".into(),
+                        egui::FontId::proportional(16.),
+                        Color32::WHITE,
+                    );
+                    job.halign = align;
+                    let galley = ui.painter().layout_job(job);
+                    let pos = egui::pos2(420., 200.);
+                    expected = Rect::from_min_size(
+                        pos - egui::vec2(offset * galley.size().x, 0.),
+                        galley.size(),
+                    );
+                    ui.painter().with_clip_rect(expected.expand(1.)).galley(
+                        pos,
+                        galley,
+                        Color32::WHITE,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            let target = Click("17 КиБ / 2739 МиБ");
+            let layout = measure(&output, target, viewport).unwrap();
+            let center = layout.click.unwrap();
+            assert!(
+                center.distance(expected.center()) <= 0.51,
+                "{align:?} {center:?} {expected:?}"
+            );
+            let [bounds, _] = layout.text_bounds.last().unwrap();
+            for (actual, expected) in bounds.iter().zip(rect(expected)) {
+                assert!((actual - expected).abs() <= 0.51);
+            }
+            let shape = output.shapes.last_mut().unwrap();
+            let egui::Shape::Text(text) = &mut shape.shape else {
+                panic!()
+            };
+            text.angle = std::f32::consts::FRAC_PI_2;
+            let rotated = crate::text_layout_bounds(text);
+            assert!((rotated.width() - expected.height()).abs() < 0.05);
+            assert!((rotated.height() - expected.width()).abs() < 0.05);
+            assert!((rotated.right() - text.pos.x).abs() < 0.05);
+            assert!((rotated.top() - (text.pos.y - offset * expected.width())).abs() <= 0.51);
+            text.angle = 0.;
+            text.opacity_factor = 0.;
+            assert!(measure(&output, target, viewport).is_err());
+            let shape = output.shapes.last_mut().unwrap();
+            let egui::Shape::Text(text) = &mut shape.shape else {
+                panic!()
+            };
+            text.opacity_factor = 1.;
+            shape.clip_rect.min.x = center.x - 4.;
+            assert!(shape.clip_rect.contains(center));
+            assert!(measure(&output, target, viewport).is_err());
+        }
+    }
 
     #[test]
     fn both_capture_directories_are_private_before_graphics() {

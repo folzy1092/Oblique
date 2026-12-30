@@ -151,7 +151,7 @@ class Window:
             sleep(0.005)
         raise TimeoutError("No matching rendered frame")
 
-    def launch(self, settle=False):
+    def first_content(self):
         self.row["phase"] = "map"
         limit = monotonic() + 15
         while True:
@@ -187,20 +187,68 @@ class Window:
 
         self.await_frame(populated)
         self.row["metrics"]["content_ms"] = 1000 * (monotonic() - self.start)
+
+    def click_row(self, row):
+        self.xdo("mousemove", "--window", self.window, *row, "click", "--delay", 0, 1)
+
+    def stable_heading(self, exclude=None):
+        """Calibration only. A stalled read alone cannot establish stability."""
+        previous = None
+        count = 0
+        since = 0
+
+        def stable():
+            nonlocal previous, count, since
+            current = self.digest(HEADING)
+            now = monotonic()
+            if previous != current:
+                previous, count, since = current, 1, now
+            else:
+                count += 1
+            return current != exclude and count >= 3 and now - since >= 0.35
+
+        self.await_frame(stable)
+        return previous
+
+    def calibrate(self):
+        """Learn two reproducible headings in a separate, unmeasured process."""
+        self.first_content()
+        self.row["phase"] = "calibrate_first"
+        first = self.stable_heading()
+        self.row["phase"] = "calibrate_second"
+        self.click_row(ROW_TWO)
+        second = self.stable_heading(exclude=first)
+        for row, expected in ((ROW_ONE, first), (ROW_TWO, second), (ROW_ONE, first)):
+            self.row["phase"] = "verify_first" if row == ROW_ONE else "verify_second"
+            self.click_row(row)
+            prior = second if row == ROW_ONE else first
+            if self.stable_heading(exclude=prior) != expected:
+                raise RuntimeError("Unrepeatable dialog heading")
+        return first, second
+
+    def launch(self, headings, settle=False):
+        self.first_content()
         if settle:
-            # The first populated frame can precede final font and panel layout.
             sleep(1)
-        original = self.digest(HEADING)
+        first, second = headings
         self.row["phase"] = "open_second_chat"
-        changed = self.open_chat(ROW_TWO, original)
+        changed = self.open_chat(ROW_TWO, first, second)
         self.row["metrics"]["interactive_ms"] = 1000 * (monotonic() - self.start)
         self.row["metrics"]["open_chat_ms"] = changed
         self.row["phase"] = "return_first_chat"
-        self.row["metrics"]["return_chat_ms"] = self.open_chat(ROW_ONE, original, restore=True)
+        self.row["metrics"]["return_chat_ms"] = self.open_chat(ROW_ONE, second, first)
         self.xdo("mousemove", "--window", self.window, 696, 385)
 
-    def open_chat(self, row, original, restore=False):
+    def open_chat(self, row, previous, target):
+        if previous == target:
+            raise RuntimeError("Indistinguishable dialogs")
+        # Layout or animation frames are neither the starting state nor a result.
+        self.row["heading_check"] = "before_click"
+        self.await_frame(lambda: self.digest(HEADING) == previous)
+        self.row["heading_check"] = "after_click"
         start = monotonic()
-        self.xdo("mousemove", "--window", self.window, *row, "click", "--delay", 0, 1)
-        self.await_frame(lambda: (self.digest(HEADING) == original) == restore)
-        return (monotonic() - start) * 1000
+        self.click_row(row)
+        self.await_frame(lambda: self.digest(HEADING) == target)
+        elapsed = (monotonic() - start) * 1000
+        del self.row["heading_check"]
+        return elapsed

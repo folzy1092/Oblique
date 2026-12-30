@@ -116,7 +116,9 @@ fn lab_pointer_toggle_is_explicit_temporary_and_clears_immediately() {
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
-            Shape::Text(t) if t.galley.text() == TOGGLE => Some(t.pos + t.galley.size() * 0.5),
+            Shape::Text(t) if t.galley.text() == TOGGLE => {
+                Some(t.pos + t.galley.rect.center().to_vec2())
+            }
             _ => None,
         })
         .unwrap();

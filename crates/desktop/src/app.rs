@@ -38,6 +38,7 @@ enum Page {
 enum AfterSave {
     Switch(u64),
     Add(u64),
+    ConfirmProfile,
     Lock,
     Close,
 }
@@ -348,7 +349,9 @@ impl App {
     fn defer(&mut self, action: AfterSave) {
         // Revoke an unfinished document transfer as soon as the user
         // requests a lock, account change or exit, before the save barrier.
-        self.model.save_document = None;
+        if action != AfterSave::ConfirmProfile {
+            self.model.save_document = None;
+        }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
         if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
@@ -370,7 +373,7 @@ impl App {
             let barrier = match action {
                 AfterSave::Switch(slot) => local.prepare(&self.settings, slot, false),
                 AfterSave::Add(slot) => local.prepare(&self.settings, slot, true),
-                AfterSave::Lock | AfterSave::Close => local.flush(),
+                AfterSave::ConfirmProfile | AfterSave::Lock | AfterSave::Close => local.flush(),
             };
             if barrier.is_ok() {
                 self.pending = Some(action);
@@ -387,6 +390,12 @@ impl App {
         action: AfterSave,
         prepared: Option<Box<profile::Selection>>,
     ) {
+        // A profile-only operation can run while an earlier send is in
+        // flight. Its receipt cannot take the place of a lock/close barrier.
+        if action == AfterSave::ConfirmProfile {
+            self.advance_protection(ctx);
+            return;
+        }
         // A lock or close requested during the save reuses its barrier. The
         // destination has only been read and can still be abandoned safely.
         let action = self.protection.take().unwrap_or(action);
@@ -434,6 +443,7 @@ impl App {
                 return;
             }
             AfterSave::Switch(_) | AfterSave::Add(_) => (),
+            AfterSave::ConfirmProfile => unreachable!(),
         }
         let Some(prepared) = prepared else { return };
         let old = self.client.take();
@@ -473,7 +483,7 @@ impl App {
     fn protect_on_error(&mut self, ctx: &egui::Context, action: AfterSave) {
         if !self.save_error
             || self.local.is_none()
-            || matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
+            || !matches!(action, AfterSave::Lock | AfterSave::Close)
         {
             return;
         }
@@ -551,8 +561,11 @@ impl App {
         self.defer(action);
         self.protect_on_error(ctx, action);
     }
+    fn can_retry_write(&self) -> bool {
+        self.local.is_some() && self.job.is_none() && !self.wizard.busy() && self.pending.is_none()
+    }
     fn retry_write(&mut self, ctx: &egui::Context) {
-        if self.wizard.busy() {
+        if !self.can_retry_write() {
             return;
         }
         let Some(local) = &mut self.local else { return };
@@ -562,6 +575,7 @@ impl App {
                 .fail("Не удалось возобновить запись. Повторите попытку.");
             return;
         }
+        self.overview.refresh();
         if !self.model.drafts_ready && self.read_error {
             self.read_error = local.read(self.model.scope).is_err();
         }
@@ -569,7 +583,7 @@ impl App {
             self.confirm_exit = false;
             self.defer(action);
         } else {
-            self.save();
+            self.defer(AfterSave::ConfirmProfile);
         }
         ctx.request_repaint();
     }
@@ -954,7 +968,10 @@ impl App {
             if !restored {
                 self.wizard.report_only_notice();
             } else if self.local.is_some() {
-                self.save();
+                // The journal has been published, but the encrypted preferences
+                // may still be queued. Wait for the FIFO acknowledgement
+                // before showing success or accepting another change.
+                self.defer(AfterSave::ConfirmProfile);
             } else {
                 self.dirty(ctx);
             }
@@ -1574,7 +1591,8 @@ impl App {
                 Some(Choice::SaveOrder(order)) => {
                     self.settings.slots = order;
                     self.overview = Default::default();
-                    self.save();
+                    self.defer(AfterSave::ConfirmProfile);
+                    ui.ctx().request_repaint();
                 }
                 Some(Choice::Add) if let Some(slot) = available => {
                     self.defer(AfterSave::Add(slot));
@@ -1607,6 +1625,25 @@ impl App {
     }
 
     fn card(&mut self, ui: &mut Ui, p: Palette) {
+        // Leave an active worker's cancellation button reachable. A stopped
+        // writer must never make a journal receipt look like a saved vault.
+        if self.save_error
+            && self.local.is_some()
+            && matches!(self.page, Page::Wizard | Page::Accounts)
+            && !self.wizard.busy()
+        {
+            ui.heading(if self.page == Page::Wizard {
+                "Перенос из MawGram"
+            } else {
+                "Аккаунты"
+            });
+            ui.colored_label(p.danger, "Запись профиля не подтверждена.");
+            ui.label("Чтобы продолжить, нажмите «Повторить запись» вверху окна. Затем проверьте настройки и выбранное место.");
+            if p.action(ui, "Назад", false).clicked() {
+                self.back();
+            }
+            return;
+        }
         if self.job.is_some() {
             ui.spinner();
             ui.label("Обработка запроса…");
@@ -1834,7 +1871,7 @@ impl eframe::App for App {
                         ui.colored_label(if self.model.error { p.danger } else { p.text }, notice);
                         if ui
                             .add_enabled(
-                                !self.save_error || !self.wizard.busy(),
+                                !self.save_error || self.can_retry_write(),
                                 egui::Button::new(if self.save_error {
                                     "Повторить запись"
                                 } else if self.read_error {
@@ -1856,6 +1893,12 @@ impl eframe::App for App {
                         }
                     });
                 });
+        }
+        // A retry in the banner can start a barrier during this frame.
+        if self.pending == Some(AfterSave::ConfirmProfile) {
+            ui.label("Сохранение…");
+            ctx.request_repaint();
+            return;
         }
         if self.page != Page::Player {
             self.player.cancel_picker();
@@ -2037,7 +2080,7 @@ mod tests {
                     .iter()
                     .find_map(|s| match &s.shape {
                         Shape::Text(t) if t.galley.text() == label => {
-                            Some(t.pos + t.galley.size() * 0.5)
+                            Some(crate::text_layout_bounds(t).center())
                         }
                         _ => None,
                     })
@@ -2058,7 +2101,7 @@ mod tests {
                 .iter()
                 .find_map(|s| match &s.shape {
                     Shape::Text(text) if text.galley.text() == label => {
-                        Some(text.pos + text.galley.size() * 0.5)
+                        Some(crate::text_layout_bounds(text).center())
                     }
                     _ => None,
                 })
@@ -2076,7 +2119,7 @@ mod tests {
             self.draw(vec![Event::PointerMoved(pos), button(true)]);
             self.draw(vec![button(false)]);
             let start = Instant::now();
-            while self.app.wizard.busy() {
+            while self.app.wizard.busy() || self.app.pending == Some(AfterSave::ConfirmProfile) {
                 assert!(start.elapsed() < Duration::from_secs(10));
                 thread::sleep(Duration::from_millis(5));
                 self.app.poll(&self.ctx);
@@ -2923,6 +2966,17 @@ mod tests {
         assert!(!resumed.app.settings.paste_guard);
         resumed.click("Проверить перенос");
         assert_eq!(resumed.app.page, Page::Wizard);
+        resumed.app.local.as_ref().unwrap().stop_at_next_barrier();
+        resumed.app.defer(AfterSave::ConfirmProfile);
+        wait_for_slot(&mut resumed);
+        assert!(resumed.app.save_error && resumed.app.shield.is_none());
+        resumed.wait_for_labels(
+            "Запись профиля не подтверждена.",
+            &[("Повторить запись", 1), ("Завершить прерванный откат", 0)],
+        );
+        resumed.click("Повторить запись");
+        assert!(!resumed.app.save_error);
+        assert!(!resumed.app.settings.paste_guard);
         resumed.click("Завершить прерванный откат");
         assert!(resumed.app.settings.paste_guard);
         assert!(resumed.app.settings.import_undo.is_empty());
@@ -3561,6 +3615,127 @@ mod tests {
     }
 
     #[test]
+    fn profile_receipt_does_not_end_protection_while_a_send_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&dir).unwrap().join("confirm-lock");
+        let mut lab = slot_lab(&root, true);
+        let scope = lab.app.model.scope;
+        let store = lab.app.local.as_ref().unwrap().store.clone();
+        lab.app.client = Some(
+            Telegram::with_profile(
+                scope,
+                store,
+                tg::Credentials::new(1, "0".repeat(32)).unwrap(),
+                Network::default(),
+                Arc::new(|| {}),
+            )
+            .unwrap(),
+        );
+        let peer = tg::PeerId(1);
+        let m = &mut lab.app.model;
+        crate::model::fixture::load(m, 3, 4);
+        m.drafts.insert(1, "queued".into());
+        m.request_send(peer);
+        let Some(Command::Send { request, .. }) = m.commands.pop() else {
+            panic!()
+        };
+        lab.app.defer(AfterSave::ConfirmProfile);
+        assert_eq!(lab.app.pending, Some(AfterSave::ConfirmProfile));
+        lab.app.lock(&lab.ctx);
+        let start = Instant::now();
+        while lab.app.pending.is_some() {
+            lab.app.poll(&lab.ctx);
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(lab.app.protection, Some(AfterSave::Lock));
+        assert!(lab.app.client.is_some() && lab.app.local.is_some());
+        assert!(lab.app.model.send_requested.contains_key(&peer));
+        lab.app.model.ingest(
+            scope,
+            tg::Event::Pending {
+                request: Some(request),
+                peer,
+                random_id: 123,
+                text: "queued".into(),
+            },
+        );
+        assert!(lab.app.model.send_requested.is_empty());
+        lab.app.advance_protection(&lab.ctx);
+        assert_eq!(lab.app.pending, Some(AfterSave::Lock));
+        wait_for_slot(&mut lab);
+        assert_eq!(lab.app.page, Page::Unlock);
+        assert!(lab.app.client.is_none() && lab.app.local.is_none());
+    }
+
+    #[test]
+    fn seven_places_wait_for_writer_ack_before_claiming_import_or_switching() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = crate::lab_dir(&dir).unwrap();
+        let root = base.join("confirm");
+        let source = base.join("style.mawpreset");
+        let bytes = br#"{"format":"mawgram-preset-v1","settings":{"exd_paste_guard":false}}"#;
+        std::fs::write(&source, bytes).unwrap();
+        let mut lab = slot_lab(&root, true);
+        lab.viewport.y = 1800.;
+        let slots = lab.app.settings.slots.clone();
+        lab.app.go(Page::Wizard);
+        lab.app.wizard.stage_test_preset(&source);
+        lab.app.local.as_ref().unwrap().stop_at_next_barrier();
+        lab.click("Перенести настройки");
+        assert!(lab.app.save_error && lab.app.shield.is_none());
+        assert!(!lab.app.settings.paste_guard);
+        let (_hold, rx) = std::sync::mpsc::channel();
+        lab.app.job = Some(rx);
+        lab.app.retry_write(&lab.ctx);
+        assert!(lab.app.save_error && lab.app.pending.is_none());
+        lab.app.job = None;
+        lab.wait_for_labels(
+            "Запись профиля не подтверждена.",
+            &[
+                ("Повторить запись", 1),
+                ("Настройки сохранены. Проверьте оформление.", 0),
+                ("Откатить перенос", 0),
+            ],
+        );
+        lab.click("Повторить запись");
+        lab.wait_for_labels(
+            "Настройки сохранены. Проверьте оформление.",
+            &[("Откатить перенос", 1)],
+        );
+        assert!(!lab.app.save_error && lab.app.pending.is_none());
+        assert!(!saved_slot(&lab).paste_guard);
+        assert_eq!(saved_slot(&lab).slots, slots);
+        lab.click("Продолжить");
+        lab.click("Аккаунты");
+        lab.wait_for_labels("Место №4", &[("Выбрано", 1)]);
+        lab.click("Изменить порядок");
+        lab.click("Ниже");
+        lab.app.local.as_ref().unwrap().stop_at_next_barrier();
+        lab.click("Сохранить порядок");
+        lab.wait_for_labels(
+            "Запись профиля не подтверждена.",
+            &[("Добавить аккаунт", 0), ("Место №4", 0), ("Назад", 1)],
+        );
+        lab.click("Назад");
+        let failed = "Не удалось проверить запись Oblique. Откройте «Аккаунты».";
+        lab.wait_for_labels(failed, &[("Подключиться к Telegram", 0)]);
+        lab.click("Повторить запись");
+        lab.wait_for_labels(
+            "Место свободно. Вход не выполнен.",
+            &[(failed, 0), ("Подключиться к Telegram", 1)],
+        );
+        assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
+        lab.app.local.take().unwrap().finish();
+        drop(lab);
+        let cold = slot_lab(&root, false);
+        assert_eq!(cold.app.settings.slots, [4, 1, 2, 7, 6, 5, 3]);
+        assert_eq!(cold.app.settings.active, 1);
+        assert!(!cold.app.settings.paste_guard);
+        assert_eq!(std::fs::read(source).unwrap(), bytes);
+    }
+
+    #[test]
     fn slot_switch_lost_writer_recovers_and_protection_supersedes_pending_selection() {
         let dir = tempfile::tempdir().unwrap();
         let root = crate::lab_dir(&dir).unwrap().join("writer");
@@ -3572,6 +3747,8 @@ mod tests {
         assert!(lab.app.save_error && lab.app.shield.is_none());
         assert_eq!(saved_slot(&lab).active, 1);
         lab.app.retry_write(&lab.ctx);
+        assert_eq!(lab.app.pending, Some(AfterSave::ConfirmProfile));
+        wait_for_slot(&mut lab);
         assert!(!lab.app.save_error);
         lab.app.switch(&lab.ctx, 6);
         assert_eq!(lab.app.pending, Some(AfterSave::Switch(6)));

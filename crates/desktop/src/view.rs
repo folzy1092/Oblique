@@ -307,7 +307,7 @@ mod tests {
             output.textures_delta.clear();
             output.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Text(t) if t.galley.text() == "Повторить отметку о прочтении" => {
-                    Some(t.pos + t.galley.size() * 0.5)
+                    Some(crate::text_layout_bounds(t).center())
                 }
                 _ => None,
             })

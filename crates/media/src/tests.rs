@@ -461,7 +461,7 @@ fn native_queue_buttons_and_compact_title_are_live() {
             .iter()
             .find_map(|s| match &s.shape {
                 Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.pos + text.galley.size() * 0.5)
+                    Some(text.pos + text.galley.rect.center().to_vec2())
                 }
                 _ => None,
             })

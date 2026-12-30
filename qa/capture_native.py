@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import itertools
 import json
+import math
 import os
 from pathlib import Path, PureWindowsPath
 import platform
@@ -55,6 +56,50 @@ def sha256(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+WIZARD_STAGES = (
+    "welcome", "source", "preview", "cancelled", "accepted-preview", "report",
+    "imported", "reopened", "saved-report", "rollback", "rolled-back", "fresh-choice", "fresh",
+)
+
+
+def verify_wizard_frame(frame, index):
+    """Check every transition and click on the seven-slot synthetic path."""
+    stage = WIZARD_STAGES[index - 1]
+    require(frame["file"] == f"{index:02d}-{stage}.png", "Unexpected wizard stage")
+    selected = 7 if 6 <= index <= 10 else 1
+    require(all(type(frame[k]) is int and frame[k] == selected for k in ("slots", "active")),
+            "Unexpected synthetic roster or selection")
+    click = frame["click"]
+    if stage in ("imported", "fresh"):
+        require(click is None, "Unexpected wizard click")
+        return
+
+    def coordinates(values, length):
+        return (isinstance(values, list) and len(values) == length and
+                all(type(v) in (float, int) and math.isfinite(v) for v in values))
+
+    require(coordinates(click, 2), "Missing or invalid click")
+    scale = frame["pixels_per_point"]
+    require(all(0 <= value * scale < size for value, size in zip(click, frame["pixels"])),
+            "Click outside capture")
+    matches = 0
+    # Space-only rows may have zero width. They are never click targets.
+    tolerance = 0.5 / scale
+    for bounds, clip in frame["text_bounds"]:
+        require(coordinates(bounds, 4) and coordinates(clip, 4), "Invalid text geometry")
+        x, y, right, bottom = bounds
+        left, top, end, base = clip
+        require(x <= right and y <= bottom and left <= end and top <= base,
+                "Inverted text geometry")
+        if (x < right and y < bottom and abs(click[0] - (x + right) / 2) < 0.001
+                and abs(click[1] - (y + bottom) / 2) < 0.001):
+            require(left <= click[0] <= end and top <= click[1] <= base
+                    and min(x - left, y - top, end - right, base - bottom) >= -tolerance,
+                    "Clipped wizard control")
+            matches += 1
+    require(matches == 1, "Missing or ambiguous wizard control")
+
+
 def verify(folder, summary, args, binary_hash, target):
     manifest = folder / "frames.json"
     require(sha256(manifest) == summary["manifest_sha256"], "Manifest hash mismatch")
@@ -100,6 +145,8 @@ def verify(folder, summary, args, binary_hash, target):
                 all(abs(p - round(q * scale)) <= 1 for p, q in zip(size, case["points"])),
                 "Wrong physical dimensions")
         require(len(frame["text_bounds"]) >= 2, "Missing geometry")
+        if wizard:
+            verify_wizard_frame(frame, i)
     require(names == {p.name for p in folder.iterdir()}, "Unexpected evidence files")
 
 
