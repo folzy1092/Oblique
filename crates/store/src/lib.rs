@@ -7,6 +7,7 @@ mod roster;
 pub use drafts::{DraftMark, DraftVersion, PruneDrafts};
 pub use roster::LocalStatus;
 mod recovery;
+mod staging;
 pub use quarantine::PluginQuarantine;
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -249,69 +250,16 @@ impl Store {
             return Err(Error::Invalid);
         }
         let dir = directory(root, create)?;
-        let path = PROFILE_NAME;
-        let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .create_new(create)
-            .follow(FollowSymlinks::No);
-        #[cfg(unix)]
-        {
-            use cap_std::fs::OpenOptionsExt;
-            options
-                .mode(0o600)
-                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
-        }
-        #[cfg(windows)]
-        {
-            use cap_std::fs::OpenOptionsExt;
-            // Only the new, unpublished stage needs DELETE access for rename.
-            // Redb and recovery use duplicates of this exclusive handle.
-            options.share_mode(0);
-            if create {
-                options.access_mode(0xc001_0000);
-            }
-        }
-        if create && dir.symlink_metadata(path).is_ok() {
-            return Err(Error::Unavailable);
-        }
-        let stage = if create {
-            format!("new-{:032x}.part", u128::from_le_bytes(random()?))
-        } else {
-            path.to_owned()
-        };
-        let file = dir
-            .open_with(&stage, &options)
-            .map_err(|_| Error::Unavailable)?;
-        let result = Self::initialize(&dir, file, passphrase, create, initial);
+        staging::recover(&dir);
         if create {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let publish = result.is_ok()
-                && rustix::fs::renameat_with(
-                    &dir,
-                    stage.as_str(),
-                    &dir,
-                    path,
-                    rustix::fs::RenameFlags::NOREPLACE,
-                )
-                .is_ok();
-            #[cfg(windows)]
-            let publish = result.is_ok(); // Published through the stage handle in initialize.
-            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-            let publish = result.is_ok() && dir.hard_link(&stage, &dir, path).is_ok();
-            if !publish || !cfg!(any(windows, target_os = "linux", target_os = "macos")) {
-                dir.remove_file(&stage).map_err(|_| Error::Unavailable)?;
-            }
-            if !publish {
-                return Err(Error::Unavailable);
-            }
-            #[cfg(unix)]
-            dir.open(".")
-                .and_then(|f| f.sync_all())
-                .map_err(|_| Error::Unavailable)?;
+            return staging::create(&dir, |file| {
+                Self::initialize(&dir, file, passphrase, true, initial)
+            });
         }
-        result
+        let file = dir
+            .open_with(PROFILE_NAME, &staging::options(false, false))
+            .map_err(|_| Error::Unavailable)?;
+        Self::initialize(&dir, file, passphrase, false, initial)
     }
     fn initialize(
         dir: &Dir,
@@ -369,11 +317,6 @@ impl Store {
                 .map_err(|_| Error::Locked)?;
             (header, key)
         };
-        #[cfg(windows)]
-        let stage = create
-            .then(|| file.try_clone())
-            .transpose()
-            .map_err(|_| Error::Unavailable)?;
         let db = builder
             .create_with_backend(redb::backends::FileBackend::new(file))
             .map_err(recovery::open_error)?;
@@ -390,11 +333,6 @@ impl Store {
             store.put(HEADER, Some(&header))?;
             if let Some(initial) = initial {
                 store.write(Record::Preferences, initial)?;
-            }
-            #[cfg(windows)]
-            if let Some(stage) = stage {
-                oblique_windows_shell::publish_stage(&stage, std::ffi::OsStr::new(PROFILE_NAME))
-                    .map_err(|_| Error::Unavailable)?;
             }
         } else if store.raw(HEADER)?.as_ref() != Some(&header) {
             return Err(Error::Corrupt);
@@ -541,9 +479,9 @@ mod tests {
     mod drafts;
     mod owners;
     use super::*;
-    const PASS: &[u8] = b"isolated-fixture-phrase";
+    pub(super) const PASS: &[u8] = b"isolated-fixture-phrase";
 
-    fn fixture() -> tempfile::TempDir {
+    pub(super) fn fixture() -> tempfile::TempDir {
         // macOS presents the temporary directory via /var, a symlink. Only
         // resolve the system test root. Product paths keep the no-link check.
         #[cfg(unix)]
