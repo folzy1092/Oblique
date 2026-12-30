@@ -95,6 +95,8 @@ def progress(features, project):
            "read-only list in memory, search and opening a chat, scripted replies, no live acceptance")
     record("RPC.api.messages.getPeerDialogs", "crates/telegram/src/peer_dialog.rs",
            "one private chat opened from contacts, no folders or batches, scripted replies, no live acceptance")
+    record("RPC.api.messages.createChat", "crates/telegram/src/group_create.rs",
+           "one ordinary group of contacts, no timer or photo, scripted replies, no live acceptance")
     record("RPC.api.messages.forwardMessages", "crates/telegram/src/forward.rs",
            "one attributed plain text forward after rechecking both direct chats, scripted replies only")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",

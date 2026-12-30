@@ -16,6 +16,7 @@ pub(crate) mod dialog_search;
 mod draft_versions;
 mod history;
 mod history_reset;
+pub(crate) mod new_group;
 mod reaction_counts;
 mod retention;
 #[cfg(test)]
@@ -321,6 +322,7 @@ pub struct Model {
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
     pub contacts: contacts::Contacts,
+    pub new_group: new_group::NewGroup,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -374,6 +376,7 @@ impl Model {
             dialogs: vec![],
             indices: HashMap::new(),
             contacts: contacts::Contacts::new(scope),
+            new_group: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -657,7 +660,7 @@ impl Model {
         self.error = true;
         // Worker loss can arrive as Offline followed by a generic failure.
         // Keep the advice visible until the user dismisses the notice.
-        let mut message = message.into();
+        let mut message = new_group::warned(self.notice.as_deref(), message.into());
         let warning = crate::chats::forward::UNCERTAIN;
         if self.notice.as_deref().is_some_and(|s| s.ends_with(warning))
             && !message.ends_with(warning)
@@ -990,7 +993,8 @@ impl Model {
 
     pub(crate) fn network_error(&mut self, error: oblique_telegram::Failure) {
         self.error = true;
-        self.notice = Some(crate::errors::network(error));
+        let message = crate::errors::network(error);
+        self.notice = Some(new_group::warned(self.notice.as_deref(), message));
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1024,6 +1028,7 @@ impl Model {
                 } else {
                     self.pages = Default::default();
                     self.contacts.suspend();
+                    self.suspend_group(auth);
                     self.change = None;
                     self.details = None;
                     self.guard = Default::default();
@@ -1083,7 +1088,11 @@ impl Model {
                 "{} Вход не подтверждён в Oblique. Проверьте «Устройства» в Telegram.",
                 crate::errors::network(err)
             )),
-            Event::Contacts { request, contacts } => self.contacts.loaded(request, &contacts),
+            Event::Contacts { request, contacts } => {
+                self.contacts.loaded(request, &contacts);
+                self.refresh_group();
+            }
+            Event::GroupCreation { request, outcome } => self.group_creation(request, outcome),
             Event::DialogsFailed { archived, error } => {
                 let page = &mut self.pages[usize::from(archived)];
                 if *page == DialogPage::Loading {
@@ -1475,6 +1484,38 @@ pub mod fixture {
             pinned: false,
             archived: false,
         }
+    }
+    /// A new group without messages. The nameless contact cannot be added.
+    #[cfg(any(test, feature = "lab"))]
+    pub fn group(request: u64, title: &str, people: &[PeerId]) -> oblique_telegram::GroupCreation {
+        use oblique_telegram::*;
+        let missing: Vec<_> = people
+            .iter()
+            .filter(|peer| peer.0 == 900_002)
+            .map(|&peer| NotAdded {
+                peer,
+                premium: false,
+            })
+            .collect();
+        let details = GroupDetails {
+            kind: GroupKind::Group,
+            // With the owner.
+            members: u32::try_from(people.len() - missing.len() + 1).ok(),
+            role: Some(GroupRole::Owner),
+            protected: false,
+            admin: Box::new([]),
+            personal: None,
+            defaults: None,
+        };
+        GroupCreation::Created(Box::new(NewGroup {
+            dialog: Dialog {
+                group: Some(std::sync::Arc::new(GroupInfo::Active(details))),
+                peer: PeerId(-700_000 - request as i64),
+                title: title.into(),
+                ..contact_dialog(PeerId(900_002))
+            },
+            missing,
+        }))
     }
     pub fn load_at(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId) {
         load_rows(model, dialogs, messages, peer, false);

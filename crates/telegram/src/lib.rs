@@ -13,11 +13,15 @@ mod contacts;
 pub mod dialog_mute;
 mod documents;
 mod forward;
+mod group_create;
 mod groups;
 mod mute;
 pub use calls::IncomingCall;
 pub use contacts::Contact;
 pub use documents::{Document, DocumentKind};
+pub use group_create::{
+    GroupCreation, MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, NewGroup, NotAdded, group_title,
+};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 mod outbox;
 mod peer_dialog;
@@ -221,6 +225,16 @@ pub enum Command {
         request: u64,
         peer: PeerId,
     },
+    /// One explicitly confirmed ordinary group with exactly these people and
+    /// this cleaned name. A revoked ticket prevents submission, but cannot
+    /// retract an RPC already sent to Telegram.
+    CreateGroup {
+        request: u64,
+        scope: Scope,
+        people: Vec<PeerId>,
+        title: String,
+        ticket: std::sync::Weak<()>,
+    },
     History {
         peer: PeerId,
         request: u64,
@@ -375,6 +389,11 @@ pub enum Event {
     PeerDialogFailed {
         request: u64,
         error: Failure,
+    },
+    /// The only answer to an explicit request for a new group.
+    GroupCreation {
+        request: u64,
+        outcome: GroupCreation,
     },
     /// Presentation only. Never changes notification delivery or send options.
     DialogMute {
@@ -775,6 +794,7 @@ impl Telegram {
         }
         if matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
+            || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
         {
             return Err(Failure::Stale);
         }
@@ -885,6 +905,7 @@ pub enum FailureScope {
     Dialogs(bool),
     Contacts(u64),
     PeerDialog(u64),
+    GroupCreation(u64),
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
@@ -927,6 +948,10 @@ impl FailureScope {
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
             Self::Contacts(request) => Event::ContactsFailed { request, error },
             Self::PeerDialog(request) => Event::PeerDialogFailed { request, error },
+            Self::GroupCreation(request) => Event::GroupCreation {
+                request,
+                outcome: GroupCreation::failed(error),
+            },
             Self::Send(peer, request) => Event::SendFailed {
                 peer,
                 request,
@@ -948,6 +973,7 @@ impl Command {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
             Self::Contacts { request } => FailureScope::Contacts(request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
+            Self::CreateGroup { request, .. } => FailureScope::GroupCreation(request),
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {
                 peer, id, request, ..
@@ -981,6 +1007,12 @@ impl Command {
             }
             Self::SubmitCode(code) => (1..=128).contains(&code.len()) && !code.trim().is_empty(),
             Self::PeerDialog { request, peer } => *request > 0 && peer.0 > 0,
+            Self::CreateGroup {
+                request,
+                people,
+                title,
+                ..
+            } => *request > 0 && group_create::valid(people, title),
             Self::SubmitPassword(pass) => (1..=1024).contains(&pass.len()),
             Self::Search { query, before, .. } => {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
@@ -1067,6 +1099,7 @@ impl Drop for Command {
             | Self::DeleteForMe {
                 expected: value, ..
             }
+            | Self::CreateGroup { title: value, .. }
             | Self::Send { text: value, .. } => value.zeroize(),
             Self::Edit { expected, text, .. } => {
                 expected.zeroize();

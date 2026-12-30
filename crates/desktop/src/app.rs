@@ -243,9 +243,13 @@ impl App {
         }
         self.overview = Default::default();
         self.model.contacts.leave();
+        self.model.new_group.leave();
         self.page = page;
     }
     fn back(&mut self) {
+        if self.page == Page::Contacts && self.model.group_back() {
+            return;
+        }
         let page = if self.model.auth == Auth::Authorized {
             Page::Chats
         } else if self.local.is_some() {
@@ -569,6 +573,7 @@ impl App {
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
         crate::chats::poll::cancel(&mut self.model);
+        self.model.drop_group();
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -731,6 +736,17 @@ impl App {
                     let dialog = crate::model::fixture::contact_dialog(peer);
                     self.model
                         .ingest(scope, tg::Event::PeerDialog { request, dialog });
+                }
+                Command::CreateGroup {
+                    request,
+                    ref people,
+                    ref title,
+                    ref ticket,
+                    ..
+                } if ticket.strong_count() > 0 => {
+                    let outcome = crate::model::fixture::group(request, title, people);
+                    self.model
+                        .ingest(scope, tg::Event::GroupCreation { request, outcome });
                 }
                 Command::History { peer, .. } => {
                     let empty = self
@@ -1833,6 +1849,7 @@ impl App {
                         ui.label("Сначала проверьте неподтверждённые сообщения.");
                     } else if p.action(ui, "Завершить этот сеанс", false).clicked()
                     {
+                        self.model.drop_group();
                         self.submit(Command::Logout);
                         self.back();
                     }
@@ -2072,6 +2089,7 @@ impl eframe::App for App {
                 &mut self.wallpaper,
             );
             crate::actions::confirm(&ctx, &mut self.model, p);
+            crate::contacts::new_group::report(&ctx, &mut self.model, p);
             match action {
                 Some(chats::Route::Player) => self.go(Page::Player),
                 Some(chats::Route::Accounts) => self.go(Page::Accounts),
@@ -2166,6 +2184,7 @@ mod tests {
     mod login;
     mod migration_layout;
     mod network;
+    mod new_group;
 
     struct Lab {
         ctx: egui::Context,
