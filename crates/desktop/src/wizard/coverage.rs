@@ -53,7 +53,10 @@ fn bound(key: &str) -> bool {
             | "exd_shot_background"
             | "exd_shot_hide_date"
             | "exd_shot_theme"
-    )
+            | "streamer_capture"
+    ) || crate::streamer::SWITCHES
+        .iter()
+        .any(|(name, ..)| *name == key)
 }
 
 fn supported(set: &Preferences, key: &str) -> bool {
@@ -113,7 +116,7 @@ mod tests {
         assert_eq!(count, Preferences::supported_keys().len());
         assert_eq!(
             Preferences::supported_keys().filter(|k| bound(k)).count(),
-            45
+            61
         );
     }
 }
