@@ -479,6 +479,7 @@ mod tests {
                     date: 50_000 + id,
                     edited: false,
                     document: None,
+                    byline: Default::default(),
                 }),
             );
         }
@@ -860,5 +861,119 @@ mod tests {
         );
         assert!(surface(&model.folders.book, scope) == Surface::Refresh);
         assert!(model.folders.metadata[&a].activity.is_none());
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn accepted_sent_head_uses_only_matching_date_metadata_and_one_rebuild_per_frame() {
+        use oblique_telegram::{
+            Event, MessageId,
+            folder_projection::{Rules, lab_rule_folder},
+        };
+        for separate in [false, true] {
+            let scope = Scope {
+                account: AccountId(1),
+                generation: 1,
+            };
+            let mut model = crate::model::Model::new(scope);
+            crate::model::fixture::load(&mut model, 2, 20);
+            let known: Vec<_> = model
+                .dialogs
+                .iter_mut()
+                .enumerate()
+                .map(|(i, d)| {
+                    d.group = None;
+                    d.archived = false;
+                    DialogMetadata {
+                        peer: d.peer,
+                        kind: Kind::Contact,
+                        has_unread_mention: Some(false),
+                        activity: Some((d.top_message.0, if i == 0 { 200 } else { 100 })),
+                    }
+                })
+                .collect();
+            let a = known[0].peer;
+            let b = known[1].peer;
+            model.folders.update(known.clone());
+            model.folders.book.activate(scope);
+            let ticket = model.folders.book.begin(scope).unwrap();
+            model.folders.book.complete(
+                ticket,
+                Ok(lab_rule_folder(Rules {
+                    contacts: true,
+                    ..Default::default()
+                })),
+            );
+            model.folder_action(Action::Choose(scope, TabId::Folder(2)));
+            assert_eq!(model.dialogs[model.filtered[0]].peer, a);
+            let before = model.folders.rebuilds;
+            let id = MessageId(999);
+            model.ingest(
+                scope,
+                Event::Pending {
+                    peer: b,
+                    random_id: 17,
+                    request: None,
+                    text: "Синтетика".into(),
+                    options: Default::default(),
+                },
+            );
+            model.ingest(
+                scope,
+                Event::Sent {
+                    peer: b,
+                    random_id: 17,
+                    id,
+                },
+            );
+            assert_eq!(model.dialog(b).unwrap().top_message, id);
+            // Old top ID with a very high date must still not promote this row.
+            model.ingest(
+                scope,
+                Event::FolderMetadata(vec![DialogMetadata {
+                    activity: Some((known[1].activity.unwrap().0, 900)),
+                    ..known[1]
+                }]),
+            );
+            if separate {
+                model.prepare_folder_frame();
+                assert_eq!(model.dialogs[model.filtered[0]].peer, a);
+            }
+            model.ingest(
+                scope,
+                Event::SentAt {
+                    peer: b,
+                    id,
+                    date: 300,
+                    byline: Default::default(),
+                },
+            );
+            model.ingest(
+                scope,
+                Event::FolderMetadata(vec![DialogMetadata {
+                    activity: Some((id.0, 300)),
+                    ..known[1]
+                }]),
+            );
+            assert_eq!(model.folders.rebuilds, before + usize::from(separate));
+            model.prepare_folder_frame();
+            assert_eq!(model.dialogs[model.filtered[0]].peer, b);
+            assert_eq!(model.folders.rebuilds, before + usize::from(separate) + 1);
+            // Same peer ID from another generation cannot replace the date.
+            let stale = Scope {
+                generation: 2,
+                ..scope
+            };
+            model.ingest(
+                stale,
+                Event::FolderMetadata(vec![DialogMetadata {
+                    activity: Some((id.0, 1)),
+                    ..known[1]
+                }]),
+            );
+            model.prepare_folder_frame();
+            assert_eq!(model.dialogs[model.filtered[0]].peer, b);
+            assert_eq!(model.folders.rebuilds, before + usize::from(separate) + 1);
+        }
     }
 }

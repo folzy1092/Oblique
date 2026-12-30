@@ -660,6 +660,21 @@ impl MetadataCache {
         self.rows.values().copied().collect()
     }
 
+    /// A direct, unscheduled send can receive an authoritative date before
+    /// Telegram delivers the matching live projection. Only a loaded peer's
+    /// newer head is relevant; an equal or older receipt never re-dates it.
+    pub(crate) fn sent_at(&mut self, peer: PeerId, id: i32, date: i32) -> Option<DialogMetadata> {
+        if id <= 0 || date <= 0 {
+            return None;
+        }
+        let row = self.rows.get_mut(&peer)?;
+        if row.activity.is_some_and(|(old, _)| old >= id) {
+            return None;
+        }
+        row.activity = Some((id, date));
+        Some(*row)
+    }
+
     /// A skipped history interval may contain a new top or unread mention.
     /// Keep loaded peer identity, but no longer treat those old facts as known.
     pub(crate) fn history_reset(&mut self, peer: Option<PeerId>) {
@@ -978,6 +993,39 @@ pub fn lab_rule_folder(rules: Rules) -> FolderSet {
 #[cfg(test)]
 mod history_gap_tests {
     use super::*;
+
+    #[test]
+    fn sent_date_only_advances_a_loaded_matching_peer_and_never_redates() {
+        let peer = PeerId(7);
+        let row = DialogMetadata {
+            peer,
+            kind: Kind::Contact,
+            has_unread_mention: Some(false),
+            activity: Some((20, 100)),
+        };
+        let mut cache = MetadataCache::default();
+        cache.page(vec![row]);
+        for (target, id, date) in [
+            (PeerId(8), 21, 200),
+            (peer, 21, 0),
+            (peer, 0, 200),
+            (peer, 20, 500),
+            (peer, 19, 500),
+        ] {
+            assert!(cache.sent_at(target, id, date).is_none());
+        }
+        let updated = cache.sent_at(peer, 21, 200).unwrap();
+        assert!(
+            updated
+                == DialogMetadata {
+                    activity: Some((21, 200)),
+                    ..row
+                }
+        );
+        assert!(cache.sent_at(peer, 21, 600).is_none());
+        assert!(cache.sent_at(peer, 20, 700).is_none());
+        assert_eq!(cache.rows.len(), 1);
+    }
     #[test]
     fn history_gap_invalidates_only_loaded_scoped_facts_until_refresh() {
         let a = PeerId(-1_000_000_000_007);

@@ -185,6 +185,9 @@ pub struct Palette {
     pub bubble_radius: u8,
     pub incoming: Bubble,
     pub outgoing: Bubble,
+    /// Author names above incoming groups, by the server's color index.
+    pub names: [Color; 7],
+    author_accent: Option<Color>,
     pub expressive: bool,
     pub shape: u8,
     pub avatar_corners: u8,
@@ -276,6 +279,28 @@ impl Bubble {
             stamp,
         }
     }
+}
+
+// historyPeer1NameFg to 8 from lib_ui, in the order of Data::DecideColorIndex.
+// Here they move towards the text color where the bubble would hide them.
+fn names(background: Color, text: Color, accent: Option<Color>) -> [Color; 7] {
+    let tones = [
+        [0xc0, 0x3d, 0x33],
+        [0xce, 0x67, 0x1b],
+        [0x85, 0x44, 0xd6],
+        [0x4f, 0xad, 0x2d],
+        [0x29, 0x96, 0xad],
+        [0x16, 0x8a, 0xcd],
+        [0xcd, 0x40, 0x73],
+    ];
+    tones.map(|[r, g, b]| {
+        // FromNameFg returns one color for everybody when this is chosen.
+        let tone = accent.unwrap_or(Color::from_rgb(r, g, b));
+        (0..10)
+            .map(|step| tone.lerp_to_gamma(text, step as f32 / 10.))
+            .find(|&ink| contrast(ink, background) >= 4.5)
+            .unwrap_or(text)
+    })
 }
 
 // Maw::Glass::BlendColors truncates each sRGB channel before setting alpha.
@@ -387,7 +412,7 @@ impl Theme {
 
     pub const MD3_SPRING: &str = "Пружинное движение в стилях MD3";
     pub const REMOVE_TAIL: &str = "Убрать хвост сообщения";
-    pub const NAME_ACCENT: &str = "Выделять названия чатов цветом";
+    pub const NAME_ACCENT: &str = "Выделять имена и названия чатов цветом";
     pub const EXACT_UNREAD: &str = "Точное число непрочитанных";
 
     pub fn list_controls(&mut self, ui: &mut egui::Ui) -> bool {
@@ -591,6 +616,7 @@ impl Theme {
         let text = hsl(h, a * 0.55, if dark { 0.97 } else { 0.10 });
         let muted = hsl(h, a * 0.75, if dark { 0.73 } else { 0.34 });
         let (incoming, outgoing) = self.bubble_fills(dark, high, selected);
+        let author_accent = self.name_accent.then_some(primary);
         let mut pal = Palette {
             surface,
             low,
@@ -637,6 +663,8 @@ impl Theme {
             },
             incoming: Bubble::new(incoming, surface, text, muted),
             outgoing: Bubble::new(outgoing, surface, text, muted),
+            names: names(surface.blend(incoming), text, author_accent),
+            author_accent,
             shape: self.shape.min(8),
             avatar_corners: self.avatar_corners.min(crate::avatar::MAX_CORNERS),
             // maw_glass.cpp never turns the plain shape, whatever its corners.
@@ -696,6 +724,18 @@ impl Palette {
     pub fn over_wallpaper(mut self, active: bool) -> Self {
         if active {
             self.incoming = self.incoming.over_wallpaper(self.dark);
+            if self.incoming.fill.a() < 255 {
+                let backdrop = if self.dark {
+                    Color::WHITE
+                } else {
+                    Color::BLACK
+                };
+                self.names = names(
+                    backdrop.blend(self.incoming.fill),
+                    self.incoming.text,
+                    self.author_accent,
+                );
+            }
             self.outgoing = self.outgoing.over_wallpaper(self.dark);
         }
         self
@@ -1031,6 +1071,59 @@ mod tests {
         assert!(click(&mut theme, Theme::NAME_ACCENT));
         assert!(click(&mut theme, Theme::EXACT_UNREAD));
         assert!(theme == Theme::default());
+    }
+
+    #[test]
+    fn author_names_stay_readable_and_distinct_in_every_bubble() {
+        for mode in Mode::ALL {
+            for dark in [false, true] {
+                for opacity in [0, 40, 100] {
+                    let p = Theme {
+                        mode,
+                        opacity,
+                        ..Default::default()
+                    }
+                    .palette(dark);
+                    let studio = p.over_wallpaper(true);
+                    let backdrop = if dark { Color::WHITE } else { Color::BLACK };
+                    for (p, under) in [(p, p.surface), (studio, backdrop)] {
+                        let bubble = under.blend(p.incoming.fill);
+                        for (i, ink) in p.names.iter().enumerate() {
+                            assert!(
+                                contrast(*ink, bubble) >= 4.5,
+                                "{mode:?} {dark} {opacity} {i}"
+                            );
+                        }
+                    }
+                    // Over a wallpaper this holds only for the denser bubbles.
+                    // Thin ones leave fewer readable tones, down to one.
+                    assert!((1..7).all(|i| !p.names[..i].contains(&p.names[i])));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_name_accent_gives_all_authors_one_readable_color() {
+        for mode in Mode::ALL {
+            for dark in [false, true] {
+                let theme = |name_accent| Theme {
+                    mode,
+                    name_accent,
+                    ..Default::default()
+                };
+                let p = theme(true).palette(dark);
+                let studio = p.over_wallpaper(true);
+                let backdrop = if dark { Color::WHITE } else { Color::BLACK };
+                for (p, under) in [(p, p.surface), (studio, backdrop)] {
+                    let bubble = under.blend(p.incoming.fill);
+                    assert!(p.names.iter().all(|&ink| ink == p.names[0]));
+                    assert!(contrast(p.names[0], bubble) >= 4.5, "{mode:?} {dark}");
+                }
+                assert_ne!(p.names[0], p.incoming.text, "{mode:?} {dark}");
+                assert_ne!(p.names, theme(false).palette(dark).names);
+            }
+        }
     }
 
     #[test]

@@ -332,3 +332,84 @@ async fn explicit_refresh_reconciles_loaded_mentions_kind_and_activity() {
     assert_eq!(changed[0].activity, Some((3, 50_001)));
     assert!(events.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn acknowledged_short_send_reports_only_confirmed_loaded_folder_activity() {
+    use crate::folder_projection::DialogMetadata;
+    for (loaded, old_id, requested, advanced) in [
+        (true, 20, true, true),
+        (true, 90, true, false),
+        (false, 20, true, false),
+        (true, 20, false, true),
+    ] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let peer = PeerId(7);
+        let short = t::UpdateShortSentMessage {
+            out: true,
+            id: 81,
+            pts: 11,
+            pts_count: 1,
+            date: 50,
+            media: None,
+            entities: None,
+            ttl_period: None,
+        };
+        let mut c = authorized_fixture(
+            &a,
+            scripted(vec![(
+                f::messages::SendMessage::CONSTRUCTOR_ID,
+                Ok(e::Updates::UpdateShortSentMessage(short).to_bytes()),
+            )]),
+        )
+        .await;
+        chats::cache(&c.wire, &[user(7, false)], &[])
+            .await
+            .unwrap();
+        c.targets.names.learn(&[user(7, false)], &[]);
+        let loaded_peer = if loaded { peer } else { PeerId(8) };
+        let row = DialogMetadata {
+            peer: loaded_peer,
+            kind: Kind::Contact,
+            has_unread_mention: Some(false),
+            activity: Some((old_id, 10)),
+        };
+        c.folder_metadata.page(vec![row]);
+        c.folders_requested = requested;
+        c.command(Command::Send {
+            request: 1,
+            peer,
+            text: "synthetic".into(),
+            reply_to: None,
+            options: SendOptions::default(),
+            draft: None,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::Pending { peer: p, .. }) if p == peer));
+        assert!(
+            matches!(events.try_recv(), Ok(Event::Sent { peer: p, id: MessageId(81), .. }) if p == peer)
+        );
+        assert!(
+            matches!(events.try_recv(), Ok(Event::SentAt { peer: p, id: MessageId(81), date: 50, .. }) if p == peer)
+        );
+        if requested && advanced {
+            let Ok(Event::FolderMetadata(rows)) = events.try_recv() else {
+                panic!("expected folder activity")
+            };
+            assert!(
+                rows == vec![DialogMetadata {
+                    activity: Some((81, 50)),
+                    ..row
+                }]
+            );
+        }
+        assert!(events.try_recv().is_err());
+        let snapshot = c.folder_metadata.snapshot();
+        let activity = if advanced {
+            Some((81, 50))
+        } else {
+            row.activity
+        };
+        assert!(snapshot == vec![DialogMetadata { activity, ..row }]);
+    }
+}

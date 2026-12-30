@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Plain text bubble corners. MawGram 005e8da8, Message::countMessageRounding,
+//! Bubble corners and groups of one author. MawGram 005e8da8, Message::countMessageRounding,
 //! Element::computeIsAttachToPrevious, and Ui::PaintBubble.
-use crate::theme::{Bubble, Mode, Theme};
-use eframe::egui::{Color32, CornerRadius, Mesh, Painter, Rect, Stroke, StrokeKind, vec2};
-use oblique_telegram::{Message, TextKind};
-
-fn ordinary(row: &Message) -> bool {
-    row.text_kind == TextKind::Plain && row.document.is_none() && !row.text.is_empty()
-}
+use crate::theme::{Bubble, Mode, Palette, Theme};
+use eframe::egui::{
+    Color32, CornerRadius, FontId, Galley, Mesh, Painter, Rect, Stroke, StrokeKind, Ui,
+    text::{LayoutJob, TextWrapping},
+    vec2,
+};
+use oblique_telegram::{Message, RowEnd};
+use std::sync::Arc;
 
 pub(super) fn can_join(previous: &Message, row: &Message) -> bool {
-    // Only a direct chat has a known sender on both sides of the projection.
-    // For groups, channels and forwards the direction alone is insufficient.
-    previous.peer.0 > 0
+    // The transport compares authors, topics and forwards. A row without a
+    // known author, such as one that only has an ID yet, stays on its own.
+    previous.byline.group != 0
+        && previous.byline.group == row.byline.group
+        && previous.byline.end != RowEnd::Buttons
         && previous.peer == row.peer
         && previous.outgoing == row.outgoing
         && previous.id.0 > 0
@@ -20,8 +23,33 @@ pub(super) fn can_join(previous: &Message, row: &Message) -> bool {
         && previous.date > 0
         && row.date > 0
         && previous.date.abs_diff(row.date) < 900
-        && ordinary(previous)
-        && ordinary(row)
+}
+
+/// The author's name on one line, only above the first row of a group.
+pub(super) fn name(
+    ui: &Ui,
+    row: &Message,
+    joined_above: bool,
+    width: f32,
+    palette: &Palette,
+) -> Option<Arc<Galley>> {
+    let author = row.byline.author.as_ref()?;
+    if joined_above || author.name.trim().is_empty() {
+        return None;
+    }
+    // A message can be outgoing and still speak as a channel.
+    let ink = if row.outgoing {
+        palette.outgoing.text
+    } else {
+        palette.names[usize::from(author.color) % palette.names.len()]
+    };
+    let mut job = LayoutJob::simple_singleline(
+        author.name.replace(['\n', '\r'], " "),
+        FontId::proportional(15.),
+        ink,
+    );
+    job.wrap = TextWrapping::truncate_at_width(width.max(40.));
+    Some(ui.painter().layout_job(job))
 }
 
 pub(super) struct Shape {
@@ -49,7 +77,7 @@ pub(super) fn shape(
     let mut pointed = false;
     if joined_below {
         *bottom = 6;
-    } else if !theme.remove_message_tail && ordinary(row) {
+    } else if !theme.remove_message_tail && row.byline.end == RowEnd::Text {
         // Only Classic extends beyond the bubble. Glass and both MD3 modes
         // represent the same tail with a tighter corner, inside the border.
         pointed = theme.mode == Mode::Classic;

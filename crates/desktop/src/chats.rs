@@ -1031,12 +1031,18 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 colors.text,
                 (bubble_width - space).max(70.),
             );
-            let size = vec2(
-                (galley.size().x + space).min(bubble_width),
-                (galley.size().y + 18.).max(heights::BODY).ceil(),
-            );
             let upper = edge;
             edge = markers.before(t.rows.get(index + 1), Some(message));
+            let name = bubbles::name(ui, message, upper.joined, bubble_width - 26., &p);
+            let name_size = name.as_ref().map_or(Vec2::ZERO, |n| n.size());
+            let size = vec2(
+                (galley.size().x + space)
+                    .max(name_size.x + 26.)
+                    .min(bubble_width),
+                (name_size.y + galley.size().y + 18.)
+                    .max(heights::BODY)
+                    .ceil(),
+            );
             // MawGram 005e8da8, Message::marginTop/marginBottom and chat.style.
             // The same inset positions the paint, hit rectangle and scroll row.
             let header = markers.show(ui, base + vec2(0., top), upper.title);
@@ -1112,6 +1118,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 Sense::click(),
             );
             response.widget_info(|| {
+                // Every row names its author here, not only the first one.
+                let author = message.byline.author.as_ref();
+                let label = match author.filter(|a| !a.name.trim().is_empty()) {
+                    Some(author) => format!("{}: {}", author.name, galley.text()),
+                    None => galley.text().to_owned(),
+                };
                 egui::WidgetInfo::labeled(
                     if message.document.is_some()
                         || message.text_kind == oblique_telegram::TextKind::Poll
@@ -1121,7 +1133,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                         egui::Role::Label
                     },
                     true,
-                    galley.text(),
+                    label,
                 )
             });
             if let Some(strip) = &reactions {
@@ -1204,8 +1216,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 colors,
                 (highlighted == Some(message.id.0)).then_some(p.primary),
             );
-            ui.painter_at(bubble)
-                .galley(bubble.min + vec2(13., 9.), galley, colors.text);
+            let painter = ui.painter_at(bubble);
+            let origin = bubble.min + vec2(13., 9.);
+            if let Some(name) = name {
+                painter.galley(origin, name, colors.text);
+            }
+            painter.galley(origin + vec2(0., name_size.y), galley, colors.text);
             let mut stamp_palette = p;
             stamp_palette.muted = colors.stamp;
             indicators::paint_stamp(ui, bubble, stamp, stamp_palette);
