@@ -1,12 +1,12 @@
-# F-03 Message Shot
+# F-03: Message Shot, isolated rendering core
 
-The Windows branch integrates the isolated compositor from PR #1
-(`bf4893a`) in `crates/desktop/src/chats/shot.rs`. Only explicitly selected
-ordinary text from a single direct chat is eligible. The desktop limit is
-eight adjacent messages. Both preview and clipboard copy require a new
-check of chat access and row contents. The offline lab simulates that
-check. See [Windows verification](reviews/windows-wave2.md) for limitations.
-F-03 remains open.
+**Status: partial implementation, not exposed by the UI.** Base
+`8f4cfc5e83c11d35e181c9d9e62ce3c84d991f72`. The parallel `windows-local`
+branch at `dbdac7e99ed6a47df2124fdbf7f25a0dc8ebc459` owns the desktop
+chat entry points, state and manifest; this work does not edit them or
+`Cargo.lock`. SCOPE F-03 and PARITY_MATRIX MOD.exd_message_shot remain
+open. The future UI must not export real messages until its permission
+adapter is verified.
 
 ## Contract and reference
 
@@ -57,11 +57,13 @@ role/font sizes (20/16/14 px), max width and height. The adapter must
 shape and wrap the complete string with existing egui font definitions
 and reject unsupported glyphs or resource overflow explicitly, never
 truncate or silently return a simplified fake font. Core checks mask size,
-coverage and remaining image budget. The native font adapter in
-`chats/shot/raster.rs` uses the egui font atlas. Isolated compositor tests
-use deterministic synthetic masks. The standalone PNG encoder streams
-bounded DEFLATE blocks and image checksums from scanlines. The desktop
-clipboard path uses the raw pixel buffer.
+coverage and remaining image budget. The native font adapter is **not
+implemented yet**; unit tests use deterministic synthetic coverage masks
+only. Native PNG composition is dependency-free: RGBA rows, PNG filters
+None, CRC, zlib/Adler and bounded stored DEFLATE blocks streamed from
+scanlines. This intentionally trades PNG size for a tiny isolated codec and
+predictable memory; the production adapter can later use the workspace's
+existing PNG encoder once lockfile ownership is resolved.
 
 Caps: 64 rows, 4 KiB per body, 32 KiB visible text total, 320–1200 px width,
 8192 px height, 8,000,000 pixels (32 MB RGBA), bounded font rasterizer
@@ -70,23 +72,38 @@ identities. Alpha coverage and bubble geometry are independently checked.
 In-memory encoding reserves bounded output and does not allocate another
 whole filtered raster.
 
-## Integration and remaining checks
+## Remaining integration and acceptance
 
-| ID | Stage | Current evidence and gaps |
+| ID | Stage | Status / proof required |
 |---|---|---|
-| MS-01 | Selection | One direct text row plus up to seven previous rows. Noncontiguous selection is pending. |
-| MS-02 | PNG and preview compositor | The UI renders pixels in memory. PNG encoding is covered by isolated tests only. |
-| MS-03 | Fonts and layout | egui glyph rasterization with missing-glyph and device texture guards. Pixel parity and accessibility are pending. |
-| MS-04 | Interaction | Context menu, hidden names, time and theme options, transparency, cancellation and explicit image copy. Disk save is pending. |
-| MS-05 | Authority | Scripted reads check direct peer permissions and exact messages twice for a copy. Real Telegram and races after the final check remain unverified. |
-| MS-06 | Other content | Media, avatars, reactions, badges and reply rendering remain unsupported. |
-| MS-07 | Platforms | Signed packages and macOS device comparison pending. |
+| MS-01 | Selection policy | Isolated core tested on synthetic data; real authority adapter not wired |
+| MS-02 | PNG and preview compositor | Native Rust isolated tests, not connected to app |
+| MS-03 | Existing egui shaping + actual theme, layout/scale, accessibility | Pending after shared UI merge |
+| MS-04 | Selection toolbar and keyboard, preview options, explicit clipboard/save, cancel/lock/deletion invalidation | Pending |
+| MS-05 | Direct/chat-level permission proof for loaded messages, freshness and authorization checks, recheck at handoff | Pending; current TextKind::Plain/transport filtering is insufficient |
+| MS-06 | Media, avatars, reactions, badges, reply rendering, protected-content rejection | Unsupported; separate review required |
+| MS-07 | Native Windows/macOS signed package tests, real visual comparison on synthetic fixture | Pending |
 
-The desktop tests exercise the authorization flow with a synthetic model.
-The second command below reruns the isolated core tests as a standalone
-Cargo target. These overlap with tests in the application binary.
+After the concurrent branch lands, the integration owner should attach
+the module from `chats.rs`, reuse the current history and existing
+font/theme layout, make the first copy/save path reachable only when
+MS-04–05 are proven and preserve the ordinary message actions. Verify
+single/multiple/noncontiguous selection, both theme modes, transparent
+background, long Russian and Latin text, Unicode shaping, exact selected
+order, clipboard/save dialogs, cancellation and authorization revocation.
+
+A new Cargo-discovered integration test target
+`crates/desktop/tests/message_shot_core.rs` includes the same isolated
+module without adding it to the application or changing the manifest or
+lockfile. Once the pinned workspace toolchain is available, run
+`cargo test --locked -p oblique --test message_shot_core`.
+
+Offline standalone tests (no Cargo.lock changes, no Telegram session):
 
 ```sh
-cargo test --locked -p oblique --features lab --bin oblique -- shot
-cargo test --locked -p oblique --test message_shot_core
+rustc --edition 2024 --test crates/desktop/src/chats/message_shot/mod.rs -o /tmp/message-shot-core-tests
+/tmp/message-shot-core-tests
 ```
+
+The project's pinned native toolchain and device UI have not been tested
+by this isolated pass. Do not change the F-03 status to verified.

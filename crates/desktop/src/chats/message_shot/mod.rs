@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! F-03: isolated, in-memory composition for explicitly selected ordinary text.
-//! The desktop adapter and font integration live in the sibling shot module.
+//! The live chat/permission adapter and its font integration are not wired yet.
 use std::collections::BTreeSet;
 
 pub const MAX_MESSAGES: usize = 64;
@@ -362,7 +362,9 @@ fn render(
     rgba.resize(length, 0);
     let palette = Palette::of(options.theme);
     if !options.transparent {
-        for pixel in rgba.as_chunks_mut::<4>().0 {
+        let (pixels, remainder) = rgba.as_chunks_mut::<4>();
+        debug_assert!(remainder.is_empty()); // length is area * 4 above.
+        for pixel in pixels {
             pixel.copy_from_slice(&palette.background);
         }
     }
