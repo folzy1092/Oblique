@@ -294,3 +294,29 @@ async fn shared_open_is_bounded_passive_context_and_revalidates_exact_label() {
         }
     }
 }
+
+#[test]
+fn shared_request_before_history_reset_cannot_dispatch() {
+    let mut barrier = super::super::ReadBarrier::default();
+    let mut pager = Pager::new(current(), Kind::Link).unwrap();
+    let request = pager.request(current()).unwrap().unwrap();
+    let consent = Arc::new(());
+    let mut dispatch = crate::Dispatch {
+        observed: 1,
+        history_seen: 0,
+        command: Command::SharedHistory {
+            id: 1,
+            request,
+            ticket: Arc::downgrade(&consent),
+        },
+    };
+    assert!(!barrier.stale(&dispatch));
+    barrier.reset(Some(PeerId(-99))).unwrap();
+    assert!(!barrier.stale(&dispatch));
+    barrier.reset(None).unwrap();
+    assert!(barrier.stale(&dispatch));
+    dispatch.history_seen = 2;
+    assert!(!barrier.stale(&dispatch));
+    dispatch.history_seen = 3;
+    assert!(barrier.stale(&dispatch));
+}

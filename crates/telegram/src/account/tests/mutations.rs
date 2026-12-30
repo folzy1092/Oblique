@@ -15,10 +15,21 @@ fn own() -> t::Message {
 
 fn edit(peer: PeerId) -> Command {
     Command::Edit {
+        request: 17,
         peer,
         id: ID,
         expected: "test".into(),
         text: "changed".into(),
+    }
+}
+
+fn check_edit(peer: PeerId, handle: &Arc<()>) -> Command {
+    Command::CheckEdit {
+        request: 18,
+        peer,
+        id: ID,
+        expected: "test".into(),
+        ticket: Arc::downgrade(handle),
     }
 }
 
@@ -83,6 +94,102 @@ async fn channel(c: &Connected<'_>, kind: ChannelKind) {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn edit_deadline_reports_only_that_request_and_never_replays_the_write() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    drop(authorized_fixture(&a, scripted(vec![])).await);
+    let (tx, commands) = mpsc::channel(4);
+    let (_socket, updates) = mpsc::channel(4);
+    let (ready, mut restored) = mpsc::channel(1);
+    let mut updates = Some(updates);
+    let worker = a.run_with_transport(commands, move |session, _, _| {
+        let rpc = scripted(vec![
+            (
+                f::users::GetUsers::CONSTRUCTOR_ID,
+                Ok(vec![user(5, true)].to_bytes()),
+            ),
+            (
+                f::updates::GetDifference::CONSTRUCTOR_ID,
+                Ok(
+                    e::updates::Difference::Empty(t::updates::DifferenceEmpty { date: 6, seq: 3 })
+                        .to_bytes(),
+                ),
+            ),
+            (
+                f::messages::GetHistory::CONSTRUCTOR_ID,
+                Ok(rows(vec![own()])),
+            ),
+            (
+                f::messages::GetMessages::CONSTRUCTOR_ID,
+                Ok(rows(vec![own()])),
+            ),
+            (
+                f::messages::EditMessage::CONSTRUCTOR_ID,
+                Err(RpcFailure::Other(Failure::Timeout)),
+            ),
+        ]);
+        let ready = ready.clone();
+        Wire::fixture_with(
+            session,
+            Box::new(move |bytes| {
+                if bytes[..4] == f::updates::GetDifference::CONSTRUCTOR_ID.to_le_bytes() {
+                    ready.try_send(()).unwrap();
+                }
+                rpc(bytes)
+            }),
+            updates.take().unwrap(),
+        )
+    });
+    let ui = async move {
+        tx.send(disconnected(Command::Connect)).await.unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::Auth(Auth::Offline))
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::Auth(Auth::Authorized))
+        ));
+        restored.recv().await.unwrap();
+        tx.send(Dispatch {
+            observed: 1,
+            history_seen: 0,
+            command: Command::History {
+                peer: PEER,
+                request: 1,
+                before: None,
+            },
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::History { peer: PEER, .. })
+        ));
+        for (observed, expected) in [
+            (0, Failure::Stale),
+            (1, Failure::Timeout),
+            (1, Failure::Changed),
+        ] {
+            tx.send(Dispatch {
+                observed,
+                history_seen: 0,
+                command: edit(PEER),
+            })
+            .await
+            .unwrap();
+            assert!(matches!(events.recv().await, Some(Event::EditFailed {
+                peer: PEER, id: ID, request: 17, error,
+            }) if error == expected));
+        }
+        assert!(events.try_recv().is_err());
+    };
+    tokio::select! {
+        result = worker => panic!("actor stopped early: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(8), ui) => result.unwrap()
+    }
 }
 
 #[tokio::test]
@@ -218,12 +325,21 @@ async fn unsupported_or_unobserved_messages_fail_before_any_rpc() {
     );
     for invalid in [
         Command::Edit {
+            request: 0,
+            peer: PEER,
+            id: ID,
+            expected: "test".into(),
+            text: "changed".into(),
+        },
+        Command::Edit {
+            request: 1,
             peer: PEER,
             id: ID,
             expected: "test".into(),
             text: "test".into(),
         },
         Command::Edit {
+            request: 2,
             peer: PEER,
             id: ID,
             expected: "test".into(),
@@ -258,9 +374,165 @@ async fn unsupported_or_unobserved_messages_fail_before_any_rpc() {
 }
 
 #[tokio::test]
+async fn rejected_edit_requires_a_read_only_refresh_then_an_independent_preflight() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let get = || {
+        (
+            f::messages::GetMessages::CONSTRUCTOR_ID,
+            Ok(rows(vec![own()])),
+        )
+    };
+    let write = f::messages::EditMessage::CONSTRUCTOR_ID;
+    for reason in [Failure::Denied, Failure::Timeout] {
+        let mut changed = own();
+        changed.message = "changed".into();
+        let (rpc, calls) = trace(vec![
+            get(),
+            (write, Err(RpcFailure::Other(reason))),
+            get(),
+            get(),
+            (write, Ok(edited(changed))),
+        ]);
+        let mut c = authorized_fixture(&a, rpc).await;
+        let handle = Arc::new(());
+        assert_eq!(
+            c.command(check_edit(PEER, &handle)).await,
+            Err(Failure::Changed)
+        );
+        c.targets.observe(&own().into(), 5).unwrap();
+        assert_eq!(c.command(edit(PEER)).await, Err(reason));
+        assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
+        assert_eq!(c.command(delete(PEER, "test")).await, Err(Failure::Changed));
+        assert_eq!(calls.borrow().len(), 2);
+        c.command(check_edit(PEER, &handle)).await.unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::EditChecked {
+                peer: PEER,
+                id: ID,
+                request: 18
+            })
+        ));
+        assert_eq!(calls.borrow().len(), 3);
+        assert!(events.try_recv().is_err() && c.outbox.pending().is_empty());
+        c.command(edit(PEER)).await.unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::Message(row)) if row.text == "changed"));
+        let log = calls.borrow();
+        assert_eq!(log.len(), 5);
+        for i in [0, 2, 3] {
+            let request = f::messages::GetMessages::from_boxed_bytes(&log[i]).unwrap();
+            assert!(matches!(request.id.as_slice(), [e::InputMessage::Id(id)] if id.id == ID.0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn edit_changed_between_check_and_retry_is_never_written() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut changed = own();
+    changed.message.push('!');
+    let get = f::messages::GetMessages::CONSTRUCTOR_ID;
+    let (rpc, calls) = trace(vec![
+        (get, Ok(rows(vec![own()]))),
+        (
+            f::messages::EditMessage::CONSTRUCTOR_ID,
+            Err(RpcFailure::Other(Failure::Timeout)),
+        ),
+        (get, Ok(rows(vec![own()]))),
+        (get, Ok(rows(vec![changed]))),
+    ]);
+    let mut c = authorized_fixture(&a, rpc).await;
+    c.targets.observe(&own().into(), 5).unwrap();
+    let handle = Arc::new(());
+    assert_eq!(c.command(edit(PEER)).await, Err(Failure::Timeout));
+    c.command(check_edit(PEER, &handle)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::EditChecked { .. })));
+    assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
+    assert_eq!(
+        c.command(check_edit(PEER, &handle)).await,
+        Err(Failure::Changed)
+    );
+    assert!(events.try_recv().is_err());
+    assert_eq!(calls.borrow().len(), 4);
+}
+
+#[tokio::test]
+async fn edit_check_cancellation_before_and_after_the_read_never_grants_a_write() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let (rpc, calls) = trace(vec![(
+        f::messages::GetMessages::CONSTRUCTOR_ID,
+        Ok(rows(vec![own()])),
+    )]);
+    let mut c = authorized_fixture(&a, rpc).await;
+    c.targets.observe(&own().into(), 5).unwrap();
+    let expired = check_edit(PEER, &Arc::new(()));
+    assert_eq!(c.command(expired).await, Err(Failure::Stale));
+    assert!(calls.borrow().is_empty());
+    let handle = Arc::new(());
+    {
+        let mut check = std::pin::pin!(c.command(check_edit(PEER, &handle)));
+        tokio::select! {
+            biased;
+            _ = &mut check => panic!("must yield after lookup"),
+            _ = std::future::ready(()) => (),
+        }
+        assert_eq!(calls.borrow().len(), 1);
+        drop(handle);
+        assert_eq!(check.await, Err(Failure::Stale));
+    }
+    assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn lost_edit_access_forgets_the_consumed_revision_before_another_read() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    for case in 0..5 {
+        let mut c = authorized_fixture(
+            &a,
+            scripted(vec![
+                (
+                    f::messages::GetMessages::CONSTRUCTOR_ID,
+                    Ok(rows(vec![own()])),
+                ),
+                (
+                    f::messages::EditMessage::CONSTRUCTOR_ID,
+                    Err(RpcFailure::Other(Failure::Denied)),
+                ),
+            ]),
+        )
+        .await;
+        c.targets.observe(&own().into(), 5).unwrap();
+        assert_eq!(c.command(edit(PEER)).await, Err(Failure::Denied));
+        match case {
+            0 => c.targets.deleted(None, &[ID.0]),
+            1 => c.targets.deleted(Some(PEER), &[ID.0]),
+            2 => {
+                let mut changed = own();
+                changed.message.push('!');
+                c.targets.observe(&changed.into(), 5).unwrap();
+            }
+            3 => c.targets.edit_permissions(&Event::Groups(vec![(
+                PEER,
+                crate::GroupInfo::Unavailable.into(),
+            )])),
+            _ => {
+                c.transition(Auth::Login).await.unwrap();
+                c.auth = Auth::Authorized;
+            }
+        }
+        let handle = Arc::new(());
+        assert_eq!(
+            c.command(check_edit(PEER, &handle)).await,
+            Err(Failure::Changed)
+        );
+    }
+}
+
+#[tokio::test]
 async fn authoritative_recheck_rejects_cross_peer_stale_and_ambiguous_rows() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    for variant in 0..8 {
+    for variant in 0..10 {
         let mut m = own();
         match variant {
             0 => m.peer_id = t::PeerUser { user_id: 7 }.into(),
@@ -269,6 +541,8 @@ async fn authoritative_recheck_rejects_cross_peer_stale_and_ambiguous_rows() {
             3 => m.from_id = Some(peer()),
             4 => m.ttl_period = Some(30),
             5 => m.out = false,
+            8 => m.media = Some(e::MessageMedia::Empty),
+            9 => m.noforwards = true,
             _ => (),
         }
         let reply = rows(match variant {
@@ -276,7 +550,8 @@ async fn authoritative_recheck_rejects_cross_peer_stale_and_ambiguous_rows() {
             7 => vec![m, own()],
             _ => vec![m],
         });
-        for command in [edit(PEER), delete(PEER, "test")] {
+        let handle = Arc::new(());
+        for command in [edit(PEER), delete(PEER, "test"), check_edit(PEER, &handle)] {
             let rpc = scripted(vec![(
                 f::messages::GetMessages::CONSTRUCTOR_ID,
                 Ok(reply.clone()),
@@ -285,6 +560,10 @@ async fn authoritative_recheck_rejects_cross_peer_stale_and_ambiguous_rows() {
             c.targets.observe(&own().into(), 5).unwrap();
             assert_eq!(c.command(command).await, Err(Failure::Changed));
             assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
+            assert_eq!(
+                c.command(check_edit(PEER, &handle)).await,
+                Err(Failure::Changed)
+            );
         }
     }
     assert!(events.try_recv().is_err());
@@ -412,6 +691,10 @@ async fn megagroup_uses_channel_lookup_and_private_deletion_never_aliases_its_id
             f::channels::GetMessages::CONSTRUCTOR_ID,
             Ok(rows(vec![m.clone()])),
         ),
+        (
+            f::channels::GetMessages::CONSTRUCTOR_ID,
+            Ok(rows(vec![m.clone()])),
+        ),
         (f::messages::EditMessage::CONSTRUCTOR_ID, Ok(ack)),
     ]);
     let mut c = authorized_fixture(&a, rpc).await;
@@ -428,6 +711,16 @@ async fn megagroup_uses_channel_lookup_and_private_deletion_never_aliases_its_id
         c.command(delete(CHANNEL, "test")).await,
         Err(Failure::Unsupported)
     );
+    let handle = Arc::new(());
+    c.command(check_edit(CHANNEL, &handle)).await.unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::EditChecked {
+            peer: CHANNEL,
+            id: ID,
+            ..
+        })
+    ));
     c.command(edit(CHANNEL)).await.unwrap();
     assert!(
         matches!(events.try_recv(), Ok(Event::Message(m)) if m.peer == CHANNEL && m.text == "changed")
@@ -443,7 +736,7 @@ async fn megagroup_uses_channel_lookup_and_private_deletion_never_aliases_its_id
     let log = calls.borrow();
     let get = f::channels::GetMessages::from_boxed_bytes(&log[0]).unwrap();
     assert!(matches!(get.channel, e::InputChannel::Channel(ch) if ch.channel_id == 99));
-    let edit = f::messages::EditMessage::from_boxed_bytes(&log[1]).unwrap();
+    let edit = f::messages::EditMessage::from_boxed_bytes(&log[2]).unwrap();
     assert!(matches!(edit.peer, e::InputPeer::Channel(ch) if ch.channel_id == 99));
 }
 

@@ -373,6 +373,7 @@ impl App {
         // Revoke an unfinished document transfer as soon as the user
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
+            self.model.change = None;
             self.model.save_document = None;
             self.model.typing.clear();
             self.model.shot = None;
@@ -557,6 +558,7 @@ impl App {
         self.repeat.zeroize();
         self.login_form = Default::default();
         self.model.qr = None;
+        self.model.change = None;
         self.model.save_document = None;
         self.model.shared_history_cancel();
         self.model.typing.clear();
@@ -812,11 +814,38 @@ impl App {
                         );
                     }
                 }
+                Command::CheckEdit {
+                    request,
+                    peer,
+                    id,
+                    ref expected,
+                    ref ticket,
+                } => {
+                    let valid = ticket.strong_count() > 0
+                        && self.model.timelines.get(&peer).is_some_and(|t| {
+                            t.rows.iter().any(|row| {
+                                row.peer == peer
+                                    && row.id == id
+                                    && row.text == *expected
+                                    && crate::actions::Change::eligible(
+                                        row,
+                                        crate::actions::Operation::Edit,
+                                    )
+                            })
+                        });
+                    let result = if valid {
+                        tg::Event::EditChecked { peer, id, request }
+                    } else {
+                        command.failure_scope().failed(tg::Failure::Changed)
+                    };
+                    self.model.ingest(scope, result);
+                }
                 Command::Edit {
                     peer,
                     id,
                     ref expected,
                     ref text,
+                    ..
                 } => {
                     if let Some(mut row) = self
                         .model
@@ -3470,6 +3499,27 @@ mod tests {
         wait_local(&mut reopened);
         assert!(oblique_migration::reopen(&import).unwrap().as_ref() == Some(&current));
         assert_eq!(std::fs::read(&src).unwrap(), bytes);
+    }
+
+    #[test]
+    fn edit_is_discarded_before_waiting_for_a_lock_or_account_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&tmp).unwrap().join("edit"), false);
+        crate::model::fixture::load(&mut lab.app.model, 1, 2);
+        for action in [AfterSave::Switch(2), AfterSave::Lock] {
+            let m = &mut lab.app.model;
+            let row = &m.timelines[&tg::PeerId(1)].rows[1];
+            m.change = crate::actions::Change::new(m.scope, row, crate::actions::Operation::Edit);
+            assert!(m.change.is_some());
+            lab.app.pending = Some(AfterSave::ConfirmProfile);
+            if action == AfterSave::Lock {
+                lab.app.request_protection(&lab.ctx, action);
+            } else {
+                lab.app.defer(action);
+            }
+            assert!(lab.app.model.change.is_none());
+            assert_eq!(lab.app.pending, Some(AfterSave::ConfirmProfile));
+        }
     }
 
     #[test]

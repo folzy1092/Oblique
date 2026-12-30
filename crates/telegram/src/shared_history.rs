@@ -201,6 +201,18 @@ impl RawPage {
             extent: Extent::Complete,
         }
     }
+    /// A synthetic old result with a neighboring label that a later context may revoke.
+    pub fn lab_pair(request: &Request) -> Self {
+        let mut page = Self::lab(request);
+        if request.offset() == 0 && request.kind() == Kind::Link {
+            page.rows.push(RawRow {
+                peer: Some(request.key().peer),
+                id: 2,
+                label: Label::link("https://old-neighbor.test/"),
+            });
+        }
+        page
+    }
 }
 
 #[derive(Clone)]
@@ -291,6 +303,29 @@ impl Context {
                 label: jump.label.clone(),
             }],
         }
+    }
+    #[cfg(feature = "lab")]
+    pub fn lab_neighbor(jump: &Jump, changed: bool) -> Self {
+        Self::project(
+            jump,
+            vec![
+                RawRow {
+                    peer: Some(jump.key.peer),
+                    id: jump.id,
+                    label: Some(jump.label.clone()),
+                },
+                RawRow {
+                    peer: Some(jump.key.peer),
+                    id: 2,
+                    label: if changed {
+                        Label::link("https://new-neighbor.test/")
+                    } else {
+                        None
+                    },
+                },
+            ],
+        )
+        .expect("synthetic neighbor context")
     }
     pub fn matches_jump(&self, jump: &Jump) -> bool {
         self.key == jump.key
@@ -465,7 +500,11 @@ impl Pager {
         if matches!(error, Error::Denied | Error::Unknown | Error::Stale) {
             self.cancel();
         } else {
-            self.status = Status::Failed(error);
+            self.status = Status::Failed(if self.serial >= MAX_REQUESTS {
+                Error::Limit
+            } else {
+                error
+            });
         }
         Ok(())
     }
@@ -482,7 +521,15 @@ impl Pager {
                 self.pending = None;
                 self.hits = hits;
                 self.before = before;
-                self.status = state;
+                self.status = if self.serial >= MAX_REQUESTS
+                    && matches!(
+                        state,
+                        Status::Results { more: true } | Status::NoVisible { more: true }
+                    ) {
+                    Status::Failed(Error::Limit)
+                } else {
+                    state
+                };
                 Ok(())
             }
             Err(error) => {

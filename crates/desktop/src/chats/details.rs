@@ -163,6 +163,11 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
             |ui| icon(ui, Glyph::Close, "Закрыть сведения", false, p).clicked(),
         )
         .inner;
+    if close {
+        m.shared_history_cancel();
+        shared::dismiss(ui.ctx());
+        return true;
+    }
     let group = d_group.as_deref();
     let mut jump = None;
     ScrollArea::vertical()
@@ -222,7 +227,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
             ui.add_space(16.);
             jump = shared::show(ui, m, p, peer);
             if jump.is_none() {
-                jump = shared::server(ui, m, p, peer);
+                shared::server(ui, m, p, peer);
             }
             if let Some(GroupInfo::Active(info)) = group {
                 permissions(ui, p, info);
@@ -247,11 +252,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
         shared::jump(ui.ctx(), m, peer, id);
         return modal;
     }
-    if close {
-        m.shared_history_cancel();
-        shared::dismiss(ui.ctx());
-    }
-    close
+    false
 }
 
 pub(super) fn panel(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) -> bool {
@@ -265,6 +266,9 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
     if m.auth != Auth::Authorized
         || m.change.is_some()
         || m.guard.pending.is_some()
+        || m.forward.is_some()
+        || m.shot.is_some()
+        || m.save_document.is_some()
         || !(m.primary == Some(peer) || (split && m.secondary == Some(peer)))
     {
         m.shared_history_cancel();
@@ -292,6 +296,22 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
         ctx.request_repaint();
     } else {
         m.details = Some((peer, opener));
+    }
+}
+
+/// Apply only after the whole chat frame has resolved modal/route/close actions.
+pub(super) fn finish_shared_jump(ctx: &egui::Context, m: &mut Model) {
+    let Some((peer, id)) = m.shared_history_finish_jump() else {
+        return;
+    };
+    m.shared_history_cancel();
+    shared::jump(ctx, m, peer, id);
+    if m.details.is_some_and(|(shown, _)| shown == peer)
+        && let Some((_, opener)) = m.details.take()
+    {
+        shared::dismiss(ctx);
+        ctx.memory_mut(|mem| mem.request_focus(opener));
+        ctx.request_repaint();
     }
 }
 

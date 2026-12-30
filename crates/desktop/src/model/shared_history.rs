@@ -44,6 +44,9 @@ fn admitted(m: &Model, peer: PeerId) -> bool {
         && m.timelines.contains_key(&peer)
         && m.change.is_none()
         && m.guard.pending.is_none()
+        && m.forward.is_none()
+        && m.shot.is_none()
+        && m.save_document.is_none()
         && !m.split_pick
 }
 
@@ -255,6 +258,10 @@ impl Model {
         s.pending = None;
         match result {
             Ok(context) if context.matches_jump(&jump) => {
+                // Fresh context may contain a changed/withheld neighbor from
+                // the old page. Clear that entire page before showing anything
+                // again; reopening requires a new explicit server request.
+                s.pager.cancel();
                 // The exact current row must still match the server-verified safe
                 // label. If not loaded, expose only the passive server context.
                 let local = self.timelines.get(&s.peer).is_some_and(|t| {
@@ -298,13 +305,20 @@ impl Model {
         self.shared_history = Some(s);
     }
     pub(crate) fn shared_history_back(&mut self, peer: PeerId) {
-        if let Some(s) = self
+        let kind = self
             .shared_history
-            .as_mut()
-            .filter(|s| s.peer == peer && s.pending.is_none())
-        {
-            s.context = None;
+            .as_ref()
+            .filter(|s| s.peer == peer && s.pending.is_none() && s.context.is_some())
+            .map(|s| s.kind);
+        if let Some(kind) = kind {
+            // This click explicitly requests a new page under a fresh ticket.
+            self.shared_history_cancel();
+            self.shared_history_start(peer, kind);
         }
+    }
+    pub(crate) fn shared_history_finish_jump(&mut self) -> Option<(PeerId, MessageId)> {
+        let peer = self.shared_history.as_ref()?.peer;
+        self.shared_history_jump(peer).map(|id| (peer, id))
     }
     pub(crate) fn shared_history_jump(&mut self, peer: PeerId) -> Option<MessageId> {
         if !self
@@ -420,7 +434,13 @@ mod tests {
         assert_eq!(m.shared_history_jump(PEER), None);
         assert!(m.commands.is_empty());
         m.shared_history_back(PEER);
-        assert!(m.shared_history_display(PEER).unwrap().target.is_none());
+        assert_eq!(
+            m.shared_history_display(PEER).unwrap().status,
+            sh::Status::Loading
+        );
+        assert!(m.shared_history_display(PEER).unwrap().rows.is_empty());
+        let (_, _, renewed) = request(&mut m);
+        assert!(renewed.strong_count() > 0);
         m.shared_history_cancel();
         assert!(m.shared_history_display(PEER).is_none());
         assert_eq!(ticket.strong_count(), 0);
@@ -511,5 +531,202 @@ mod tests {
         );
         assert_eq!(ticket.strong_count(), 0);
         assert!(m.shared_history_display(PEER).is_none());
+    }
+    #[test]
+    fn history_reset_revokes_pending_page_before_late_receipt() {
+        let mut m = model();
+        m.shared_history_start(PEER, sh::Kind::Link);
+        let (id, r, ticket) = request(&mut m);
+        m.ingest(m.scope, Event::HistoryReset { peer: None });
+        assert_eq!(ticket.strong_count(), 0);
+        m.ingest(
+            m.scope,
+            Event::SharedHistory {
+                id,
+                result: Ok(sh::RawPage::lab(&r)),
+            },
+        );
+        assert!(m.shared_history_display(PEER).is_none());
+    }
+    #[test]
+    fn context_never_restores_revoked_or_renamed_neighbor() {
+        for changed in [false, true] {
+            let mut m = model();
+            m.shared_history_start(PEER, sh::Kind::Link);
+            let (id, r, ticket) = request(&mut m);
+            m.ingest(
+                m.scope,
+                Event::SharedHistory {
+                    id,
+                    result: Ok(sh::RawPage::lab_pair(&r)),
+                },
+            );
+            assert!(
+                m.shared_history_display(PEER)
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .any(|(_, label)| label == "old-neighbor.test")
+            );
+            m.shared_history_open(PEER, 1);
+            let (id, j, _) = opening(&mut m);
+            m.ingest(
+                m.scope,
+                Event::SharedHistoryContext {
+                    id,
+                    result: Ok(sh::Context::lab_neighbor(&j, changed)),
+                },
+            );
+            let view = m.shared_history_display(PEER).unwrap();
+            assert!(
+                !view
+                    .rows
+                    .iter()
+                    .any(|(_, label)| label == "old-neighbor.test")
+            );
+            assert_eq!(
+                view.rows
+                    .iter()
+                    .any(|(_, label)| label == "new-neighbor.test"),
+                changed
+            );
+            m.shared_history_back(PEER);
+            let refreshed = m.shared_history_display(PEER).unwrap();
+            assert_eq!(refreshed.status, sh::Status::Loading);
+            assert!(refreshed.rows.is_empty());
+            assert_eq!(ticket.strong_count(), 0);
+            let (_, _, renewed) = request(&mut m);
+            assert!(renewed.strong_count() > 0);
+            assert!(m.commands.is_empty());
+        }
+    }
+    #[test]
+    fn terminal_request_limit_is_not_retryable_and_releases_old_labels() {
+        let mut m = model();
+        m.shared_history_start(PEER, sh::Kind::Link);
+        for _ in 0..128 {
+            let (id, _, _) = request(&mut m);
+            m.ingest(
+                m.scope,
+                Event::SharedHistory {
+                    id,
+                    result: Err(Failure::Server),
+                },
+            );
+            m.shared_history_next(PEER);
+        }
+        assert_eq!(
+            m.shared_history_display(PEER).unwrap().status,
+            sh::Status::Failed(sh::Error::Limit)
+        );
+        m.shared_history_next(PEER);
+        assert!(m.commands.is_empty());
+        assert!(m.shared_history_display(PEER).unwrap().rows.is_empty());
+    }
+    #[test]
+    fn cancelled_frame_wins_over_server_verified_jump() {
+        let mut m = model();
+        let mut row = m.timelines[&PEER]
+            .rows
+            .iter()
+            .find(|r| r.id == MessageId(1))
+            .unwrap()
+            .clone();
+        row.text = "https://example.test/fixture".into();
+        m.ingest(m.scope, Event::Message(row));
+        m.shared_history_start(PEER, sh::Kind::Link);
+        let (id, r, ticket) = request(&mut m);
+        m.ingest(
+            m.scope,
+            Event::SharedHistory {
+                id,
+                result: Ok(sh::RawPage::lab(&r)),
+            },
+        );
+        m.shared_history_open(PEER, 1);
+        let (id, j, _) = opening(&mut m);
+        m.ingest(
+            m.scope,
+            Event::SharedHistoryContext {
+                id,
+                result: Ok(sh::Context::lab(&j)),
+            },
+        );
+        // Match the native chat frame's cancellation-before-finish ordering.
+        m.shared_history_cancel();
+        assert_eq!(m.shared_history_finish_jump(), None);
+        assert_eq!(ticket.strong_count(), 0);
+        assert!(m.commands.is_empty());
+    }
+    #[test]
+    fn native_chat_frame_escape_suppresses_ready_jump_highlight() {
+        use eframe::egui::{
+            self, Context, Event as InputEvent, Key, Modifiers, Pos2, RawInput, Rect, vec2,
+        };
+        for escape in [false, true] {
+            let mut m = model();
+            let mut row = m.timelines[&PEER]
+                .rows
+                .iter()
+                .find(|r| r.id == MessageId(1))
+                .unwrap()
+                .clone();
+            row.text = "https://example.test/fixture".into();
+            m.ingest(m.scope, Event::Message(row));
+            m.shared_history_start(PEER, sh::Kind::Link);
+            let (id, r, ticket) = request(&mut m);
+            m.ingest(
+                m.scope,
+                Event::SharedHistory {
+                    id,
+                    result: Ok(sh::RawPage::lab(&r)),
+                },
+            );
+            m.shared_history_open(PEER, 1);
+            let (id, j, _) = opening(&mut m);
+            m.ingest(
+                m.scope,
+                Event::SharedHistoryContext {
+                    id,
+                    result: Ok(sh::Context::lab(&j)),
+                },
+            );
+            let ctx = Context::default();
+            let mut settings = crate::profile::Settings {
+                profile: true,
+                ..Default::default()
+            };
+            let input = RawInput {
+                focused: true,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440., 960.))),
+                events: if escape {
+                    vec![InputEvent::Key {
+                        key: Key::Escape,
+                        physical_key: Some(Key::Escape),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            };
+            let p = settings.theme.palette(false);
+            let _output = ctx.run_ui(input, |ui| {
+                p.apply(ui);
+                crate::chats::render(ui, &mut m, &mut settings, p, &mut Default::default());
+            });
+            let highlight = egui::Id::unique(("found-row", m.scope, PEER));
+            assert_eq!(
+                ctx.data(|d| d.get_temp::<(i32, f64)>(highlight)).is_some(),
+                !escape
+            );
+            assert_eq!(ticket.strong_count(), 0);
+            assert!(!m.commands.iter().any(|c| matches!(
+                c,
+                Command::SharedHistory { .. } | Command::SharedHistoryOpen { .. }
+            )));
+        }
     }
 }

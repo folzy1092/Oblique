@@ -353,10 +353,17 @@ fn current_link_jump_only_locates_its_message_and_never_opens_url() {
 #[test]
 fn explicit_retry_is_bounded_and_no_stale_success_during_failure() {
     let mut p = pager(Kind::File);
-    for _ in 0..128 {
+    for n in 1..=128 {
         let r = request(&mut p);
         p.fail(&r, current(), Error::Transport).unwrap();
-        assert_eq!(p.status(), Status::Failed(Error::Transport));
+        assert_eq!(
+            p.status(),
+            Status::Failed(if n == 128 {
+                Error::Limit
+            } else {
+                Error::Transport
+            })
+        );
         assert!(p.accept(&r, current(), complete(vec![file(3)])).is_err());
     }
     assert!(matches!(p.request(current()), Err(Error::Limit)));
@@ -466,4 +473,28 @@ fn offline_fixture_is_explicit_scoped_and_contains_no_real_data() {
     let context = Context::lab(&jump);
     assert!(context.matches_jump(&jump));
     assert_eq!(context.hits().len(), 1);
+}
+
+#[cfg(feature = "lab")]
+#[test]
+fn synthetic_neighbor_context_exposes_only_current_label() {
+    for changed in [false, true] {
+        let mut p = pager(Kind::Link);
+        let r = request(&mut p);
+        p.accept(&r, current(), RawPage::lab_pair(&r)).unwrap();
+        assert!(
+            p.view(current())
+                .unwrap()
+                .iter()
+                .any(|h| h.label() == "old-neighbor.test")
+        );
+        let jump = p.jump(current(), 1).unwrap();
+        let c = Context::lab_neighbor(&jump, changed);
+        assert!(c.matches_jump(&jump));
+        assert!(!c.hits().iter().any(|h| h.label() == "old-neighbor.test"));
+        assert_eq!(
+            c.hits().iter().any(|h| h.label() == "new-neighbor.test"),
+            changed
+        );
+    }
 }

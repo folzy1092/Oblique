@@ -18,6 +18,7 @@ type TestRecords = HashMap<(AccountId, Record), Vec<u8>>;
 fn disconnected(command: Command) -> Dispatch {
     Dispatch {
         observed: 0,
+        history_seen: 0,
         command,
     }
 }

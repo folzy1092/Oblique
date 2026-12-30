@@ -344,18 +344,21 @@ pub(super) fn show(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> Option<M
 
 /// Server history is a separate explicit surface. The local loaded-history
 /// card above remains unchanged. No fetching on render, no URL or file open.
-pub(super) fn server(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) -> Option<MessageId> {
-    use oblique_telegram::shared_history::{Kind as ServerKind, Status};
+pub(super) fn server(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) {
+    use oblique_telegram::shared_history::{Error, Kind as ServerKind, Status};
     let allowed = peer.0 > 0
         && may_copy(m, peer)
         && m.dialog(peer).is_some_and(|d| d.group.is_none())
         && m.change.is_none()
         && m.guard.pending.is_none()
+        && m.forward.is_none()
+        && m.shot.is_none()
+        && m.save_document.is_none()
         && !m.split_pick
         && ui.input(active_window);
     m.shared_history_visible(peer, allowed);
     if !allowed {
-        return None;
+        return;
     }
     let display = m.shared_history_display(peer);
     card(ui, p, |ui| {
@@ -400,7 +403,7 @@ pub(super) fn server(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) -> Op
                     RichText::new(label).color(if *id == target { p.text } else { p.muted });
                 ui.label(if *id == target { label.strong() } else { label });
             }
-            if ui.small_button("К результатам").clicked() {
+            if ui.small_button("Запросить историю заново").clicked() {
                 m.shared_history_back(peer);
             }
             return;
@@ -422,6 +425,12 @@ pub(super) fn server(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) -> Op
             }
             Status::NoVisible { .. } => {
                 ui.colored_label(p.muted, "На этой странице нет доступных результатов");
+            }
+            Status::Failed(Error::Limit) => {
+                ui.colored_label(
+                    p.muted,
+                    "Достигнут предел проверки. Откройте историю заново.",
+                );
             }
             Status::Failed(_) => {
                 ui.colored_label(p.muted, "Не удалось проверить страницу");
@@ -458,7 +467,7 @@ pub(super) fn server(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) -> Op
                 m.shared_history_next(peer);
             }
             if !display.opening
-                && matches!(display.status, Status::Failed(_))
+                && matches!(display.status, Status::Failed(error) if error != Error::Limit)
                 && ui.small_button("Повторить").clicked()
             {
                 m.shared_history_next(peer);
@@ -468,7 +477,6 @@ pub(super) fn server(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) -> Op
             }
         });
     });
-    m.shared_history_jump(peer)
 }
 
 pub(super) fn jump(ctx: &egui::Context, m: &mut Model, peer: PeerId, id: MessageId) {

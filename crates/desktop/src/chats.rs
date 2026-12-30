@@ -887,7 +887,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         t.restore = true;
     }
     let mut area = ScrollArea::vertical()
-        .id_salt(("history", m.scope, peer))
+        .id_salt(("history", m.scope, peer, t.history_epoch))
         .stick_to_bottom(true)
         .auto_shrink([false, false]);
     let mut restoring = None;
@@ -1335,6 +1335,9 @@ fn pane(
                     if let Some(opener) = opener {
                         if style.dock_details {
                             s.profile = !s.profile;
+                            if !s.profile {
+                                m.shared_history_cancel();
+                            }
                             route = Some(Route::Save);
                         } else {
                             m.details = Some((peer, opener));
@@ -1562,6 +1565,11 @@ pub fn render(
     // Discard late clipboard deliveries before shortcut handling and either
     // split pane. Space and Enter can also activate a focused button.
     // Leave focus, key releases, IME state and accessibility events intact.
+    m.shared_history_begin_frame();
+    let escape_shared = ui.input(|input| input.key_pressed(egui::Key::Escape));
+    if escape_shared {
+        m.shared_history_cancel();
+    }
     let active = ui.input_mut(|input| {
         if active_window(input) {
             return true;
@@ -1585,6 +1593,7 @@ pub fn render(
         m.guard.pending = None;
     }
     if !active || m.primary.is_none() {
+        m.shared_history_cancel();
         m.typing.clear();
         forward::cancel(m);
         m.shot = None;
@@ -1660,6 +1669,7 @@ pub fn render(
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(p.low).inner_margin(8))
                 .show(ui, |ui| list(ui, m, s, p, keys.reveal));
+            m.shared_history_cancel();
             return route;
         }
         Panel::left("list")
@@ -1678,6 +1688,7 @@ pub fn render(
                     ui.label(RichText::new("Выберите чат").color(p.muted).size(17.));
                 });
             });
+        m.shared_history_cancel();
         return route;
     };
     let split = ui.available_width() >= 720.;
@@ -1726,6 +1737,21 @@ pub fn render(
     forward::show(ui.ctx(), m, split);
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
+    }
+    // A dock is drawn before the main pane. Resolve any same-frame route,
+    // close key, or overlay before consuming a server-verified ready jump.
+    if !active
+        || escape_shared
+        || route.is_some()
+        || m.forward.is_some()
+        || m.shot.is_some()
+        || m.save_document.is_some()
+        || m.guard.pending.is_some()
+    {
+        m.shared_history_cancel();
+    } else {
+        m.shared_history_end_frame();
+        details::finish_shared_jump(ui.ctx(), m);
     }
     route
 }

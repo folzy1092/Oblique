@@ -33,6 +33,44 @@ pub(crate) struct Account {
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+// Reset events and commands cross two independent FIFOs. A read may
+// already be on the worker side when a recovery invalidates its interval.
+// The UI advances its cursor only as it consumes the reset events.
+#[derive(Default)]
+struct ReadBarrier {
+    issued: u64,
+    all: u64,
+    channels: std::collections::HashMap<PeerId, u64>,
+}
+
+impl ReadBarrier {
+    fn reset(&mut self, peer: Option<PeerId>) -> Result<(), Failure> {
+        self.issued = self.issued.checked_add(1).ok_or(Failure::Stopped)?;
+        if let Some(peer) = peer
+            && (self.channels.len() < 40_000 || self.channels.contains_key(&peer))
+        {
+            self.channels.insert(peer, self.issued);
+        } else {
+            // At the peer budget prefer refusing pre-reset reads to forgetting
+            // any outstanding invalidation. Fresh reads are still admitted.
+            self.channels.clear();
+            self.all = self.issued;
+        }
+        Ok(())
+    }
+
+    fn stale(&self, d: &Dispatch) -> bool {
+        let peer = match &d.command {
+            Command::Read { peer, .. } => *peer,
+            Command::SharedHistory { request, .. } => PeerId(request.key().peer),
+            Command::SharedHistoryOpen { jump, .. } => PeerId(jump.key().peer),
+            _ => return false,
+        };
+        d.history_seen < self.channels.get(&peer).copied().unwrap_or(self.all)
+            || d.history_seen > self.issued
+    }
+}
+
 struct Connected<'a> {
     account: &'a Account,
     wire: Wire,
@@ -52,6 +90,7 @@ struct Connected<'a> {
     restrictions: chats::PrivateRestrictions,
     calls: crate::calls::Monitor,
     targets: Targets,
+    reads: ReadBarrier,
     last_sync: Instant,
     dirty: bool,
     next_difference: Instant,
@@ -310,10 +349,17 @@ impl Account {
                         connection.transition(Auth::Login).await?;
                     }
                 }
-                let transient = matches!(
-                    failure,
-                    Failure::Offline | Failure::Timeout | Failure::Proxy | Failure::Server
-                );
+                // A single edit RPC deadline says nothing about whether the
+                // write landed. Keep the editor until the user can check it.
+                // An actual disconnect or session error still revokes it.
+                let edit_timeout = authorized
+                    && matches!(scope, crate::FailureScope::Edit(..))
+                    && failure == Failure::Timeout;
+                let transient = !edit_timeout
+                    && matches!(
+                        failure,
+                        Failure::Offline | Failure::Timeout | Failure::Proxy | Failure::Server
+                    );
                 // Telegram may already have accepted a new sign-in. Even a
                 // normally retryable error cannot reuse the old challenge.
                 let fatal = unconfirmed
@@ -386,6 +432,7 @@ impl<'a> Connected<'a> {
             restrictions: Default::default(),
             calls: Default::default(),
             targets: Targets::default(),
+            reads: ReadBarrier::default(),
             last_sync: Instant::now(),
             dirty: false,
             next_difference: Instant::now(),
@@ -433,7 +480,8 @@ impl<'a> Connected<'a> {
             command = commands.recv() => command.map(|d| {
                 // Disconnect is always allowed, including while restore is
                 // finishing. A stale Logout must never revoke a newer login.
-                if self.auth == Auth::Authorized && d.observed != issued
+                if self.auth == Auth::Authorized
+                    && (d.observed != issued || self.reads.stale(&d))
                     && !matches!(d.command, Command::Disconnect) {
                     Input::Stale(d.command.failure_scope())
                 } else {
@@ -447,6 +495,7 @@ impl<'a> Connected<'a> {
 
     async fn transition(&mut self, state: Auth) -> Result<(), Failure> {
         if state != Auth::Authorized {
+            self.reads = ReadBarrier::default();
             self.targets = Targets::default();
             self.cursors = Default::default();
             self.groups = Default::default();
@@ -534,6 +583,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Forward(..)
                     | crate::FailureScope::Shot(..)
                     | crate::FailureScope::Read(..)
+                    | crate::FailureScope::Edit(..)
                     | crate::FailureScope::History(..)
                     | crate::FailureScope::Search(..)
                     | crate::FailureScope::SharedHistory(..)
@@ -679,6 +729,7 @@ impl<'a> Connected<'a> {
                     .emit(Event::History {
                         peer,
                         request,
+                        head: page.head,
                         next: page.next,
                         messages: page.messages,
                     })
@@ -821,11 +872,29 @@ impl<'a> Connected<'a> {
                 return self.send(id).await;
             }
             Command::Retry(id) => return self.send(id).await,
+            Command::CheckEdit { peer, .. } | Command::Edit { peer, .. }
+                if self.groups.unavailable(peer) =>
+            {
+                return Err(Failure::UnknownPeer);
+            }
+            Command::CheckEdit {
+                request,
+                peer,
+                id,
+                ref expected,
+                ref ticket,
+            } => {
+                self.targets
+                    .check_edit(&self.wire, peer, id, expected, ticket)
+                    .await?;
+                Event::EditChecked { peer, id, request }
+            }
             Command::Edit {
                 peer,
                 id,
                 ref expected,
                 ref text,
+                ..
             } => Event::Message(
                 self.targets
                     .edit(&self.wire, peer, id, expected, text)
@@ -948,6 +1017,7 @@ impl<'a> Connected<'a> {
             .await?;
         if self.groups.unavailable(peer) {
             page.messages.clear();
+            page.head = None;
             page.next = None;
             page.reactions = None;
         }
@@ -976,6 +1046,7 @@ impl<'a> Connected<'a> {
         stamp: crate::mute::Stamp,
     ) -> Result<(), Failure> {
         self.mutes.groups(&event, stamp);
+        self.targets.edit_permissions(&event);
         self.unread_marks.groups(&event, stamp);
         self.account.emit(event).await
     }
@@ -1232,6 +1303,18 @@ impl<'a> Connected<'a> {
         }
     }
 
+    async fn reset_history(&mut self, peer: Option<PeerId>) -> Result<(), Failure> {
+        self.reads.reset(peer)?;
+        self.targets.reset_history(peer);
+        if peer.is_none() {
+            // Aggregates are scoped to private dialogs. Keep access exclusions
+            // and protected-message records until ordinary validation clears them.
+            self.reactions = Default::default();
+        }
+        // Never advance the checkpoint if the view cannot receive the reset.
+        self.account.emit(Event::HistoryReset { peer }).await
+    }
+
     async fn recover(&mut self) -> Result<(), Failure> {
         let batch = if let Some(request) = self.boxes.get_difference()
             && self
@@ -1246,6 +1329,12 @@ impl<'a> Connected<'a> {
                     chats::check_update_peers(&d.other_updates)?
                 }
                 e::updates::Difference::Slice(d) => chats::check_update_peers(&d.other_updates)?,
+                e::updates::Difference::TooLong(d) => {
+                    if d.pts <= request.pts {
+                        return Err(Failure::Protocol);
+                    }
+                    self.reset_history(None).await?;
+                }
                 _ => (),
             }
             self.boxes.apply_difference(response)
@@ -1282,11 +1371,26 @@ impl<'a> Connected<'a> {
                             let e::Dialog::Dialog(dialog) = &d.dialog else {
                                 return Err(Failure::Protocol);
                             };
-                            if dialog.pts.is_none_or(|pts| pts <= 0)
-                                || Some(chats::peer_id(&dialog.peer)?.0) != id.bot_api_dialog_id()
+                            let peer = chats::peer_id(&dialog.peer)?;
+                            if dialog.pts.is_none_or(|pts| pts <= 0 || pts < request.pts)
+                                || Some(peer.0) != id.bot_api_dialog_id()
+                                || dialog.read_inbox_max_id < 0
+                                || dialog.unread_count < 0
                             {
                                 return Err(Failure::Protocol);
                             }
+                            // A partial reply without progress would cause an
+                            // unbounded series of resets and history reloads.
+                            if !d.r#final && dialog.pts == Some(request.pts) {
+                                self.boxes.end_channel_difference(
+                                    PrematureEndReason::TemporaryServerIssues,
+                                );
+                                self.next_difference = Instant::now() + Duration::from_millis(250);
+                                return Ok(());
+                            }
+                            self.reset_history(Some(peer)).await?;
+                            self.inbox(peer, dialog.read_inbox_max_id, dialog.unread_count)
+                                .await?;
                         }
                         _ => (),
                     }
