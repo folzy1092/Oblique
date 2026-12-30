@@ -178,7 +178,9 @@ pub(crate) async fn export(
         let link = Zeroizing::new(reply.link);
         active(ticket)?;
         if !public_link(&link, &name, source.id.0) {
-            return Err(Failure::Protocol);
+            // The row or public username may have changed concurrently.
+            // Reject the result without treating the whole session as broken.
+            return Err(Failure::Changed);
         }
         // Public status, permissions, username or the row may have changed
         // during the export RPC. Re-read before handing a link to the UI.

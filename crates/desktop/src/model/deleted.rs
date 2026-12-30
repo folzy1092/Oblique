@@ -1,5 +1,5 @@
 //! A worker batch can contain 10,000 unordered, repeated message IDs.
-use super::{MessageId, Model, PeerId, Timeline, dialog_search};
+use super::{Dialog, MessageId, Model, PeerId, Timeline, dialog_search};
 
 impl Timeline {
     fn remove_rows(&mut self, mut ids: &[MessageId]) {
@@ -77,12 +77,20 @@ impl Model {
         // Clearing previews can only remove filter hits. Check the title of
         // each affected hit, without lowercasing unrelated titles or previews.
         let query = self.filter_lower.as_str();
+        let mut clear = |d: &mut Dialog| {
+            d.preview.clear();
+            // A live top deleted before the replacement page arrives can no
+            // longer take precedence over that page's authoritative head.
+            if let Some(live) = self.live_heads.get_mut(&d.peer) {
+                *live = false;
+            }
+        };
         if let Some(peer) = peer {
             if let Some(&i) = self.indices.get(&peer)
                 && deleted(&self.dialogs[i].top_message)
             {
                 let d = &mut self.dialogs[i];
-                d.preview.clear();
+                clear(d);
                 if !query.is_empty()
                     && let Ok(at) = self.filtered.binary_search(&i)
                     && !dialog_search::contains(&d.title, query)
@@ -93,7 +101,7 @@ impl Model {
         } else {
             for d in &mut self.dialogs {
                 if applies(d.peer) && deleted(&d.top_message) {
-                    d.preview.clear();
+                    clear(d);
                 }
             }
             if !query.is_empty() {

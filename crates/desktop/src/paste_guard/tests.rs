@@ -684,7 +684,24 @@ fn message_edit_requires_fresh_review_after_every_change() {
     assert!(m.change.is_some() && m.commands.is_empty());
     click(&ctx, &mut m, ack);
     click(&ctx, &mut m, save);
-    assert!(m.change.is_none());
+    assert!(m.change.is_some());
+    assert!(
+        matches!(m.commands.as_slice(),[Command::Edit {peer:A, text, ..}] if text.contains("pin=00001"))
+    );
+    let scope = m.commands.pop().unwrap().failure_scope();
+    m.ingest(m.scope, scope.failed(oblique_telegram::Failure::Busy));
+    click(&ctx, &mut m, "Проверить сообщение");
+    let Command::CheckEdit {
+        peer, id, request, ..
+    } = m.commands.pop().unwrap()
+    else {
+        panic!()
+    };
+    m.ingest(m.scope, Event::EditChecked { peer, id, request });
+    click(&ctx, &mut m, save);
+    assert!(m.change.is_some() && m.commands.is_empty());
+    click(&ctx, &mut m, ack);
+    click(&ctx, &mut m, save);
     assert!(
         matches!(m.commands.as_slice(),[Command::Edit {peer:A, text, ..}] if text.contains("pin=00001"))
     );

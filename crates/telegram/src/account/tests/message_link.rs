@@ -156,7 +156,7 @@ async fn malformed_or_unrelated_export_never_returns_a_link() {
         .await;
         assert!(matches!(
             crate::message_link::export(&c.wire, &source(), &Arc::downgrade(&ticket)).await,
-            Err(Failure::Protocol)
+            Err(Failure::Changed)
         ));
     }
     let c = live(

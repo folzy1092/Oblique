@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One explicit public-message link copy. The worker must confirm the
 //! authoritative row and public-channel permissions before returning a URL.
-use super::{active_window, may_copy, shot};
+use super::{Route, active_window, may_copy, shot};
 use crate::model::Model;
 use eframe::egui;
 use oblique_telegram::{
@@ -93,8 +93,16 @@ pub(crate) fn available(m: &Model, peer: PeerId, id: MessageId) -> bool {
     m.message_link.is_none() && candidate(m, peer, id).is_some()
 }
 
+/// Escape and a close request revoke consent even if another widget consumes
+/// the key or the application later cancels the close to save local state.
+pub(crate) fn input_allowed(input: &egui::InputState) -> bool {
+    active_window(input)
+        && !input.viewport().close_requested()
+        && !input.key_pressed(egui::Key::Escape)
+}
+
 pub(crate) fn begin(ctx: &egui::Context, m: &mut Model, peer: PeerId, id: MessageId) {
-    if !ctx.input(active_window) || !available(m, peer, id) {
+    if !ctx.input(input_allowed) || !available(m, peer, id) {
         return;
     }
     let Some(source) = candidate(m, peer, id).cloned() else {
@@ -165,17 +173,31 @@ pub(crate) fn finished(m: &mut Model, request: u64, result: Result<Zeroizing<Str
 /// Only the active visible chat frame can consume a result. Scope/row/rights
 /// are checked again after the worker's final preflight. The result is taken
 /// once and never retained as a message property or a persistent setting.
-pub(crate) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
+pub(crate) fn show(
+    ctx: &egui::Context,
+    m: &mut Model,
+    split: bool,
+    frame_allowed: bool,
+    route: Option<&Route>,
+) {
+    if !frame_allowed
+        || !ctx.input(input_allowed)
+        || matches!(
+            route,
+            Some(Route::Player | Route::Settings | Route::Accounts)
+        )
+    {
+        cancel(m);
+        return;
+    }
     revoke(m);
     let Some(pending) = m.message_link.as_mut() else {
         return;
     };
-    if !ctx.input(active_window)
-        || (!split && m.secondary == Some(pending.source.peer))
+    if (!split && m.secondary == Some(pending.source.peer))
         || pending
             .visible_split
             .is_some_and(|previous| previous != split)
-        || ctx.input(|i| i.key_pressed(egui::Key::Escape))
     {
         cancel(m);
         return;
@@ -274,7 +296,7 @@ mod tests {
                 focused,
                 ..Default::default()
             },
-            |ui| show(ui.ctx(), m, false),
+            |ui| show(ui.ctx(), m, false, true, None),
         )
     }
 
@@ -376,9 +398,60 @@ mod tests {
                 focused: true,
                 ..Default::default()
             },
-            |ui| show(ui.ctx(), &mut m, true),
+            |ui| show(ui.ctx(), &mut m, true, true, None),
         );
         assert!(!copied(&f) && m.message_link.is_none());
+    }
+
+    #[test]
+    fn same_frame_navigation_close_and_consumed_escape_revoke_ready_link() {
+        for reason in 0..5 {
+            let mut m = model();
+            let ctx = egui::Context::default();
+            let request = start(&ctx, &mut m);
+            let weak = Arc::downgrade(&m.message_link.as_ref().unwrap().ticket);
+            finished(&mut m, request, Ok(link()));
+            let mut input = egui::RawInput {
+                focused: true,
+                ..Default::default()
+            };
+            if reason == 3 {
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .events
+                    .push(egui::ViewportEvent::Close);
+            }
+            if reason == 4 {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let route = match reason {
+                0 => Some(Route::Player),
+                1 => Some(Route::Settings),
+                2 => Some(Route::Accounts),
+                _ => None,
+            };
+            let output = ctx.run_ui(input, |ui| {
+                let allowed = ui.ctx().input(input_allowed);
+                if reason == 4 {
+                    ui.ctx()
+                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                }
+                show(ui.ctx(), &mut m, false, allowed, route.as_ref());
+            });
+            assert!(!copied(&output), "{reason}");
+            assert!(m.message_link.is_none());
+            assert!(weak.upgrade().is_none());
+            finished(&mut m, request, Ok(link()));
+            assert!(!copied(&frame(&ctx, &mut m, true)));
+        }
     }
 
     #[test]

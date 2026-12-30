@@ -890,7 +890,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         t.restore = true;
     }
     let mut area = ScrollArea::vertical()
-        .id_salt(("history", m.scope, peer))
+        .id_salt(("history", m.scope, peer, t.history_epoch))
         .stick_to_bottom(true)
         .auto_shrink([false, false]);
     let mut restoring = None;
@@ -1607,6 +1607,8 @@ pub fn render(
     crate::attachment::status(ui, m);
     let w = ui.available_width();
     let compact = w < 790.;
+    // Capture before keyboard routing can consume Escape.
+    let link_frame_allowed = ui.ctx().input(message_link::input_allowed);
     let keys = chat_keys::handle(ui.ctx(), m, compact);
     let mut route = None;
     if s.quick && !compact {
@@ -1738,7 +1740,7 @@ pub fn render(
     details::modal(ui.ctx(), m, p, split);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split);
-    message_link::show(ui.ctx(), m, split);
+    message_link::show(ui.ctx(), m, split, link_frame_allowed, route.as_ref());
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
     }
