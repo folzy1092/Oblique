@@ -12,6 +12,7 @@ mod tests;
 
 const ROW: f32 = 52.;
 const UNNAMED: &str = "Контакт без имени";
+const NOT_LOADED: &str = "Чат ещё не загружен";
 
 pub enum Choice {
     Open(PeerId),
@@ -56,13 +57,16 @@ pub fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
 }
 
 fn list(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
-    ui.add(
+    const SEARCH: &str = "Поиск по имени";
+    let search = ui.add(
         egui::TextEdit::singleline(&mut *m.contacts.query)
-            .hint_text("Поиск по имени")
+            .hint_text(SEARCH)
             .char_limit(80)
             .align(egui::Align2::LEFT_CENTER)
             .desired_width(f32::INFINITY),
     );
+    ui.ctx()
+        .accesskit_node_builder(search.id, |node| node.set_label(SEARCH));
     let count = m.contacts.matching();
     if count == 0 {
         ui.label("Контакты не найдены");
@@ -101,7 +105,18 @@ fn entry(ui: &mut Ui, m: &Model, peer: PeerId, name: Option<&str>, p: Palette) -
             Sense::hover()
         },
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, loaded, name));
+    response.widget_info(|| {
+        let label = if loaded {
+            name.to_owned()
+        } else {
+            format!("{name}. {NOT_LOADED}")
+        };
+        egui::WidgetInfo::labeled(egui::Role::Button, loaded, label)
+    });
+    if response.gained_focus() {
+        // Rows outside the view are not drawn, so Tab must pull them in.
+        response.scroll_to_me(None);
+    }
     if loaded && (response.hovered() || response.has_focus()) {
         ui.painter().rect_filled(r, p.round, p.panel);
     }
@@ -126,7 +141,7 @@ fn entry(ui: &mut Ui, m: &Model, peer: PeerId, name: Option<&str>, p: Palette) -
         line(center.y, name, 16., p.chat_name);
     } else {
         line(center.y - 9., name, 16., p.muted);
-        line(center.y + 11., "Чат ещё не загружен", 13., p.muted);
+        line(center.y + 11., NOT_LOADED, 13., p.muted);
     }
     loaded && response.clicked()
 }

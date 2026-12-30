@@ -65,7 +65,7 @@ async fn only_listed_users_become_contacts_and_names_fall_back_to_usernames() {
     let e::User::User(mut nameless) = user(12, false) else {
         unreachable!()
     };
-    nameless.first_name = Some("  ".into());
+    nameless.first_name = Some(" \u{200f}\u{202e}".into());
     nameless.username = Some("synthetic".into());
     let (result, mut rx) = ask(list(
         &[10, 11, 12, 13],
@@ -169,14 +169,17 @@ async fn the_list_leaves_no_trace_in_the_saved_session() {
     assert!(!c.dirty);
 }
 
-#[test]
-fn a_failure_belongs_to_its_own_request() {
+#[tokio::test]
+async fn a_request_cut_off_by_a_reconnect_gets_its_own_answer() {
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
     let scope = Command::Contacts { request: 3 }.failure_scope();
+    c.process(Input::Stale(scope)).await.unwrap();
     assert!(matches!(
-        scope.failed(Failure::Stale),
-        Event::ContactsFailed {
+        rx.try_recv(),
+        Ok(Event::ContactsFailed {
             request: 3,
             error: Failure::Stale
-        }
+        })
     ));
 }

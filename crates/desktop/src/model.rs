@@ -1021,7 +1021,6 @@ impl Model {
                 crate::errors::network(err)
             )),
             Event::Contacts { request, contacts } => self.contacts.loaded(request, &contacts),
-            Event::ContactsFailed { request, error } => self.contacts.failed(request, error),
             Event::DialogsFailed { archived, error } => {
                 let page = &mut self.pages[usize::from(archived)];
                 if *page == DialogPage::Loading {
@@ -1033,10 +1032,12 @@ impl Model {
             Event::SendFailed { error, .. }
             | Event::ReadFailed { error, .. }
             | Event::HistoryFailed { error, .. }
+            | Event::ContactsFailed { error, .. }
                 if self.auth == Auth::Offline =>
             {
                 self.network_error(error)
             }
+            Event::ContactsFailed { request, error } => self.contacts.failed(request, error),
             _ if self.auth != Auth::Authorized => (),
             Event::Read {
                 peer,

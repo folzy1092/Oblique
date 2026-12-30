@@ -153,8 +153,7 @@ impl Navigation {
         out.set_switch("maw_rail_show_theme", self.toggle)?;
         // Settings saved before the contact page never list it. Its shortcut in
         // the original list then still has to survive as an unknown one.
-        let contacts = self.main.contains(&Some(Item::Contacts))
-            || self.bottom.contains(&Some(Item::Contacts));
+        let contacts = self.lists_contacts();
         let mut player = self
             .main
             .iter()
@@ -211,6 +210,19 @@ impl Navigation {
                 self.main[index..].rotate_right(1);
                 self.main[index] = Some(Item::Player);
             }
+        }
+    }
+
+    pub fn lists_contacts(&self) -> bool {
+        [&self.main, &self.bottom]
+            .iter()
+            .any(|list| list.contains(&Some(Item::Contacts)))
+    }
+
+    pub fn forget_contacts(&mut self) {
+        for list in [&mut self.main, &mut self.bottom] {
+            let rest = list.iter().flatten().copied();
+            *list = ordered(rest.filter(|item| *item != Item::Contacts));
         }
     }
 

@@ -90,6 +90,11 @@ impl Settings {
         // Fail closed if an old vault contains an unrepresentable value.
         let mut check = Settings::default();
         check.restore_import(Some(&snapshot));
+        // Settings saved before the contact page kept that button as unknown.
+        // Reading it back as a real one loses nothing.
+        if !t.navigation.lists_contacts() {
+            check.theme.navigation.forget_contacts();
+        }
         if self.appearance_differs(&check) {
             return Err(Error::InvalidSetting);
         }

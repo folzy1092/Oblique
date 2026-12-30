@@ -2049,6 +2049,8 @@ impl eframe::App for App {
                         Page::Unlock if self.setup.is_some() => 575.,
                         Page::Unlock | Page::Login => 385.,
                         Page::About => 370.,
+                        // The list takes the whole height by itself.
+                        Page::Contacts => ui.available_height(),
                         _ => 740.,
                     };
                     let offset = ((ui.available_height() - target) * 0.44).max(12.);
@@ -2114,6 +2116,7 @@ mod tests {
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
 
     mod account_keys;
+    mod contacts;
     mod login;
     mod migration_layout;
     mod network;

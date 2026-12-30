@@ -5,7 +5,7 @@
 use grammers_client::tl::{enums as e, functions as f};
 use std::collections::HashMap;
 
-use crate::contact_projection::MAX_CONTACTS;
+use crate::contact_projection::{MAX_CONTACTS, clean_name};
 use crate::wire::Wire;
 use crate::{Failure, PeerId};
 
@@ -17,7 +17,8 @@ pub struct Contact {
     pub name: String,
 }
 
-/// `None` hides an account Telegram reports as deleted, like MawGram does.
+/// `None` hides an account Telegram reports as deleted. MawGram still lists it
+/// under a stub name, but nothing can be done with such a contact here.
 fn label(user: e::User) -> (i64, Option<String>) {
     match user {
         e::User::Empty(user) => (user.id, None),
@@ -29,7 +30,8 @@ fn label(user: e::User) -> (i64, Option<String>) {
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let name = if name.is_empty() {
+            // Direction marks alone are no more of a name than spaces are.
+            let name = if clean_name(&name).is_none() {
                 user.username.unwrap_or_default()
             } else {
                 name

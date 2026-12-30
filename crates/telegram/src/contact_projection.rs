@@ -259,7 +259,7 @@ impl ContactProjection {
     }
 }
 
-fn clean_name(input: &str) -> Option<String> {
+pub(crate) fn clean_name(input: &str) -> Option<String> {
     // Limit both inspection and retained characters. Do not truncate a UTF-8
     // scalar halfway, expose formatting controls, or invent an identity.
     let mut limit = input.len().min(MAX_INPUT_BYTES);

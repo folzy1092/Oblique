@@ -116,6 +116,9 @@ fn a_loaded_contact_opens_and_an_unknown_chat_only_explains_itself() {
         page.click(at(&texts, "Назад")),
         Some(Choice::Back)
     ));
+    assert!(page.m.commands.is_empty());
+    page.click(at(&texts, "Обновить"));
+    page.answer();
 }
 
 #[test]

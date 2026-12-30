@@ -142,6 +142,20 @@ fn losing_the_session_drops_names_search_and_errors() {
 }
 
 #[test]
+fn a_failure_which_ends_the_connection_is_still_explained() {
+    let mut m = model();
+    m.open_contacts();
+    let request = asked(&mut m);
+    m.notice = None;
+    // The worker reports the lost connection first.
+    m.ingest(SCOPE, Event::Auth(Auth::Offline));
+    let error = Failure::Timeout;
+    m.ingest(SCOPE, Event::ContactsFailed { request, error });
+    assert_eq!(m.notice, Some(crate::errors::network(error).to_owned()));
+    assert_eq!(m.contacts.state(), State::Idle);
+}
+
+#[test]
 fn an_oversized_reply_is_an_error_and_never_a_partial_list() {
     let mut m = model();
     m.open_contacts();
