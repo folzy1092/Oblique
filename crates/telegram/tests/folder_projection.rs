@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use grammers_client::tl::{enums as e, types as t};
+use oblique_telegram::{AccountId, PeerId, Scope};
+
+#[path = "../src/folder_projection.rs"]
+mod folder_projection;
+use folder_projection::*;
+
+fn scope(slot: u64, generation: u64) -> Scope {
+    Scope {
+        account: AccountId(slot),
+        generation,
+    }
+}
+fn peer(id: i64) -> e::InputPeer {
+    e::InputPeer::User(t::InputPeerUser {
+        user_id: id,
+        access_hash: 0,
+    })
+}
+fn title(name: &str) -> e::TextWithEntities {
+    e::TextWithEntities::Entities(t::TextWithEntities {
+        text: name.into(),
+        entities: Vec::new(),
+    })
+}
+fn filter(id: i32) -> t::DialogFilter {
+    t::DialogFilter {
+        id,
+        title: title("Синтетическая папка"),
+        title_noanimate: false,
+        contacts: true,
+        non_contacts: false,
+        groups: true,
+        broadcasts: false,
+        bots: false,
+        exclude_muted: true,
+        exclude_read: true,
+        exclude_archived: true,
+        emoticon: None,
+        color: None,
+        pinned_peers: Vec::new(),
+        include_peers: Vec::new(),
+        exclude_peers: Vec::new(),
+    }
+}
+fn response(filters: Vec<e::DialogFilter>) -> e::messages::DialogFilters {
+    e::messages::DialogFilters::Filters(t::messages::DialogFilters {
+        tags_enabled: false,
+        filters,
+    })
+}
+fn facts(id: i64, kind: Kind) -> DialogFacts {
+    DialogFacts {
+        peer: PeerId(id),
+        kind,
+        archived: Some(false),
+        muted: Some(false),
+        read: Some(false),
+    }
+}
+fn project(filters: Vec<e::DialogFilter>) -> FolderSet {
+    FolderSet::from_tl(response(filters), PeerId(81)).unwrap()
+}
+fn folder(set: &FolderSet, id: i32) -> &Folder {
+    set.tabs()
+        .iter()
+        .find_map(|tab| match tab {
+            Tab::Folder(f) if f.id() == id => Some(f),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn explicit_exclude_wins_then_pin_include_then_authoritative_rules() {
+    let mut f = filter(2);
+    f.pinned_peers = vec![peer(3), peer(2), peer(3), peer(9)];
+    f.include_peers = vec![peer(5), peer(9)];
+    f.exclude_peers = vec![peer(9), peer(10)];
+    let set = project(vec![e::DialogFilter::Filter(f)]);
+    let row = folder(&set, 2);
+    assert_eq!(row.pinned(), &[PeerId(3), PeerId(2), PeerId(9)]);
+    assert_eq!(row.title(), "Синтетическая папка");
+    let muted_unknown = DialogFacts {
+        muted: Some(true),
+        archived: None,
+        read: None,
+        ..facts(3, Kind::Unknown)
+    };
+    assert_eq!(row.membership(muted_unknown), Membership::Included);
+    assert_eq!(
+        row.membership(facts(5, Kind::Unknown)),
+        Membership::Included
+    );
+    assert_eq!(
+        row.membership(facts(9, Kind::Contact)),
+        Membership::Excluded
+    );
+    assert_eq!(row.membership(facts(10, Kind::Group)), Membership::Excluded);
+    assert_eq!(
+        row.membership(facts(11, Kind::Contact)),
+        Membership::Included
+    );
+    assert_eq!(
+        row.membership(facts(12, Kind::NonContact)),
+        Membership::Excluded
+    );
+    assert_eq!(row.membership(facts(13, Kind::Bot)), Membership::Excluded);
+    assert_eq!(
+        row.membership(facts(14, Kind::Channel)),
+        Membership::Excluded
+    );
+    assert_eq!(row.membership(facts(15, Kind::Group)), Membership::Included);
+    assert_eq!(
+        row.membership(facts(16, Kind::Unknown)),
+        Membership::Unknown
+    );
+}
+
+#[test]
+fn unknown_is_not_false_and_known_exclusion_takes_precedence() {
+    let set = project(vec![e::DialogFilter::Filter(filter(2))]);
+    let row = folder(&set, 2);
+    let known = facts(3, Kind::Contact);
+    for f in [
+        DialogFacts {
+            muted: None,
+            ..known
+        },
+        DialogFacts {
+            read: None,
+            ..known
+        },
+        DialogFacts {
+            archived: None,
+            ..known
+        },
+    ] {
+        assert_eq!(row.membership(f), Membership::Unknown);
+    }
+    for f in [
+        DialogFacts {
+            muted: Some(true),
+            read: None,
+            ..known
+        },
+        DialogFacts {
+            read: Some(true),
+            archived: None,
+            ..known
+        },
+        DialogFacts {
+            archived: Some(true),
+            muted: None,
+            ..known
+        },
+    ] {
+        assert_eq!(row.membership(f), Membership::Excluded);
+    }
+    assert_eq!(Kind::user(None, Some(false)), Kind::Unknown);
+    assert_eq!(Kind::user(Some(true), Some(true)), Kind::Bot);
+    assert_eq!(Kind::user(Some(false), Some(false)), Kind::NonContact);
+}
+
+#[test]
+fn chatlist_only_explicit_and_default_tab_keeps_server_order() {
+    let shared = t::DialogFilterChatlist {
+        id: 11,
+        title: title("Shared"),
+        title_noanimate: false,
+        has_my_invites: false,
+        emoticon: None,
+        color: None,
+        pinned_peers: vec![e::InputPeer::PeerSelf],
+        include_peers: vec![peer(7)],
+    };
+    let set = project(vec![
+        e::DialogFilter::Filter(filter(2)),
+        e::DialogFilter::Default,
+        e::DialogFilter::Chatlist(shared),
+    ]);
+    let ids: Vec<_> = set.tabs().iter().map(Tab::id).collect();
+    assert_eq!(ids, vec![TabId::Folder(2), TabId::All, TabId::Folder(11)]);
+    let shared = folder(&set, 11);
+    assert_eq!(shared.pinned(), &[PeerId(81)]);
+    assert_eq!(
+        shared.membership(facts(7, Kind::Unknown)),
+        Membership::Included
+    );
+    assert_eq!(
+        shared.membership(facts(8, Kind::Contact)),
+        Membership::Excluded
+    );
+    assert_eq!(
+        shared.membership(facts(9, Kind::Unknown)),
+        Membership::Excluded
+    );
+    assert_eq!(project(Vec::new()).tabs()[0].id(), TabId::All);
+    let _: grammers_client::tl::functions::messages::GetDialogFilters = request();
+}
+
+#[test]
+fn ordered_loaded_pages_only_missing_pins_do_not_invent_dialogs() {
+    let mut f = filter(2);
+    f.pinned_peers = vec![peer(8), peer(4), peer(2), peer(19)];
+    let set = project(vec![e::DialogFilter::Filter(f)]);
+    let loaded = [
+        facts(1, Kind::Contact),
+        facts(2, Kind::Group),
+        facts(3, Kind::Contact),
+        facts(4, Kind::Unknown),
+        facts(5, Kind::Unknown),
+        facts(8, Kind::Unknown),
+        facts(9, Kind::Channel),
+    ];
+    let visible = set.select(TabId::Folder(2), &loaded).unwrap();
+    assert_eq!(
+        visible.peers,
+        vec![PeerId(8), PeerId(4), PeerId(2), PeerId(1), PeerId(3)]
+    );
+    assert_eq!(visible.unknown, 1);
+    let all = set.select(TabId::All, &loaded).unwrap();
+    assert_eq!(all.peers.len(), 7);
+    assert_eq!(all.unknown, 0);
+    assert_eq!(
+        set.select(
+            TabId::All,
+            &[DialogFacts {
+                archived: None,
+                ..loaded[0]
+            }]
+        )
+        .unwrap()
+        .unknown,
+        1
+    );
+    assert!(matches!(
+        set.select(TabId::All, &[loaded[0], loaded[0]]),
+        Err(Invalid::Malformed)
+    ));
+}
+
+#[test]
+fn malformed_filter_and_peer_fail_snapshot_not_partial() {
+    let mut bad = filter(0);
+    let valid = e::DialogFilter::Filter(filter(2));
+    assert!(matches!(
+        FolderSet::from_tl(
+            response(vec![valid.clone(), e::DialogFilter::Filter(bad.clone())]),
+            PeerId(81)
+        ),
+        Err(Invalid::Malformed)
+    ));
+    bad.id = 3;
+    bad.exclude_peers = vec![peer(0)];
+    assert!(matches!(
+        FolderSet::from_tl(response(vec![e::DialogFilter::Filter(bad)]), PeerId(81)),
+        Err(Invalid::Malformed)
+    ));
+    assert!(matches!(
+        FolderSet::from_tl(response(vec![valid.clone(), valid]), PeerId(81)),
+        Err(Invalid::Malformed)
+    ));
+    assert!(matches!(
+        FolderSet::from_tl(
+            response(vec![e::DialogFilter::Default, e::DialogFilter::Default]),
+            PeerId(81)
+        ),
+        Err(Invalid::Malformed)
+    ));
+    assert!(matches!(
+        FolderSet::from_tl(response(Vec::new()), PeerId(0)),
+        Err(Invalid::Malformed)
+    ));
+}
+
+#[test]
+fn authority_budget_and_title_cleanup() {
+    let mut f = filter(2);
+    f.title = title("  \u{202e}Hello\u{2066}  ");
+    assert_eq!(
+        folder(&project(vec![e::DialogFilter::Filter(f)]), 2).title(),
+        "Hello"
+    );
+    let mut f = filter(2);
+    f.pinned_peers = vec![peer(1); MAX_REFS + 1];
+    assert!(matches!(
+        FolderSet::from_tl(response(vec![e::DialogFilter::Filter(f)]), PeerId(81)),
+        Err(Invalid::Budget)
+    ));
+    let too_many = vec![e::DialogFilter::Default; MAX_FOLDERS + 1];
+    assert!(matches!(
+        FolderSet::from_tl(response(too_many), PeerId(81)),
+        Err(Invalid::Budget)
+    ));
+    let set = project(Vec::new());
+    let oversized = vec![facts(1, Kind::Contact); MAX_DIALOGS + 1];
+    assert!(matches!(
+        set.select(TabId::All, &oversized),
+        Err(Invalid::Budget)
+    ));
+}
+
+#[test]
+fn scope_switch_refresh_cancel_and_late_results() {
+    let (a, b, a2) = (scope(1, 1), scope(2, 2), scope(1, 3));
+    let mut book = FolderBook::default();
+    assert_eq!(book.status(a), LoadStatus::Inactive);
+    assert!(!book.activate(scope(0, 1)));
+    assert!(book.activate(a));
+    let old = book.begin(a).unwrap();
+    assert_eq!(old.scope(), a);
+    let new = book.begin(a).unwrap();
+    assert!(new.request_id() > old.request_id());
+    assert!(!book.complete(old, Ok(project(Vec::new()))));
+    assert!(book.complete(new, Ok(project(vec![e::DialogFilter::Filter(filter(2))]))));
+    assert!(book.choose(a, TabId::Folder(2)));
+    assert_eq!(book.selected(a), Some(TabId::Folder(2)));
+    assert_eq!(
+        book.visible(a, &[facts(3, Kind::Contact)])
+            .unwrap()
+            .unwrap()
+            .peers,
+        vec![PeerId(3)]
+    );
+    let refreshing = book.begin(a).unwrap();
+    assert!(book.tabs(a).is_empty());
+    assert!(book.visible(a, &[]).is_none());
+    assert!(book.cancel(refreshing));
+    assert!(!book.complete(refreshing, Ok(project(Vec::new()))));
+    let late = book.begin(a).unwrap();
+    assert!(book.activate(b));
+    assert!(!book.complete(late, Ok(project(Vec::new()))));
+    assert!(!book.activate(a));
+    assert!(book.tabs(a).is_empty());
+    assert!(!book.choose(a, TabId::All));
+    let bad = book.begin(b).unwrap();
+    assert!(book.complete(bad, Err(Invalid::Malformed)));
+    assert_eq!(book.status(b), LoadStatus::Failed);
+    assert!(book.activate(a2));
+    assert!(!book.complete(late, Ok(project(Vec::new()))));
+    let ok = book.begin(a2).unwrap();
+    assert!(book.complete(ok, Ok(project(Vec::new()))));
+    assert_eq!(book.selected(a2), Some(TabId::All));
+    book.deactivate();
+    assert!(!book.activate(a2));
+}
+
+#[test]
+fn refresh_preserves_selected_folder_only_if_still_authoritative() {
+    let scope = scope(3, 10);
+    let mut book = FolderBook::default();
+    assert!(book.activate(scope));
+    let first = book.begin(scope).unwrap();
+    assert!(book.complete(first, Ok(project(vec![e::DialogFilter::Filter(filter(2))]))));
+    assert!(book.choose(scope, TabId::Folder(2)));
+    let refresh = book.begin(scope).unwrap();
+    assert!(book.complete(
+        refresh,
+        Ok(project(vec![e::DialogFilter::Filter(filter(2))]))
+    ));
+    assert_eq!(book.selected(scope), Some(TabId::Folder(2)));
+    let removed = book.begin(scope).unwrap();
+    assert!(book.complete(removed, Ok(project(Vec::new()))));
+    assert_eq!(book.selected(scope), Some(TabId::All));
+    assert!(!book.choose(scope, TabId::Folder(2)));
+}
