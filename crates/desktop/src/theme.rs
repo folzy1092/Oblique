@@ -185,6 +185,8 @@ pub struct Palette {
     pub bubble_radius: u8,
     pub incoming: Bubble,
     pub outgoing: Bubble,
+    /// Author names above incoming groups, by the server's color index.
+    pub names: [Color; 7],
     pub expressive: bool,
     pub shape: u8,
     pub avatar_corners: u8,
@@ -276,6 +278,27 @@ impl Bubble {
             stamp,
         }
     }
+}
+
+// historyPeer1NameFg to 8 from lib_ui, in the order of Data::DecideColorIndex.
+// Here they move towards the text color where the bubble would hide them.
+fn names(background: Color, text: Color) -> [Color; 7] {
+    [
+        [0xc0, 0x3d, 0x33],
+        [0xce, 0x67, 0x1b],
+        [0x85, 0x44, 0xd6],
+        [0x4f, 0xad, 0x2d],
+        [0x29, 0x96, 0xad],
+        [0x16, 0x8a, 0xcd],
+        [0xcd, 0x40, 0x73],
+    ]
+    .map(|[r, g, b]| {
+        let tone = Color::from_rgb(r, g, b);
+        (0..10)
+            .map(|step| tone.lerp_to_gamma(text, step as f32 / 10.))
+            .find(|&ink| contrast(ink, background) >= 4.5)
+            .unwrap_or(text)
+    })
 }
 
 // Maw::Glass::BlendColors truncates each sRGB channel before setting alpha.
@@ -637,6 +660,7 @@ impl Theme {
             },
             incoming: Bubble::new(incoming, surface, text, muted),
             outgoing: Bubble::new(outgoing, surface, text, muted),
+            names: names(surface.blend(incoming), text),
             shape: self.shape.min(8),
             avatar_corners: self.avatar_corners.min(crate::avatar::MAX_CORNERS),
             // maw_glass.cpp never turns the plain shape, whatever its corners.
@@ -696,6 +720,14 @@ impl Palette {
     pub fn over_wallpaper(mut self, active: bool) -> Self {
         if active {
             self.incoming = self.incoming.over_wallpaper(self.dark);
+            if self.incoming.fill.a() < 255 {
+                let backdrop = if self.dark {
+                    Color::WHITE
+                } else {
+                    Color::BLACK
+                };
+                self.names = names(backdrop.blend(self.incoming.fill), self.incoming.text);
+            }
             self.outgoing = self.outgoing.over_wallpaper(self.dark);
         }
         self
@@ -1031,6 +1063,34 @@ mod tests {
         assert!(click(&mut theme, Theme::NAME_ACCENT));
         assert!(click(&mut theme, Theme::EXACT_UNREAD));
         assert!(theme == Theme::default());
+    }
+
+    #[test]
+    fn author_names_stay_readable_and_distinct_in_every_bubble() {
+        for mode in Mode::ALL {
+            for dark in [false, true] {
+                for opacity in [0, 40, 100] {
+                    let p = Theme {
+                        mode,
+                        opacity,
+                        ..Default::default()
+                    }
+                    .palette(dark);
+                    let studio = p.over_wallpaper(true);
+                    let backdrop = if dark { Color::WHITE } else { Color::BLACK };
+                    for (p, under) in [(p, p.surface), (studio, backdrop)] {
+                        let bubble = under.blend(p.incoming.fill);
+                        for (i, ink) in p.names.iter().enumerate() {
+                            assert!(
+                                contrast(*ink, bubble) >= 4.5,
+                                "{mode:?} {dark} {opacity} {i}"
+                            );
+                        }
+                    }
+                    assert!((1..7).all(|i| !p.names[..i].contains(&p.names[i])));
+                }
+            }
+        }
     }
 
     #[test]

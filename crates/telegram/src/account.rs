@@ -916,8 +916,23 @@ impl<'a> Connected<'a> {
 
     async fn send(&mut self, random_id: i64) -> Result<(), Failure> {
         let item = self.outbox.lookup(random_id).ok_or(Failure::State)?;
-        let id = chats::send(&self.wire, item).await?;
-        self.ack(random_id, id).await
+        let (peer, scheduled) = (item.peer, item.options.schedule_date.is_some());
+        let (id, sent) = chats::send(&self.wire, item, &mut self.targets.names).await?;
+        self.ack(random_id, id).await?;
+        // A scheduled message has another ID space and no row yet.
+        if let Some((date, byline)) = sent
+            && !scheduled
+        {
+            self.account
+                .emit(Event::SentAt {
+                    peer,
+                    id,
+                    date,
+                    byline,
+                })
+                .await?;
+        }
+        Ok(())
     }
 
     async fn ack(&mut self, random_id: i64, id: MessageId) -> Result<(), Failure> {
@@ -1030,6 +1045,7 @@ impl<'a> Connected<'a> {
         }
         self.typing.inspect(users, observed.map(|(date, _)| date));
         chats::cache(&self.wire, users, chats).await?;
+        self.targets.names.learn(users, chats);
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
         if let Some(event) = self.calls.changes(&mut batch, owner) {
             self.account.emit(event).await?;
@@ -1183,7 +1199,9 @@ impl<'a> Connected<'a> {
                     .await?;
             } else {
                 let snapshot = crate::reaction_counts::snapshot(&raw, owner);
-                if let Some(message) = chats::project(raw, document)? {
+                let byline = self.targets.names.byline(&raw, owner);
+                if let Some(mut message) = chats::project(raw, document)? {
+                    message.byline = byline;
                     self.reactions
                         .message(&message, snapshot, date, &mut counts);
                     self.account.emit(Event::Message(message)).await?;

@@ -239,7 +239,9 @@ mod tests {
     fn grouped_text_hit_targets_leave_the_two_point_gap_inert() {
         for (dy, id) in [(-1., Some(1)), (1., None), (3., Some(2))] {
             let mut chat = Chat::new(DoubleClick::Reply, DoubleClick::Disabled);
-            chat.model.timelines.get_mut(&PEER).unwrap().rows[1].outgoing = false;
+            let rows = &mut chat.model.timelines.get_mut(&PEER).unwrap().rows;
+            rows[1].outgoing = false;
+            rows[1].byline = rows[0].byline.clone();
             let center = chat.position(PEER, 0);
             let frame = chat.draw(vec![]);
             let fill = chat.settings.theme.palette(false).incoming.fill;

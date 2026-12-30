@@ -719,6 +719,15 @@ async fn check_retry(options: SendOptions) {
                 ..
             })
         ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::SentAt {
+                peer: PeerId(6),
+                id: MessageId(72),
+                date: 42,
+                ..
+            })
+        ));
     }
     assert!(events.try_recv().is_err());
     assert!(

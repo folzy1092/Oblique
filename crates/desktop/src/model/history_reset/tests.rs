@@ -43,6 +43,7 @@ fn setup() -> Model {
 
 fn incoming(peer: PeerId, id: i32, text: &str) -> Message {
     Message {
+        byline: Default::default(),
         peer,
         id: MessageId(id),
         outgoing: false,
