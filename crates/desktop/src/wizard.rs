@@ -53,6 +53,26 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
     ));
     for (label, current, projected) in [
         (
+            "Обводка в режиме стекла",
+            active.theme.glass_border,
+            preview.theme.glass_border,
+        ),
+        (
+            "Анимации",
+            active.theme.motion_enabled(),
+            preview.theme.motion_enabled(),
+        ),
+        (
+            "Анимация при наведении",
+            active.theme.motion,
+            preview.theme.motion,
+        ),
+        (
+            "Статичный фон",
+            active.wallpaper.still(),
+            preview.wallpaper.still(),
+        ),
+        (
             "Счётчик символов",
             active.theme.chars_counter,
             preview.theme.chars_counter,
@@ -70,6 +90,24 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
                 state(projected)
             ));
         }
+    }
+    if active.theme.intensity != preview.theme.intensity {
+        let name = |level| match level {
+            0 => "выкл.",
+            1 => "плавные",
+            _ => "выразительные",
+        };
+        ui.label(format!(
+            "Эффекты  {} → {}",
+            name(active.theme.intensity),
+            name(preview.theme.intensity)
+        ));
+    }
+    if active.theme.speed != preview.theme.speed {
+        ui.label(format!(
+            "Скорость наведения  {} % → {} %",
+            active.theme.speed, preview.theme.speed
+        ));
     }
     ui.label(format!(
         "Проверка перед отправкой  {} → {}",
@@ -150,6 +188,9 @@ pub struct Wizard {
     status: Option<String>,
     undo: Option<Box<UndoReview>>,
     confirmed_closed: bool,
+    // A fresh settings-only choice must precede even the first source picker.
+    // Deliberately ephemeral. An earlier visit is not permission to downgrade.
+    settings_only: bool,
 }
 
 pub enum Action {
@@ -191,8 +232,11 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         opacity: profile.integer("maw_glass_bubble_opacity").unwrap_or(54) as u8,
         radius: profile.integer("maw_glass_radius").unwrap_or(18) as u8,
         panel_opacity: profile.integer("maw_glass_opacity").unwrap_or(42) as u8,
-        motion: profile.bool("maw_anim_hover").unwrap_or(true)
-            && !profile.bool("maw_opt_static_md3e").unwrap_or(false),
+        glass_border: profile.bool("maw_glass_border").unwrap_or(false),
+        animations: profile.bool("maw_anim_enabled").unwrap_or(true),
+        intensity: profile.integer("maw_anim_intensity").unwrap_or(2) as u8,
+        speed: profile.integer("maw_anim_speed").unwrap_or(100) as u8,
+        motion: profile.bool("maw_anim_hover").unwrap_or(true),
         shape: profile.integer("maw_avatar_shape").unwrap_or(1) as u8,
         spin: profile.bool("maw_avatar_rotate").unwrap_or(false),
         seconds: profile.bool("time_with_seconds").unwrap_or(true),
@@ -252,6 +296,7 @@ impl Wizard {
         self.plan = None;
         self.undo = None;
         self.confirmed_closed = false;
+        self.settings_only = false;
         self.status = None;
         true
     }
@@ -551,9 +596,36 @@ impl Wizard {
                 // its own cancellation action at the bottom of the card.
                 ui.heading(title);
             }
+            if first
+                && !lab
+                && self.current.is_none()
+                && self.plan.is_none()
+                && self.picker.is_none()
+                && !self.busy()
+                && !self.settings_only
+            {
+                ui.colored_label(p.danger, "Перенос без повторного входа недоступен");
+                ui.label("Oblique не может продолжить сеансы MawGram 0.7.0. Если важно сохранить вход во все аккаунты, оставьте их в MawGram.");
+                ui.weak("Папка MawGram не нужна для проверки совместимости. Oblique не открывал её и не подключался к Telegram.");
+                if p.action(ui, "Оставить всё в MawGram", true).clicked() {
+                    return Some(Action::Return { proceed: false });
+                }
+                ui.separator();
+                ui.label("Можно отдельно перенести оформление, проверенные настройки и пресеты. Аккаунты, чаты и черновики останутся в MawGram. Вход по QR или телефону создаст новый сеанс для каждого аккаунта.");
+                if p.action(ui, "Перенести только настройки", false).clicked()
+                {
+                    self.settings_only = true;
+                    ctx.request_repaint();
+                }
+                return None;
+            }
             ui.label(RichText::new("Только локальные настройки и пресеты версии 0.7.0. Исходные файлы останутся без изменений.").color(p.muted));
             ui.add_space(4.);
-            ui.label(RichText::new("Для каждого аккаунта потребуется новый вход в Telegram. Старый сеанс останется в MawGram.").color(p.danger));
+            if first || lab {
+                ui.label(RichText::new("Для каждого аккаунта потребуется новый вход в Telegram. Старый сеанс останется в MawGram.").color(p.danger));
+            } else {
+                ui.label("Сеансы и порядок аккаунтов в Oblique сохранятся. Авторизации из MawGram не переносятся.");
+            }
             ui.collapsing("Что останется в MawGram", |ui| {
                 ui.label("Аккаунты и их порядок, локальные черновики, медиа и загрузки не копируются. Сохраните исходную папку.");
                 ui.label("Плагины и их разрешения не переносятся. Пароли, ключи и данные кошелька не нужны для этого шага.");

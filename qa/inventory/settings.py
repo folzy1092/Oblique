@@ -385,7 +385,8 @@ def policy(key, mapped, visibility):
             "maw_avatar_shape", "maw_avatar_rotate", "maw_glass_radius", "maw_glass_bubble_opacity",
             "maw_glass_opacity", "maw_opt_static_md3e", "maw_anim_hover", "md3_rounded_selection",
             "maw_studio_bg_style", "maw_studio_bg_fps", "maw_studio_bg_res", "time_with_seconds",
-            "chars_counter", "edited_icon",
+            "chars_counter", "edited_icon", "maw_anim_enabled", "maw_anim_intensity",
+            "maw_anim_speed", "maw_glass_border",
         }:
             reason = "MIG-06 · affects local appearance, device parity pending"
         elif key in {"maw_rail_items", "maw_rail_bottom_items", "maw_rail_nav_pos", "maw_rail_show_theme"}:

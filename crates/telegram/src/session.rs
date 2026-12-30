@@ -10,7 +10,7 @@ use grammers_session::{BoxFuture, Session, SessionData};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{AccountId, Record, Vault, VaultError};
+use crate::{AccountId, Failure, Record, Vault, VaultError};
 
 const VERSION: u8 = 1;
 const MAX_PEERS: usize = 40_000;
@@ -160,7 +160,18 @@ impl Snapshot {
 
 pub(crate) struct AccountSession(Mutex<Snapshot>);
 
+struct Checkpoint {
+    account: AccountId,
+    owner: i64,
+    bytes: Zeroizing<Vec<u8>>,
+}
+
 impl AccountSession {
+    /// Only an in-memory login attempt until the verified owner commits.
+    pub(crate) fn fresh(account: AccountId, api_id: i32) -> Self {
+        Self(Mutex::new(Snapshot::new(account, api_id)))
+    }
+
     pub(crate) fn open(
         vault: &dyn Vault,
         account: AccountId,
@@ -187,16 +198,39 @@ impl AccountSession {
         Ok(self.lock()?.owner.and_then(Id::bare_id))
     }
 
-    pub(crate) fn checkpoint(&self, vault: &dyn Vault) -> Result<(), VaultError> {
+    fn encode(&self) -> Result<Checkpoint, VaultError> {
         let data = self.lock()?;
         data.validate(data.account, data.api_id)?;
         let account = data.account;
+        let owner = data
+            .owner
+            .and_then(Id::bare_id)
+            .ok_or(VaultError::Corrupt)?;
         let bytes = Zeroizing::new(serde_json::to_vec(&*data).map_err(|_| VaultError::Corrupt)?);
         drop(data);
         if bytes.len() > MAX_RECORD {
             return Err(VaultError::Unavailable);
         }
-        vault.commit(account, Record::Session, &bytes)
+        Ok(Checkpoint {
+            account,
+            owner,
+            bytes,
+        })
+    }
+
+    /// A failed first checkpoint must not leave a permanent owner reservation.
+    /// Check the exact snapshot being published against the verified identity.
+    pub(crate) fn publish(&self, vault: &dyn Vault, verified: i64) -> Result<(), Failure> {
+        let data = self.encode()?;
+        if data.owner != verified || !vault.publish_session(data.account, verified, &data.bytes)? {
+            return Err(Failure::Identity);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn checkpoint(&self, vault: &dyn Vault) -> Result<(), VaultError> {
+        let data = self.encode()?;
+        vault.commit(data.account, Record::Session, &data.bytes)
     }
 }
 

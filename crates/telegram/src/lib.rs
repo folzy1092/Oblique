@@ -15,10 +15,12 @@ pub use documents::Document;
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 mod outbox;
 mod session;
+mod vault;
 mod wire;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::SystemTime;
 
@@ -68,6 +70,24 @@ pub enum VaultError {
 /// are dropped, bind both labels to the ciphertext, and replace atomically.
 /// No unencrypted default implementation is provided.
 pub trait Vault: Send + Sync + 'static {
+    /// Read-only preflight under the slot lease. Require the stored binding
+    /// to match a restored session and be unique throughout this vault.
+    /// A signed-out slot may retain an owner. An orphaned session or draft
+    /// must fail closed. Never repair a missing binding while connecting.
+    fn verify_owner(
+        &self,
+        account: AccountId,
+        session_owner: Option<i64>,
+    ) -> Result<bool, VaultError>;
+    /// In one transaction, verify uniqueness, retain or claim the owner and
+    /// install their validated session. A conflict returns false without
+    /// changing either record. Never return other users' IDs to this worker.
+    fn publish_session(
+        &self,
+        account: AccountId,
+        owner: i64,
+        session: &[u8],
+    ) -> Result<bool, VaultError>;
     fn load(
         &self,
         account: AccountId,
@@ -106,11 +126,15 @@ pub struct Network {
 /// links, plugin input, or chat contents as commands.
 pub enum Command {
     Connect,
+    /// A separate, user-confirmed login for the same owner after rejection.
+    Reauthorize,
     Disconnect,
     LoginQr,
     RequestCode(String),
     SubmitCode(String),
     SubmitPassword(String),
+    /// Cancel this worker's pending login even when the command queue is full.
+    /// Discard the temporary connection and wait for Offline before retrying.
     CancelLogin,
     /// Request one page in this folder. Each authorization starts new cursors.
     Dialogs {
@@ -173,6 +197,7 @@ pub enum Command {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Auth {
     Offline,
+    RestoreRejected,
     Login,
     Code,
     Qr,
@@ -182,6 +207,9 @@ pub enum Auth {
 
 pub enum Event {
     Auth(Auth),
+    /// A fresh login was accepted remotely but failed local verification.
+    /// This attempt must not be reused, and may appear in Telegram Devices.
+    LoginFailed(Failure),
     Qr(QrImage),
     /// Replace the transient notice. None clears it without implying a call outcome.
     IncomingCall(Option<IncomingCall>),
@@ -341,8 +369,12 @@ pub enum Failure {
     Expired,
     #[error("The password is incorrect")]
     InvalidPassword,
+    #[error("Login cancelled locally. Check Devices in Telegram for a possible new session")]
+    LoginUnconfirmed,
     #[error("This session is no longer authorized")]
     Revoked,
+    #[error("Telegram detected concurrent session use")]
+    ConflictingSession,
     #[error("Another account owns this profile")]
     Identity,
     #[error("The server denied this action")]
@@ -366,12 +398,27 @@ pub enum Failure {
 pub struct Telegram {
     scope: Scope,
     commands: mpsc::Sender<Command>,
+    login: account::LoginControl,
+    cancelling: AtomicUsize,
     events: mpsc::Receiver<Event>,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<Result<(), Failure>>>,
 }
 
 impl Telegram {
+    /// Acquire an exclusive slot in an unlocked Oblique vault. The worker
+    /// starts disconnected. Only an explicit Connect may create a transport.
+    pub fn with_profile(
+        scope: Scope,
+        store: Arc<oblique_store::Store>,
+        credentials: Credentials,
+        network: Network,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, Failure> {
+        let lease = Arc::new(vault::Lease::new(store, scope.account)?);
+        Self::with_wakeup(scope, lease, credentials, network, wake)
+    }
+
     pub fn new(
         scope: Scope,
         vault: Arc<dyn Vault>,
@@ -408,6 +455,9 @@ impl Telegram {
         let (commands, incoming) = mpsc::channel(32);
         let (outgoing, events) = mpsc::channel(64);
         let (stop, stopped) = oneshot::channel();
+        let mut actor = account::Account::new(scope.account, vault, credentials, network, outgoing);
+        actor.wake = Some(wake.clone());
+        let login = actor.login.clone();
         let worker = std::thread::Builder::new()
             .name("oblique-telegram".into())
             .stack_size(8 * 1024 * 1024)
@@ -419,11 +469,7 @@ impl Telegram {
                     .enable_all()
                     .build()
                     .map_err(|_| Failure::Stopped)?;
-                let notify = wake.clone();
                 let result = runtime.block_on(async move {
-                    let mut actor =
-                        account::Account::new(scope.account, vault, credentials, network, outgoing);
-                    actor.wake = Some(notify);
                     tokio::select! {
                         biased;
                         _ = stopped => Ok(()),
@@ -437,6 +483,8 @@ impl Telegram {
         Ok(Self {
             scope,
             commands,
+            login,
+            cancelling: AtomicUsize::new(0),
             events,
             stop: Some(stop),
             worker: Some(worker),
@@ -452,10 +500,19 @@ impl Telegram {
             return Err(Failure::Stale);
         }
         command.validate()?;
-        self.commands.try_send(command).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => Failure::Busy,
-            mpsc::error::TrySendError::Closed(_) => Failure::Stopped,
-        })
+        if self.commands.is_closed() {
+            return Err(Failure::Stopped);
+        }
+        if matches!(command, Command::CancelLogin) {
+            return self.login.cancel_with(|| {
+                // The worker cannot acknowledge this cancellation until the
+                // watch lock is released. Earlier Offline events (e.g. before
+                // reauthorization) must not unhide a queued QR challenge.
+                self.cancelling
+                    .store(self.events.len() + 1, Ordering::Release);
+            });
+        }
+        self.login.enqueue(&self.commands, command)
     }
 
     /// Check dispatch and completion against the same account generation.
@@ -469,10 +526,28 @@ impl Telegram {
     /// For a handle whose entire lifetime is scoped to a single active view.
     /// Shared routers should use `poll_scoped` instead.
     pub fn poll(&mut self) -> Result<Option<Event>, Failure> {
-        match self.events.try_recv() {
-            Ok(event) => Ok(Some(event)),
-            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
-            Err(mpsc::error::TryRecvError::Disconnected) => Err(Failure::Stopped),
+        loop {
+            let event = match self.events.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::error::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::error::TryRecvError::Disconnected) => return Err(Failure::Stopped),
+            };
+            // A QR image or a challenge may already be in the output queue.
+            let remaining = self.cancelling.get_mut();
+            if *remaining > 0 {
+                let queued = *remaining > 1;
+                if queued {
+                    *remaining -= 1;
+                }
+                match event {
+                    Event::Auth(Auth::Login | Auth::Code | Auth::Password | Auth::Qr)
+                    | Event::Qr(_) => continue,
+                    Event::Auth(Auth::Offline | Auth::RestoreRejected) if queued => continue,
+                    Event::Auth(Auth::Offline) => *remaining = 0,
+                    _ => {}
+                }
+            }
+            return Ok(Some(event));
         }
     }
 
@@ -489,6 +564,9 @@ impl Telegram {
 
     fn cancel(&mut self) {
         if let Some(stop) = self.stop.take() {
+            // A ready verification can reach the synchronous vault commit
+            // before the worker polls its outer shutdown branch again.
+            let _ = self.login.cancel();
             let _ = stop.send(());
         }
     }

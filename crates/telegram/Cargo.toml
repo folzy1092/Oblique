@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+oblique-store = { path = "../store" }
 base64 = "0.22"
 getrandom = "0.4"
 grammers-client = { version = "=0.12.0", default-features = false, features = ["proxy"] }
@@ -22,3 +23,7 @@ thiserror = "2"
 tokio = { version = "1.54", features = ["rt", "net", "time", "sync", "macros"] }
 tracing = "0.1"
 zeroize = "1"
+
+[dev-dependencies]
+oblique-migration = { path = "../migration" }
+tempfile = "3"

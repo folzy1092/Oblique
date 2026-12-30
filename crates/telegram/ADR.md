@@ -10,7 +10,7 @@
 | [Grammers](https://codeberg.org/Lonami/grammers) | Cargo package 0.12.0, VCS e61cf8585e1e9969ab81eda9fb4725a1500e2d86, MIT OR Apache-2.0. Rust 2024, generated layer 233, pluggable Session, password verification, typed RPC, message boxes with gap and difference handling. | Chosen for the working Rust path. Default SQLite storage disabled. The high-level code request helper contains panic paths for some login replies, so the adapter handles those variants through typed TL. All protocol cryptography stays in the dependency. |
 | [TDLib](https://github.com/tdlib/td/tree/61f2c63ee8aa0020f00d1d937b3eefb47a466767) | HEAD 61f2c63e, BSL-1.0. Upstream documents ordered updates, networking, encrypted data and a C/JSON interface. | A hybrid fallback would require C++ shipping, FFI review and a separate encrypted database lifecycle. No evidence for opening Qt tdata or for a complete media calling stack. |
 
-No independent audit of the selected transport or password implementation has been established. Neither alternative has been benchmarked in the same desktop client. Comparative CPU, RSS, throughput, size and tail latency on native Windows, macOS and Linux remain open. Upstream numbers cannot establish Oblique performance.
+No independent audit of the selected transport or password implementation has been established. Neither alternative has been benchmarked in the same desktop client. Comparative CPU, RSS, throughput, size and tail latency on Windows x64 and macOS arm64 remain open. Upstream numbers cannot establish Oblique performance.
 
 ## Source correspondence
 
@@ -45,6 +45,27 @@ cargo clippy --locked --all-targets -p oblique-telegram -- -D warnings
 6. Capture the displayed text when the user starts Edit or confirms DeleteForMe. Pass the exact original as `expected`. Keep it out of saved drafts and logs. DeleteForMe affects that user's cloud history across devices. Require a separate confirmation that identifies the message and chat. No bulk deletion, channel deletion, revocation for other people or deletion of Saved Messages is available. Apply Event::Deleted as an eviction from the timeline, search results, reply and edit state, and affected previews. A formerly visible edit that becomes restricted or empty also requires eviction.
 7. PinDialog and Archive take the desired state of one dialog. Set the new state only after DialogPinned or Archived. Remote updates may repeat a successful reply. Apply them idempotently and clear the old folder pin when switching folders. Refresh the server list to reconcile order.
 
+## NET-01 and MIG-05 · Native slot identity
+
+The [session compatibility review](../../docs/reviews/session-compatibility.md)
+distinguishes a new Telegram sign-in from reopening a native Oblique session.
+The desktop passes an unlocked store to `Telegram::with_profile`. The
+worker acquires the slot lease and validates the local binding, snapshot
+and outbox before creating a transport. A fresh claim requires a consistent
+owner roster, including signed-out slots. An unreadable owner in another
+slot does not prevent restoring a correctly bound account. Known duplicates
+are rejected. The login result and independent self-user lookup must agree
+when both provide an identity. One database transaction verifies uniqueness
+again and publishes the authenticated snapshot with its owner.
+
+Only rejection of a restore permits a separate confirmed Reauthorize command
+in that worker. The old snapshot remains in place until the same owner's
+replacement is valid. A concurrent-use error, connection loss or malformed
+vault cannot trigger that path. The outbox survives and is never replayed.
+An accepted request at Telegram can outlive local cancellation or a failed
+local commit. Review Devices from an authorized client. Oblique does not
+automatically revoke remote authorizations.
+
 ## NET-04 and NET-05 mutation boundaries
 
 The worker keeps up to 4,096 recent outgoing message keys and temporary text hashes. It clears them on loss of authorization and never writes them into the vault. They reject mismatched selections before the network call. For each accepted edit or deletion, it fetches one server message, checks the exact text, peer, message ID, author and content restrictions, then yields for cancellation before one write. Non-channel lookups and deletions have no peer argument in layer 233. This fresh check is essential even with a local selection. Deletion always uses `revoke = false`. Group edits need an explicit sender matching the session owner. Only known megagroups and gigagroups support channel-scoped edits in this path. Broadcast posts, forwarded, formatted, pinned, protected, paid, expiring, bot-mediated and media messages are outside this editing path.
@@ -75,4 +96,4 @@ The worker sends no call RPCs and ignores signaling payloads. Starting, answerin
 - Direct RPC replies reject oversize bodies, trailing bytes and decode errors. Session and outbox snapshots are each capped at 8 MiB. The command/error boundary suppresses private data and worker tracing. Sensitive command fields and temporary buffers are cleared on drop where controllable. Third-party copies, native crash dumps, recursive TL types, decompression limits and library panic paths still require independent review.
 - A dirty checkpoint is coalesced over three seconds and persisted on explicit disconnect. A crash may replay recent updates. Cloud message bodies are not persisted in this adapter. Full offline history, transactional message storage with the checkpoint, offline composition, and complete update handling are open.
 - The initial projection handles ordinary text and the limited document subset above. Restricted, TTL and paid content needs specialized views before presentation. Login requiring payment, email setup, account creation or recovery is unsupported. Sponsored-message placement and view reporting, account status, general attachments, plugins, advanced actions, media and calls require separate integration. Do not promote this worker to production while these gates remain open.
-- Synthetic tests use a private fixture endpoint and a memory-only test vault compiled only under cfg(test). They cover authorization transitions, account binding, QR expiry, dialog/history projection, stale generations, persisted throttling, interrupted sends, duplicates, gaps and malformed responses. Live test credentials and authorization require separate owner consent and an isolated environment. Delivery outside Telegram's deduplication window requires manual confirmation. Telegram cloud chats lack end-to-end encryption.
+- Synthetic tests use a private fixture endpoint with an in-memory test vault or the encrypted Oblique store. The fixture transport is compiled only under cfg(test). Tests cover authorization transitions, account binding, QR expiry, dialog/history projection, stale generations, persisted throttling, interrupted sends, duplicates, gaps and malformed responses. Live test credentials and authorization require separate owner consent and an isolated environment. Delivery outside Telegram's deduplication window requires manual confirmation. Telegram cloud chats lack end-to-end encryption.

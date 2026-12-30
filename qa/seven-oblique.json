@@ -1,0 +1,10 @@
+{
+  "slots": [1, 4, 2, 7, 6, 5, 3],
+  "active": 7,
+  "theme": {"night": true, "accent": [1, 2, 3]},
+  "quick": false,
+  "compact": true,
+  "profile": false,
+  "use_ipv6": true,
+  "proxy": null
+}

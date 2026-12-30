@@ -8,7 +8,10 @@ use crate::{
 use eframe::egui::{self, Align, Color32, Frame, Layout, RichText, TextEdit, Ui, Vec2, vec2};
 use oblique_telegram::{self as tg, AccountId, Auth, Command, Network, Scope, Telegram};
 use std::{
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -34,6 +37,7 @@ enum Page {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AfterSave {
     Switch(u64),
+    Add(u64),
     Lock,
     Close,
 }
@@ -61,7 +65,8 @@ type JobResult = Result<Completion, String>;
 enum Completion {
     Unlocked(Local, Settings),
     Connected(Telegram),
-    Disconnected(u64),
+    Switched(Box<profile::Selection>),
+    SwitchCancelled,
     Plugins(Box<crate::plugins::Pane>),
     Report,
     Locked,
@@ -73,6 +78,7 @@ pub struct App {
     settings: Settings,
     wizard: Wizard,
     setup: Option<crate::setup::Setup>,
+    overview: crate::roster::Overview,
     plugins: crate::plugins::Pane,
     diagnostics: crate::metrics::Diagnostics,
     report_picker:
@@ -90,7 +96,10 @@ pub struct App {
     pass_exists: bool,
     save_at: Option<Instant>,
     save_error: bool,
+    draft_writes: usize,
     pending: Option<AfterSave>,
+    protection: Option<AfterSave>,
+    switch_ticket: Option<Arc<()>>,
     shield: Option<AfterSave>,
     confirm_exit: bool,
     read_error: bool,
@@ -140,6 +149,7 @@ impl App {
             settings,
             wizard,
             setup: None,
+            overview: Default::default(),
             plugins: Default::default(),
             diagnostics: Default::default(),
             report_picker: None,
@@ -156,7 +166,10 @@ impl App {
             pass_exists,
             save_at: None,
             save_error: false,
+            draft_writes: 0,
             pending: None,
+            protection: None,
+            switch_ticket: None,
             shield: None,
             confirm_exit: false,
             read_error: false,
@@ -205,6 +218,7 @@ impl App {
         if page != Page::Unlock {
             self.setup = None;
         }
+        self.overview = Default::default();
         self.page = page;
     }
     fn back(&mut self) {
@@ -234,18 +248,18 @@ impl App {
         };
         self.model.capture_view();
         let write = local.settings(&self.settings).and_then(|_| {
-            if self.model.draft_changed && self.model.drafts_ready {
-                if self.settings.active != self.model.scope.account.0 {
+            if self.model.draft_changed {
+                if !self.model.drafts_ready || self.settings.active != self.model.scope.account.0 {
                     return Err(oblique_store::Error::Invalid);
                 }
                 local.drafts(
                     self.settings.active,
                     self.model.resume.drafts(&self.model.drafts),
                     &self.model.resume.view,
-                )
-            } else {
-                Ok(())
+                )?;
+                self.draft_writes += 1;
             }
+            Ok(())
         });
         if write.is_err() {
             self.model.fail(
@@ -257,21 +271,24 @@ impl App {
         self.model.draft_changed = false;
         true
     }
-    fn activate(&mut self, slot: u64) {
+    fn reset_slot(&mut self, slot: u64) {
         self.diagnostics = Default::default();
         self.settings.active = slot;
         self.model = Model::new(Scope {
             account: AccountId(slot),
             generation: self.model.scope.generation + 1,
         });
+        self.read_error = false;
+        self.go(Page::Login);
+    }
+    fn activate(&mut self, slot: u64) {
+        self.reset_slot(slot);
         if let Some(local) = &self.local {
             self.read_error = local.read(self.model.scope).is_err();
-            self.save_error = local.settings(&self.settings).is_err();
-            if self.read_error || self.save_error {
+            if self.read_error {
                 self.model.fail("Не удалось открыть данные аккаунта.");
             }
         }
-        self.go(Page::Login);
     }
     #[cfg(feature = "lab")]
     fn lab_select(&mut self, slot: u64) {
@@ -322,17 +339,30 @@ impl App {
         // Revoke an unfinished document transfer as soon as the user
         // requests a lock, account change or exit, before the save barrier.
         self.model.save_document = None;
+        // Do not snapshot the still-editable composer while the worker may
+        // already be placing that exact text in the durable outbox.
+        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
+            && !self.model.send_requested.is_empty()
+        {
+            self.model
+                .fail("Дождитесь подтверждения отправки и выберите аккаунт ещё раз.");
+            return;
+        }
         if self.job.is_some()
             || self.wizard.busy()
             || self.pending.is_some()
             || self.save_error
-            || (self.read_error && matches!(action, AfterSave::Switch(_)))
             || !self.save()
         {
             return;
         }
         if let Some(local) = &self.local {
-            if local.flush().is_ok() {
+            let barrier = match action {
+                AfterSave::Switch(slot) => local.prepare(&self.settings, slot, false),
+                AfterSave::Add(slot) => local.prepare(&self.settings, slot, true),
+                AfterSave::Lock | AfterSave::Close => local.flush(),
+            };
+            if barrier.is_ok() {
                 self.pending = Some(action);
             } else {
                 self.save_error = true;
@@ -341,36 +371,100 @@ impl App {
             }
         }
     }
-    fn complete(&mut self, ctx: &egui::Context, action: AfterSave) {
-        if self.save_error || (self.read_error && matches!(action, AfterSave::Switch(_))) {
+    fn complete(
+        &mut self,
+        ctx: &egui::Context,
+        action: AfterSave,
+        prepared: Option<Box<profile::Selection>>,
+    ) {
+        // A lock or close requested during the save reuses its barrier. The
+        // destination has only been read and can still be abandoned safely.
+        let action = self.protection.take().unwrap_or(action);
+        if self.save_error {
             self.protect_on_error(ctx, action);
             return;
+        }
+        match action {
+            AfterSave::Switch(slot)
+                if !prepared.as_ref().is_some_and(|p| {
+                    p.settings.active == slot && p.settings.slots == self.settings.slots
+                }) =>
+            {
+                self.model.fail("Не удалось проверить данные выбранного аккаунта. Выберите другой аккаунт или повторите попытку.");
+                return;
+            }
+            AfterSave::Add(first)
+                if !prepared.as_ref().is_some_and(|p| {
+                    self.settings.available() == Some(first)
+                        && p.settings
+                            .slots
+                            .split_last()
+                            .is_some_and(|(&added, prior)| {
+                                prior == self.settings.slots
+                                    && !prior.contains(&added)
+                                    && (first..=100).contains(&added)
+                                    && p.settings.active == added
+                            })
+                }) =>
+            {
+                self.model.fail("Не удалось найти свободное место для аккаунта. Проверьте список аккаунтов и состояние хранилища.");
+                return;
+            }
+            _ => (),
         }
         self.shield = None;
         self.confirm_exit = false;
         forget_inputs(ctx);
         self.player = Default::default();
-        let slot = match action {
+        match action {
             AfterSave::Lock => return self.lock_saved(ctx),
             AfterSave::Close => {
                 self.joining = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
-            AfterSave::Switch(s) => s,
-        };
-        if let Some(old) = self.client.take() {
-            self.go(Page::Accounts);
-            self.run(ctx, move || {
-                old.shutdown().map_err(crate::errors::network)?;
-                Ok(Completion::Disconnected(slot))
-            });
-        } else {
-            self.activate(slot);
+            AfterSave::Switch(_) | AfterSave::Add(_) => (),
         }
+        let Some(prepared) = prepared else { return };
+        let old = self.client.take();
+        self.finish_switch(ctx, prepared, move || {
+            old.map_or(Ok(()), Telegram::shutdown)
+        });
+    }
+    fn finish_switch(
+        &mut self,
+        ctx: &egui::Context,
+        prepared: Box<profile::Selection>,
+        shutdown: impl FnOnce() -> Result<(), tg::Failure> + Send + 'static,
+    ) {
+        let Some(local) = &self.local else { return };
+        let store = local.store.clone();
+        let add = !self.settings.slots.contains(&prepared.settings.active);
+        // Even a panic while joining must leave no authorized screen behind.
+        self.model
+            .ingest(self.model.scope, tg::Event::Auth(Auth::Offline));
+        self.go(Page::Login);
+        let ticket = Arc::new(());
+        let consent = Arc::downgrade(&ticket);
+        self.switch_ticket = Some(ticket);
+        self.run(ctx, move || {
+            shutdown().map_err(crate::errors::network)?;
+            // If lock or close intervened during shutdown, keep the original
+            // selection. Once publication starts, wait for its actual result.
+            let Some(_permission) = consent.upgrade() else {
+                return Ok(Completion::SwitchCancelled);
+            };
+            prepared
+                .commit(&store, add)
+                .map_err(crate::errors::storage)?;
+            Ok(Completion::Switched(prepared))
+        });
     }
     fn protect_on_error(&mut self, ctx: &egui::Context, action: AfterSave) {
-        if !self.save_error || self.local.is_none() || matches!(action, AfterSave::Switch(_)) {
+        if !self.save_error
+            || self.local.is_none()
+            || matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
+        {
             return;
         }
         self.shield = Some(action);
@@ -388,8 +482,82 @@ impl App {
         ctx.request_repaint();
     }
     fn lock(&mut self, ctx: &egui::Context) {
-        self.defer(AfterSave::Lock);
-        self.protect_on_error(ctx, AfterSave::Lock);
+        self.request_protection(ctx, AfterSave::Lock);
+    }
+    fn request_protection(&mut self, ctx: &egui::Context, action: AfterSave) {
+        self.request_protection_with(ctx, action, Telegram::submit);
+    }
+    fn request_protection_with(
+        &mut self,
+        ctx: &egui::Context,
+        action: AfterSave,
+        submit: impl FnOnce(&Telegram, Scope, Command) -> Result<(), tg::Failure>,
+    ) {
+        debug_assert!(matches!(action, AfterSave::Lock | AfterSave::Close));
+        if self.joining || self.pending == Some(AfterSave::Close) {
+            return;
+        }
+        // An accepted QR or code could finish while the profile writer is
+        // busy. The worker knows whether login is pending even when the UI
+        // hasn't polled its latest event. Authorized sessions are unaffected.
+        if let Some(client) = &self.client {
+            let _ = submit(client, self.model.scope, Command::CancelLogin);
+        }
+        if self.protection != Some(AfterSave::Close) && self.shield != Some(AfterSave::Close) {
+            self.protection = Some(action);
+        }
+        self.switch_ticket = None;
+        self.entry.zeroize();
+        self.repeat.zeroize();
+        self.model.qr = None;
+        self.model.save_document = None;
+        self.player = Default::default();
+        forget_inputs(ctx);
+        self.advance_protection(ctx);
+        ctx.request_repaint();
+    }
+    fn advance_protection(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.protection else {
+            return;
+        };
+        // Keep the UI covered while jobs settle. Continue reading send
+        // acknowledgements until every submitted composer has a known fate.
+        if self.pending.is_some()
+            || self.job.is_some()
+            || self.wizard.busy()
+            || self.updates.busy()
+            || (self.client.is_some() && !self.model.send_requested.is_empty())
+        {
+            return;
+        }
+        self.protection = None;
+        if self.local.is_none() {
+            if action == AfterSave::Close {
+                self.joining = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+        self.defer(action);
+        self.protect_on_error(ctx, action);
+    }
+    fn retry_write(&mut self, ctx: &egui::Context) {
+        let Some(local) = &mut self.local else { return };
+        self.save_error = local.recover(ctx).is_err();
+        if self.save_error {
+            self.model
+                .fail("Не удалось возобновить запись. Повторите попытку.");
+            return;
+        }
+        if !self.model.drafts_ready && self.read_error {
+            self.read_error = local.read(self.model.scope).is_err();
+        }
+        if let Some(action) = self.shield {
+            self.confirm_exit = false;
+            self.defer(action);
+        } else {
+            self.save();
+        }
         ctx.request_repaint();
     }
     fn shield_ui(&mut self, ui: &mut Ui, action: AfterSave) {
@@ -400,9 +568,7 @@ impl App {
                 ui.heading("Данные скрыты");
                 ui.label("Запись на диск прервалась. Освободите место и повторите сохранение, чтобы завершить блокировку или выход.");
                 if ui.button("Повторить сохранение").clicked(){
-                    self.save_error=false;
-                    self.confirm_exit=false;
-                    self.defer(action);
+                    self.retry_write(ui.ctx());
                 }
                 if self.confirm_exit {
                     ui.colored_label(Color32::from_rgb(229,90,90), "Несохранённые изменения и черновики будут потеряны.");
@@ -603,6 +769,7 @@ impl App {
             };
             if let Some(res) = res {
                 self.job = None;
+                self.switch_ticket = None;
                 match res {
                     Ok(Completion::Unlocked(local, prefs)) => {
                         self.local = Some(local);
@@ -618,7 +785,12 @@ impl App {
                     Ok(Completion::Connected(client)) => {
                         self.client = Some(client);
                     }
-                    Ok(Completion::Disconnected(slot)) => self.activate(slot),
+                    Ok(Completion::Switched(selection)) => {
+                        self.settings = selection.settings;
+                        self.reset_slot(self.settings.active);
+                        self.model
+                            .stage_view(self.model.scope, selection.drafts, selection.view);
+                    }
                     Ok(Completion::Plugins(pane)) => {
                         if self.page == Page::Settings && self.local.is_some() && !self.startup.lab
                         {
@@ -626,15 +798,31 @@ impl App {
                         }
                     }
                     Ok(Completion::Report) => self.diagnostics.saved(),
-                    Ok(Completion::Locked) => (),
+                    Ok(Completion::Locked | Completion::SwitchCancelled) => (),
                     Err(e) => self.model.fail(e),
                 }
             }
         }
         let mut saved = None;
-        if let Some(local) = &self.local {
-            while let Ok(reply) = local.replies.try_recv() {
+        let mut prepared = None;
+        if let Some(local) = &mut self.local {
+            loop {
+                let reply = match local.next_reply() {
+                    Ok(Some(reply)) => reply,
+                    Ok(None) => break,
+                    Err(_) => {
+                        self.save_error = true;
+                        self.read_error |= !self.model.drafts_ready;
+                        self.model.draft_changed |= self.draft_writes != 0;
+                        self.draft_writes = 0;
+                        self.model
+                            .fail("Запись профиля прервана. Повторите сохранение.");
+                        saved = saved.or_else(|| self.pending.take());
+                        break;
+                    }
+                };
                 match reply {
+                    Reply::DraftSaved => self.draft_writes = self.draft_writes.saturating_sub(1),
                     Reply::Drafts(scope, drafts, view) if scope == self.model.scope => {
                         self.read_error = false;
                         self.model.stage_view(scope, drafts, view);
@@ -650,6 +838,7 @@ impl App {
                         // draft record in an unbound, never-authorized slot.
                         if matches!(record, oblique_store::Record::Drafts(slot) if slot == self.settings.active)
                         {
+                            self.draft_writes = self.draft_writes.saturating_sub(1);
                             self.model.draft_changed = true;
                         }
                         self.model.fail(
@@ -657,12 +846,16 @@ impl App {
                         );
                     }
                     Reply::Saved => saved = self.pending.take(),
+                    Reply::Prepared(result) => {
+                        saved = self.pending.take();
+                        prepared = result.ok();
+                    }
                     _ => (),
                 }
             }
         }
         if let Some(action) = saved {
-            self.complete(ctx, action);
+            self.complete(ctx, action, prepared);
             return;
         }
         if self.pending.is_some() {
@@ -755,6 +948,7 @@ impl App {
                 self.dirty(ctx);
             }
         }
+        self.advance_protection(ctx);
     }
     fn about(&mut self, ui: &mut Ui, p: Palette) {
         ui.heading("Oblique");
@@ -875,6 +1069,12 @@ impl App {
                         .text("Плотность панелей"),
                 )
                 .changed();
+            dirty |= ui
+                .checkbox(
+                    &mut self.settings.theme.glass_border,
+                    "Обводка стеклянных панелей и сообщений",
+                )
+                .changed();
         }
         if self.settings.theme.mode != Mode::Classic {
             dirty |= ui
@@ -971,9 +1171,7 @@ impl App {
                     "Скруглять выделение",
                 )
                 .changed();
-            dirty |= ui
-                .checkbox(&mut self.settings.theme.motion, "Анимация при наведении")
-                .changed();
+            dirty |= self.settings.theme.motion_controls(ui);
         });
         ui.strong("Безопасность сообщений");
         dirty |= ui
@@ -1065,7 +1263,7 @@ impl App {
     }
     fn login(&mut self, ui: &mut Ui, p: Palette) {
         ui.heading(format!("Аккаунт №{}", self.settings.active));
-        if self.model.auth == Auth::Offline {
+        if matches!(self.model.auth, Auth::Offline | Auth::RestoreRejected) {
             if self.local.is_some() && self.wizard.mismatch(&self.settings) {
                 ui.colored_label(p.danger, "Перенос не согласован с профилем. До подключения проверьте настройки и предупреждения перед отправкой.");
                 if self.client.is_none() && p.action(ui, "Проверить перенос", false).clicked()
@@ -1076,6 +1274,17 @@ impl App {
             }
             ui.label("Для входа нужны параметры API проекта Oblique в системном хранилище. Сеанс MawGram останется доступным.");
             ui.weak("Без подключения можно изменить настройки, выбрать аккаунт и открыть локальный плеер.");
+            if self.model.auth == Auth::RestoreRejected && self.client.is_some() {
+                ui.push_id(("new-login", self.model.scope.generation), |ui| {
+                    ui.collapsing("Войти заново в тот же аккаунт", |ui| {
+                        ui.label("Telegram отклонил сохранённый сеанс Oblique. Новый вход заменит его только после проверки прежнего владельца. Черновики и очередь отправки сохранятся.");
+                        ui.weak("Если выбрать другой аккаунт, Telegram может создать для него отдельный сеанс. Проверьте «Устройства» в Telegram.");
+                        if p.action(ui, "Подтвердить новый вход", false).clicked() {
+                            self.submit(Command::Reauthorize);
+                        }
+                    });
+                });
+            }
             if self.client.is_none() {
                 if p.action(ui, "Подключиться к Telegram", true).clicked() {
                     self.connect(ui.ctx());
@@ -1160,11 +1369,7 @@ impl App {
         if p.action(ui, "Отмена", false).clicked() {
             self.model.qr = None;
             self.entry.zeroize();
-            self.submit(if self.model.auth == Auth::Login {
-                Command::Disconnect
-            } else {
-                Command::CancelLogin
-            });
+            self.submit(Command::CancelLogin);
         }
     }
     fn unlock(&mut self, ui: &mut Ui, p: Palette) {
@@ -1276,6 +1481,36 @@ impl App {
     fn accounts(&mut self, ui: &mut Ui, p: Palette) {
         ui.heading("Аккаунты");
         ui.label("При переключении Oblique закрывает соединение с предыдущим аккаунтом. Его сеанс сохраняется.");
+        if let Some(local) = &self.local {
+            use crate::roster::Choice;
+            let available = self.settings.available();
+            let choice = self.overview.show(
+                ui,
+                p,
+                local,
+                &self.settings.slots,
+                self.settings.active,
+                !self.startup.lab && available.is_some(),
+            );
+            match choice {
+                Some(Choice::Switch(slot)) if slot != self.settings.active => {
+                    self.switch(ui.ctx(), slot);
+                }
+                Some(Choice::Switch(_) | Choice::Back) => self.back(),
+                Some(Choice::SaveOrder(order)) => {
+                    self.settings.slots = order;
+                    self.overview = Default::default();
+                    self.save();
+                }
+                Some(Choice::Add) if let Some(slot) = available => {
+                    self.defer(AfterSave::Add(slot));
+                    ui.ctx().request_repaint();
+                }
+                _ => (),
+            }
+            return;
+        }
+        // The isolated visual lab has no unlocked database to inspect.
         for slot in self.settings.slots.clone() {
             if p.action(
                 ui,
@@ -1291,13 +1526,6 @@ impl App {
                 }
                 return;
             }
-        }
-        if !self.startup.lab
-            && let Some(slot) = self.settings.available()
-            && p.action(ui, "Добавить аккаунт", false).clicked()
-        {
-            self.settings.slots.push(slot);
-            self.switch(ui.ctx(), slot);
         }
         if ui.button("Назад").clicked() {
             self.back();
@@ -1424,7 +1652,8 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.diagnostics.begin_frame();
-        self.poll(ctx);
+        // A prepared selection may already be waiting. Record protection
+        // before polling so this frame cannot start publishing it first.
         if ctx.input(|i| i.viewport().close_requested())
             && !self.joining
             && (self.job.is_some()
@@ -1433,15 +1662,20 @@ impl eframe::App for App {
                 || self.updates.busy())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if !self.wizard.busy() && !self.updates.busy() {
-                self.defer(AfterSave::Close);
-                self.protect_on_error(ctx, AfterSave::Close);
-            }
+            self.request_protection(ctx, AfterSave::Close);
+        } else if (self.local.is_some() || (self.page == Page::Unlock && self.job.is_some()))
+            && self.shield.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L))
+        {
+            self.lock(ctx);
         }
+        self.poll(ctx);
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.pending.is_some() || self.joining {
+        if self.pending.is_some() || self.protection.is_some() || self.joining {
+            // A panicking worker may not get to issue a repaint.
+            ctx.request_repaint_after(Duration::from_millis(150));
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.centered_and_justified(|ui| ui.label("Сохранение…"));
             });
@@ -1449,15 +1683,6 @@ impl eframe::App for App {
         }
         if let Some(action) = self.shield {
             self.shield_ui(ui, action);
-            return;
-        }
-        if self.local.is_some()
-            && self.job.is_none()
-            && !self.wizard.busy()
-            && !self.updates.busy()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L))
-        {
-            self.lock(&ctx);
             return;
         }
         #[cfg(feature = "lab")]
@@ -1529,23 +1754,22 @@ impl eframe::App for App {
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(if self.model.error { p.danger } else { p.text }, notice);
                         if ui
-                            .button(if self.read_error {
-                                "Повторить чтение"
-                            } else if self.save_error {
+                            .button(if self.save_error {
                                 "Повторить запись"
+                            } else if self.read_error {
+                                "Повторить чтение"
                             } else {
                                 "Закрыть"
                             })
                             .clicked()
                         {
                             self.model.notice = None;
-                            if self.read_error {
-                                if let Some(local) = &self.local {
-                                    self.read_error = local.read(self.model.scope).is_err();
-                                }
-                            } else if self.save_error {
-                                self.save_error = false;
-                                self.save();
+                            if self.save_error {
+                                self.retry_write(&ctx);
+                            } else if self.read_error
+                                && let Some(local) = &self.local
+                            {
+                                self.read_error = local.read(self.model.scope).is_err();
                             }
                         }
                     });
@@ -1688,14 +1912,19 @@ mod tests {
             }
         }
         fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
-            self.app.poll(&self.ctx);
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.viewport)),
+            self.draw_input(RawInput {
                 events,
                 ..Default::default()
-            };
+            })
+        }
+        fn draw_input(&mut self, mut input: RawInput) -> egui::FullOutput {
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, self.viewport));
             let mut frame = eframe::Frame::_new_kittest();
-            let mut out = self.ctx.run_ui(input, |ui| self.app.ui(ui, &mut frame));
+            let mut out = self.ctx.run_ui(input, |ui| {
+                self.app.logic(ui.ctx(), &mut frame);
+                self.app.ui(ui, &mut frame);
+            });
+            self.app.output_hook(&self.ctx, &mut out);
             out.textures_delta.clear();
             out
         }
@@ -2114,6 +2343,140 @@ mod tests {
     }
 
     #[test]
+    fn requiring_mawgram_sessions_stops_before_source_selection_or_profile_creation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&temp).unwrap().join("synthetic");
+        let mut app = Lab::new(root.clone(), false);
+        app.app.startup.lab = false;
+        for accept_then_back in [false, true, false] {
+            app.click("Перенести из MawGram");
+            let out = app.draw(vec![]);
+            let visible = |label: &str| {
+                out.shapes.iter().any(|s| {
+                    matches!(&s.shape,
+                Shape::Text(text) if text.galley.text() == label)
+                })
+            };
+            assert!(visible("Перенос без повторного входа недоступен"));
+            assert!(!visible("Выбрать папку tdata") && !visible("Открыть файл пресета"));
+            if accept_then_back {
+                app.click("Перенести только настройки");
+                let out = app.draw(vec![]);
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                    Shape::Text(text) if text.galley.text() == "Открыть файл пресета")));
+                app.click("Назад");
+            } else {
+                app.click("Оставить всё в MawGram");
+            }
+            assert_eq!(app.app.page, Page::Welcome);
+            assert!(app.app.client.is_none() && app.app.model.commands.is_empty());
+            assert!(app.app.local.is_none() && app.app.wizard.current.is_none());
+            assert!(app.app.setup.is_none() && !app.app.wizard.busy());
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        }
+    }
+    #[test]
+    fn seven_bound_accounts_reorder_cancel_and_cold_open_keep_owner_and_active_slot() {
+        use oblique_store::{LocalStatus, Record};
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&temp).unwrap().join("synthetic");
+        let pass = "isolated-reorder-fixture";
+        let initial = Settings {
+            slots: vec![7, 2, 4, 3, 6, 5, 1],
+            active: 7,
+            ..Default::default()
+        };
+        let (local, _) = Local::unlock(
+            &root,
+            Zeroizing::new(pass.into()),
+            true,
+            initial.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        for &slot in &initial.slots {
+            local
+                .store
+                .write(Record::Owner(slot), &(slot as i64).to_le_bytes())
+                .unwrap();
+            local
+                .store
+                .write(Record::Session(slot), &[slot as u8])
+                .unwrap();
+        }
+        local.finish();
+        let mut app = Lab::new(root.clone(), false);
+        app.app.startup.lab = false;
+        app.app.entry.push_str(pass);
+        app.click("Разблокировать");
+        let start = Instant::now();
+        while app.app.job.is_some() || !app.app.model.drafts_ready {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            thread::sleep(Duration::from_millis(10));
+            app.app.poll(&app.ctx);
+        }
+        app.click("Аккаунты");
+        let rendered = |lab: &mut Lab, expected: &str| {
+            for _ in 0..50 {
+                if lab.draw(vec![]).shapes.iter().any(
+                    |shape| matches!(&shape.shape, Shape::Text(t) if t.galley.text() == expected),
+                ) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            false
+        };
+        assert!(rendered(&mut app, "Записи сеансов Oblique  7 из 7"));
+        app.click("Изменить порядок");
+        app.click("Ниже");
+        app.click("Отменить");
+        assert_eq!(app.app.settings.slots, initial.slots);
+        app.click("Изменить порядок");
+        app.click("Ниже");
+        app.click("Сохранить порядок");
+        let reordered = [2, 7, 4, 3, 6, 5, 1];
+        assert_eq!(app.app.settings.slots, reordered);
+        assert_eq!(app.app.settings.active, 7);
+        assert_eq!(app.app.model.scope.account, AccountId(7));
+        assert!(app.app.client.is_none() && app.app.model.commands.is_empty());
+        app.app.local.take().unwrap().finish();
+        drop(app);
+        let (local, settings) = Local::unlock(
+            &root,
+            Zeroizing::new(pass.into()),
+            false,
+            Settings::default(),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(settings.slots, reordered);
+        assert_eq!(settings.active, 7);
+        assert_eq!(
+            local
+                .overview(&settings.slots)
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap(),
+            reordered.map(|slot| (slot, LocalStatus::SessionRecord))
+        );
+        for slot in reordered {
+            assert_eq!(
+                local
+                    .store
+                    .read(Record::Session(slot))
+                    .unwrap()
+                    .unwrap()
+                    .as_slice(),
+                [slot as u8]
+            );
+            let lease = local.store.lease(slot).unwrap();
+            assert!(lease.verify_owner(Some(slot as i64)).unwrap());
+        }
+        local.finish();
+    }
+    #[test]
     fn interrupted_second_import_preserves_prior_checkpoint_and_seven_vault_slots() {
         use oblique_store::Record;
         use std::sync::atomic::AtomicBool;
@@ -2124,17 +2487,11 @@ mod tests {
         let source = base.join("sample.mawpreset");
         let dest = root.join("import");
         let pass = "disposable test material";
-        let mut initial = Settings {
-            slots: vec![1, 4, 2, 7, 6, 5, 3],
-            active: 7,
-            quick: false,
-            compact: true,
-            profile: false,
-            use_ipv6: true,
-            ..Default::default()
-        };
-        initial.theme.night = Some(true);
-        initial.theme.accent = [1, 2, 3];
+        let initial: Settings =
+            serde_json::from_slice(include_bytes!("../../../qa/seven-oblique.json")).unwrap();
+        assert_eq!(initial.slots, [1, 4, 2, 7, 6, 5, 3]);
+        assert_eq!(initial.active, 7);
+        assert_eq!(initial.theme.accent, [1, 2, 3]);
         let (local, _) = Local::unlock(
             &root,
             Zeroizing::new(pass.into()),
@@ -2152,7 +2509,11 @@ mod tests {
                 ("draft", Record::Drafts(slot)),
             ] {
                 // Opaque generated sentinels. No session parser or connection.
-                let data = format!(r#"{{"42":"synthetic-{name}-{slot}"}}"#).into_bytes();
+                let data = if matches!(record, Record::Owner(_)) {
+                    (slot as i64).to_le_bytes().to_vec()
+                } else {
+                    format!(r#"{{"42":"synthetic-{name}-{slot}"}}"#).into_bytes()
+                };
                 local.store.write(record, &data).unwrap();
                 records.push((record, data));
             }
@@ -2527,6 +2888,429 @@ mod tests {
         forget_inputs(&ctx);
         assert!(TextEdit::load_state(&ctx, id).is_none());
     }
+    // These tests go through the ordinary application switch, never the
+    // lab_select shortcut. Only a new temporary vault and generated data exist.
+    fn slot_lab(root: &std::path::Path, create: bool) -> Lab {
+        let mut lab = Lab::new(root.to_owned(), false);
+        lab.app.startup.lab = false;
+        let (local, settings) = Local::unlock(
+            root,
+            Zeroizing::new("synthetic-local-pass".into()),
+            create,
+            Settings {
+                slots: vec![1, 4, 2, 7, 6, 5, 3],
+                ..Default::default()
+            },
+            lab.ctx.clone(),
+        )
+        .unwrap();
+        lab.app.local = Some(local);
+        lab.app.settings = settings;
+        lab.app.pass_exists = true;
+        lab.app.activate(lab.app.settings.active);
+        wait_for_slot(&mut lab);
+        lab
+    }
+
+    fn wait_for_slot(lab: &mut Lab) {
+        let start = Instant::now();
+        while lab.app.pending.is_some()
+            || lab.app.job.is_some()
+            || lab.app.protection.is_some()
+            || (lab.app.local.is_some() && !lab.app.model.drafts_ready && !lab.app.read_error)
+        {
+            lab.app.poll(&lab.ctx);
+            assert!(start.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    fn saved_slot(lab: &Lab) -> Settings {
+        let bytes = lab
+            .app
+            .local
+            .as_ref()
+            .unwrap()
+            .store
+            .read(oblique_store::Record::Preferences)
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn slot_switch_rejects_corrupt_target_and_can_leave_unreadable_active_after_restart() {
+        use oblique_store::Record;
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&dir).unwrap().join("switch");
+        let mut lab = slot_lab(&root, true);
+        let store = lab.app.local.as_ref().unwrap().store.clone();
+        for n in 1..=7 {
+            store
+                .write(Record::Owner(n), &(n as i64).to_le_bytes())
+                .unwrap();
+            store
+                .write(
+                    Record::Drafts(n),
+                    format!(r#"{{"1":"draft {n}"}}"#).as_bytes(),
+                )
+                .unwrap();
+        }
+        let bad = b"invalid test record";
+        store.write(Record::Drafts(4), bad).unwrap();
+        crate::model::fixture::load(&mut lab.app.model, 3, 4);
+        lab.app.model.drafts.insert(1, "draft 1".into());
+        lab.app.model.draft_changed = true;
+        let source = lab.app.model.scope;
+        lab.app.switch(&lab.ctx, 4);
+        wait_for_slot(&mut lab);
+        assert_eq!(lab.app.model.scope, source);
+        assert_eq!(lab.app.model.auth, Auth::Authorized);
+        assert_eq!(lab.app.model.drafts[&1], "draft 1");
+        assert!(lab.app.model.error && !lab.app.read_error && !lab.app.save_error);
+        assert_eq!(saved_slot(&lab).active, 1);
+        assert_eq!(&**store.read(Record::Drafts(4)).unwrap().unwrap(), bad);
+        for n in [5, 2, 7, 6, 3, 1] {
+            let stale = lab.app.model.scope;
+            lab.app.switch(&lab.ctx, n);
+            wait_for_slot(&mut lab);
+            assert_eq!(saved_slot(&lab).active, n);
+            assert_eq!(lab.app.settings.active, n);
+            let model = &mut lab.app.model;
+            assert_eq!(model.scope.account.0, n);
+            assert!(model.scope.generation > stale.generation);
+            model.ingest(stale, tg::Event::Auth(Auth::Authorized));
+            assert_eq!(model.auth, Auth::Offline);
+            assert!(model.drafts.is_empty() && model.commands.is_empty());
+            model.ingest(model.scope, tg::Event::Auth(Auth::Authorized));
+            assert_eq!(model.drafts[&1], format!("draft {n}"));
+        }
+        // Damage only the selected slot between opens. Other slots must
+        // remain reachable, and neither malformed record may be rewritten.
+        store.write(Record::Drafts(1), bad).unwrap();
+        drop(store);
+        lab.app.local.take().unwrap().finish();
+        drop(lab);
+        let mut lab = slot_lab(&root, false);
+        assert!(lab.app.read_error);
+        lab.app.switch(&lab.ctx, 7);
+        wait_for_slot(&mut lab);
+        assert!(!lab.app.read_error && lab.app.model.drafts.is_empty());
+        assert_eq!(saved_slot(&lab).active, 7);
+        let local = lab.app.local.take().unwrap();
+        for n in [1, 4] {
+            assert_eq!(
+                &**local.store.read(Record::Drafts(n)).unwrap().unwrap(),
+                bad
+            );
+        }
+        local.finish();
+        let mut reopened = slot_lab(&root, false);
+        assert_eq!(reopened.app.settings.active, 7);
+        assert!(reopened.app.model.drafts.is_empty());
+        let model = &mut reopened.app.model;
+        model.ingest(model.scope, tg::Event::Auth(Auth::Authorized));
+        assert_eq!(model.drafts[&1], "draft 7");
+        reopened.app.local.take().unwrap().finish();
+    }
+
+    #[test]
+    fn slot_switch_waits_for_pending_send_and_invalidates_the_screen_on_shutdown_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&dir).unwrap().join("send");
+        let mut lab = slot_lab(&root, true);
+        let peer = tg::PeerId(1);
+        let m = &mut lab.app.model;
+        crate::model::fixture::load(m, 3, 4);
+        m.drafts.insert(1, "queued".into());
+        m.draft_changed = true;
+        m.request_send(peer);
+        let Some(Command::Send { request, .. }) = m.commands.pop() else {
+            panic!()
+        };
+        lab.app.switch(&lab.ctx, 7);
+        assert!(lab.app.pending.is_none() && lab.app.job.is_none());
+        assert_eq!(lab.app.settings.active, 1);
+        assert!(lab.app.model.send_requested.contains_key(&peer));
+        assert_eq!(lab.app.model.drafts[&1], "queued");
+        let m = &mut lab.app.model;
+        m.ingest(
+            m.scope,
+            tg::Event::Pending {
+                request: Some(request),
+                peer,
+                random_id: 123,
+                text: "queued".into(),
+            },
+        );
+        assert!(m.send_requested.is_empty() && m.drafts.is_empty());
+        // A failed join cannot leave an authorized model without a worker.
+        let mut settings = lab.app.settings.clone();
+        settings.active = 7;
+        lab.app.finish_switch(
+            &lab.ctx,
+            Box::new(profile::Selection {
+                settings,
+                drafts: Default::default(),
+                view: Default::default(),
+            }),
+            || Err(tg::Failure::Stopped),
+        );
+        wait_for_slot(&mut lab);
+        lab.app.back();
+        assert_eq!(lab.app.page, Page::Login);
+        assert_eq!(lab.app.model.auth, Auth::Offline);
+        assert!(lab.app.client.is_none() && lab.app.model.dialogs.is_empty());
+        assert!(lab.app.model.commands.is_empty() && lab.app.model.timelines.is_empty());
+        assert_eq!(saved_slot(&lab).active, 1);
+        lab.app.switch(&lab.ctx, 7);
+        wait_for_slot(&mut lab);
+        assert_eq!(saved_slot(&lab).active, 7);
+        lab.app.local.take().unwrap().finish();
+    }
+
+    #[test]
+    fn slot_switch_add_skips_occupied_gap_and_preserves_orphaned_records() {
+        use oblique_store::Record;
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&dir).unwrap().join("gap");
+        let mut lab = slot_lab(&root, true);
+        lab.app.settings.slots = vec![1];
+        let store = lab.app.local.as_ref().unwrap().store.clone();
+        store.write(Record::Outbox(2), b"orphan fixture").unwrap();
+        lab.app.defer(AfterSave::Add(2));
+        assert_eq!(lab.app.settings.slots, [1]);
+        wait_for_slot(&mut lab);
+        assert_eq!(lab.app.settings.slots, [1, 3]);
+        assert_eq!(lab.app.settings.active, 3);
+        assert_eq!(saved_slot(&lab).slots, [1, 3]);
+        assert!(store.vacant(3).unwrap());
+
+        // When every other number is taken, reject the Add without claiming
+        // the gap or reshuffling the user's existing account order.
+        let full: Vec<_> = (1..=100).rev().filter(|&n| n != 2).collect();
+        lab.app.settings.slots = full.clone();
+        let scope = lab.app.model.scope;
+        lab.app.defer(AfterSave::Add(2));
+        wait_for_slot(&mut lab);
+        assert_eq!(lab.app.model.scope, scope);
+        assert!(lab.app.model.error && !lab.app.save_error);
+        assert_eq!(saved_slot(&lab).slots, full);
+        assert_eq!(
+            &**store.read(Record::Outbox(2)).unwrap().unwrap(),
+            b"orphan fixture"
+        );
+        drop(store);
+        lab.app.local.take().unwrap().finish();
+    }
+
+    #[test]
+    fn slot_switch_late_lock_cancels_before_commit_and_rejected_publication_stays_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&dir).unwrap().join("late");
+        let mut lab = slot_lab(&root, true);
+        let candidate = |slot| {
+            Box::new(profile::Selection {
+                settings: Settings {
+                    slots: (1..=7).collect(),
+                    active: slot,
+                    ..Default::default()
+                },
+                drafts: Default::default(),
+                view: Default::default(),
+            })
+        };
+        // Simulate a rejected preference record at the final publish step.
+        lab.app.finish_switch(&lab.ctx, candidate(8), || Ok(()));
+        wait_for_slot(&mut lab);
+        assert!(lab.app.model.error);
+        assert_eq!(lab.app.model.auth, Auth::Offline);
+        assert_eq!(saved_slot(&lab).active, 1);
+        assert_eq!(lab.app.settings.active, 1);
+
+        let (release, wait) = mpsc::sync_channel(1);
+        lab.app.finish_switch(&lab.ctx, candidate(7), move || {
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(())
+        });
+        assert!(lab.app.job.is_some());
+        lab.draw(vec![Event::Key {
+            key: egui::Key::L,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }]);
+        assert_eq!(lab.app.protection, Some(AfterSave::Lock));
+        assert!(lab.app.switch_ticket.is_none());
+        release.send(()).unwrap();
+        wait_for_slot(&mut lab);
+        assert!(lab.app.local.is_none());
+        assert_eq!(lab.app.page, Page::Unlock);
+        let mut reopened = slot_lab(&root, false);
+        assert_eq!(reopened.app.settings.active, 1);
+        assert_eq!(reopened.app.settings.slots, [1, 4, 2, 7, 6, 5, 3]);
+        reopened.app.defer(AfterSave::Add(8));
+        wait_for_slot(&mut reopened);
+        let after = saved_slot(&reopened);
+        assert_eq!(after.active, 8);
+        assert_eq!(after.slots, [1, 4, 2, 7, 6, 5, 3, 8]);
+        assert!(reopened.app.model.drafts.is_empty());
+        reopened.app.local.take().unwrap().finish();
+    }
+
+    #[test]
+    fn lock_and_close_signal_login_cancellation_before_a_pending_save_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&dir).unwrap().join("protection");
+        let mut lab = slot_lab(&root, true);
+        let store = lab.app.local.as_ref().unwrap().store.clone();
+        let scope = lab.app.model.scope;
+        // This worker stays offline. Observe the command without constructing
+        // a transport or reading credentials from the system.
+        lab.app.client = Some(
+            Telegram::with_profile(
+                scope,
+                store.clone(),
+                tg::Credentials::new(1, "0".repeat(32)).unwrap(),
+                Network::default(),
+                Arc::new(|| {}),
+            )
+            .unwrap(),
+        );
+        lab.app.switch(&lab.ctx, 7);
+        for (action, auth) in [
+            (AfterSave::Lock, Auth::Qr),
+            (AfterSave::Close, Auth::Offline),
+        ] {
+            // The worker may already have started a login whose first event
+            // has not reached the model yet.
+            lab.app.model.auth = auth;
+            lab.app.entry.push_str("synthetic input");
+            let mut signalled = false;
+            lab.app
+                .request_protection_with(&lab.ctx, action, |client, active, command| {
+                    assert_eq!(client.scope(), scope);
+                    assert_eq!(active, scope);
+                    assert!(matches!(command, Command::CancelLogin));
+                    signalled = true;
+                    // Idle and already-authorized workers both reject this
+                    // signal. Neither result should interrupt protection.
+                    let result = client.submit(active, command);
+                    assert_eq!(result, Err(tg::Failure::State));
+                    result
+                });
+            assert!(signalled && lab.app.entry.is_empty());
+            assert_eq!(lab.app.protection, Some(action));
+            assert_eq!(lab.app.pending, Some(AfterSave::Switch(7)));
+            assert!(!lab.app.model.error);
+        }
+        wait_for_slot(&mut lab);
+        assert!(lab.app.joining);
+        assert_eq!(saved_slot(&lab).active, 1);
+        lab.app.client.take().unwrap().shutdown().unwrap();
+        assert!(store.vacant(1).unwrap());
+        lab.app.local.take().unwrap().finish();
+    }
+
+    #[test]
+    fn slot_switch_ready_in_same_frame_as_lock_or_close_does_not_publish() {
+        use egui::{ViewportCommand, ViewportEvent, ViewportId};
+        for close in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = crate::lab_dir(&dir).unwrap().join("frame");
+            let mut lab = slot_lab(&root, true);
+            let mut input = RawInput::default();
+            if close {
+                lab.app.defer(AfterSave::Add(8));
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .events
+                    .push(ViewportEvent::Close);
+            } else {
+                lab.app.switch(&lab.ctx, 7);
+                input.events.push(Event::Key {
+                    key: egui::Key::L,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                });
+            }
+            // The overview runs on the same FIFO writer, so its receipt proves
+            // Prepared is already waiting before the frame handles this input.
+            let local = lab.app.local.as_ref().unwrap();
+            let store = local.store.clone();
+            local
+                .overview(&[1])
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert!(lab.app.pending.is_some());
+            let output = lab.draw_input(input);
+            assert!(lab.app.pending.is_none() && lab.app.protection.is_none());
+            if close {
+                let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+                assert!(commands.contains(&ViewportCommand::CancelClose));
+                assert!(commands.contains(&ViewportCommand::Close));
+                assert!(lab.app.joining);
+                lab.app.local.take().unwrap().finish();
+            } else {
+                assert!(lab.app.local.is_none());
+                assert_eq!(lab.app.page, Page::Unlock);
+                wait_for_slot(&mut lab);
+            }
+            let bytes = store
+                .read(oblique_store::Record::Preferences)
+                .unwrap()
+                .unwrap();
+            let settings: Settings = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(settings.active, 1);
+            assert_eq!(settings.slots, [1, 4, 2, 7, 6, 5, 3]);
+        }
+    }
+
+    #[test]
+    fn slot_switch_lost_writer_recovers_and_protection_supersedes_pending_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&dir).unwrap().join("writer");
+        let mut lab = slot_lab(&root, true);
+        lab.app.local.as_ref().unwrap().stop_at_next_barrier();
+        lab.app.switch(&lab.ctx, 3);
+        assert_eq!(lab.app.pending, Some(AfterSave::Switch(3)));
+        wait_for_slot(&mut lab);
+        assert!(lab.app.save_error && lab.app.shield.is_none());
+        assert_eq!(saved_slot(&lab).active, 1);
+        lab.app.retry_write(&lab.ctx);
+        assert!(!lab.app.save_error);
+        lab.app.switch(&lab.ctx, 6);
+        assert_eq!(lab.app.pending, Some(AfterSave::Switch(6)));
+        lab.app.lock(&lab.ctx);
+        assert_eq!(lab.app.protection, Some(AfterSave::Lock));
+        wait_for_slot(&mut lab);
+        assert_eq!(lab.app.page, Page::Unlock);
+        assert!(lab.app.local.is_none());
+        let mut lab = slot_lab(&root, false);
+        assert_eq!(lab.app.settings.active, 1);
+        assert!(lab.app.local.as_ref().unwrap().store.vacant(1).unwrap());
+
+        lab.app.local.as_ref().unwrap().stop_at_next_barrier();
+        lab.app.lock(&lab.ctx);
+        wait_for_slot(&mut lab);
+        assert_eq!(lab.app.shield, Some(AfterSave::Lock));
+        lab.app.request_protection(&lab.ctx, AfterSave::Close);
+        assert_eq!(lab.app.shield, Some(AfterSave::Close));
+        assert!(!lab.app.joining);
+        lab.app.retry_write(&lab.ctx);
+        wait_for_slot(&mut lab);
+        assert!(lab.app.joining && lab.app.shield.is_none());
+        assert_eq!(saved_slot(&lab).active, 1);
+        lab.app.local.take().unwrap().finish();
+    }
+
     #[test]
     fn slot_switch_waits_for_storage_and_keeps_failed_drafts() {
         let dir = tempfile::tempdir().unwrap();
@@ -2570,7 +3354,7 @@ mod tests {
         lab.app.shield = None;
         lab.app.save_error = false;
         lab.app.defer(AfterSave::Switch(2));
-        while lab.app.pending.is_some() || !lab.app.model.drafts_ready {
+        while lab.app.pending.is_some() || lab.app.job.is_some() || !lab.app.model.drafts_ready {
             lab.app.poll(&lab.ctx);
             assert!(start.elapsed() < Duration::from_secs(15));
             thread::sleep(Duration::from_millis(5));

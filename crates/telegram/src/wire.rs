@@ -61,7 +61,8 @@ fn redact(err: InvocationError, proxy: bool) -> RpcFailure {
         Rpc(e) if e.is("PHONE_NUMBER_INVALID") => Failure::Input,
         Rpc(e) if e.is("API_ID_INVALID") || e.is("API_ID_PUBLISHED_FLOOD") => Failure::Credentials,
         Rpc(e) if e.is("RANDOM_ID_DUPLICATE") => Failure::Unconfirmed,
-        Rpc(e) if e.code == 401 || e.is("AUTH_KEY_DUPLICATED") => Failure::Revoked,
+        Rpc(e) if e.is("AUTH_KEY_DUPLICATED") => Failure::ConflictingSession,
+        Rpc(e) if e.code == 401 => Failure::Revoked,
         Rpc(e) if e.code == 403 || e.code == 400 || e.code == 406 => Failure::Denied,
         Rpc(_) => Failure::Server,
         Session(err) => Failure::Vault(
@@ -108,12 +109,16 @@ enum Endpoint {
     Live(Live),
     #[cfg(test)]
     Fixture(Script),
+    #[cfg(test)]
+    Stalled(std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>>),
 }
 
 pub(crate) struct Wire {
     pub(crate) session: Arc<AccountSession>,
     endpoint: Endpoint,
     updates: mpsc::Receiver<UpdatesLike>,
+    #[cfg(test)]
+    _keep_alive: Option<mpsc::Sender<UpdatesLike>>,
 }
 
 impl Wire {
@@ -137,6 +142,8 @@ impl Wire {
             session,
             endpoint: Endpoint::Live(live),
             updates: pool.updates,
+            #[cfg(test)]
+            _keep_alive: None,
         }
     }
 
@@ -146,6 +153,32 @@ impl Wire {
             session,
             endpoint: Endpoint::Fixture(script),
             updates: mpsc::channel(1).1,
+            _keep_alive: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_active(session: Arc<AccountSession>, script: Script) -> Self {
+        let (tx, updates) = mpsc::channel(1);
+        Self {
+            session,
+            endpoint: Endpoint::Fixture(script),
+            updates,
+            _keep_alive: Some(tx),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_pending(
+        session: Arc<AccountSession>,
+        started: tokio::sync::oneshot::Sender<()>,
+    ) -> Self {
+        let (tx, updates) = mpsc::channel(1);
+        Self {
+            session,
+            endpoint: Endpoint::Stalled(std::cell::RefCell::new(Some(started))),
+            updates,
+            _keep_alive: Some(tx),
         }
     }
 
@@ -193,6 +226,16 @@ impl Wire {
             }
             #[cfg(test)]
             Endpoint::Fixture(script) => script(request.to_bytes())?,
+            #[cfg(test)]
+            Endpoint::Stalled(signal) => {
+                signal
+                    .borrow_mut()
+                    .take()
+                    .expect("unexpected second RPC")
+                    .send(())
+                    .unwrap();
+                std::future::pending().await
+            }
         };
         Ok(Zeroizing::new(body))
     }
@@ -207,15 +250,20 @@ impl Wire {
                 live.handle.disconnect_from_dc(old);
             }
             #[cfg(test)]
-            Endpoint::Fixture(_) => {}
+            Endpoint::Fixture(_) | Endpoint::Stalled(_) => {}
         }
         self.session.set_home_dc_id(dc).await?;
         Ok(())
     }
 
-    pub(crate) async fn password(&self, password: Zeroizing<String>) -> Result<(), Failure> {
+    pub(crate) async fn password(
+        &self,
+        password: Zeroizing<String>,
+        login: &crate::account::LoginControl,
+    ) -> Result<(), Failure> {
         let tl::enums::account::Password::Password(info) =
             self.invoke(&tl::functions::account::GetPassword {}).await?;
+        login.check()?;
         if !info.has_password
             || info.srp_id.is_none()
             || info.srp_b.as_ref().is_none_or(Vec::is_empty)
@@ -278,6 +326,14 @@ mod tests {
         assert_eq!(
             rpc(401, "SESSION_PASSWORD_NEEDED", None),
             RpcFailure::Password
+        );
+        assert_eq!(
+            rpc(401, "SESSION_REVOKED", None),
+            RpcFailure::Other(Failure::Revoked)
+        );
+        assert_eq!(
+            rpc(406, "AUTH_KEY_DUPLICATED", None),
+            RpcFailure::Other(Failure::ConflictingSession)
         );
         assert_eq!(
             rpc(400, "PHONE_CODE_EXPIRED", None),

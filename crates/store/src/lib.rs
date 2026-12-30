@@ -1,6 +1,9 @@
 //! Versioned local records. This crate has no legacy profile reader or network client.
 #![forbid(unsafe_code)]
+mod owners;
 mod quarantine;
+mod roster;
+pub use roster::LocalStatus;
 mod recovery;
 pub use quarantine::PluginQuarantine;
 
@@ -461,10 +464,17 @@ impl Store {
 
     pub fn write(&self, record: Record, data: &[u8]) -> Result<(), Error> {
         let address = record.address()?;
+        if let Record::Owner(slot) = record {
+            return self.write_owner(slot, data);
+        }
         self.put(&address, Some(&self.encrypt(&address, data)?))
     }
 
     pub fn remove(&self, record: Record) -> Result<(), Error> {
+        // Logout keeps the binding even when there is no live session left.
+        if matches!(record, Record::Owner(_)) {
+            return Err(Error::Invalid);
+        }
         self.put(&record.address()?, None)
     }
 }
@@ -518,6 +528,7 @@ pub fn api_identity() -> Result<(i32, Zeroizing<String>), Error> {
 
 #[cfg(test)]
 mod tests {
+    mod owners;
     use super::*;
     const PASS: &[u8] = b"isolated-fixture-phrase";
 

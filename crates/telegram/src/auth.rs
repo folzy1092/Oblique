@@ -4,11 +4,12 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use grammers_client::tl;
 use grammers_session::Session;
-use grammers_session::types::{PeerInfo, UpdateState, UpdatesState};
+use grammers_session::types::{PeerId, PeerInfo, UpdateState, UpdatesState};
 use grammers_session::updates::UpdatesLike;
 use qrcode::{Color, QrCode};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::account::LoginControl;
 use crate::wire::{RpcFailure, Wire};
 use crate::{Credentials, Failure, QrImage};
 
@@ -31,17 +32,31 @@ pub(crate) enum Step {
     Code(PhoneChallenge),
     Qr(QrImage),
     Password,
-    Accepted,
+    Accepted(i64),
+}
+
+pub(crate) enum Proof {
+    Restore,
+    SignedIn(i64),
+    Password,
 }
 
 fn accepted(auth: tl::enums::auth::Authorization) -> Result<Step, Failure> {
     match auth {
         tl::enums::auth::Authorization::Authorization(mut auth) => {
             auth.future_auth_token.zeroize();
-            if !matches!(auth.user, tl::enums::User::User(ref user) if user.is_self && !user.bot) {
-                return Err(Failure::Identity);
+            match auth.user {
+                tl::enums::User::User(user)
+                    if user.is_self
+                        && !user.bot
+                        && !user.deleted
+                        && !user.min
+                        && PeerId::user(user.id).is_some() =>
+                {
+                    Ok(Step::Accepted(user.id))
+                }
+                _ => Err(Failure::Identity),
             }
-            Ok(Step::Accepted)
         }
         tl::enums::auth::Authorization::SignUpRequired(_) => Err(Failure::Unsupported),
     }
@@ -51,6 +66,7 @@ pub(crate) async fn request_code(
     wire: &Wire,
     credentials: &Credentials,
     phone: Zeroizing<String>,
+    login: &LoginControl,
 ) -> Result<Step, Failure> {
     use tl::enums::auth::{SentCode, SentCodeType};
     let request = tl::functions::auth::SendCode {
@@ -76,7 +92,9 @@ pub(crate) async fn request_code(
     });
     let result = match wire.invoke(&request.0).await {
         Err(RpcFailure::Migrate(dc)) => {
+            login.check()?;
             wire.migrate(dc).await?;
+            login.check()?;
             wire.invoke(&request.0).await
         }
         result => result,
@@ -187,11 +205,17 @@ fn qr_image(token: tl::types::auth::LoginToken) -> Result<QrImage, Failure> {
     })
 }
 
-pub(crate) async fn qr(wire: &Wire, credentials: &Credentials) -> Result<Step, Failure> {
+pub(crate) async fn qr(
+    wire: &Wire,
+    credentials: &Credentials,
+    login: &LoginControl,
+) -> Result<Step, Failure> {
     use tl::enums::auth::LoginToken;
     let request = tl::functions::auth::ExportLoginToken {
         api_id: credentials.id,
         api_hash: credentials.hash.to_string(),
+        // Other slots' user IDs stay inside the store. Enforce uniqueness
+        // locally and atomically for every login route, including 2FA.
         except_ids: vec![],
     };
     let request = Sensitive(request, |r| r.api_hash.zeroize());
@@ -207,7 +231,9 @@ pub(crate) async fn qr(wire: &Wire, credentials: &Credentials) -> Result<Step, F
             if import.0.token.is_empty() || import.0.token.len() > 1024 {
                 return Err(Failure::Protocol);
             }
+            login.check()?;
             wire.migrate(migration.dc_id).await?;
+            login.check()?;
             wire.invoke(&import.0).await
         }
         result => result,
@@ -223,7 +249,15 @@ pub(crate) async fn qr(wire: &Wire, credentials: &Credentials) -> Result<Step, F
 
 /// Re-query the account after login and on resume. A stale account slot may
 /// never be used to authorize a different user or inherit its outbox.
-pub(crate) async fn verify(wire: &Wire, restored: bool) -> Result<i64, Failure> {
+pub(crate) async fn verify(
+    wire: &Wire,
+    proof: Proof,
+    login: &LoginControl,
+) -> Result<i64, Failure> {
+    let local = wire.session.owner()?;
+    if matches!(proof, Proof::Restore) && local.is_none() {
+        return Err(Failure::Identity);
+    }
     let mut users = wire
         .invoke(&tl::functions::users::GetUsers {
             id: vec![tl::enums::InputUser::UserSelf],
@@ -239,13 +273,17 @@ pub(crate) async fn verify(wire: &Wire, restored: bool) -> Result<i64, Failure> 
         || user.bot
         || user.deleted
         || user.min
-        || user.id <= 0
-        || wire.session.owner()?.is_some_and(|id| id != user.id)
+        || PeerId::user(user.id).is_none()
+        || local.is_some_and(|id| id != user.id)
+        || matches!(proof, Proof::SignedIn(expected) if expected != user.id)
     {
         return Err(Failure::Identity);
     }
+    // A reply can be ready on the same poll that received cancellation.
+    login.check()?;
     wire.session.cache_peer(PeerInfo::from(&user)).await?;
-    if !restored {
+    if !matches!(proof, Proof::Restore) {
+        login.check()?;
         let tl::enums::updates::State::State(state) =
             wire.invoke(&tl::functions::updates::GetState {}).await?;
         wire.session

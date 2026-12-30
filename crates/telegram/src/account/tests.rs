@@ -13,13 +13,78 @@ use super::*;
 use crate::wire::Script;
 use crate::{Scope, Telegram, VaultError};
 
+type TestRecords = HashMap<(AccountId, Record), Vec<u8>>;
+
 #[derive(Default)]
 struct TestVault {
-    records: Mutex<HashMap<(AccountId, Record), Vec<u8>>>,
+    records: Mutex<TestRecords>,
     reject: AtomicBool,
 }
 
+fn check_binding(
+    records: &TestRecords,
+    id: AccountId,
+    expected: Option<i64>,
+) -> Result<bool, VaultError> {
+    let decode = |bytes: &[u8]| {
+        let raw = bytes.try_into().ok()?;
+        let id = i64::from_le_bytes(raw);
+        Id::user(id).map(|_| id)
+    };
+    let saved = records
+        .get(&(id, Record::Owner))
+        .map(|v| decode(v).ok_or(VaultError::Corrupt))
+        .transpose()?;
+    if saved.is_none() && records.contains_key(&(id, Record::Session)) {
+        return Err(VaultError::Corrupt);
+    }
+    if expected.is_some() && saved.is_some() && saved != expected {
+        return Ok(false);
+    }
+    for (&(other, record), bytes) in records {
+        if other != id && record == Record::Owner {
+            match decode(bytes) {
+                None if saved.is_none() => return Err(VaultError::Corrupt),
+                Some(found) if Some(found) == expected.or(saved) => return Ok(false),
+                _ => {}
+            }
+        }
+    }
+    Ok(true)
+}
+
 impl Vault for TestVault {
+    fn verify_owner(&self, id: AccountId, owner: Option<i64>) -> Result<bool, VaultError> {
+        let records = self.records.lock().unwrap();
+        if records.contains_key(&(id, Record::Session)) != owner.is_some() {
+            return Err(VaultError::Corrupt);
+        }
+        check_binding(&records, id, owner)
+    }
+
+    fn publish_session(
+        &self,
+        id: AccountId,
+        owner: i64,
+        session: &[u8],
+    ) -> Result<bool, VaultError> {
+        if self.reject.load(Ordering::Relaxed) {
+            return Err(VaultError::Unavailable);
+        }
+        if Id::user(owner).is_none() || session.is_empty() {
+            return Err(VaultError::Corrupt);
+        }
+        let mut records = self.records.lock().unwrap();
+        if !check_binding(&records, id, Some(owner))? {
+            return Ok(false);
+        }
+        records
+            .entry((id, Record::Owner))
+            .or_insert_with(|| owner.to_le_bytes().to_vec());
+        records.insert((id, Record::Session), session.to_vec());
+        Ok(true)
+    }
+
     fn load(
         &self,
         id: AccountId,
@@ -134,22 +199,31 @@ async fn synthetic_dc(connection: &Connected<'_>) {
     session.set_dc_option(&option).await.unwrap();
 }
 
-async fn authorized_fixture(account: &Account, script: Script) -> Connected<'_> {
+async fn prepared_fixture(account: &Account, owner: i64, script: Script) -> Connected<'_> {
     let mut c = fixture(account, script);
     synthetic_dc(&c).await;
     c.wire
         .session
         .cache_peers(vec![
-            PeerInfo::from(user(5, true)),
+            PeerInfo::from(user(owner, true)),
             PeerInfo::from(user(6, false)),
         ])
         .await
         .unwrap();
-    c.outbox.bind(Some(5)).unwrap();
+    c.outbox.bind(Some(owner)).unwrap();
     c.boxes.set_state(state());
+    c.wire
+        .session
+        .set_update_state(UpdateState::All(c.boxes.session_state()))
+        .await
+        .unwrap();
+    c
+}
+
+async fn authorized_fixture(account: &Account, script: Script) -> Connected<'_> {
+    let mut c = prepared_fixture(account, 5, script).await;
+    c.wire.session.publish(account.vault.as_ref(), 5).unwrap();
     c.auth = Auth::Authorized;
-    c.dirty = true;
-    c.flush().await.unwrap();
     c
 }
 
@@ -173,13 +247,9 @@ async fn phone_wrong_code_password_and_cancel_are_separate_steps() {
                 Err(RpcFailure::Other(Failure::InvalidCode)),
             ),
             (f::auth::SignIn::CONSTRUCTOR_ID, Err(RpcFailure::Password)),
-            (
-                f::auth::SendCode::CONSTRUCTOR_ID,
-                Ok(sent_code().to_bytes()),
-            ),
-            (f::auth::CancelCode::CONSTRUCTOR_ID, Ok(true.to_bytes())),
         ]),
     );
+    account.login.begin();
     c.transition(Auth::Login).await.unwrap();
     assert_eq!(
         c.command(Command::SubmitCode("0".into())).await,
@@ -200,19 +270,43 @@ async fn phone_wrong_code_password_and_cancel_are_separate_steps() {
         c.command(Command::Dialogs { archived: false }).await,
         Err(Failure::State)
     );
-    c.command(Command::CancelLogin).await.unwrap();
+    let (_tx, mut commands) = mpsc::channel(1);
+    account.login.cancel().unwrap();
+    account
+        .cancel_login(c, &mut commands, false, None)
+        .await
+        .unwrap();
+    let mut c = account
+        .connect(|session, _, _| {
+            Wire::fixture(
+                session,
+                scripted(vec![
+                    (
+                        f::auth::SendCode::CONSTRUCTOR_ID,
+                        Ok(sent_code().to_bytes()),
+                    ),
+                    (f::auth::CancelCode::CONSTRUCTOR_ID, Ok(true.to_bytes())),
+                ]),
+            )
+        })
+        .await
+        .unwrap();
     c.command(Command::RequestCode("00000".into()))
         .await
         .unwrap();
-    c.command(Command::CancelLogin).await.unwrap();
-    assert!(c.challenge.is_none());
+    account.login.cancel().unwrap();
+    account
+        .cancel_login(c, &mut commands, false, None)
+        .await
+        .unwrap();
     for expected in [
         Auth::Login,
         Auth::Code,
         Auth::Password,
+        Auth::Offline,
         Auth::Login,
         Auth::Code,
-        Auth::Login,
+        Auth::Offline,
     ] {
         assert!(matches!(events.try_recv(),Ok(Event::Auth(actual)) if actual==expected));
     }
@@ -365,7 +459,7 @@ async fn qr_authorization_to_dialog_history_and_restart() {
             ),
         ]),
     );
-    restored.authorize(true).await.unwrap();
+    restored.authorize(Proof::Restore).await.unwrap();
     assert_eq!(restored.wire.session.owner().unwrap(), Some(5));
     restored.sync().await.unwrap();
     restored.flush().await.unwrap();
@@ -377,7 +471,10 @@ async fn qr_authorization_to_dialog_history_and_restart() {
             Ok(vec![user(7, true)].to_bytes()),
         )]),
     );
-    assert_eq!(wrong.authorize(true).await, Err(Failure::Identity));
+    assert_eq!(
+        wrong.authorize(Proof::Restore).await,
+        Err(Failure::Identity)
+    );
     assert!(AccountSession::open(vault.as_ref(), account.id, 2).is_err());
     let stored = vault.load(account.id, Record::Session).unwrap().unwrap();
     vault
@@ -702,26 +799,38 @@ async fn redraw_only_follows_successful_event_publication() {
     assert!(!wake.load(Ordering::Acquire));
 }
 
-#[test]
-fn slot_cannot_show_drafts_to_a_different_owner_after_logout() {
+#[tokio::test]
+async fn slot_cannot_show_drafts_to_a_different_owner_after_logout() {
     let vault = Arc::new(TestVault::default());
     let (client, _) = account(vault.clone());
-    assert_eq!(client.bind_owner(0), Err(Failure::Identity));
+    let initial = prepared_fixture(&client, 4, scripted(vec![])).await;
+    let publish = |owner| initial.wire.session.publish(vault.as_ref(), owner);
+    assert_eq!(publish(0), Err(Failure::Identity));
+    assert_eq!(publish(9), Err(Failure::Identity));
     vault.reject.store(true, Ordering::Relaxed);
-    assert_eq!(
-        client.bind_owner(4),
-        Err(Failure::Vault(VaultError::Unavailable))
-    );
+    assert_eq!(publish(4), Err(Failure::Vault(VaultError::Unavailable)));
+    assert!(vault.records.lock().unwrap().is_empty());
     vault.reject.store(false, Ordering::Relaxed);
-    client.bind_owner(4).unwrap();
+    publish(4).unwrap();
+    drop(initial);
     vault.erase(client.id, Record::Session).unwrap();
     vault.erase(client.id, Record::Outbox).unwrap();
-    let (new_client, _) = account(vault);
-    assert_eq!(new_client.bind_owner(9), Err(Failure::Identity));
-    new_client.bind_owner(4).unwrap();
+    let (new_client, _) = account(vault.clone());
+    let wrong = prepared_fixture(&new_client, 9, scripted(vec![])).await;
+    assert_eq!(
+        wrong.wire.session.publish(vault.as_ref(), 9),
+        Err(Failure::Identity)
+    );
+    assert!(vault.load(client.id, Record::Session).unwrap().is_none());
+    let same = prepared_fixture(&new_client, 4, scripted(vec![])).await;
+    same.wire.session.publish(vault.as_ref(), 4).unwrap();
 }
 
 mod calls;
+mod cancel;
+mod confirmation;
 mod documents;
+mod encrypted;
 mod mutations;
 mod paging;
+mod preflight;

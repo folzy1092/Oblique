@@ -204,6 +204,15 @@ impl Settings {
         if has("maw_glass_opacity") {
             t.panel_opacity = next.panel_opacity;
         }
+        t.glass_border = flag("maw_glass_border", t.glass_border);
+        t.animations = flag("maw_anim_enabled", t.animations);
+        t.motion = flag("maw_anim_hover", t.motion);
+        if has("maw_anim_intensity") {
+            t.intensity = next.intensity;
+        }
+        if has("maw_anim_speed") {
+            t.speed = next.speed;
+        }
         if has("maw_avatar_shape") {
             t.shape = next.shape;
         }
@@ -242,9 +251,6 @@ impl Settings {
         );
         let still = flag("maw_opt_static_md3e", old.still());
         self.wallpaper.set_still(still);
-        if has("maw_anim_hover") || has("maw_opt_static_md3e") {
-            t.motion = flag("maw_anim_hover", t.motion) && !still;
-        }
     }
 }
 
@@ -253,6 +259,72 @@ mod tests {
     use super::*;
     use oblique_migration::{preview_preset, reopen, rollback};
     use std::{fs, sync::atomic::AtomicBool};
+
+    #[test]
+    fn motion_choices_survive_sparse_changes_restart_and_undo_independently() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&temp).unwrap();
+        let dest = root.join("selection");
+        let input = root.join("motion.mawpreset");
+        let mut settings = Settings::default();
+        let original = serde_json::to_vec(&settings).unwrap();
+        let mut previous = None;
+        for (step, flags) in [
+            r#"{"maw_glass":true,"maw_glass_border":true,"maw_anim_hover":false,"maw_avatar_rotate":true,"maw_studio_bg_style":1,"maw_anim_intensity":1,"maw_anim_speed":155}"#,
+            r#"{"maw_anim_enabled":false,"maw_anim_hover":true}"#,
+            r#"{"maw_anim_enabled":true,"maw_opt_static_md3e":true}"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = format!(r#"{{"format":"mawgram-preset-v1","settings":{flags}}}"#);
+            fs::write(&input, &source).unwrap();
+            let plan = preview_preset(&input)
+                .unwrap()
+                .review_against(previous.as_ref())
+                .unwrap();
+            let current = plan.commit(&dest, &AtomicBool::new(false)).unwrap();
+            let mut preview = settings.clone();
+            preview.preview_change(Some(&current), plan.sparse_overrides(), true);
+            assert!(settings.apply_change(
+                previous.as_ref(),
+                Some(&current),
+                false,
+                plan.sparse_overrides(),
+                true
+            ));
+            assert_eq!(fs::read_to_string(&input).unwrap(), source);
+            assert!(settings.theme == preview.theme);
+            let full = wizard::imported(&current);
+            assert_eq!(full.animations, settings.theme.animations);
+            assert_eq!(full.motion, settings.theme.motion);
+            for theme in [full, settings.theme] {
+                assert_eq!((theme.speed, theme.intensity), (155, 1));
+                assert!(theme.glass_border);
+                let p = theme.palette(false);
+                assert_eq!(p.motion, step != 1);
+                assert_eq!(p.spin, step != 1);
+                assert_eq!(p.hover.is_some(), step == 2);
+            }
+            assert!(settings.wallpaper.is_active());
+            assert_eq!(settings.wallpaper.still(), step == 2);
+            previous = Some(current);
+        }
+        let mut settings: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        let mut current = reopen(&dest).unwrap();
+        for (enabled, hover) in [(false, true), (true, false), (true, true)] {
+            let prior = rollback(&dest).unwrap();
+            assert!(settings.apply_change(current.as_ref(), prior.as_ref(), true, None, true));
+            assert_eq!(
+                (settings.theme.animations, settings.theme.motion),
+                (enabled, hover)
+            );
+            assert!(!settings.wallpaper.still());
+            current = prior;
+        }
+        assert_eq!(serde_json::to_vec(&settings).unwrap(), original);
+    }
 
     #[test]
     fn sparse_composer_choices_and_undo_warning_follow_the_encrypted_checkpoint() {

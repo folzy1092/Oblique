@@ -1,5 +1,5 @@
 use oblique_store::{Error, Record, Store};
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf, process::Command, sync::Arc};
 
 const TEST: &[u8] = b"test-only-phrase";
 
@@ -130,8 +130,14 @@ fn crash_reopen_authenticates_before_repair_and_recovers_durable_slots() {
     const CHILD_EXIT: i32 = 41;
     if std::env::var_os(CHILD).is_some() {
         let root = std::env::current_dir().unwrap().join("crash");
-        let store = Store::create(&root, TEST, b"active=7").unwrap();
+        let store = Arc::new(Store::create(&root, TEST, b"active=7").unwrap());
         for slot in 1..=7 {
+            let lease = store.lease(slot).unwrap();
+            assert!(
+                lease
+                    .publish_session(700 + slot as i64, &slot.to_be_bytes())
+                    .unwrap()
+            );
             store
                 .write(Record::Drafts(slot), &slot.to_le_bytes())
                 .unwrap();
@@ -163,12 +169,19 @@ fn crash_reopen_authenticates_before_repair_and_recovers_durable_slots() {
     assert!(before == fs::read(&db).unwrap());
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     for _ in 0..2 {
-        let store = Store::open(&root, TEST, false).expect("durable store must survive a crash");
+        let store =
+            Arc::new(Store::open(&root, TEST, false).expect("durable store must survive a crash"));
         assert_eq!(
             &**store.read(Record::Preferences).unwrap().unwrap(),
             b"active=7"
         );
         for slot in 1..=7 {
+            let lease = store.lease(slot).unwrap();
+            assert_eq!(lease.verify_owner(Some(700 + slot as i64)), Ok(true));
+            assert_eq!(
+                &**store.read(Record::Session(slot)).unwrap().unwrap(),
+                &slot.to_be_bytes()
+            );
             assert_eq!(
                 &**store.read(Record::Drafts(slot)).unwrap().unwrap(),
                 &slot.to_le_bytes()

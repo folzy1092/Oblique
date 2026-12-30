@@ -8,7 +8,7 @@ use crate::actions::{Change, Operation};
 use crate::chat_keys;
 use crate::model::{DialogPage, Model, text_prefix};
 use crate::profile::Settings;
-use crate::theme::Palette;
+use crate::theme::{Hover, Palette};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, FontId, Frame, Layout, Panel, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
@@ -36,6 +36,101 @@ enum Glyph {
     Split,
     Close,
     Info,
+}
+
+/// One transition per visible control. A reversal or a change in speed starts
+/// at the current radius, including when the spring has reached the circle.
+#[derive(Clone, Copy)]
+struct HoverTransition {
+    start: f64,
+    from: f32,
+    target: bool,
+    style: Hover,
+}
+
+impl HoverTransition {
+    // SpatialDefault in MawGram 005e8da8, extera/maw_motion.h. Keep the
+    // spring bounded for shape interpolation, as in paintSend.
+    fn progress(self, t: f32) -> f32 {
+        if t <= 0. || t >= 1. {
+            return t.clamp(0., 1.);
+        }
+        if self.style.expressive {
+            let decay = 0.74_f32 * 10.4;
+            let omega = 10.4 * (1. - 0.74_f32.powi(2)).sqrt();
+            let phase = omega * t;
+            // The first peak is already clamped to a circle. Ignore later
+            // oscillations even if a slow frame skipped the entire peak.
+            if phase >= std::f32::consts::PI {
+                return 1.;
+            }
+            let (sin, cos) = phase.sin_cos();
+            let rest = (-decay * t).exp() * (cos + decay / omega * sin);
+            (1. - rest * (1. - (-decay).exp() * t)).clamp(0., 1.)
+        } else {
+            // Material emphasized deceleration, cubic-bezier(.05,.7,.1,1).
+            let curve = |u: f32, a, b| {
+                let v = 1. - u;
+                3. * v * v * u * a + 3. * v * u * u * b + u * u * u
+            };
+            let (mut lo, mut hi) = (0., 1.);
+            for _ in 0..16 {
+                let mid = (lo + hi) * 0.5;
+                if curve(mid, 0.05, 0.1) < t {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            curve((lo + hi) * 0.5, 0.7, 1.)
+        }
+    }
+
+    fn value(self, now: f64, base_ms: f32) -> f32 {
+        if self.from == f32::from(self.target) {
+            return self.from;
+        }
+        let elapsed = (now - self.start) as f32;
+        let t = self.progress(elapsed / self.style.seconds(base_ms));
+        egui::lerp(self.from..=f32::from(self.target), t)
+    }
+}
+
+fn hover(ui: &Ui, response: &egui::Response, style: Option<Hover>, base_ms: f32) -> f32 {
+    let id = response.id.with("hover");
+    let target = response.hovered();
+    let (now, active) = ui.input(|i| {
+        (
+            i.time,
+            i.focused && !i.viewport().minimized.unwrap_or(false),
+        )
+    });
+    let Some(style) = style.filter(|_| active && ui.is_rect_visible(response.rect)) else {
+        ui.data_mut(|data| data.remove::<HoverTransition>(id));
+        return f32::from(target);
+    };
+    let value = ui.data_mut(|data| {
+        let state = data.get_temp_mut_or_insert_with(id, || HoverTransition {
+            start: now,
+            from: f32::from(target),
+            target,
+            style,
+        });
+        let value = state.value(now, base_ms);
+        if state.target != target || state.style != style {
+            *state = HoverTransition {
+                start: now,
+                from: value,
+                target,
+                style,
+            };
+        }
+        value
+    });
+    if value != f32::from(target) {
+        ui.ctx().request_repaint();
+    }
+    value
 }
 
 fn icon(ui: &mut Ui, glyph: Glyph, title: &str, selected: bool, p: Palette) -> egui::Response {
@@ -71,12 +166,12 @@ fn icon(ui: &mut Ui, glyph: Glyph, title: &str, selected: bool, p: Palette) -> e
             paint.circle_filled(c + dir * 12.7, 5.2, fill);
         }
     } else {
-        let progress = if p.motion {
-            ui.ctx()
-                .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.17)
+        let base_ms = if matches!(glyph, Glyph::Send) {
+            260.
         } else {
-            f32::from(response.hovered())
+            170.
         };
+        let progress = hover(ui, &response, p.hover, base_ms);
         let radius = f32::from(p.round.min(14));
         paint.rect_filled(
             rect,
@@ -711,44 +806,38 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
     let highlight = egui::Id::unique(("found-row", m.scope, peer));
     let mut jump = None;
     if chat_keys::search_open(ui.ctx(), m.scope, peer) && !t.finding && !t.results.is_empty() {
-        Frame::new()
-            .fill(p.panel)
-            .corner_radius(12)
-            .inner_margin(9)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(format!("Найдено {}", t.results.len()));
-                    if ui.button("Закрыть").clicked() {
-                        t.results.clear();
+        p.panel_frame(9).corner_radius(12).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("Найдено {}", t.results.len()));
+                if ui.button("Закрыть").clicked() {
+                    t.results.clear();
+                }
+            });
+            ScrollArea::vertical()
+                .id_salt(("results", m.scope, peer))
+                .max_height(124.)
+                .show(ui, |ui| {
+                    for row in &t.results {
+                        let available = row.peer == peer
+                            && row.id.0 > 0
+                            && !t.loading
+                            && t.rows
+                                .binary_search_by_key(&row.id.0, |msg| msg.id.0)
+                                .is_ok_and(|idx| t.rows[idx].peer == peer);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(available, Button::new("Перейти").small())
+                                .on_disabled_hover_text("Сначала загрузите историю этого периода")
+                                .clicked()
+                            {
+                                jump = Some(row.id);
+                            }
+                            // Selectable labels also publish PRIMARY on X11/Wayland.
+                            ui.add(egui::Label::new(&row.text).wrap().selectable(can_copy));
+                        });
                     }
                 });
-                ScrollArea::vertical()
-                    .id_salt(("results", m.scope, peer))
-                    .max_height(124.)
-                    .show(ui, |ui| {
-                        for row in &t.results {
-                            let available = row.peer == peer
-                                && row.id.0 > 0
-                                && !t.loading
-                                && t.rows
-                                    .binary_search_by_key(&row.id.0, |msg| msg.id.0)
-                                    .is_ok_and(|idx| t.rows[idx].peer == peer);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(available, Button::new("Перейти").small())
-                                    .on_disabled_hover_text(
-                                        "Сначала загрузите историю этого периода",
-                                    )
-                                    .clicked()
-                                {
-                                    jump = Some(row.id);
-                                }
-                                // Selectable labels also publish PRIMARY on X11/Wayland.
-                                ui.add(egui::Label::new(&row.text).wrap().selectable(can_copy));
-                            });
-                        }
-                    });
-            });
+        });
     }
     // Merely opening an authorized session, restoring its layout, or
     // focusing the window is not an interaction with either conversation.
@@ -941,10 +1030,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                     ui.close();
                 }
             });
-            ui.painter().rect_filled(
+            ui.painter().rect(
                 bubble,
                 p.bubble,
                 if message.outgoing { p.selected } else { p.high },
+                if message.outgoing {
+                    p.outgoing_border
+                } else {
+                    p.incoming_border
+                },
+                egui::StrokeKind::Inside,
             );
             if highlighted == Some(message.id.0) {
                 ui.painter().rect_stroke(
@@ -997,84 +1092,80 @@ fn pane(
         .show_separator_line(false)
         .frame(Frame::new().fill(p.surface).inner_margin(6))
         .show(ui, |ui| {
-            Frame::new()
-                .fill(p.panel)
-                .inner_margin(6)
-                .corner_radius(p.round)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if icon(
-                            ui,
-                            if secondary { Glyph::Close } else { Glyph::Back },
-                            "Закрыть чат",
-                            false,
-                            p,
-                        )
-                        .clicked()
-                        {
-                            if secondary {
-                                m.secondary = None;
-                            } else {
-                                m.primary = m.secondary.take();
+            p.panel_frame(6).corner_radius(p.round).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if icon(
+                        ui,
+                        if secondary { Glyph::Close } else { Glyph::Back },
+                        "Закрыть чат",
+                        false,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        if secondary {
+                            m.secondary = None;
+                        } else {
+                            m.primary = m.secondary.take();
+                        }
+                    }
+                    let title_button = ui.add_sized(
+                        [
+                            ui.available_width() - if wide && !secondary { 133. } else { 48. },
+                            33.,
+                        ],
+                        egui::Label::new(RichText::new(&title).size(16.).strong())
+                            .truncate()
+                            .sense(Sense::click()),
+                    );
+                    let mut opener = title_button.clicked().then_some(title_button.id);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if wide && !secondary {
+                            let info = icon(
+                                ui,
+                                Glyph::Info,
+                                "Сведения",
+                                s.profile && style.dock_details,
+                                p,
+                            );
+                            if info.clicked() {
+                                opener = Some(info.id);
+                            }
+                            if icon(
+                                ui,
+                                Glyph::Split,
+                                "Открыть рядом",
+                                m.split_pick || m.secondary.is_some(),
+                                p,
+                            )
+                            .clicked()
+                            {
+                                if m.secondary.is_some() {
+                                    m.secondary = None;
+                                } else {
+                                    m.split_pick = !m.split_pick;
+                                }
                             }
                         }
-                        let title_button = ui.add_sized(
-                            [
-                                ui.available_width() - if wide && !secondary { 133. } else { 48. },
-                                33.,
-                            ],
-                            egui::Label::new(RichText::new(&title).size(16.).strong())
-                                .truncate()
-                                .sense(Sense::click()),
-                        );
-                        let mut opener = title_button.clicked().then_some(title_button.id);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if wide && !secondary {
-                                let info = icon(
-                                    ui,
-                                    Glyph::Info,
-                                    "Сведения",
-                                    s.profile && style.dock_details,
-                                    p,
-                                );
-                                if info.clicked() {
-                                    opener = Some(info.id);
-                                }
-                                if icon(
-                                    ui,
-                                    Glyph::Split,
-                                    "Открыть рядом",
-                                    m.split_pick || m.secondary.is_some(),
-                                    p,
-                                )
-                                .clicked()
-                                {
-                                    if m.secondary.is_some() {
-                                        m.secondary = None;
-                                    } else {
-                                        m.split_pick = !m.split_pick;
-                                    }
-                                }
-                            }
-                            if unavailable {
-                                return;
-                            }
-                            let visible = chat_keys::search_open(ui.ctx(), m.scope, peer);
-                            if icon(ui, Glyph::Search, "Поиск сообщений", visible, p).clicked()
-                            {
-                                chat_keys::show_search(ui.ctx(), m.scope, peer, !visible);
-                            }
-                        });
-                        if let Some(opener) = opener {
-                            if style.dock_details {
-                                s.profile = !s.profile;
-                                route = Some(Route::Save);
-                            } else {
-                                m.details = Some((peer, opener));
-                            }
+                        if unavailable {
+                            return;
+                        }
+                        let visible = chat_keys::search_open(ui.ctx(), m.scope, peer);
+                        if icon(ui, Glyph::Search, "Поиск сообщений", visible, p).clicked()
+                        {
+                            chat_keys::show_search(ui.ctx(), m.scope, peer, !visible);
                         }
                     });
+                    if let Some(opener) = opener {
+                        if style.dock_details {
+                            s.profile = !s.profile;
+                            route = Some(Route::Save);
+                        } else {
+                            m.details = Some((peer, opener));
+                        }
+                    }
                 });
+            });
             if !unavailable
                 && chat_keys::search_open(ui.ctx(), m.scope, peer)
                 && let Some(t) = m.timelines.get_mut(&peer)
@@ -1126,10 +1217,9 @@ fn pane(
                 ui.horizontal(|ui| {
                     let width = ui.available_width() - 55.;
                     let padding = indicators::composer_padding(p);
-                    let composer = Frame::new()
-                        .fill(p.panel)
+                    let composer = p
+                        .panel_frame(padding)
                         .corner_radius(p.round)
-                        .inner_margin(padding)
                         .show(ui, |ui| {
                             let mut draft = std::borrow::Cow::Borrowed(m.composer(peer));
                             let edit = TextEdit::multiline(&mut draft)
@@ -1359,4 +1449,200 @@ pub fn render(
     details::modal(ui.ctx(), m, p, split);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     route
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+    use crate::model::fixture;
+    use crate::theme::{Mode, Theme};
+    use egui::{Context, RawInput, Shape};
+    use oblique_telegram::{AccountId, Scope};
+
+    fn draw_icon(ctx: &Context, theme: Theme, time: f64, over: bool) -> (u8, Pos2) {
+        let p = theme.palette(false);
+        let input = RawInput {
+            focused: true,
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(240., 120.))),
+            events: vec![egui::Event::PointerMoved(if over {
+                pos2(22., 22.)
+            } else {
+                pos2(200., 100.)
+            })],
+            ..Default::default()
+        };
+        let frame = ctx.run_ui(input, |ui| {
+            let button = icon(ui, Glyph::Send, "Отправить", false, p);
+            assert_eq!(button.hovered(), over);
+            avatar(ui, pos2(100., 44.), 18., PeerId(1), "Елена", p);
+        });
+        let send = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill == p.primary => Some(r.corner_radius.nw),
+                _ => None,
+            })
+            .unwrap();
+        let vertex = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Mesh(mesh) => Some(mesh.vertices[1].pos),
+                _ => None,
+            })
+            .unwrap();
+        frame.drop_without_applying_deltas();
+        (send, vertex)
+    }
+
+    #[test]
+    fn hover_switch_does_not_stop_rotation_and_master_switch_stops_both() {
+        for (animations, intensity, spin) in [(true, 2, true), (true, 0, false), (false, 2, false)]
+        {
+            let ctx = Context::default();
+            let theme = Theme {
+                animations,
+                intensity,
+                motion: !spin,
+                spin: true,
+                ..Default::default()
+            };
+            let (off, first) = draw_icon(&ctx, theme, 0., false);
+            let (on, second) = draw_icon(&ctx, theme, 1., true);
+            assert_eq!((off, on), (14, 22));
+            assert_eq!(first != second, spin);
+        }
+    }
+
+    #[test]
+    fn send_button_respects_hover_speed_curve_and_reversal() {
+        let sample = |intensity, speed| {
+            let theme = Theme {
+                intensity,
+                speed,
+                ..Default::default()
+            };
+            let ctx = Context::default();
+            assert_eq!(draw_icon(&ctx, theme, 0., false).0, 14);
+            assert_eq!(draw_icon(&ctx, theme, 0.1, true).0, 14);
+            let during = draw_icon(&ctx, theme, 0.14, true).0;
+            assert_eq!(draw_icon(&ctx, theme, 0.1401, false).0, during);
+            assert_eq!(draw_icon(&ctx, theme, 0.8, false).0, 14);
+            during
+        };
+        let slow = sample(2, 50);
+        let fast = sample(2, 180);
+        assert!((14..=22).contains(&slow) && slow < fast && fast <= 22);
+        assert_ne!(sample(1, 100), sample(2, 100));
+    }
+
+    #[test]
+    fn send_hover_stays_round_during_extra_or_skipped_frames() {
+        let theme = Theme::default();
+        for hz in [60, 144, 240] {
+            let ctx = Context::default();
+            draw_icon(&ctx, theme, 0., false);
+            draw_icon(&ctx, theme, 0.1, true);
+            // Other UI activity may keep painting after hover reaches its target.
+            for frame in 1..=hz / 3 {
+                let elapsed = f64::from(frame) / f64::from(hz);
+                let radius = draw_icon(&ctx, theme, 0.1 + elapsed, true).0;
+                if elapsed >= 0.11 {
+                    assert_eq!(radius, 22, "{hz} Hz at {elapsed} s");
+                }
+            }
+        }
+
+        let ctx = Context::default();
+        draw_icon(&ctx, theme, 0., false);
+        draw_icon(&ctx, theme, 0.1, true);
+        // A stalled frame can skip the spring's entire overshoot.
+        assert_eq!(draw_icon(&ctx, theme, 0.35, true).0, 22);
+        assert_eq!(draw_icon(&ctx, theme, 0.36, false).0, 22);
+        assert_eq!(draw_icon(&ctx, theme, 0.7, false).0, 14);
+    }
+
+    #[test]
+    fn glass_edges_follow_theme_without_reflow_or_commands() {
+        let mut model = Model::new(Scope {
+            account: AccountId(1),
+            generation: 1,
+        });
+        let peer = PeerId(1);
+        fixture::load(&mut model, 2, 2);
+        model.timelines.get_mut(&peer).unwrap().passive = true;
+        let editor = chat_keys::composer_id(model.scope, peer);
+        for dark in [false, true] {
+            for mode in Mode::ALL {
+                let mut geometry = None;
+                for glass_border in [false, true] {
+                    let ctx = Context::default();
+                    let input = RawInput {
+                        focused: true,
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 680.))),
+                        ..Default::default()
+                    };
+                    let theme = Theme {
+                        mode,
+                        glass_border,
+                        ..Default::default()
+                    };
+                    let p = theme.palette(dark);
+                    let mut settings = Settings {
+                        theme,
+                        ..Default::default()
+                    };
+                    let frame = ctx.run_ui(input, |ui| {
+                        p.apply(ui);
+                        render(ui, &mut model, &mut settings, p, &mut Default::default());
+                    });
+                    let field = ctx.read_response(editor).unwrap().rect;
+                    let get = |fill, center| {
+                        frame
+                            .shapes
+                            .iter()
+                            .find_map(|s| match &s.shape {
+                                Shape::Rect(r) if r.fill == fill && r.rect.contains(center) => {
+                                    Some(r)
+                                }
+                                _ => None,
+                            })
+                            .unwrap()
+                    };
+                    let composer = get(p.panel, field.center());
+                    let bubbles = model.timelines[&peer]
+                        .rows
+                        .iter()
+                        .map(|msg| {
+                            let center = frame
+                                .shapes
+                                .iter()
+                                .find_map(|s| match &s.shape {
+                                    Shape::Text(t) if t.galley.text() == msg.text => {
+                                        Some(t.visual_bounding_rect().center())
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap();
+                            get(if msg.outgoing { p.selected } else { p.high }, center)
+                        })
+                        .collect::<Vec<_>>();
+                    let size = (field, composer.rect, bubbles[0].rect, bubbles[1].rect);
+                    assert_eq!(*geometry.get_or_insert(size), size);
+                    let strokes = [composer.stroke, bubbles[0].stroke, bubbles[1].stroke];
+                    if mode == Mode::Glass && glass_border {
+                        assert!(strokes.iter().all(|s| s.width == 1.));
+                        let alpha = strokes.map(|s| s.color.a());
+                        assert_eq!(alpha, if dark { [28, 36, 70] } else { [110, 125, 120] });
+                    } else {
+                        assert!(strokes.iter().all(|s| s.width == 0.));
+                    }
+                    frame.drop_without_applying_deltas();
+                }
+            }
+        }
+        assert!(model.timelines[&peer].passive && model.commands.is_empty());
+    }
 }

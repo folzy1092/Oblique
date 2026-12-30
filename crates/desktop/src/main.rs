@@ -19,6 +19,7 @@ mod paste_guard;
 mod picker;
 mod plugins;
 mod profile;
+mod roster;
 mod setup;
 mod theme;
 mod updates;

@@ -20,6 +20,12 @@ The user interface and settings rules were written for Oblique. Their
 reference is the MawGram snapshot above, including extera_config.cpp and
 maw_presets_store.cpp. They do not include the original executable.
 
+The Rust hover interpolation and optional Glass outlines in
+`crates/desktop/src/chats.rs` and `theme.rs` use the SpatialDefault curve
+parameters from `Telegram/SourceFiles/extera/maw_motion.h` and outline
+colors from `maw_glass.cpp` in the same MawGram 0.7.0 snapshot. Credit to
+the MawGram contributors under GPL-3.0-or-later.
+
 The local secret classifier in `crates/desktop/src/paste_guard/detect.rs`
 adapts [MawGram's LooksLikeSecret](https://github.com/folzy1092/MawGram/blob/005e8da85278b1840fb67e38e31a21a6d253cd76/Telegram/SourceFiles/extera/exd_safety.cpp)
 to bounded Rust string and [regex](https://github.com/rust-lang/regex) 1.13.2

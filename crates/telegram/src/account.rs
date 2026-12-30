@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use crate::actions::{self, Targets};
-use crate::auth::{self, PhoneChallenge, Step};
+use crate::auth::{self, PhoneChallenge, Proof, Step};
 use crate::chats::{self, Cursor};
 use crate::outbox::Outbox;
 use crate::session::{AccountSession, channel_id};
@@ -20,12 +20,16 @@ use crate::{
     Vault,
 };
 
+mod login;
+pub(crate) use login::LoginControl;
+
 pub(crate) struct Account {
     id: AccountId,
     vault: Arc<dyn Vault>,
     credentials: Credentials,
     network: Network,
     events: mpsc::Sender<Event>,
+    pub(crate) login: LoginControl,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -33,6 +37,8 @@ struct Connected<'a> {
     account: &'a Account,
     wire: Wire,
     auth: Auth,
+    replacement_owner: Option<i64>,
+    verifying_login: bool,
     challenge: Option<PhoneChallenge>,
     refresh: Option<Instant>,
     outbox: Outbox,
@@ -66,22 +72,8 @@ impl Account {
             credentials,
             network,
             events,
+            login: LoginControl::new(),
             wake: None,
-        }
-    }
-
-    // The caller holds an exclusive slot lease. Never show local drafts to
-    // a replacement identity, even after logout erased the previous session.
-    fn bind_owner(&self, owner: i64) -> Result<(), Failure> {
-        if owner <= 0 {
-            return Err(Failure::Identity);
-        }
-        match self.vault.load(self.id, Record::Owner)? {
-            Some(saved) if saved.as_slice() == owner.to_le_bytes() => Ok(()),
-            Some(_) => Err(Failure::Identity),
-            None => Ok(self
-                .vault
-                .commit(self.id, Record::Owner, &owner.to_le_bytes())?),
         }
     }
 
@@ -96,28 +88,67 @@ impl Account {
         Ok(())
     }
 
-    async fn connect(&self) -> Result<Connected<'_>, Failure> {
+    async fn connect(
+        &self,
+        start_transport: impl FnOnce(Arc<AccountSession>, i32, Network) -> Wire,
+    ) -> Result<Connected<'_>, Failure> {
+        self.open(false, start_transport).await
+    }
+
+    async fn open(
+        &self,
+        reauthorize: bool,
+        start_transport: impl FnOnce(Arc<AccountSession>, i32, Network) -> Wire,
+    ) -> Result<Connected<'_>, Failure> {
         let session = Arc::new(AccountSession::open(
             self.vault.as_ref(),
             self.id,
             self.credentials.id,
         )?);
-        let mut outbox = Outbox::open(self.vault.clone(), self.id)?;
         let owner = session.owner()?;
+        // Starting the sender pool can open a connection immediately. Check
+        // every local prerequisite before constructing even an idle pool.
+        if !self.vault.verify_owner(self.id, owner)? {
+            return Err(Failure::Identity);
+        }
+        if owner.is_some() && session.updates_state().await?.pts <= 0 {
+            return Err(crate::VaultError::Corrupt.into());
+        }
+        let mut outbox = Outbox::open(self.vault.clone(), self.id)?;
         outbox.bind(owner)?;
         outbox.check_wait()?;
-        let wire = Wire::open(session, self.credentials.id, self.network);
+        let session = if reauthorize {
+            if owner.is_none() {
+                return Err(Failure::State);
+            }
+            drop(session);
+            Arc::new(AccountSession::fresh(self.id, self.credentials.id))
+        } else {
+            session
+        };
+        let wire = start_transport(session, self.credentials.id, self.network);
         let mut connection = Connected::new(self, wire, outbox);
-        if owner.is_some() {
+        if owner.is_some() && !reauthorize {
             connection.restore().await?;
         } else {
+            connection.replacement_owner = owner;
+            self.login.begin();
             connection.transition(Auth::Login).await?;
         }
         Ok(connection)
     }
 
-    pub(crate) async fn run(self, mut commands: mpsc::Receiver<Command>) -> Result<(), Failure> {
+    pub(crate) async fn run(self, commands: mpsc::Receiver<Command>) -> Result<(), Failure> {
+        self.run_with_transport(commands, Wire::open).await
+    }
+
+    async fn run_with_transport(
+        self,
+        mut commands: mpsc::Receiver<Command>,
+        mut start: impl FnMut(Arc<AccountSession>, i32, Network) -> Wire,
+    ) -> Result<(), Failure> {
         let mut live: Option<Connected<'_>> = None;
+        let mut rejected = false;
         let mut reconnect = None;
         let mut attempts = 0u32;
         self.emit(Event::Auth(Auth::Offline)).await?;
@@ -125,6 +156,9 @@ impl Account {
             // Let the outer biased shutdown branch preempt queued commands.
             tokio::task::yield_now().await;
             let input = match live.as_mut() {
+                Some(c) if c.auth != Auth::Authorized => {
+                    self.login.interruptible(c.next(&mut commands)).await
+                }
                 Some(connection) => connection.next(&mut commands).await,
                 None => tokio::select! {
                     command = commands.recv() => command.map(Input::Command).ok_or(Failure::Stopped),
@@ -136,19 +170,43 @@ impl Account {
                 _ => crate::FailureScope::General,
             };
             let background = matches!(input, Ok(Input::Deadline | Input::Update(_)));
+            let mut in_flight = false;
             let result = match input {
                 Ok(Input::Command(Command::Connect)) if live.is_none() => {
                     reconnect = None;
-                    match self.connect().await {
+                    if std::mem::take(&mut rejected) {
+                        self.emit(Event::Auth(Auth::Offline)).await?;
+                    }
+                    match self.connect(&mut start).await {
                         Ok(connection) => {
                             live = Some(connection);
                             attempts = 0;
                             Ok(())
                         }
+                        Err(Failure::Revoked) => {
+                            rejected = true;
+                            self.emit(Event::Auth(Auth::RestoreRejected)).await?;
+                            Err(Failure::Revoked)
+                        }
                         Err(err) => Err(err),
                     }
                 }
-                Ok(Input::Command(Command::Disconnect)) => {
+                Ok(Input::Command(Command::Reauthorize)) if live.is_none() && rejected => {
+                    rejected = false;
+                    attempts = 0;
+                    reconnect = None;
+                    self.emit(Event::Auth(Auth::Offline)).await?;
+                    match self.open(true, &mut start).await {
+                        Ok(connection) => {
+                            live = Some(connection);
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                Ok(Input::Command(Command::Reauthorize)) => Err(Failure::State),
+                Ok(Input::Command(Command::Disconnect)) if self.login.finish().is_ok() => {
+                    rejected = false;
                     reconnect = None;
                     attempts = 0;
                     let result = if let Some(mut connection) = live.take() {
@@ -176,23 +234,45 @@ impl Account {
                     }
                 }
                 Ok(input) => match live.as_mut() {
+                    Some(c) if c.auth != Auth::Authorized => {
+                        in_flight = matches!(
+                            input,
+                            Input::Command(
+                                Command::LoginQr
+                                    | Command::RequestCode(_)
+                                    | Command::SubmitCode(_)
+                                    | Command::SubmitPassword(_)
+                            )
+                        ) || c.auth == Auth::Qr;
+                        self.login.interruptible(c.process(input)).await
+                    }
                     Some(c) => c.process(input).await,
                     None => Err(Failure::Offline),
                 },
                 Err(Failure::Stopped) => return Ok(()),
                 Err(err) => Err(err),
             };
+            if self.login.cancelled()
+                && let Some(connection) = live.take()
+            {
+                self.cancel_login(connection, &mut commands, in_flight, result.err())
+                    .await?;
+                attempts = 0;
+                reconnect = None;
+                continue;
+            }
             if let Err(mut failure) = result {
                 if failure == Failure::Stopped {
                     return Err(failure);
                 }
                 let authorized = live.as_ref().is_some_and(|c| c.auth == Auth::Authorized);
+                let unconfirmed = live.as_ref().is_some_and(|c| c.verifying_login);
                 if let Some(connection) = live.as_mut() {
                     if let Failure::FloodWait(seconds) = failure {
                         if let Err(err) = connection.outbox.defer(seconds) {
                             failure = err;
                         }
-                    } else if failure == Failure::Expired {
+                    } else if failure == Failure::Expired && !unconfirmed {
                         connection.transition(Auth::Login).await?;
                     }
                 }
@@ -200,7 +280,10 @@ impl Account {
                     failure,
                     Failure::Offline | Failure::Timeout | Failure::Proxy | Failure::Server
                 );
-                let fatal = background
+                // Telegram may already have accepted a new sign-in. Even a
+                // normally retryable error cannot reuse the old challenge.
+                let fatal = unconfirmed
+                    || background
                     || transient
                     || matches!(
                         failure,
@@ -208,9 +291,10 @@ impl Account {
                             | Failure::Protocol
                             | Failure::Vault(_)
                             | Failure::Revoked
+                            | Failure::ConflictingSession
                             | Failure::Credentials
                     );
-                if fatal && live.take().is_some() {
+                if fatal && self.login.finish().is_ok() && live.take().is_some() {
                     self.emit(Event::Auth(Auth::Offline)).await?;
                 }
                 // Never replay an operation. Reconnect only an already
@@ -224,7 +308,11 @@ impl Account {
                 } else if !transient {
                     attempts = 0;
                 }
-                self.emit(scope.failed(failure)).await?;
+                if unconfirmed {
+                    self.emit(Event::LoginFailed(failure)).await?;
+                } else {
+                    self.emit(scope.failed(failure)).await?;
+                }
             }
         }
     }
@@ -243,6 +331,8 @@ impl<'a> Connected<'a> {
             account,
             wire,
             auth: Auth::Offline,
+            replacement_owner: None,
+            verifying_login: false,
             challenge: None,
             refresh: None,
             outbox,
@@ -293,23 +383,34 @@ impl<'a> Connected<'a> {
     }
 
     async fn restore(&mut self) -> Result<(), Failure> {
-        let result = self.authorize(true).await;
+        let result = self.authorize(Proof::Restore).await;
         if let Err(Failure::FloodWait(seconds)) = result {
             self.outbox.defer(seconds)?;
         }
         result
     }
 
-    async fn authorize(&mut self, restored: bool) -> Result<(), Failure> {
-        let owner = auth::verify(&self.wire, restored).await?;
-        self.account.bind_owner(owner)?;
-        self.outbox.bind(Some(owner))?;
+    async fn authorize(&mut self, proof: Proof) -> Result<(), Failure> {
+        self.verifying_login = !matches!(proof, Proof::Restore);
+        self.account.login.check()?;
+        let owner = auth::verify(&self.wire, proof, &self.account.login).await?;
+        if self
+            .replacement_owner
+            .is_some_and(|previous| previous != owner)
+        {
+            return Err(Failure::Identity);
+        }
         let state = self.wire.session.updates_state().await?;
         if state.pts <= 0 {
             return Err(Failure::Protocol);
         }
+        self.outbox.bind(Some(owner))?;
+        self.account.login.finish()?;
+        self.wire
+            .session
+            .publish(self.account.vault.as_ref(), owner)?;
+        self.verifying_login = false;
         self.boxes = MessageBoxes::load(state);
-        self.wire.session.checkpoint(self.account.vault.as_ref())?;
         self.transition(Auth::Authorized).await?;
         for item in self.outbox.pending() {
             self.account.emit(item.pending(None)).await?;
@@ -318,8 +419,9 @@ impl<'a> Connected<'a> {
     }
 
     async fn advance(&mut self, step: Step) -> Result<(), Failure> {
+        self.account.login.check()?;
         match step {
-            Step::Accepted => self.authorize(false).await,
+            Step::Accepted(owner) => self.authorize(Proof::SignedIn(owner)).await,
             Step::Password => self.transition(Auth::Password).await,
             Step::Code(challenge) => {
                 self.challenge = Some(challenge);
@@ -358,13 +460,13 @@ impl<'a> Connected<'a> {
 
     async fn renew_qr(&mut self) -> Result<(), Failure> {
         self.outbox.check_wait()?;
-        let step = auth::qr(&self.wire, &self.account.credentials).await?;
+        let step = auth::qr(&self.wire, &self.account.credentials, &self.account.login).await?;
         self.advance(step).await
     }
 
     async fn command(&mut self, mut command: Command) -> Result<(), Failure> {
         command.validate()?;
-        if !matches!(command, Command::CancelLogin | Command::Abort(_)) {
+        if !matches!(command, Command::Abort(_)) {
             self.outbox.check_wait()?;
         }
         let event = match command {
@@ -376,6 +478,7 @@ impl<'a> Connected<'a> {
                     &self.wire,
                     &self.account.credentials,
                     Zeroizing::new(std::mem::take(phone)),
+                    &self.account.login,
                 )
                 .await?;
                 return self.advance(step).await;
@@ -387,19 +490,12 @@ impl<'a> Connected<'a> {
             }
             Command::SubmitPassword(ref mut password) if self.auth == Auth::Password => {
                 self.wire
-                    .password(Zeroizing::new(std::mem::take(password)))
+                    .password(
+                        Zeroizing::new(std::mem::take(password)),
+                        &self.account.login,
+                    )
                     .await?;
-                return self.advance(Step::Accepted).await;
-            }
-            Command::CancelLogin if self.auth != Auth::Authorized => {
-                let challenge = self.challenge.take();
-                self.transition(Auth::Login).await?;
-                if let Some(challenge) = challenge
-                    && self.outbox.check_wait().is_ok()
-                {
-                    challenge.cancel(&self.wire).await?;
-                }
-                return Ok(());
+                return self.authorize(Proof::Password).await;
             }
             _ if self.auth != Auth::Authorized => return Err(Failure::State),
             Command::Dialogs { archived } => {

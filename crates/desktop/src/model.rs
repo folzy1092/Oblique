@@ -682,6 +682,10 @@ impl Model {
                 return;
             }
             Event::Failed(err) => self.fail_action(crate::errors::network(err)),
+            Event::LoginFailed(err) => self.fail_action(format!(
+                "{} Вход не подтверждён в Oblique. Проверьте «Устройства» в Telegram.",
+                crate::errors::network(err)
+            )),
             Event::DialogsFailed { archived, error } => {
                 let page = &mut self.pages[usize::from(archived)];
                 if *page == DialogPage::Loading {

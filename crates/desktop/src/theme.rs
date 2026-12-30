@@ -1,4 +1,6 @@
 //! HSL roles adapted from mawwki/lib_ui 71a6895, ui/style/style_core.cpp.
+//! Motion timing and Glass strokes follow MawGram 005e8da8,
+//! extera/maw_motion.h and extera/maw_glass.cpp.
 //! Copyright (c) 2014-2026 The Telegram Desktop Authors. GPL-3.0-or-later.
 use eframe::egui::{self, Color32 as Color, RichText, Stroke};
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,11 @@ pub struct Theme {
     pub night: Option<bool>,
     pub opacity: u8,
     pub radius: u8,
+    pub glass_border: bool,
+    pub animations: bool,
+    pub intensity: u8,
+    pub speed: u8,
+    /// Hover preference. Keep the serialized name from the first vault format.
     pub motion: bool,
     pub panel_opacity: u8,
     pub hide_avatars: bool,
@@ -53,6 +60,10 @@ impl Default for Theme {
             night: None,
             opacity: 78,
             radius: 18,
+            glass_border: false,
+            animations: true,
+            intensity: 2,
+            speed: 100,
             motion: true,
             panel_opacity: 70,
             hide_avatars: false,
@@ -94,6 +105,23 @@ pub struct Palette {
     pub edited_icon: bool,
     pub dark: bool,
     pub motion: bool,
+    pub hover: Option<Hover>,
+    panel_border: Stroke,
+    pub incoming_border: Stroke,
+    pub outgoing_border: Stroke,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Hover {
+    pub expressive: bool,
+    pub speed: u8,
+}
+
+impl Hover {
+    pub fn seconds(self, base_ms: f32) -> f32 {
+        let scale = if self.expressive { 1.12 } else { 1. };
+        (base_ms * scale * 100. / f32::from(self.speed.clamp(50, 180))).round() / 1000.
+    }
 }
 
 fn hue_sat([r, g, b]: [u8; 3]) -> (f32, f32) {
@@ -123,8 +151,38 @@ fn hsl(h: f32, s: f32, l: f32) -> Color {
     Color::from_rgb(c(0.), c(8.), c(4.))
 }
 impl Theme {
+    pub fn motion_enabled(self) -> bool {
+        self.animations && self.intensity > 0
+    }
+
+    pub fn motion_controls(&mut self, ui: &mut egui::Ui) -> bool {
+        let before = *self;
+        let mut enabled = self.motion_enabled();
+        if ui.checkbox(&mut enabled, "Анимации").changed() {
+            self.animations = enabled;
+            if enabled && self.intensity == 0 {
+                self.intensity = 2;
+            }
+        }
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.intensity, 1, "Плавные");
+                ui.selectable_value(&mut self.intensity, 2, "Выразительные");
+            });
+            ui.checkbox(&mut self.motion, "Анимация при наведении");
+            ui.add_enabled(
+                self.motion,
+                egui::Slider::new(&mut self.speed, 50..=180)
+                    .suffix(" %")
+                    .text("Скорость наведения"),
+            );
+        });
+        before != *self
+    }
+
     pub fn palette(self, system_dark: bool) -> Palette {
         let dark = self.night.unwrap_or(system_dark);
+        let motion = self.motion_enabled();
         let (h, s) = hue_sat(self.accent);
         let p = (s * 1.05 + 0.06).clamp(0.14, 0.72);
         let a = (s * 0.34 + 0.04).clamp(0.06, 0.24);
@@ -203,13 +261,20 @@ impl Theme {
             },
             bubble: self.radius.min(32),
             shape: self.shape.min(8),
-            spin: self.spin && self.motion,
+            spin: self.spin && motion,
             seconds: self.seconds,
             chars_counter: self.chars_counter,
             edited_icon: self.edited_icon,
             expressive: matches!(self.mode, Mode::Glass | Mode::Expressive),
             dark,
-            motion: self.motion,
+            motion,
+            hover: (motion && self.motion).then_some(Hover {
+                expressive: self.intensity >= 2,
+                speed: self.speed,
+            }),
+            panel_border: Stroke::NONE,
+            incoming_border: Stroke::NONE,
+            outgoing_border: Stroke::NONE,
         };
         if self.mode == Mode::Classic {
             pal.surface = if dark {
@@ -247,11 +312,34 @@ impl Theme {
                 .gamma_multiply(self.panel_opacity.clamp(15, 95) as f32 / 100.);
             pal.selected = pal.selected.gamma_multiply(alpha);
             pal.high = pal.high.gamma_multiply(alpha);
+            if self.glass_border {
+                let [r, g, b] = self
+                    .accent
+                    .map(|v| (u16::from(v) * 45 + 255 * 55) / 100)
+                    .map(|v| v as u8);
+                pal.panel_border =
+                    Stroke::new(1., Color::from_white_alpha(if dark { 28 } else { 110 }));
+                pal.incoming_border =
+                    Stroke::new(1., Color::from_white_alpha(if dark { 36 } else { 125 }));
+                pal.outgoing_border = Stroke::new(
+                    1.,
+                    Color::from_rgba_unmultiplied(r, g, b, if dark { 70 } else { 120 }),
+                );
+            }
         }
         pal
     }
 }
 impl Palette {
+    pub fn panel_frame(self, padding: impl Into<egui::Margin>) -> egui::Frame {
+        // The Glass edge occupies one point of the existing inset. It must
+        // never change the editor width, header height or chat scroll anchor.
+        egui::Frame::new()
+            .fill(self.panel)
+            .stroke(self.panel_border)
+            .inner_margin(padding.into() - self.panel_border.width as i8)
+    }
+
     pub fn apply(&self, ui: &mut egui::Ui) {
         let mut v = if self.dark {
             egui::Visuals::dark()
@@ -296,6 +384,74 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_controls_reenable_zero_intensity_and_keep_hover_choices() {
+        let ctx = egui::Context::default();
+        let mut theme = Theme {
+            intensity: 0,
+            speed: 145,
+            motion: false,
+            ..Default::default()
+        };
+        let click = |theme: &mut Theme, label: &str| {
+            let mut draw = |events| {
+                let mut changed = false;
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let frame = ctx.run_ui(input, |ui| changed |= theme.motion_controls(ui));
+                let center = frame
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                frame.drop_without_applying_deltas();
+                (center, changed)
+            };
+            let pos = draw(vec![]).0;
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            draw(vec![egui::Event::PointerMoved(pos), button(true)]);
+            draw(vec![button(false)]).1
+        };
+        assert!(click(&mut theme, "Анимации"));
+        assert!(theme.motion_enabled() && theme.intensity == 2 && !theme.motion);
+        assert!(click(&mut theme, "Плавные"));
+        assert!(click(&mut theme, "Анимация при наведении"));
+        assert!(click(&mut theme, "Анимации"));
+        assert!(!theme.motion_enabled());
+        assert!(!click(&mut theme, "Выразительные"));
+        assert!(click(&mut theme, "Анимации"));
+        assert_eq!((theme.intensity, theme.speed, theme.motion), (1, 145, true));
+    }
+
+    #[test]
+    fn older_theme_keeps_its_hover_choice_and_defaults_new_fields() {
+        let stored: Theme = serde_json::from_str(r#"{"motion":false}"#).unwrap();
+        let p = stored.palette(false);
+        assert!(p.motion && p.hover.is_none());
+        assert!(!stored.glass_border);
+        assert_eq!((stored.intensity, stored.speed), (2, 100));
+        assert_eq!(
+            Hover {
+                expressive: true,
+                speed: 100
+            }
+            .seconds(260.),
+            0.291
+        );
+    }
     #[test]
     fn neutral_and_muted_seeds_stay_muted() {
         for rgb in [[166, 151, 156], [255, 255, 255], [0, 0, 0], [120, 120, 120]] {

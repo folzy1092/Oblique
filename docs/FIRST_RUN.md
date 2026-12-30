@@ -25,7 +25,9 @@
 1. Распакуйте [first-run.mawpreset](../qa/first-run.mawpreset) из папки
    `qa` соответствующего архива исходников в обычную локальную папку.
    Файл содержит четыре параметра оформления.
-2. Выберите «Перенести из MawGram» → «Открыть файл пресета». Укажите
+2. Выберите «Перенести из MawGram» → «Оставить всё в MawGram». Мастер
+   вернётся к первому экрану без выбора файлов. Снова откройте мастер,
+   выберите «Перенести только настройки» → «Открыть файл пресета». Укажите
    распакованный файл. Ожидаются стиль **baseMD3**, 4 принятых параметра,
    0 пропущенных и 0 скорректированных. Нажмите «Отменить», затем «Назад».
    Закройте и снова откройте приложение. Отчёта о переносе быть не должно.
@@ -65,7 +67,9 @@ Gatekeeper may reject this ad-hoc build. The platform paths are listed above.
 1. Extract [qa/first-run.mawpreset](../qa/first-run.mawpreset) from the matching
    source archive to a local folder. Never select personal files or `tdata`.
    Leave **Подключиться к Telegram** untouched throughout this test.
-2. Choose **Перенести из MawGram** → **Открыть файл пресета** and select the
+2. Choose **Перенести из MawGram** → **Оставить всё в MawGram**. Expect the
+   welcome screen without a file picker. Open the wizard again and choose
+   **Перенести только настройки** → **Открыть файл пресета** and select the
    file. Expect **baseMD3**, 4 accepted, 0 skipped and 0 adjusted. Cancel with
    **Отменить** → **Назад**. Reopen the app and check that there is no report.
 3. Repeat the preview. Choose **Перенести настройки** → **Продолжить** →

@@ -1,77 +1,13 @@
 use crate::theme::Theme;
 use crate::view::View;
 use oblique_store::{Error, Record, Store, api_identity};
-use oblique_telegram::{
-    self as tg, AccountId, Credentials, Network, Scope, Telegram, Vault, VaultError,
-};
+use oblique_telegram::{self as tg, Credentials, Network, Scope, Telegram};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use zeroize::Zeroizing;
-
-struct Lease {
-    _guard: oblique_store::AccountGuard,
-    store: Arc<Store>,
-    slot: AccountId,
-}
-
-impl Lease {
-    fn record(&self, account: AccountId, record: tg::Record) -> Result<Record, VaultError> {
-        if account != self.slot {
-            return Err(VaultError::Locked);
-        }
-        Ok(match record {
-            tg::Record::Session => Record::Session(account.0),
-            tg::Record::Outbox => Record::Outbox(account.0),
-            tg::Record::Owner => Record::Owner(account.0),
-        })
-    }
-}
-
-fn vault_error(e: Error) -> VaultError {
-    match e {
-        Error::Locked => VaultError::Locked,
-        Error::Corrupt | Error::Invalid => VaultError::Corrupt,
-        _ => VaultError::Unavailable,
-    }
-}
-impl Vault for Lease {
-    fn load(
-        &self,
-        account: AccountId,
-        record: tg::Record,
-    ) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
-        let key = self.record(account, record)?;
-        let value = self.store.read(key).map_err(vault_error)?;
-        if record == tg::Record::Owner && value.is_none() {
-            for data in [Record::Session(account.0), Record::Drafts(account.0)] {
-                if self.store.read(data).map_err(vault_error)?.is_some() {
-                    // A missing binding on a populated slot must never let a
-                    // fresh login claim an earlier identity's conversations.
-                    return Err(VaultError::Corrupt);
-                }
-            }
-        }
-        Ok(value)
-    }
-    fn commit(
-        &self,
-        account: AccountId,
-        record: tg::Record,
-        data: &[u8],
-    ) -> Result<(), VaultError> {
-        self.store
-            .write(self.record(account, record)?, data)
-            .map_err(vault_error)
-    }
-    fn erase(&self, account: AccountId, record: tg::Record) -> Result<(), VaultError> {
-        self.store
-            .remove(self.record(account, record)?)
-            .map_err(vault_error)
-    }
-}
 
 pub fn connect(
     scope: Scope,
@@ -81,14 +17,9 @@ pub fn connect(
 ) -> Result<Telegram, tg::Failure> {
     let (api_id, mut hash) = api_identity().map_err(|_| tg::Failure::Credentials)?;
     let credentials = Credentials::new(api_id, std::mem::take(&mut *hash))?;
-    let lease = Arc::new(Lease {
-        _guard: store.lease(scope.account.0).map_err(vault_error)?,
-        store,
-        slot: scope.account,
-    });
-    let client = Telegram::with_wakeup(
+    let client = Telegram::with_profile(
         scope,
-        lease,
+        store,
         credentials,
         network,
         Arc::new(move || ctx.request_repaint()),
@@ -173,15 +104,78 @@ fn decode_drafts(slot: u64, bytes: &[u8]) -> Result<(Drafts, View), Error> {
     Ok((drafts, view))
 }
 
+fn read_drafts(store: &Store, slot: u64) -> Result<(Drafts, View), Error> {
+    match store.read(Record::Drafts(slot))? {
+        Some(bytes) => decode_drafts(slot, &bytes),
+        None => Ok((Drafts::new(), View::default())),
+    }
+}
+
+/// A candidate has no effect on the active account until the source worker
+/// has stopped and the replacement preference record is durable.
+pub struct Selection {
+    pub settings: Settings,
+    pub drafts: Drafts,
+    pub view: View,
+}
+
+impl Selection {
+    fn prepare(store: &Store, mut settings: Settings, add: bool) -> Result<Box<Self>, Error> {
+        // A gap in the roster must never make old data a new account.
+        // Inspect presence only. Session data belongs to the transport.
+        if add {
+            for slot in settings.available().ok_or(Error::Invalid)?..=100 {
+                if !settings.slots.contains(&slot) && store.vacant(slot)? {
+                    settings.slots.push(slot);
+                    settings.active = slot;
+                    return Ok(Box::new(Self {
+                        settings,
+                        drafts: Drafts::new(),
+                        view: View::default(),
+                    }));
+                }
+            }
+            return Err(Error::Invalid);
+        }
+        let slot = settings.active;
+        if store.local_status(&[slot])?[0].1 == oblique_store::LocalStatus::MissingOwner {
+            return Err(Error::Corrupt);
+        }
+        let (drafts, view) = read_drafts(store, slot)?;
+        Ok(Box::new(Self {
+            settings,
+            drafts,
+            view,
+        }))
+    }
+
+    pub fn commit(&self, store: &Store, add: bool) -> Result<(), Error> {
+        if !self.settings.valid() || (add && !store.vacant(self.settings.active)?) {
+            return Err(Error::Invalid);
+        }
+        let bytes = Zeroizing::new(serde_json::to_vec(&self.settings).map_err(|_| Error::Invalid)?);
+        store.write(Record::Preferences, &bytes)
+    }
+}
+
 /// A bounded, ordered writer separates keystrokes and UI actions from fsync.
 /// Every command already has its slot, independent of later account switches.
 enum Request {
+    Overview(
+        Vec<u64>,
+        mpsc::Sender<Result<crate::roster::Snapshot, Error>>,
+    ),
     Save(Record, Zeroizing<Vec<u8>>),
     Read(Scope),
+    Prepare(Box<Settings>, bool),
+    #[cfg(all(test, feature = "lab"))]
+    StopAtBarrier,
     Barrier,
 }
 pub enum Reply {
     Drafts(Scope, Drafts, View),
+    DraftSaved,
+    Prepared(Result<Box<Selection>, Error>),
     Saved,
     ReadError(Scope),
     Error(Record),
@@ -216,43 +210,102 @@ impl Local {
         if !settings.valid() {
             return Err(Error::Corrupt);
         }
+        Ok((Self::start_writer(store, ctx)?, settings))
+    }
+    fn start_writer(store: Arc<Store>, ctx: eframe::egui::Context) -> Result<Self, Error> {
         let (tx, requests) = mpsc::sync_channel(16);
         let (out, replies) = mpsc::sync_channel(32);
         let data = store.clone();
-        let worker = thread::spawn(move || {
-            while let Ok(req) = requests.recv() {
-                let reply = match req {
-                    Request::Save(record, bytes) => {
-                        if data.write(record, &bytes).is_ok() {
+        let worker = thread::Builder::new()
+            .name("oblique-profile".into())
+            .spawn(move || {
+                #[cfg(all(test, feature = "lab"))]
+                let mut stop_at_barrier = false;
+                while let Ok(req) = requests.recv() {
+                    let reply = match req {
+                        #[cfg(all(test, feature = "lab"))]
+                        Request::StopAtBarrier => {
+                            stop_at_barrier = true;
                             continue;
                         }
-                        Reply::Error(record)
-                    }
-                    Request::Read(scope) => match data.read(Record::Drafts(scope.account.0)) {
-                        Ok(None) => Reply::Drafts(scope, Drafts::new(), View::default()),
-                        Ok(Some(bytes)) => match decode_drafts(scope.account.0, &bytes) {
+                        #[cfg(all(test, feature = "lab"))]
+                        Request::Barrier | Request::Prepare(..) if stop_at_barrier => break,
+                        Request::Overview(slots, result) => {
+                            if result.send(data.local_status(&slots)).is_ok() {
+                                ctx.request_repaint();
+                            }
+                            continue;
+                        }
+                        Request::Save(record, bytes) => {
+                            if data.write(record, &bytes).is_err() {
+                                Reply::Error(record)
+                            } else if matches!(record, Record::Drafts(_)) {
+                                Reply::DraftSaved
+                            } else {
+                                continue;
+                            }
+                        }
+                        Request::Read(scope) => match read_drafts(&data, scope.account.0) {
                             Ok((drafts, view)) => Reply::Drafts(scope, drafts, view),
                             Err(_) => Reply::ReadError(scope),
                         },
-                        Err(_) => Reply::ReadError(scope),
-                    },
-                    Request::Barrier => Reply::Saved,
-                };
-                // After the consumer closes, drain every already accepted write.
-                if out.send(reply).is_ok() {
-                    ctx.request_repaint();
+                        Request::Prepare(settings, add) => {
+                            Reply::Prepared(Selection::prepare(&data, *settings, add))
+                        }
+                        Request::Barrier => Reply::Saved,
+                    };
+                    // After the consumer closes, drain every already accepted write.
+                    if out.send(reply).is_ok() {
+                        ctx.request_repaint();
+                    }
                 }
+            })
+            .map_err(|_| Error::Unavailable)?;
+        Ok(Self {
+            store,
+            queue: tx,
+            replies,
+            worker: Some(worker),
+        })
+    }
+    /// A terminated writer cannot satisfy its remaining barriers. Report it
+    /// once and only start another writer on an explicit retry.
+    pub fn next_reply(&mut self) -> Result<Option<Reply>, Error> {
+        if self.worker.is_none() {
+            return Ok(None);
+        }
+        match self.replies.try_recv() {
+            Ok(reply) => Ok(Some(reply)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.worker = None;
+                Err(Error::Unavailable)
             }
-        });
-        Ok((
-            Self {
-                store,
-                queue: tx,
-                replies,
-                worker: Some(worker),
-            },
-            settings,
-        ))
+        }
+    }
+    pub fn recover(&mut self, ctx: &eframe::egui::Context) -> Result<(), Error> {
+        if self.worker.is_none() {
+            *self = Self::start_writer(self.store.clone(), ctx.clone())?;
+        }
+        Ok(())
+    }
+    #[cfg(all(test, feature = "lab"))]
+    pub fn stop_at_next_barrier(&self) {
+        self.push(Request::StopAtBarrier).unwrap();
+    }
+    pub fn prepare(&self, current: &Settings, slot: u64, add: bool) -> Result<(), Error> {
+        let mut settings = current.clone();
+        if add {
+            if settings.available() != Some(slot) {
+                return Err(Error::Invalid);
+            }
+        } else {
+            settings.active = slot;
+        }
+        if !settings.valid() || current.active == slot {
+            return Err(Error::Invalid);
+        }
+        self.push(Request::Prepare(Box::new(settings), add))
     }
     fn push(&self, req: Request) -> Result<(), Error> {
         self.queue.try_send(req).map_err(|_| Error::Unavailable)
@@ -288,6 +341,14 @@ impl Local {
                 view,
             },
         )
+    }
+    pub fn overview(
+        &self,
+        slots: &[u64],
+    ) -> Result<mpsc::Receiver<Result<crate::roster::Snapshot, Error>>, Error> {
+        let (send, receive) = mpsc::channel();
+        self.push(Request::Overview(slots.to_vec(), send))?;
+        Ok(receive)
     }
     pub fn read(&self, scope: Scope) -> Result<(), Error> {
         self.push(Request::Read(scope))
@@ -363,9 +424,9 @@ mod tests {
     }
 
     #[test]
-    fn lease_rejects_another_slot_and_drafts_survive_a_switch() {
+    fn drafts_and_view_survive_switches_across_seven_slots() {
         use crate::model::{Model, fixture};
-        use tg::{Auth, Event, MessageId, PeerId};
+        use tg::{AccountId, Auth, Event, MessageId, PeerId};
         let dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         let root = dir.path().canonicalize().unwrap().join("profile");
@@ -386,32 +447,6 @@ mod tests {
             .unwrap()
         };
         let (local, _) = open(true);
-        let lease = Lease {
-            _guard: local.store.lease(2).unwrap(),
-            store: local.store.clone(),
-            slot: AccountId(2),
-        };
-        assert_eq!(
-            lease.erase(AccountId(1), tg::Record::Session),
-            Err(VaultError::Locked)
-        );
-        assert!(
-            lease
-                .load(AccountId(2), tg::Record::Owner)
-                .unwrap()
-                .is_none()
-        );
-        for data in [Record::Drafts(2), Record::Session(2)] {
-            local.store.write(data, b"synthetic").unwrap();
-            assert!(matches!(
-                lease.load(AccountId(2), tg::Record::Owner),
-                Err(VaultError::Corrupt)
-            ));
-            local.store.remove(data).unwrap();
-        }
-        assert!(local.store.lease(2).is_err());
-        drop(lease);
-        assert!(local.store.lease(2).is_ok());
         let scope = |slot| Scope {
             account: AccountId(slot),
             generation: slot + 1,
