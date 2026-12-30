@@ -287,6 +287,7 @@ pub struct Model {
     pub save_document: Option<crate::attachment::Save>,
     pub forward: Option<crate::chats::forward::Forward>,
     pub shot: Option<crate::chats::shot::Shot>,
+    pub poll: Option<crate::chats::poll::Panel>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
     pub typing: crate::chats::typing::Indicators,
@@ -338,6 +339,7 @@ impl Model {
             save_document: None,
             forward: None,
             shot: None,
+            poll: None,
             auth: Auth::Offline,
             qr: None,
             typing: Default::default(),
@@ -965,10 +967,18 @@ impl Model {
         if self.scope != scope {
             return;
         }
+        if let Event::Message(row) = &event {
+            crate::chats::poll::row_changed(self, row.peer, row.id);
+        }
         match event {
+            Event::PollViewed { request, result } => {
+                crate::chats::poll::finished(self, request, result)
+            }
+            Event::PollChanged { poll } => crate::chats::poll::changed(self, poll),
             Event::Auth(auth) => {
                 if auth != Auth::Authorized {
                     crate::chats::forward::cancel(self);
+                    crate::chats::poll::cancel(self);
                     self.shot = None;
                     self.typing.clear();
                     self.incoming_call = None;
@@ -1195,7 +1205,10 @@ impl Model {
                     self.refilter();
                 }
             }
-            Event::HistoryReset { peer } => self.reset_history(peer),
+            Event::HistoryReset { peer } => {
+                crate::chats::poll::history_reset(self, peer);
+                self.reset_history(peer);
+            }
             Event::History { peer, .. } | Event::Search { peer, .. }
                 if self.group_unavailable(peer) => {}
             Event::Message(ref message) if self.group_unavailable(message.peer) => (),
@@ -1361,6 +1374,7 @@ impl Model {
         crate::attachment::revoke_if_stale(self);
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
+        crate::chats::poll::revoke(self);
     }
 }
 
