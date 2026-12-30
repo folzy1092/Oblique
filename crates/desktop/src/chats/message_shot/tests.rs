@@ -223,6 +223,34 @@ fn validates_count_width_and_text_before_any_font_calls() {
 }
 
 #[test]
+fn only_dates_that_are_drawn_count_towards_the_text_limit() {
+    let body = "x".repeat(MAX_MESSAGE_BYTES - 6);
+    let accepted = |days: &[Option<&str>], hide_timestamps| {
+        let rows: Vec<_> = days
+            .iter()
+            .zip(1..)
+            .map(|(day, id)| SelectedMessage {
+                sender: None,
+                day: *day,
+                ..row(id, &body, false)
+            })
+            .collect();
+        let options = Options {
+            hide_timestamps,
+            ..Default::default()
+        };
+        selected_rows(&selected(&rows), options).is_ok()
+    };
+    let (first, second) = (Some("30 сентября 2026"), Some("1 октября 2026"));
+    assert!(accepted(&[first; 8], false));
+    let mut days = [first; 8];
+    days[4..].fill(second);
+    assert!(!accepted(&days, false));
+    assert!(accepted(&days, true));
+    assert!(!accepted(&[Some("\n"); 1], false));
+}
+
+#[test]
 fn hidden_metadata_never_reaches_font_and_body_is_unchanged() {
     let rows = [
         row(2, "Имя внутри текста\nстрока 2", true),

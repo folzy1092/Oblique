@@ -207,7 +207,8 @@ Oblique этот файл не откроют. **Экспортировать н
 Если вы переносили настройки в более старой версии Oblique, проверьте вручную
 уголок сообщения, параметры снимка, пружинное движение, остановку фона
 в неактивном окне и облегчённый фон. Старая версия могла сохранить их в журнале,
-не применяя к оформлению.
+не применяя к оформлению. Экспорт записывает то, что действует сейчас. Чтобы применить
+сохранённые значения, нажмите «Откатить перенос» и откройте тот же файл ещё раз.
 
 У входящих и исходящих сообщений есть отдельные действия
 по двойному щелчку. На обычном тексте в доступном чате можно открыть ответ,
@@ -392,6 +393,9 @@ recorded them:
 - the theme, background and time options in the snapshot window
 - spring motion, pausing the wallpaper in an inactive window and the light
   wallpaper mode
+
+An export writes what is in effect now. To apply the recorded values, choose
+**Откатить перенос** and open the same file again.
 
 **Sign in manually for each new account.** Oblique does not import
 existing authorizations. Account rosters, messages, media

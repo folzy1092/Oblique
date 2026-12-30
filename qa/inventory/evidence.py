@@ -51,6 +51,13 @@ def progress(features, project):
            "composer and edit markers, sparse settings restore, device parity pending")
     record("CFG.remove_message_tail", "crates/desktop/src/chats/bubbles.rs",
            "plain text bubble corners and tails, adjacent direct-chat rows, device parity pending")
+    record("CFG.exd_shot_theme CFG.exd_shot_background CFG.exd_shot_hide_date",
+           "crates/desktop/src/chats/shot.rs",
+           "choices kept between snapshots, import, export and undo, two palettes for five themes")
+    record("CFG.md3_expressive", "crates/desktop/src/theme.rs",
+           "spring motion at the smooth level, curves compared with maw_motion.h, device timing unverified")
+    record("CFG.maw_opt_pause_bg CFG.maw_opt_lite_glass", "crates/wallpaper/src/settings.rs",
+           "focus pause and limits of the animated wallpaper, GPU measurements pending")
     record("CFG.avatar_corners CFG.name_accent CFG.disable_number_rounding",
            "crates/desktop/src/appearance/list.rs",
            "avatar radius, title accent and exact unread count, synthetic frames, restore and undo")

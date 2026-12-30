@@ -245,15 +245,27 @@ fn selected_rows<'a>(
         if !options.hide_timestamps
             && let Some(day) = row.day
         {
-            total += valid_text(day, 64, false)?;
-        }
-        if total > MAX_TEXT_BYTES {
-            return Err(ShotError::Limit);
+            valid_text(day, 64, false)?;
         }
     }
     let mut rows: Vec<_> = selection.messages.iter().collect();
     rows.sort_unstable_by_key(|row| row.id);
+    // The limit covers visible text, and one date can stand for many rows.
+    if !options.hide_timestamps {
+        let days = rows.windows(2).filter(|pair| starts_day(pair[0], pair[1]));
+        total += days
+            .filter_map(|pair| pair[1].day)
+            .map(str::len)
+            .sum::<usize>();
+    }
+    if total > MAX_TEXT_BYTES {
+        return Err(ShotError::Limit);
+    }
     Ok(rows)
+}
+
+fn starts_day(before: &SelectedMessage<'_>, row: &SelectedMessage<'_>) -> bool {
+    before.day != row.day
 }
 
 const OUTER: u32 = 24;
@@ -322,8 +334,8 @@ fn render(
     // Rows are in chat order here, so the caller's order cannot repeat a date.
     let mut shown = None;
     for row in rows {
-        let starts = shown.is_some_and(|day| day != row.day);
-        shown = Some(row.day);
+        let starts = shown.is_some_and(|before| starts_day(before, row));
+        shown = Some(row);
         let day = match (options.hide_timestamps || !starts, row.day) {
             (false, Some(day)) => {
                 let budget = remaining_text_height(used, width)?;
