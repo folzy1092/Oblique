@@ -228,6 +228,7 @@ async fn stale_history_commands_do_not_postpone_reconnection() {
         for request in 1..=6 {
             tx.send(Dispatch {
                 observed: 1,
+                history_seen: 0,
                 command: Command::History {
                     peer: PeerId(6),
                     before: None,
@@ -393,22 +394,89 @@ async fn skipped_updates_reset_only_the_affected_histories() {
     assert_eq!(waiting.auth, Auth::Authorized);
     drop(waiting);
 
-    let mut c = channel_fixture(
-        &a,
-        scripted(vec![(
-            f::updates::GetChannelDifference::CONSTRUCTOR_ID,
-            Ok(too_long.to_bytes()),
-        )]),
-    )
-    .await;
-    c.process(Input::Deadline).await.unwrap();
-    let expected = PeerId(channel_id(CHANNEL).unwrap().bot_api_dialog_id().unwrap());
-    assert!(matches!(events.try_recv(),Ok(Event::HistoryReset {peer:Some(id)}) if id==expected));
-    assert!(
-        matches!(events.try_recv(),Ok(Event::Inbox {peer,through:MessageId(1),unread:400}) if peer==expected)
+    let mut c = channel_fixture(&a, scripted(vec![])).await;
+    // Keep the synthetic update stream open while racing dispatch and recovery.
+    c.wire = Wire::fixture_active(
+        c.wire.session.clone(),
+        scripted(vec![
+            (
+                f::updates::GetChannelDifference::CONSTRUCTOR_ID,
+                Ok(too_long.to_bytes()),
+            ),
+            (
+                f::channels::ReadHistory::CONSTRUCTOR_ID,
+                Ok(true.to_bytes()),
+            ),
+        ]),
     );
-    assert!(events.try_recv().is_err());
+    let (mut client, mut rx) = cancel::handle(&a, events);
+    let expected = PeerId(channel_id(CHANNEL).unwrap().bot_api_dialog_id().unwrap());
+    let read = |peer, request| Command::Read {
+        peer,
+        request,
+        through: MessageId(4),
+    };
+    // These are already in the worker queue before the recovery deadline.
+    client.submit(client.scope(), read(expected, 1)).unwrap();
+    client.submit(client.scope(), read(PeerId(6), 2)).unwrap();
+    c.process(Input::Deadline).await.unwrap();
+    let stale = c.next(&mut rx, 0).await.unwrap();
+    assert!(matches!(
+        stale,
+        Input::Stale(crate::FailureScope::Read(_, 1, _))
+    ));
+    c.process(stale).await.unwrap();
+    assert!(matches!(
+        c.next(&mut rx, 0).await.unwrap(),
+        Input::Command(Command::Read {
+            peer: PeerId(6),
+            request: 2,
+            ..
+        })
+    ));
+    // A submit before the UI observes the reset must also fail.
+    client.submit(client.scope(), read(expected, 3)).unwrap();
+    assert!(matches!(client.poll(),Ok(Some(Event::HistoryReset {peer:Some(id)})) if id==expected));
+    assert!(
+        matches!(client.poll(),Ok(Some(Event::Inbox {peer,through:MessageId(1),unread:400})) if peer==expected)
+    );
+    assert!(matches!(
+        client.poll(),
+        Ok(Some(Event::ReadFailed {
+            request: 1,
+            error: Failure::Stale,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        c.next(&mut rx, 0).await.unwrap(),
+        Input::Stale(crate::FailureScope::Read(_, 3, _))
+    ));
+    client.submit(client.scope(), read(expected, 4)).unwrap();
+    let fresh = c.next(&mut rx, 0).await.unwrap();
+    c.process(fresh).await.unwrap();
+    assert!(matches!(
+        client.poll(),
+        Ok(Some(Event::Read { request: 4, .. }))
+    ));
+    assert!(client.poll().unwrap().is_none());
     assert_eq!(c.auth, Auth::Authorized);
+
+    client.submit(client.scope(), read(PeerId(6), 5)).unwrap();
+    c.reset_history(None).await.unwrap();
+    assert!(matches!(
+        c.next(&mut rx, 0).await.unwrap(),
+        Input::Stale(crate::FailureScope::Read(_, 5, _))
+    ));
+    assert!(matches!(
+        client.poll(),
+        Ok(Some(Event::HistoryReset { peer: None }))
+    ));
+    client.submit(client.scope(), read(PeerId(6), 6)).unwrap();
+    assert!(matches!(
+        c.next(&mut rx, 0).await.unwrap(),
+        Input::Command(Command::Read { request: 6, .. })
+    ));
 }
 
 #[tokio::test]

@@ -61,6 +61,7 @@ impl Model {
         &mut self,
         peer: PeerId,
         request: u64,
+        head: Option<MessageId>,
         next: Option<MessageId>,
         mut messages: Vec<Message>,
     ) {
@@ -70,10 +71,14 @@ impl Model {
         if !t.finish_request(request) {
             return;
         }
-        // A freshly recreated timeline may no longer carry the original flag.
-        let refreshing =
-            std::mem::take(&mut t.refreshing_head) || (t.history_epoch != 0 && t.before.is_none());
-        let live_head = t.rows.back().map(|row| row.id);
+        let refreshing = t.before.is_none() && self.live_heads.contains_key(&peer);
+        t.refreshing_head = false;
+        // A filtered-out head must not borrow a visible older row, or even
+        // a live row at that ID that the snapshot no longer projects.
+        let snapshot = head.filter(|id| refreshing && id.0 >= 0).map(|id| {
+            let visible = id.0 > 0 && messages.iter().any(|m| m.peer == peer && m.id == id);
+            (id, visible)
+        });
         if refreshing {
             t.preserve_live_edits(peer, &mut messages);
         }
@@ -90,8 +95,8 @@ impl Model {
             self.commands
                 .push(t.begin_history(peer, &mut self.next_history_request));
         }
-        if refreshing {
-            self.refresh_preview(peer, live_head);
+        if let Some((head, visible)) = snapshot {
+            self.refresh_preview(peer, head, visible);
         }
     }
 }
@@ -141,6 +146,7 @@ mod tests {
             Event::History {
                 peer: PEER,
                 request: m.timelines[&PEER].history_request,
+                head: None,
                 next: offset.map(MessageId),
                 messages: rows.iter().copied().map(message).collect(),
             },
@@ -158,6 +164,7 @@ mod tests {
         let duplicate = || Event::History {
             peer: PEER,
             request: first,
+            head: None,
             next: Some(MessageId(451)),
             messages: vec![message(455), message(500)],
         };
@@ -207,6 +214,7 @@ mod tests {
             Event::History {
                 peer: side,
                 request: old,
+                head: None,
                 next: None,
                 messages: vec![],
             },
@@ -217,6 +225,7 @@ mod tests {
             Event::History {
                 peer: side,
                 request: new,
+                head: None,
                 next: None,
                 messages: vec![],
             },
@@ -353,6 +362,7 @@ mod tests {
             Event::History {
                 peer: PEER,
                 request: m.timelines[&PEER].history_request,
+                head: None,
                 next: Some(MessageId(451)),
                 messages: vec![],
             },

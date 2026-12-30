@@ -33,6 +33,39 @@ pub(crate) struct Account {
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+// Reset events and commands cross two independent FIFOs. A read may
+// already be on the worker side when a recovery invalidates its interval.
+// The UI advances its cursor only as it consumes the reset events.
+#[derive(Default)]
+struct ReadBarrier {
+    issued: u64,
+    all: u64,
+    channels: std::collections::HashMap<PeerId, u64>,
+}
+
+impl ReadBarrier {
+    fn reset(&mut self, peer: Option<PeerId>) -> Result<(), Failure> {
+        self.issued = self.issued.checked_add(1).ok_or(Failure::Stopped)?;
+        if let Some(peer) = peer
+            && (self.channels.len() < 40_000 || self.channels.contains_key(&peer))
+        {
+            self.channels.insert(peer, self.issued);
+        } else {
+            // At the peer budget prefer refusing pre-reset reads to forgetting
+            // any outstanding invalidation. Fresh reads are still admitted.
+            self.channels.clear();
+            self.all = self.issued;
+        }
+        Ok(())
+    }
+
+    fn stale(&self, d: &Dispatch) -> bool {
+        matches!(&d.command, Command::Read { peer, .. }
+            if d.history_seen < self.channels.get(peer).copied().unwrap_or(self.all)
+                || d.history_seen > self.issued)
+    }
+}
+
 struct Connected<'a> {
     account: &'a Account,
     wire: Wire,
@@ -52,6 +85,7 @@ struct Connected<'a> {
     restrictions: chats::PrivateRestrictions,
     calls: crate::calls::Monitor,
     targets: Targets,
+    reads: ReadBarrier,
     last_sync: Instant,
     dirty: bool,
     next_difference: Instant,
@@ -386,6 +420,7 @@ impl<'a> Connected<'a> {
             restrictions: Default::default(),
             calls: Default::default(),
             targets: Targets::default(),
+            reads: ReadBarrier::default(),
             last_sync: Instant::now(),
             dirty: false,
             next_difference: Instant::now(),
@@ -433,7 +468,8 @@ impl<'a> Connected<'a> {
             command = commands.recv() => command.map(|d| {
                 // Disconnect is always allowed, including while restore is
                 // finishing. A stale Logout must never revoke a newer login.
-                if self.auth == Auth::Authorized && d.observed != issued
+                if self.auth == Auth::Authorized
+                    && (d.observed != issued || self.reads.stale(&d))
                     && !matches!(d.command, Command::Disconnect) {
                     Input::Stale(d.command.failure_scope())
                 } else {
@@ -447,6 +483,7 @@ impl<'a> Connected<'a> {
 
     async fn transition(&mut self, state: Auth) -> Result<(), Failure> {
         if state != Auth::Authorized {
+            self.reads = ReadBarrier::default();
             self.targets = Targets::default();
             self.cursors = Default::default();
             self.groups = Default::default();
@@ -677,6 +714,7 @@ impl<'a> Connected<'a> {
                     .emit(Event::History {
                         peer,
                         request,
+                        head: page.head,
                         next: page.next,
                         messages: page.messages,
                     })
@@ -920,6 +958,7 @@ impl<'a> Connected<'a> {
             .await?;
         if self.groups.unavailable(peer) {
             page.messages.clear();
+            page.head = None;
             page.next = None;
             page.reactions = None;
         }
@@ -1205,6 +1244,7 @@ impl<'a> Connected<'a> {
     }
 
     async fn reset_history(&mut self, peer: Option<PeerId>) -> Result<(), Failure> {
+        self.reads.reset(peer)?;
         self.targets.reset_history(peer);
         if peer.is_none() {
             // Aggregates are scoped to private dialogs. Keep access exclusions

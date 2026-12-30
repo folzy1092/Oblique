@@ -321,6 +321,9 @@ pub struct Model {
     reads: HashMap<PeerId, Reading>,
     next_history_request: u64,
     next_history_epoch: u64,
+    // At most one entry per loaded dialog awaiting a first page after a
+    // gap. True if the current top already came from a post-gap live event.
+    live_heads: HashMap<PeerId, bool>,
     next_request: u64,
 }
 
@@ -369,6 +372,7 @@ impl Model {
             reads: HashMap::new(),
             next_history_request: 0,
             next_history_epoch: 0,
+            live_heads: HashMap::new(),
             next_request: 0,
         }
     }
@@ -593,6 +597,7 @@ impl Model {
             }
             Timeline {
                 history_epoch: self.next_history_epoch,
+                refreshing_head: self.live_heads.contains_key(&peer),
                 restore_cursor: self.resume.view.cursor(peer),
                 ..Default::default()
             }
@@ -880,6 +885,9 @@ impl Model {
                 dialog.unread = dialog.unread.saturating_add(1);
             }
             dialog.top_message = m.id;
+            if let Some(live) = self.live_heads.get_mut(&m.peer) {
+                *live = true;
+            }
             if !dialog
                 .group
                 .as_deref()
@@ -983,6 +991,7 @@ impl Model {
                     self.dialog_anchor = None;
                     self.filtered = Vec::new();
                     self.indices = HashMap::new();
+                    self.live_heads = HashMap::new();
                     self.timelines = HashMap::new();
                     self.timeline_order = VecDeque::new();
                     self.pending = Vec::new();
@@ -1179,9 +1188,10 @@ impl Model {
             Event::History {
                 peer,
                 request,
+                head,
                 next,
                 messages,
-            } => self.finish_history(peer, request, next, messages),
+            } => self.finish_history(peer, request, head, next, messages),
             Event::HistoryFailed {
                 peer,
                 request,
@@ -1440,6 +1450,7 @@ pub mod fixture {
             Event::History {
                 peer,
                 request,
+                head: None,
                 next,
                 messages,
             },

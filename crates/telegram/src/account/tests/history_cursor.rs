@@ -54,6 +54,7 @@ fn history(events: &mut mpsc::Receiver<Event>, expected: &[i32]) -> Option<Messa
         request: 12,
         next,
         messages,
+        ..
     } = events.try_recv().unwrap()
     else {
         panic!()
@@ -233,4 +234,51 @@ async fn empty_chat_exact_end_and_partial_channel_page_are_distinct() {
     }
     load(&mut c, Some(MessageId(90))).await;
     assert_eq!(history(&mut events, &[]), None);
+}
+
+#[tokio::test]
+async fn raw_history_head_distinguishes_hidden_empty_and_unconfirmed_pages() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut shifted = slice(vec![text(41).into()], 7);
+    if let e::messages::Messages::Slice(page) = &mut shifted {
+        page.offset_id_offset = Some(2);
+    }
+    let mut inexact = slice(vec![text(55).into()], 7);
+    if let e::messages::Messages::Slice(page) = &mut inexact {
+        page.inexact = true;
+    }
+    let mut c = authorized_fixture(
+        &a,
+        pages(vec![
+            (
+                0,
+                slice(vec![text(97).into(), media(99), text(98).into()], 3),
+            ),
+            (0, slice(vec![media(70)], 1)),
+            (0, slice(vec![], 0)),
+            (0, slice(vec![], 5)),
+            (0, shifted),
+            (0, inexact),
+            (0, slice(vec![text(11).into()], 0)),
+            (70, slice(vec![text(50).into()], 7)),
+        ]),
+    )
+    .await;
+    for (before, expected) in [
+        (None, Some(99)),
+        (None, Some(70)),
+        (None, Some(0)),
+        (None, None),
+        (None, None),
+        (None, None),
+        (None, None),
+        (Some(70), None),
+    ] {
+        load(&mut c, before.map(MessageId)).await;
+        let Event::History { head, .. } = events.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(head, expected.map(MessageId));
+        assert!(events.try_recv().is_err());
+    }
 }

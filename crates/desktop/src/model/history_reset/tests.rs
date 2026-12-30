@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::model::{Find, fixture};
-use oblique_telegram::{AccountId, Auth, Event, Failure, GroupInfo, Scope, TextKind};
+use oblique_telegram::{AccountId, Auth, Event, Failure, GroupInfo, MessageId, Scope, TextKind};
+
+mod head;
 
 const A: PeerId = PeerId(1);
 const B: PeerId = PeerId(-1_000_000_000_071);
@@ -66,6 +68,7 @@ fn page(m: &mut Model, peer: PeerId, request: u64, id: i32) {
         Event::History {
             peer,
             request,
+            head: Some(MessageId(id)),
             next: Some(MessageId(id - 1)),
             messages: vec![incoming(peer, id, "последняя строка")],
         },
@@ -245,7 +248,9 @@ fn reset_before_any_pane_opens_preserves_newer_live_previews() {
     for (live, expected) in [
         (None, "последняя строка"),
         (Some(98), "последняя строка"),
-        (Some(100), "правка"),
+        // The worker processed this edit before the first history request.
+        // At the same ID the later page supplies the only complete row.
+        (Some(100), "последняя строка"),
         (Some(101), "правка"),
     ] {
         let mut m = setup();
@@ -269,6 +274,59 @@ fn reset_before_any_pane_opens_preserves_newer_live_previews() {
         assert_eq!(d.preview, expected);
         assert_eq!(d.top_message.0, live.unwrap_or(0).max(100));
         assert_eq!(d.unread, 4);
+    }
+}
+
+#[test]
+fn reset_evicted_head_uses_the_reopened_row_then_applies_later_edits() {
+    for peer in [CLOSED, B] {
+        let mut m = setup();
+        m.secondary = None;
+        reset(&mut m, Some(peer));
+        m.timelines.remove(&peer);
+        m.timeline_order.retain(|p| *p != peer);
+        let edit = |text| {
+            let mut row = incoming(peer, 100, text);
+            row.edited = true;
+            row
+        };
+        let visible = peer == CLOSED; // B has partial group information.
+        m.filter = "ранняя".into();
+        m.edit_filter();
+        m.ingest(m.scope, Event::Message(edit("ранняя правка")));
+        assert_eq!(m.filtered.contains(&m.indices[&peer]), visible);
+        m.open(peer);
+        assert!(matches!(
+            m.commands.as_slice(),
+            [Command::History { peer: p, before: None, .. }] if *p == peer
+        ));
+        m.commands.clear();
+        m.ingest(
+            m.scope,
+            Event::History {
+                peer,
+                request: request(&m, peer),
+                head: Some(MessageId(100)),
+                next: None,
+                messages: vec![edit("версия страницы")],
+            },
+        );
+        assert!(m.filtered.is_empty());
+        m.filter = "версия".into();
+        m.edit_filter();
+        let check = |m: &Model, expected: &str| {
+            let d = m.dialog(peer).unwrap();
+            assert_eq!(m.timelines[&peer].rows.back().unwrap().text, expected);
+            assert_eq!(d.preview, if visible { expected } else { "" });
+            assert_eq!(d.top_message, MessageId(100));
+            assert_eq!(d.unread, 4);
+            assert!(m.commands.is_empty());
+        };
+        check(&m, "версия страницы");
+        assert_eq!(m.filtered.contains(&m.indices[&peer]), visible);
+        m.ingest(m.scope, Event::Message(edit("поздняя правка")));
+        check(&m, "поздняя правка");
+        assert!(m.filtered.is_empty());
     }
 }
 
@@ -380,6 +438,7 @@ fn reset_overlapping_edits_have_one_revision_in_the_timeline_preview_and_search(
             Event::History {
                 peer: A,
                 request: request(&m, A),
+                head: Some(MessageId(90)),
                 next: None,
                 messages: vec![snapshot],
             },
