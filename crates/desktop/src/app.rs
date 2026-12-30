@@ -1089,6 +1089,7 @@ impl App {
                     egui::Slider::new(&mut self.settings.theme.opacity, 20..=95)
                         .text("Плотность стекла"),
                 )
+                .on_hover_text("Поверх обоев Studio подложка сообщения может стать плотнее, чтобы текст и время оставались читаемыми.")
                 .changed();
         }
         if self.settings.theme.mode == Mode::Glass {

@@ -190,6 +190,43 @@ fn contrast(a: Color, b: Color) -> f32 {
 }
 
 impl Bubble {
+    // A bright Studio frame can make a dark-theme Glass bubble disappear.
+    // Bound the worst possible backdrop in egui's premultiplied sRGB space.
+    // A neutral underlay contributes exactly k to alpha, and in day mode
+    // also k to each channel. Fold it into the existing draw, once per pane.
+    fn over_wallpaper(mut self, dark: bool) -> Self {
+        if self.fill.a() == 255 {
+            return self;
+        }
+        let [r, g, b, a] = self.fill.to_array();
+        let remaining = 255 - a;
+        // Daylight needs a floor on black. Night needs a ceiling on white.
+        // Leave headroom for rounding when the framebuffer blends the fill.
+        let (k, backdrop) = if dark {
+            let brightest = r.max(g).max(b).saturating_add(remaining);
+            (brightest.saturating_sub(114), Color::WHITE)
+        } else {
+            (121u8.saturating_sub(r.min(g).min(b)), Color::BLACK)
+        };
+        let k = k.min(remaining);
+        if k > 0 {
+            self.fill = self.fill
+                + if dark {
+                    Color::from_black_alpha(k)
+                } else {
+                    Color::from_white_alpha(k)
+                };
+        }
+        let limit = backdrop.blend(self.fill);
+        if contrast(self.text, limit) < 4.6 {
+            self.text = backdrop;
+        }
+        if contrast(self.stamp, limit) < 4.6 {
+            self.stamp = self.text;
+        }
+        self
+    }
+
     fn new(fill: Color, surface: Color, text: Color, muted: Color) -> Self {
         // Evaluate the composited solid surface once per palette. Studio
         // wallpaper pixels vary independently and are not sampled here.
@@ -391,9 +428,12 @@ impl Theme {
                 };
                 let outgoing = blend([255; 3], self.accent, if dark { 0.22 } else { 0.35 });
                 let out_alpha = alpha * if dark { 0.42 } else { 0.72 };
+                // Quantize alpha first. Rounding RGB independently of alpha
+                // could make the composited Studio opacity drop on a step up.
+                let alpha_byte = |v: f32| (v * 255.).round() as u8;
                 (
-                    incoming.gamma_multiply((alpha - 0.08).max(0.28)),
-                    outgoing.gamma_multiply(out_alpha.clamp(0.16, 0.72)),
+                    incoming.gamma_multiply_u8(alpha_byte((alpha - 0.08).max(0.28))),
+                    outgoing.gamma_multiply_u8(alpha_byte(out_alpha.clamp(0.16, 0.72))),
                 )
             }
             Mode::Base if dark => (
@@ -566,6 +606,14 @@ impl Theme {
     }
 }
 impl Palette {
+    pub fn over_wallpaper(mut self, active: bool) -> Self {
+        if active {
+            self.incoming = self.incoming.over_wallpaper(self.dark);
+            self.outgoing = self.outgoing.over_wallpaper(self.dark);
+        }
+        self
+    }
+
     pub fn panel_frame(self, padding: impl Into<egui::Margin>) -> egui::Frame {
         // The Glass edge occupies one point of the existing inset. It must
         // never change the editor width, header height or chat scroll anchor.
@@ -621,6 +669,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn studio_glass_remains_legible_from_black_to_white_without_changing_solid_fills() {
+        let titanium = Color::from_rgb(155, 148, 151);
+        for dark in [true, false] {
+            for accent in [
+                [166, 151, 156],
+                [0; 3],
+                [255; 3],
+                [255, 0, 0],
+                [0, 255, 255],
+            ] {
+                let mut prior = [0; 2];
+                for opacity in 20..=95 {
+                    let p = Theme {
+                        mode: Mode::Glass,
+                        opacity,
+                        accent,
+                        glass_border: true,
+                        ..Default::default()
+                    }
+                    .palette(dark);
+                    let studio = p.over_wallpaper(true);
+                    let next = [studio.incoming.fill.a(), studio.outgoing.fill.a()];
+                    assert!(prior[0] <= next[0] && prior[1] <= next[1]);
+                    prior = next;
+                    assert_eq!(studio.panel, p.panel);
+                    assert_eq!(studio.selected, p.selected);
+                    assert_eq!(p.over_wallpaper(false).outgoing.fill, p.outgoing.fill);
+                    for (old, bubble) in
+                        [(p.incoming, studio.incoming), (p.outgoing, studio.outgoing)]
+                    {
+                        assert_eq!(old.border, bubble.border);
+                        assert!((old.fill.a()..255).contains(&bubble.fill.a()));
+                        for backdrop in [
+                            Color::BLACK,
+                            Color::WHITE,
+                            Color::GREEN,
+                            Color::RED,
+                            Color::BLUE,
+                            titanium,
+                        ] {
+                            let bg = backdrop.blend(bubble.fill);
+                            assert!(contrast(bubble.text, bg) >= 4.5);
+                            assert!(contrast(bubble.stamp, bg) >= 4.5);
+                        }
+                    }
+                }
+            }
+        }
+        for mode in [Mode::Expressive, Mode::Base, Mode::Classic] {
+            let p = Theme {
+                mode,
+                ..Default::default()
+            }
+            .palette(true);
+            assert_eq!(p.over_wallpaper(true).incoming.fill, p.incoming.fill);
+            assert_eq!(p.over_wallpaper(true).outgoing.fill, p.outgoing.fill);
+        }
+    }
+
+    #[test]
     fn glass_opacity_changes_only_message_colors() {
         let glass = Theme {
             mode: Mode::Glass,
@@ -633,7 +741,7 @@ mod tests {
         // incoming alpha is 46%, outgoing is 22.68% at night or 38.88% by day.
         for (dark, incoming, outgoing) in [
             (true, [14, 15, 19, 117], [53, 53, 53, 58]),
-            (false, [117; 4], [87, 85, 86, 99]),
+            (false, [117; 4], [87, 85, 85, 99]),
         ] {
             let p = glass.palette(dark);
             assert_eq!(p.incoming.fill.to_array(), incoming);

@@ -1329,7 +1329,13 @@ fn pane(
                 p.dark,
                 p.motion,
             );
-            history(ui, m, peer, p, s.theme);
+            history(
+                ui,
+                m,
+                peer,
+                p.over_wallpaper(wallpaper.is_active()),
+                s.theme,
+            );
         });
     route
 }
@@ -1688,7 +1694,13 @@ mod appearance_tests {
         for dark in [false, true] {
             for mode in Mode::ALL {
                 let mut geometry = None;
-                for glass_border in [false, true] {
+                for (glass_border, style, unified_background) in [
+                    (false, 0, true),
+                    (true, 0, true),
+                    (false, 3, true),
+                    (true, 3, true),
+                    (true, 3, false),
+                ] {
                     let ctx = Context::default();
                     let input = RawInput {
                         focused: true,
@@ -1698,11 +1710,13 @@ mod appearance_tests {
                     let theme = Theme {
                         mode,
                         glass_border,
+                        unified_background,
                         ..Default::default()
                     };
                     let p = theme.palette(dark);
                     let mut settings = Settings {
                         theme,
+                        wallpaper: oblique_wallpaper::Settings::from_legacy(style, 30, 480),
                         ..Default::default()
                     };
                     let frame = ctx.run_ui(input, |ui| {
@@ -1723,6 +1737,7 @@ mod appearance_tests {
                             .unwrap()
                     };
                     let composer = get(p.panel, field.center());
+                    let colors = p.over_wallpaper(style != 0 && unified_background);
                     let bubbles = model.timelines[&peer]
                         .rows
                         .iter()
@@ -1737,8 +1752,12 @@ mod appearance_tests {
                                     _ => None,
                                 })
                                 .unwrap();
-                            let colors = if msg.outgoing { p.outgoing } else { p.incoming };
-                            let bubble = get(colors.fill, center);
+                            let tone = if msg.outgoing {
+                                colors.outgoing
+                            } else {
+                                colors.incoming
+                            };
+                            let bubble = get(tone.fill, center);
                             assert_eq!(bubble.corner_radius, p.bubble_radius.into());
                             bubble
                         })
