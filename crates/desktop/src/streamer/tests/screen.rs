@@ -421,3 +421,35 @@ fn a_hidden_picture_opens_neither_by_a_click_nor_after_the_mode_is_turned_on() {
     }
     panic!("the picture is still waiting to be shown");
 }
+
+#[test]
+fn a_hidden_poll_opens_neither_by_a_click_nor_stays_open_after_the_mode_is_turned_on() {
+    let mut x = Screen::new(MODE | FULL);
+    #[cfg(feature = "lab")]
+    {
+        x.m.offline_fixture = false;
+    }
+    let row = x.m.timelines.get_mut(&PEER).unwrap().rows.back_mut();
+    let row = row.unwrap();
+    row.text_kind = oblique_telegram::TextKind::Poll;
+    row.text = "Опрос · Открыть".into();
+    x.settle();
+    x.click("Скрытое сообщение");
+    assert!(x.m.poll.is_none() && x.m.commands.is_empty());
+
+    x.s.theme.streamer.set(MODE, false);
+    x.settle();
+    let label = x.spots.iter().find(|(text, _)| text.contains("Опрос"));
+    let label = label.expect("the poll is visible").0.clone();
+    x.click(&label);
+    assert!(x.m.poll.is_some());
+    assert!(matches!(
+        x.m.commands.pop(),
+        Some(oblique_telegram::Command::OpenPoll { .. })
+    ));
+    x.settle();
+    assert!(x.m.poll.is_some());
+    x.s.theme.streamer.set(MODE, true);
+    x.draw(vec![]);
+    assert!(x.m.poll.is_none());
+}

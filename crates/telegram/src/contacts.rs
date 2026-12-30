@@ -45,8 +45,8 @@ pub(crate) async fn load(wire: &Wire) -> Result<Vec<Contact>, Failure> {
     let reply = match wire.invoke(&f::contacts::GetContacts { hash: 0 }).await? {
         e::contacts::Contacts::Contacts(reply) => reply,
         // No hash was offered, so there is no earlier list to keep. This must
-        // never look like a confirmed empty one.
-        e::contacts::Contacts::NotModified => return Err(Failure::Protocol),
+        // never look like a confirmed empty one, nor cost the connection.
+        e::contacts::Contacts::NotModified => return Err(Failure::Unsupported),
     };
     if reply.contacts.len() > MAX_CONTACTS {
         return Err(Failure::Unsupported);
