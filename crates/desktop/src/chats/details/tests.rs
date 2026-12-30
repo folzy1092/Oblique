@@ -83,6 +83,18 @@ fn draw(
     size: Vec2,
     events: Vec<Event>,
 ) -> FullOutput {
+    let output = draw_with_actions(ctx, m, s, size, events);
+    assert!(m.commands.is_empty());
+    output
+}
+
+fn draw_with_actions(
+    ctx: &Context,
+    m: &mut Model,
+    s: &mut Settings,
+    size: Vec2,
+    events: Vec<Event>,
+) -> FullOutput {
     let mut output = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -97,7 +109,6 @@ fn draw(
         },
     );
     output.textures_delta.clear();
-    assert!(m.commands.is_empty());
     output
 }
 
@@ -543,8 +554,9 @@ fn jump_to_search_result_is_passive_scoped_and_keeps_history_contiguous() {
     let ctx = Context::default();
     let mut settings = Settings::default();
     crate::chat_keys::show_search(&ctx, m.scope, FIRST, true);
-    let mut frame =
-        |model: &mut Model, events| draw(&ctx, model, &mut settings, vec2(620., 720.), events);
+    let mut frame = |model: &mut Model, events| {
+        draw_with_actions(&ctx, model, &mut settings, vec2(620., 720.), events)
+    };
     for (row, active) in [(earlier, false), (found, true)] {
         let request = start_search(&mut m);
         m.ingest(
@@ -594,5 +606,6 @@ fn jump_to_search_result_is_passive_scoped_and_keeps_history_contiguous() {
             );
             assert!(m.timelines[&FIRST].search.unavailable);
         }
+        assert!(m.commands.is_empty());
     }
 }

@@ -229,3 +229,135 @@ impl Model {
         t.search_page(peer, request, next, messages);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oblique_telegram::{AccountId, Event, Scope, TextKind};
+    const PEER: PeerId = PeerId(7);
+    fn row(id: i32) -> Message {
+        Message {
+            peer: PEER,
+            id: MessageId(id),
+            text: format!("Текст {id}"),
+            document: None,
+            date: 1234567890,
+            outgoing: false,
+            text_kind: TextKind::Plain,
+            edited: false,
+        }
+    }
+    fn model() -> Model {
+        let mut m = Model::new(Scope {
+            account: AccountId(2),
+            generation: 8,
+        });
+        m.auth = Auth::Authorized;
+        m.primary = Some(PEER);
+        let t = m.timelines.entry(PEER).or_default();
+        t.query = "ТЕКСТ".into();
+        t.page(PEER, vec![row(900)]);
+        m
+    }
+    fn send(m: &mut Model, intent: Find, offset: Option<i32>) -> u64 {
+        m.find(PEER, intent);
+        match m.commands.pop().unwrap() {
+            Command::Search {
+                request, before, ..
+            } => {
+                assert_eq!(before, offset.map(MessageId));
+                request
+            }
+            Command::SearchContext {
+                request, around, ..
+            } => {
+                assert_eq!(Some(around.0), offset);
+                request
+            }
+            _ => panic!(),
+        }
+    }
+    fn finish(m: &mut Model, request: u64, ids: &[i32], cursor: Option<i32>) {
+        m.ingest(
+            m.scope,
+            Event::Search {
+                peer: PEER,
+                request,
+                next: cursor.map(MessageId),
+                messages: ids.iter().copied().map(row).collect(),
+            },
+        );
+    }
+    #[test]
+    fn cursor_commits_on_success_only_and_cancel_invalidates_late_replies() {
+        let mut m = model();
+        let first = send(&mut m, Find::First, None);
+        finish(&mut m, first, &[61, 63, 61], Some(60));
+        let older = send(&mut m, Find::Older, Some(60));
+        finish(&mut m, first, &[100], None);
+        assert!(m.timelines[&PEER].finding);
+        m.ingest(
+            m.scope,
+            Event::SearchFailed {
+                peer: PEER,
+                request: older,
+                error: Failure::Busy,
+            },
+        );
+        let t = &m.timelines[&PEER];
+        assert!(t.search.offsets.is_empty() && t.search.retry == Some(Find::Older));
+        assert!(t.results.iter().map(|m| m.id.0).eq([63, 61]));
+        let retry = send(&mut m, Find::Older, Some(60));
+        finish(&mut m, retry, &[60, 58], Some(58));
+        assert_eq!(m.timelines[&PEER].results.len(), 1);
+        let oldest = send(&mut m, Find::Older, Some(58));
+        finish(&mut m, oldest, &[2], Some(58));
+        assert!(m.timelines[&PEER].search.next.is_none());
+        let newer = send(&mut m, Find::Newer, Some(60));
+        finish(&mut m, newer, &[58], Some(58));
+        let newest = send(&mut m, Find::Newer, None);
+        m.timelines.get_mut(&PEER).unwrap().reset_search();
+        finish(&mut m, newest, &[61], None);
+        assert!(m.timelines[&PEER].results.is_empty());
+    }
+    #[test]
+    fn remote_context_is_isolated_and_revoked_with_the_hit() {
+        let mut m = model();
+        let token = send(&mut m, Find::First, None);
+        finish(&mut m, token, &[38, 40], None);
+        let context = send(&mut m, Find::Around(MessageId(38)), Some(38));
+        finish(&mut m, context, &[39, 37, 38], None);
+        let t = &m.timelines[&PEER];
+        assert!(t.search.neighbors.iter().map(|r| r.id.0).eq([37, 38, 39]));
+        assert!(t.passive && t.rows.len() == 1 && t.before == Some(MessageId(900)));
+        m.deleted(Some(PEER), vec![MessageId(37)]);
+        assert_eq!(m.timelines[&PEER].search.neighbors.len(), 2);
+        m.deleted(Some(PEER), vec![MessageId(38)]);
+        assert!(m.timelines[&PEER].search.neighbors.is_empty());
+        let late = send(&mut m, Find::Around(MessageId(40)), Some(40));
+        m.deleted(Some(PEER), vec![MessageId(40)]);
+        finish(&mut m, late, &[40], None);
+        assert!(m.timelines[&PEER].search.context.is_none() && m.commands.is_empty());
+    }
+    #[cfg(feature = "lab")]
+    #[test]
+    fn lab_paginates_case_insensitive_results_without_leaking_other_chats() {
+        let mut m = model();
+        m.timelines
+            .get_mut(&PEER)
+            .unwrap()
+            .page(PEER, (1..=104).map(row).collect());
+        for (intent, cursor, first, len) in [
+            (Find::First, None, 900, 50),
+            (Find::Older, Some(56), 55, 50),
+            (Find::Older, Some(6), 5, 5),
+            (Find::Newer, Some(56), 55, 50),
+        ] {
+            let request = send(&mut m, intent, cursor);
+            m.fixture_find(PEER, request, Some("ТЕКСТ"), cursor.map(MessageId));
+            let t = &m.timelines[&PEER];
+            assert_eq!(t.results[0].id, MessageId(first));
+            assert_eq!(t.results.len(), len);
+        }
+    }
+}
