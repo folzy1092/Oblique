@@ -238,3 +238,46 @@ async fn cancellation_before_or_during_reads_stops_exact_request() {
         ));
     }
 }
+
+#[tokio::test]
+async fn command_route_emits_only_scoped_result_and_failure() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let ticket = Arc::new(());
+    let mut c = live(
+        &a,
+        scripted(vec![
+            (ROW, Ok(page(row(), vec![channel().into()]))),
+            (LINK, Ok(link("https://t.me/fixture_name/42"))),
+            (ROW, Ok(page(row(), vec![channel().into()]))),
+        ]),
+    )
+    .await;
+    c.command(Command::CopyMessageLink {
+        request: 91,
+        source: source(),
+        ticket: Arc::downgrade(&ticket),
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(events.try_recv(), Ok(Event::MessageLink {request: 91, result: Ok(value)}) if value.as_str() == "https://t.me/fixture_name/42")
+    );
+    assert!(events.try_recv().is_err());
+
+    let cancelled = Arc::downgrade(&Arc::new(()));
+    let command = Command::CopyMessageLink {
+        request: 92,
+        source: source(),
+        ticket: cancelled,
+    };
+    let scope = command.failure_scope();
+    assert_eq!(c.command(command).await, Err(Failure::Stale));
+    assert!(matches!(
+        scope.failed(Failure::Stale),
+        Event::MessageLink {
+            request: 92,
+            result: Err(Failure::Stale)
+        }
+    ));
+    assert!(events.try_recv().is_err());
+}

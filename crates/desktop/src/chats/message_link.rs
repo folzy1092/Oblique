@@ -15,6 +15,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) struct PendingLink {
     scope: Scope,
+    primary: Option<PeerId>,
+    secondary: Option<PeerId>,
+    visible_split: Option<bool>,
     source: Message,
     request: u64,
     ticket: Arc<()>,
@@ -76,7 +79,9 @@ fn candidate(m: &Model, peer: PeerId, id: MessageId) -> Option<&Message> {
 impl PendingLink {
     fn current(&self, m: &Model) -> bool {
         self.scope == m.scope
-            && self.started.elapsed() <= Duration::from_secs(25)
+            && self.primary == m.primary
+            && self.secondary == m.secondary
+            && self.started.elapsed() < Duration::from_secs(25)
             && candidate(m, self.source.peer, self.source.id).is_some_and(|row| row == &self.source)
     }
 }
@@ -96,9 +101,14 @@ pub(crate) fn begin(ctx: &egui::Context, m: &mut Model, peer: PeerId, id: Messag
         return;
     };
     let ticket = Arc::new(());
-    let request = m.enqueue_message_link(source.clone(), Arc::downgrade(&ticket));
+    let Some(request) = m.enqueue_message_link(source.clone(), Arc::downgrade(&ticket)) else {
+        return;
+    };
     m.message_link = Some(PendingLink {
         scope: m.scope,
+        primary: m.primary,
+        secondary: m.secondary,
+        visible_split: None,
         source,
         request,
         ticket,
@@ -117,6 +127,23 @@ pub(crate) fn revoke(m: &mut Model) {
     }
 }
 
+// This is an extra UI boundary guard; authoritative username binding is
+// checked in the worker. Never hand a malformed internal event to clipboard.
+fn public_shape(link: &str, message: MessageId) -> bool {
+    if link.len() > 64 || message.0 <= 0 {
+        return false;
+    }
+    let Some((name, id)) = link
+        .strip_prefix("https://t.me/")
+        .and_then(|p| p.split_once('/'))
+    else {
+        return false;
+    };
+    (1..=32).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && id == message.0.to_string()
+}
+
 pub(crate) fn finished(m: &mut Model, request: u64, result: Result<Zeroizing<String>, Failure>) {
     revoke(m);
     let Some(pending) = m.message_link.as_mut() else {
@@ -126,8 +153,8 @@ pub(crate) fn finished(m: &mut Model, request: u64, result: Result<Zeroizing<Str
         return;
     }
     match result {
-        Ok(link) => pending.result = Some(link),
-        Err(_) => {
+        Ok(link) if public_shape(&link, pending.source.id) => pending.result = Some(link),
+        _ => {
             cancel(m);
             m.error = true;
             m.notice = Some("Публичная ссылка недоступна или права изменились.".into());
@@ -140,16 +167,20 @@ pub(crate) fn finished(m: &mut Model, request: u64, result: Result<Zeroizing<Str
 /// once and never retained as a message property or a persistent setting.
 pub(crate) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
     revoke(m);
-    let Some(pending) = m.message_link.as_ref() else {
+    let Some(pending) = m.message_link.as_mut() else {
         return;
     };
     if !ctx.input(active_window)
         || (!split && m.secondary == Some(pending.source.peer))
+        || pending
+            .visible_split
+            .is_some_and(|previous| previous != split)
         || ctx.input(|i| i.key_pressed(egui::Key::Escape))
     {
         cancel(m);
         return;
     }
+    pending.visible_split = Some(split);
     if pending.result.is_none() {
         ctx.request_repaint_after(
             Duration::from_secs(25).saturating_sub(pending.started.elapsed()),
@@ -172,7 +203,7 @@ pub(crate) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
 mod tests {
     use super::*;
     use crate::model::fixture;
-    use oblique_telegram::{AccountId, Auth, Dialog, Event, GroupDetails, GroupRole};
+    use oblique_telegram::{AccountId, Auth, Command, Dialog, Event, GroupDetails, GroupRole};
 
     const PEER: PeerId = PeerId(-1_000_000_000_073);
     const ID: MessageId = MessageId(42);
@@ -276,10 +307,19 @@ mod tests {
         let ctx = egui::Context::default();
         let request = start(&ctx, &mut m);
         assert!(m.message_link.is_some());
+        assert!(
+            matches!(m.commands.pop(), Some(Command::CopyMessageLink { request: q, ref source, ref ticket }) if q == request && source.peer == PEER && source.id == ID && ticket.strong_count() > 0)
+        );
         // A stale event cannot copy or clear the current request.
         finished(&mut m, request + 1, Ok(link()));
         assert!(!copied(&frame(&ctx, &mut m, true)));
-        finished(&mut m, request, Ok(link()));
+        m.ingest(
+            m.scope,
+            Event::MessageLink {
+                request,
+                result: Ok(link()),
+            },
+        );
         assert!(copied(&frame(&ctx, &mut m, true)));
         assert!(m.message_link.is_none());
         assert!(!copied(&frame(&ctx, &mut m, true)));
@@ -289,7 +329,7 @@ mod tests {
 
     #[test]
     fn focus_account_group_row_and_window_changes_revoke_late_result() {
-        for reason in 0..5 {
+        for reason in 0..6 {
             let mut m = model();
             let ctx = egui::Context::default();
             let request = start(&ctx, &mut m);
@@ -304,6 +344,7 @@ mod tests {
                 }
                 3 => m.timelines.get_mut(&PEER).unwrap().rows[0].text = "Changed".into(),
                 4 => m.primary = None,
+                5 => m.secondary = Some(PeerId(77)),
                 _ => {}
             }
             assert!(!copied(&frame(&ctx, &mut m, focused)), "{reason}");
@@ -312,6 +353,32 @@ mod tests {
             finished(&mut m, request, Ok(link()));
             assert!(!copied(&frame(&ctx, &mut m, true)));
         }
+    }
+
+    #[test]
+    fn malformed_event_and_split_change_never_copy() {
+        let mut m = model();
+        let ctx = egui::Context::default();
+        let request = start(&ctx, &mut m);
+        finished(
+            &mut m,
+            request,
+            Ok(Zeroizing::new("https://t.me/fixture_name/43".into())),
+        );
+        assert!(m.error && m.message_link.is_none());
+        assert!(!copied(&frame(&ctx, &mut m, true)));
+
+        let request = start(&ctx, &mut m);
+        assert!(!copied(&frame(&ctx, &mut m, true)));
+        finished(&mut m, request, Ok(link()));
+        let f = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                ..Default::default()
+            },
+            |ui| show(ui.ctx(), &mut m, true),
+        );
+        assert!(!copied(&f) && m.message_link.is_none());
     }
 
     #[test]

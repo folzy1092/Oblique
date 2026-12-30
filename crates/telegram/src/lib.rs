@@ -19,6 +19,7 @@ pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Lim
 mod outbox;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
+mod message_link;
 mod session;
 mod shot;
 mod typing;
@@ -233,6 +234,12 @@ pub enum Command {
         silent: bool,
         ticket: std::sync::Weak<()>,
     },
+    /// Export one public message link only for the current explicit copy action.
+    CopyMessageLink {
+        request: u64,
+        source: Message,
+        ticket: std::sync::Weak<()>,
+    },
     /// Validate the complete, explicitly requested plain-text selection.
     CheckShot {
         request: u64,
@@ -381,6 +388,10 @@ pub enum Event {
     Forwarded {
         request: u64,
         result: Result<(), Failure>,
+    },
+    MessageLink {
+        request: u64,
+        result: Result<Zeroizing<String>, Failure>,
     },
     ShotChecked {
         request: u64,
@@ -777,6 +788,7 @@ fn valid_text(text: &str) -> bool {
 pub enum FailureScope {
     General,
     Forward(u64),
+    MessageLink(u64),
     Shot(u64),
     Dialogs(bool),
     History(PeerId, u64),
@@ -790,6 +802,10 @@ impl FailureScope {
         match self {
             Self::General => Event::Failed(error),
             Self::Forward(request) => Event::Forwarded {
+                request,
+                result: Err(error),
+            },
+            Self::MessageLink(request) => Event::MessageLink {
                 request,
                 result: Err(error),
             },
@@ -829,6 +845,7 @@ impl Command {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Forward { request, .. } => FailureScope::Forward(request),
+            Self::CopyMessageLink { request, .. } => FailureScope::MessageLink(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
             Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
                 FailureScope::Search(peer, request)
@@ -866,6 +883,9 @@ impl Command {
                     && *destination != source.peer
                     && shot::valid(std::slice::from_ref(source))
             }
+            Self::CopyMessageLink {
+                request, source, ..
+            } => *request > 0 && message_link::valid(source),
             Self::CheckShot { rows, request, .. } => *request > 0 && shot::valid(rows),
             Self::Send {
                 text,
@@ -895,7 +915,9 @@ impl Command {
 impl Drop for Command {
     fn drop(&mut self) {
         match self {
-            Self::Forward { source, .. } => source.text.zeroize(),
+            Self::Forward { source, .. } | Self::CopyMessageLink { source, .. } => {
+                source.text.zeroize();
+            }
             Self::CheckShot { rows, .. } => {
                 for row in rows {
                     row.text.zeroize();

@@ -532,6 +532,7 @@ impl<'a> Connected<'a> {
                 match scope {
                     crate::FailureScope::Send(..)
                     | crate::FailureScope::Forward(..)
+                    | crate::FailureScope::MessageLink(..)
                     | crate::FailureScope::Shot(..)
                     | crate::FailureScope::Read(..)
                     | crate::FailureScope::History(..)
@@ -742,6 +743,17 @@ impl<'a> Connected<'a> {
                 Event::Forwarded {
                     request,
                     result: Ok(()),
+                }
+            }
+            Command::CopyMessageLink {
+                request,
+                ref source,
+                ref ticket,
+            } => {
+                let link = crate::message_link::export(&self.wire, source, ticket).await?;
+                Event::MessageLink {
+                    request,
+                    result: Ok(link),
                 }
             }
             Command::CheckShot {

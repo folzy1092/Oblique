@@ -230,6 +230,7 @@ impl App {
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
+            crate::chats::message_link::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
         }
@@ -376,6 +377,7 @@ impl App {
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
+            crate::chats::message_link::cancel(&mut self.model);
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
@@ -560,6 +562,7 @@ impl App {
         self.model.typing.clear();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
+        crate::chats::message_link::cancel(&mut self.model);
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -695,6 +698,16 @@ impl App {
                         tg::Event::Forwarded {
                             request,
                             result: Ok(()),
+                        },
+                    );
+                }
+                Command::CopyMessageLink { request, .. } => {
+                    // The lab never obtains or copies a real public link.
+                    self.model.ingest(
+                        scope,
+                        tg::Event::MessageLink {
+                            request,
+                            result: Err(tg::Failure::Unsupported),
                         },
                     );
                 }
@@ -1796,6 +1809,15 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.diagnostics.begin_frame();
+        if self.page != Page::Chats
+            || self.model.auth != Auth::Authorized
+            || self.pending.is_some()
+            || self.protection.is_some()
+            || self.shield.is_some()
+            || !ctx.input(chats::active_window)
+        {
+            crate::chats::message_link::cancel(&mut self.model);
+        }
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
         if ctx.input(|i| i.viewport().close_requested())

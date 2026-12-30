@@ -12,6 +12,7 @@ pub(crate) mod forward;
 mod inactive;
 pub(crate) mod indicators;
 mod markers;
+pub(crate) mod message_link;
 mod pending;
 mod reaction_counts;
 pub(crate) mod schedule;
@@ -806,6 +807,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     let dialog = m.dialog(peer);
     let can_copy = may_copy(m, peer);
+    let link_allowed = m.message_link.is_none() && message_link::panel_allowed(m, peer);
     let direct = can_copy && peer.0 > 0 && dialog.is_some_and(|d| d.group.is_none());
     let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
@@ -878,6 +880,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut clicked = None;
     let mut save = None;
     let mut forward_id = None;
+    let mut link_id = None;
     let mut snapshot = None;
     let width = ui.available_width();
     // MawGram 005e8da8, ui/chat/chat.style msgMaxWidth. The history
@@ -1118,6 +1121,13 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     snapshot = Some(message.id);
                     ui.close();
                 }
+                if link_allowed
+                    && message_link::row_candidate(message, peer)
+                    && ui.button("Проверить и скопировать ссылку").clicked()
+                {
+                    link_id = Some(message.id);
+                    ui.close();
+                }
                 if can_copy && !message.text.is_empty() && ui.button("Копировать").clicked()
                 {
                     ui.ctx().copy_text(message.text.clone());
@@ -1174,6 +1184,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     if let Some(id) = snapshot {
         shot::begin(m, peer, id);
+    }
+    if let Some(id) = link_id {
+        message_link::begin(ui.ctx(), m, peer, id);
     }
 }
 
@@ -1587,6 +1600,7 @@ pub fn render(
     if !active || m.primary.is_none() {
         m.typing.clear();
         forward::cancel(m);
+        message_link::cancel(m);
         m.shot = None;
     }
     calls::notice(ui, m, p);
@@ -1724,6 +1738,7 @@ pub fn render(
     details::modal(ui.ctx(), m, p, split);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split);
+    message_link::show(ui.ctx(), m, split);
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
     }
