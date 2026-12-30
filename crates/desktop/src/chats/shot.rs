@@ -47,7 +47,37 @@ impl Default for Prefs {
     }
 }
 
+/// The choices in which two records differ: theme, background, hidden date.
+#[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Changes([bool; 3]);
+
+impl Changes {
+    pub const ALL: Self = Self([true; 3]);
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 impl Prefs {
+    pub fn changes(self, other: Self) -> Changes {
+        Changes([
+            self.theme != other.theme,
+            self.background != other.background,
+            self.hide_date != other.hide_date,
+        ])
+    }
+
+    /// Takes only the listed choices from another record.
+    pub fn with(self, Changes([theme, background, date]): Changes, other: Self) -> Self {
+        let pick = |take, from: Self| if take { from } else { self };
+        Self {
+            theme: pick(theme, other).theme,
+            background: pick(background, other).background,
+            hide_date: pick(date, other).hide_date,
+        }
+    }
+
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }

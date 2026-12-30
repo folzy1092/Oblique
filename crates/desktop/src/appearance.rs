@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod list;
 mod portable;
-use crate::{profile::Settings, theme::Theme, wizard};
+use crate::{chats::shot::Changes, profile::Settings, theme::Theme, wizard};
 use oblique_migration::{Preferences, Profile};
 use serde::{Deserialize, Serialize};
 
@@ -27,10 +27,11 @@ pub struct Checkpoint {
     // hand after it. Older records omit this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     keep_night: bool,
-    // The import changed the snapshot options. Without this its undo leaves
-    // them alone, also for records older than the options themselves.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    restore_shot: bool,
+    // The snapshot options that the import changed: theme, background and
+    // date. Its undo leaves the others alone, and all of them for records
+    // older than the options themselves.
+    #[serde(default, skip_serializing_if = "Changes::is_empty")]
+    restore_shot: Changes,
 }
 
 impl Settings {
@@ -44,7 +45,7 @@ impl Settings {
             layout: Some([self.compact, self.profile]),
             paste_guard: self.paste_guard,
             keep_night: false,
-            restore_shot: false,
+            restore_shot: Changes::default(),
         }
     }
 
@@ -66,7 +67,7 @@ impl Settings {
             if let Some((after, display, sparse, selected, taken)) = next {
                 let mut step = prior.first_checkpoint(Some(id), after, display, sparse);
                 step.keep_night = night == selected;
-                step.restore_shot = shot != taken;
+                step.restore_shot = shot.changes(taken);
                 undo.push(step);
             }
             let sparse = profile.inherits_display();
@@ -76,7 +77,7 @@ impl Settings {
             let initial = Settings::default();
             let mut step = initial.first_checkpoint(None, after, display, false);
             step.keep_night = initial.theme.night == selected;
-            step.restore_shot = initial.theme.shot != taken;
+            step.restore_shot = initial.theme.shot.changes(taken);
             undo.push(step);
         }
         undo.reverse();
@@ -150,9 +151,7 @@ impl Settings {
         if step.keep_night {
             self.theme.night = night;
         }
-        if !step.restore_shot {
-            self.theme.shot = shot;
-        }
+        self.theme.shot = shot.with(step.restore_shot, step.theme.shot);
         self.wallpaper = step.wallpaper;
         self.quick = step.quick;
         if let Some([compact, profile]) = step.layout {
@@ -213,7 +212,7 @@ impl Settings {
                 // A cold restart knew only the latest selection. Keep the
                 // restored one paired until the first vault worker replays it.
                 let mut step = Settings::default().checkpoint(None, after);
-                step.restore_shot = true;
+                step.restore_shot = Changes::ALL;
                 self.import_undo.push(step);
             }
         } else if let Some(after) = after {
@@ -240,7 +239,7 @@ impl Settings {
             && let Some(step) = self.import_undo.last_mut()
         {
             step.keep_night = unlocked && night == self.theme.night;
-            step.restore_shot = shot != self.theme.shot;
+            step.restore_shot = shot.changes(self.theme.shot);
         }
         true
     }

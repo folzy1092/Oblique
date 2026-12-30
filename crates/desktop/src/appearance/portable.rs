@@ -270,10 +270,40 @@ mod tests {
         };
         let radius = plan(r#""maw_glass_radius":12"#);
         let theme = plan(r#""exd_shot_theme":3"#);
+        let background = plan(r#""exd_shot_background":false"#);
+        let date = plan(r#""exd_shot_hide_date":true"#);
+        let both = plan(r#""exd_shot_theme":3,"exd_shot_hide_date":true"#);
+        // The same value as before the import is not a change either.
+        let same = plan(r#""exd_shot_theme":1,"exd_shot_background":true"#);
         for (plan, old_record, expected) in [
             (&radius, false, later),
             (&radius, true, later),
-            (&theme, false, before),
+            (&same, false, later),
+            (&theme, false, Prefs { theme: 1, ..later }),
+            (
+                &background,
+                false,
+                Prefs {
+                    background: true,
+                    ..later
+                },
+            ),
+            (
+                &date,
+                false,
+                Prefs {
+                    hide_date: false,
+                    ..later
+                },
+            ),
+            (
+                &both,
+                false,
+                Prefs {
+                    background: false,
+                    ..before
+                },
+            ),
         ] {
             let mut active = Settings::default();
             active.theme.shot = before;
@@ -283,7 +313,7 @@ mod tests {
             active.theme.shot = later;
             let mut stored = serde_json::to_value(&active).unwrap();
             let step = &mut stored["import_undo"][0];
-            assert_eq!(step.get("restore_shot").is_some(), expected == before);
+            assert_eq!(step.get("restore_shot").is_some(), expected != later);
             if old_record {
                 step["theme"].as_object_mut().unwrap().remove("shot");
             }
@@ -297,6 +327,7 @@ mod tests {
 
     #[test]
     fn undo_before_the_first_vault_follows_the_journal_for_snapshot_options() {
+        use crate::chats::shot::Prefs;
         let tmp = tempfile::tempdir().unwrap();
         let path = crate::lab_dir(&tmp).unwrap().join("sparse.mawpreset");
         let text = r#"{"format":"mawgram-preset-v1","settings":{"exd_shot_theme":3}}"#;
@@ -314,9 +345,16 @@ mod tests {
                 assert!(active.apply_change(None, Some(profile), false, sparse, false));
             }
             assert_eq!(active.theme.shot.theme, 3);
-            assert!(active.undo_result().unwrap().theme.shot.is_default());
+            // A choice made after the import is kept, both when the journal is
+            // replayed and when the change was applied directly.
+            active.theme.shot.background = false;
+            let kept = Prefs {
+                background: false,
+                ..Default::default()
+            };
+            assert!(active.undo_result().unwrap().theme.shot == kept);
             assert!(active.apply_change(Some(profile), None, true, None, false));
-            assert!(active.theme.shot.is_default());
+            assert!(active.theme.shot == kept);
         }
         // A cold start knows only the restored selection.
         let mut active = Settings::default();
