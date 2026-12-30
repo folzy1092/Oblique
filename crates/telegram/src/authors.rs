@@ -31,7 +31,7 @@ struct Known {
 impl Names {
     pub(crate) fn learn(&mut self, users: &[e::User], chats: &[e::Chat]) {
         let people = users.iter().filter_map(|user| match user {
-            e::User::User(user) => Some(PeerId(user.id)),
+            e::User::User(user) => person(user.id),
             e::User::Empty(_) => None,
         });
         let new = people
@@ -43,7 +43,8 @@ impl Names {
         }
         for user in users {
             let e::User::User(user) = user else { continue };
-            let id = PeerId(user.id);
+            // Any other number could take the place of a group or a channel.
+            let Some(id) = person(user.id) else { continue };
             if user.deleted {
                 self.add(id, DELETED, None, false);
                 continue;
@@ -241,6 +242,10 @@ impl Names {
             end: end(m),
         }
     }
+}
+
+fn person(user_id: i64) -> Option<PeerId> {
+    peer_id(&t::PeerUser { user_id }.into()).ok()
 }
 
 fn chat_id(chat: &e::Chat) -> Option<PeerId> {
