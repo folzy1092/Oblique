@@ -32,6 +32,7 @@ enum Icon {
     Next,
     Play,
     Pause,
+    PlayNext(bool),
     Up,
     Down,
     Remove,
@@ -65,6 +66,8 @@ fn icon(ui: &mut Ui, kind: Icon, side: f32, enabled: bool, label: &str) -> Respo
         } else {
             Color32::BLACK
         }
+    } else if matches!(kind, Icon::PlayNext(true)) {
+        color
     } else if !enabled {
         ui.visuals().weak_text_color()
     } else {
@@ -84,6 +87,13 @@ fn icon(ui: &mut Ui, kind: Icon, side: f32, enabled: bool, label: &str) -> Respo
     };
     match kind {
         Icon::Play => triangle(-side * 0.115, side * 0.31),
+        Icon::PlayNext(_) => {
+            line(vec2(-7., -6.), vec2(7., -6.));
+            for y in [-1., 4.] {
+                line(vec2(-7., y), vec2(-1., y));
+            }
+            triangle(2., 6.);
+        }
         Icon::Pause => {
             for sign in [-1., 1.] {
                 painter.rect_filled(
@@ -268,7 +278,8 @@ impl Player {
             ui.weak("WAV, MP3 или FLAC до 512 МиБ. Очередь доступна только в этом сеансе.");
             return;
         };
-        self.shortcuts(ui, &state, current);
+        let search_id = ui.make_persistent_id("oblique-queue-search");
+        self.shortcuts(ui, &state, current, search_id);
         ui.add_space(8.);
         self.now_playing(ui, &state, current);
         if let Status::Failed(e) = state.status {
@@ -286,6 +297,7 @@ impl Player {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(state.queue.shuffle, "Вразброс")
+                .on_hover_text("Переключить случайный порядок (S)")
                 .clicked()
             {
                 self.apply(Action::Shuffle);
@@ -297,6 +309,7 @@ impl Player {
             };
             if ui
                 .selectable_label(state.queue.repeat != Repeat::Off, repeat)
+                .on_hover_text("Сменить режим повтора (R)")
                 .clicked()
             {
                 self.apply(Action::Repeat);
@@ -335,34 +348,107 @@ impl Player {
                 }
             });
         }
+        self.queue_ui(ui, &state, current, search_id);
+    }
+
+    fn queue_ui(&mut self, ui: &mut Ui, state: &State, current: &Item, search_id: egui::Id) {
         ui.horizontal(|ui| {
             ui.strong(format!("Очередь · {}", state.queue.items.len()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("Очистить").clicked() {
+                if ui
+                    .add_enabled(self.queue_query.is_empty(), Button::new("Очистить").small())
+                    .on_disabled_hover_text("Сбросьте поиск, чтобы очистить всю очередь")
+                    .clicked()
+                {
                     self.apply(Action::Clear);
                 }
             });
         });
-        egui::ScrollArea::vertical()
+        let changed = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.;
+                let field = ui
+                    .add_sized(
+                        [ui.available_width() - 33., 30.],
+                        egui::TextEdit::singleline(&mut self.queue_query)
+                            .id(search_id)
+                            .hint_text("Поиск по имени файла")
+                            .char_limit(160),
+                    )
+                    .accessible_name("Поиск по имени файла")
+                    .on_hover_text(
+                        ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(
+                            Modifiers::COMMAND,
+                            Key::F,
+                        )),
+                    );
+                if field.gained_focus() {
+                    field.scroll_to_me(Some(Align::Center));
+                }
+                let clear = icon(
+                    ui,
+                    Icon::Remove,
+                    30.,
+                    !self.queue_query.is_empty(),
+                    "Сбросить поиск",
+                );
+                if clear.clicked() {
+                    self.queue_query.clear();
+                    field.request_focus();
+                }
+                field.changed() || clear.clicked()
+            })
+            .inner;
+        let filtered = state.queue.matching_indices(&self.queue_query);
+        let count = filtered.as_ref().map_or(state.queue.items.len(), Vec::len);
+        if count == 0 {
+            ui.weak("В очереди ничего не найдено");
+            return;
+        }
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt("oblique-queue")
-            .max_height(208.)
-            .show_rows(ui, 32., state.queue.items.len(), |ui, range| {
-                for i in range {
-                    let item = &state.queue.items[i];
-                    ui.push_id(item.id, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.;
-                            let button = Button::new(&item.name)
-                                .truncate()
-                                .corner_radius(12)
-                                .selected(item.id == current.id);
-                            if ui
-                                .add_sized([ui.available_width() - 99., 32.], button)
-                                .on_hover_text(&item.name)
-                                .clicked()
-                            {
-                                self.apply(Action::Select(item.id));
-                            }
+            .max_height(208.);
+        if changed {
+            scroll = scroll.vertical_scroll_offset(0.);
+        }
+        let next = state.queue.up_next();
+        scroll.show_rows(ui, 32., count, |ui, range| {
+            for row in range {
+                let i = filtered.as_ref().map_or(row, |indices| indices[row]);
+                let item = &state.queue.items[i];
+                ui.push_id(item.id, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.;
+                        let button = Button::new(&item.name)
+                            .truncate()
+                            .corner_radius(12)
+                            .selected(item.id == current.id);
+                        let controls = if filtered.is_some() { 66. } else { 132. };
+                        if ui
+                            .add_sized([ui.available_width() - controls, 32.], button)
+                            .on_hover_text(&item.name)
+                            .clicked()
+                        {
+                            self.apply(Action::Select(item.id));
+                        }
+                        let queued = next == Some(item.id);
+                        if icon(
+                            ui,
+                            Icon::PlayNext(queued),
+                            30.,
+                            item.id != current.id && !queued,
+                            if queued {
+                                "Следующая запись"
+                            } else {
+                                "Поставить следующей"
+                            },
+                        )
+                        .clicked()
+                        {
+                            self.apply(Action::PlayNext(item.id));
+                        }
+                        // Moving one row while filtered could swap a hidden neighbor.
+                        if filtered.is_none() {
                             if icon(ui, Icon::Up, 30., i > 0, "Поднять").clicked() {
                                 self.apply(Action::Shift(item.id, -1));
                             }
@@ -377,14 +463,15 @@ impl Player {
                             {
                                 self.apply(Action::Shift(item.id, 1));
                             }
-                            if icon(ui, Icon::Remove, 30., true, "Убрать из очереди").clicked()
-                            {
-                                self.apply(Action::Remove(item.id));
-                            }
-                        })
-                    });
-                }
-            });
+                        }
+                        if icon(ui, Icon::Remove, 30., true, "Убрать из очереди").clicked()
+                        {
+                            self.apply(Action::Remove(item.id));
+                        }
+                    })
+                });
+            }
+        });
     }
 
     fn now_playing(&mut self, ui: &mut Ui, state: &State, current: &Item) {
@@ -465,22 +552,30 @@ impl Player {
         });
     }
 
-    fn shortcuts(&mut self, ui: &Ui, state: &State, current: &Item) {
+    fn shortcuts(&mut self, ui: &Ui, state: &State, current: &Item, search_id: egui::Id) {
         // Never intercept keyboard input destined for a text field, slider,
         // navigation control or another part of the conversation.
-        if self.picker.is_some() || !ui.is_enabled() || ui.memory(|m| m.focused().is_some()) {
+        if self.picker.is_some()
+            || !ui.is_enabled()
+            || ui.memory(|m| m.focused().is_some() || m.top_modal_layer().is_some())
+            || egui::Popup::is_any_open(ui.ctx())
+            || !ui.input(|input| input.focused)
+        {
+            return;
+        }
+        if ui.input_mut(|input| take_press(input, Modifiers::COMMAND, Key::F)) {
+            ui.memory_mut(|m| m.request_focus(search_id));
             return;
         }
         let action = ui.input_mut(|input| {
-            if !input.focused {
-                return None;
-            }
             for (key, action) in [
                 (Key::Space, Action::Toggle),
                 (Key::N, Action::Next),
                 (Key::P, Action::Previous),
+                (Key::R, Action::Repeat),
+                (Key::S, Action::Shuffle),
             ] {
-                if input.consume_key(Modifiers::NONE, key) {
+                if take_press(input, Modifiers::NONE, key) {
                     return Some(action);
                 }
             }
@@ -514,4 +609,27 @@ impl Player {
             self.apply(action);
         }
     }
+}
+
+// Mode switches and track changes are discrete. Holding a key or adding
+// modifiers for a system shortcut must not toggle the player repeatedly.
+fn take_press(input: &mut egui::InputState, modifiers: Modifiers, key: Key) -> bool {
+    let mut pressed = false;
+    input.events.retain(|event| {
+        if let egui::Event::Key {
+            key: k,
+            pressed: true,
+            repeat: false,
+            modifiers: m,
+            ..
+        } = event
+            && *k == key
+            && m.matches_exact(modifiers)
+        {
+            pressed = true;
+            return false;
+        }
+        true
+    });
+    pressed
 }
