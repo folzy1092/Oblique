@@ -57,7 +57,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                     && let Some(text) = submitted.preparing_preview()
                 {
                     status.push_str("  ");
-                    status.push_str(&hide.text(&short_line(text, 36)));
+                    status.push_str(hide.text(&short_line(text, 36)));
                 }
                 ui.add(
                     Label::new(RichText::new(status).color(p.muted))
