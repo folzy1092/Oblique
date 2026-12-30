@@ -28,6 +28,85 @@ fn check_route(lab: &mut Lab, route: &str) {
     assert!(!labels.contains(if route == DIRECT { PROXY } else { DIRECT }));
 }
 
+// Start an idle worker with synthetic material. Wait for its initial
+// Offline event before injecting a reply. Never submit Connect to it.
+fn attach_idle_worker(lab: &mut Lab) {
+    let scope = lab.app.model.scope;
+    let mut client = Telegram::with_profile(
+        scope,
+        lab.app.local.as_ref().unwrap().store.clone(),
+        tg::Credentials::new(1, "0".repeat(32)).unwrap(),
+        Network {
+            ipv6: lab.app.settings.use_ipv6,
+            socks5: lab.app.settings.proxy,
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let start = Instant::now();
+    let initial = loop {
+        if let Some(event) = client.poll_scoped(scope).unwrap() {
+            break event;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::yield_now();
+    };
+    assert!(matches!(initial, tg::Event::Auth(Auth::Offline)));
+    lab.app.client = Some(client);
+}
+
+#[test]
+fn api_settings_error_explains_when_to_reopen_the_profile_before_retrying() {
+    const RETRY: &str = "Повторить подключение";
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = slot_lab(&crate::lab_dir(&temp).unwrap().join("api-error"), true);
+    // Both Connect buttons are inert in lab mode. Never read the OS keyring.
+    lab.app.startup.lab = true;
+    lab.viewport = vec2(420., 480.);
+    let message = crate::errors::network(tg::Failure::Credentials);
+    assert!(message.contains("параметры API Oblique в системном хранилище"));
+    assert!(message.contains(RETRY) && message.contains("заблокируйте и разблокируйте профиль"));
+    let check = |lab: &mut Lab, action: &str, absent: &str| {
+        lab.wait_for_labels(EMPTY, &[(action, 1), (absent, 0), (&message, 1)]);
+        let out = lab.draw(vec![]);
+        for label in [message.as_str(), action] {
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.text() == label && s.clip_rect.contains_rect(crate::text_layout_bounds(t)))));
+        }
+    };
+
+    // Simulate the failed lookup through the same job completion path.
+    lab.wait_for_labels(EMPTY, &[(CONNECT, 1)]);
+    lab.click(CONNECT);
+    assert!(lab.app.client.is_none() && lab.app.job.is_none());
+    lab.app.run(&lab.ctx, || {
+        Err(crate::errors::network(tg::Failure::Credentials))
+    });
+    wait_for_slot(&mut lab);
+    check(&mut lab, CONNECT, RETRY);
+    lab.click("Закрыть");
+
+    // An idle worker retains its original configuration until lock.
+    let scope = lab.app.model.scope;
+    attach_idle_worker(&mut lab);
+    lab.app
+        .model
+        .ingest(scope, tg::Event::Failed(tg::Failure::Credentials));
+    check(&mut lab, RETRY, CONNECT);
+    lab.click("Закрыть");
+    lab.click("Заблокировать");
+    wait_for_slot(&mut lab);
+    assert!(lab.app.client.is_none() && lab.app.page == Page::Unlock);
+    *lab.app.entry = "synthetic-local-pass".into();
+    lab.click("Разблокировать");
+    wait_for_slot(&mut lab);
+    lab.wait_for_labels(EMPTY, &[(CONNECT, 1), (RETRY, 0), (&message, 0)]);
+    assert_ne!(lab.app.model.scope.generation, scope.generation);
+    lab.click(CONNECT);
+    assert!(lab.app.client.is_none() && lab.app.job.is_none() && lab.app.model.commands.is_empty());
+    lab.app.local.take().unwrap().finish();
+}
+
 #[test]
 fn idle_and_restore_rejected_workers_keep_their_route_until_slot_switch() {
     let temp = tempfile::tempdir().unwrap();
@@ -43,30 +122,7 @@ fn idle_and_restore_rejected_workers_keep_their_route_until_slot_switch() {
         if socks5.is_some() {
             lab.app.proxy = ADDRESS.to_owned();
         }
-        let scope = lab.app.model.scope;
-        // Start a real idle worker with synthetic material. No Connect,
-        // Reauthorize, platform credentials or transport is needed.
-        let mut client = Telegram::with_profile(
-            scope,
-            lab.app.local.as_ref().unwrap().store.clone(),
-            tg::Credentials::new(1, "0".repeat(32)).unwrap(),
-            Network {
-                ipv6: lab.app.settings.use_ipv6,
-                socks5,
-            },
-            Arc::new(|| {}),
-        )
-        .unwrap();
-        let start = Instant::now();
-        let initial = loop {
-            if let Some(event) = client.poll_scoped(scope).unwrap() {
-                break event;
-            }
-            assert!(start.elapsed() < Duration::from_secs(5));
-            thread::yield_now();
-        };
-        assert!(matches!(initial, tg::Event::Auth(Auth::Offline)));
-        lab.app.client = Some(client);
+        attach_idle_worker(&mut lab);
         for auth in [Auth::Offline, Auth::RestoreRejected, Auth::Authorized] {
             lab.app.model.auth = auth;
             if auth != Auth::Authorized {
