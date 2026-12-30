@@ -52,8 +52,20 @@ fn silent_override_expires_on_cancel_and_confirmation_binds_both_choices() {
     assert!(
         matches!(m.commands.as_slice(), [Command::Send {peer: B, draft: None, options, ..}] if options.silent && options.no_webpage && options.schedule_date == selected.schedule_date)
     );
-    assert_eq!(m.send_options(B), selected);
+    assert_eq!(m.send_options(B), SendOptions::default());
     assert_eq!(m.send_options(A), SendOptions::default());
+    assert!(m.composer(B).is_empty());
+    m.ingest(
+        m.scope,
+        Event::SendFailed {
+            peer: B,
+            request: 1,
+            error: oblique_telegram::Failure::Busy,
+        },
+    );
+    assert_eq!(m.send_options(B), selected);
+    assert_eq!(m.composer(B), "Пин-код: 1111");
+    assert!(m.needs_warning(B));
 }
 
 #[test]
@@ -300,6 +312,9 @@ fn pending_preserves_retyped_draft_cursor_and_reply_across_disconnect() {
     }
     m.update_composer(&ctx, A, String::new());
     m.update_composer(&ctx, A, "Да 🌕".into());
+    // A reply selected again for the new text belongs to the new draft.
+    assert!(!m.replies.contains_key(&A));
+    m.replies.insert(A, MessageId(2));
     m.resume.view.set_cursor(A, Some(3));
     stage_last_send(&mut m);
     stage_last_send(&mut m);

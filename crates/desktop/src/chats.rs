@@ -1459,7 +1459,8 @@ fn pane(
                                 m.update_composer(ui.ctx(), peer, draft.into_owned());
                             }
                             let transient = m.guard.transient(peer);
-                            if was_transient || transient {
+                            let awaiting = m.awaiting_submission(peer);
+                            if was_transient || transient || awaiting {
                                 state.clear_undoer();
                             }
                             if (response.clicked() || response.changed())
@@ -1469,6 +1470,7 @@ fn pane(
                                 t.passive = false;
                             }
                             if !transient
+                                && !awaiting
                                 && m.drafts_ready
                                 && (response.has_focus() || response.changed())
                             {

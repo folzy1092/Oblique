@@ -58,6 +58,12 @@ impl Model {
                 timeline.remove_matches(|m| deleted(&m.id));
             }
         }
+        // A pre-stage rejection must not bring a deleted reply target back.
+        for (&id, submitted) in &mut self.send_requested {
+            if applies(id) && submitted.reply.as_ref().is_some_and(deleted) {
+                submitted.reply = None;
+            }
+        }
         // Reply targets outlive the cached history, just like drafts.
         if let Some(peer) = peer {
             if self.replies.get(&peer).is_some_and(deleted) {

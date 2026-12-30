@@ -15,6 +15,8 @@ mod reaction_counts;
 mod retention;
 #[cfg(test)]
 mod scaling;
+#[cfg(test)]
+mod type_ahead;
 
 // Keep the existing Unicode scalar limits without allocating an intermediate
 // String or copying the rest of a long message.
@@ -728,6 +730,10 @@ impl Model {
                 persistent,
             },
         );
+        // The worker still needs the old draft generation for its durable
+        // handoff. From this point on the editor owns a new composition.
+        self.replies.remove(&peer);
+        self.send_options.remove(&peer);
         self.commands.push(Command::Send {
             options,
             request,
@@ -737,6 +743,14 @@ impl Model {
             draft,
         });
     }
+    pub(crate) fn awaiting_submission(&self, peer: PeerId) -> bool {
+        self.send_requested.get(&peer).is_some_and(|s| {
+            !s.replaced
+                && s.persistent != self.guard.transient(peer)
+                && self.stored_composer(peer) == s.text
+        })
+    }
+
     pub(crate) fn composer_edited(&mut self, peer: PeerId, was_transient: bool) {
         if let Some(submitted) = self.send_requested.get_mut(&peer) {
             // A temporary edit can cover the original saved draft. Once that
@@ -885,16 +899,13 @@ impl Model {
                 return;
             }
             if !submitted.replaced {
-                let current = self.composer(peer) == text;
+                let current = self.awaiting_submission(peer);
                 if submitted.persistent && (current || self.drafts.get(&peer.0) == Some(&text)) {
                     self.drafts.remove(&peer.0);
                     self.resume.view.set_cursor(peer, None);
                     self.draft_changed = true;
                 }
                 if current {
-                    if self.send_options(peer) == submitted.selected {
-                        self.send_options.remove(&peer);
-                    }
                     self.guard.forget(peer);
                     if !submitted.persistent
                         && let Some(t) = self.timelines.get_mut(&peer)
@@ -903,9 +914,6 @@ impl Model {
                         t.restore_cursor = self.resume.view.cursor(peer).or_else(|| {
                             self.drafts.get(&peer.0).map(|draft| draft.chars().count())
                         });
-                    }
-                    if self.replies.get(&peer).copied() == submitted.reply {
-                        self.replies.remove(&peer);
                     }
                 }
             }
@@ -1065,7 +1073,27 @@ impl Model {
                     .is_some_and(|s| s.request == request)
                 {
                     self.settle_consumed(Some(peer));
-                    self.send_requested.remove(&peer);
+                    let restore = self.awaiting_submission(peer) && !self.group_unavailable(peer);
+                    if let Some(submitted) = self.send_requested.remove(&peer)
+                        && restore
+                    {
+                        if let Some(reply) = submitted.reply {
+                            self.replies.entry(peer).or_insert(reply);
+                        }
+                        if submitted.selected != SendOptions::default() {
+                            self.send_options.entry(peer).or_insert(submitted.selected);
+                        }
+                        if let Some(t) = self.timelines.get_mut(&peer) {
+                            let saved = if submitted.persistent {
+                                self.resume.view.cursor(peer)
+                            } else {
+                                // The saved cursor belongs to the underlying safe draft.
+                                None
+                            };
+                            t.restore_cursor =
+                                saved.or_else(|| Some(submitted.text.chars().count()));
+                        }
+                    }
                     self.network_error(error);
                 } else if self
                     .pending
@@ -1108,6 +1136,9 @@ impl Model {
                             };
                         }
                         self.replies.remove(&peer);
+                        if let Some(submitted) = self.send_requested.get_mut(&peer) {
+                            submitted.reply = None;
+                        }
                         if self.guard.pending.as_ref().is_some_and(|q| q.peer == peer) {
                             self.guard.pending = None;
                         }
@@ -2069,7 +2100,9 @@ mod tests {
         };
         m.ingest(m.scope, pending(SendOptions::default()));
         assert!(m.pending.is_empty());
-        assert_eq!(m.composer(peer), "first");
+        assert!(m.composer(peer).is_empty());
+        assert_eq!(m.drafts.get(&peer.0).unwrap(), "first");
+        assert_eq!(m.send_requested[&peer].request, 2);
         let next = SendOptions {
             no_webpage: false,
             ..selected
