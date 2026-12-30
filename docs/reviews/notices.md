@@ -80,9 +80,9 @@ a reference and leaves all eleven review flags in place.
 
 ## Recheck
 
-Run `python3 qa/packaging_tests.py` for offline regressions. Replaying the
-updated generator against the archived inventory left Windows notices
-unchanged. Mac changes affected the eleven records above and
+Run `python3 qa/packaging_tests.py` for offline regressions. At `41f539f`, replaying
+the generator against the archived `75f7d78` inventory left Windows notices
+unchanged. This check predates the ANGLE notice addition described above. Mac changes affected the eleven records above and
 `objc2-foundation` 0.2.2. In versions 0.2.2 and 0.3.2 the files
 `src/copying.rs` and `src/tests/copying.rs` implement and test NSCopying.
 The generator now skips those four files and retains the upstream notices.

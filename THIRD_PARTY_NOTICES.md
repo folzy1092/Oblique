@@ -117,7 +117,7 @@ Copyright 2018 The ANGLE Project Authors. All rights reserved.
 The [khronos_api 3.1.0](https://crates.io/api/v1/crates/khronos_api/3.1.0/download)
 build dependency includes unmodified `scripts/egl_angle_ext.xml` and
 `scripts/gl_angle_ext.xml` from [ANGLE 7403dd2](https://github.com/google/angle/tree/7403dd2cd3764fe96660fe09892e764e9ae1dbca/scripts).
-Preserve the [three-clause BSD license](https://github.com/google/angle/blob/7403dd2cd3764fe96660fe09892e764e9ae1dbca/LICENSE)
+Preserve the [three-clause BSD license (BSD-3-Clause)](https://github.com/google/angle/blob/7403dd2cd3764fe96660fe09892e764e9ae1dbca/LICENSE)
 and disclaimer reproduced in the Windows `DEPENDENCY_NOTICES.txt`.
 Review applicability to generated and distributed material before publication.
 
