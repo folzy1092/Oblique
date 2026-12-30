@@ -106,10 +106,34 @@ pub fn sensitive_edit(ctx: &Context, value: &str) -> bool {
         })
 }
 
+fn is_preedit(ctx: &Context, id: egui::Id, text: &str) -> bool {
+    ctx.memory(|mem| mem.owns_ime_events(id))
+        && ctx.input(|i| {
+            let mut preedit = false;
+            for event in &i.events {
+                match event {
+                    egui::Event::Ime(egui::ImeEvent::Preedit { text: value, .. }) => {
+                        // TextEdit truncates by Unicode scalars, including
+                        // when the composition exceeds its character limit.
+                        preedit =
+                            crate::model::text_prefix(value, crate::chats::indicators::TEXT_LIMIT)
+                                == text;
+                    }
+                    egui::Event::Text(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::MiddleClickPaste { .. }
+                    | egui::Event::Ime(egui::ImeEvent::Commit(_)) => return false,
+                    _ => (),
+                }
+            }
+            preedit
+        })
+}
+
 impl Model {
     pub fn composer(&self, peer: PeerId) -> &str {
         if self.awaiting_submission(peer) {
-            return "";
+            return &self.send_requested[&peer].preedit;
         }
         self.stored_composer(peer)
     }
@@ -119,28 +143,80 @@ impl Model {
             .volatile
             .get(&peer)
             .map(|s| s.as_str())
-            .or_else(|| self.drafts.get(&peer.0).map(String::as_str))
+            .or_else(|| self.saved_composer(peer))
             .unwrap_or_default()
     }
 
     pub fn update_composer(&mut self, ctx: &Context, peer: PeerId, text: String) {
+        // Keep only an uncommitted composition in the submitted field. Let
+        // TextEdit see it on the next frame, without changing the saved
+        // revision, its cursor or the temporary draft underneath.
+        // Backspace and Delete can also cancel the whole composition without
+        // a matching empty Preedit event. No committed input exists yet.
+        if self.awaiting_submission(peer)
+            && (text.is_empty() || is_preedit(ctx, chat_keys::composer_id(self.scope, peer), &text))
+            && let Some(submitted) = self.send_requested.get_mut(&peer)
+        {
+            submitted.preedit = Zeroizing::new(text);
+            return;
+        }
+        // TextEdit can report a deletion or an empty IME event in the blank
+        // field after Send. The hidden submission still owns its revision.
+        // A nonempty replacement may intentionally repeat the submitted text.
+        if text.is_empty() && self.composer(peer).is_empty() {
+            return;
+        }
         // Taint survives edits to the prefix or suffix. A fragment of an API
         // key can stop matching while the user is still deleting it.
         // The submitted value is hidden. Input in the blank editor starts a
         // new composition and gets its own paste and sensitivity checks.
-        let previous = self.guard.transient(peer) && !self.awaiting_submission(peer);
+        let covered = self.guard.transient(peer);
+        let previous = covered && !self.awaiting_submission(peer);
+        let next = self.drafts.contains_key(&peer.0)
+            && (self.send_requested.contains_key(&peer) || self.resume.view.second(peer).is_some());
+        // Committing IME input ends the candidate, even if the new draft
+        // is later erased while the original is still being submitted.
+        if let Some(submitted) = self.send_requested.get_mut(&peer) {
+            submitted.preedit = Default::default();
+        }
         self.guard.forget(peer);
         if text.is_empty() {
-            self.draft_changed |= self.drafts.remove(&peer.0).is_some();
-        } else if self.drafts.get(&peer.0) != Some(&text) {
-            if previous || sensitive_edit(ctx, &text) {
-                self.guard.volatile.insert(peer, Zeroizing::new(text));
-            } else {
-                self.drafts.insert(peer.0, text);
-                self.draft_changed = true;
+            // Emptying the editor is not a choice between two saved drafts.
+            // A temporary overlay must not erase the draft underneath it,
+            // even while the first submission is still in flight.
+            if next && (previous || !self.send_requested.contains_key(&peer)) {
+                ctx.request_repaint();
+                return;
             }
+            self.replaced_covered_draft(peer);
+            if next {
+                self.erase_next_during_submission(peer);
+            } else {
+                self.draft_changed |= self.drafts.remove(&peer.0).is_some();
+            }
+        } else if (previous && self.saved_composer(peer) != Some(text.as_str()))
+            || sensitive_edit(ctx, &text)
+        {
+            // A paste truncated to the saved text can still contain a secret.
+            self.guard.volatile.insert(peer, Zeroizing::new(text));
+        } else if next {
+            let repeated_cursor = (self.resume.view.second(peer).is_none()
+                && self.drafts.get(&peer.0) == Some(&text))
+            .then(|| self.resume.view.cursor(peer))
+            .flatten();
+            self.resume.view.set_second(peer, text);
+            if repeated_cursor.is_some() {
+                self.resume.view.set_cursor(peer, repeated_cursor);
+            }
+            self.draft_changed = true;
+        } else if self.drafts.get(&peer.0) != Some(&text) {
+            if covered {
+                self.replaced_covered_draft(peer);
+            }
+            self.drafts.insert(peer.0, text);
+            self.draft_changed = true;
         }
-        self.composer_edited(peer, previous);
+        self.composer_edited(peer);
         if previous != self.guard.transient(peer) {
             ctx.request_repaint();
         }
@@ -152,6 +228,58 @@ impl Model {
 }
 
 pub fn warning(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
+    if let Some((first, second)) = m.draft_pair(peer) {
+        let mut keep = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(p.danger, "Два черновика");
+            ui.menu_button("Выбрать черновик", |ui| {
+                ui.set_width(268.);
+                for (title, text) in [("Первый", first), ("Второй · в поле", second)]
+                {
+                    ui.strong(title);
+                    egui::ScrollArea::vertical()
+                        .id_salt((m.scope, peer, title))
+                        .min_scrolled_height(30.)
+                        .max_height(68.)
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(text).wrap().selectable(true));
+                        });
+                }
+                ui.label("Нужны оба? Скопируйте текст до удаления.");
+                if ui.button("Удалить второй и вернуть первый").clicked()
+                {
+                    keep = Some(true);
+                }
+                if ui.button("Удалить первый и оставить второй").clicked()
+                {
+                    keep = Some(false);
+                }
+                if keep.is_some() || ui.button("Отмена").clicked() {
+                    ui.close();
+                }
+            });
+        });
+        if let Some(first) = keep {
+            if first {
+                m.keep_saved_draft(peer);
+            } else {
+                m.keep_next_draft(peer);
+            }
+            ui.data_mut(|d| {
+                d.remove::<egui::text_edit::TextEditState>(chat_keys::composer_id(m.scope, peer))
+            });
+        }
+        return;
+    }
+    if let Some((warning, confirm)) = m.draft_review(peer) {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(p.danger, warning);
+            if ui.small_button(confirm).clicked() {
+                m.accept_draft_review(peer);
+                ui.ctx().request_repaint();
+            }
+        });
+    }
     if !m.guard.transient(peer) || m.awaiting_submission(peer) {
         return;
     }

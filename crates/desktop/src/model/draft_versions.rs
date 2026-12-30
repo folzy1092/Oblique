@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One local generation, two ordered producers. A submitted draft carries
-//! its original request number until a new edit supersedes it. Snapshots
+//! its original request number while newer edits occupy the second field. Snapshots
 //! queued before submission already carry a number no larger than that
 //! request. No comparison with restored message text is needed.
 use super::{Model, PeerId};
@@ -39,10 +39,13 @@ impl Model {
                 continue;
             }
             let peer = PeerId(id);
+            if self.resume.view.second(peer).is_some() {
+                self.pairs.snapshotted.insert(peer);
+            }
             let revision = self
                 .send_requested
                 .get(&peer)
-                .filter(|s| s.persistent && !s.replaced)
+                .filter(|s| s.persistent)
                 .map_or(next, |s| s.request);
             marks.push(
                 self.draft_versions
@@ -58,20 +61,23 @@ impl Model {
     /// reaches the UI. Settle the exact receipt before saving a suspended
     /// view, never a retyped draft or a peer's previous safe text.
     pub(super) fn settle_consumed(&mut self, only: Option<PeerId>) {
+        let mut consumed = Vec::new();
         for (&peer, submitted) in &self.send_requested {
             // A synchronous rejection on another pane must leave the
             // in-flight reply and its editor together until its own event.
             if only.is_none_or(|affected| affected == peer)
                 && submitted.persistent
-                && !submitted.replaced
                 && self
                     .draft_versions
                     .get(&peer)
                     .is_some_and(|v| v.consumed(submitted.request))
             {
-                self.draft_changed |= self.drafts.remove(&peer.0).is_some();
-                self.draft_changed |= self.resume.view.set_cursor(peer, None);
+                consumed.push(peer);
             }
+        }
+        for peer in consumed {
+            self.send_requested.remove(&peer);
+            self.retire_sent_draft(peer);
         }
     }
 }
