@@ -367,8 +367,10 @@ pub(super) fn server(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) -> Op
         );
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
-            for (kind, title) in [(ServerKind::File, "Файлы"), (ServerKind::Link, "Ссылки")]
-            {
+            for (kind, title) in [
+                (ServerKind::File, "Файлы на сервере"),
+                (ServerKind::Link, "Ссылки на сервере"),
+            ] {
                 let selected = display.as_ref().is_some_and(|d| d.kind == kind);
                 if ui.selectable_label(selected, title).clicked() {
                     changed = true;
