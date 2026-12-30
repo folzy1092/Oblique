@@ -17,6 +17,8 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+mod account_keys;
+
 #[cfg(feature = "lab")]
 #[path = "captures.rs"]
 pub(crate) mod captures;
@@ -1141,6 +1143,7 @@ impl App {
         dirty |= ui
             .checkbox(&mut self.settings.profile, "Сведения о чате справа")
             .changed();
+        dirty |= account_keys::setting(ui, &mut self.settings.account_keys);
         dirty |= self.settings.theme.navigation.edit(ui);
         if !self.settings.theme.atmospheric_background() && self.settings.wallpaper.is_active() {
             ui.weak("Выбранные обои сохранятся. В чате они видны в режиме MD3 Expressive и в режиме стекла с единым фоном.");
@@ -1787,7 +1790,11 @@ impl eframe::App for App {
         {
             self.lock(ctx);
         }
+        let account = self.account_key(ctx);
         self.poll(ctx);
+        if let Some(account) = account {
+            account.apply(self, ctx);
+        }
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -2013,6 +2020,8 @@ mod tests {
     use super::*;
     use eframe::App as _;
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
+
+    mod account_keys;
 
     struct Lab {
         ctx: egui::Context,

@@ -65,6 +65,17 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 Обычная сборка запускается командой `cargo run --locked -p oblique`.
 В установщиках все режимы стенда отключены. Рабочий язык интерфейса — русский.
 
+## Быстрое переключение аккаунтов
+
+В «Настройках» можно включить клавиши **Cmd+1…9** на macOS или
+**Ctrl+1…9** в Windows. Цифра означает позицию в сохранённом порядке.
+Если седьмым в списке стоит место №4, Cmd+7 выберет №4. По умолчанию
+сочетания отключены. Они действуют в активном окне чатов вне редакторов
+и на свободном месте без подключения. Во время отправки или подтверждения
+операции используйте исходное окно до её завершения. При переключении
+Oblique сохраняет черновик и закрывает прежнее соединение. Подключение
+к выбранному аккаунту выполняется отдельно.
+
 ## Что переносится
 
 | Вход | Текущее поведение |
@@ -173,6 +184,11 @@ The lab disables networking and uses a disposable directory. Use
 and rollback. Use `--lab` for the chat fixture and F1–F4 to change styles.
 Distribution builds reject lab flags. Standard builds run with
 `cargo run --locked -p oblique`.
+
+The optional Cmd+1…9 (macOS) or Ctrl+1…9 (Windows) shortcuts follow
+the displayed account order. They are local to the foreground window.
+Switching waits for the current profile to save, closes its connection
+and leaves the next account offline until you connect it.
 
 Keep your existing installation and data intact. The [importer][migration]
 accepts a selected version 0.7.0 test folder containing `extera.json` and

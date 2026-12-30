@@ -70,6 +70,10 @@ impl Prompt {
 }
 
 impl Guard {
+    pub fn has_transient(&self) -> bool {
+        !self.volatile.is_empty()
+    }
+
     pub fn transient(&self, peer: PeerId) -> bool {
         self.volatile.contains_key(&peer)
     }

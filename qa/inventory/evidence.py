@@ -20,6 +20,9 @@ def progress(features, project):
 
     record("CFG.maw_studio_bg_style CFG.maw_studio_bg_fps CFG.maw_studio_bg_res MOD.maw_studio_bg",
            "crates/wallpaper/README.md", "6 GL effects, Mesa stand only, no matched hardware")
+    record("KEY.account1 KEY.account2 KEY.account3 KEY.account4 KEY.account5 KEY.account6",
+           "crates/desktop/src/app/account_keys.rs",
+           "optional in-window display positions 1 through 9 including the seventh, native input verification open")
     record("CFG.maw_avatar_shape CFG.maw_avatar_rotate", "crates/desktop/src/avatar.rs",
            "9 meshes, local rendering tests")
     record("""CFG.maw_glass CFG.maw_glass_radius CFG.maw_glass_bubble_opacity CFG.maw_glass_opacity

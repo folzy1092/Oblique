@@ -44,6 +44,8 @@ pub struct Settings {
     pub active: u64,
     pub compact: bool,
     pub quick: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_keys: bool,
     #[serde(default = "crate::paste_guard::default_enabled")]
     pub paste_guard: bool,
     pub profile: bool,
@@ -60,6 +62,7 @@ impl Default for Settings {
             active: 1,
             compact: false,
             quick: true,
+            account_keys: false,
             paste_guard: crate::paste_guard::default_enabled(),
             profile: true,
             use_ipv6: false,
