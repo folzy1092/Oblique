@@ -588,7 +588,7 @@ layer	kind	symbol	id	consumer
 233	rpc	contacts.getBirthdays	daeda864	binding only
 233	rpc	contacts.getBlocked	9a868f80	binding only
 233	rpc	contacts.getContactIDs	7adc669d	binding only
-233	rpc	contacts.getContacts	5dd69e12	binding only
+233	rpc	contacts.getContacts	5dd69e12	contacts.rs
 233	rpc	contacts.getLocated	d348bc44	binding only
 233	rpc	contacts.getSaved	82f1e39f	binding only
 233	rpc	contacts.getSponsoredPeers	b6c8c393	binding only
