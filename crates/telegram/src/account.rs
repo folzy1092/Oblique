@@ -631,6 +631,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Read(..)
                     | crate::FailureScope::Edit(..)
                     | crate::FailureScope::History(..)
+                    | crate::FailureScope::Contacts(..)
                     | crate::FailureScope::Search(..)
                     | crate::FailureScope::Folders(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
@@ -850,19 +851,21 @@ impl<'a> Connected<'a> {
                     metadata,
                 }
             }
-            Command::NotifyDefaults => match self.notify_defaults.load(&self.wire).await {
-                Ok(event) => event,
-                // Nobody asked for this request, so its trouble must not take
-                // the account offline. A later command finds a dead connection.
-                Err(
-                    error @ (Failure::Server
-                    | Failure::Timeout
-                    | Failure::Protocol
-                    | Failure::Offline
-                    | Failure::Proxy),
-                ) => Event::NotifyDefaultsFailed(error),
-                Err(error) => return Err(error),
-            },
+            Command::NotifyDefaults => {
+                match self.notify_defaults.load(&self.wire, &self.mutes).await {
+                    Ok(event) => event,
+                    // Nobody asked for this request, so its trouble must not take
+                    // the account offline. A later command finds a dead connection.
+                    Err(
+                        error @ (Failure::Server
+                        | Failure::Timeout
+                        | Failure::Protocol
+                        | Failure::Offline
+                        | Failure::Proxy),
+                    ) => Event::NotifyDefaultsFailed(error),
+                    Err(error) => return Err(error),
+                }
+            }
             Command::History {
                 peer,
                 request,
@@ -928,6 +931,10 @@ impl<'a> Connected<'a> {
                     messages,
                 }
             }
+            Command::Contacts { request } => Event::Contacts {
+                request,
+                contacts: crate::contacts::load(&self.wire).await?,
+            },
             Command::Forward {
                 request,
                 ref source,

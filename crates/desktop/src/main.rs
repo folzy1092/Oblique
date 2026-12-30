@@ -10,6 +10,7 @@ mod attachment;
 mod avatar;
 mod chat_keys;
 mod chats;
+mod contacts;
 mod errors;
 mod folder_view;
 mod heights;

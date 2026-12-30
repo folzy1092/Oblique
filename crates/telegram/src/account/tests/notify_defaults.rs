@@ -361,3 +361,52 @@ fn every_chat_inherits_from_its_own_category() {
         assert_eq!(of(-5, Some(info)), None);
     }
 }
+
+/// The dates belong to the server, not to a computer whose clock is wrong.
+#[tokio::test]
+async fn a_change_is_trusted_when_the_computer_clock_is_ten_minutes_off() {
+    for drift in [600, -600] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let answers = vec![reply(Some(0)), reply(Some(0)), reply(Some(0))];
+        let mut c = authorized_fixture(&a, scripted(answers)).await;
+        let server = next() + drift;
+        c.mutes.observe_server(server, Instant::now());
+        c.command(Command::NotifyDefaults).await.unwrap();
+        assert_eq!(known(&mut events), [Some(Audible); 3]);
+        c.process(change(
+            server + 1,
+            e::NotifyPeer::NotifyChats,
+            Some(i32::MAX),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            known(&mut events),
+            [Some(Audible), Some(Forever), Some(Audible)],
+            "{drift}"
+        );
+    }
+}
+
+/// Telegram may deliver an update late. One made before the answer must not
+/// replace it.
+#[tokio::test]
+async fn a_change_made_before_the_answer_only_asks_again() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let answers = vec![reply(Some(0)), reply(Some(0)), reply(Some(0))];
+    let mut c = authorized_fixture(&a, scripted(answers)).await;
+    // Connected ten seconds ago, asked now, changed in between.
+    let connected = next() - 11;
+    c.mutes
+        .observe_server(connected, Instant::now() - Duration::from_secs(10));
+    c.command(Command::NotifyDefaults).await.unwrap();
+    assert_eq!(known(&mut events), [Some(Audible); 3]);
+    c.process(change(
+        connected + 5,
+        e::NotifyPeer::NotifyChats,
+        Some(i32::MAX),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(known(&mut events), [Some(Audible), None, Some(Audible)]);
+}

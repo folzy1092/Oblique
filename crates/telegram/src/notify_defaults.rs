@@ -4,9 +4,10 @@
 //! never saved. Nothing here changes what the server delivers.
 use grammers_client::tl::{enums as e, functions as f};
 use grammers_session::updates::UpdateAndPeers;
+use std::time::{Instant, SystemTime};
 
 use crate::dialog_mute::{DialogMute, MuteSetting};
-use crate::mute::Stamp;
+use crate::mute::{self, Stamp};
 use crate::wire::Wire;
 use crate::{Event, Failure, GroupInfo, GroupKind, PeerId};
 
@@ -92,7 +93,11 @@ impl Loaded {
         [d.users, d.groups, d.channels]
     }
 
-    pub(crate) async fn load(&mut self, wire: &Wire) -> Result<Event, Failure> {
+    pub(crate) async fn load(
+        &mut self,
+        wire: &Wire,
+        clock: &mute::Loaded,
+    ) -> Result<Event, Failure> {
         let ask = async |peer| {
             let request = f::account::GetNotifySettings { peer };
             wire.invoke(&request).await.map(|reply| project(&reply))
@@ -108,9 +113,9 @@ impl Loaded {
         let (users, groups, channels) = tokio::time::timeout(PATIENCE, answers)
             .await
             .map_err(|_| Failure::Timeout)??;
-        // The replies have no date. An update from the same second wins only
-        // when it agrees, exactly as for a page of chats.
-        let stamp = Stamp::uncertain(std::time::SystemTime::now());
+        // The replies have no date. Take the server's clock as for a page of
+        // chats: an update from the same second wins only when it agrees.
+        let stamp = clock.stamp(SystemTime::now(), Instant::now());
         self.rows = Some([users, groups, channels].map(|mute| (mute, stamp)));
         self.owner = wire.session.owner()?.map(PeerId);
         Ok(self.event())
