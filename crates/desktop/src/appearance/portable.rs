@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(source.appearance_profile(Some(&first)).unwrap(), first);
         // A profile that never came from MawGram names only its own buttons.
         let native = Settings::default().appearance_profile(None).unwrap();
-        assert_eq!(rail(&native, false), ["chats", "archive"]);
+        assert_eq!(rail(&native, false), ["chats", "contacts", "archive"]);
         assert_eq!(rail(&native, true), ["settings"]);
         assert_eq!(
             Settings::default().appearance_profile(Some(&native)),

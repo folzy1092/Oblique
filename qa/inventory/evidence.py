@@ -91,6 +91,8 @@ def progress(features, project):
     record("CFG.md3", "crates/desktop/src/wizard.rs", "local style resolution")
     record("CFG.maw_rail_items CFG.maw_rail_bottom_items CFG.maw_rail_nav_pos CFG.maw_rail_show_theme",
            "crates/desktop/src/navigation.rs", "ordered compatible shortcuts, app defaults and native undo")
+    record("RPC.api.contacts.getContacts", "crates/telegram/src/contacts.rs",
+           "read-only list in memory, search and loaded chats only, scripted replies, no live acceptance")
     record("RPC.api.messages.forwardMessages", "crates/telegram/src/forward.rs",
            "one attributed plain text forward after rechecking both direct chats, scripted replies only")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",

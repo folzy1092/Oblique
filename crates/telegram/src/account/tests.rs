@@ -993,6 +993,7 @@ mod calls;
 mod cancel;
 mod channel_recovery;
 mod confirmation;
+mod contacts;
 mod documents;
 mod encrypted;
 mod forward;

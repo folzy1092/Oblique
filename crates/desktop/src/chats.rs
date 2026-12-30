@@ -36,6 +36,7 @@ pub enum Route {
     Player,
     Settings,
     Accounts,
+    Contacts,
     Save,
 }
 #[derive(Clone, Copy)]
@@ -44,6 +45,7 @@ enum Glyph {
     Player,
     Chats,
     Archive,
+    Contacts,
     Person,
     Settings,
     Search,
@@ -254,6 +256,23 @@ fn icon(ui: &mut Ui, glyph: Glyph, title: &str, selected: bool, p: Palette) -> e
                 stroke,
             ));
         }
+        Glyph::Contacts => {
+            // An address book: a cover with a person and three index tabs.
+            rect(16., 20.);
+            paint.circle_stroke(c - vec2(0., 3.), 2.6, stroke);
+            paint.add(egui::Shape::line(
+                (0..=12)
+                    .map(|i| {
+                        c + vec2(0., 6.)
+                            + Vec2::angled(-std::f32::consts::PI * i as f32 / 12.) * 4.6
+                    })
+                    .collect(),
+                stroke,
+            ));
+            for y in [-5., 0., 5.] {
+                line(8., y, 11., y);
+            }
+        }
         Glyph::Archive => {
             rect(19., 17.);
             line(-9., -3., 9., -3.);
@@ -312,7 +331,7 @@ fn icon(ui: &mut Ui, glyph: Glyph, title: &str, selected: bool, p: Palette) -> e
     response.on_hover_text(title)
 }
 
-fn avatar(ui: &Ui, c: Pos2, r: f32, id: PeerId, title: &str, p: Palette) {
+pub(crate) fn avatar(ui: &Ui, c: Pos2, r: f32, id: PeerId, title: &str, p: Palette) {
     const COLORS: [[u8; 3]; 8] = [
         [154, 96, 134],
         [65, 126, 186],
@@ -367,6 +386,7 @@ fn rail(ui: &mut Ui, m: &mut Model, p: Palette, s: &mut Settings) -> Option<Rout
         let mut item = |ui: &mut Ui, action: Item| {
             let (glyph, selected) = match action {
                 Item::Chats => (Glyph::Chats, !m.archived),
+                Item::Contacts => (Glyph::Contacts, false),
                 Item::Archive => (Glyph::Archive, m.archived),
                 Item::Search => (Glyph::Search, false),
                 Item::Night => (Glyph::Night, p.dark),
@@ -376,6 +396,7 @@ fn rail(ui: &mut Ui, m: &mut Model, p: Palette, s: &mut Settings) -> Option<Rout
             if icon(ui, glyph, action.title(), selected, p).clicked() {
                 match action {
                     Item::Chats | Item::Archive => m.select_folder(action == Item::Archive),
+                    Item::Contacts => route = Some(Route::Contacts),
                     Item::Settings => route = Some(Route::Settings),
                     Item::Player => route = Some(Route::Player),
                     Item::Night => {

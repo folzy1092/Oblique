@@ -1,0 +1,72 @@
+//! One explicit, read-only `contacts.getContacts` request (OB-CONTACT-02).
+//!
+//! The reply is the authoritative membership list. Nothing here is cached,
+//! persisted or logged, and a row authorizes neither opening nor sending.
+use grammers_client::tl::{enums as e, functions as f};
+use std::collections::HashMap;
+
+use crate::contact_projection::MAX_CONTACTS;
+use crate::wire::Wire;
+use crate::{Failure, PeerId};
+
+/// A confirmed contact and its raw display name. An empty name denotes missing
+/// metadata, not a missing contact. Intentionally no Debug.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Contact {
+    pub peer: PeerId,
+    pub name: String,
+}
+
+/// `None` hides an account Telegram reports as deleted, like MawGram does.
+fn label(user: e::User) -> (i64, Option<String>) {
+    match user {
+        e::User::Empty(user) => (user.id, None),
+        e::User::User(user) => {
+            let name = [user.first_name, user.last_name]
+                .into_iter()
+                .flatten()
+                .map(|part| part.trim().to_owned())
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let name = if name.is_empty() {
+                user.username.unwrap_or_default()
+            } else {
+                name
+            };
+            (user.id, (!user.deleted && !user.is_self).then_some(name))
+        }
+    }
+}
+
+pub(crate) async fn load(wire: &Wire) -> Result<Vec<Contact>, Failure> {
+    let reply = match wire.invoke(&f::contacts::GetContacts { hash: 0 }).await? {
+        e::contacts::Contacts::Contacts(reply) => reply,
+        // No hash was offered, so there is no earlier list to keep. This must
+        // never look like a confirmed empty one.
+        e::contacts::Contacts::NotModified => return Err(Failure::Protocol),
+    };
+    if reply.contacts.len() > MAX_CONTACTS {
+        return Err(Failure::Unsupported);
+    }
+    let owner = wire.session.owner()?;
+    let mut names: HashMap<i64, Option<String>> = reply.users.into_iter().map(label).collect();
+    Ok(reply
+        .contacts
+        .into_iter()
+        .filter_map(|contact| {
+            let e::Contact::Contact(contact) = contact;
+            if Some(contact.user_id) == owner {
+                return None;
+            }
+            // Removing keeps the first copy of a repeated contact.
+            let name = names
+                .insert(contact.user_id, None)
+                .unwrap_or_else(|| Some(String::new()))?;
+            Some(Contact {
+                peer: PeerId(contact.user_id),
+                name,
+            })
+        })
+        .collect())
+}

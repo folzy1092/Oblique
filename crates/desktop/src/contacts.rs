@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Read-only contact list, after MawGram 0.7.0 boxes/contacts_box.cpp.
+use crate::{
+    model::{Model, contacts::State},
+    theme::Palette,
+};
+use eframe::egui::{self, Align2, FontId, ScrollArea, Sense, Ui, pos2, vec2};
+use oblique_telegram::PeerId;
+
+#[cfg(test)]
+mod tests;
+
+const ROW: f32 = 52.;
+const UNNAMED: &str = "Контакт без имени";
+
+pub enum Choice {
+    Open(PeerId),
+    Back,
+}
+
+pub fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
+    m.open_contacts();
+    let mut choice = None;
+    ui.heading("Контакты");
+    match m.contacts.state() {
+        State::Idle => {
+            ui.label("Подключитесь к Telegram, чтобы увидеть контакты.");
+        }
+        State::Loading => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Загрузка…");
+            });
+        }
+        State::Failed(error) => {
+            ui.colored_label(p.danger, crate::errors::network(error));
+            if p.action(ui, "Повторить", true).clicked() {
+                m.request_contacts();
+            }
+        }
+        State::Ready if m.contacts.total() == 0 => {
+            ui.label("В этом аккаунте нет контактов.");
+        }
+        State::Ready => choice = list(ui, m, p),
+    }
+    ui.add_space(6.);
+    ui.horizontal(|ui| {
+        if ui.button("Назад").clicked() {
+            choice = Some(Choice::Back);
+        }
+        if m.contacts.state() == State::Ready && ui.button("Обновить").clicked() {
+            m.request_contacts();
+        }
+    });
+    choice
+}
+
+fn list(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
+    ui.add(
+        egui::TextEdit::singleline(&mut *m.contacts.query)
+            .hint_text("Поиск по имени")
+            .char_limit(80)
+            .align(egui::Align2::LEFT_CENTER)
+            .desired_width(f32::INFINITY),
+    );
+    let count = m.contacts.matching();
+    if count == 0 {
+        ui.label("Контакты не найдены");
+        return None;
+    }
+    let mut choice = None;
+    // The page scrolls as a whole. Leave room for its title and buttons.
+    let height = (ui.ctx().content_rect().height() - 260.).max(ROW * 3.);
+    ScrollArea::vertical()
+        .id_salt(("contacts", m.scope))
+        .max_height(height)
+        // Inside the page's own scrolling the default minimum is one row.
+        .min_scrolled_height(height)
+        .auto_shrink([false, true])
+        .show_rows(ui, ROW, count, |ui, range| {
+            for row in range.filter_map(|index| m.contacts.row(index)) {
+                if entry(ui, m, row.peer, row.name(), p) {
+                    choice = Some(Choice::Open(row.peer));
+                }
+            }
+        });
+    choice
+}
+
+fn entry(ui: &mut Ui, m: &Model, peer: PeerId, name: Option<&str>, p: Palette) -> bool {
+    let loaded = m.dialog(peer).is_some();
+    let name = name.unwrap_or(UNNAMED);
+    let (_, r) = ui.allocate_space(vec2(ui.available_width(), ROW));
+    let id = egui::Id::unique(("contact", m.scope, peer));
+    let response = ui.interact(
+        r,
+        id,
+        if loaded {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, loaded, name));
+    if loaded && (response.hovered() || response.has_focus()) {
+        ui.painter().rect_filled(r, p.round, p.panel);
+    }
+    let radius = 19.;
+    let center = pos2(r.left() + radius + 7., r.center().y);
+    crate::chats::avatar(ui, center, radius, peer, name, p);
+    let x = center.x + radius + 11.;
+    let painter = ui.painter_at(egui::Rect::from_min_max(
+        pos2(x, r.top()),
+        pos2(r.right() - 8., r.bottom()),
+    ));
+    let line = |y, text: &str, size, color| {
+        painter.text(
+            pos2(x, y),
+            Align2::LEFT_CENTER,
+            text,
+            FontId::proportional(size),
+            color,
+        );
+    };
+    if loaded {
+        line(center.y, name, 16., p.chat_name);
+    } else {
+        line(center.y - 9., name, 16., p.muted);
+        line(center.y + 11., "Чат ещё не загружен", 13., p.muted);
+    }
+    loaded && response.clicked()
+}
