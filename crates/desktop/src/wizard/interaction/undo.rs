@@ -110,11 +110,19 @@ fn the_preview_names_dropped_settings_without_their_values() {
     fs::create_dir(&source).unwrap();
     let main = r#"{"maw_glass":true,"exd_paste_guard":"private-text"}"#;
     fs::write(source.join("extera.json"), main).unwrap();
+    let sets = r#"{"evening":{"maw_glass":1}}"#;
+    fs::write(source.join("exd_presets.json"), sets).unwrap();
     let mut w = Window::open(&root, false);
     w.click("Открыть файл пресета");
     w.pick(Selection::Folder(source));
     w.click("Отброшенные параметры");
     let text = page(&mut w);
-    assert!(text.contains("exd_paste_guard"), "{text}");
-    assert!(!text.contains("private-text"));
+    let place = |part: &str| {
+        text.find(part)
+            .unwrap_or_else(|| panic!("{part} in {text}"))
+    };
+    assert!(place("В основном наборе") < place("exd_paste_guard"));
+    assert!(place("exd_paste_guard") < place("В сохранённых наборах"));
+    assert!(text[place("В сохранённых наборах")..].contains("maw_glass"));
+    assert!(!text.contains("private-text") && !text.contains("evening"));
 }

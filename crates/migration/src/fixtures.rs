@@ -125,6 +125,7 @@ impl Plan {
             sparse: self.sparse.clone(),
             selection: self.selection.clone(),
             invalid: self.invalid.clone(),
+            invalid_saved: self.invalid_saved.clone(),
         })
     }
 }

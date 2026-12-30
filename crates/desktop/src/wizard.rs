@@ -1099,11 +1099,22 @@ impl Wizard {
                 p,
                 plan.storage_estimate(),
             );
-            if !plan.invalid_settings().is_empty() {
+            let dropped = [
+                ("В основном наборе", plan.invalid_settings()),
+                ("В сохранённых наборах", plan.invalid_saved_settings()),
+            ];
+            if dropped.iter().any(|(_, keys)| !keys.is_empty()) {
                 ui.collapsing("Отброшенные параметры", |ui| {
-                    ui.label("В исходном файле у них неверное значение. Останется текущее или стандартное.");
-                    for key in plan.invalid_settings() {
-                        ui.monospace(*key);
+                    ui.label(
+                        "В исходном файле у них неверное значение, поэтому оно не переносится.",
+                    );
+                    for (title, keys) in dropped {
+                        if !keys.is_empty() {
+                            ui.label(title);
+                            for key in keys {
+                                ui.monospace(*key);
+                            }
+                        }
                     }
                 });
             }

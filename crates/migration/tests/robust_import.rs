@@ -56,17 +56,18 @@ fn one_invalid_value_is_counted_and_every_other_choice_survives() {
     assert_eq!(plan.profile().bool("maw_glass"), Some(true));
     assert_eq!(plan.profile().integer("maw_avatar_shape"), Some(3));
     // The review names each dropped setting once, never a value or a set.
+    // The main set keeps its own valid maw_glass.
     assert_eq!(
         plan.invalid_settings(),
         [
             "cats_size",
             "maw_accent_color",
             "maw_anim_fps",
-            "maw_glass",
             "maw_glass_radius",
             "md3"
         ]
     );
+    assert_eq!(plan.invalid_saved_settings(), ["maw_glass"]);
     let set = plan.profile().preferences();
     for key in [
         "maw_glass_radius",

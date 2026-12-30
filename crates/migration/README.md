@@ -191,8 +191,8 @@ to remove the marker.
 An undo restores the checkpoint taken before the import. If that import did
 not change the light or dark choice, a theme selected by hand after it
 stays, and the dialog says so. This always holds for a MawGram preset. A
-directory import and a v3 file can change the theme, and then the undo
-restores it. The dialog lists the resulting changes before confirmation.
+directory import and any `.obliquepreset` can change the theme, and then the
+undo restores it. The dialog lists the resulting changes before confirmation.
 A profile with such a checkpoint stores `keep_night`. Builds without this
 field refuse to open that profile, so do not go back to an older build.
 

@@ -277,6 +277,7 @@ impl Profile {
             sparse: Some(patch.clone()),
             selection: Selection::Reviewed(Some(Box::new(self.clone()))),
             invalid: vec![],
+            invalid_saved: vec![],
             profile,
         })
     }
@@ -385,6 +386,7 @@ pub struct Plan {
     sparse: Option<Preferences>,
     selection: Selection,
     invalid: Vec<&'static str>,
+    invalid_saved: Vec<&'static str>,
     profile: Profile,
 }
 
@@ -426,6 +428,18 @@ impl Plan {
         Ok(self)
     }
 
+    /// Known main settings whose value this review dropped. The names come
+    /// from the reviewed rules, not from the file, and expire with the plan.
+    pub fn invalid_settings(&self) -> &[&'static str] {
+        &self.invalid
+    }
+
+    /// The same for the saved sets beside extera.json, without repeats. The
+    /// main set can hold a valid value for a setting that is named here.
+    pub fn invalid_saved_settings(&self) -> &[&'static str] {
+        &self.invalid_saved
+    }
+
     pub fn storage_estimate(&self) -> Option<StorageEstimate> {
         self.storage.as_ref().map(|(_, disk)| *disk)
     }
@@ -438,12 +452,6 @@ impl Plan {
 
     /// All Oblique interchange versions replace the reviewed main set.
     /// A selected .mawpreset or an already saved preset is a sparse edit.
-    /// Known settings whose value this review dropped. The names come from
-    /// the reviewed rules, not from the file, and expire with the plan.
-    pub fn invalid_settings(&self) -> &[&'static str] {
-        &self.invalid
-    }
-
     pub fn replaces_from_export(&self) -> bool {
         matches!(&self.input, Input::Files(source, _) if source.is_preset() && !source.applies_explicit_only())
     }
