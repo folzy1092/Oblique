@@ -396,3 +396,168 @@ fn physical_command_keys_work_across_native_event_batches() {
         assert_eq!(lab.app.settings.active, 1);
     }
 }
+
+#[test]
+fn mac_cmd_seven_follows_saved_order_and_keeps_bound_slot_on_cold_preset_undo() {
+    use oblique_store::Record;
+
+    fn command(key: Key) -> Vec<Event> {
+        [
+            vec![
+                chord(Key::SuperLeft, Modifiers::NONE)[0].clone(),
+                Event::ModifiersChanged(CMD),
+            ],
+            chord(key, CMD),
+            vec![
+                chord(Key::SuperLeft, CMD)[1].clone(),
+                Event::ModifiersChanged(Modifiers::NONE),
+            ],
+        ]
+        .concat()
+    }
+
+    // The roster has one "up" button per row. Use the last rendered button
+    // so this edit changes the shortcut destination, even at a different scale.
+    fn raise_last(lab: &mut Lab) {
+        lab.click("Изменить порядок");
+        let pos = lab
+            .draw(vec![])
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "Выше" => {
+                    Some(crate::text_layout_bounds(t).center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let button = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        lab.draw(vec![Event::PointerMoved(pos), button(true)]);
+        lab.draw(vec![button(false)]);
+    }
+
+    const ORDER: [u64; 7] = [1, 4, 2, 7, 6, 3, 5];
+    const BOUND: &str = "После выхода здесь может войти только прежний владелец.";
+    let temp = tempfile::tempdir().unwrap();
+    let base = crate::lab_dir(&temp).unwrap();
+    let root = base.join("profile");
+    let preset = base.join("accent.mawpreset");
+    let bytes = br##"{"format":"mawgram-preset-v1","settings":{"maw_accent_color":"#1843C6","maw_glass_radius":11}}"##;
+    std::fs::write(&preset, bytes).unwrap();
+    let mut lab = slot_lab(&root, true);
+    lab.ctx.set_os(OperatingSystem::Mac);
+    lab.viewport.y = 2200.;
+    let store = &lab.app.local.as_ref().unwrap().store;
+    assert!(store.lease(5).unwrap().bind_owner(505).unwrap());
+    let mut expected = saved_slot(&lab);
+    lab.click("Настройки");
+    lab.click("Перенос настроек");
+    lab.app.wizard.stage_test_preset(&preset);
+    lab.click("Перенести настройки");
+    lab.click("Продолжить");
+    lab.click("Настройки");
+    lab.click("Переключать аккаунты клавишами Cmd+1…9");
+    lab.click("Готово");
+
+    // Cancelling the move must leave position seven mapped to slot 3.
+    lab.click("Аккаунты");
+    raise_last(&mut lab);
+    lab.click("Отменить");
+    assert_eq!(lab.app.settings.slots, expected.slots);
+    lab.click("Назад");
+    lab.wait_for_labels(EMPTY, &[]);
+    lab.draw(command(Key::Num7));
+    assert_eq!(lab.app.pending, Some(AfterSave::Switch(3)));
+    wait_for_slot(&mut lab);
+    assert_eq!(saved_slot(&lab).active, 3);
+    lab.click("Аккаунты");
+    raise_last(&mut lab);
+    lab.click("Сохранить порядок");
+    lab.wait_for_labels("Записи сеансов Oblique  0 из 7", &[("Тот же владелец", 1)]);
+    lab.assert_selected_slot(3);
+    assert_eq!(saved_slot(&lab).slots, ORDER);
+    lab.click("Назад");
+    lab.wait_for_labels(EMPTY, &[("Место №3", 1)]);
+    lab.draw(command(Key::Num7));
+    assert_eq!(lab.app.pending, Some(AfterSave::Switch(5)));
+    wait_for_slot(&mut lab);
+    lab.wait_for_labels(BOUND, &[("Место №5", 1)]);
+    assert_eq!(lab.app.model.scope.account, AccountId(5));
+    assert_eq!(lab.app.model.auth, Auth::Offline);
+    assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
+    let selected = saved_slot(&lab);
+    assert_eq!(selected.active, 5);
+    assert_eq!(selected.theme.accent, [24, 67, 198]);
+    assert_eq!(selected.theme.radius, 11);
+    lab.draw(command(Key::L));
+    wait_for_slot(&mut lab);
+    assert!(lab.app.local.is_none() && lab.app.page == Page::Unlock);
+    drop(lab);
+
+    let mut cold = Lab::new(root.clone(), false);
+    cold.app.startup.lab = false;
+    cold.ctx.set_os(OperatingSystem::Mac);
+    cold.viewport.y = 2200.;
+    assert_eq!(cold.app.page, Page::Unlock);
+    cold.app.entry.push_str("synthetic-local-pass");
+    cold.click("Разблокировать");
+    wait_for_slot(&mut cold);
+    cold.wait_for_labels(BOUND, &[("Место №5", 1)]);
+    assert_eq!(cold.app.model.scope.account, AccountId(5));
+    assert_eq!(cold.app.model.auth, Auth::Offline);
+    assert_eq!(
+        serde_json::to_vec(&cold.app.settings).unwrap(),
+        serde_json::to_vec(&selected).unwrap()
+    );
+    assert!(cold.app.settings.account_keys);
+    // A signed-out bound place must require explicit navigation.
+    cold.draw(command(Key::Num1));
+    assert!(cold.app.pending.is_none());
+    cold.click("Аккаунты");
+    cold.wait_for_labels("Записи сеансов Oblique  0 из 7", &[("Тот же владелец", 1)]);
+    cold.assert_selected_slot(5);
+    cold.click("Назад");
+    cold.click("Настройки");
+    cold.click("Перенос настроек");
+    cold.click("Откатить перенос");
+    cold.click("Оставить как есть");
+    assert_eq!(
+        serde_json::to_vec(&saved_slot(&cold)).unwrap(),
+        serde_json::to_vec(&selected).unwrap()
+    );
+    cold.click("Откатить перенос");
+    cold.click("Подтвердить откат");
+    expected.active = 5;
+    expected.slots = ORDER.to_vec();
+    expected.account_keys = true;
+    assert_eq!(
+        serde_json::to_vec(&saved_slot(&cold)).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+    assert!(
+        oblique_migration::reopen(&root.join("import"))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(cold.app.model.scope.account, AccountId(5));
+    assert!(cold.app.client.is_none() && cold.app.model.commands.is_empty());
+    let local = cold.app.local.take().unwrap();
+    assert_eq!(
+        &**local.store.read(Record::Owner(5)).unwrap().unwrap(),
+        &505_i64.to_le_bytes()
+    );
+    assert!(local.store.read(Record::Session(5)).unwrap().is_none());
+    assert!(
+        (1..=7)
+            .filter(|&n| n != 5)
+            .all(|n| local.store.vacant(n).unwrap())
+    );
+    local.finish();
+    assert_eq!(std::fs::read(&preset).unwrap(), bytes);
+}
