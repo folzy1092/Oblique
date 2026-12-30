@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Synthetic TL only. The scripted Wire cannot reach a real account or server.
+use super::*;
+use crate::Message;
+use std::cell::Cell;
+
+const ROW: u32 = f::channels::GetMessages::CONSTRUCTOR_ID;
+const LINK: u32 = f::channels::ExportMessageLink::CONSTRUCTOR_ID;
+const ID: i64 = 73;
+
+fn channel() -> t::Channel {
+    let mut bare = vec![0; 8];
+    bare.extend_from_slice(&ID.to_le_bytes());
+    bare.extend_from_slice(&"Public fixture".to_owned().to_bytes());
+    bare.extend_from_slice(&e::ChatPhoto::Empty.to_bytes());
+    bare.extend_from_slice(&1_i32.to_le_bytes());
+    let mut c = t::Channel::from_bytes(&bare).unwrap();
+    c.access_hash = Some(0);
+    c.broadcast = true;
+    c.username = Some("fixture_name".into());
+    c
+}
+
+fn row() -> t::Message {
+    let mut r = text(42);
+    r.peer_id = t::PeerChannel { channel_id: ID }.into();
+    r.post = true;
+    r
+}
+
+fn source() -> Message {
+    chats::project(row().into(), None).unwrap().unwrap()
+}
+
+fn page(r: t::Message, groups: Vec<e::Chat>) -> Vec<u8> {
+    e::messages::Messages::Messages(t::messages::Messages {
+        messages: vec![r.into()],
+        chats: groups,
+        topics: vec![],
+        users: vec![],
+    })
+    .to_bytes()
+}
+
+fn link(value: &str) -> Vec<u8> {
+    e::ExportedMessageLink::Link(t::ExportedMessageLink {
+        link: value.into(),
+        html: "<b>ignored</b>".into(),
+    })
+    .to_bytes()
+}
+
+async fn live(a: &Account, rpc: Script) -> Connected<'_> {
+    let c = authorized_fixture(a, rpc).await;
+    c.wire
+        .session
+        .cache_peers(vec![PeerInfo::from(e::Chat::Channel(channel()))])
+        .await
+        .unwrap();
+    c
+}
+
+#[tokio::test]
+async fn public_link_uses_exact_checked_tl_and_revalidates_before_return() {
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let step = Rc::new(Cell::new(0));
+    let calls = step.clone();
+    let rpc = Box::new(move |bytes: Vec<u8>| {
+        let n = calls.get();
+        calls.set(n + 1);
+        let tag = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        if n == 1 {
+            assert_eq!(tag, LINK);
+            let q = f::channels::ExportMessageLink::from_boxed_bytes(&bytes).unwrap();
+            assert!(matches!(q.channel, e::InputChannel::Channel(c) if c.channel_id == ID));
+            assert_eq!(q.id, 42);
+            assert!(!q.grouped && !q.thread);
+            Ok(link("https://t.me/fixture_name/42"))
+        } else {
+            assert!(n == 0 || n == 2);
+            assert_eq!(tag, ROW);
+            let q = f::channels::GetMessages::from_boxed_bytes(&bytes).unwrap();
+            assert!(matches!(q.channel, e::InputChannel::Channel(c) if c.channel_id == ID));
+            assert!(matches!(q.id.as_slice(), [e::InputMessage::Id(i)] if i.id == 42));
+            Ok(page(row(), vec![channel().into()]))
+        }
+    });
+    let c = live(&a, rpc).await;
+    let ticket = Arc::new(());
+    let result = crate::message_link::export(&c.wire, &source(), &Arc::downgrade(&ticket))
+        .await
+        .unwrap();
+    assert_eq!(result.as_str(), "https://t.me/fixture_name/42");
+    assert_eq!(step.get(), 3);
+}
+
+#[tokio::test]
+async fn preflight_denies_private_protected_unknown_changed_and_duplicates() {
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let ticket = Arc::new(());
+    for i in 0..12 {
+        let mut ch = channel();
+        let mut r = row();
+        match i {
+            0 => ch.noforwards = true,
+            1 => ch.username = None,
+            2 => ch.min = true,
+            3 => ch.left = true,
+            4 => ch.restricted = true,
+            5 => ch.id += 1,
+            6 => r.noforwards = true,
+            7 => r.ttl_period = Some(60),
+            8 => r.message = "changed".into(),
+            9 => r.peer_id = t::PeerChannel { channel_id: ID + 1 }.into(),
+            _ => {}
+        }
+        let groups = match i {
+            10 => vec![],
+            11 => vec![ch.clone().into(), ch.into()],
+            _ => vec![ch.into()],
+        };
+        let c = live(&a, scripted(vec![(ROW, Ok(page(r, groups)))])).await;
+        assert!(
+            crate::message_link::export(&c.wire, &source(), &Arc::downgrade(&ticket))
+                .await
+                .is_err(),
+            "restriction {i}"
+        );
+    }
+    let c = live(&a, scripted(vec![])).await;
+    let private = chats::project(text(42).into(), None).unwrap().unwrap();
+    assert!(matches!(
+        crate::message_link::export(&c.wire, &private, &Arc::downgrade(&ticket)).await,
+        Err(Failure::Input)
+    ));
+}
+
+#[tokio::test]
+async fn malformed_or_unrelated_export_never_returns_a_link() {
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let ticket = Arc::new(());
+    for bad in [
+        "https://t.me/c/73/42",
+        "https://t.me/fixture_name/43",
+        "https://t.me/other_name/42",
+        "https://example.test/fixture_name/42",
+        "https://t.me/fixture_name/42?single",
+    ] {
+        let c = live(
+            &a,
+            scripted(vec![
+                (ROW, Ok(page(row(), vec![channel().into()]))),
+                (LINK, Ok(link(bad))),
+            ]),
+        )
+        .await;
+        assert!(matches!(
+            crate::message_link::export(&c.wire, &source(), &Arc::downgrade(&ticket)).await,
+            Err(Failure::Protocol)
+        ));
+    }
+    let c = live(
+        &a,
+        scripted(vec![
+            (ROW, Ok(page(row(), vec![channel().into()]))),
+            (LINK, Err(RpcFailure::Other(Failure::Timeout))),
+        ]),
+    )
+    .await;
+    assert!(matches!(
+        crate::message_link::export(&c.wire, &source(), &Arc::downgrade(&ticket)).await,
+        Err(Failure::Timeout)
+    ));
+}
+
+#[tokio::test]
+async fn changed_permission_or_username_after_export_withholds_link() {
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let ticket = Arc::new(());
+    for i in 0..3 {
+        let mut ch = channel();
+        let mut r = row();
+        match i {
+            0 => ch.noforwards = true,
+            1 => ch.username = Some("renamed".into()),
+            _ => r.message = "changed".into(),
+        }
+        let c = live(
+            &a,
+            scripted(vec![
+                (ROW, Ok(page(row(), vec![channel().into()]))),
+                (LINK, Ok(link("https://t.me/fixture_name/42"))),
+                (ROW, Ok(page(r, vec![ch.into()]))),
+            ]),
+        )
+        .await;
+        assert!(
+            crate::message_link::export(&c.wire, &source(), &Arc::downgrade(&ticket))
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancellation_before_or_during_reads_stops_exact_request() {
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let c = live(&a, scripted(vec![])).await;
+    let cancelled = Arc::downgrade(&Arc::new(()));
+    assert!(matches!(
+        crate::message_link::export(&c.wire, &source(), &cancelled).await,
+        Err(Failure::Stale)
+    ));
+    for cancel_at in 0..=2 {
+        let ticket = Arc::new(());
+        let weak = Arc::downgrade(&ticket);
+        let holder = RefCell::new(Some(ticket));
+        let n = Cell::new(0);
+        let rpc = Box::new(move |bytes: Vec<u8>| {
+            let at = n.get();
+            n.set(at + 1);
+            assert!(at <= cancel_at);
+            if at == cancel_at {
+                holder.borrow_mut().take();
+            }
+            let expected = if at == 1 { LINK } else { ROW };
+            assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), expected);
+            Ok(if at == 1 {
+                link("https://t.me/fixture_name/42")
+            } else {
+                page(row(), vec![channel().into()])
+            })
+        });
+        let c = live(&a, rpc).await;
+        assert!(matches!(
+            crate::message_link::export(&c.wire, &source(), &weak).await,
+            Err(Failure::Stale)
+        ));
+    }
+}
