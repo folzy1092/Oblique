@@ -1008,6 +1008,7 @@ mod preflight;
 mod qr_time;
 mod reaction_counts;
 mod recovery_backoff;
+mod round3;
 mod shot;
 mod sync_recovery;
 mod typing;
