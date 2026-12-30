@@ -45,6 +45,7 @@ fn model(split: bool) -> Model {
     ]
     .into_iter()
     .map(|(peer, title, info)| Dialog {
+        unread_mark: None,
         mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
         peer,
         title: title.into(),
@@ -329,6 +330,8 @@ fn revocation_evicts_only_this_scopes_preview_and_timeline_and_preserves_drafts(
         m.scope,
         Network::History {
             peer: FIRST,
+            request: 1,
+            next: None,
             messages: vec![message.clone()],
         },
     );
@@ -547,13 +550,7 @@ fn jump_to_search_result_is_passive_scoped_and_keeps_history_contiguous() {
     let mut earlier = rows[0].clone();
     earlier.id = MessageId(9999);
     earlier.text = "Вне загруженного диапазона".into();
-    m.ingest(
-        m.scope,
-        Network::History {
-            peer: FIRST,
-            messages: rows,
-        },
-    );
+    crate::model::fixture::history(&mut m, FIRST, None, rows);
     let ctx = Context::default();
     let mut settings = Settings::default();
     crate::chat_keys::show_search(&ctx, m.scope, FIRST, true);

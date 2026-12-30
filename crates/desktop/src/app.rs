@@ -328,6 +328,13 @@ impl App {
         let peer = tg::PeerId(view.map_or(1, |v| i64::from(v.dialog)));
         crate::model::fixture::load_at(&mut self.model, 10_000, 100_000, peer);
         if view.is_none() {
+            self.model.ingest(
+                self.model.scope,
+                tg::Event::DialogUnreadMark {
+                    peer: tg::PeerId(4),
+                    marked: Some(true),
+                },
+            );
             crate::attachment::fixture::install(&mut self.model, peer);
         }
         let restored = self.lab_drafts.remove(&slot);
@@ -3480,6 +3487,7 @@ mod tests {
         crate::model::fixture::load(m, 2, 5);
         m.drafts.insert(1, "draft".into());
         m.request_send(peer);
+        m.dialogs[m.indices[&peer]].unread = 1;
         m.request_read(peer, tg::MessageId(5), false);
         assert_eq!(m.commands.len(), 2);
         lab.app.entry.push_str("temporary");

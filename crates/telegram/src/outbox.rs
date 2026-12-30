@@ -2,7 +2,6 @@
 //! explicit retry may reuse its original Telegram random_id and destination.
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use grammers_session::types::PeerId as Id;
 use oblique_store::{DraftMark, PruneDrafts};
@@ -16,6 +15,8 @@ use crate::{
 };
 
 const LIMIT: usize = 128;
+mod limits;
+pub(crate) use limits::Limits;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,7 +60,11 @@ struct Journal {
     version: u8,
     account: AccountId,
     owner: Option<i64>,
+    // Original v1 journals have only this whole-second deadline. New
+    // account-wide waits carry the same precise metadata as scoped ones.
     retry_until: u64,
+    #[serde(default, skip_serializing_if = "Limits::empty")]
+    limits: Limits,
     pending: Vec<Intent>,
 }
 
@@ -68,16 +73,9 @@ pub(crate) struct Outbox {
     data: Journal,
 }
 
-fn now() -> Result<u64, Failure> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Failure::Protocol)?
-        .as_secs())
-}
-
 impl Outbox {
     pub(crate) fn open(vault: Arc<dyn Vault>, account: AccountId) -> Result<Self, Failure> {
-        let data = if let Some(bytes) = vault.load(account, Record::Outbox)? {
+        let mut data = if let Some(bytes) = vault.load(account, Record::Outbox)? {
             if bytes.len() > MAX_RECORD {
                 return Err(VaultError::Corrupt.into());
             }
@@ -106,10 +104,16 @@ impl Outbox {
                 account,
                 owner: None,
                 retry_until: 0,
+                limits: Limits::default(),
                 pending: Vec::new(),
             }
         };
-        Ok(Self { vault, data })
+        let rebased = data.limits.restore(std::mem::take(&mut data.retry_until))?;
+        let outbox = Self { vault, data };
+        if rebased {
+            outbox.persist()?;
+        }
+        Ok(outbox)
     }
 
     fn encoded(&self) -> Result<Zeroizing<Vec<u8>>, Failure> {
@@ -135,22 +139,26 @@ impl Outbox {
     }
 
     pub(crate) fn check_wait(&self) -> Result<(), Failure> {
-        let remaining = self.data.retry_until.saturating_sub(now()?);
-        if remaining == 0 {
-            Ok(())
-        } else {
-            Err(Failure::FloodWait(
-                u32::try_from(remaining).unwrap_or(u32::MAX),
-            ))
-        }
+        self.data.limits.check_account()
+    }
+
+    pub(crate) fn limits(&self) -> &Limits {
+        &self.data.limits
+    }
+
+    pub(crate) fn defer_rpc(
+        &mut self,
+        method: u32,
+        destination: Option<PeerId>,
+        seconds: u32,
+    ) -> Result<(), Failure> {
+        self.data.limits.defer(method, destination, seconds)?;
+        self.persist()
     }
 
     pub(crate) fn defer(&mut self, seconds: u32) -> Result<(), Failure> {
         // Keep the in-memory gate closed even when storage is unavailable.
-        self.data.retry_until = self
-            .data
-            .retry_until
-            .max(now()?.saturating_add(u64::from(seconds)));
+        self.data.limits.defer_account(seconds)?;
         self.persist()
     }
 

@@ -31,11 +31,33 @@ fn second(wall: SystemTime) -> i32 {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Stamp {
-    date: i32,
+    pub(crate) date: i32,
     live: bool,
 }
 
 impl Stamp {
+    // Only two live timestamps share a clock. A page may be dated ahead
+    // of the server. An older, conflicting packet cannot establish a value
+    // over a page, but must revoke the possibly stale hint. Keep the floor
+    // until a newer packet arrives, including after a no-op or a tie.
+    pub(crate) fn reconcile<T: Copy + Eq>(
+        &mut self,
+        packet: Self,
+        previous: T,
+        incoming: T,
+        unknown: T,
+    ) -> T {
+        if packet.date > self.date {
+            *self = packet;
+            if packet.live {
+                return incoming;
+            }
+        } else if packet.live && ((self.live && packet.date < self.date) || incoming == previous) {
+            return previous;
+        }
+        unknown
+    }
+
     pub(crate) fn live(packet: &UpdatesLike, wall: SystemTime) -> Self {
         let date = match packet {
             UpdatesLike::Updates(e::Updates::UpdateShort(u)) => u.date,
@@ -62,7 +84,7 @@ impl Stamp {
 
 struct Snapshot {
     unavailable: bool,
-    date: i32,
+    stamp: Stamp,
     mute: DialogMute,
 }
 
@@ -71,7 +93,7 @@ pub(crate) struct Loaded(HashMap<PeerId, Snapshot>);
 
 impl Loaded {
     pub(crate) fn watch(&mut self, dialogs: &mut [Dialog], wall: SystemTime) {
-        let date = second(wall);
+        let stamp = Stamp::uncertain(wall);
         for dialog in dialogs {
             // The desktop keeps the first row across overlapping pages.
             if let Some(current) = self.0.get(&dialog.peer) {
@@ -86,7 +108,7 @@ impl Loaded {
                     dialog.peer,
                     Snapshot {
                         unavailable,
-                        date,
+                        stamp,
                         mute: dialog.mute,
                     },
                 );
@@ -109,7 +131,9 @@ impl Loaded {
             if unavailable != current.unavailable {
                 current.unavailable = unavailable;
                 current.mute = DialogMute::Unknown;
-                current.date = current.date.max(stamp.date);
+                if stamp.date > current.stamp.date {
+                    current.stamp = stamp;
+                }
             }
         }
     }
@@ -130,16 +154,15 @@ impl Loaded {
             let Some(current) = self.0.get_mut(&peer) else {
                 continue;
             };
-            if current.unavailable || (stamp.live && stamp.date < current.date) {
+            if current.unavailable {
                 continue;
             }
-            let mut mute = project(&update.notify_settings);
-            // Seconds cannot order two different values. Only a strictly
-            // newer live update can establish the override again.
-            if !stamp.live || (stamp.date == current.date && mute != current.mute) {
-                mute = DialogMute::Unknown;
-            }
-            current.date = stamp.date.max(current.date);
+            let mute = current.stamp.reconcile(
+                stamp,
+                current.mute,
+                project(&update.notify_settings),
+                DialogMute::Unknown,
+            );
             if mute != current.mute {
                 changes.entry(peer.0).or_insert(current.mute);
                 current.mute = mute;

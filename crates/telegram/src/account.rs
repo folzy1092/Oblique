@@ -2,7 +2,7 @@ use std::future::pending;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use grammers_client::tl::{enums as e, functions as f};
+use grammers_client::tl::{Identifiable, enums as e, functions as f};
 use grammers_session::Session;
 use grammers_session::types::{PeerId as Id, UpdateState};
 use grammers_session::updates::{MessageBoxes, PrematureEndReason, UpdateAndPeers, UpdatesLike};
@@ -46,6 +46,7 @@ struct Connected<'a> {
     cursors: [Cursor; 2],
     groups: crate::groups::Loaded,
     mutes: crate::mute::Loaded,
+    unread_marks: crate::unread_mark::Loaded,
     typing: crate::typing::Ingress,
     reactions: crate::reaction_counts::Watches,
     restrictions: chats::PrivateRestrictions,
@@ -135,6 +136,7 @@ impl Account {
         } else {
             session
         };
+        session.protect_pending(outbox.pending().iter().map(|item| item.peer))?;
         let wire = start_transport(session, self.credentials.id, self.network);
         let mut connection = Connected::new(self, wire, outbox);
         if owner.is_some() && !reauthorize {
@@ -174,6 +176,8 @@ impl Account {
                 }
                 Some(connection) => connection.next(&mut commands, issued).await,
                 None => tokio::select! {
+                    // A queued disconnect takes precedence over a due timer.
+                    biased;
                     command = commands.recv() => command.map(|d| Input::Command(d.command)).ok_or(Failure::Stopped),
                     _ = wait_until(reconnect) => Ok(Input::Command(Command::Connect)),
                 },
@@ -238,9 +242,12 @@ impl Account {
                         .is_some_and(|c| !c.outbox.pending().is_empty())
                     {
                         Err(Failure::Pending)
-                    } else if let Some(connection) = live.take() {
+                    } else if let Some(connection) = live.as_mut() {
                         let result = connection.logout().await;
-                        self.emit(Event::Auth(Auth::Offline)).await?;
+                        if !matches!(result, Err(Failure::FloodWait(_))) {
+                            live = None;
+                            self.emit(Event::Auth(Auth::Offline)).await?;
+                        }
                         result
                     } else {
                         Err(Failure::State)
@@ -260,7 +267,12 @@ impl Account {
                         self.login.interruptible(c.process(input)).await
                     }
                     Some(c) => c.process(input).await,
-                    None => Err(Failure::Offline),
+                    None => {
+                        // This was rejected locally, without a connection
+                        // attempt. Keep the existing retry deadline.
+                        self.emit(scope.failed(Failure::Offline)).await?;
+                        continue;
+                    }
                 },
                 Err(Failure::Stopped) => return Ok(()),
                 Err(err) => Err(err),
@@ -286,7 +298,11 @@ impl Account {
                 let authorized = live.as_ref().is_some_and(|c| c.auth == Auth::Authorized);
                 let unconfirmed = live.as_ref().is_some_and(|c| c.verifying_login);
                 if let Some(connection) = live.as_mut() {
-                    if let Failure::FloodWait(seconds) = failure {
+                    // Login, restore and legacy waits are intentionally stricter.
+                    // Authorized RPCs have already recorded a scoped deadline.
+                    if let Failure::FloodWait(seconds) = failure
+                        && !authorized
+                    {
                         if let Err(err) = connection.outbox.defer(seconds) {
                             failure = err;
                         }
@@ -317,12 +333,9 @@ impl Account {
                 }
                 // Never replay an operation. Reconnect only an already
                 // authorized session, with bounded exponential jitter.
-                if transient && (authorized || attempts > 0) && attempts < 5 {
-                    let jitter = getrandom::u32().unwrap_or_default() % 1000;
-                    let delay =
-                        Duration::from_secs(1 << attempts) + Duration::from_millis(jitter.into());
-                    reconnect = Some(Instant::now() + delay);
-                    attempts += 1;
+                if transient && !unconfirmed && (authorized || attempts > 0) {
+                    reconnect = Some(Instant::now() + reconnect_delay(attempts));
+                    attempts = attempts.saturating_add(1);
                 } else if !transient {
                     attempts = 0;
                 }
@@ -336,6 +349,14 @@ impl Account {
     }
 }
 
+// Keep recovery alive through long outages. Cap the interval, not the
+// number of attempts. Manual disconnect cancels the outstanding timer.
+fn reconnect_delay(attempts: u32) -> Duration {
+    let seconds = (1_u64 << attempts.min(6)).min(59);
+    let jitter = getrandom::u32().unwrap_or_default() % 1000;
+    Duration::from_secs(seconds) + Duration::from_millis(jitter.into())
+}
+
 async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         Some(time) => tokio::time::sleep_until(time.into()).await,
@@ -344,7 +365,8 @@ async fn wait_until(deadline: Option<Instant>) {
 }
 
 impl<'a> Connected<'a> {
-    fn new(account: &'a Account, wire: Wire, outbox: Outbox) -> Self {
+    fn new(account: &'a Account, mut wire: Wire, outbox: Outbox) -> Self {
+        wire.limits = outbox.limits().clone();
         Self {
             account,
             wire,
@@ -358,6 +380,7 @@ impl<'a> Connected<'a> {
             cursors: Default::default(),
             groups: Default::default(),
             mutes: Default::default(),
+            unread_marks: Default::default(),
             typing: Default::default(),
             reactions: Default::default(),
             restrictions: Default::default(),
@@ -369,13 +392,35 @@ impl<'a> Connected<'a> {
         }
     }
 
+    fn difference_deadline(&mut self) -> Instant {
+        // Grammers 0.12 can return its ordinary idle deadline even when
+        // restore or a socket gap has already made a request available.
+        let idle = self.boxes.check_deadlines();
+        let now = Instant::now();
+        let due = |method| self.wire.limits.ready_at(method).unwrap_or(now).max(now);
+        let common = self
+            .boxes
+            .get_difference()
+            .map(|_| due(f::updates::GetDifference::CONSTRUCTOR_ID));
+        let channel = self
+            .boxes
+            .get_channel_difference()
+            .map(|_| due(f::updates::GetChannelDifference::CONSTRUCTOR_ID));
+        common
+            .into_iter()
+            .chain(channel)
+            .min()
+            .unwrap_or(idle)
+            .max(self.next_difference)
+    }
+
     async fn next(
         &mut self,
         commands: &mut mpsc::Receiver<Dispatch>,
         issued: u64,
     ) -> Result<Input, Failure> {
         let deadline = if self.auth == Auth::Authorized {
-            let due = self.boxes.check_deadlines().max(self.next_difference);
+            let due = self.difference_deadline();
             Some(if self.dirty {
                 due.min(self.last_sync + Duration::from_secs(3))
             } else {
@@ -406,6 +451,7 @@ impl<'a> Connected<'a> {
             self.cursors = Default::default();
             self.groups = Default::default();
             self.mutes = Default::default();
+            self.unread_marks = Default::default();
             self.typing = Default::default();
             self.reactions = Default::default();
             self.restrictions = Default::default();
@@ -467,11 +513,10 @@ impl<'a> Connected<'a> {
                 self.transition(Auth::Code).await
             }
             Step::Qr(image) => {
-                let ttl = image
-                    .expires
-                    .duration_since(SystemTime::now())
-                    .map_err(|_| Failure::Expired)?;
-                self.refresh = Some(Instant::now() + ttl.max(Duration::from_secs(1)));
+                if image.expired() {
+                    return Err(Failure::Expired);
+                }
+                self.refresh = Some(image.deadline.max(Instant::now() + Duration::from_secs(1)));
                 self.transition(Auth::Qr).await?;
                 self.account.emit(Event::Qr(image)).await
             }
@@ -489,6 +534,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Forward(..)
                     | crate::FailureScope::Shot(..)
                     | crate::FailureScope::Read(..)
+                    | crate::FailureScope::History(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }
@@ -522,11 +568,44 @@ impl<'a> Connected<'a> {
         self.advance(step).await
     }
 
-    async fn command(&mut self, mut command: Command) -> Result<(), Failure> {
+    fn scoped_wait(&mut self, seconds: u32, destination: Option<PeerId>) -> Result<(), Failure> {
+        if let Some((method, peer)) = self.wire.take_wait(destination) {
+            let persisted = self.outbox.defer_rpc(method, peer, seconds);
+            self.wire.limits = self.outbox.limits().clone();
+            persisted?;
+        }
+        Ok(())
+    }
+
+    async fn command(&mut self, command: Command) -> Result<(), Failure> {
         command.validate()?;
         if !matches!(command, Command::Abort(_)) {
             self.outbox.check_wait()?;
         }
+        if self.auth != Auth::Authorized {
+            return self.execute(command).await;
+        }
+        // Reject locally before staging a new draft or resolving a forward.
+        let send = f::messages::SendMessage::CONSTRUCTOR_ID;
+        let outbound = match &command {
+            Command::Send { peer, .. } => Some((send, *peer)),
+            Command::Retry(id) => self.outbox.lookup(*id).map(|item| (send, item.peer)),
+            Command::Forward { destination, .. } => {
+                Some((f::messages::ForwardMessages::CONSTRUCTOR_ID, *destination))
+            }
+            _ => None,
+        };
+        if let Some((method, peer)) = outbound {
+            self.wire.limits.check(method, Some(peer))?;
+        }
+        let result = self.execute(command).await;
+        if let Err(Failure::FloodWait(seconds)) = result {
+            self.scoped_wait(seconds, outbound.map(|(_, peer)| peer))?;
+        }
+        result
+    }
+
+    async fn execute(&mut self, mut command: Command) -> Result<(), Failure> {
         let event = match command {
             Command::LoginQr if matches!(self.auth, Auth::Login | Auth::Qr) => {
                 return self.renew_qr().await;
@@ -569,17 +648,27 @@ impl<'a> Connected<'a> {
                 self.cursors[index] = next;
                 self.mutes.watch(&mut dialogs, received);
                 if let Some(event) = self.groups.watch(&dialogs) {
-                    self.mutes
-                        .groups(&event, crate::mute::Stamp::uncertain(SystemTime::now()));
-                    self.account.emit(event).await?;
+                    self.group_update(event, crate::mute::Stamp::uncertain(SystemTime::now()))
+                        .await?;
                 }
+                self.unread_marks
+                    .watch(&mut dialogs, crate::mute::Stamp::uncertain(received));
                 Event::Dialogs {
                     archived,
                     dialogs,
                     more: next != Cursor::End,
                 }
             }
-            Command::History { peer, before } => {
+            Command::History {
+                peer,
+                request,
+                before,
+            } => {
+                // A revocation can overtake a queued continuation. The
+                // Groups event has already invalidated the pane and cursor.
+                if self.groups.unavailable(peer) {
+                    return Ok(());
+                }
                 let page = self
                     .history(peer, chats::PageRequest::History(before))
                     .await?;
@@ -587,6 +676,8 @@ impl<'a> Connected<'a> {
                 self.account
                     .emit(Event::History {
                         peer,
+                        request,
+                        next: page.next,
                         messages: page.messages,
                     })
                     .await?;
@@ -682,6 +773,9 @@ impl<'a> Connected<'a> {
                 ref mut draft,
             } => {
                 chats::resolve(&self.wire, peer).await?;
+                self.wire
+                    .session
+                    .prepare_recipient(peer, self.account.vault.as_ref())?;
                 let id = self.outbox.stage(
                     peer,
                     std::mem::take(text),
@@ -689,6 +783,7 @@ impl<'a> Connected<'a> {
                     options,
                     draft.take().map(|draft| (request, draft)),
                 )?;
+                self.protect_pending()?;
                 let pending = self
                     .outbox
                     .lookup(id)
@@ -727,6 +822,7 @@ impl<'a> Connected<'a> {
             }
             Command::Abort(id) => {
                 self.outbox.finish(id)?.ok_or(Failure::State)?;
+                self.protect_pending()?;
                 Event::Aborted(id)
             }
             Command::Read {
@@ -747,6 +843,13 @@ impl<'a> Connected<'a> {
         self.account.emit(event).await
     }
 
+    fn protect_pending(&self) -> Result<(), Failure> {
+        self.wire
+            .session
+            .protect_pending(self.outbox.pending().iter().map(|item| item.peer))?;
+        Ok(())
+    }
+
     async fn send(&mut self, random_id: i64) -> Result<(), Failure> {
         let item = self.outbox.lookup(random_id).ok_or(Failure::State)?;
         let id = chats::send(&self.wire, item).await?;
@@ -758,6 +861,7 @@ impl<'a> Connected<'a> {
             return Err(Failure::Protocol);
         }
         if let Some(intent) = self.outbox.finish(random_id)? {
+            self.protect_pending()?;
             let peer = intent.peer;
             if let Some(schedule_date) = intent.options.schedule_date {
                 // Scheduled message IDs do not authorize actions against live history.
@@ -809,9 +913,8 @@ impl<'a> Connected<'a> {
         // Hide stale previews, search hits, editors and export selections
         // before any rows from this response become actionable in the UI.
         if let Some(event) = self.groups.restrict_page(peer, &page.chats) {
-            self.mutes
-                .groups(&event, crate::mute::Stamp::uncertain(SystemTime::now()));
-            self.account.emit(event).await?;
+            self.group_update(event, crate::mute::Stamp::uncertain(SystemTime::now()))
+                .await?;
         }
         self.deleted(Some(peer), std::mem::take(&mut page.revoked))
             .await?;
@@ -823,11 +926,11 @@ impl<'a> Connected<'a> {
         Ok(page)
     }
 
-    async fn logout(mut self) -> Result<(), Failure> {
+    async fn logout(&mut self) -> Result<(), Failure> {
         self.outbox.check_wait()?;
         match self.wire.invoke(&f::auth::LogOut {}).await {
             Err(RpcFailure::Other(Failure::FloodWait(secs))) => {
-                self.outbox.defer(secs)?;
+                self.scoped_wait(secs, None)?;
                 return Err(Failure::FloodWait(secs));
             }
             other => {
@@ -837,6 +940,16 @@ impl<'a> Connected<'a> {
         self.account.vault.erase(self.account.id, Record::Session)?;
         self.account.vault.erase(self.account.id, Record::Outbox)?;
         Ok(())
+    }
+
+    async fn group_update(
+        &mut self,
+        event: Event,
+        stamp: crate::mute::Stamp,
+    ) -> Result<(), Failure> {
+        self.mutes.groups(&event, stamp);
+        self.unread_marks.groups(&event, stamp);
+        self.account.emit(event).await
     }
 
     async fn batch(
@@ -856,10 +969,12 @@ impl<'a> Connected<'a> {
             self.account.emit(event).await?;
         }
         if let Some(event) = self.groups.changes(&batch, owner) {
-            self.mutes.groups(&event, stamp);
-            self.account.emit(event).await?;
+            self.group_update(event, stamp).await?;
         }
         for event in self.mutes.changes(&batch, stamp) {
+            self.account.emit(event).await?;
+        }
+        for event in self.unread_marks.changes(&batch, stamp) {
             self.account.emit(event).await?;
         }
         // A live packet can contain conflicting projections of the same
@@ -1073,8 +1188,30 @@ impl<'a> Connected<'a> {
         if Instant::now() < self.next_difference {
             return Ok(());
         }
-        self.outbox.check_wait()?;
-        let batch = if let Some(request) = self.boxes.get_difference() {
+        match self.outbox.check_wait() {
+            Err(Failure::FloodWait(seconds)) => {
+                self.next_difference = Instant::now() + Duration::from_secs(u64::from(seconds));
+                return Ok(());
+            }
+            other => other?,
+        }
+        match self.recover().await {
+            Err(Failure::FloodWait(seconds)) => {
+                self.scoped_wait(seconds, None)?;
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    async fn recover(&mut self) -> Result<(), Failure> {
+        let batch = if let Some(request) = self.boxes.get_difference()
+            && self
+                .wire
+                .limits
+                .check(f::updates::GetDifference::CONSTRUCTOR_ID, None)
+                .is_ok()
+        {
             let response = self.wire.invoke(&request).await?;
             match &response {
                 e::updates::Difference::Difference(d) => {
@@ -1099,6 +1236,16 @@ impl<'a> Connected<'a> {
             request.limit = 100;
             match self.wire.invoke(&request).await {
                 Ok(response) => {
+                    // Grammers converts the signed timeout into u64 when
+                    // setting the next deadline. Reject malformed values first.
+                    let timeout = match &response {
+                        e::updates::ChannelDifference::Difference(d) => d.timeout,
+                        e::updates::ChannelDifference::TooLong(d) => d.timeout,
+                        e::updates::ChannelDifference::Empty(d) => d.timeout,
+                    };
+                    if timeout.is_some_and(|s| s < 0) {
+                        return Err(Failure::Protocol);
+                    }
                     match &response {
                         e::updates::ChannelDifference::Difference(d) => {
                             chats::check_update_peers(&d.other_updates)?;
@@ -1116,6 +1263,12 @@ impl<'a> Connected<'a> {
                         _ => (),
                     }
                     self.boxes.apply_channel_difference(response)
+                }
+                Err(RpcFailure::Other(Failure::Server)) => {
+                    self.boxes
+                        .end_channel_difference(PrematureEndReason::TemporaryServerIssues);
+                    self.next_difference = Instant::now() + Duration::from_millis(250);
+                    return Ok(());
                 }
                 Err(RpcFailure::Other(Failure::Denied)) => {
                     self.boxes

@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::fixture::history;
 use oblique_telegram::{AccountId, Auth, Command, Dialog, Event, Scope};
 
 fn model() -> Model {
@@ -10,6 +11,7 @@ fn model() -> Model {
     m.drafts_ready = true;
     let dialogs = (1..=15)
         .map(|id| Dialog {
+            unread_mark: None,
             mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
             group: None,
             peer: PeerId(id),
@@ -52,7 +54,7 @@ fn load(m: &mut Model, peer: PeerId, count: i32, bytes: usize) {
     m.open(peer);
     m.commands.clear();
     let messages = (1..=count).map(|id| row(peer, id, bytes)).collect();
-    m.ingest(m.scope, Event::History { peer, messages });
+    history(m, peer, None, messages);
 }
 
 fn check_bytes(t: &Timeline) {
@@ -104,7 +106,7 @@ fn closing_a_large_chat_keeps_its_anchor_markers_search_and_original_paging_orde
     assert_eq!(m.timelines[&peer].rows[0].id, MessageId(949));
     let mut messages: Vec<_> = (1..=948).map(|id| row(peer, id, 16)).collect();
     messages[92] = edit;
-    m.ingest(m.scope, Event::History { peer, messages });
+    history(&mut m, peer, None, messages);
     let t = m.timelines.get_mut(&peer).unwrap();
     t.heights.prepare(450., t.rows.len());
     assert_eq!(t.heights.row(t.heights.top(949) + 160.5), 949);
@@ -121,12 +123,11 @@ fn early_edits_and_deleted_boundary_cannot_redirect_the_history_cursor() {
     m.ingest(m.scope, Event::Message(row(peer, 20, 64)));
     m.ingest(m.scope, Event::Message(row(peer, 151, 64)));
     assert_eq!(m.timelines[&peer].before, None);
-    m.ingest(
-        m.scope,
-        Event::History {
-            peer,
-            messages: (101..=150).map(|id| row(peer, id, 20)).collect(),
-        },
+    history(
+        &mut m,
+        peer,
+        Some(MessageId(101)),
+        (101..=150).map(|id| row(peer, id, 20)).collect(),
     );
     let t = &m.timelines[&peer];
     assert!(t.rows.iter().map(|m| m.id.0).eq(101..=151));
@@ -149,12 +150,11 @@ fn old_live_updates_cannot_skip_an_unloaded_page_before_the_first_trim() {
     let peer = PeerId(1);
     let mut m = model();
     m.open(peer);
-    m.ingest(
-        m.scope,
-        Event::History {
-            peer,
-            messages: (101..=150).map(|id| row(peer, id, 20)).collect(),
-        },
+    history(
+        &mut m,
+        peer,
+        Some(MessageId(101)),
+        (101..=150).map(|id| row(peer, id, 20)).collect(),
     );
     let mut edit = row(peer, 20, 64);
     edit.edited = true;
@@ -168,12 +168,11 @@ fn old_live_updates_cannot_skip_an_unloaded_page_before_the_first_trim() {
     assert!(t.rows.iter().map(|m| m.id.0).eq(101..=150));
     check_bytes(t);
 
-    m.ingest(
-        m.scope,
-        Event::History {
-            peer,
-            messages: (51..=100).map(|id| row(peer, id, 20)).collect(),
-        },
+    history(
+        &mut m,
+        peer,
+        Some(MessageId(51)),
+        (51..=100).map(|id| row(peer, id, 20)).collect(),
     );
     let t = &m.timelines[&peer];
     assert!(t.rows.iter().map(|m| m.id.0).eq(51..=150));
@@ -262,6 +261,53 @@ fn pending_reads_sends_and_both_panes_survive_pressure() {
 }
 
 #[test]
+fn failed_action_keeps_the_older_page_attached_during_cache_pressure() {
+    let peer = PeerId(1);
+    let mut m = model();
+    m.open(peer);
+    m.commands.clear();
+    history(
+        &mut m,
+        peer,
+        Some(MessageId(451)),
+        (451..=500).map(|id| row(peer, id, 20)).collect(),
+    );
+    m.request_history(peer);
+    let Some(Command::History {
+        request,
+        before: Some(MessageId(451)),
+        ..
+    }) = m.commands.pop()
+    else {
+        panic!()
+    };
+    m.ingest(m.scope, Event::Failed(oblique_telegram::Failure::Denied));
+    for id in 2..=15 {
+        load(&mut m, PeerId(id), 2, 20);
+    }
+    assert!(m.timelines[&peer].loading);
+    m.open(peer);
+    assert!(m.commands.is_empty());
+    m.ingest(
+        m.scope,
+        Event::History {
+            peer,
+            request,
+            next: Some(MessageId(401)),
+            messages: (401..=450).map(|id| row(peer, id, 20)).collect(),
+        },
+    );
+    m.ingest(m.scope, Event::Message(row(peer, 501, 20)));
+    assert!(
+        m.timelines[&peer]
+            .rows
+            .iter()
+            .map(|row| row.id.0)
+            .eq(401..=501)
+    );
+}
+
+#[test]
 fn count_limit_uses_recency_and_protects_outstanding_search_and_history() {
     let mut m = model();
     for id in 1..=12 {
@@ -295,7 +341,7 @@ fn count_limit_uses_recency_and_protects_outstanding_search_and_history() {
     m.commands.clear();
     m.open(old);
     assert!(
-        matches!(m.commands.as_slice(), [Command::History { peer, before: None }] if *peer == old)
+        matches!(m.commands.as_slice(), [Command::History { peer, before: None, .. }] if *peer == old)
     );
 }
 

@@ -317,6 +317,7 @@ fn resizing_after_measuring_groups_keeps_either_the_anchor_or_the_bottom() {
 #[test]
 fn overscan_measures_but_never_displays_or_acknowledges_the_next_row() {
     let mut m = grouped_history();
+    m.dialogs[0].unread = 100;
     let ctx = Context::default();
     let t = m.timelines.get_mut(&PEER).unwrap();
     t.passive = false;

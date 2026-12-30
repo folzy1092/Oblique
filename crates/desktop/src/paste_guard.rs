@@ -108,6 +108,13 @@ pub fn sensitive_edit(ctx: &Context, value: &str) -> bool {
 
 impl Model {
     pub fn composer(&self, peer: PeerId) -> &str {
+        if self.awaiting_submission(peer) {
+            return "";
+        }
+        self.stored_composer(peer)
+    }
+
+    pub(crate) fn stored_composer(&self, peer: PeerId) -> &str {
         self.guard
             .volatile
             .get(&peer)
@@ -119,7 +126,9 @@ impl Model {
     pub fn update_composer(&mut self, ctx: &Context, peer: PeerId, text: String) {
         // Taint survives edits to the prefix or suffix. A fragment of an API
         // key can stop matching while the user is still deleting it.
-        let previous = self.guard.transient(peer);
+        // The submitted value is hidden. Input in the blank editor starts a
+        // new composition and gets its own paste and sensitivity checks.
+        let previous = self.guard.transient(peer) && !self.awaiting_submission(peer);
         self.guard.forget(peer);
         if text.is_empty() {
             self.draft_changed |= self.drafts.remove(&peer.0).is_some();
@@ -143,7 +152,7 @@ impl Model {
 }
 
 pub fn warning(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
-    if !m.guard.transient(peer) {
+    if !m.guard.transient(peer) || m.awaiting_submission(peer) {
         return;
     }
     ui.horizontal_wrapped(|ui| {
