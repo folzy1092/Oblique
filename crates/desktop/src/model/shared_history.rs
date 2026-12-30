@@ -101,6 +101,46 @@ impl Model {
             self.shared_history_cancel();
         }
     }
+    pub(crate) fn shared_history_admits_command(&self, command: &Command) -> bool {
+        let Some(s) = &self.shared_history else {
+            return false;
+        };
+        if !s.visible || !s.current(self) {
+            return false;
+        }
+        let ticket = Arc::downgrade(&s.ticket);
+        match (command, &s.pending) {
+            (
+                Command::SharedHistory {
+                    id,
+                    request,
+                    ticket: sent,
+                },
+                Some(Pending::Page(active, expected)),
+            ) => {
+                id == active
+                    && sent.ptr_eq(&ticket)
+                    && request.key() == expected.key()
+                    && request.kind() == expected.kind()
+                    && request.offset() == expected.offset()
+            }
+            (
+                Command::SharedHistoryOpen {
+                    id,
+                    jump,
+                    ticket: sent,
+                },
+                Some(Pending::Open(active, expected)),
+            ) => {
+                id == active
+                    && sent.ptr_eq(&ticket)
+                    && jump.key() == expected.key()
+                    && jump.id() == expected.id()
+                    && jump.kind() == expected.kind()
+            }
+            _ => false,
+        }
+    }
     pub(crate) fn shared_history_begin_frame(&mut self) {
         if let Some(state) = &mut self.shared_history {
             state.visible = false;
@@ -410,6 +450,31 @@ mod tests {
         };
         (id, jump.clone(), ticket.clone())
     }
+    #[test]
+    fn pending_page_revokes_only_for_relevant_everywhere_mask() {
+        for (bits, hidden) in [
+            (1u32 | 4 | 16, true), // private name everywhere
+            (1 | 4 | 32, true), // private text everywhere
+            (1 | 4 | 8, false), // avatar only
+            (1 | 16 | 32, false), // list-only
+        ] {
+            let mut m = model();
+            m.shared_history_start(PEER, sh::Kind::Link);
+            let (id, req, ticket) = request(&mut m);
+            m.shared_history_streamer(bits.into());
+            assert_eq!(ticket.strong_count() == 0, hidden);
+            m.ingest(
+                m.scope,
+                Event::SharedHistory {
+                    id,
+                    result: Ok(sh::RawPage::lab(&req)),
+                },
+            );
+            assert_eq!(m.shared_history_display(PEER).is_none(), hidden);
+            assert!(m.commands.is_empty());
+        }
+    }
+
     #[test]
     fn server_page_and_context_require_explicit_actions_and_do_not_ack_read() {
         let mut m = model();
