@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
-  "base_sha": "df03b65d9e50dd91216848ba068e559244ebbb7b",
-  "observed_at": "2026-12-30T23:17:30.237Z",
+  "base_sha": "d16f252982d2c19d10587a35d9752baf63a0658a",
+  "observed_at": "2026-12-30T23:46:01.590Z",
   "method": "docs/RUST_PORT.md 20-scenario rubric (0–4); owner removed active-auth transfer #12. Equal weights; actual merged main only. This is expert implementation estimate, not lines of Rust or formal acceptance. Core subset 01–10,15,16,18,19. Update only with reviewed evidence for a new main milestone, preserve stable IDs and never infer from PR count.",
   "scenarios": [
     {
       "id": 1,
       "title": "Диалоги, закрепы и архив",
       "score": 2,
-      "evidence": "Список, закрепление и архив работают на стенде. Добавлены реальные фильтры групп и каналов (#28 b6778cd0, CI 52844281729 зеленый). Новое сообщение не всегда поднимает строку, полный сценарий еще ограничен."
+      "evidence": "Список, закрепление и архив работают на стенде. Добавлены реальные фильтры групп и каналов (#28 b6778cd0, CI 52844281729 зеленый). Новое сообщение не всегда поднимает строку, полный сценарий еще ограничен. #47 d16f2529: общие настройки приглушения по категориям, наследуемые значки, защита от устаревших ответов; точный CI52857349154 зеленый. Папки и полный сценарий сортировки еще открыты."
     },
     {
       "id": 2,
