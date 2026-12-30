@@ -189,12 +189,13 @@ async fn login_image(
         return Err(Failure::Expired);
     }
     let expires = UNIX_EPOCH + Duration::from_secs(token.expires as u64);
+    let observed = std::time::Instant::now();
     let local = SystemTime::now();
     if let Ok(remaining) = expires.duration_since(local)
         && !remaining.is_zero()
         && remaining <= Duration::from_secs(120)
     {
-        return qr_image(&bytes, expires);
+        return qr_image(&bytes, expires, observed + remaining);
     }
 
     login.check()?;
@@ -215,17 +216,24 @@ async fn login_image(
     if ttl > 120 {
         return Err(Failure::Protocol);
     }
-    let remaining = Duration::from_secs((ttl - 1) as u64)
-        .checked_sub(started.elapsed())
+    let deadline = started + Duration::from_secs((ttl - 1) as u64);
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
         .ok_or(Failure::Expired)?;
-    qr_image(&bytes, SystemTime::now() + remaining)
+    qr_image(&bytes, SystemTime::now() + remaining, deadline)
 }
 
-fn qr_image(bytes: &[u8], expires: SystemTime) -> Result<QrImage, Failure> {
-    let started = std::time::Instant::now();
-    let remaining = expires
-        .duration_since(SystemTime::now())
-        .map_err(|_| Failure::Expired)?;
+fn qr_image(
+    bytes: &[u8],
+    expires: SystemTime,
+    deadline: std::time::Instant,
+) -> Result<QrImage, Failure> {
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .ok_or(Failure::Expired)?;
+    if remaining.is_zero() || expires <= SystemTime::now() {
+        return Err(Failure::Expired);
+    }
     if remaining > Duration::from_secs(120) {
         return Err(Failure::Protocol);
     }
@@ -244,7 +252,7 @@ fn qr_image(bytes: &[u8], expires: SystemTime) -> Result<QrImage, Failure> {
         side,
         pixels,
         expires,
-        deadline: started + remaining,
+        deadline,
     })
 }
 
@@ -352,8 +360,23 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs() as i32;
-        let image_at =
-            |expires: i32| qr_image(&[1; 32], UNIX_EPOCH + Duration::from_secs(expires as u64));
+        let image_at = |expires: i32| {
+            qr_image(
+                &[1; 32],
+                UNIX_EPOCH + Duration::from_secs(expires as u64),
+                std::time::Instant::now() + Duration::from_secs((expires - now).max(0) as u64),
+            )
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let moved_clock = SystemTime::now() + Duration::from_secs(50);
+        assert_eq!(
+            qr_image(&[1; 32], moved_clock, deadline).unwrap().deadline,
+            deadline
+        );
+        assert!(matches!(
+            qr_image(&[1; 32], moved_clock, std::time::Instant::now()),
+            Err(Failure::Expired)
+        ));
         assert!(matches!(image_at(now - 5), Err(Failure::Expired)));
         assert!(matches!(image_at(now + 300), Err(Failure::Protocol)));
         let image = image_at(now + 20).unwrap();
