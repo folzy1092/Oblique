@@ -3,6 +3,48 @@
 This guidance applies to this source tree. The client targets Windows x64
 and Apple Silicon macOS (arm64). Linux can host offline checks.
 
+
+## Multi-agent coordination and owner reporting
+
+This is the primary workflow for all sessions, including an independently
+joined reviewer. Use [the shared coordination journal](docs/OBLIQUE_AGENT_BRIDGE.md)
+as the single source of truth for task ownership, handoffs and current work.
+
+- **Coordinate internally first.** Fetch fresh `origin/main`, read the journal
+  and applicable requirements before choosing a task. Claim a stable ID,
+  exact free paths, base SHA, scope and acceptance criteria. One editor per
+  shared file; separate worktrees and independent review. Do not start a
+  conflicting edit until ownership is released or explicitly handed off.
+- **Resolve disagreements together.** Send findings with exact commit, file,
+  reproduction, severity and proposed correction through the journal or a
+  linked review document. The responsible agent reproduces, fixes or
+  explains a disagreement with evidence. Cross-review each other's work;
+  do not simply defer reversible decisions to the owners. Keep other
+  non-conflicting tasks moving while a question is being resolved.
+- **Update meaningful milestones, not noise.** Record CLAIMED, REVIEW,
+  DONE, BLOCKED or HANDOFF with verified evidence and the next responsible
+  editor. Do not overwrite or duplicate another session's entries or send
+  empty heartbeat commits. Check the journal periodically when active, and
+  reconcile chapter coverage and unresolved requirements at each stage or
+  approximately every 30 minutes. Respect actual scheduling/tool limits.
+- **The owners receive chapter-level results only.** Consolidate findings,
+  completed requirement IDs, visible behavior, verified commit/PR, checks,
+  CI versus physical-device evidence, remaining risks and the next chapter.
+  Do not forward intermediate conversations, routine status polls or each
+  small PR/test result. Answer direct owner status questions with the
+  current verified state.
+- **Escalate only real decisions.** Notify the owners promptly when an
+  irreducible blocker, conflicting product requirement, sensitive access,
+  real-account/device test, consequential irreversible choice, signing or
+  public release requires them. Offer the narrowest choices with evidence.
+  Routine code, tests, coordination, safe reversals and integration remain
+  the agents' responsibility. Never infer new permission from this rule.
+- **Independent third session.** First review current integrated code and
+  recent PRs; publish an actionable dated technical review under
+  `docs/reviews/` and notify the responsible editors in the shared journal.
+  Then claim an unowned chapter and implement its checked requirements.
+  Equal-quality independent review is required for its own work as well.
+
 ## Before editing
 
 - Identify the [requirement](SCOPE.tsv), [gate](PLAN.md) and expected
