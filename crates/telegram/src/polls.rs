@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Ordinary direct/basic-group polls. Typed TL pattern reference: Oxigram
+//! 4c0445b1, core/src/chats.rs get_poll/send_vote (MIT, Timon2306).
+//! Independent implementation; never expose voter identities or auto-retry.
+use crate::{
+    Failure, MessageId, PeerId, Scope, chats, documents,
+    poll_state::{Access, Mode, Observation, OptionId, PollKey, PollKind, PollState, Revoting},
+    wire::Wire,
+};
+use grammers_client::tl::{enums as e, functions as f, types as t};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
+
+const MAX_FENCES: usize = 128;
+type FenceKey = (i64, i64); // authenticated owner and global poll ID
+type Fences = HashMap<FenceKey, Arc<()>>;
+static FENCES: OnceLock<Mutex<Fences>> = OnceLock::new();
+
+fn fences() -> &'static Mutex<Fences> {
+    FENCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn blocked(key: FenceKey) -> bool {
+    fences()
+        .lock()
+        .map_or(true, |v| v.contains_key(&key) || v.len() >= MAX_FENCES)
+}
+struct Lease {
+    key: FenceKey,
+    token: Arc<()>,
+}
+impl Lease {
+    fn reserve(key: FenceKey) -> Result<Self, Failure> {
+        let mut v = fences().lock().map_err(|_| Failure::State)?;
+        if v.len() >= MAX_FENCES || v.contains_key(&key) {
+            return Err(Failure::Unconfirmed);
+        }
+        let token = Arc::new(());
+        v.insert(key, token.clone());
+        Ok(Self { key, token })
+    }
+    // Deliberately no Drop release: cancellation/disconnect/worker replacement
+    // are not causal terminal proof; unresolved entries survive in this process.
+    fn terminal(self) {
+        if let Ok(mut v) = fences().lock()
+            && v.get(&self.key)
+                .is_some_and(|p| Arc::ptr_eq(p, &self.token))
+        {
+            v.remove(&self.key);
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Choice {
+    id: OptionId,
+    text: String,
+    voters: Option<i32>,
+}
+
+/// Display-only projection, opaque answer IDs and authenticated owner private.
+/// No URL, voter list, raw TL, serialization or network capability.
+#[derive(Clone)]
+pub struct PollView {
+    scope: Scope,
+    owner: i64,
+    peer: PeerId,
+    message: MessageId,
+    poll: i64,
+    question: String,
+    choices: Vec<Choice>,
+    chosen: Option<Vec<usize>>,
+    multiple: bool,
+    public_votes: bool,
+    revote: bool,
+    closed: bool,
+    hidden_results: bool,
+    total: Option<i32>,
+    uncertain: bool,
+}
+impl PollView {
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+    pub fn peer(&self) -> PeerId {
+        self.peer
+    }
+    pub fn message(&self) -> MessageId {
+        self.message
+    }
+    pub fn poll_id(&self) -> i64 {
+        self.poll
+    }
+    pub fn question(&self) -> &str {
+        &self.question
+    }
+    pub fn choices(&self) -> impl Iterator<Item = (&str, Option<i32>)> {
+        self.choices.iter().map(|c| (c.text.as_str(), c.voters))
+    }
+    pub fn chosen(&self) -> Option<&[usize]> {
+        self.chosen.as_deref()
+    }
+    pub fn multiple(&self) -> bool {
+        self.multiple
+    }
+    pub fn public_votes(&self) -> bool {
+        self.public_votes
+    }
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+    pub fn total(&self) -> Option<i32> {
+        self.total
+    }
+    pub fn uncertain(&self) -> bool {
+        self.uncertain
+    }
+    pub fn can_edit(&self) -> bool {
+        !self.uncertain
+            && !self.closed
+            && self
+                .chosen
+                .as_ref()
+                .is_some_and(|c| c.is_empty() || self.revote)
+    }
+    fn same_definition(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.owner == other.owner
+            && self.peer == other.peer
+            && self.message == other.message
+            && self.poll == other.poll
+            && self.question == other.question
+            && self.multiple == other.multiple
+            && self.public_votes == other.public_votes
+            && self.revote == other.revote
+            && self.closed == other.closed
+            && self.hidden_results == other.hidden_results
+            && self.choices.len() == other.choices.len()
+            && self
+                .choices
+                .iter()
+                .zip(&other.choices)
+                .all(|(a, b)| a.id == b.id && a.text == b.text)
+    }
+    fn observation(&self, revision: u64) -> Observation {
+        Observation {
+            key: PollKey {
+                account: self.scope.account.0,
+                generation: self.scope.generation,
+                peer: self.peer.0,
+                message: self.message.0,
+                poll: self.poll,
+            },
+            revision,
+            kind: PollKind::Ordinary,
+            mode: if self.multiple {
+                Mode::Multiple
+            } else {
+                Mode::Single
+            },
+            access: if self.closed {
+                Access::Closed
+            } else {
+                Access::Open
+            },
+            revoting: if self.revote {
+                Revoting::Allowed
+            } else {
+                Revoting::Denied
+            },
+            options: self.choices.iter().map(|c| c.id.clone()).collect(),
+            chosen: self.chosen.as_ref().map(|indices| {
+                indices
+                    .iter()
+                    .map(|i| self.choices[*i].id.clone())
+                    .collect()
+            }),
+        }
+    }
+    pub(crate) fn valid_selection(&self, indices: &[usize]) -> bool {
+        self.can_edit()
+            && indices.len() <= self.choices.len()
+            && (self.multiple || indices.len() <= 1)
+            && indices
+                .iter()
+                .enumerate()
+                .all(|(i, v)| *v < self.choices.len() && !indices[..i].contains(v))
+            && (!indices.is_empty() || self.chosen.as_ref().is_some_and(|c| !c.is_empty()))
+    }
+}
+
+fn plain(text: &e::TextWithEntities, max: usize) -> Option<String> {
+    let e::TextWithEntities::Entities(text) = text;
+    if text.text.is_empty()
+        || text.text.len() > max
+        || !text.entities.is_empty()
+        || text.text.chars().any(|c| {
+            c.is_control() && c != '\n'
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return None;
+    }
+    Some(text.text.clone())
+}
+
+fn ordinary_peer(peer: PeerId) -> bool {
+    peer.0 != 0 && peer.0 > -1_000_000_000_000
+}
+
+fn eligible_row(row: &t::Message) -> bool {
+    !chats::restricted(row)
+        && row.id > 0
+        && row.date > 0
+        && !row.post
+        && !row.legacy
+        && !row.offline
+        && row.fwd_from.is_none()
+        && row.saved_peer_id.is_none()
+        && row.paid_message_stars.is_none()
+        && !row.paid_suggested_post_stars
+        && !row.paid_suggested_post_ton
+        && row.suggested_post.is_none()
+        && row.via_business_bot_id.is_none()
+        && row.guestchat_via_from.is_none()
+        && row.grouped_id.is_none()
+        && row.rich_message.is_none()
+        && !row.from_scheduled
+        && row.schedule_repeat_period.is_none()
+        && row.reply_markup.is_none()
+        && row.quick_reply_shortcut_id.is_none()
+        && row.report_delivery_until_date.is_none()
+}
+
+fn projected(
+    scope: Scope,
+    owner: i64,
+    peer: PeerId,
+    id: MessageId,
+    row: &t::Message,
+) -> Result<PollView, Failure> {
+    if !ordinary_peer(peer)
+        || owner <= 0
+        || scope.generation == 0
+        || !eligible_row(row)
+        || chats::peer_id(&row.peer_id)? != peer
+        || row.id != id.0
+    {
+        return Err(Failure::Denied);
+    }
+    let Some(e::MessageMedia::Poll(media)) = &row.media else {
+        return Err(Failure::Changed);
+    };
+    if media.attached_media.is_some() {
+        return Err(Failure::Unsupported);
+    }
+    let mut view = definition(scope, owner, peer, id, &media.poll)?;
+    results(&mut view, &media.results)?;
+    Ok(view)
+}
+
+fn definition(
+    scope: Scope,
+    owner: i64,
+    peer: PeerId,
+    id: MessageId,
+    poll: &e::Poll,
+) -> Result<PollView, Failure> {
+    let e::Poll::Poll(poll) = poll;
+    if poll.id == 0
+        || poll.quiz
+        || poll.open_answers
+        || poll.subscribers_only
+        || poll.countries_iso2.is_some()
+        || !(2..=10).contains(&poll.answers.len())
+        || (poll.close_period.is_some() && poll.close_date.is_none())
+    {
+        return Err(Failure::Unsupported);
+    }
+    let question = plain(&poll.question, 4096).ok_or(Failure::Unsupported)?;
+    let mut choices = Vec::with_capacity(poll.answers.len());
+    for answer in &poll.answers {
+        let e::PollAnswer::Answer(answer) = answer else {
+            return Err(Failure::Unsupported);
+        };
+        if answer.media.is_some() || answer.added_by.is_some() || answer.date.is_some() {
+            return Err(Failure::Unsupported);
+        }
+        let id = OptionId::new(&answer.option).map_err(|_| Failure::Protocol)?;
+        if choices.iter().any(|c: &Choice| c.id == id) {
+            return Err(Failure::Protocol);
+        }
+        choices.push(Choice {
+            id,
+            text: plain(&answer.text, 1024).ok_or(Failure::Unsupported)?,
+            voters: None,
+        });
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok());
+    let closed = poll.closed
+        || poll
+            .close_date
+            .is_some_and(|d| d <= 0 || now.is_none_or(|n| i64::from(d) <= n));
+    Ok(PollView {
+        scope,
+        owner,
+        peer,
+        message: id,
+        poll: poll.id,
+        question,
+        choices,
+        chosen: None,
+        multiple: poll.multiple_choice,
+        public_votes: poll.public_voters,
+        revote: !poll.revoting_disabled,
+        closed,
+        hidden_results: poll.hide_results_until_close,
+        total: None,
+        uncertain: blocked((owner, poll.id)),
+    })
+}
+
+/// Nonempty placeholder is not authority; exact raw poll will be fetched only
+/// after the native user's explicit open. No question from restricted rows.
+pub(crate) fn row_marker(row: &t::Message) -> bool {
+    eligible_row(row)
+        && chats::peer_id(&row.peer_id).is_ok_and(ordinary_peer)
+        && matches!(&row.media, Some(e::MessageMedia::Poll(m))
+            if m.attached_media.is_none() && matches!(&m.poll,e::Poll::Poll(p)
+                if !p.quiz && !p.open_answers && !p.subscribers_only && p.countries_iso2.is_none()))
+}
+
+fn results(view: &mut PollView, value: &e::PollResults) -> Result<(), Failure> {
+    let e::PollResults::Results(r) = value;
+    view.chosen = None;
+    view.total = None;
+    for c in &mut view.choices {
+        c.voters = None;
+    }
+    if r.solution.is_some() || r.solution_entities.is_some() || r.solution_media.is_some() {
+        return Err(Failure::Unsupported);
+    }
+    let Some(rows) = &r.results else {
+        return Ok(());
+    };
+    if rows.len() > view.choices.len() || r.total_voters.is_some_and(|n| n < 0) {
+        return Err(Failure::Protocol);
+    }
+    let mut seen = Vec::new();
+    let mut chosen = Vec::new();
+    for row in rows {
+        let e::PollAnswerVoters::Voters(row) = row;
+        let Some(i) = view
+            .choices
+            .iter()
+            .position(|c| c.id.bytes() == row.option.as_slice())
+        else {
+            return Err(Failure::Protocol);
+        };
+        if seen.contains(&i)
+            || row.correct
+            || row
+                .voters
+                .is_some_and(|n| n < 0 || r.total_voters.is_some_and(|total| n > total))
+        {
+            return Err(Failure::Protocol);
+        }
+        seen.push(i);
+        if row.chosen {
+            chosen.push(i);
+        }
+        if !view.hidden_results || view.closed {
+            view.choices[i].voters = row.voters;
+        }
+    }
+    if !r.min && seen.len() == view.choices.len() {
+        if !view.multiple && chosen.len() > 1 {
+            return Err(Failure::Protocol);
+        }
+        chosen.sort_unstable();
+        view.chosen = Some(chosen);
+    }
+    if !view.hidden_results || view.closed {
+        view.total = r.total_voters;
+    }
+    Ok(())
+}
+
+async fn active(ticket: &Weak<()>) -> Result<(), Failure> {
+    tokio::task::yield_now().await;
+    if ticket.strong_count() == 0 {
+        Err(Failure::Stale)
+    } else {
+        Ok(())
+    }
+}
+
+async fn rights(wire: &Wire, peer: PeerId, owner: i64, ticket: &Weak<()>) -> Result<(), Failure> {
+    active(ticket).await?;
+    if wire.session.owner()? != Some(owner) || !ordinary_peer(peer) {
+        return Err(Failure::Denied);
+    }
+    if peer.0 > 0 {
+        documents::check_direct(wire, peer, owner).await?;
+    } else {
+        let chat_id = -peer.0;
+        let e::messages::ChatFull::Full(full) =
+            wire.checked(&f::messages::GetFullChat { chat_id }).await?;
+        let e::ChatFull::Full(info) = full.full_chat else {
+            return Err(Failure::Denied);
+        };
+        if info.id != chat_id || info.ttl_period.is_some() {
+            return Err(Failure::Denied);
+        }
+        let e::ChatParticipants::Participants(participants) = info.participants else {
+            return Err(Failure::Denied);
+        };
+        if participants.chat_id != chat_id
+            || participants.participants.len() > 10000
+            || participants
+                .participants
+                .iter()
+                .filter(|p| match p {
+                    e::ChatParticipant::Participant(p) => p.user_id == owner,
+                    e::ChatParticipant::Creator(p) => p.user_id == owner,
+                    e::ChatParticipant::Admin(p) => p.user_id == owner,
+                })
+                .count()
+                != 1
+        {
+            return Err(Failure::Denied);
+        }
+        let mut matching = full.chats.iter().filter(|c| c.id() == chat_id);
+        let Some(e::Chat::Chat(c)) = matching.next() else {
+            return Err(Failure::Denied);
+        };
+        if matching.next().is_some()
+            || c.left
+            || c.deactivated
+            || c.noforwards
+            || c.migrated_to.is_some()
+            || c.default_banned_rights
+                .as_ref()
+                .is_some_and(|e::ChatBannedRights::Rights(r)| r.view_messages)
+        {
+            return Err(Failure::Denied);
+        }
+    }
+    active(ticket).await?;
+    if wire.session.owner()? != Some(owner) {
+        return Err(Failure::Stale);
+    }
+    Ok(())
+}
+
+fn poll_update<'a>(
+    updates: &'a e::Updates,
+    view: &PollView,
+) -> Result<Option<&'a t::UpdateMessagePoll>, Failure> {
+    let updates: &[e::Update] = match updates {
+        e::Updates::Updates(u) => &u.updates,
+        e::Updates::Combined(u) => &u.updates,
+        e::Updates::UpdateShort(u) => std::slice::from_ref(&u.update),
+        _ => return Ok(None),
+    };
+    let mut matches = updates.iter().filter_map(|u| match u {
+        e::Update::MessagePoll(u) if u.poll_id == view.poll => Some(u),
+        _ => None,
+    });
+    let Some(u) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some()
+        || u.top_msg_id.is_some()
+        || u.peer
+            .as_ref()
+            .is_some_and(|p| chats::peer_id(p) != Ok(view.peer))
+        || u.msg_id.is_some_and(|id| id != view.message.0)
+        || u.peer.is_some() != u.msg_id.is_some()
+    {
+        return Err(Failure::Protocol);
+    }
+    // A hash-zero refresh can include the full definition. Accept only the
+    // exact current definition; changed/closed/unsupported polls require reopen.
+    if let Some(poll) = &u.poll {
+        let updated = definition(view.scope, view.owner, view.peer, view.message, poll)?;
+        if !view.same_definition(&updated) {
+            return Err(Failure::Changed);
+        }
+    }
+    Ok(Some(u))
+}
+
+async fn load(
+    wire: &Wire,
+    scope: Scope,
+    peer: PeerId,
+    id: MessageId,
+    ticket: &Weak<()>,
+) -> Result<PollView, Failure> {
+    let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
+    rights(wire, peer, owner, ticket).await?;
+    let raw = wire
+        .checked(&f::messages::GetMessages {
+            id: vec![t::InputMessageId { id: id.0 }.into()],
+        })
+        .await?;
+    active(ticket).await?;
+    let rows = match raw {
+        e::messages::Messages::Messages(m) => m.messages,
+        e::messages::Messages::Slice(m) => m.messages,
+        _ => return Err(Failure::Protocol),
+    };
+    let [e::Message::Message(row)] = rows.as_slice() else {
+        return Err(Failure::Changed);
+    };
+    let mut view = projected(scope, owner, peer, id, row)?;
+    if view.chosen.is_none() {
+        let input = chats::resolve(wire, peer).await?;
+        active(ticket).await?;
+        let update = wire
+            .checked(&f::messages::GetPollResults {
+                peer: input.into(),
+                msg_id: id.0,
+                poll_hash: 0,
+            })
+            .await?;
+        active(ticket).await?;
+        if let Some(u) = poll_update(&update, &view)? {
+            results(&mut view, &u.results)?;
+        }
+    }
+    rights(wire, peer, owner, ticket).await?;
+    Ok(view)
+}
+
+pub(crate) async fn open(
+    wire: &Wire,
+    scope: Scope,
+    peer: PeerId,
+    id: MessageId,
+    ticket: &Weak<()>,
+) -> Result<PollView, Failure> {
+    load(wire, scope, peer, id, ticket).await
+}
+
+pub(crate) async fn vote(
+    wire: &Wire,
+    displayed: &PollView,
+    indices: &[usize],
+    ticket: &Weak<()>,
+) -> Result<PollView, Failure> {
+    if !displayed.valid_selection(indices) || blocked((displayed.owner, displayed.poll)) {
+        return Err(Failure::Denied);
+    }
+    let mut fresh = load(
+        wire,
+        displayed.scope,
+        displayed.peer,
+        displayed.message,
+        ticket,
+    )
+    .await?;
+    if !displayed.same_definition(&fresh)
+        || displayed.chosen != fresh.chosen
+        || !fresh.valid_selection(indices)
+    {
+        return Err(Failure::Changed);
+    }
+    let mut state = PollState::new(fresh.observation(1)).map_err(|_| Failure::Denied)?;
+    let wanted: Vec<_> = indices
+        .iter()
+        .map(|i| fresh.choices[*i].id.clone())
+        .collect();
+    let intent = if wanted.is_empty() {
+        state.request_retract()
+    } else {
+        for option in state.options().to_vec() {
+            if state.selection().contains(&option) != wanted.contains(&option) {
+                state.toggle(&option).map_err(|_| Failure::Denied)?;
+            }
+        }
+        state.request_vote()
+    }
+    .map_err(|_| Failure::Denied)?;
+    let input = chats::resolve(wire, fresh.peer).await?;
+    active(ticket).await?;
+    if wire.session.owner()? != Some(fresh.owner) {
+        return Err(Failure::Stale);
+    }
+    let lease = Lease::reserve((fresh.owner, fresh.poll))?;
+    if state.take_dispatch(&intent).is_err() {
+        lease.terminal();
+        return Err(Failure::Stale);
+    }
+    let response = wire
+        .checked(&f::messages::SendVote {
+            peer: input.into(),
+            msg_id: fresh.message.0,
+            options: intent
+                .options()
+                .iter()
+                .map(|o| o.bytes().to_vec())
+                .collect(),
+        })
+        .await;
+    let response = match response {
+        Ok(r) => r,
+        Err(error) => {
+            let _ = state.mark_uncertain(&intent);
+            // Keep lease for this process even when transport reports ambiguity.
+            return Err(error);
+        }
+    };
+    // A successful exact RPC is terminal, even if its own-choice result is
+    // missing or inconsistent. No retry; display unknown until explicit refresh.
+    lease.terminal();
+    let update = poll_update(&response, &fresh);
+    if let Ok(Some(u)) = update {
+        results(&mut fresh, &u.results)?;
+    } else {
+        fresh.chosen = None;
+        fresh.total = None;
+        for c in &mut fresh.choices {
+            c.voters = None;
+        }
+    }
+    let _ = state.acknowledge(&intent, fresh.observation(2));
+    fresh.uncertain = blocked((fresh.owner, fresh.poll));
+    rights(wire, fresh.peer, fresh.owner, ticket).await?;
+    Ok(fresh)
+}
