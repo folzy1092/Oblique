@@ -106,10 +106,34 @@ pub fn sensitive_edit(ctx: &Context, value: &str) -> bool {
         })
 }
 
+fn is_preedit(ctx: &Context, id: egui::Id, text: &str) -> bool {
+    ctx.memory(|mem| mem.owns_ime_events(id))
+        && ctx.input(|i| {
+            let mut preedit = false;
+            for event in &i.events {
+                match event {
+                    egui::Event::Ime(egui::ImeEvent::Preedit { text: value, .. }) => {
+                        // TextEdit truncates by Unicode scalars, including
+                        // when the composition exceeds its character limit.
+                        preedit =
+                            crate::model::text_prefix(value, crate::chats::indicators::TEXT_LIMIT)
+                                == text;
+                    }
+                    egui::Event::Text(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::MiddleClickPaste { .. }
+                    | egui::Event::Ime(egui::ImeEvent::Commit(_)) => return false,
+                    _ => (),
+                }
+            }
+            preedit
+        })
+}
+
 impl Model {
     pub fn composer(&self, peer: PeerId) -> &str {
         if self.awaiting_submission(peer) {
-            return "";
+            return &self.send_requested[&peer].preedit;
         }
         self.stored_composer(peer)
     }
@@ -124,21 +148,45 @@ impl Model {
     }
 
     pub fn update_composer(&mut self, ctx: &Context, peer: PeerId, text: String) {
+        // Keep only an uncommitted composition in the submitted field. Let
+        // TextEdit see it on the next frame, without changing the saved
+        // revision, its cursor or the temporary draft underneath.
+        // Backspace and Delete can also cancel the whole composition without
+        // a matching empty Preedit event. No committed input exists yet.
+        if self.awaiting_submission(peer)
+            && (text.is_empty() || is_preedit(ctx, chat_keys::composer_id(self.scope, peer), &text))
+            && let Some(submitted) = self.send_requested.get_mut(&peer)
+        {
+            submitted.preedit = Zeroizing::new(text);
+            return;
+        }
+        // TextEdit can report a deletion or an empty IME event in the blank
+        // field after Send. The hidden submission still owns its revision.
+        // A nonempty replacement may intentionally repeat the submitted text.
+        if text.is_empty() && self.composer(peer).is_empty() {
+            return;
+        }
         // Taint survives edits to the prefix or suffix. A fragment of an API
         // key can stop matching while the user is still deleting it.
         // The submitted value is hidden. Input in the blank editor starts a
         // new composition and gets its own paste and sensitivity checks.
-        let previous = self.guard.transient(peer) && !self.awaiting_submission(peer);
+        let covered = self.guard.transient(peer);
+        let previous = covered && !self.awaiting_submission(peer);
         self.guard.forget(peer);
         if text.is_empty() {
+            self.replaced_covered_draft(peer);
             self.draft_changed |= self.drafts.remove(&peer.0).is_some();
+        } else if (previous && self.drafts.get(&peer.0) != Some(&text))
+            || sensitive_edit(ctx, &text)
+        {
+            // A paste truncated to the saved text can still contain a secret.
+            self.guard.volatile.insert(peer, Zeroizing::new(text));
         } else if self.drafts.get(&peer.0) != Some(&text) {
-            if previous || sensitive_edit(ctx, &text) {
-                self.guard.volatile.insert(peer, Zeroizing::new(text));
-            } else {
-                self.drafts.insert(peer.0, text);
-                self.draft_changed = true;
+            if covered {
+                self.replaced_covered_draft(peer);
             }
+            self.drafts.insert(peer.0, text);
+            self.draft_changed = true;
         }
         self.composer_edited(peer, previous);
         if previous != self.guard.transient(peer) {
@@ -152,6 +200,15 @@ impl Model {
 }
 
 pub fn warning(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
+    if let Some((warning, confirm)) = m.draft_review(peer) {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(p.danger, warning);
+            if ui.small_button(confirm).clicked() {
+                m.accept_draft_review(peer);
+                ui.ctx().request_repaint();
+            }
+        });
+    }
     if !m.guard.transient(peer) || m.awaiting_submission(peer) {
         return;
     }

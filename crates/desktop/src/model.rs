@@ -16,6 +16,7 @@ mod draft_versions;
 mod history;
 mod history_reset;
 mod reaction_counts;
+mod reconnect;
 mod retention;
 #[cfg(test)]
 mod scaling;
@@ -57,6 +58,10 @@ pub struct Sending {
     request: u64,
     text: String,
     reply: Option<MessageId>,
+    was_reply: bool,
+    restored_reply: bool,
+    // IME text in the otherwise blank field is not a committed replacement.
+    pub(crate) preedit: zeroize::Zeroizing<String>,
     replaced: bool,
     persistent: bool,
 }
@@ -339,6 +344,7 @@ pub struct Model {
     pub pages: [DialogPage; 2],
     pub commands: Vec<Command>,
     send_options: HashMap<PeerId, SendOptions>,
+    reconnect: reconnect::Reconnect,
     pub send_requested: HashMap<PeerId, Sending>,
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
     reads: HashMap<PeerId, Reading>,
@@ -390,6 +396,7 @@ impl Model {
             pages: Default::default(),
             commands: vec![],
             send_options: HashMap::new(),
+            reconnect: Default::default(),
             send_requested: HashMap::new(),
             draft_versions: HashMap::new(),
             reads: HashMap::new(),
@@ -573,6 +580,7 @@ impl Model {
             ) {
                 dialog.unread_mark = None;
                 dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
+                self.replies.remove(&dialog.peer);
             }
             pinned |= dialog.pinned;
             self.indices.insert(dialog.peer, self.dialogs.len());
@@ -699,6 +707,7 @@ impl Model {
         if self.send_options(peer) == options {
             return;
         }
+        self.cover_choices(peer);
         if self.guard.pending.as_ref().is_some_and(|p| p.peer == peer) {
             self.guard.pending = None;
         }
@@ -729,6 +738,9 @@ impl Model {
         {
             return;
         }
+        if !self.check_restored_send(peer) {
+            return;
+        }
         if self.needs_warning(peer) {
             self.guard.pending = Some(crate::paste_guard::Prompt::new(self, peer, force_silent));
         } else {
@@ -738,6 +750,7 @@ impl Model {
     pub fn confirm_send(&mut self) {
         if let Some(prompt) = self.guard.pending.take()
             && prompt.current(self)
+            && self.check_restored_send(prompt.peer)
         {
             self.enqueue_send(prompt.peer, prompt.force_silent);
         }
@@ -760,6 +773,9 @@ impl Model {
         // A volatile edit can cover an unrelated safe draft. Only a
         // persistent submission can retire a durable draft and its cursor.
         let persistent = !self.guard.transient(peer);
+        if selected != SendOptions::default() || reply_to.is_some() {
+            self.cover_choices(peer);
+        }
         let draft = persistent.then(|| {
             (
                 self.mark_submission(peer, request),
@@ -774,6 +790,9 @@ impl Model {
                 request,
                 text: text.clone(),
                 reply: reply_to,
+                was_reply: reply_to.is_some(),
+                restored_reply: self.reconnect.take_review(peer),
+                preedit: Default::default(),
                 replaced: false,
                 persistent,
             },
@@ -996,7 +1015,10 @@ impl Model {
                     self.typing.clear();
                     self.incoming_call = None;
                     self.settle_consumed(None);
+                    self.suspend_choices(auth);
                     self.suspend_view();
+                } else if self.auth != Auth::Authorized {
+                    self.restore_choices();
                 }
                 self.auth = auth;
                 self.qr = None;
@@ -1143,6 +1165,9 @@ impl Model {
                     {
                         if let Some(reply) = submitted.reply {
                             self.replies.entry(peer).or_insert(reply);
+                        }
+                        if submitted.restored_reply {
+                            self.reconnect.require_reply(peer);
                         }
                         if submitted.selected != SendOptions::default() {
                             self.send_options.entry(peer).or_insert(submitted.selected);

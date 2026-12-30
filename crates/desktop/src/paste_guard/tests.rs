@@ -480,6 +480,295 @@ fn click(ctx: &Context, m: &mut Model, label: &str) {
 }
 
 #[test]
+fn empty_edits_in_the_submitted_field_preserve_the_draft_and_reply() {
+    let press = |key| {
+        [true, false].map(|pressed| Input::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        })
+    };
+    let preedit = |text: &str| {
+        Input::Ime(egui::ImeEvent::Preedit {
+            text: text.into(),
+            active_range_chars: None,
+        })
+    };
+    for events in [
+        press(egui::Key::Backspace),
+        press(egui::Key::Delete),
+        [preedit("に"), preedit("")],
+        [
+            preedit("に"),
+            Input::Ime(egui::ImeEvent::Commit(String::new())),
+        ],
+    ] {
+        let ctx = Context::default();
+        let mut m = model();
+        draw(&ctx, &mut m, vec![], "");
+        let id = chat_keys::composer_id(m.scope, B);
+        ctx.memory_mut(|mem| mem.request_focus(id));
+        draw(&ctx, &mut m, vec![Input::Text("Привет".into())], "");
+        m.replies.insert(B, MessageId(3));
+        m.request_send(B);
+        let send = m.commands.pop().unwrap();
+        m.draft_changed = false;
+        draw(&ctx, &mut m, events.into(), "");
+        assert!(m.awaiting_submission(B) && m.composer(B).is_empty());
+        assert!(!m.draft_changed && m.resume.view.valid(&m.drafts));
+        assert_eq!(m.resume.view.cursor(B), Some(6));
+        let data =
+            crate::profile::encode_drafts(m.scope.account.0, &m.drafts, &m.resume.view).unwrap();
+        assert!(String::from_utf8_lossy(&data).contains("Привет"));
+        m.ingest(
+            m.scope,
+            send.failure_scope().failed(oblique_telegram::Failure::Busy),
+        );
+        assert_eq!(m.composer(B), "Привет");
+        assert_eq!(m.replies[&B], MessageId(3));
+    }
+}
+
+#[test]
+fn cancelled_preedit_across_frames_keeps_the_submission_until_refusal() {
+    let preedit = |text: &str| {
+        Input::Ime(egui::ImeEvent::Preedit {
+            text: text.into(),
+            active_range_chars: None,
+        })
+    };
+    for finish in [
+        preedit(""),
+        Input::Ime(egui::ImeEvent::Commit(String::new())),
+        Input::Ime(egui::ImeEvent::Commit("日本".into())),
+        Input::Text("B".into()),
+    ] {
+        let cancelled = matches!(&finish, Input::Ime(egui::ImeEvent::Preedit { .. }))
+            || matches!(&finish, Input::Ime(egui::ImeEvent::Commit(s)) if s.is_empty());
+        let ctx = Context::default();
+        let mut m = model();
+        draw(&ctx, &mut m, vec![], "");
+        ctx.memory_mut(|mem| mem.request_focus(chat_keys::composer_id(m.scope, B)));
+        draw(&ctx, &mut m, vec![Input::Text("Привет".into())], "");
+        m.replies.insert(B, MessageId(3));
+        m.request_send(B);
+        let send = m.commands.pop().unwrap();
+        m.draft_changed = false;
+        draw(&ctx, &mut m, vec![preedit("に")], "");
+        assert_eq!(m.composer(B), "に");
+        draw(&ctx, &mut m, vec![finish], "");
+        let next = m.composer(B).to_owned();
+        if cancelled {
+            assert!(next.is_empty());
+        } else {
+            assert!(matches!(next.as_str(), "日本" | "B"));
+        }
+        m.ingest(
+            m.scope,
+            send.failure_scope().failed(oblique_telegram::Failure::Busy),
+        );
+        assert_eq!(m.composer(B), if cancelled { "Привет" } else { &next });
+        assert_eq!(
+            m.replies.get(&B).copied(),
+            cancelled.then_some(MessageId(3))
+        );
+        assert!(m.resume.view.valid(&m.drafts));
+        if cancelled {
+            assert_eq!(m.resume.view.cursor(B), Some(6));
+            assert!(!m.draft_changed);
+        }
+    }
+}
+
+#[test]
+fn truncated_or_deleted_preedit_across_frames_never_consumes_the_saved_text() {
+    let preedit = |text| {
+        Input::Ime(egui::ImeEvent::Preedit {
+            text,
+            active_range_chars: None,
+        })
+    };
+    let key = |key| {
+        [true, false].map(|pressed| Input::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        })
+    };
+    let limit = chats::indicators::TEXT_LIMIT;
+    for (input, delete) in [
+        ("あ".repeat(limit + 1), None),
+        ("🙃".repeat(limit + 1), None),
+        ("に".into(), Some(egui::Key::Backspace)),
+        ("に".into(), Some(egui::Key::Delete)),
+    ] {
+        let ctx = Context::default();
+        let mut m = model();
+        draw(&ctx, &mut m, vec![], "");
+        ctx.memory_mut(|mem| mem.request_focus(chat_keys::composer_id(m.scope, B)));
+        draw(&ctx, &mut m, vec![Input::Text("Привет".into())], "");
+        m.request_send(B);
+        let send = m.commands.pop().unwrap();
+        m.draft_changed = false;
+        draw(&ctx, &mut m, vec![preedit(input)], "");
+        if let Some(delete) = delete {
+            draw(&ctx, &mut m, key(delete).into(), "");
+        } else {
+            assert_eq!(m.composer(B).chars().count(), limit);
+        }
+        assert_eq!(m.drafts[&B.0], "Привет");
+        draw(&ctx, &mut m, vec![preedit(String::new())], "");
+        assert!(m.composer(B).is_empty() && !m.draft_changed);
+        m.ingest(
+            m.scope,
+            send.failure_scope().failed(oblique_telegram::Failure::Busy),
+        );
+        assert_eq!(m.composer(B), "Привет");
+        assert_eq!(m.resume.view.cursor(B), Some(6));
+    }
+}
+
+#[test]
+fn pending_or_busy_during_preedit_across_frames_keeps_the_correct_revision() {
+    let preedit = |text: &str| {
+        Input::Ime(egui::ImeEvent::Preedit {
+            text: text.into(),
+            active_range_chars: None,
+        })
+    };
+    for (stage, commit) in [(true, true), (true, false), (false, false), (false, true)] {
+        let ctx = Context::default();
+        let mut m = model();
+        draw(&ctx, &mut m, vec![], "");
+        ctx.memory_mut(|mem| mem.request_focus(chat_keys::composer_id(m.scope, B)));
+        draw(&ctx, &mut m, vec![Input::Text("Привет".into())], "");
+        m.request_send(B);
+        m.draft_changed = false;
+        draw(&ctx, &mut m, vec![preedit("に")], "");
+        draw(&ctx, &mut m, vec![preedit("にほ")], "");
+        assert_eq!(m.composer(B), "にほ");
+        assert_eq!(m.drafts[&B.0], "Привет");
+        assert_eq!(m.resume.view.cursor(B), Some(6));
+        assert!(!m.draft_changed);
+        m.commands.retain(|c| matches!(c, Command::Send { .. }));
+        assert_eq!(m.commands.len(), 1);
+        if stage {
+            stage_last_send(&mut m);
+        } else {
+            let failed = m
+                .commands
+                .pop()
+                .unwrap()
+                .failure_scope()
+                .failed(oblique_telegram::Failure::Busy);
+            m.ingest(m.scope, failed);
+        }
+        if commit {
+            draw(&ctx, &mut m, vec![preedit("にほん")], "");
+            draw(
+                &ctx,
+                &mut m,
+                vec![Input::Ime(egui::ImeEvent::Commit("日本".into()))],
+                "",
+            );
+            assert_eq!(
+                m.composer(B),
+                if stage {
+                    "日本"
+                } else {
+                    "Привет日本"
+                }
+            );
+        } else {
+            draw(&ctx, &mut m, vec![preedit("")], "");
+            assert_eq!(m.composer(B), if stage { "" } else { "Привет" });
+        }
+        assert!(m.resume.view.valid(&m.drafts));
+        assert!(!m.commands.iter().any(|c| matches!(c, Command::Send { .. })));
+    }
+}
+
+#[test]
+fn private_preedit_across_frames_is_not_saved_or_moved_to_another_pane() {
+    let ctx = Context::default();
+    let mut m = model();
+    draw(&ctx, &mut m, vec![], "");
+    ctx.memory_mut(|mem| mem.request_focus(chat_keys::composer_id(m.scope, B)));
+    draw(&ctx, &mut m, vec![Input::Text("Привет".into())], "");
+    m.request_send(B);
+    let send = m.commands.pop().unwrap();
+    let preedit = Input::Ime(egui::ImeEvent::Preedit {
+        text: "pin=0000".into(),
+        active_range_chars: None,
+    });
+    draw(&ctx, &mut m, vec![preedit], "");
+    assert_eq!(m.composer(B), "pin=0000");
+    let encoded =
+        crate::profile::encode_drafts(m.scope.account.0, &m.drafts, &m.resume.view).unwrap();
+    assert!(!String::from_utf8_lossy(&encoded).contains("0000"));
+    ctx.memory_mut(|mem| mem.request_focus(chat_keys::composer_id(m.scope, A)));
+    draw(&ctx, &mut m, vec![Input::Text("Другая строка".into())], "");
+    m.ingest(
+        m.scope,
+        send.failure_scope().failed(oblique_telegram::Failure::Busy),
+    );
+    draw(&ctx, &mut m, vec![], "");
+    assert_eq!(m.composer(A), "Другая строка");
+    assert_eq!(m.composer(B), "Привет");
+    assert!(m.resume.view.valid(&m.drafts));
+    assert!(!m.commands.iter().any(|c| matches!(c, Command::Send { .. })));
+}
+
+#[test]
+fn blank_input_after_a_transient_send_preserves_the_underlying_safe_draft() {
+    let ctx = Context::default();
+    let mut m = model();
+    m.drafts.insert(A.0, "safe".into());
+    m.resume.view.set_cursor(A, Some(2));
+    m.update_composer(&ctx, A, "pin=0000".into());
+    m.request_send(A);
+    m.confirm_send();
+    m.update_composer(&ctx, A, String::new());
+    assert!(m.awaiting_submission(A) && m.guard.transient(A));
+    stage_last_send(&mut m);
+    assert_eq!(m.composer(A), "safe");
+    assert_eq!(m.resume.view.cursor(A), Some(2));
+    assert!(!m.guard.transient(A) && !m.draft_changed);
+}
+
+#[test]
+fn repeated_text_is_a_new_draft_and_paste_checks_still_apply_to_identical_bytes() {
+    let text = "я ".repeat(2048);
+    for sensitive in [false, true] {
+        let ctx = Context::default();
+        let mut m = model();
+        draw(&ctx, &mut m, vec![], "");
+        let id = chat_keys::composer_id(m.scope, A);
+        ctx.memory_mut(|mem| mem.request_focus(id));
+        draw(&ctx, &mut m, vec![], "");
+        m.update_composer(&ctx, A, text.clone());
+        m.request_send(A);
+        let input = if sensitive {
+            Input::Paste(format!("{text}pin=0000"))
+        } else {
+            Input::Text(text.clone())
+        };
+        draw(&ctx, &mut m, vec![input], "");
+        assert_eq!(m.composer(A), text);
+        assert_eq!(m.guard.transient(A), sensitive);
+        m.commands.retain(|c| matches!(c, Command::Send { .. }));
+        stage_last_send(&mut m);
+        assert_eq!(m.composer(A), text);
+        assert_eq!(m.needs_warning(A), sensitive);
+        assert_eq!(m.drafts.contains_key(&A.0), !sensitive);
+    }
+}
+
+#[test]
 fn focused_volatile_send_restores_the_safe_cursor_before_the_next_keystroke() {
     for immediate in [false, true] {
         let ctx = Context::default();
