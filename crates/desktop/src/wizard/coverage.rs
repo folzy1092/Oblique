@@ -30,6 +30,7 @@ fn bound(key: &str) -> bool {
             | "time_with_seconds"
             | "chars_counter"
             | "edited_icon"
+            | "remove_message_tail"
             | "maw_anim_enabled"
             | "maw_anim_intensity"
             | "maw_anim_speed"
@@ -103,7 +104,7 @@ mod tests {
         assert_eq!(count, Preferences::supported_keys().len());
         assert_eq!(
             Preferences::supported_keys().filter(|k| bound(k)).count(),
-            35
+            36
         );
     }
 }

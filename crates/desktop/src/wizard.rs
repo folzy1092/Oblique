@@ -145,6 +145,11 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
         ("Счётчик символов", a.chars_counter, b.chars_counter),
         ("Значок правки", a.edited_icon, b.edited_icon),
         (
+            Theme::REMOVE_TAIL,
+            a.remove_message_tail,
+            b.remove_message_tail,
+        ),
+        (
             "Скруглять выделение",
             a.rounded_selection,
             b.rounded_selection,
@@ -340,6 +345,7 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
         seconds: profile.bool("time_with_seconds").unwrap_or(true),
         chars_counter: profile.bool("chars_counter").unwrap_or(true),
         edited_icon: profile.bool("edited_icon").unwrap_or(true),
+        remove_message_tail: profile.bool("remove_message_tail").unwrap_or(false),
         double_click_incoming: DoubleClick::from_legacy(
             profile.integer("double_click_incoming").unwrap_or(0),
         ),

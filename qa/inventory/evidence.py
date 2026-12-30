@@ -36,6 +36,8 @@ def progress(features, project):
            "one shared rotation and hover timer per pass, refresh-aware delay, device timing unverified")
     record("CFG.chars_counter CFG.edited_icon", "crates/desktop/src/chats.rs",
            "composer and edit markers, sparse settings restore, device parity pending")
+    record("CFG.remove_message_tail", "crates/desktop/src/chats/bubbles.rs",
+           "plain text bubble corners and tails, adjacent direct-chat rows, device parity pending")
     record("CFG.double_click_incoming CFG.double_click_outgoing", "crates/desktop/src/chats/double_click.rs",
            "plain text gestures only, reactions and forwarding unavailable")
     record("CFG.maw_glass_unified_bg", "crates/desktop/src/chats.rs",

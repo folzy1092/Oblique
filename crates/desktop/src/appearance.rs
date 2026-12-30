@@ -268,6 +268,7 @@ impl Settings {
         t.seconds = flag("time_with_seconds", t.seconds);
         t.chars_counter = flag("chars_counter", t.chars_counter);
         t.edited_icon = flag("edited_icon", t.edited_icon);
+        t.remove_message_tail = flag("remove_message_tail", t.remove_message_tail);
         if has("double_click_incoming") {
             t.double_click_incoming = next.double_click_incoming;
         }
@@ -346,7 +347,8 @@ mod tests {
             folder.join("extera.json"),
             br##"{"maw_glass":false,"maw_base_md3":true,"maw_accent_color":"#865311",
                 "maw_studio_bg_style":5,"maw_studio_bg_fps":24,"double_click_incoming":5,
-                "double_click_outgoing":5,"chars_counter":false,"exd_paste_guard":false}"##,
+                "double_click_outgoing":5,"chars_counter":false,"exd_paste_guard":false,
+                "remove_message_tail":true}"##,
         )
         .unwrap();
         let prior = preview_mawgram(&folder, MawGramVersion::V0_7_0)
@@ -356,6 +358,7 @@ mod tests {
             .commit(&dest, &cancel)
             .unwrap();
         assert!(active.apply_change(None, Some(&prior), false, None, true));
+        assert!(active.theme.remove_message_tail);
         active.theme.night = Some(true);
         local.settings(&active).unwrap();
         let original = serde_json::to_vec(&active).unwrap();
@@ -654,7 +657,7 @@ mod tests {
         let mut previous = None;
         for (flags, expected) in [
             (
-                r#"{"chars_counter":false,"exd_paste_guard":true}"#,
+                r#"{"chars_counter":false,"exd_paste_guard":true,"remove_message_tail":true}"#,
                 (false, false),
             ),
             (r#"{"edited_icon":true}"#, (false, true)),
@@ -680,7 +683,7 @@ mod tests {
                 (settings.theme.chars_counter, settings.theme.edited_icon),
                 expected
             );
-            assert!(settings.paste_guard);
+            assert!(settings.paste_guard && settings.theme.remove_message_tail);
             previous = Some(current);
         }
         let mut settings: Settings =
@@ -696,6 +699,7 @@ mod tests {
             let prior = rollback(&dest).unwrap();
             assert!(settings.apply_change(current.as_ref(), prior.as_ref(), true, None, true));
             assert_eq!(settings.paste_guard, guard);
+            assert_eq!(settings.theme.remove_message_tail, guard);
             current = prior;
         }
         assert_eq!(serde_json::to_vec(&settings).unwrap(), original);

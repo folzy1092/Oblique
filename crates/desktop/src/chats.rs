@@ -1,3 +1,4 @@
+mod bubbles;
 mod calls;
 mod details;
 mod double_click;
@@ -919,6 +920,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             zone: &zone,
             palette: p,
         };
+        // Each boundary serves two adjacent corners and the date/unread
+        // heading. Classify it once, even when an adjacent row is offscreen.
+        let mut edge = markers.before(
+            t.rows.get(start),
+            start.checked_sub(1).and_then(|i| t.rows.get(i)),
+        );
         for index in start..n {
             let top = t.heights.top(index);
             if top > viewport.max.y + 40. {
@@ -955,8 +962,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 (galley.size().x + space).min(bubble_width),
                 (galley.size().y + 18.).max(38.),
             );
-            let before = index.checked_sub(1).and_then(|i| t.rows.get(i));
-            let header = markers.show(ui, base + vec2(0., top), message, before);
+            let upper = edge;
+            edge = markers.before(t.rows.get(index + 1), Some(message));
+            let header = markers.show(ui, base + vec2(0., top), upper.title);
             if t.heights.measure(index, header + size.y + 10.) {
                 ui.ctx().request_repaint();
             }
@@ -1034,21 +1042,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if response.clicked_by(egui::PointerButton::Primary) {
                 clicked = Some((index, response));
             }
-            ui.painter().rect(
+            bubbles::shape(message, upper.joined, edge.joined, p.bubble_radius, theme).paint(
+                ui.painter(),
                 bubble,
-                p.bubble_radius,
-                colors.fill,
-                colors.border,
-                egui::StrokeKind::Inside,
+                colors,
+                (highlighted == Some(message.id.0)).then_some(p.primary),
             );
-            if highlighted == Some(message.id.0) {
-                ui.painter().rect_stroke(
-                    bubble,
-                    p.bubble_radius,
-                    Stroke::new(2., p.primary),
-                    egui::StrokeKind::Inside,
-                );
-            }
             ui.painter_at(bubble)
                 .galley(bubble.min + vec2(13., 9.), galley, colors.text);
             let mut stamp_palette = p;
@@ -1200,10 +1199,16 @@ fn pane(
                 });
             }
         });
+    let padding = indicators::composer_padding(p);
+    let frame = Frame::new().fill(p.surface).inner_margin(9);
+    let min_height = 28.;
+    // Egui initially reserves only one control and the panel frame. Include
+    // the editor's inner padding so the first frame fits before measurement.
     Panel::bottom(("compose", peer))
+        .default_size(frame.total_margin().sum().y + padding.sum().y + min_height)
         .resizable(false)
         .show_separator_line(false)
-        .frame(Frame::new().fill(p.surface).inner_margin(9))
+        .frame(frame)
         .show(ui, |ui| {
             if let Some(reply) = m.replies.get(&peer).copied() {
                 ui.horizontal(|ui| {
@@ -1221,7 +1226,6 @@ fn pane(
                 }
                 ui.horizontal(|ui| {
                     let width = ui.available_width() - 55.;
-                    let padding = indicators::composer_padding(p);
                     let composer = p
                         .panel_frame(padding)
                         .corner_radius(p.round)
@@ -1256,7 +1260,7 @@ fn pane(
                                 .frame(Frame::NONE);
                             let output = ScrollArea::vertical()
                                 .id_salt(("text", m.scope, peer))
-                                .min_scrolled_height(28.)
+                                .min_scrolled_height(min_height)
                                 .max_height(126.)
                                 .show(ui, |ui| edit.show(ui))
                                 .inner;
@@ -1709,6 +1713,7 @@ mod appearance_tests {
                     let theme = Theme {
                         mode,
                         glass_border,
+                        remove_message_tail: true,
                         unified_background,
                         ..Default::default()
                     };

@@ -217,6 +217,7 @@ fn reopened_journal_and_edited_appearance_preview_and_save_distinct_snapshots() 
     w.active.theme.night = Some(true);
     w.active.theme.accent = [1, 2, 3];
     w.active.theme.radius = 5;
+    w.active.theme.remove_message_tail = true;
     w.active.proxy = Some("192.0.2.11:1234".parse().unwrap());
     w.click(SCOPE);
     assert!(w.text().contains("выбрано место №7. Всего мест — 7."));
@@ -230,6 +231,7 @@ fn reopened_journal_and_edited_appearance_preview_and_save_distinct_snapshots() 
     assert!(diff.contains("Акцент  #010203 → #112233"));
     assert!(diff.contains("Стиль  baseMD3 → Telegram"));
     assert!(diff.contains("Тема  Тёмная → Система"));
+    assert!(diff.contains("Убрать хвост сообщения  вкл. → выкл."));
     assert!(diff.contains("Компактный список  вкл. → выкл."));
     assert!(diff.contains("Сведения о чате справа  выкл. → вкл."));
     w.click("Сейчас → новый профиль из файла");
@@ -268,6 +270,7 @@ fn reopened_journal_and_edited_appearance_preview_and_save_distinct_snapshots() 
     assert_eq!(fs::read(&current).unwrap(), expected);
     let exported = mig::preview_preset(&current).unwrap();
     assert_eq!(exported.profile().integer("maw_glass_blur"), Some(17));
+    assert_eq!(exported.profile().bool("remove_message_tail"), Some(true));
     assert_eq!(exported.profile().accent(), [1, 2, 3]);
     assert!(exported.profile().presets().is_empty() && exported.profile().slots().is_empty());
     let mut loaded = Settings::default();

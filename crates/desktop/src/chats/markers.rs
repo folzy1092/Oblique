@@ -75,9 +75,25 @@ pub struct Markers<'a> {
     pub palette: Palette,
 }
 
+#[derive(Default)]
+pub(super) struct Boundary {
+    pub title: Option<String>,
+    pub joined: bool,
+}
+
 impl Markers<'_> {
-    pub fn show(&self, ui: &Ui, top: Pos2, row: &Message, previous: Option<&Message>) -> f32 {
-        let Some(title) = boundary(row, previous, self.complete, self.read, self.zone) else {
+    pub(super) fn before(&self, row: Option<&Message>, previous: Option<&Message>) -> Boundary {
+        let Some(row) = row else {
+            return Boundary::default();
+        };
+        let title = boundary(row, previous, self.complete, self.read, self.zone);
+        let joined =
+            title.is_none() && previous.is_some_and(|prev| super::bubbles::can_join(prev, row));
+        Boundary { title, joined }
+    }
+
+    pub(super) fn show(&self, ui: &Ui, top: Pos2, title: Option<String>) -> f32 {
+        let Some(title) = title else {
             return 0.;
         };
         let width = ui.available_width();

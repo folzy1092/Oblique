@@ -36,6 +36,7 @@ impl Settings {
             ("time_with_seconds", t.seconds),
             ("chars_counter", t.chars_counter),
             ("edited_icon", t.edited_icon),
+            ("remove_message_tail", t.remove_message_tail),
             ("maw_quick_bar_show_names", t.quick_names),
             ("maw_rail_compact", t.compact_rail),
             ("md3_rounded_selection", t.rounded_selection),
@@ -123,7 +124,7 @@ mod tests {
     fn every_native_style_and_radius_survives_without_an_import_history() {
         let mut source = Settings::default();
         let original = source.appearance_profile(None).unwrap();
-        assert_eq!(original.preferences().explicit_keys().count(), 35);
+        assert_eq!(original.preferences().explicit_keys().count(), 36);
         for (mode, night, radius) in [
             (Mode::Classic, None, 3),
             (Mode::Base, Some(true), 7),
@@ -238,7 +239,9 @@ mod tests {
         edited.theme.night = Some(false);
         edited.theme.set_style_flags(true, false, true);
         edited.theme.radius = 5;
+        edited.theme.remove_message_tail = true;
         let snapshot = edited.appearance_profile(None).unwrap();
+        assert_eq!(snapshot.bool("remove_message_tail"), Some(true));
         assert_eq!(
             export_settings_if(&snapshot, &file, || false),
             Err(Error::Cancelled)

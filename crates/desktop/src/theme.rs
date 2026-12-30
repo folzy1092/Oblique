@@ -104,6 +104,8 @@ pub struct Theme {
     pub seconds: bool,
     pub chars_counter: bool,
     pub edited_icon: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub remove_message_tail: bool,
     pub double_click_incoming: DoubleClick,
     pub double_click_outgoing: DoubleClick,
     pub quick_names: bool,
@@ -135,6 +137,7 @@ impl Default for Theme {
             seconds: false,
             chars_counter: true,
             edited_icon: true,
+            remove_message_tail: false,
             double_click_incoming: DoubleClick::Reply,
             double_click_outgoing: DoubleClick::Reply,
             quick_names: true,
@@ -358,6 +361,14 @@ impl Theme {
         }
     }
 
+    pub const REMOVE_TAIL: &str = "Убрать хвост сообщения";
+
+    pub fn tail_control(&mut self, ui: &mut egui::Ui) -> bool {
+        ui.checkbox(&mut self.remove_message_tail, Self::REMOVE_TAIL)
+            .on_hover_text("В стиле Telegram исчезает хвост сообщения. В остальных стилях нижний угол становится округлым.")
+            .changed()
+    }
+
     pub fn double_click_controls(&mut self, ui: &mut egui::Ui) -> bool {
         let before = *self;
         for (title, outgoing, choice) in [
@@ -570,12 +581,12 @@ impl Theme {
                 Mode::Base => 11,
                 _ => 20,
             },
-            // Standalone rows use Large corners. chat.style sets the
+            // chat.style and chat_style_radius.cpp set the
             // normal radius to 16, and only MD3E raises that floor to 22.
             bubble_radius: match self.mode {
                 Mode::Expressive => self.radius.clamp(22, 28),
                 Mode::Glass | Mode::Base => self.radius.clamp(16, 28),
-                Mode::Classic => 9,
+                Mode::Classic => 16,
             },
             incoming: Bubble::new(incoming, surface, text, muted),
             outgoing: Bubble::new(outgoing, surface, text, muted),
@@ -779,10 +790,10 @@ mod tests {
     #[test]
     fn ordinary_bubbles_have_distinct_mode_fills_and_large_corner_limits() {
         for (radius, expected) in [
-            (3, [16, 22, 16, 9]),
-            (18, [18, 22, 18, 9]),
-            (25, [25, 25, 25, 9]),
-            (255, [28, 28, 28, 9]),
+            (3, [16, 22, 16, 16]),
+            (18, [18, 22, 18, 16]),
+            (25, [25, 25, 25, 16]),
+            (255, [28, 28, 28, 16]),
         ] {
             for (mode, expected) in Mode::ALL.into_iter().zip(expected) {
                 for dark in [false, true] {
@@ -880,6 +891,17 @@ mod tests {
             draw(vec![egui::Event::PointerMoved(pos), button(true)]);
             draw(vec![button(false)]).1
         }
+    }
+
+    #[test]
+    fn tail_control_toggles_the_legacy_default_from_older_settings() {
+        let click = click_control(Theme::tail_control);
+        let mut theme: Theme = serde_json::from_str("{}").unwrap();
+        assert!(!theme.remove_message_tail);
+        assert!(click(&mut theme, Theme::REMOVE_TAIL));
+        assert!(theme.remove_message_tail);
+        assert!(click(&mut theme, Theme::REMOVE_TAIL));
+        assert!(theme == Theme::default());
     }
 
     #[test]

@@ -1205,6 +1205,7 @@ impl App {
                     "Значок вместо подписи «изм.»",
                 )
                 .changed();
+            dirty |= self.settings.theme.tail_control(ui);
         });
         ui.collapsing("Двойной щелчок по сообщению", |ui| {
             dirty |= self.settings.theme.double_click_controls(ui);
