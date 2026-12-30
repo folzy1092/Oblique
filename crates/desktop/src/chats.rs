@@ -1,8 +1,9 @@
 mod bubbles;
 mod calls;
 mod details;
+pub(crate) use details::forget_filter;
 mod double_click;
-mod emoji;
+pub(crate) mod emoji;
 mod filters;
 mod find;
 #[cfg(test)]

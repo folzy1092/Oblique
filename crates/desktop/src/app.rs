@@ -53,6 +53,8 @@ fn clear_undo(response: egui::Response) {
     }
 }
 fn forget_inputs(ctx: &egui::Context) {
+    crate::chats::emoji::forget(ctx);
+    crate::chats::forget_filter(ctx);
     ctx.data_mut(|data| data.remove_by_type::<egui::text_edit::TextEditState>());
     // Labels and context menus have separate viewport state from TextEdit.
     ctx.plugin::<egui::text_selection::LabelSelectionState>()

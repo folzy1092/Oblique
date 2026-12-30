@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Local counterparts of the File and Link buttons in MawGram's
 //! info_profile_shared_media_classic.cpp. A result only locates a row.
-use super::{Model, Palette, PeerId, card, egui};
-use crate::{chat_keys, chats::may_copy, model::Timeline};
-use egui::{Button, Id, RichText, Ui};
+use super::{Glyph, Model, Palette, PeerId, card, egui, icon};
+use crate::{
+    chat_keys,
+    chats::{active_window, may_copy},
+    model::Timeline,
+};
+use egui::{Button, Id, RichText, TextEdit, Ui};
 use oblique_telegram::{Message, MessageId, TextKind};
 use regex::Regex;
-use std::sync::LazyLock;
+use std::{
+    hash::{BuildHasher, RandomState},
+    sync::LazyLock,
+};
+use zeroize::Zeroizing;
 
 const PAGE: usize = 5;
 const ROW_BUDGET: usize = 512;
@@ -20,7 +28,11 @@ enum Kind {
 
 // Only display a host, never a path, query or login. No URL is resolved,
 // fetched, sent to the browser or handed to a deep-link handler.
-fn host(text: &str) -> Option<&str> {
+fn matches_filter(label: &str, query: &str) -> bool {
+    query.is_empty() || label.to_lowercase().contains(query)
+}
+
+fn host<'a>(text: &'a str, query: &str) -> Option<&'a str> {
     static URL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:https?://|www\.|t\.me/)[^\s<>]+").expect("web link")
     });
@@ -44,7 +56,8 @@ fn host(text: &str) -> Option<&str> {
             && name.contains('.')
             && name.split('.').all(|part| {
                 !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '-')
-            }))
+            })
+            && matches_filter(name, query))
         .then_some(name)
     })
 }
@@ -57,7 +70,7 @@ impl Kind {
         }
     }
 
-    fn label(self, peer: PeerId, row: &Message) -> Option<&str> {
+    fn label<'a>(self, peer: PeerId, row: &'a Message, query: &str) -> Option<&'a str> {
         if row.peer != peer || row.id.0 <= 0 || row.text_kind == TextKind::Acknowledged {
             return None;
         }
@@ -66,8 +79,9 @@ impl Kind {
                 .document
                 .as_ref()
                 .filter(|file| peer.0 > 0 && file.message() == (peer, row.id))
-                .map(|file| file.name()),
-            Self::Link => host(&row.text),
+                .map(|file| file.name())
+                .filter(|name| matches_filter(name, query)),
+            Self::Link => host(&row.text, query),
         }
     }
 }
@@ -79,12 +93,14 @@ fn lookup(t: &Timeline, id: MessageId) -> Option<&Message> {
         .map(|i| &t.rows[i])
 }
 
-// Keep only local row IDs. Re-read all visible labels from the live timeline
+// Hits hold only row IDs. Re-read all visible labels from the live timeline
 // so an edit, deletion or a revoked document never leaves a cached preview.
 #[derive(Clone)]
 struct Page {
     owner: Id,
     kind: Kind,
+    query: Zeroizing<String>,
+    revisions: RandomState,
     previous: Vec<MessageId>,
     before: Option<MessageId>,
     hits: Vec<MessageId>,
@@ -97,6 +113,8 @@ impl Page {
         Self {
             owner,
             kind,
+            query: Zeroizing::default(),
+            revisions: RandomState::new(),
             previous: vec![],
             before: None,
             hits: Vec::with_capacity(PAGE + 1),
@@ -116,13 +134,46 @@ impl Page {
         self.bounds = Self::bounds(t);
     }
 
-    fn scan(&mut self, t: &Timeline, peer: PeerId) {
+    fn filter(&mut self, ui: &mut Ui, p: Palette, t: &Timeline) {
+        let id = self.owner.with(("filter", self.kind));
+        let hint = match self.kind {
+            Kind::File => "Поиск по имени файла",
+            Kind::Link => "Поиск по домену",
+        };
+        let changed = ui
+            .horizontal(|ui| {
+                let mut field = TextEdit::singleline(&mut *self.query)
+                    .id(id)
+                    .hint_text(hint)
+                    .char_limit(253)
+                    .desired_width((ui.available_width() - 52.).max(60.))
+                    .show(ui);
+                field.state.clear_undoer();
+                field.state.store(ui.ctx(), id);
+                let response = field.response.response.accessible_name(hint);
+                if !self.query.is_empty()
+                    && icon(ui, Glyph::Close, "Сбросить фильтр", false, p).clicked()
+                {
+                    self.query = Zeroizing::default();
+                    response.request_focus();
+                    return true;
+                }
+                response.changed()
+            })
+            .inner;
+        if changed {
+            self.previous.clear();
+            self.reset(t);
+        }
+    }
+
+    fn scan(&mut self, t: &Timeline, peer: PeerId, query: &str) {
         let bounds = Self::bounds(t);
         if self.bounds.0 != bounds.0
             || (self.previous.is_empty() && self.bounds.1 != bounds.1)
             || self.hits.iter().any(|&id| {
                 lookup(t, id)
-                    .and_then(|row| self.kind.label(peer, row))
+                    .and_then(|row| self.kind.label(peer, row, query))
                     .is_none()
             })
         {
@@ -141,7 +192,7 @@ impl Page {
         for i in (0..end).rev().take(ROW_BUDGET) {
             let row = &t.rows[i];
             self.before = Some(row.id);
-            if self.kind.label(peer, row).is_some() {
+            if self.kind.label(peer, row, query).is_some() {
                 self.hits.push(row.id);
             }
             if self.hits.len() > PAGE || i == 0 {
@@ -157,6 +208,10 @@ impl Page {
         }
         self.done = end == 0;
     }
+}
+
+pub(crate) fn dismiss(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Option<Page>>(Id::unique("details-shared")));
 }
 
 pub(super) fn show(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> Option<MessageId> {
@@ -187,12 +242,15 @@ pub(super) fn show(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> Option<M
             }
         });
         let Some(page) = &mut page else { return };
-        page.scan(t, peer);
         ui.separator();
+        page.filter(ui, p, t);
+        let query = Zeroizing::new(page.query.trim().to_lowercase());
+        page.scan(t, peer, &query);
         if page.hits.is_empty() && page.done {
-            let empty = match page.kind {
-                Kind::File => "Нет доступных текстовых файлов",
-                Kind::Link => "Нет сообщений с веб-ссылками",
+            let empty = match (page.kind, query.is_empty()) {
+                (_, false) => "Нет совпадений",
+                (Kind::File, true) => "Нет доступных текстовых файлов",
+                (Kind::Link, true) => "Нет сообщений с веб-ссылками",
             };
             ui.colored_label(p.muted, empty);
         }
@@ -201,10 +259,13 @@ pub(super) fn show(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> Option<M
         }
         for &id in page.hits.iter().take(PAGE) {
             let Some(row) = lookup(t, id) else { continue };
-            let Some(label) = page.kind.label(peer, row) else {
+            let Some(label) = page.kind.label(peer, row, &query) else {
                 continue;
             };
-            ui.push_id((owner, page.kind, id), |ui| {
+            // A changed target between press and release cancels the gesture.
+            // Never put a filename or host into egui's debug widget IDs.
+            let revision = page.revisions.hash_one(label);
+            ui.push_id((owner, page.kind, id, revision), |ui| {
                 let button = Button::new(RichText::new(label).color(p.text))
                     .min_size(egui::vec2(ui.available_width(), 28.))
                     .truncate()
@@ -216,15 +277,36 @@ pub(super) fn show(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> Option<M
                 if result.clicked() {
                     jump = Some(id);
                 }
-                if row.date > 0
-                    && let Ok(stamp) = jiff::Timestamp::from_second(row.date.into())
-                {
-                    let date = stamp
-                        .to_zoned(jiff::tz::TimeZone::system())
-                        .strftime("%d.%m.%Y, %H:%M")
-                        .to_string();
-                    ui.label(RichText::new(date).small().color(p.muted));
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if row.date > 0
+                        && let Ok(stamp) = jiff::Timestamp::from_second(row.date.into())
+                    {
+                        let date = stamp
+                            .to_zoned(jiff::tz::TimeZone::system())
+                            .strftime("%d.%m.%Y, %H:%M")
+                            .to_string();
+                        ui.label(RichText::new(date).small().color(p.muted));
+                    }
+                    let hint = match page.kind {
+                        Kind::File => "Копировать имя файла",
+                        Kind::Link => "Копировать домен",
+                    };
+                    let eligible = !t.loading
+                        && m.change.is_none()
+                        && m.guard.pending.is_none()
+                        && !m.split_pick
+                        && ui.input(active_window)
+                        && may_copy(m, peer);
+                    if ui
+                        .add_enabled(eligible, Button::new("Копировать").small())
+                        .accessible_name(hint)
+                        .on_hover_text(hint)
+                        .clicked()
+                        && eligible
+                    {
+                        ui.ctx().copy_text(label.to_owned());
+                    }
+                });
             });
         }
         if !page.done {
@@ -269,6 +351,7 @@ pub(super) fn jump(ctx: &egui::Context, m: &mut Model, peer: PeerId, id: Message
     t.passive = true;
     t.anchor = Some((id, 0.));
     t.restore = true;
+    t.reset_search();
     chat_keys::show_search(ctx, m.scope, peer, false);
     let highlight = Id::unique(("found-row", m.scope, peer));
     let end = ctx.input(|i| i.time) + 2.0;
@@ -283,18 +366,21 @@ mod tests {
     #[test]
     fn host_labels_omit_paths_queries_and_credentials() {
         assert_eq!(
-            host("See HTTPS://Example.invalid:443/a?q=1"),
+            host("See HTTPS://Example.invalid:443/a?q=1", ""),
             Some("Example.invalid")
         );
-        assert_eq!(host("www.example.invalid."), Some("www.example.invalid"));
-        assert_eq!(host("t.me/example"), Some("t.me"));
+        assert_eq!(
+            host("www.example.invalid.", ""),
+            Some("www.example.invalid")
+        );
+        assert_eq!(host("t.me/example", ""), Some("t.me"));
         for text in [
             "file:///tmp/foo",
             "tg://open",
             "https://name:pw@example.invalid",
             "nohttps://example.invalid",
         ] {
-            assert_eq!(host(text), None);
+            assert_eq!(host(text, ""), None);
         }
     }
 
@@ -323,9 +409,9 @@ mod tests {
             });
         }
         let mut page = Page::new(Id::unique("test"), Kind::Link, &t);
-        page.scan(&t, peer);
+        page.scan(&t, peer, "");
         assert!(!page.done && page.hits.is_empty());
-        page.scan(&t, peer);
+        page.scan(&t, peer, "");
         assert!(page.done);
         assert_eq!(
             page.hits.iter().map(|id| id.0).collect::<Vec<_>>(),
@@ -333,14 +419,14 @@ mod tests {
         );
         page.previous.push(page.hits[PAGE - 1]);
         page.reset(&t);
-        page.scan(&t, peer);
+        page.scan(&t, peer, "");
         assert_eq!(
             page.hits.iter().map(|id| id.0).collect::<Vec<_>>(),
             [4, 3, 2, 1]
         );
         let mut files = Page::new(page.owner, Kind::File, &t);
-        files.scan(&t, peer);
-        files.scan(&t, peer);
+        files.scan(&t, peer, "");
+        files.scan(&t, peer, "");
         assert!(files.done && files.hits.is_empty());
     }
 }

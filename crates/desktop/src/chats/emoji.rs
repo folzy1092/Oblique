@@ -11,7 +11,7 @@ use eframe::egui::{
     text::{CCursor, CCursorRange},
     vec2,
 };
-use oblique_telegram::Auth;
+use oblique_telegram::{Auth, Scope};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroizing;
@@ -19,10 +19,57 @@ use zeroize::Zeroizing;
 const COLUMNS: usize = 6;
 const SPACING: f32 = 4.;
 
+#[derive(Clone, Copy)]
+struct Selection(CCursorRange);
+
+// Only static catalog entries selected by the user. No pasted text, search
+// terms, peer identifiers, message contents or automatically matched emoji.
+#[derive(Clone)]
+struct Recent {
+    owner: Scope,
+    entries: Vec<catalog::Entry>,
+}
+
+impl Recent {
+    fn id() -> Id {
+        Id::unique("emoji-recent")
+    }
+
+    fn take(ctx: &Context, owner: Scope) -> Self {
+        ctx.data_mut(|d| d.remove_temp::<Option<Self>>(Self::id()))
+            .flatten()
+            .filter(|recent| recent.owner == owner)
+            .unwrap_or_else(|| Self {
+                owner,
+                entries: Vec::new(),
+            })
+    }
+
+    fn remember(&mut self, entry: catalog::Entry) {
+        self.entries.retain(|e| e.0 != entry.0);
+        self.entries.insert(0, entry);
+        self.entries.truncate(3 * COLUMNS);
+    }
+
+    fn store(self, ctx: &Context) {
+        if !self.entries.is_empty() {
+            ctx.data_mut(|d| d.insert_temp(Self::id(), Some(self)));
+        }
+    }
+}
+
+pub(crate) fn forget(ctx: &Context) {
+    ctx.data_mut(|d| {
+        d.remove::<Option<Recent>>(Recent::id());
+        d.remove_by_type::<Picker>();
+        d.remove_by_type::<Selection>();
+    });
+}
+
 #[derive(Clone, Default)]
 struct Picker {
     query: Zeroizing<String>,
-    group: usize,
+    group: Option<usize>,
     highlight: usize,
     composing: bool,
     at_limit: bool,
@@ -135,7 +182,74 @@ impl Picker {
         if blocked { None } else { key }
     }
 
-    fn show(&mut self, ui: &mut Ui, p: Palette, search: Id, opening: bool) -> Option<&'static str> {
+    fn categories(&mut self, ui: &mut Ui, p: Palette, recent: &mut Recent) -> bool {
+        if recent.entries.is_empty() && self.group.is_none() {
+            self.group = Some(0);
+        }
+        let count = catalog::GROUPS.len() + usize::from(!recent.entries.is_empty());
+        let width = (ui.available_width() + SPACING) / count as f32 - SPACING;
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            let mut tab = |group, title: &'static str, button: Button<'_>| {
+                let current = self.group == group && self.query.trim().is_empty();
+                let category = ui
+                    .add_sized(
+                        [width, 31.],
+                        button.corner_radius(p.round.min(12)).selected(current),
+                    )
+                    .on_hover_text(title);
+                ui.ctx().accesskit_node_builder(category.id, |node| {
+                    node.set_label(title);
+                    node.set_selected(current);
+                });
+                if category.clicked() {
+                    self.group = group;
+                    self.query.clear();
+                    changed = true;
+                }
+            };
+            if !recent.entries.is_empty() {
+                let clock = egui::Atom::paint(Vec2::splat(18.), move |ui, args| {
+                    let center = args.rect.center();
+                    let stroke = egui::Stroke::new(1.6, p.text);
+                    ui.painter().circle_stroke(center, 8., stroke);
+                    ui.painter()
+                        .line_segment([center, center - vec2(0., 5.)], stroke);
+                    ui.painter()
+                        .line_segment([center, center + vec2(4., 2.)], stroke);
+                });
+                tab(None, "Недавние", Button::new(clock));
+            }
+            for (i, &(title, entries)) in catalog::GROUPS.iter().enumerate() {
+                let symbol = RichText::new(entries[0].0).size(18.).color(p.text);
+                tab(Some(i), title, Button::new(symbol));
+            }
+        });
+        ui.horizontal(|ui| {
+            if !self.query.trim().is_empty() {
+                ui.colored_label(p.muted, "Результаты поиска");
+            } else if let Some(i) = self.group {
+                ui.colored_label(p.muted, catalog::GROUPS[i].0);
+            } else {
+                ui.colored_label(p.muted, "Недавние");
+                if ui.small_button("Очистить").clicked() {
+                    recent.entries.clear();
+                    self.group = Some(0);
+                    changed = true;
+                }
+            }
+        });
+        changed
+    }
+
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        p: Palette,
+        search: Id,
+        opening: bool,
+        recent: &mut Recent,
+    ) -> Option<catalog::Entry> {
         let screen = ui.ctx().content_rect();
         // Keep a dismissal click off the send button and the history beneath.
         let mut backdrop = ui.new_child(
@@ -159,51 +273,35 @@ impl Picker {
             .desired_width(width - 10.)
             .show(ui);
         field.state.clear_undoer();
-        if opening {
+        let changed = self.categories(ui, p, recent);
+        if opening || changed {
             field.response.request_focus();
         }
-        let mut reset = opening || field.response.changed();
+        let reset = opening || changed || field.response.changed();
         let size = (width + SPACING) / COLUMNS as f32 - SPACING;
-        ui.horizontal(|ui| {
-            for (i, &(title, entries)) in catalog::GROUPS.iter().enumerate() {
-                let current = self.group == i && self.query.trim().is_empty();
-                let category = ui
-                    .add_sized(
-                        [size, 31.],
-                        Button::new(RichText::new(entries[0].0).size(18.).color(p.text))
-                            .corner_radius(p.round.min(12))
-                            .selected(current),
-                    )
-                    .on_hover_text(title);
-                ui.ctx().accesskit_node_builder(category.id, |node| {
-                    node.set_label(title);
-                    node.set_selected(current);
-                });
-                if category.clicked() {
-                    self.group = i;
-                    self.query.clear();
-                    reset = true;
-                    field.response.request_focus();
-                }
-            }
-        });
-        let entries = catalog::matches(self.group, &self.query);
+        let entries = if self.group.is_none() && self.query.trim().is_empty() {
+            recent.entries.clone()
+        } else {
+            catalog::matches(self.group.unwrap_or(0), &self.query)
+        };
         if reset {
             self.at_limit = false;
             self.highlight = 0;
         }
         let last = entries.len().saturating_sub(1);
         let mut pick = None;
+        // In search, left/right edit the query, so up/down visit each match.
+        let stride = if self.query.is_empty() { COLUMNS } else { 1 };
         match key {
-            Some(Key::ArrowUp) => self.highlight = self.highlight.saturating_sub(COLUMNS),
-            Some(Key::ArrowDown) => self.highlight = (self.highlight + COLUMNS).min(last),
+            Some(Key::ArrowUp) => self.highlight = self.highlight.saturating_sub(stride),
+            Some(Key::ArrowDown) => self.highlight = (self.highlight + stride).min(last),
             Some(Key::ArrowLeft) if self.query.is_empty() => {
                 self.highlight = self.highlight.saturating_sub(1)
             }
             Some(Key::ArrowRight) if self.query.is_empty() => {
                 self.highlight = (self.highlight + 1).min(last)
             }
-            Some(Key::Enter) => pick = entries.get(self.highlight).map(|e| e.0),
+            Some(Key::Enter) => pick = entries.get(self.highlight).copied(),
             _ => (),
         }
         let mut area = ScrollArea::vertical()
@@ -220,7 +318,8 @@ impl Picker {
             }
             for (row, entries) in entries.chunks(COLUMNS).enumerate() {
                 ui.horizontal(|ui| {
-                    for (column, &(symbol, title, _)) in entries.iter().enumerate() {
+                    for (column, &entry) in entries.iter().enumerate() {
+                        let (symbol, title, _) = entry;
                         let selected = row * COLUMNS + column == self.highlight;
                         let button = ui
                             .add_sized(
@@ -236,7 +335,7 @@ impl Picker {
                             button.scroll_to_me(None);
                         }
                         if button.clicked() {
-                            pick = Some(symbol);
+                            pick = Some(entry);
                         }
                     }
                 });
@@ -251,7 +350,7 @@ pub(super) fn reset(ctx: &Context, editor: Id) {
     Popup::close_id(ctx, id);
     ctx.data_mut(|d| {
         d.remove::<Picker>(id);
-        d.remove::<CCursorRange>(id);
+        d.remove::<Selection>(id);
         d.remove::<egui::text_edit::TextEditState>(id.with("search"));
     });
 }
@@ -280,9 +379,9 @@ pub(super) fn button(
     // Keep only offsets across that transition, never a copy of the draft.
     if !opened && !toggle.clicked() {
         if let Some(selected) = cursor.filter(|r| !r.is_empty() && allowed) {
-            ui.data_mut(|d| d.insert_temp(id, selected));
+            ui.data_mut(|d| d.insert_temp(id, Selection(selected)));
         } else if !toggle.has_focus() && !toggle.is_pointer_button_down_on() {
-            ui.data_mut(|d| d.remove::<CCursorRange>(id));
+            ui.data_mut(|d| d.remove::<Selection>(id));
         }
     }
     let expanded = allowed && (opened || toggle.clicked());
@@ -298,13 +397,15 @@ pub(super) fn button(
     }
     let ctx = ui.ctx();
     let selection = ui
-        .data(|d| d.get_temp::<CCursorRange>(id))
+        .data(|d| d.get_temp::<Selection>(id))
+        .map(|selection| selection.0)
         .or(cursor)
         .unwrap_or_else(|| CCursorRange::one(CCursor::end_of_str(m.composer(peer))));
     let mut picker = ui
         .data_mut(|d| d.remove_temp::<Picker>(id))
         .filter(|_| opened)
         .unwrap_or_default();
+    let mut recent = Recent::take(ctx, m.scope);
     let popup = Popup::from_toggle_button_response(&toggle)
         .id(id)
         .align(RectAlign::TOP_END)
@@ -313,8 +414,12 @@ pub(super) fn button(
         .accessible_name("Эмодзи")
         .frame(p.panel_frame(10).corner_radius(p.round))
         .show(|ui| {
-            if let Some(symbol) = picker.show(ui, p, id.with("search"), !opened) {
-                if insert(ctx, m, peer, selection, symbol) {
+            if let Some(entry) = picker.show(ui, p, id.with("search"), !opened, &mut recent) {
+                let transient = m.guard.transient(peer);
+                if insert(ctx, m, peer, selection, entry.0) {
+                    if !transient && !m.guard.transient(peer) {
+                        recent.remember(entry);
+                    }
                     ui.close();
                     return true;
                 }
@@ -325,6 +430,7 @@ pub(super) fn button(
             }
             false
         });
+    recent.store(ctx);
     if let Some(popup) = &popup
         && !popup.response.should_close()
     {

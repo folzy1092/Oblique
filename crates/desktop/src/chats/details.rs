@@ -1,6 +1,7 @@
 //! One read-only details view, docked when space allows and modal in a
 //! narrow window or split chat. It never queues a Telegram command.
 mod shared;
+pub(crate) use shared::dismiss as forget_filter;
 
 use super::{Glyph, avatar, icon};
 use crate::model::Model;
@@ -231,6 +232,9 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
         shared::jump(ui.ctx(), m, peer, id);
         return modal;
     }
+    if close {
+        shared::dismiss(ui.ctx());
+    }
     close
 }
 
@@ -247,6 +251,7 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
         || m.guard.pending.is_some()
         || !(m.primary == Some(peer) || (split && m.secondary == Some(peer)))
     {
+        shared::dismiss(ctx);
         return;
     }
     let id = egui::Id::unique(("details-modal", m.scope, peer));
@@ -264,6 +269,7 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
             content(ui, m, p, peer, true)
         });
     if result.inner || result.should_close() {
+        shared::dismiss(ctx);
         ctx.memory_mut(|mem| mem.request_focus(opener));
         ctx.request_repaint();
     } else {
