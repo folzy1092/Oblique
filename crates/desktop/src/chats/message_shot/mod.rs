@@ -362,7 +362,9 @@ fn render(
     rgba.resize(length, 0);
     let palette = Palette::of(options.theme);
     if !options.transparent {
-        for pixel in rgba.chunks_exact_mut(4) {
+        let (pixels, remainder) = rgba.as_chunks_mut::<4>();
+        debug_assert!(remainder.is_empty()); // length is area * 4 above.
+        for pixel in pixels {
             pixel.copy_from_slice(&palette.background);
         }
     }
