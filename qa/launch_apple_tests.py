@@ -22,8 +22,11 @@ def fixture(root):
     folder.mkdir(parents=True)
     archive = folder / f"{BUILD.prefix}.app.zip"
     manifest = folder / f"{BUILD.prefix}-manifest.json"
+    lock = root / "Cargo.lock"
+    lock.write_bytes(b"synthetic")
     info = dict(source_commit=COMMIT, version=BUILD.version, platform=BUILD.platform,
                 app_id=smoke.APP_ID, architecture="aarch64", target=BUILD.target,
+                source=f"{smoke.REPOSITORY}/tree/{COMMIT}", cargo_lock_sha256=smoke.digest(lock),
                 channel="development", lab=False, updates=False, notarized=False,
                 owner_signed=False, run=f"{smoke.REPOSITORY}/actions/runs/123")
     plist = smoke.macos.info(BUILD) | {"LSMinimumSystemVersion": "11.0"}
@@ -75,9 +78,10 @@ class LaunchTests(unittest.TestCase):
             archive, manifest, info = fixture(smoke.ROOT)
             self.assertEqual(smoke.package(BUILD), (archive, "MacOS/oblique", smoke.digest(archive)))
             for changed in ({"lab": True}, {"source_commit": "0" * 40}, {"run": "other"},
+                            {"source": "other"}, {"cargo_lock_sha256": "0" * 64},
                             {"native": info["native"] | {"adhoc_executable_sha256": "0" * 64}}):
                 manifest.write_text(json.dumps(info | changed), encoding="utf-8")
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, "Wrong build|Executable mismatch"):
                     smoke.package(BUILD)
             manifest.write_text(json.dumps(info), encoding="utf-8")
             archive.write_bytes(archive.read_bytes() + b"x")
@@ -103,27 +107,76 @@ class LaunchTests(unittest.TestCase):
                 smoke.StartupError, "probe unavailable"):
             smoke.observe(child, "probe", Path("work"))
         with tempfile.TemporaryDirectory() as tmp, patch("subprocess.Popen", return_value=child), \
-                patch.object(smoke, "observe"):
+                patch.object(smoke, "observe", side_effect=smoke.StartupError("probe failed")):
             child.wait.side_effect = [subprocess.TimeoutExpired("binary", 5), 0]
             with self.assertRaisesRegex(smoke.StartupError, "SIGTERM"):
-                smoke.launch("binary", "probe", Path(tmp))
+                smoke.launch("binary", "probe", Path(tmp), Mock())
             child.terminate.assert_called_once_with()
             child.kill.assert_called_once_with()
             self.assertEqual(child.wait.call_count, 2)
 
-    def test_restart_requires_the_same_private_directory_and_two_probes(self):
-        for replaced in (False, True):
+    def test_normal_quit_and_restart_require_the_same_empty_directory(self):
+        for replaced in (None, 1, 2, 3, 4):
+            children = [Mock(pid=123), Mock(pid=456)]
+            for child in children:
+                child.poll.side_effect = [None, 0]
+                child.wait.return_value = 0
             with self.subTest(replaced=replaced), tempfile.TemporaryDirectory() as tmp, \
-                    patch.object(smoke, "launch_once") as start, patch.object(smoke, "verify_profile") as check:
+                    patch("subprocess.Popen", side_effect=children) as start, \
+                    patch("subprocess.run", return_value=Mock(returncode=0)) as request, \
+                    patch.object(smoke, "observe") as observe, patch.object(smoke, "verify_profile") as check:
                 work = Path(tmp)
                 home = work / "home"
-                check.side_effect = [work.stat(), (Path(tmp).parent if replaced else work).stat()]
+                bundle = Mock()
+                old, new = work.stat(), work.parent.stat()
+                check.side_effect = [new if replaced and i >= replaced else old for i in range(5)]
                 if replaced:
                     with self.assertRaisesRegex(smoke.StartupError, "replaced"):
-                        smoke.launch("binary", "probe", work)
+                        smoke.launch("binary", "probe", work, bundle)
                 else:
-                    smoke.launch("binary", "probe", work)
-                self.assertEqual([c.args for c in start.call_args_list], [("binary", "probe", work, home)] * 2)
+                    smoke.launch("binary", "probe", work, bundle)
+                launched = children[:1] if replaced in (1, 2) else children
+                self.assertEqual([c.kwargs["cwd"] for c in start.call_args_list], [home] * len(launched))
+                self.assertEqual([c.args[0] for c in observe.call_args_list], launched)
+                self.assertEqual([c.args[0] for c in request.call_args_list],
+                                 [["probe", str(c.pid), "--quit", smoke.APP_ID, "binary"] for c in launched])
+                self.assertEqual(bundle.call_count, 2 if replaced is None else int(replaced > 1))
+                for child in launched:
+                    child.wait.assert_called_once_with(timeout=20)
+                    child.terminate.assert_not_called()
+                    child.kill.assert_not_called()
+
+    def test_refused_timed_out_or_abnormal_quit_never_restarts(self):
+        for request, code in ((1, None), (3, None), (0, None), (0, -15), (0, 1)):
+            child = Mock(pid=123)
+            child.poll.side_effect = [None, code]
+            if not request and code is None:
+                child.wait.side_effect = [subprocess.TimeoutExpired("binary", 20), 0]
+            else:
+                child.wait.return_value = code or 0
+            with self.subTest(request=request, code=code), tempfile.TemporaryDirectory() as tmp, \
+                    patch("subprocess.Popen", return_value=child) as start, \
+                    patch("subprocess.run", return_value=Mock(returncode=request)), \
+                    patch.object(smoke, "observe"), patch.object(smoke, "verify_profile"):
+                with self.assertRaisesRegex(smoke.StartupError, "quit"):
+                    smoke.launch("binary", "probe", Path(tmp), Mock())
+                self.assertEqual(start.call_count, 1)
+                self.assertEqual(child.terminate.call_count, int(code is None))
+
+    @unittest.skipUnless(os.name == "posix", "Unix profile permissions")
+    def test_private_directory_rejects_even_one_unattended_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            profile = home / "Library/Application Support" / smoke.APP_ID
+            profile.mkdir(mode=0o700, parents=True)
+            initial = smoke.verify_profile(home)
+            self.assertTrue(os.path.samestat(profile.stat(), initial))
+            os.utime(profile, ns=(initial.st_atime_ns, initial.st_mtime_ns - 5_000_000_000))
+            with self.assertRaisesRegex(smoke.StartupError, "modified"):
+                smoke.require_same_profile(initial, smoke.verify_profile(home))
+            (profile / "fixture").touch()
+            with self.assertRaisesRegex(smoke.StartupError, "contents"):
+                smoke.verify_profile(home)
 
     def test_timeout_does_not_leak_secrets_or_leave_a_child(self):
         with tempfile.TemporaryDirectory() as tmp, patch("subprocess.Popen") as popen, \
@@ -132,7 +185,7 @@ class LaunchTests(unittest.TestCase):
             child = popen.return_value
             child.poll.return_value = None
             with self.assertRaisesRegex(smoke.StartupError, "stable window"):
-                smoke.launch("binary", "probe", Path(tmp))
+                smoke.launch("binary", "probe", Path(tmp), Mock())
             home = Path(tmp) / "home"
             popen.assert_called_once_with(["binary"], cwd=home, env=smoke.environment(home), **smoke.QUIET)
             env = popen.call_args.kwargs["env"]

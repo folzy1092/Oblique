@@ -160,10 +160,13 @@ unsuccessful host-driver launch remains an open compatibility issue even if
 software rendering succeeds. The archive contains no extra graphics driver.
 
 Each probe launches the same executable twice. Both windows must be
-visible, and the application data directory must remain empty and keep
-its identity. The macOS probe terminates its own child after observation.
-Windows closes the window and checks the exit code. A failed second
-launch fails the job.
+visible. The application data directory must remain empty and keep its
+identity and modification time across observations. On macOS the probe
+matches the PID, bundle ID and executable before requesting normal quit
+through AppKit. On Windows it rechecks the PID and thread that own the
+window before sending WM_CLOSE. Each successful launch must exit with
+code zero. File checks run before launch, between runs and after exit.
+Signals are reserved for cleanup after a failed probe.
 
 Both checks require a clean, disposable hosted machine. Neither enters a
 passphrase, opens the user's profile, or requests a Telegram connection.

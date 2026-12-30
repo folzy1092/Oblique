@@ -2,6 +2,7 @@
 """Only synthetic files, processes and Windows API responses are used here."""
 import contextlib
 import ctypes as C
+from ctypes import wintypes as W
 import io
 import json
 import os
@@ -127,7 +128,10 @@ class WindowsLaunch(unittest.TestCase):
         data.mkdir(parents=True)
         with self.assertRaisesRegex(RuntimeError, "Existing"):
             launch.check_profile(self.root, False)
-        launch.check_profile(self.root, True)
+        initial = launch.check_profile(self.root, True)
+        os.utime(data, ns=(initial.st_atime_ns, initial.st_mtime_ns - 5_000_000_000))
+        with self.assertRaisesRegex(RuntimeError, "modified"):
+            launch.check_profile(self.root, True, previous=initial)
         (data / "fixture").write_bytes(b"x")
         with self.assertRaisesRegex(RuntimeError, "contents"):
             launch.check_profile(self.root, True)
@@ -142,6 +146,11 @@ class WindowsLaunch(unittest.TestCase):
 
     def test_restart_failure_cannot_trigger_driver_substitution(self):
         data = self.root / "folzy1092/Oblique/data"
+        exe = self.root / "package/oblique.exe"
+        exe.parent.mkdir()
+        exe.write_bytes(pe_fixture())
+        hashes = {exe.name: launch.digest(exe)}
+
         def sequence(*args):
             if data.exists():
                 return False
@@ -150,11 +159,108 @@ class WindowsLaunch(unittest.TestCase):
 
         with patch.object(launch, "probe", side_effect=sequence) as start:
             with self.assertRaisesRegex(RuntimeError, "reopen"):
-                launch.check_windows("exe", self.root, False)
+                launch.check_windows(exe, self.root, False, hashes)
             self.assertEqual(start.call_count, 2)
         with patch.object(launch, "probe", return_value=True) as start:
-            self.assertTrue(launch.check_windows("exe", self.root, True))
+            self.assertTrue(launch.check_windows(exe, self.root, True, hashes))
             self.assertEqual(start.call_count, 2)
+
+    def test_changed_runtime_cannot_be_relaunched(self):
+        (self.root / "folzy1092/Oblique/data").mkdir(parents=True)
+        for changed in ("oblique.exe", "opengl32.dll", "extra"):
+            with self.subTest(file=changed), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp).resolve()
+                exe = folder / "oblique.exe"
+                exe.write_bytes(pe_fixture())
+                (folder / "opengl32.dll").write_bytes(b"fixture")
+                hashes = {p.name: launch.digest(p) for p in folder.iterdir()}
+
+                def change(*args):
+                    (folder / changed).write_bytes(b"changed")
+                    return True
+
+                with patch.object(launch, "probe", side_effect=change) as start, \
+                        self.assertRaisesRegex(RuntimeError, "launch files|Launch file changed"):
+                    launch.check_windows(exe, self.root, True, hashes)
+                self.assertEqual(start.call_count, 1)
+
+    def test_close_rechecks_owner_before_posting_to_window_or_error_dialog(self):
+        for caption in ("Oblique", "Не удалось открыть Oblique"):
+            for owner, thread in ((123, 42), (321, 42), (123, 99), (0, 0)):
+                user = Mock()
+                identities = iter([(123, 42), (owner, thread)])
+
+                def identify(hwnd, result):
+                    pid, tid = next(identities)
+                    C.cast(result, C.POINTER(W.DWORD)).contents.value = pid
+                    return tid
+
+                def bounds(hwnd, result):
+                    box = C.cast(result, C.POINTER(W.RECT)).contents
+                    box.right, box.bottom = 640, 480
+                    return True
+
+                user.EnumWindows.side_effect = lambda visit, _: visit(7, 0)
+                user.GetWindowThreadProcessId.side_effect = identify
+                user.GetWindowTextW.side_effect = lambda _, buf, size: setattr(buf, "value", caption)
+                user.GetClientRect.side_effect = bounds
+                user.IsHungAppWindow.return_value = False
+                with self.subTest(caption=caption, owner=owner, thread=thread), \
+                        patch.object(C, "WinDLL", create=True, return_value=user), \
+                        patch.object(C, "WINFUNCTYPE", create=True, return_value=lambda fn: fn):
+                    allowed = (owner, thread) == (123, 42)
+                    self.assertEqual(launch.own_window(123, close=True), allowed and caption == "Oblique")
+                    if allowed:
+                        user.PostMessageW.assert_called_once_with(7, 0x0010, 0, 0)
+                    else:
+                        user.PostMessageW.assert_not_called()
+
+    @patch("launch_windows.own_window", return_value=True)
+    @patch("launch_windows.subprocess.Popen")
+    def test_profile_must_stay_empty_while_window_is_open(self, spawn, window):
+        data = self.root / "folzy1092/Oblique/data"
+        data.mkdir(parents=True)
+        proc = spawn.return_value
+        proc.poll.return_value = None
+        with patch("time.sleep", side_effect=lambda _: (data / "fixture").touch()), \
+                self.assertRaisesRegex(RuntimeError, "contents"):
+            launch.probe(Path("oblique.exe"), False, self.root)
+        window.assert_called_once_with(proc.pid)
+        proc.terminate.assert_called_once_with()
+
+    @patch("launch_windows.time.sleep")
+    @patch("launch_windows.own_window", return_value=True)
+    @patch("launch_windows.subprocess.Popen")
+    def test_close_may_not_replace_empty_profile(self, spawn, window, _):
+        data = self.root / "folzy1092/Oblique/data"
+        data.mkdir(parents=True)
+        proc = spawn.return_value
+        proc.poll.side_effect = [None, None, 0]
+
+        def close(timeout):
+            data.rename(self.root / "previous")
+            data.mkdir()
+            return 0
+
+        proc.wait.side_effect = close
+        with self.assertRaisesRegex(RuntimeError, "replaced"):
+            launch.probe(Path("oblique.exe"), False, self.root)
+        window.assert_called_with(proc.pid, close=True)
+        proc.terminate.assert_not_called()
+
+    @patch("launch_windows.time.sleep")
+    @patch("launch_windows.own_window", return_value=True)
+    @patch("launch_windows.subprocess.Popen")
+    def test_exit_after_close_must_be_clean_even_on_host_graphics(self, spawn, window, _):
+        (self.root / "folzy1092/Oblique/data").mkdir(parents=True)
+        proc = spawn.return_value
+        proc.poll.side_effect = [None, None, 1]
+        proc.wait.return_value = 1
+        with self.assertRaisesRegex(RuntimeError, "Nonzero exit"):
+            launch.probe(Path("oblique.exe"), False, self.root)
+        window.assert_called_with(proc.pid, close=True)
+        proc.wait.assert_called_once_with(timeout=20)
+        proc.terminate.assert_not_called()
 
     @patch("launch_windows.time.sleep")
     @patch("launch_windows.own_window", return_value=True)
@@ -165,8 +271,9 @@ class WindowsLaunch(unittest.TestCase):
         proc.wait.return_value = 0
         spawn.return_value = proc
         exe = Path("test") / "oblique.exe"
+        (self.root / "folzy1092/Oblique/data").mkdir(parents=True)
         with patch.dict(launch.os.environ, {"TOKEN": "synthetic", "GALLIUM_DRIVER": "other"}):
-            self.assertTrue(launch.probe(exe, False))
+            self.assertTrue(launch.probe(exe, False, self.root))
         self.assertEqual(spawn.call_args.args, ([exe],))
         self.assertNotIn("TOKEN", spawn.call_args.kwargs["env"])
         self.assertNotIn("GALLIUM_DRIVER", spawn.call_args.kwargs["env"])
@@ -177,11 +284,11 @@ class WindowsLaunch(unittest.TestCase):
     @patch("launch_windows.subprocess.Popen")
     def test_only_native_window_failure_allows_mesa_retry(self, spawn, window):
         spawn.return_value.poll.return_value = 1
-        self.assertFalse(launch.probe(Path("oblique.exe"), False))
+        self.assertFalse(launch.probe(Path("oblique.exe"), False, self.root))
         for code, mesa in [(0, False), (2, False), (101, False), (0xc0000005, False), (1, True)]:
             spawn.return_value.poll.return_value = code
             with self.subTest(code=code), self.assertRaisesRegex(RuntimeError, "early exit"):
-                launch.probe(Path("oblique.exe"), mesa)
+                launch.probe(Path("oblique.exe"), mesa, self.root)
         window.assert_not_called()
 
 

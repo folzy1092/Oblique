@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// One metadata check. Never request pixels, window titles or accessibility access.
+// Never request pixels, window titles, keyboard events or accessibility access.
+import AppKit
 import CoreGraphics
 import Foundation
 
-guard CommandLine.arguments.count == 2, let pid = Int32(CommandLine.arguments[1]), pid > 0,
+let args = CommandLine.arguments
+let quit = args.count == 5 && args[2] == "--quit"
+guard args.count == 2 || quit, let pid = Int32(args[1]), pid > 0,
       let windows = CGWindowListCopyWindowInfo(
         [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
       ) as? [NSDictionary] else { exit(2) }
@@ -18,6 +21,17 @@ for window in windows {
 
     // Ignore helper windows, off-display frames and tiny slivers at a screen edge.
     let visible = rect.intersection(CGDisplayBounds(CGMainDisplayID()))
-    if !visible.isNull && visible.width >= 560 && visible.height >= 360 { exit(0) }
+    guard !visible.isNull && visible.width >= 560 && visible.height >= 360 else { continue }
+    if !quit { exit(0) }
+
+    // Ask only the just-observed instance to quit normally. Python waits for
+    // the original child and checks its exit status before allowing a restart.
+    let expected = URL(fileURLWithPath: args[4]).resolvingSymlinksInPath()
+    guard let app = NSRunningApplication(processIdentifier: pid),
+          !app.isTerminated, app.processIdentifier == pid,
+          app.bundleIdentifier == args[3],
+          app.executableURL?.resolvingSymlinksInPath() == expected,
+          app.terminate() else { exit(3) }
+    exit(0)
 }
 exit(1)

@@ -102,7 +102,7 @@ def known_local_app_data():
     return local
 
 
-def check_profile(local, created):
+def check_profile(local, created, previous=None):
     require(local == Path(os.environ["LOCALAPPDATA"]) and local.is_dir()
             and local.resolve(strict=True) == local, "Unexpected local app data directory")
     parent = local / "folzy1092" / "Oblique"
@@ -120,6 +120,11 @@ def check_profile(local, created):
             require(created, "Existing profile, skipping launch")
     require(list(parent.iterdir()) == [data] and not any(data.iterdir()),
             "Unexpected profile contents")
+    if previous is not None:
+        require(os.path.samestat(previous, info), "App replaced the private directory")
+        # A file created and removed between observations can leave only a timestamp change.
+        require(previous.st_mtime_ns == info.st_mtime_ns, "App modified the private directory")
+    return info  # lstat of the empty data directory
 
 
 def own_window(pid, close=False):
@@ -135,23 +140,30 @@ def own_window(pid, close=False):
     user.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
     found = False
 
+    def request_close(hwnd, thread):
+        # A handle can go stale while we inspect the window. Recheck both
+        # process and thread immediately before posting WM_CLOSE.
+        owner = W.DWORD()
+        return (user.GetWindowThreadProcessId(hwnd, C.byref(owner)) == thread
+                and owner.value == pid and bool(user.PostMessageW(hwnd, 0x0010, 0, 0)))
+
     @callback
     def visit(hwnd, _):
         nonlocal found
         owner = W.DWORD()
-        user.GetWindowThreadProcessId(hwnd, C.byref(owner))
-        if owner.value != pid or not user.IsWindowVisible(hwnd):
+        thread = user.GetWindowThreadProcessId(hwnd, C.byref(owner))
+        if not thread or owner.value != pid or not user.IsWindowVisible(hwnd):
             return True
         title = C.create_unicode_buffer(128)
         user.GetWindowTextW(hwnd, title, len(title))
         if title.value == "Не удалось открыть Oblique":
             # This exact dialog belongs to the newly launched child only.
-            user.PostMessageW(hwnd, 0x0010, 0, 0)
+            request_close(hwnd, thread)
             return False
         box = W.RECT()
         if (title.value == "Oblique" and not user.IsHungAppWindow(hwnd)
                 and user.GetClientRect(hwnd, C.byref(box)) and box.right >= 360 and box.bottom >= 300):
-            found = not close or bool(user.PostMessageW(hwnd, 0x0010, 0, 0))
+            found = not close or request_close(hwnd, thread)
             return False
         return True
 
@@ -159,7 +171,7 @@ def own_window(pid, close=False):
     return found
 
 
-def probe(exe, mesa):
+def probe(exe, mesa, local):
     env = {k: os.environ[k] for k in (
         "SYSTEMROOT", "WINDIR", "PATH", "COMSPEC", "TMP", "TEMP",
         "APPDATA", "LOCALAPPDATA", "USERPROFILE") if k in os.environ}
@@ -177,10 +189,13 @@ def probe(exe, mesa):
                 require(code == 1 and not mesa, f"Unexpected early exit, code {code}")
                 return False
             if own_window(child.pid):
+                original = check_profile(local, created=True)
                 time.sleep(2)
+                check_profile(local, created=True, previous=original)
                 require(child.poll() is None and own_window(child.pid, close=True),
                         "Window did not stay responsive")
                 require(child.wait(timeout=20) == 0, "Nonzero exit after window close")
+                check_profile(local, created=True, previous=original)
                 print("Release window visible, responsive and closed normally.",
                       "Software GL requested." if mesa else "Host graphics.")
                 return True
@@ -192,17 +207,28 @@ def probe(exe, mesa):
             child.wait(timeout=10)
 
 
-def check_windows(exe, local, mesa):
+def check_windows(exe, local, mesa, hashes):
+    def check_files():
+        require(exe.parent.resolve(strict=True) == exe.parent and
+                {p.name for p in exe.parent.iterdir()} == set(hashes), "Unexpected launch files")
+        for name, expected in hashes.items():
+            path = exe.parent / name
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode) and
+                    not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    and digest(path) == expected, "Launch file changed")
+
+    check_files()
     check_profile(local, created=mesa)
-    success = probe(exe, mesa)
-    check_profile(local, created=True)
+    success = probe(exe, mesa, local)
+    original = check_profile(local, created=True)
+    check_files()
     if not success:
         return False
-    data = local / "folzy1092" / "Oblique" / "data"
-    original = data.stat()
-    require(probe(exe, mesa), "Failed to reopen the same empty profile")
-    check_profile(local, created=True)
-    require(os.path.samestat(original, data.stat()), "Restart replaced the private directory")
+    check_profile(local, created=True, previous=original)
+    require(probe(exe, mesa, local), "Failed to reopen the same empty profile")
+    check_files()
+    check_profile(local, created=True, previous=original)
     print("Restart preserved the same empty profile.")
     return True
 
@@ -214,14 +240,17 @@ def main():
     version = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
     binary = package(Build(version, "windows-x64", os.environ["GITHUB_SHA"], 0))
     with tempfile.TemporaryDirectory() as work:
-        exe = Path(work) / "oblique.exe"
+        exe = Path(work).resolve(strict=True) / "oblique.exe"
         exe.write_bytes(binary)
+        hashes = {exe.name: verify.digest(binary)}
         if mesa:
             for library in ("opengl32.dll", "libgallium_wgl.dll"):
                 src = Path(os.environ["RUNNER_TEMP"]) / "oblique-ci-gl" / library
-                (exe.parent / library).write_bytes(src.read_bytes())
+                payload = src.read_bytes()
+                hashes[library] = verify.digest(payload)
+                (exe.parent / library).write_bytes(payload)
         local = known_local_app_data()
-        if not check_windows(exe, local, mesa):
+        if not check_windows(exe, local, mesa, hashes):
             print("::warning::Native window startup returned 1. Retrying with the pinned software driver.")
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
                 print("fallback=true", file=out)
