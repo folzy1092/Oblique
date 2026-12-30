@@ -207,6 +207,7 @@ mod tests {
         let peer = PeerId(id);
         m.indices.insert(peer, m.dialogs.len());
         m.dialogs.push(Dialog {
+            mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
             group: None,
             peer,
             title: format!("test {id}"),

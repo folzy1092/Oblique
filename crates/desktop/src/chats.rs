@@ -2,6 +2,7 @@ mod bubbles;
 mod calls;
 mod details;
 pub(crate) use details::forget_filter;
+mod dialog_mute;
 mod double_click;
 pub(crate) mod emoji;
 mod filters;
@@ -471,6 +472,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let visible = ui.available_height().max(height);
     let mut picked = None;
     let n = m.filtered.len();
+    let mut mutes = dialog_mute::Badges::new();
     let rows = n + usize::from(m.page() != DialogPage::End);
     let salt = ("dialogs", m.scope, m.archived, m.dialog_filter());
     let mut dialogs_scroll_area = ScrollArea::vertical();
@@ -629,10 +631,18 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                             p.primary,
                         );
                     }
-                    let painter = ui.painter_at(Rect::from_min_max(
+                    let mut painter = ui.painter_at(Rect::from_min_max(
                         pos2(x, r.top()),
                         pos2(right, r.bottom()),
                     ));
+                    let preview_clip = painter.clip_rect();
+                    if ui.is_rect_visible(r)
+                        && let Some(until) = mutes
+                            .now()
+                            .and_then(|now| m.dialog_muted_until(d.peer, now))
+                    {
+                        mutes.paint(ui, &response, d.pinned, p.muted, until, &mut painter);
+                    }
                     painter.text(
                         pos2(x, center.y - 10.),
                         Align2::LEFT_CENTER,
@@ -640,6 +650,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         FontId::proportional(16.),
                         p.chat_name,
                     );
+                    painter.set_clip_rect(preview_clip);
                     let draft = m.drafts.get(&d.peer.0).filter(|d| !d.is_empty());
                     let preview = if m.guard.transient(d.peer) {
                         Cow::Borrowed("Черновик только в памяти")
@@ -656,6 +667,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                 }
             },
         );
+    mutes.schedule(ui.ctx());
     // Capture the next frame's position, including input processed after painting.
     m.capture_dialog_anchor(scroll.state.clamped_offset().y, stride);
     if let Some((peer, pointer)) = picked {

@@ -995,6 +995,7 @@ mod documents;
 mod encrypted;
 mod forward;
 mod mutations;
+mod mute;
 mod paging;
 mod preflight;
 mod reaction_counts;
