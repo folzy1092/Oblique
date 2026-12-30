@@ -726,6 +726,7 @@ impl App {
                         users: Some(tg::dialog_mute::MuteSetting::Audible),
                         groups: Some(tg::dialog_mute::MuteSetting::Forever),
                         channels: Some(tg::dialog_mute::MuteSetting::Forever),
+                        owner: None,
                     }),
                 ),
                 Command::History { peer, .. } => {

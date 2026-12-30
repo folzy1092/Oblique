@@ -1,10 +1,11 @@
 //! Presentation state belongs to exactly one generation of one local account.
 use crate::profile::Drafts;
 use oblique_telegram::{
-    Auth, Command, Dialog, Event, Message, MessageId, NotifyDefaults, PeerId, QrImage, Scope,
-    SendOptions,
+    Auth, Command, Dialog, Event, Failure, Message, MessageId, NotifyDefaults, PeerId, QrImage,
+    Scope, SendOptions,
 };
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 mod deleted;
@@ -317,6 +318,8 @@ pub struct Model {
     /// What chats inherit, as far as this connection knows.
     notify_defaults: NotifyDefaults,
     notify_asked: bool,
+    /// After a refusal: when to ask again, and how often it was refused.
+    notify_retry: (Option<Instant>, u8),
     pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
@@ -371,6 +374,7 @@ impl Model {
             qr: None,
             notify_defaults: Default::default(),
             notify_asked: false,
+            notify_retry: Default::default(),
             typing: Default::default(),
             incoming_call: None,
             dialogs: vec![],
@@ -420,9 +424,15 @@ impl Model {
     }
 
     /// Once per connection, after the first chats and what they asked for.
+    /// Called for every frame, which is soon enough for a delayed repeat.
     pub(crate) fn request_notify_defaults(&mut self) {
-        if self.auth == Auth::Authorized && !self.notify_asked && !self.dialogs.is_empty() {
+        let due = match self.notify_retry.0 {
+            Some(at) => at <= Instant::now(),
+            None => !self.notify_asked,
+        };
+        if self.auth == Auth::Authorized && due && !self.dialogs.is_empty() {
             self.notify_asked = true;
+            self.notify_retry.0 = None;
             self.commands.push(Command::NotifyDefaults);
         }
     }
@@ -431,7 +441,10 @@ impl Model {
     /// assumed until the server has named them.
     pub(crate) fn dialog_muted_until(&self, peer: PeerId, now: i64) -> Option<i64> {
         use oblique_telegram::dialog_mute::{MuteState, UnixTime};
-        if self.auth != Auth::Authorized || self.group_unavailable(peer) {
+        if self.auth != Auth::Authorized
+            || self.group_unavailable(peer)
+            || self.notify_defaults.without_badge(peer)
+        {
             return None;
         }
         let dialog = self.dialog(peer)?;
@@ -1061,6 +1074,7 @@ impl Model {
                     self.split_pick = false;
                     self.notify_defaults = Default::default();
                     self.notify_asked = false;
+                    self.notify_retry = Default::default();
                     self.send_options = HashMap::new();
                     self.send_requested = HashMap::new();
                     self.reads = HashMap::new();
@@ -1117,6 +1131,13 @@ impl Model {
             {
                 self.network_error(error)
             }
+            // Without this the account would go offline and never say why.
+            Event::NotifyDefaultsFailed(
+                error @ (Failure::Revoked
+                | Failure::ConflictingSession
+                | Failure::Credentials
+                | Failure::Vault(_)),
+            ) if self.auth == Auth::Offline => self.network_error(error),
             _ if self.auth != Auth::Authorized => (),
             Event::EditChecked { peer, id, request } => {
                 crate::actions::edit_checked(self, peer, id, request)
@@ -1216,9 +1237,19 @@ impl Model {
                     self.notify_asked = false;
                 }
                 self.notify_defaults = defaults;
+                self.notify_retry = Default::default();
             }
-            // The marks stay as they are. The next connection asks again.
-            Event::NotifyDefaultsFailed => (),
+            // The marks stay as they are. Try again, but not for ever.
+            Event::NotifyDefaultsFailed(error) => {
+                let wait = match error {
+                    Failure::FloodWait(seconds) => u64::from(seconds) + 1,
+                    _ => 60,
+                };
+                let refused = self.notify_retry.1 + 1;
+                let again = (refused < 3)
+                    .then(|| Instant::now().checked_add(Duration::from_secs(wait.max(60))));
+                self.notify_retry = (again.flatten(), refused.min(3));
+            }
             Event::Groups(changes) => {
                 let single = changes.len() == 1;
                 let mut refilter = false;
@@ -1545,6 +1576,7 @@ pub mod fixture {
                             admin: Box::new([]),
                             personal: None,
                             defaults: None,
+                            community: false,
                         })
                         .into(),
                     );
@@ -1804,8 +1836,25 @@ mod tests {
             assert!(!marked(&m));
         }
         m.ingest(scope(), set(DialogMute::Inherit));
-        m.ingest(scope(), Event::NotifyDefaultsFailed);
+        m.ingest(scope(), Event::NotifyDefaultsFailed(Failure::Server));
         assert!(marked(&m), "a refused refresh keeps the last answer");
+        // The owner's chat with themselves never carries the mark.
+        let saved = NotifyDefaults {
+            users: Some(MuteSetting::Forever),
+            owner: Some(PeerId(3)),
+            ..Default::default()
+        };
+        m.ingest(scope(), Event::NotifyDefaults(saved));
+        assert!(!marked(&m));
+        assert!(m.dialog_muted_until(PeerId(4), 50).is_none());
+        m.ingest(
+            scope(),
+            Event::DialogMute {
+                peer: PeerId(4),
+                mute: DialogMute::Inherit,
+            },
+        );
+        assert!(m.dialog_muted_until(PeerId(4), 50).is_some());
         let until = MuteSetting::from_protocol(1200).unwrap();
         m.ingest(scope(), defaults(Some(until)));
         assert_eq!(m.dialog_muted_until(PeerId(3), 1199), Some(1200));
@@ -1817,7 +1866,7 @@ mod tests {
         assert!(!marked(&m));
         assert_eq!(asked(&mut m), 1);
         m.ingest(scope(), defaults(None));
-        m.ingest(scope(), Event::NotifyDefaultsFailed);
+        m.ingest(scope(), Event::NotifyDefaultsFailed(Failure::Busy));
         assert_eq!(asked(&mut m), 0);
 
         // Another account or connection knows nothing about it.
@@ -1835,6 +1884,59 @@ mod tests {
         m.ingest(scope(), set(DialogMute::Inherit));
         assert!(!marked(&m));
         assert_eq!(asked(&mut m), 1);
+    }
+
+    #[test]
+    fn a_refused_reading_of_the_settings_is_repeated_later_and_only_twice() {
+        let mut m = Model::new(scope());
+        m.ingest(scope(), Event::Auth(Auth::Authorized));
+        m.ingest(scope(), page(false, 1..=4, false));
+        let asked = |m: &mut Model| {
+            m.commands.clear();
+            m.request_notify_defaults();
+            m.commands.len()
+        };
+        assert_eq!(asked(&mut m), 1);
+        let minute = Duration::from_secs(60);
+        for (refusal, wait) in [
+            (Failure::Server, minute),
+            (Failure::FloodWait(900), minute * 15),
+        ] {
+            let before = Instant::now();
+            m.ingest(scope(), Event::NotifyDefaultsFailed(refusal));
+            assert_eq!(asked(&mut m), 0, "not at once");
+            let at = m.notify_retry.0.unwrap();
+            assert!(at >= before + wait && at <= Instant::now() + wait + minute);
+            m.notify_retry.0 = Some(before);
+            assert_eq!(asked(&mut m), 1);
+            assert_eq!(asked(&mut m), 0);
+        }
+        m.ingest(scope(), Event::NotifyDefaultsFailed(Failure::Server));
+        assert!(m.notify_retry.0.is_none());
+        assert_eq!(asked(&mut m), 0);
+        assert!(m.notice.is_none() && !m.error, "nobody asked for it");
+        // The next connection starts again.
+        m.ingest(scope(), Event::Auth(Auth::Offline));
+        m.ingest(scope(), Event::Auth(Auth::Authorized));
+        m.ingest(scope(), page(false, 1..=4, false));
+        assert_eq!(asked(&mut m), 1);
+    }
+
+    #[test]
+    fn a_session_ended_by_the_background_request_says_why() {
+        for (error, told) in [
+            (Failure::Revoked, true),
+            (Failure::ConflictingSession, true),
+            (Failure::Offline, false),
+            (Failure::Stale, false),
+        ] {
+            let mut m = Model::new(scope());
+            m.ingest(scope(), Event::Auth(Auth::Authorized));
+            m.ingest(scope(), Event::Auth(Auth::Offline));
+            m.ingest(scope(), Event::NotifyDefaultsFailed(error));
+            let expected = told.then(|| crate::errors::network(error));
+            assert_eq!(m.notice, expected);
+        }
     }
 
     #[test]

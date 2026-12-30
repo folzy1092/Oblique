@@ -20,6 +20,7 @@ fn the_first_frame_with_chats_asks_what_they_inherit() {
             admin: Box::new([]),
             personal: None,
             defaults: None,
+            community: false,
         })
         .into(),
     );

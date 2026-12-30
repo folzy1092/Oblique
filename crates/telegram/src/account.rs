@@ -751,9 +751,13 @@ impl<'a> Connected<'a> {
                 Ok(event) => event,
                 // Nobody asked for this request, so its trouble must not take
                 // the account offline. A later command finds a dead connection.
-                Err(Failure::Server | Failure::Timeout | Failure::Protocol) => {
-                    Event::NotifyDefaultsFailed
-                }
+                Err(
+                    error @ (Failure::Server
+                    | Failure::Timeout
+                    | Failure::Protocol
+                    | Failure::Offline
+                    | Failure::Proxy),
+                ) => Event::NotifyDefaultsFailed(error),
                 Err(error) => return Err(error),
             },
             Command::History {

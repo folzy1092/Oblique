@@ -351,8 +351,8 @@ pub enum Event {
     },
     /// Presentation only, like `DialogMute`. Replaces all three categories.
     NotifyDefaults(NotifyDefaults),
-    /// The user did not ask for them, so this needs no message.
-    NotifyDefaultsFailed,
+    /// The user did not ask for them. Only the end of a session needs a message.
+    NotifyDefaultsFailed(Failure),
     /// Presentation only. Never changes notification delivery or send options.
     DialogMute {
         peer: PeerId,
@@ -901,7 +901,7 @@ impl FailureScope {
                 error,
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
-            Self::NotifyDefaults => Event::NotifyDefaultsFailed,
+            Self::NotifyDefaults => Event::NotifyDefaultsFailed(error),
             Self::Send(peer, request) => Event::SendFailed {
                 peer,
                 request,
