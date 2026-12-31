@@ -9,6 +9,7 @@ use std::{
     io::{self, ErrorKind},
     os::unix::fs::MetadataExt,
     path::Path,
+    sync::{Mutex, PoisonError},
 };
 
 pub fn free(folder: &Path) -> io::Result<u64> {
@@ -90,8 +91,10 @@ pub fn publish(file: File, from: &Path, name: &str) -> io::Result<Option<String>
 }
 
 /// For a file system which cannot promise to replace nothing. Another program
-/// can still take the name between the two calls.
+/// can still take the name between the two calls, but no other file of ours.
 fn rename_if_free(from: &Path, to: &Path) -> io::Result<()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     match fs::symlink_metadata(to) {
         Ok(_) => Err(ErrorKind::AlreadyExists.into()),
         Err(error) if error.kind() == ErrorKind::NotFound => fs::rename(from, to),
@@ -126,6 +129,27 @@ mod tests {
         let saved = publish(File::open(&free).unwrap(), &free, "taken").unwrap();
         assert_eq!(saved.unwrap(), "taken (2)");
         assert_eq!(fs::read(&taken).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn two_files_which_end_together_do_not_replace_each_other() {
+        let folder = tempfile::tempdir().unwrap();
+        let [one, two, name] = ["one", "two", "name"].map(|name| folder.path().join(name));
+        let start = std::sync::Barrier::new(2);
+        let rename = |part: &Path| {
+            start.wait();
+            rename_if_free(part, &name).is_ok()
+        };
+        for _ in 0..300 {
+            fs::write(&one, "").unwrap();
+            fs::write(&two, "").unwrap();
+            let done = std::thread::scope(|scope| {
+                let other = scope.spawn(|| rename(&two));
+                [rename(&one), other.join().unwrap()]
+            });
+            assert!(done[0] != done[1] && one.exists() != two.exists());
+            fs::remove_file(&name).unwrap();
+        }
     }
 
     #[test]
