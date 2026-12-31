@@ -912,3 +912,82 @@ fn external_edit_modal_revokes_an_inflight_quote() {
     assert_eq!(ticket.strong_count(), 0);
     assert!(model.text_selection.blocked(peer));
 }
+
+#[test]
+fn actual_ordinary_body_click_acknowledges_only_after_release() {
+    use eframe::egui::{Event, Modifiers, PointerButton, Shape};
+    use oblique_telegram::Command;
+    let ctx = Context::default();
+    let mut model = crate::model::Model::new(key().scope);
+    crate::model::fixture::load(&mut model, 3, 5);
+    let peer = model.primary.unwrap();
+    let body = "An ordinary visible message";
+    model
+        .timelines
+        .get_mut(&peer)
+        .unwrap()
+        .rows
+        .back_mut()
+        .unwrap()
+        .text = body.into();
+    model.timelines.get_mut(&peer).unwrap().passive = true;
+    model.dialogs[model.indices[&peer]].unread = 5;
+    let mut settings = crate::profile::Settings::default();
+    let mut time = 0.;
+    let mut draw = |m: &mut crate::model::Model, events| {
+        time += 0.05;
+        let p = settings.theme.palette(false);
+        let mut out = ctx.run_ui(
+            RawInput {
+                focused: true,
+                time: Some(time),
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1500., 760.))),
+                ..Default::default()
+            },
+            |ui| {
+                p.apply(ui);
+                super::super::render(ui, m, &mut settings, p, &mut Default::default());
+            },
+        );
+        let point = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == body => {
+                Some(t.pos + t.galley.pos_from_cursor(CCursor::new(4)).center().to_vec2())
+            }
+            _ => None,
+        });
+        out.textures_delta.clear();
+        point
+    };
+    let mut point = None;
+    for _ in 0..4 {
+        point = draw(&mut model, vec![]);
+    }
+    let pos = point.expect("actual ordinary body");
+    model.commands.clear();
+    let click = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    draw(&mut model, vec![Event::PointerMoved(pos), click(true)]);
+    assert!(model.timelines[&peer].passive);
+    assert!(
+        model
+            .commands
+            .iter()
+            .all(|c| !matches!(c, Command::Read { .. }))
+    );
+    draw(&mut model, vec![click(false)]);
+    assert!(!model.timelines[&peer].passive);
+    assert_eq!(
+        model
+            .commands
+            .iter()
+            .filter(|c| matches!(c, Command::Read {peer: p, ..} if *p == peer))
+            .count(),
+        1
+    );
+    assert!(!model.text_selection.has_pending(peer));
+}
