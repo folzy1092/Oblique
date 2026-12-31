@@ -12,6 +12,7 @@ impl Timeline {
     pub(crate) fn lacks(&self, id: MessageId) -> bool {
         let from = self.rows.front().map(|row| row.id.0);
         !self.refreshing_head
+            && self.covered(id)
             && !self.has(id)
             && (self.end || from.is_some_and(|first| first < id.0))
     }

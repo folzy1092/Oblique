@@ -221,7 +221,8 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 - В личном чате и обычной группе можно удалить сообщение у себя или у всех.
   Если Telegram разрешает второе, флажок «Также удалить у собеседника» или
   «Удалить у всех участников» сразу установлен, и его можно снять.
-- Бот уже получил сообщение, поэтому оно исчезнет только из вашей истории.
+- В чате с ботом сообщение исчезает только из вашей истории. Ваше сообщение бот
+  уже получил.
 - В супергруппе и канале сообщение исчезает у всех.
 - Из «Избранного» оно исчезает на всех ваших устройствах.
 
@@ -229,9 +230,11 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 Публикацию, за которую ещё не пришла оплата, Oblique не удаляет.
 
 Кнопка «Удалить» включается через полсекунды, а Enter сразу после открытия
-окна выбирает «Отмена». Вопрос закрывается, если сообщение изменилось или уже
-удалено, окно стало неактивным, экран заблокирован или связь пропала. Если имя
-чата или текст скрыты режимом стримера, подтвердить удаление нельзя.
+окна выбирает «Отмена». Если окно на миг зависло и непонятно, какую кнопку вы
+нажали, Oblique ничего не удаляет и ждёт нового ответа. Флажок он при этом может
+снять, чтобы не удалить лишнего. Вопрос закрывается, если сообщение изменилось
+или уже удалено, окно стало неактивным, экран заблокирован или связь пропала.
+Если имя чата или текст скрыты режимом стримера, подтвердить удаление нельзя.
 
 Сообщение остаётся на экране, пока Telegram не ответит. До ответа нельзя удалить
 другое сообщение или сменить аккаунт, а блокировка и закрытие программы ждут его.
@@ -882,11 +885,14 @@ whatever kind it is. In a supergroup or a channel the messages of others need
 the right to delete them. Oblique first asks Telegram who can lose the message,
 and the question then says it. In a private chat or an ordinary group a box
 decides whether the other side loses it too. The box is there only if Telegram
-allows that, and it is ticked at first. A bot has the message already.
+allows that, and it is ticked at first. In a chat with a bot the message only
+leaves your own history, and the bot has already got what you wrote.
 A supergroup or a channel loses it for everyone, and Saved Messages on all your
 devices. Of an album only the chosen message goes. A post whose payment has not
 arrived yet is not deleted here. **Удалить** works after half a second, and Enter
-right after the question has opened means no. The question closes when the
+right after the question has opened means no. If the window was stuck and it is
+unclear which button a click was meant for, nothing is deleted, the box may be
+unticked, and the question waits for a new answer. The question closes when the
 message changes, the window loses the focus, the screen is locked or the
 connection breaks. It cannot be confirmed while streamer mode hides the chat or
 the text. The message stays on the screen until Telegram answers. Until then no

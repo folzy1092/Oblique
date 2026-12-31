@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The question about one message inside the whole program.
-use super::chat_removal::{notice, poll, press, shown, unlock};
+use super::chat_removal::{self, notice, poll, press, shown, unlock};
+use super::desktop::{UNSEEN, seen, unseen};
 use super::*;
 use crate::chats::deletion::{self, COPY_LEFT, NOT_DELETED, UNKNOWN, WAIT};
 use std::sync::Weak;
@@ -91,6 +92,27 @@ fn another_page_the_lock_and_another_account_withdraw_the_question() {
         }
         assert!(lab.app.model.deletion.is_none(), "{case}");
         assert!(lab.app.model.commands.is_empty(), "{case}");
+    }
+}
+
+/// Nobody can see it there, and a click after the return would be an answer to
+/// a question from long ago.
+#[test]
+fn a_window_which_was_away_comes_back_without_the_question() {
+    for how in UNSEEN {
+        for asked in [asking, chat_removal::asking] {
+            let (_temp, mut lab) = asked();
+            let open = |lab: &Lab| {
+                let m = &lab.app.model;
+                m.deletion.is_some() || m.removal.is_some()
+            };
+            seen(&mut lab);
+            assert!(open(&lab));
+            unseen(&mut lab, how);
+            assert!(!open(&lab), "{how:?}");
+            seen(&mut lab);
+            assert!(!open(&lab), "{how:?}");
+        }
     }
 }
 

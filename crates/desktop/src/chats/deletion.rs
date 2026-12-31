@@ -14,8 +14,8 @@ use eframe::egui::{Context, Id, Key};
 #[cfg(feature = "lab")]
 use oblique_telegram::Event;
 use oblique_telegram::{
-    Command, Deletion as Outcome, DeletionOffer, Failure, GroupAction, GroupInfo, GroupKind,
-    GroupRole, Kind, Message, MessageId, PeerId, Reach, Scope,
+    Command, Deletion as Outcome, DeletionOffer, Document, Failure, GroupAction, GroupInfo,
+    GroupKind, GroupRole, Kind, Message, MessageId, PeerId, PhotoId, Reach, Scope,
 };
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -61,6 +61,10 @@ pub(crate) struct Deletion {
     text: Zeroizing<String>,
     kind: Kind,
     edited: bool,
+    picture: Option<PhotoId>,
+    document: Option<Document>,
+    /// Whether the messages of others could be deleted for everyone.
+    admin: bool,
     state: State,
 }
 
@@ -75,6 +79,9 @@ impl Deletion {
                 row.text == *self.text
                     && row.extra.kind == self.kind
                     && row.edited == self.edited
+                    && picture(row) == self.picture
+                    && row.document == self.document
+                    && (!self.admin || admin(m, self.peer))
                     && Rights::of(m, self.peer).cover(row)
             })
     }
@@ -94,6 +101,16 @@ impl Deletion {
     pub(crate) fn visible(&self) -> bool {
         !matches!(&self.state, State::Sent(sent) if sent.hidden)
     }
+}
+
+fn picture(row: &Message) -> Option<PhotoId> {
+    row.extra.picture.as_ref().map(|picture| picture.id())
+}
+
+fn admin(m: &Model, peer: PeerId) -> bool {
+    let group = m.dialog(peer).and_then(|d| d.group.as_deref());
+    matches!(group, Some(GroupInfo::Active(group)) if group.role == Some(GroupRole::Owner)
+        || group.admin.contains(&GroupAction::DeleteMessages))
 }
 
 fn row(m: &Model, peer: PeerId, id: MessageId) -> Option<&Message> {
@@ -164,6 +181,9 @@ pub(crate) fn ask(m: &mut Model, peer: PeerId, id: MessageId) {
         text: Zeroizing::new(row.text.clone()),
         kind: row.extra.kind.clone(),
         edited: row.edited,
+        picture: picture(row),
+        document: row.document.clone(),
+        admin: admin(m, peer),
         state: State::Checking {
             request,
             _ticket: ticket,
@@ -253,6 +273,7 @@ fn accept(m: &mut Model) {
     else {
         return;
     };
+    m.drop_notice(COPY_LEFT);
     // This message is about to have an answer of its own.
     settle(m, |_, peer, id| (peer, id) == (d.peer, d.id));
     let ticket = Arc::new(());
@@ -349,9 +370,7 @@ pub(super) fn cancel(m: &mut Model) {
 }
 
 pub(super) fn revoke(m: &mut Model) {
-    let gone = |m: &Model, peer: PeerId, id| {
-        m.confirmed(peer, id) && m.timelines.get(&peer).is_some_and(|t| t.lacks(id))
-    };
+    let gone = |m: &Model, peer, id| m.timelines.get(&peer).is_some_and(|t| t.lacks(id));
     settle(m, gone);
     let stale = |d: &&Deletion| !d.busy() && !d.current(m);
     if let Some(d) = m.deletion.as_ref().filter(stale) {
@@ -372,8 +391,15 @@ fn choice(peer: PeerId, offer: DeletionOffer) -> Option<&'static str> {
     }
 }
 
-fn consequences(peer: PeerId, offer: DeletionOffer, others: bool, broadcast: bool) -> &'static str {
+fn consequences(
+    peer: PeerId,
+    offer: DeletionOffer,
+    others: bool,
+    broadcast: bool,
+    own: bool,
+) -> &'static str {
     match offer.reach {
+        Reach::Choice { bot: true, .. } if !own => "Исчезнет только из вашей истории.",
         Reach::Choice { bot: true, .. } => "Исчезнет из вашей истории. Бот его уже получил.",
         Reach::Choice { .. } if peer.0 > 0 && others => "Исчезнет у вас и у собеседника.",
         Reach::Choice { .. } if peer.0 > 0 => {
@@ -410,6 +436,7 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
         ..hide
     };
     let shown = row.map(|row| short_line(&row.preview(), 128));
+    let own = row.is_some_and(|row| row.outgoing);
     let (mut first, mut ready) = (false, true);
     if let State::Checking { pause, .. } | State::Asking { pause, .. } = &mut d.state {
         first = pause.first(ctx);
@@ -439,7 +466,7 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
             if let Some(label) = choice(d.peer, *offer) {
                 unclear = tick(ui, others, label);
             }
-            ui.label(consequences(d.peer, *offer, *others, broadcast));
+            ui.label(consequences(d.peer, *offer, *others, broadcast, own));
             if offer.album {
                 ui.label("Остальные сообщения альбома останутся.");
             }

@@ -2352,6 +2352,10 @@ impl eframe::App for App {
         if ctx.input(chats::message_link::left) {
             chats::message_link::interrupt(&mut self.model);
         }
+        // A window which nobody sees draws no question which could end itself.
+        if self.unseen(ctx) {
+            chats::question::close(&mut self.model);
+        }
         // A privacy boundary may be observed in logic even when eframe skips
         // the UI, or focus may leave and return within the same raw batch.
         self.photo_viewer_revoke |= self.desk.screen_locked

@@ -14,6 +14,7 @@ use oblique_telegram::{AccountId, Auth, Dialog, Event, GroupDetails, NotifyDefau
 use std::sync::Weak;
 
 mod long_frame;
+mod renewed;
 
 const PERSON: PeerId = PeerId(2);
 const GROUP: PeerId = PeerId(-34);
@@ -514,6 +515,11 @@ fn the_question_says_who_loses_the_message() {
     };
     let private = "Исчезнет из вашей истории на всех устройствах. У собеседника останется.";
     let group = "Исчезнет только у вас. У остальных участников останется.";
+    // The bot has written this one itself.
+    let mut x = Screen::new(PERSON);
+    x.question(FOREIGN, bot);
+    let only = |line| line == "Исчезнет только из вашей истории.";
+    assert!(x.text.lines().any(only) && !x.text.contains("Бот"));
     for (peer, reach, label, text) in [
         (
             PERSON,
@@ -825,6 +831,28 @@ fn a_result_is_told_as_far_as_it_is_known() {
 }
 
 #[test]
+fn the_word_about_a_copy_goes_with_the_next_deletion() {
+    let mut x = Screen::new(PERSON);
+    let request = x.delete(OWN, both(1));
+    x.gone(OWN);
+    let copy = Outcome {
+        others_unknown: true,
+        ..GONE_NOW
+    };
+    x.answer(request, Ok(copy));
+    // A question alone does not answer it.
+    let next = MessageId(2);
+    x.question(next, both(1));
+    assert_eq!(x.notice(), COPY_LEFT);
+    x.choose(DELETE);
+    let request = x.sent().0;
+    assert_eq!(x.notice(), "");
+    x.gone(next);
+    x.answer(request, Ok(GONE_NOW));
+    assert_eq!(x.notice(), "");
+}
+
+#[test]
 fn a_doubt_stays_until_the_chat_shows_the_result() {
     let mut x = Screen::new(PERSON);
     let request = x.delete(OWN, both(1));
@@ -948,6 +976,81 @@ fn whatever_changes_below_an_open_question_closes_it() {
             x.wait();
             assert!(!x.asking(), "{name}");
         }
+    }
+}
+
+/// The words and the kind can stay the same, and it was marked as edited before.
+#[cfg(feature = "lab")]
+#[test]
+fn another_picture_or_file_closes_the_question() {
+    let picture = |id| {
+        let picture = oblique_telegram::Picture::lab_with_files(id, (800, 600), &[], false, &[]);
+        Some(picture)
+    };
+    let file = || Some(oblique_telegram::Document::lab_png(PERSON, OWN, 1000));
+    let first = file();
+    type Edit = Box<dyn Fn(&mut Message)>;
+    let acts: [(&str, Edit, bool); 4] = [
+        ("same", Box::new(|_| ()), true),
+        (
+            "no picture",
+            Box::new(|row| row.extra.picture = None),
+            false,
+        ),
+        (
+            "picture",
+            Box::new(move |row| row.extra.picture = picture(6)),
+            false,
+        ),
+        ("file", Box::new(move |row| row.document = file()), false),
+    ];
+    for (name, act, stays) in acts {
+        let mut x = Screen::new(PERSON);
+        x.change(OWN, |row| {
+            row.edited = true;
+            row.extra.picture = picture(5);
+            row.document = first.clone();
+        });
+        ask(&mut x.m, PERSON, OWN);
+        x.settle();
+        let request = x.checking(OWN);
+        x.change(OWN, &act);
+        assert_eq!(x.m.deletion.is_some(), stays, "{name}");
+        if stays {
+            x.offer(request, Ok(offer(both(1))));
+            x.wait();
+            x.change(OWN, &act);
+            assert_eq!(x.enabled(DELETE), Some(true), "{name}");
+        }
+    }
+}
+
+/// In an ordinary group the item stays, but the message would stay for others.
+#[test]
+fn a_lost_right_to_delete_the_messages_of_others_closes_the_question() {
+    use GroupAction::{DeleteMessages, PinMessages};
+    let info = |role, admin: &[GroupAction]| details(GroupKind::Group, role, admin);
+    let admin = || info(GroupRole::Admin, &[DeleteMessages]);
+    let owner = || info(GroupRole::Owner, &[]);
+    for (name, before, after, stays) in [
+        ("member", admin(), member(GroupKind::Group), false),
+        (
+            "less",
+            admin(),
+            info(GroupRole::Admin, &[PinMessages]),
+            false,
+        ),
+        ("left", admin(), GroupInfo::Left, false),
+        ("owner", owner(), member(GroupKind::Group), false),
+        ("still", owner(), admin(), true),
+        ("more", member(GroupKind::Group), admin(), true),
+    ] {
+        let mut x = Screen::new(GROUP);
+        x.group(before);
+        x.question(FOREIGN, both(1));
+        x.group(after);
+        assert_eq!(x.asking(), stays, "{name}");
+        assert!(x.m.commands.is_empty(), "{name}");
     }
 }
 
