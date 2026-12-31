@@ -101,7 +101,7 @@ impl Previews {
             .retain(|_, preview| preview.picture.strong_count() > 0);
     }
 
-    fn get(&mut self, ctx: &Context, picture: &Arc<Picture>) -> Option<&TextureHandle> {
+    pub(super) fn get(&mut self, ctx: &Context, picture: &Arc<Picture>) -> Option<&TextureHandle> {
         let entry = self.0.entry(Arc::as_ptr(picture).addr());
         let preview = entry.or_insert_with(|| Preview {
             picture: Arc::downgrade(picture),

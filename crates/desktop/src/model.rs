@@ -417,6 +417,7 @@ pub struct Model {
     pub(crate) stale_passes: u8,
     pub(crate) previews: crate::chats::photo::Previews,
     pub(crate) loads: crate::chats::photo::Loads,
+    pub(crate) faces: crate::chats::faces::Faces,
     pub(crate) links: crate::chats::links::Links,
     /// Private chats whose messages may only be read, by `Event::Sharing`.
     pub(crate) closed_sharing: HashSet<PeerId>,
@@ -512,6 +513,7 @@ impl Model {
             stale_passes: 0,
             previews: Default::default(),
             loads: Default::default(),
+            faces: Default::default(),
             links: Default::default(),
             closed_sharing: HashSet::new(),
             sounds: HashMap::new(),
@@ -1488,6 +1490,7 @@ impl Model {
     /// A chat which was closed for sharing stays so until it says otherwise.
     pub(crate) fn forget_facts(&mut self) {
         self.sounds.clear();
+        self.faces.clear();
     }
 
     /// Another account begins, or nobody is signed in.
@@ -1735,6 +1738,10 @@ impl Model {
                         self.closed_sharing.remove(&peer);
                     }
                 }
+            }
+            Event::Faces(news) => {
+                let listed = |peer: PeerId| self.indices.contains_key(&peer);
+                self.faces.told(news, listed);
             }
             Event::Sounds(news) => {
                 for (whose, sound) in news {
@@ -2403,6 +2410,9 @@ pub mod fixture {
     pub fn demo(model: &mut Model, dialogs: usize, messages: usize) {
         content::stand::start(&model.clock);
         load_rows(model, dialogs, messages, PeerId(1), true);
+        let face = |d: &Dialog| (d.peer, content::stand::face(d.peer));
+        let faces = model.dialogs.iter().map(face).collect();
+        model.ingest(model.scope, Event::Faces(faces));
     }
 
     fn load_rows(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId, demo: bool) {

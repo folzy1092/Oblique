@@ -45,6 +45,7 @@ pub(crate) struct Account {
     pub(crate) link: Arc<watch::Sender<Link>>,
     pub(crate) clock: crate::ServerClock,
     pub(crate) sharing: crate::sharing::Loaded,
+    faces: crate::faces::Loaded,
     sounds: crate::sounds::Loaded,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -164,6 +165,7 @@ impl Account {
             link: Default::default(),
             clock: Default::default(),
             sharing: Default::default(),
+            faces: Default::default(),
             sounds: Default::default(),
             wake: None,
         }
@@ -735,6 +737,7 @@ impl<'a> Connected<'a> {
         if state == Auth::Login {
             // Another person can sign in now.
             self.account.sharing.clear();
+            self.account.faces.clear();
             self.account.sounds.clear();
         }
         if state != Auth::Code {
@@ -1767,7 +1770,8 @@ impl<'a> Connected<'a> {
     async fn sharing(&mut self) -> Result<(), Failure> {
         let sharing = self.account.sharing.answer(&self.wire.sharing);
         let sounds = self.account.sounds.answer(&self.wire.sounds);
-        for event in sharing.into_iter().chain(sounds) {
+        let faces = self.account.faces.answer(&self.wire.faces);
+        for event in sharing.into_iter().chain(sounds).chain(faces) {
             self.account.emit(event).await?;
         }
         Ok(())
@@ -1829,6 +1833,9 @@ impl<'a> Connected<'a> {
         self.typing.inspect(users, observed.map(|(date, _)| date));
         chats::cache(&self.wire, users, chats).await?;
         self.targets.names.learn(users, chats);
+        if let Some(event) = self.account.faces.answer(&self.wire.faces) {
+            self.account.emit(event).await?;
+        }
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
         let (metadata, changed_folders) = self
             .folder_metadata

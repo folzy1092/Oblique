@@ -242,6 +242,7 @@ pub(crate) async fn cache(
     chats: &[e::Chat],
 ) -> Result<(), Failure> {
     wire.session.cache_peers(peer_infos(users, chats)?).await?;
+    wire.faces.learn(users, chats);
     Ok(())
 }
 
@@ -498,6 +499,7 @@ pub(crate) fn project_dialogs(
     }
     let peers = peer_infos(&users, &chats)?;
     wire.session.validate_peers(&peers)?;
+    wire.faces.learn(&users, &chats);
     wire.keep_statuses(&users);
     let owner = wire.session.owner()?.unwrap_or_default();
     let mut people = Names::default();

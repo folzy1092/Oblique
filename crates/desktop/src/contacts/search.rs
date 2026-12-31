@@ -78,13 +78,7 @@ fn result(
     let name = hide.name(&found.name);
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(42., 42.), Sense::hover());
-        if hide.avatar {
-            crate::streamer::avatar(ui, r.center(), 19., p);
-        } else {
-            // The letter would tell the first one of a hidden name.
-            let title = if hide.name { "" } else { name };
-            crate::chats::avatar(ui, r.center(), 19., found.peer, title, p);
-        }
+        Album::of(m, p).avatar(ui, (r.center(), 19.), (found.peer, name), hide);
         ui.vertical(|ui| {
             ui.add(Label::new(RichText::new(name).size(16.).color(p.chat_name)).truncate());
             let kind = match found.kind {

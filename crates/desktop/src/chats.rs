@@ -9,6 +9,7 @@ pub(crate) use details::forget_filter;
 mod dialog_mute;
 mod double_click;
 pub(crate) mod emoji;
+pub(crate) mod faces;
 mod filters;
 mod find;
 pub(crate) mod forward;
@@ -46,6 +47,7 @@ use eframe::egui::{
     self, Align, Align2, Button, Color32, FontId, Frame, Layout, Panel, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
 };
+use faces::Album;
 use oblique_telegram::{Command, MessageId, MessageLink, PeerId, Scope};
 use std::borrow::Cow;
 
@@ -799,13 +801,13 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     let x = if s.theme.hide_avatars {
                         r.left() + 11.
                     } else {
-                        if hide.avatar {
-                            streamer::avatar(ui, center, radius, p);
-                        } else if hide.name {
-                            avatar(ui, center, radius, d.peer, "", p);
-                        } else {
-                            avatar(ui, center, radius, d.peer, &d.title, p);
-                        }
+                        let who = (d.peer, &*d.title);
+                        Album::new(&m.faces, &mut m.loads, &mut m.previews, p).avatar(
+                            ui,
+                            (center, radius),
+                            who,
+                            hide,
+                        );
                         center.x + radius + 11.
                     };
                     let mut painter = ui.painter_at(Rect::from_min_max(

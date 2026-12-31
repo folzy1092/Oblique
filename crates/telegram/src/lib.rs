@@ -18,6 +18,7 @@ mod delivery;
 pub mod dialog_mute;
 mod documents;
 mod entities;
+mod faces;
 pub mod folder_projection;
 mod forward;
 mod group_create;
@@ -557,6 +558,9 @@ pub enum Event {
     /// People whose private chat forbids to take its messages out, or no
     /// longer does. A chat which was never named here allows it.
     Sharing(Vec<(PeerId, bool)>),
+    /// Another photograph of a person or a chat, or none any more.
+    /// Presentation only.
+    Faces(Vec<(PeerId, Option<std::sync::Arc<Picture>>)>),
     /// Whose notifications may sound. None stands for the choice of the
     /// category, and there for a sound. What was never named here is None.
     Sounds(Vec<(Whose, Option<bool>)>),

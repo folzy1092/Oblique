@@ -318,6 +318,14 @@ Oblique хранит загруженные фотографии только в
 ваш аккаунт. Для остальных виден размытый предпросмотр и подсказка с причиной.
 Открыть фотографию на весь экран, сохранить её или скопировать пока нельзя.
 
+Вместо букв в списке чатов, в сведениях о чате и в контактах видны фотографии
+людей, групп и каналов. Сначала появляется размытый предпросмотр, затем сама
+фотография, если строка на экране. Для них действуют те же пределы памяти
+и то же правило о центре данных, а выключатель автоматической загрузки на них
+не влияет: они маленькие. Буквы остаются, если фотографии нет или автор её
+скрыл. Режим стримера закрывает эти фотографии и не запрашивает их. Рядом
+с сообщениями в группах лиц пока нет.
+
 События чата, например новый участник, другое название или закреплённое
 сообщение, стоят короткой строкой посередине. Звонок показан сообщением
 с результатом и длительностью. Редкие события называются «Служебное
@@ -853,7 +861,11 @@ after a click. A spoiler needs a click to open first. Loaded photos stay in memo
 8 MiB of files and 24 MiB of pictures. Oblique loads them only from the data
 centre of your account, the others keep their preview and say why. There is no
 larger view, saving or copying yet. Streamer mode hides photos together with the
-texts of a chat and requests nothing for them. Service events stand in the
+texts of a chat and requests nothing for them. The chat list, the details of a
+chat and the contacts show the pictures of people, groups and channels in place
+of letters. They have the same limits and need no click, because they are small.
+Streamer mode covers them and does not ask for them. There are none beside the
+messages of a group yet. Service events stand in the
 middle as one short line, and rare ones are only called **Служебное сообщение**.
 One-time media, paid media, stories and restricted messages stay a neutral line.
 A protected message can be read, but not copied, forwarded or put into a
