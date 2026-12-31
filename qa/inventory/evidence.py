@@ -129,6 +129,8 @@ def progress(features, project):
            "contacts added to a group after a confirmation, no invitation links, scripted replies, no live acceptance")
     record("RPC.api.messages.forwardMessages", "crates/telegram/src/forward.rs",
            "one attributed plain text forward after rechecking both direct chats, scripted replies only")
+    record("RPC.api.channels.exportMessageLink", "crates/telegram/src/message_link.rs",
+           "one request for one press, checked before the clipboard, no threads or comments, scripted replies only")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",
            "explicit UTF-8 saves or PNG and JPEG previews up to 256 KiB, no CDN or resume")
     record("RPC.api.users.getFullUser", "crates/telegram/src/documents.rs",

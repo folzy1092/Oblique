@@ -346,6 +346,7 @@ pub struct Model {
     pub details: Option<(PeerId, eframe::egui::Id)>,
     pub save_document: Option<crate::attachment::Save>,
     pub forward: Option<crate::chats::forward::Forward>,
+    pub message_link: Option<crate::chats::message_link::PendingLink>,
     pub shot: Option<crate::chats::shot::Shot>,
     pub poll: Option<crate::chats::poll::Panel>,
     pub(crate) removal: Option<crate::chats::removal::Removal>,
@@ -421,6 +422,7 @@ impl Model {
             details: None,
             save_document: None,
             forward: None,
+            message_link: None,
             shot: None,
             poll: None,
             removal: None,
@@ -892,6 +894,22 @@ impl Model {
         });
         request
     }
+    pub(crate) fn copy_link(
+        &mut self,
+        peer: PeerId,
+        id: MessageId,
+        ticket: std::sync::Weak<()>,
+    ) -> u64 {
+        self.next_request += 1;
+        let request = self.next_request;
+        self.commands.push(Command::CopyMessageLink {
+            request,
+            peer,
+            id,
+            ticket,
+        });
+        request
+    }
     pub(crate) fn check_shot(&mut self, rows: Vec<Message>, ticket: std::sync::Weak<()>) -> u64 {
         self.next_request += 1;
         let request = self.next_request;
@@ -1283,6 +1301,7 @@ impl Model {
                     crate::chats::forward::cancel(self);
                     crate::chats::removal::cancel(self);
                     crate::chats::poll::cancel(self);
+                    crate::chats::message_link::cancel(self);
                     crate::chats::shot::cancel(self);
                     if let Some(left) = crate::attachment::abandon(self)
                         && auth == Auth::Offline
@@ -1425,6 +1444,9 @@ impl Model {
             | Event::ChatRemoved {
                 result: Err(error), ..
             } if self.auth == Auth::Offline => self.network_error(error),
+            Event::MessageLink {
+                result: Err(error), ..
+            } if self.auth == Auth::Offline => crate::chats::message_link::failed(self, error),
             Event::Person {
                 result: Err(error), ..
             } if self.auth == Auth::Offline => self.fail_action(crate::errors::network(error)),
@@ -1720,6 +1742,9 @@ impl Model {
             }
             Event::Forwarded { request, result } => {
                 crate::chats::forward::finished(self, request, result)
+            }
+            Event::MessageLink { request, result } => {
+                crate::chats::message_link::finished(self, request, result)
             }
             Event::ShotChecked { request, result } => {
                 crate::chats::shot::checked(self, request, result)

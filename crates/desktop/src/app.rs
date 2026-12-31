@@ -254,6 +254,7 @@ impl App {
             crate::chats::forward::cancel(&mut self.model);
             crate::chats::removal::close(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
+            crate::chats::message_link::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
         }
@@ -433,6 +434,7 @@ impl App {
             crate::chats::removal::withdraw(&mut self.model);
             self.model.revoke_contact_change();
             crate::chats::poll::cancel(&mut self.model);
+            crate::chats::message_link::cancel(&mut self.model);
             self.model.revoke_group();
             self.model.invite.stop();
         }
@@ -643,6 +645,7 @@ impl App {
         crate::chats::removal::withdraw(&mut self.model);
         self.model.revoke_contact_change();
         crate::chats::poll::cancel(&mut self.model);
+        crate::chats::message_link::cancel(&mut self.model);
         self.keep_advice();
         self.player = Default::default();
         forget_inputs(ctx);
@@ -790,6 +793,15 @@ impl App {
                             result: Ok(()),
                         },
                     );
+                }
+                Command::CopyMessageLink {
+                    request, peer, id, ..
+                } => {
+                    // Only Telegram knows the public form.
+                    let link = tg::MessageLink::private(peer, id);
+                    let result = link.ok_or(tg::Failure::Unsupported);
+                    self.model
+                        .ingest(scope, tg::Event::MessageLink { request, result });
                 }
                 Command::CheckShot { request, .. } if self.model.offline_fixture => {
                     self.model.ingest(
@@ -2086,6 +2098,9 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.diagnostics.begin_frame();
+        if ctx.input(chats::message_link::left) {
+            chats::message_link::interrupt(&mut self.model);
+        }
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
         if ctx.input(|i| i.viewport().close_requested())
@@ -3995,6 +4010,83 @@ mod tests {
         assert!(lab.app.model.shot.is_some());
         lab.app.lock(&lab.ctx);
         assert!(lab.app.model.shot.is_none());
+    }
+
+    #[test]
+    fn a_link_reaches_the_clipboard_only_while_its_chat_is_in_front() {
+        use crate::chats::message_link;
+        type Leave = fn(&mut Lab);
+        let cases: [Leave; 7] = [
+            |_| (),
+            |lab| lab.app.go(Page::Settings),
+            |lab| lab.app.defer(AfterSave::Switch(2)),
+            |lab| lab.app.lock(&lab.ctx.clone()),
+            |lab| {
+                lab.draw(vec![Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }]);
+            },
+            |lab| {
+                lab.draw([false, true].map(Event::WindowFocused).into());
+            },
+            |lab| {
+                let scope = lab.app.model.scope;
+                lab.app.model.ingest(scope, tg::Event::Auth(Auth::Offline));
+                lab.app.page = lab.app.page.after_auth(Auth::Offline);
+            },
+        ];
+        for (i, leave) in cases.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("lab"), false);
+            crate::model::fixture::load(&mut lab.app.model, 3, 10);
+            lab.app.go(Page::Chats);
+            lab.draw(vec![]);
+            let (peer, id) = (tg::PeerId(-1_000_000_000_003), tg::MessageId(6));
+            let link = tg::MessageLink::private(peer, id).unwrap();
+            let front = lab.app.model.primary.unwrap();
+            message_link::begin(&lab.ctx, &mut lab.app.model, front, id);
+            // The lab would answer by itself.
+            lab.app.model.commands.clear();
+            leave(&mut lab);
+            assert_eq!(lab.app.model.message_link.is_some(), i == 0, "{i}");
+            // Escape and another window. Someone may be about to paste the link.
+            let told = lab.app.model.notice.as_deref();
+            let told = told.is_some_and(|n| n.starts_with("Ссылка не скопирована"));
+            assert_eq!(told, matches!(i, 4 | 5), "{i}");
+            let answer = |app: &mut App, result| {
+                let event = tg::Event::MessageLink { request: 1, result };
+                app.model.ingest(app.model.scope, event);
+            };
+            answer(&mut lab.app, Ok(link));
+            let out = lab.draw(vec![]);
+            let copy = |c: &_| matches!(c, egui::OutputCommand::CopyText(_));
+            let copied = out.platform_output.commands.iter().any(copy);
+            assert_eq!(copied, i == 0, "{i}");
+            // The worker loses the connection first and explains it next.
+            lab.app.model.notice = None;
+            answer(&mut lab.app, Err(tg::Failure::Timeout));
+            assert_eq!(lab.app.model.notice.is_some(), i == 6, "{i}");
+        }
+        // The lab answers without a network.
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("lab"), false);
+        crate::model::fixture::demo(&mut lab.app.model, 9, 10);
+        lab.app.go(Page::Chats);
+        let (peer, id) = (tg::PeerId(-1_000_000_000_007), tg::MessageId(6));
+        lab.app.model.open(peer);
+        message_link::begin(&lab.ctx, &mut lab.app.model, peer, id);
+        lab.draw(vec![]);
+        let copied = lab.draw(vec![]).platform_output.commands;
+        assert!(
+            copied
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(text)
+            if text == "https://t.me/c/7/6"))
+        );
     }
 
     #[test]

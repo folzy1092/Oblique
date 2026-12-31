@@ -29,6 +29,8 @@ pub use group_create::{
 };
 pub use group_invite::{GroupInvitation, InviteRefusal, Invited, SHOWN_MESSAGES, invite_portion};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
+mod message_link;
+pub use message_link::MessageLink;
 pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
 mod outbox;
@@ -321,6 +323,14 @@ pub enum Command {
         silent: bool,
         ticket: std::sync::Weak<()>,
     },
+    /// Ask once for the link to this message. A dropped ticket stops a command
+    /// which is still waiting.
+    CopyMessageLink {
+        request: u64,
+        peer: PeerId,
+        id: MessageId,
+        ticket: std::sync::Weak<()>,
+    },
     /// Validate the complete, explicitly requested plain-text selection.
     CheckShot {
         request: u64,
@@ -610,6 +620,10 @@ pub enum Event {
     Forwarded {
         request: u64,
         result: Result<(), Failure>,
+    },
+    MessageLink {
+        request: u64,
+        result: Result<MessageLink, Failure>,
     },
     ShotChecked {
         request: u64,
@@ -1101,6 +1115,7 @@ pub enum FailureScope {
     General,
     Action,
     Forward(u64),
+    MessageLink(u64),
     Shot(u64),
     Download(u64),
     Poll(u64),
@@ -1132,6 +1147,10 @@ impl FailureScope {
                 result: Err(error),
             },
             Self::Poll(request) => Event::PollViewed {
+                request,
+                result: Err(error),
+            },
+            Self::MessageLink(request) => Event::MessageLink {
                 request,
                 result: Err(error),
             },
@@ -1234,6 +1253,7 @@ impl Command {
                 peer, id, request, ..
             } => FailureScope::Edit(peer, id, request),
             Self::Forward { request, .. } => FailureScope::Forward(request),
+            Self::CopyMessageLink { request, .. } => FailureScope::MessageLink(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
             Self::Download { request, .. } => FailureScope::Download(request),
             Self::OpenPoll { request, .. } | Self::VotePoll { request, .. } => {
@@ -1303,6 +1323,9 @@ impl Command {
                     && *destination != source.peer
                     && shot::valid(std::slice::from_ref(source))
             }
+            Self::CopyMessageLink {
+                request, peer, id, ..
+            } => *request > 0 && MessageLink::private(*peer, *id).is_some(),
             Self::Profile { request, peer, .. } => *request > 0 && peer.0 != 0,
             Self::CheckShot { rows, request, .. } => *request > 0 && shot::valid(rows),
             Self::OpenPoll {

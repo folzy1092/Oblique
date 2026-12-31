@@ -28,6 +28,7 @@ ROUTES = {
     """,
     "documents.rs": "users.getFullUser upload.getFile",
     "forward.rs": "messages.forwardMessages",
+    "message_link.rs": "channels.exportMessageLink",
     "mute.rs": "updateNotifySettings",
     "notify_defaults.rs": "account.getNotifySettings",
     "mute_change.rs": "account.updateNotifySettings",

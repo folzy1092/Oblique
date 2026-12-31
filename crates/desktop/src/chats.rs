@@ -13,6 +13,7 @@ pub(crate) mod forward;
 mod inactive;
 pub(crate) mod indicators;
 mod markers;
+pub(crate) mod message_link;
 mod mute_menu;
 mod pending;
 pub(crate) mod poll;
@@ -35,7 +36,7 @@ use eframe::egui::{
     self, Align, Align2, Button, Color32, FontId, Frame, Layout, Panel, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
 };
-use oblique_telegram::{Command, PeerId};
+use oblique_telegram::{Command, MessageLink, PeerId};
 use std::borrow::Cow;
 
 pub enum Route {
@@ -917,6 +918,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let hide = p
         .streamer
         .elsewhere(peer, dialog.and_then(|d| d.group.as_deref()));
+    // A public link names the chat.
+    let link = (!hide.name && !hide.text)
+        .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
     let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
     if m.timelines.get(&peer).is_some_and(|t| !t.loading && !t.end)
@@ -994,6 +998,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut open_poll = None;
     let mut save = None;
     let mut forward_id = None;
+    let mut link_id = None;
     let mut snapshot = None;
     let width = ui.available_width();
     // MawGram 005e8da8, ui/chat/chat.style msgMaxWidth. The history
@@ -1276,6 +1281,13 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     snapshot = Some(message.id);
                     ui.close();
                 }
+                if let Some(label) = link
+                    && MessageLink::private(peer, message.id).is_some()
+                    && ui.button(label).clicked()
+                {
+                    link_id = Some(message.id);
+                    ui.close();
+                }
                 if can_copy && !message.text.is_empty() && ui.button("Копировать").clicked()
                 {
                     ui.ctx().copy_text(message.text.clone());
@@ -1353,6 +1365,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     if let Some(id) = snapshot {
         shot::begin(m, peer, id);
+    }
+    if let Some(id) = link_id {
+        message_link::begin(ui.ctx(), m, peer, id);
     }
 }
 
@@ -1772,6 +1787,7 @@ pub fn render(
         forward::cancel(m);
         shot::cancel(m);
     }
+    message_link::show(ui.ctx(), m, p.streamer);
     calls::notice(ui, m, p);
     crate::attachment::status(ui, m);
     let w = ui.available_width();
