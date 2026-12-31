@@ -169,6 +169,15 @@ impl Rows<'_> {
         }
     }
 
+    /// How far below the top of this row its text begins. A heading, a name and
+    /// an answered message stand above it.
+    pub fn text_top(&self, ui: &Ui, t: &Timeline, index: usize) -> f32 {
+        let previous = index.checked_sub(1).and_then(|i| t.rows.get(i));
+        let upper = self.markers.before(t.rows.get(index), previous);
+        let row = self.lay(ui, t, index, upper);
+        row.inset + row.text_top
+    }
+
     /// Measures the row `index` and those above it which can come into view
     /// in one frame. Until then a row counts as a single line, and its growth
     /// on the screen would push away the text which is being read.

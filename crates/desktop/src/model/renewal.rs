@@ -40,6 +40,15 @@ pub(crate) struct Holes {
     end: Option<(MessageId, Place)>,
 }
 
+/// How the history was drawn in the last frame.
+#[derive(Default)]
+pub(crate) struct Drawn {
+    height: f32,
+    /// During a renewal the first visible row, and how far below its top the
+    /// text began. The heading of a hole goes to another row when a page comes.
+    text: Option<(MessageId, f32)>,
+}
+
 fn same(a: Place, b: Place) -> bool {
     match (a, b) {
         (Some((a, from)), Some((b, to))) => a == b && (from - to).abs() < 1.,
@@ -147,6 +156,29 @@ impl Timeline {
                 .holes
                 .end
                 .is_some_and(|(_, place)| same(place, self.anchor))
+    }
+
+    /// Whether only the height of the view has changed since the last frame, or
+    /// its width if `wider`. Whoever was at the end stays there then.
+    pub(crate) fn resized(&mut self, height: f32, wider: bool) -> bool {
+        let old = std::mem::replace(&mut self.drawn.height, height);
+        !self.restore && self.at_bottom && (wider || old != 0. && old != height)
+    }
+
+    /// The frame is over, and the text of its first row begins there. `end` if
+    /// the view has stayed at the end with another size.
+    pub(crate) fn drew(&mut self, text: Option<f32>, end: bool) {
+        let first = self.anchor.zip(text);
+        self.drawn.text = first.map(|((id, _), text)| (id, text));
+        if end && let Some((_, place)) = &mut self.holes.end {
+            *place = self.anchor;
+        }
+    }
+
+    /// Where the text of this row began if it was the first one.
+    pub(crate) fn drawn_text(&self, id: MessageId) -> Option<f32> {
+        let drawn = self.drawn.text.filter(|(first, _)| *first == id);
+        drawn.map(|(_, text)| text)
     }
 
     /// All pages without the person have come. Now the person has moved the

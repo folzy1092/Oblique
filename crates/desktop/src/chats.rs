@@ -1289,10 +1289,14 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     // MawGram 005e8da8, ui/chat/chat.style msgMaxWidth. The history
     // renders text, without the wide-post and media layout exceptions.
     let bubble_width = (width * 0.81).clamp(150., 430.);
-    t.restore |= t.heights.prepare(bubble_width, t.rows.len());
+    let room = ui.available_height();
+    let wider = t.heights.prepare(bubble_width, t.rows.len());
+    let resized = t.resized(room, wider);
+    t.restore |= wider;
     // A new page must not carry the view over what was missed.
     let old_end = t.at_old_end();
-    if t.restore && t.at_bottom && !old_end && !t.restoring_saved && !t.seeking_anchor() {
+    let follows = resized || t.restore && t.at_bottom && !old_end;
+    if follows && !t.restoring_saved && !t.seeking_anchor() {
         // Whatever has changed, the end stays the end, and a message which has
         // come in the same moment is seen.
         t.anchor = None;
@@ -1334,7 +1338,6 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         .auto_shrink([false, false]);
     // A row which is loaded keeps its place even if the next page is already
     // under way. One which is not may still come with it.
-    let room = ui.available_height();
     let shift = if t.seeking_anchor() || t.rows.is_empty() {
         None
     } else if t.anchor.is_none() {
@@ -1344,9 +1347,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         t.restore = false;
         rows.measure_above(ui, t, t.rows.len() - 1, room);
         Some((t.heights.top(t.rows.len()) - room).max(0.))
-    } else if let Some((message, offset)) = t.anchor
+    } else if let Some((message, mut offset)) = t.anchor
         && let Some(index) = t.anchor_index()
     {
+        if t.restore
+            && let Some(text) = t.drawn_text(message)
+        {
+            // The view can begin with the row above then.
+            offset += rows.text_top(ui, t, index) - text;
+        }
         let before = t.heights.top(index);
         // A held scroll bar means a share of the whole height. Each row which
         // grows above would move the text against the hand.
@@ -1844,6 +1853,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             t.restoring_saved = false;
             t.visible_while_restoring = None;
             t.anchor = visible;
+            let renews = t.renewal.is_some() && visible.is_some();
+            let text = renews.then(|| rows.text_top(ui, t, first));
+            t.drew(text, resized && old_end);
         }
     }
     let view = corner::View {

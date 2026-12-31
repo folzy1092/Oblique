@@ -229,3 +229,75 @@ fn the_row_above_the_history_moves_no_text_when_it_comes() {
         assert!((place - now).length() < 1., "{place} {now}");
     }
 }
+
+#[test]
+fn a_missed_message_closes_no_menu_of_a_message_on_the_screen() {
+    for count in [1, 3] {
+        let mut s = stand(300);
+        let pos = s.find("text 300 ").unwrap();
+        for pressed in [true, false] {
+            let button = Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Secondary,
+                modifiers: Default::default(),
+            };
+            s.frame(vec![Event::PointerMoved(pos), button]);
+        }
+        s.cut();
+        s.back(count);
+        s.rest();
+        s.serve();
+        for _ in 0..5 {
+            s.frame(vec![]);
+            assert!(egui::Popup::is_any_open(&s.ctx), "{count}");
+        }
+    }
+}
+
+/// A smaller window does the same as a text of several lines or the strip above
+/// the editor, which comes when somebody sends at once.
+#[test]
+fn the_end_stays_when_the_view_gets_another_size_during_the_renewal() {
+    for size in [vec2(1000., 560.), vec2(1000., 820.), vec2(760., 700.)] {
+        for count in [0, 60] {
+            let mut s = stand(300);
+            s.cut();
+            s.back(count);
+            s.rest();
+            s.size = size;
+            s.rest();
+            assert!(s.t().at_bottom && s.find("text 300 ").is_some(), "{size}");
+            assert_eq!(s.serve_all(), usize::from(count > 0) + 1);
+            if count == 0 {
+                assert!(s.t().at_bottom, "{size}");
+            } else {
+                assert_eq!(s.top().0, 301, "{size}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_text_below_a_heading_stays_when_the_heading_goes() {
+    let mut s = stand(300);
+    s.cut();
+    s.back(120);
+    s.frame(vec![]);
+    s.serve();
+    s.rest();
+    let first = 420 - PAGE as i32 + 1;
+    for _ in 0..80 {
+        if s.t().anchor.is_some_and(|(id, _)| id.0 == first) {
+            break;
+        }
+        s.wheel(-12.);
+        s.rest();
+    }
+    let row = format!("text {first} ");
+    let place = s.find(&row).unwrap();
+    assert!(s.find(LOADING).is_some());
+    s.serve_all();
+    let now = s.find(&row).unwrap();
+    assert!((place - now).length() < 1., "{place} {now}");
+}

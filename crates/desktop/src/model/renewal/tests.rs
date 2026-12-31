@@ -44,7 +44,7 @@ struct Stand {
     /// What Telegram has.
     server: BTreeMap<i32, Message>,
     time: f64,
-    width: f32,
+    size: egui::Vec2,
     shapes: Vec<egui::epaint::ClippedShape>,
     headings: Vec<String>,
     /// How long the window waits for the next frame if nothing happens.
@@ -69,7 +69,7 @@ fn stand(newest: i32) -> Stand {
         m,
         server: (1..=newest).map(|id| (id, message(id))).collect(),
         time: 0.,
-        width: 1000.,
+        size: vec2(1000., 700.),
         shapes: vec![],
         headings: vec![],
         sleep: Duration::ZERO,
@@ -85,7 +85,7 @@ impl Stand {
         let input = egui::RawInput {
             focused: true,
             time: Some(self.time),
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 700.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             events,
             ..Default::default()
         };

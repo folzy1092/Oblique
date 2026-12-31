@@ -117,7 +117,7 @@ fn an_open_chat_is_renewed_after_the_last_refused_question() {
     for (error, by_hand) in cases.concat() {
         let mut s = with_group();
         // Both chats beside each other.
-        s.width = 1400.;
+        s.size.x = 1400.;
         s.m.split_pick = true;
         s.m.open(GROUP);
         s.m.commands.clear();
