@@ -1049,7 +1049,9 @@ fn local_message_clock_tracks_offset_edit_marker_and_seconds() {
 }
 
 pub(crate) fn may_copy(m: &Model, peer: PeerId) -> bool {
+    // Copying in a group can have been forbidden while there was no connection.
     m.shows_chats()
+        && !(peer.0 < 0 && m.untold.contains(&peer))
         && (m.primary == Some(peer) || m.secondary == Some(peer))
         && m.dialog(peer)
             .is_some_and(|d| d.peer == peer && markers::may_copy(peer, d.group.as_deref()))

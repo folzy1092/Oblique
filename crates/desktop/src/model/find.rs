@@ -119,6 +119,7 @@ impl Model {
         if self.auth != Auth::Authorized
             || (self.primary != Some(peer) && self.secondary != Some(peer))
             || self.group_unavailable(peer)
+            || self.untold.contains(&peer)
         {
             return;
         }

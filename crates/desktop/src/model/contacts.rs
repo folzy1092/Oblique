@@ -208,6 +208,11 @@ impl Contacts {
         self.people.leave();
     }
 
+    /// The pages begin anew, and each chat waits for them where it stands.
+    pub(super) fn paged_anew(&mut self) {
+        self.apart = HashSet::new();
+    }
+
     /// The page decides where a chat belongs. Its content is already live.
     pub(super) fn place(&mut self, found: &mut Vec<Dialog>, listed: Dialog) -> Dialog {
         match found.iter().position(|row| row.peer == listed.peer) {
@@ -364,6 +369,17 @@ impl Model {
             self.arrange_pins();
         } else if self.dialogs.len() > known {
             self.reorder();
+        }
+    }
+
+    /// New rows of a page while rows of the last connection are in the list. A
+    /// place at its end would be too low, so their dates put them in order.
+    pub(super) fn insert_listed(&mut self, fresh: Vec<Dialog>, page: &[PeerId]) {
+        self.insert_found(fresh);
+        self.apply_dialog_order();
+        for &peer in page {
+            self.contacts.apart.remove(&peer);
+            self.folders.order.paged(peer);
         }
     }
 

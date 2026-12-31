@@ -173,3 +173,80 @@ fn saved_messages_have_no_sound_of_their_own() {
     m.ingest(SCOPE, Event::Sounds(vec![(Whose::People, Some(false))]));
     assert!(soundless(&m));
 }
+
+/// The chat has got a message while there was no connection. What a tick says
+/// before and after this connection has described it.
+#[cfg(feature = "lab")]
+fn missed(setting: MuteSetting) -> [Vec<crate::notices::Act>; 2] {
+    use crate::notices::{Act, Arrival, Notices};
+    use crate::notification_policy::{Call, Choices, Content, Now};
+    let mut m = connected();
+    m.dialogs[0].mute = DialogMute::Explicit(MuteSetting::Audible);
+    let mut notices = Notices::default();
+    let time = UnixTime::new(1_000).unwrap();
+    let now = Now {
+        choices: Choices::default(),
+        time,
+        locked: false,
+        streamer: false,
+    };
+    let start = Instant::now();
+    let tick = |m: &Model, notices: &mut Notices, minutes: u64| {
+        let front = [None; 2];
+        let at = start + Duration::from_secs(60 * minutes);
+        let seen = Seen { model: m, front };
+        let mut acts = notices.tick(SCOPE, at, &now, m.chats_listed(), false, &seen);
+        acts.retain(|act| !matches!(act, Act::Find(_)));
+        acts
+    };
+    assert_eq!(tick(&m, &mut notices, 0), []);
+    m.hold();
+    m.ingest(SCOPE, Event::Auth(Auth::Authorized));
+    m.commands.clear();
+    let arrival = Arrival {
+        peer: LISTED,
+        id: MessageId(50),
+        content: Content {
+            kind: "Новое сообщение".into(),
+            text: None,
+            author: None,
+        },
+        call: Call::default(),
+        expires: None,
+        wait: None,
+    };
+    notices.arrived(SCOPE, arrival, start);
+    assert!(matches!(place(&m, LISTED), Place::Awaited) && !m.chats_listed());
+    let person = |m: &Model| {
+        let front = [None; 2];
+        (Seen { model: m, front }).muted(LISTED, time)
+    };
+    assert_eq!(person(&m), None);
+    // The kept rows are no reason to give it up.
+    let before = [1, 30, 60].map(|minutes| tick(&m, &mut notices, minutes));
+    let mut row = fixture::contact_dialog(LISTED);
+    row.mute = DialogMute::Explicit(setting);
+    row.top_message = MessageId(50);
+    let page = Event::Dialogs {
+        archived: false,
+        dialogs: vec![row],
+        more: true,
+    };
+    m.ingest(SCOPE, page);
+    assert_eq!(person(&m), Some(setting == MuteSetting::Forever));
+    [before.concat(), tick(&m, &mut notices, 61)]
+}
+
+#[test]
+#[cfg(feature = "lab")]
+fn missed_messages_wait_for_the_new_facts_of_their_chat() {
+    let [before, after] = missed(MuteSetting::Audible);
+    assert_eq!(before, []);
+    assert!(matches!(after[0], crate::notices::Act::Show(_)));
+}
+
+#[test]
+#[cfg(feature = "lab")]
+fn a_chat_muted_during_the_break_stays_silent() {
+    assert_eq!(missed(MuteSetting::Forever), [vec![], vec![]]);
+}

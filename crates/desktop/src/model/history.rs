@@ -13,6 +13,11 @@ impl Timeline {
         self.restoring_saved = self.restore;
         self.visible_while_restoring = None;
         self.at_bottom = false;
+        self.seek_saved_place();
+    }
+
+    /// The first page is under way. The saved place can be further back.
+    pub(super) fn seek_saved_place(&mut self) {
         if self.loading && self.seeking_anchor() {
             self.history_followups = 7;
         }
@@ -76,6 +81,11 @@ impl Model {
     /// Only opening the pane, pressing the paging button or scrolling up
     /// starts a new budget. Send one command at a time so navigation or failure can stop it.
     pub(crate) fn request_history(&mut self, peer: PeerId) {
+        // Before the connection has described a chat, the worker knows neither
+        // its address nor what is forbidden there.
+        if self.untold.contains(&peer) {
+            return self.describe_again(peer);
+        }
         if self.auth == Auth::Authorized
             && !self.group_unavailable(peer)
             && let Some(t) = self.timelines.get_mut(&peer)

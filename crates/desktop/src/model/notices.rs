@@ -15,7 +15,9 @@ pub(crate) struct Seen<'a> {
 
 impl Chats for Seen<'_> {
     fn place(&self, peer: PeerId) -> Place<'_> {
-        if let Some(dialog) = self.model.dialog(peer) {
+        // It may have been muted while there was no connection.
+        let told = !self.model.untold.contains(&peer);
+        if let Some(dialog) = self.model.dialog(peer).filter(|_| told) {
             Place::Listed(
                 self.model
                     .notice_chat(dialog, self.front.contains(&Some(peer))),
@@ -29,6 +31,9 @@ impl Chats for Seen<'_> {
 
     fn muted(&self, person: PeerId, now: UnixTime) -> Option<bool> {
         let model = self.model;
+        if model.untold.contains(&person) {
+            return None;
+        }
         if let Some(dialog) = model.dialog(person) {
             let mute = dialog.mute.effective(model.mute_default(dialog), now);
             return mute.is_muted();
@@ -155,6 +160,7 @@ impl Model {
     /// The first page is there, so a chat outside it has to be asked for.
     pub(crate) fn chats_listed(&self) -> bool {
         self.auth == Auth::Authorized
+            && self.first_page
             && (!self.dialogs.is_empty() || self.pages[0] == DialogPage::End)
     }
 
