@@ -42,6 +42,8 @@ pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
 mod outbox;
 mod peer_dialog;
+mod picture;
+pub use picture::Picture;
 pub mod people_search;
 // The independently tested contract includes unsupported types and future
 // adapters; this first vertical deliberately admits only ordinary polls.

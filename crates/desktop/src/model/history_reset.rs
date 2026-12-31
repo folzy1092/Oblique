@@ -13,15 +13,18 @@ impl Timeline {
             {
                 // The edit can also carry a limit that the page does not know.
                 content::tighten(row, &self.rows[i]);
+                // An edit can bring another photograph. A page which knows no
+                // edit is older. Between two edits the page decides.
                 if self.rows[i].outgoing != row.outgoing
                     || self.rows[i].text_kind != row.text_kind
-                    || self.rows[i].extra != row.extra
+                    || self.rows[i].extra != row.extra && row.edited
                     || self.rows[i].document.is_some()
                     || row.document.is_some()
                 {
                     continue;
                 }
                 let mut live = self.rows[i].clone();
+                content::tighten(&mut live, row);
                 // The edit may have come without its author's name.
                 if live.byline.group == row.byline.group
                     && let Some(author) = &live.byline.author

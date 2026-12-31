@@ -383,6 +383,7 @@ pub struct Model {
     next_expiry: Option<i32>,
     /// Passes of egui after which it keeps no text that has just expired.
     pub(crate) stale_passes: u8,
+    pub(crate) previews: crate::chats::photo::Previews,
     /// Private chats whose messages may only be read, by `Event::Sharing`.
     pub(crate) closed_sharing: HashSet<PeerId>,
     pub typing: crate::chats::typing::Indicators,
@@ -465,6 +466,7 @@ impl Model {
             clock: Default::default(),
             next_expiry: None,
             stale_passes: 0,
+            previews: Default::default(),
             closed_sharing: HashSet::new(),
             typing: Default::default(),
             incoming_call: None,

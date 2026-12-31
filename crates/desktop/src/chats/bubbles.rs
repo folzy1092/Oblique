@@ -53,6 +53,7 @@ pub(super) fn name(
     Some(ui.painter().layout_job(job))
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Shape {
     corners: CornerRadius,
     pointed: bool,
@@ -78,7 +79,10 @@ pub(super) fn shape(
     let mut pointed = false;
     if joined_below {
         *bottom = 6;
-    } else if !theme.remove_message_tail && row.byline.end == RowEnd::Text {
+    } else if !theme.remove_message_tail
+        && row.byline.end == RowEnd::Text
+        && !super::photo::ends(row)
+    {
         // Only Classic extends beyond the bubble. Glass and both MD3 modes
         // represent the same tail with a tighter corner, inside the border.
         pointed = theme.mode == Mode::Classic;
@@ -110,13 +114,25 @@ impl Shape {
             StrokeKind::Inside,
         );
         if let Some(color) = highlight {
-            painter.rect_stroke(
-                rect,
-                self.corners,
-                Stroke::new(2., color),
-                StrokeKind::Inside,
-            );
+            self.outline(painter, rect, color);
         }
+    }
+
+    pub(super) fn outline(self, painter: &Painter, rect: Rect, color: Color32) {
+        let stroke = Stroke::new(2., color);
+        painter.rect_stroke(rect, self.corners, stroke, StrokeKind::Inside);
+    }
+
+    /// The corners of a picture which touches the top or the bottom.
+    pub(super) fn picture(self, top: bool, bottom: bool) -> CornerRadius {
+        let mut corners = self.corners;
+        if !top {
+            (corners.nw, corners.ne) = (0, 0);
+        }
+        if !bottom {
+            (corners.sw, corners.se) = (0, 0);
+        }
+        corners
     }
 }
 

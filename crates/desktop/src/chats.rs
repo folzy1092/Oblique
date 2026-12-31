@@ -18,6 +18,7 @@ pub(crate) mod message_link;
 mod mute_menu;
 pub(crate) mod older;
 mod pending;
+pub(crate) mod photo;
 pub(crate) mod poll;
 mod presence;
 mod reaction_counts;
@@ -1249,6 +1250,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 heading,
                 name,
                 text: galley,
+                text_top,
+                picture,
                 stamp,
                 size,
                 inset,
@@ -1314,14 +1317,14 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 // Every row names its author here, not only the first one.
                 let author = message.byline.author.as_ref();
                 let text = if veiled {
-                    "Скрытое сообщение"
+                    "Скрытое сообщение".to_owned()
                 } else {
-                    galley.text()
+                    content::label(message)
                 };
                 let label = match author.filter(|a| !a.name.trim().is_empty()) {
-                    Some(_) if p.streamer.authors() => text.to_owned(),
+                    Some(_) if p.streamer.authors() => text,
                     Some(author) => format!("{}: {text}", author.name),
-                    None => text.to_owned(),
+                    None => text,
                 };
                 egui::WidgetInfo::labeled(
                     if message.document.is_some()
@@ -1335,6 +1338,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     label,
                 )
             });
+            let hovered = response.hovered();
+            let response = if picture.is_some() && !veiled {
+                response.on_hover_text(photo::HINT)
+            } else {
+                response
+            };
             if let Some(strip) = &reactions {
                 ui.ctx().accesskit_node_builder(response.id, |node| {
                     node.set_description(strip.description(message.edited));
@@ -1442,27 +1451,44 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 );
                 continue;
             }
-            bubbles::shape(message, joined, edge.joined, p.bubble_radius, theme).paint(
-                ui.painter(),
-                bubble,
-                colors,
-                (highlighted == Some(message.id.0)).then_some(p.primary),
-            );
+            let highlight = (highlighted == Some(message.id.0)).then_some(p.primary);
+            let shape = bubbles::shape(message, joined, edge.joined, p.bubble_radius, theme);
             let painter = ui.painter_at(bubble);
-            let origin = bubble.min + vec2(13., 9.);
-            let below = name.as_ref().map_or(0., |n| n.size().y);
-            if let Some(name) = name {
-                painter.galley(origin, name, colors.text);
-            }
-            let origin = origin + vec2(0., below);
-            if veiled {
-                streamer::lines(&painter, origin, &galley, colors.text);
+            if let (Some(rect), Some(picture)) = (picture, photo::of(message)) {
+                let rect = rect.translate(bubble.min.to_vec2());
+                let framed = photo::Framed {
+                    picture,
+                    rect,
+                    bubble,
+                    shape,
+                    colors,
+                    highlight,
+                    veiled,
+                };
+                framed.paint(ui.painter(), &mut m.previews, &p);
+                // The time covers the picture only when somebody looks for it.
+                let last = index + 1 == n && message.outgoing;
+                if photo::ends(message) && (last || hovered) {
+                    photo::paint_stamp(&painter, rect, stamp.clone(), p.edited_icon);
+                }
             } else {
+                shape.paint(ui.painter(), bubble, colors, highlight);
+            }
+            if let Some(name) = name {
+                painter.galley(bubble.min + vec2(13., 9.), name, colors.text);
+            }
+            let origin = bubble.min + vec2(13., text_top);
+            let words = picture.is_none() || !message.text.is_empty();
+            if words && veiled {
+                streamer::lines(&painter, origin, &galley, colors.text);
+            } else if words {
                 painter.galley(origin, galley, colors.text);
             }
-            let mut stamp_palette = p;
-            stamp_palette.muted = colors.stamp;
-            indicators::paint_stamp(ui, bubble, stamp, stamp_palette);
+            if !photo::ends(message) {
+                let mut stamp_palette = p;
+                stamp_palette.muted = colors.stamp;
+                indicators::paint_stamp(ui, bubble, stamp, stamp_palette);
+            }
         }
         ui.set_height(t.heights.top(n));
     });
@@ -1925,6 +1951,7 @@ pub fn render(
         });
         false
     });
+    m.previews.begin();
     m.guard.enabled = s.paste_guard;
     m.enter_sends = s.enter_sends;
     if let Some(wait) = m.settle_profile(s.profile, ui.input(|i| i.time)) {

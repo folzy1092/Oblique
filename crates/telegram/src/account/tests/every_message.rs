@@ -7,6 +7,7 @@ use crate::{Kind, Message, TextKind, authors::Names};
 use e::{DocumentAttribute as A, MessageAction as S, MessageMedia as M};
 
 mod copies;
+mod pictures;
 mod sharing;
 
 const PEER: PeerId = PeerId(6);

@@ -201,11 +201,16 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 ## Фотографии, стикеры и другие сообщения без текста
 
 У каждого сообщения есть строка в чате и в списке чатов, и каждое входящее
-входит в число непрочитанных. Для фотографии, видео, голосового сообщения,
-стикера, файла, места, контакта, ссылки или опроса это название вида,
-длительность или имя, а ниже подпись. Сами вложения пока не загружаются и не открываются.
+входит в число непрочитанных. Для видео, голосового сообщения, стикера,
+файла, места, контакта, ссылки или опроса это название вида, длительность
+или имя, а ниже подпись. Сами вложения пока не загружаются и не открываются.
 Обычные опросы и небольшие файлы, которые можно было открыть раньше,
 работают как прежде.
+
+Фотография занимает в чате своё место с верными пропорциями и показывает
+размытый предпросмотр, который приходит вместе с сообщением. Сама фотография
+пока не загружается, поэтому открыть её нельзя. Время видно, если навести на
+неё указатель. Режим стримера вместе с текстами чата скрывает и фотографии.
 
 События чата, например новый участник, другое название или закреплённое
 сообщение, стоят короткой строкой посередине. Звонок показан сообщением
@@ -677,10 +682,12 @@ chat list first. The texts stay in memory only, until you lock the profile, sign
 out or change the account, which has to wait for a running request.
 
 Every message has a row in the chat, a line in the chat list and, if it is
-incoming, a place in the unread count. A photo, video, voice message, sticker,
-file, location, contact, link or poll shows the name of its kind, its length or
-name, and its caption. Nothing of it is downloaded or opened yet, except for the
-ordinary polls and small files that already worked. Service events stand in the
+incoming, a place in the unread count. A video, voice message, sticker, file,
+location, contact, link or poll shows the name of its kind, its length or name,
+and its caption. A photo takes its place in the right proportions and shows the
+blurred preview that comes inside the message. Nothing is downloaded or opened
+yet, except for the ordinary polls and small files that already worked. Streamer
+mode hides photos together with the texts of a chat. Service events stand in the
 middle as one short line, and rare ones are only called **Служебное сообщение**.
 One-time media, paid media, stories and restricted messages stay a neutral line.
 A protected message can be read, but not copied, forwarded or put into a
