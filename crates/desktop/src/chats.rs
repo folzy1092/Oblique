@@ -1464,8 +1464,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 let origin = bubble.left_bottom() + vec2(0., reactions.as_ref().map_or(0., |r| r.height));
                 let keyboard = inline_buttons::current_keyboard(message, peer, inline_allowed && !veiled);
                 let inspect = !global_search::privacy_lost(ui.ctx()) && !menu;
-                strip.paint(ui, keyboard, origin, visible,
-                    ui.scope_id().with(("inline-button", m.scope, peer, t.history_epoch, message.id)), p, inspect);
+                strip.paint(ui, keyboard, inline_buttons::Placement {
+                    origin,
+                    visible,
+                    id: ui.scope_id().with(("inline-button", m.scope, peer, t.history_epoch, message.id)),
+                }, p, inspect);
                 if activate_history && keyboard.is_some() && strip.pressed(ui, origin, visible) {
                     activate_history = false;
                 }

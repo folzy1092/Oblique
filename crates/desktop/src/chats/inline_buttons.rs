@@ -84,6 +84,13 @@ pub(super) struct Strip {
     width: f32,
 }
 
+/// Geometry and scoped widget identity for one actual current history row.
+pub(super) struct Placement {
+    pub origin: Pos2,
+    pub visible: Rect,
+    pub id: Id,
+}
+
 impl Strip {
     /// Measure from the same existing message bubble width; wrap only if a
     /// server row cannot fit the compact width. Layout holds glyphs and local
@@ -134,15 +141,18 @@ impl Strip {
         &self,
         ui: &Ui,
         keyboard: Option<&Keyboard>,
-        origin: Pos2,
-        visible: Rect,
-        id: Id,
+        placement: Placement,
         p: Palette,
         inspect: bool,
     ) {
         let Some(keyboard) = keyboard else {
             return;
         };
+        let Placement {
+            origin,
+            visible,
+            id,
+        } = placement;
         let painter = ui.painter_at(visible);
         for chip in &self.chips {
             let Some(button) = keyboard
@@ -471,9 +481,11 @@ mod tests {
                     strip.paint(
                         ui,
                         None,
-                        Pos2::ZERO,
-                        Rect::from_min_size(Pos2::ZERO, vec2(width, 100.)),
-                        Id::unique("fixture"),
+                        Placement {
+                            origin: Pos2::ZERO,
+                            visible: Rect::from_min_size(Pos2::ZERO, vec2(width, 100.)),
+                            id: Id::unique("fixture"),
+                        },
                         p,
                         false,
                     );
