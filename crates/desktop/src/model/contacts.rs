@@ -27,6 +27,8 @@ pub struct Contacts {
     refused: Option<(PeerId, Failure)>,
     /// Loaded chats which no page has listed yet. They wait behind the pages.
     apart: HashSet<PeerId>,
+    /// A chat which a notification waits for. It opens nothing.
+    notice: Option<(u64, PeerId)>,
     pub people: people::People,
 }
 
@@ -63,6 +65,7 @@ impl Contacts {
             ready: None,
             refused: None,
             apart: HashSet::new(),
+            notice: None,
             people: Default::default(),
         }
     }
@@ -180,7 +183,21 @@ impl Contacts {
         self.ready = None;
         self.refused = None;
         self.apart = HashSet::new();
+        self.notice = None;
         self.people.revoke();
+    }
+
+    pub(super) fn asking_for_notice(&self) -> bool {
+        self.notice.is_some()
+    }
+
+    pub(super) fn ask_for_notice(&mut self, request: u64, peer: PeerId) {
+        self.notice = Some((request, peer));
+    }
+
+    fn told_for_notice(&mut self, request: u64) -> Option<PeerId> {
+        let (_, peer) = self.notice.take_if(|(asked, _)| *asked == request)?;
+        Some(peer)
     }
 
     /// The person whose chat is being requested for the user.
@@ -284,6 +301,12 @@ impl Model {
     }
 
     pub(super) fn found_dialog(&mut self, request: u64, dialog: Dialog) {
+        if let Some(peer) = self.contacts.told_for_notice(request) {
+            if dialog.peer == peer {
+                self.insert_found(dialog);
+            }
+            return;
+        }
         if let Some(peer) = self.settle_lookup(request) {
             if dialog.peer == peer && self.insert_found(dialog) {
                 self.contacts.ready = Some(peer);
@@ -294,6 +317,9 @@ impl Model {
     }
 
     pub(super) fn lookup_failed(&mut self, request: u64, error: Failure) {
+        if self.contacts.told_for_notice(request).is_some() {
+            return;
+        }
         if let Some(peer) = self.settle_lookup(request) {
             // A page may have listed the chat in the meantime.
             if self.dialog(peer).is_some() {

@@ -1105,6 +1105,7 @@ impl App {
             }
             return;
         }
+        self.desk.submitted(&command);
         let scope = command.failure_scope();
         let result = self
             .client
@@ -1273,7 +1274,7 @@ impl App {
                     self.entry.zeroize();
                     self.page = self.page.after_auth(*auth);
                 }
-                self.model.ingest(self.model.scope, event);
+                self.desk.deliver(&mut self.model, event);
                 if event_number == 63 {
                     ctx.request_repaint();
                 }
@@ -2109,6 +2110,7 @@ impl eframe::App for App {
         if let Some(account) = account {
             account.apply(self, ctx);
         }
+        self.notify(ctx);
         self.work_unseen(ctx);
         // An unlocked or imported profile may have brought its own choice.
         self.settings.theme.streamer.protect(ctx);

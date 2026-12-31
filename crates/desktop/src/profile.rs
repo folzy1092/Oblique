@@ -1,3 +1,4 @@
+use crate::notification_policy::Choices;
 use crate::theme::Theme;
 use crate::view::View;
 use oblique_store::{Error, Record, Store, api_identity};
@@ -48,6 +49,8 @@ pub struct Settings {
     pub account_keys: bool,
     #[serde(default = "crate::paste_guard::default_enabled")]
     pub paste_guard: bool,
+    #[serde(default, skip_serializing_if = "Choices::is_default")]
+    pub notices: Choices,
     pub profile: bool,
     pub use_ipv6: bool,
     pub proxy: Option<std::net::SocketAddr>,
@@ -64,6 +67,7 @@ impl Default for Settings {
             quick: true,
             account_keys: false,
             paste_guard: crate::paste_guard::default_enabled(),
+            notices: Default::default(),
             profile: true,
             use_ipv6: false,
             proxy: None,

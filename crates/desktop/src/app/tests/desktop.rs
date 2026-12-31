@@ -1,5 +1,8 @@
 //! OB-NOTIFY-01: what goes on while nobody looks at the window.
 use super::*;
+use crate::desktop_shell::Shell;
+use crate::notices::Notice;
+use std::{cell::RefCell, rc::Rc};
 use tg::{Event as Update, MessageId, PeerId};
 
 const PEER: PeerId = PeerId(1);
@@ -167,4 +170,297 @@ fn a_hidden_window_draws_nothing() {
         .filter(|s| matches!(s.shape, Shape::Text(_)));
     assert_eq!(texts.count(), 0);
     assert_eq!(lab.app.model.drawn, [None; 2]);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Told {
+    Show(Notice),
+    Remove(u64),
+    Clear,
+}
+
+/// The desktop of a computer without Windows.
+#[derive(Clone, Default)]
+struct Stand(Rc<RefCell<Vec<Told>>>);
+
+impl Shell for Stand {
+    fn show(&mut self, notice: Notice) {
+        self.0.borrow_mut().push(Told::Show(notice));
+    }
+    fn remove(&mut self, key: u64) {
+        self.0.borrow_mut().push(Told::Remove(key));
+    }
+    fn clear(&mut self) {
+        self.0.borrow_mut().push(Told::Clear);
+    }
+}
+
+impl Stand {
+    fn attach(lab: &mut Lab) -> Self {
+        let stand = Self::default();
+        lab.app.desk.shell = Some(Box::new(stand.clone()));
+        // Most chats of the stand do not know whether they are muted.
+        use tg::dialog_mute::{DialogMute, MuteSetting};
+        for dialog in &mut lab.app.model.dialogs[..10] {
+            dialog.mute = DialogMute::Explicit(MuteSetting::Audible);
+        }
+        stand
+    }
+    fn take(&self) -> Vec<Told> {
+        self.0.take()
+    }
+    /// Title and text of the only notification.
+    fn only(&self) -> (String, String) {
+        match &self.take()[..] {
+            [Told::Show(notice)] => (notice.words.title.clone(), notice.words.text.clone()),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+fn deliver(lab: &mut Lab, event: Update) {
+    lab.app.desk.deliver(&mut lab.app.model, event);
+}
+
+fn next_id(lab: &Lab, peer: PeerId) -> i32 {
+    lab.app.model.dialog(peer).unwrap().top_message.0 + 1
+}
+
+fn write(lab: &mut Lab, peer: PeerId) -> MessageId {
+    let id = next_id(lab, peer);
+    let message = tg::Message {
+        peer,
+        ..incoming(id)
+    };
+    deliver(lab, Update::Message(message));
+    MessageId(id)
+}
+
+fn unfocused(lab: &mut Lab) -> egui::FullOutput {
+    lab.draw_input(RawInput {
+        focused: false,
+        ..Default::default()
+    })
+}
+
+/// Longer than a message has to ripen.
+fn ripen() {
+    thread::sleep(Duration::from_millis(120));
+}
+
+#[test]
+fn an_unseen_window_calls_the_person() {
+    for how in UNSEEN {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lab = lab(&temp);
+        seen(&mut lab);
+        let stand = Stand::attach(&mut lab);
+        // Even from the chat which was on the screen.
+        write(&mut lab, PEER);
+        ripen();
+        unseen(&mut lab, how);
+        let title = lab.app.model.dialog(PEER).unwrap().title.clone();
+        assert_eq!(stand.only(), (title, "Проверка".into()), "{how:?}");
+        unseen(&mut lab, how);
+        assert_eq!(stand.take(), []);
+    }
+}
+
+#[test]
+fn only_the_chat_in_front_of_the_person_is_quiet() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = lab(&temp);
+    lab.app.model.open(PEER);
+    lab.app.model.timelines.get_mut(&PEER).unwrap().passive = false;
+    seen(&mut lab);
+    let stand = Stand::attach(&mut lab);
+    write(&mut lab, PEER);
+    ripen();
+    seen(&mut lab);
+    assert_eq!(stand.take(), []);
+    // The same picture behind another program.
+    write(&mut lab, PEER);
+    ripen();
+    let out = unfocused(&mut lab);
+    let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    let flash = egui::UserAttentionType::Informational;
+    assert!(commands.contains(&egui::ViewportCommand::RequestUserAttention(flash)));
+    let shown = match &stand.take()[..] {
+        [Told::Show(notice)] => notice.key,
+        other => panic!("{other:?}"),
+    };
+    // Looking at it reads it, and another chat does not hide a call.
+    seen(&mut lab);
+    assert_eq!(stand.take(), [Told::Remove(shown)]);
+    write(&mut lab, PeerId(2));
+    ripen();
+    seen(&mut lab);
+    assert_eq!(stand.take().len(), 1);
+}
+
+#[test]
+fn another_version_of_an_old_message_is_not_new() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = lab(&temp);
+    seen(&mut lab);
+    let stand = Stand::attach(&mut lab);
+    let peer = PeerId(2);
+    let id = write(&mut lab, peer);
+    lab.app.desk.notices = Default::default();
+    let again = |edited, text: &str| {
+        Update::Message(tg::Message {
+            peer,
+            edited,
+            text: text.into(),
+            ..incoming(id.0)
+        })
+    };
+    // Telegram leaves the mark out when only buttons or reactions change.
+    deliver(&mut lab, again(false, "Проверка"));
+    deliver(&mut lab, again(true, "Другой текст"));
+    ripen();
+    unfocused(&mut lab);
+    assert_eq!(stand.take(), []);
+    // My own messages from another device do not call either.
+    let mine = tg::Message {
+        peer,
+        outgoing: true,
+        ..incoming(id.0 + 1)
+    };
+    deliver(&mut lab, Update::Message(mine));
+    ripen();
+    unfocused(&mut lab);
+    assert_eq!(stand.take(), []);
+}
+
+#[test]
+fn a_new_person_is_asked_for_and_named() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = lab(&temp);
+    seen(&mut lab);
+    let stand = Stand::attach(&mut lab);
+    let peer = PeerId(900_001);
+    let now = jiff::Timestamp::now().as_second() as i32;
+    let from = |id, date| {
+        Update::Message(tg::Message {
+            peer,
+            date,
+            ..incoming(id)
+        })
+    };
+    // An old message whose reactions have changed looks the same otherwise.
+    deliver(&mut lab, from(40, now - 1000));
+    ripen();
+    unfocused(&mut lab);
+    assert!(lab.app.model.dialog(peer).is_none());
+    deliver(&mut lab, from(50, now));
+    ripen();
+    unfocused(&mut lab);
+    unfocused(&mut lab);
+    let expected = ("Анна Синтетическая".to_owned(), "Проверка".to_owned());
+    assert_eq!(stand.only(), expected);
+}
+
+#[test]
+fn a_reconnect_gives_one_summary() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = lab(&temp);
+    seen(&mut lab);
+    let stand = Stand::attach(&mut lab);
+    write(&mut lab, PeerId(2));
+    ripen();
+    unfocused(&mut lab);
+    assert_eq!(stand.take().len(), 1);
+    // The stand mutes groups, and here only people write.
+    let people = lab.app.model.dialogs.iter().filter(|d| d.group.is_none());
+    let mut dialogs: Vec<_> = people.take(3).cloned().collect();
+    for dialog in &mut dialogs {
+        dialog.mute = tg::dialog_mute::DialogMute::Inherit;
+    }
+    // A lost connection does not take back what is still unread.
+    deliver(&mut lab, Update::Auth(Auth::Offline));
+    unfocused(&mut lab);
+    assert_eq!(stand.take(), []);
+    deliver(&mut lab, Update::Auth(Auth::Authorized));
+    for dialog in &dialogs {
+        let message = tg::Message {
+            peer: dialog.peer,
+            ..incoming(dialog.top_message.0 + 10)
+        };
+        deliver(&mut lab, Update::RecoveredMessage(message));
+    }
+    let page = Update::Dialogs {
+        archived: false,
+        dialogs,
+        more: false,
+    };
+    deliver(&mut lab, page);
+    unfocused(&mut lab);
+    thread::sleep(Duration::from_millis(1100));
+    unfocused(&mut lab);
+    let text = "Новых сообщений: 3, чатов: 3";
+    assert_eq!(stand.only(), ("Oblique".into(), text.into()));
+}
+
+#[test]
+fn a_lock_and_the_end_of_the_session_take_notifications_back() {
+    for sign_out in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lab = lab(&temp);
+        seen(&mut lab);
+        let stand = Stand::attach(&mut lab);
+        write(&mut lab, PeerId(2));
+        ripen();
+        unfocused(&mut lab);
+        assert_eq!(stand.take().len(), 1);
+        if sign_out {
+            lab.app.desk.submitted(&Command::Logout);
+            deliver(&mut lab, Update::Auth(Auth::Offline));
+        } else {
+            lab.app.shield = Some(AfterSave::Lock);
+        }
+        unfocused(&mut lab);
+        assert_eq!(stand.take(), [Told::Clear]);
+        // Nothing calls behind the cover.
+        if !sign_out {
+            write(&mut lab, PeerId(2));
+            ripen();
+            unfocused(&mut lab);
+            assert_eq!(stand.take(), []);
+        }
+    }
+}
+
+#[test]
+fn a_protected_group_and_streamer_mode_are_not_quoted() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = lab(&temp);
+    seen(&mut lab);
+    let stand = Stand::attach(&mut lab);
+    let peer = PeerId(4);
+    let index = lab.app.model.indices[&peer];
+    let details = tg::GroupDetails {
+        kind: tg::GroupKind::Group,
+        members: None,
+        role: None,
+        protected: true,
+        admin: Box::new([]),
+        personal: None,
+        defaults: None,
+        community: false,
+    };
+    let dialog = &mut lab.app.model.dialogs[index];
+    dialog.group = Some(tg::GroupInfo::Active(details).into());
+    let title = dialog.title.clone();
+    write(&mut lab, peer);
+    ripen();
+    unfocused(&mut lab);
+    assert_eq!(stand.only(), (title, "Новое сообщение".into()));
+    lab.app
+        .settings
+        .theme
+        .streamer
+        .set(crate::streamer::MODE, true);
+    unfocused(&mut lab);
+    assert_eq!(stand.only(), ("Oblique".into(), "Новое сообщение".into()));
 }

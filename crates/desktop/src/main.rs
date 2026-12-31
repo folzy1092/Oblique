@@ -11,6 +11,7 @@ mod avatar;
 mod chat_keys;
 mod chats;
 mod contacts;
+mod desktop_shell;
 mod errors;
 mod heights;
 #[path = "chats/message_shot/mod.rs"]
@@ -18,6 +19,8 @@ pub mod message_shot;
 mod metrics;
 mod model;
 mod navigation;
+mod notices;
+mod notification_policy;
 mod paste_guard;
 mod picker;
 mod plugins;

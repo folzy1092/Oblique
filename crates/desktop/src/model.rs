@@ -21,6 +21,7 @@ mod history;
 mod history_reset;
 pub(crate) mod invite;
 pub(crate) mod new_group;
+mod notices;
 mod paired_drafts;
 pub(crate) mod profile;
 mod reaction_counts;
