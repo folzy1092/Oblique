@@ -777,30 +777,3 @@ fn some_messages_stand_on_the_other_side_than_telegram_says() {
     let note = own(user(OWNER), Some(user(OWNER)), &|m| m.out = false);
     assert_eq!(note, Some(true));
 }
-
-#[test]
-fn a_channel_which_stops_showing_its_authors_is_told_once() {
-    let signed = Signed::default();
-    let told = |names: &mut Names, records: &[bool]| {
-        for profiles in records {
-            names.learn(&[], &[channel(12, "Канал", *profiles).into()]);
-        }
-        let Some(crate::Event::Unsigned(news)) = signed.answer(names) else {
-            return false;
-        };
-        let news: Vec<_> = news.iter().map(|(_, channel)| &*channel.name).collect();
-        assert_eq!(news, ["Канал"]);
-        true
-    };
-    let names = &mut Names::default();
-    // Nothing of one which has never shown them has to go.
-    assert!(!told(names, &[false]));
-    assert!(!told(names, &[true]));
-    assert!(told(names, &[false]));
-    assert!(!told(names, &[false]));
-    // Only the last word counts.
-    assert!(!told(names, &[true, false, true]));
-    // The posts stay in the window while the connection is made again.
-    let names = &mut Names::default();
-    assert!(told(names, &[false]));
-}

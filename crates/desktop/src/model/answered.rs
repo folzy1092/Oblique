@@ -134,7 +134,7 @@ impl Timeline {
     /// The posts of this channel do not say any more who has written them.
     pub(super) fn hide_answered(&mut self, channel: &Author) {
         for answered in self.answers.known.values_mut().flatten() {
-            if answered.author.is_some() && answered.origin.is_none() {
+            if answered.author.is_some() {
                 answered.author = Some(channel.clone());
             }
         }

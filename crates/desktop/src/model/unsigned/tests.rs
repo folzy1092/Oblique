@@ -45,7 +45,7 @@ fn model() -> Model {
     for peer in [CHANNEL, NEIGHBOUR] {
         let mut copy = post(peer, 2);
         let above = Headers {
-            forward: Some(author("Анна", 2)),
+            forward: Some(author("Борис", 3)),
             copied: true,
             ..Headers::default()
         };
@@ -58,7 +58,12 @@ fn model() -> Model {
         *t = Timeline::default();
         t.page(peer, rows);
         t.results = vec![post(peer, 1)];
-        t.note_answered(MessageId(90), Ok(post(peer, 90).answered()));
+        t.search.neighbors = vec![post(peer, 5)];
+        let mut copy = t.rows[1].answered();
+        assert!(copy.origin.is_some());
+        t.note_answered(MessageId(91), Ok(copy.clone()));
+        copy.origin = None;
+        t.note_answered(MessageId(90), Ok(copy));
         let index = m.indices[&peer];
         m.dialogs[index].head.who = Who::of(&post(peer, 1).byline);
     }
@@ -69,7 +74,8 @@ fn model() -> Model {
 fn named(m: &Model, peer: PeerId) -> Vec<String> {
     let t = &m.timelines[&peer];
     let mut names = vec![];
-    for row in t.rows.iter().chain(&t.results) {
+    let copies = t.results.iter().chain(&t.search.neighbors);
+    for row in t.rows.iter().chain(copies) {
         let line = &row.byline;
         if line.portrait != Portrait::None {
             names.push(format!("portrait {}", row.id.0));
@@ -78,10 +84,12 @@ fn named(m: &Model, peer: PeerId) -> Vec<String> {
             names.push(format!("{} {}", author.name, row.id.0));
         }
     }
-    let answered::Original::Found(answered) = t.original(MessageId(90)) else {
-        panic!("the answered post is known")
-    };
-    names.push(format!("{} 90", answered.author.unwrap().name));
+    for id in [90, 91] {
+        let answered::Original::Found(answered) = t.original(MessageId(id)) else {
+            panic!("the answered post is known")
+        };
+        names.push(format!("{} {id}", answered.author.unwrap().name));
+    }
     names.extend(m.dialog(peer).unwrap().head.who.name().map(str::to_owned));
     names
 }
@@ -93,17 +101,23 @@ fn a_channel_which_hides_its_authors_takes_them_from_the_loaded_posts() {
     assert_eq!(named(&m, CHANNEL), before);
     let news = vec![(CHANNEL, author("Канал", 4)), (PeerId(99), author("", 0))];
     m.ingest(m.scope, Event::Unsigned(news.clone()));
-    // The copy still says whose words it repeats, as the header above it does.
+    // Anna has posted the copy too. Whose words it repeats says its header.
     let expected = [
         "Канал 1",
         "Канал 1",
-        "Анна 2",
-        "Анна 2",
+        "Канал 2",
+        "Канал 2",
         "Канал 1",
         "Канал 1",
+        "Канал 5",
+        "Канал 5",
         "Канал 90",
+        "Канал 91",
     ];
     assert_eq!(named(&m, CHANNEL), expected);
+    let copy = &m.timelines[&CHANNEL].rows[1];
+    let header = copy.extra.above.as_ref().unwrap();
+    assert_eq!(&*header.forward.as_ref().unwrap().name, "Борис");
     assert_eq!(named(&m, NEIGHBOUR), before);
     // Posts which are described like this from the beginning do not change, so
     // nothing is measured again.

@@ -12,13 +12,15 @@ impl Model {
         if let Some(t) = self.timelines.get_mut(&channel) {
             t.hide_authors(author);
         }
+        self.folders.plan.unsigned(channel, author);
     }
 }
 
 impl Timeline {
     fn hide_authors(&mut self, channel: &Author) {
         let mut changed = false;
-        for row in self.rows.iter_mut().chain(&mut self.results) {
+        let copies = self.results.iter_mut().chain(&mut self.search.neighbors);
+        for row in self.rows.iter_mut().chain(copies) {
             changed |= hide_author(row, channel);
         }
         self.hide_answered(channel);
@@ -31,24 +33,22 @@ impl Timeline {
 }
 
 /// What the worker says about a post of a channel without profiles.
-fn hide_author(row: &mut Message, channel: &Author) -> bool {
+pub(super) fn hide_author(row: &mut Message, channel: &Author) -> bool {
     let old = &row.byline;
     // A line of the service names people itself.
     if old.speaker.is_none() {
         return false;
     }
-    let above = row.extra.above.as_ref();
-    let copy = above.is_some_and(|above| above.forward.is_some());
-    let mut new = Byline {
+    // Also above a copy stands whoever has posted it here. The header below
+    // says whose words they are.
+    let new = Byline {
         group: 0,
         portrait: Portrait::None,
         brief: Brief::Nobody,
+        author: Some(channel.clone()),
+        speaker: Some(channel.clone()),
         ..old.clone()
     };
-    if !copy {
-        new.author = Some(channel.clone());
-        new.speaker = Some(channel.clone());
-    }
     let changed = new != *old;
     row.byline = new;
     changed
