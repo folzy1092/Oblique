@@ -40,6 +40,7 @@ mod scaling;
 #[cfg(test)]
 mod type_ahead;
 mod unread_recovery;
+mod unsigned;
 mod whole_list;
 
 // Keep the existing Unicode scalar limits without allocating an intermediate
@@ -417,6 +418,9 @@ pub struct Model {
     pub(crate) stale_passes: u8,
     pub(crate) previews: crate::chats::photo::Previews,
     pub(crate) loads: crate::chats::photo::Loads,
+    pub(crate) faces: crate::chats::faces::Faces,
+    /// How far others have read the own messages.
+    pub(crate) reached: HashMap<PeerId, MessageId>,
     pub(crate) links: crate::chats::links::Links,
     /// Private chats whose messages may only be read, by `Event::Sharing`.
     pub(crate) closed_sharing: HashSet<PeerId>,
@@ -513,6 +517,8 @@ impl Model {
             stale_passes: 0,
             previews: Default::default(),
             loads: Default::default(),
+            faces: Default::default(),
+            reached: Default::default(),
             links: Default::default(),
             closed_sharing: HashSet::new(),
             sounds: HashMap::new(),
@@ -1059,7 +1065,7 @@ impl Model {
         let request = self.next_request;
         self.commands.push(Command::Forward {
             request,
-            source,
+            source: Box::new(source),
             destination,
             silent,
             ticket,
@@ -1490,12 +1496,14 @@ impl Model {
     /// A chat which was closed for sharing stays so until it says otherwise.
     pub(crate) fn forget_facts(&mut self) {
         self.sounds.clear();
+        self.faces.clear();
     }
 
     /// Another account begins, or nobody is signed in.
     pub(crate) fn forget_account_facts(&mut self) {
         self.forget_facts();
         self.closed_sharing.clear();
+        self.reached.clear();
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1744,6 +1752,20 @@ impl Model {
                     } else {
                         self.closed_sharing.remove(&peer);
                     }
+                }
+            }
+            Event::Faces(news) => {
+                self.faces.told(news);
+            }
+            Event::Seen(news) => {
+                for (peer, through) in news {
+                    let reached = self.reached.entry(peer).or_insert(through);
+                    reached.0 = reached.0.max(through.0);
+                }
+            }
+            Event::Unsigned(news) => {
+                for (channel, author) in news {
+                    self.hide_authors(channel, &author);
                 }
             }
             Event::Sounds(news) => {
@@ -2237,6 +2259,10 @@ impl Model {
                     p.id == random_id && p.peer == peer && p.options.schedule_date.is_none()
                 }) {
                     let sent = self.pending.remove(idx);
+                    // `SentAt` brings the rest of it.
+                    let group = self.dialog(peer).and_then(|d| d.group.as_deref());
+                    let post = matches!(group, Some(oblique_telegram::GroupInfo::Active(group))
+                        if group.kind == oblique_telegram::GroupKind::Broadcast);
                     let message = Message {
                         document: None,
                         peer,
@@ -2246,7 +2272,10 @@ impl Model {
                         date: 0,
                         text_kind: oblique_telegram::TextKind::Acknowledged,
                         edited: false,
-                        byline: Default::default(),
+                        byline: oblique_telegram::Byline {
+                            own: post.then_some(false),
+                            ..Default::default()
+                        },
                         extra: oblique_telegram::Extra {
                             above: sent.reply_to.map(oblique_telegram::Headers::answer),
                             ..Default::default()
@@ -2439,12 +2468,28 @@ pub mod fixture {
         load_rows(model, dialogs, messages, peer, false);
     }
 
+    #[cfg(all(test, feature = "lab"))]
+    pub fn face(peer: PeerId) -> Option<std::sync::Arc<oblique_telegram::Picture>> {
+        content::stand::face(peer)
+    }
+
     // Imported fixture views refer to numbered users. Only the standalone
     // lab can replace individual positions with group or channel peers.
     #[cfg(feature = "lab")]
     pub fn demo(model: &mut Model, dialogs: usize, messages: usize) {
         content::stand::start(&model.clock);
         load_rows(model, dialogs, messages, PeerId(1), true);
+        // The authors in the groups come after the chats.
+        let authors = (1000..1010).map(PeerId);
+        let peers = model.dialogs.iter().map(|d| d.peer).chain(authors);
+        let faces = peers.map(|peer| (peer, content::stand::face(peer)));
+        let faces = faces.collect();
+        model.ingest(model.scope, Event::Faces(faces));
+        // Somebody has read all but the last lines of each chat.
+        let peers = model.dialogs.iter().map(|d| (d.peer, d.top_message.0 - 3));
+        let seen = peers.map(|(peer, id)| (peer, MessageId(id.max(0))));
+        let seen = seen.collect();
+        model.ingest(model.scope, Event::Seen(seen));
     }
 
     fn load_rows(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId, demo: bool) {

@@ -35,12 +35,17 @@ pub(in crate::model) fn start(clock: &ServerClock) {
 /// hills as in the previews.
 pub(in crate::model) fn load(wanted: &WantedPicture) -> Option<LoadedPicture> {
     let (w, h) = (wanted.file.width, wanted.file.height);
+    // So that no two chats look the same.
+    let turn = match wanted.picture.is_face() {
+        true => wanted.peer.0.unsigned_abs() % 3,
+        false => 0,
+    };
     let image = image::RgbImage::from_fn(w.into(), h.into(), |x, y| {
         let (x, y) = (x as f32 / f32::from(w), y as f32 / f32::from(h));
         let ground = 0.72 + 0.06 * (x * 9.).sin();
         let hills = 0.55 + 0.1 * (x * 5. + 1.).sin();
         let sun = ((x - 0.7).powi(2) + ((y - 0.38) * f32::from(h) / f32::from(w)).powi(2)).sqrt();
-        image::Rgb(if y > ground {
+        let mut color = if y > ground {
             [26, 56, 56]
         } else if y > hills {
             [52, 70, 88]
@@ -48,11 +53,19 @@ pub(in crate::model) fn load(wanted: &WantedPicture) -> Option<LoadedPicture> {
             [255, 228, 176]
         } else {
             [250, (170. - 40. * y) as u8, (80. + 120. * y) as u8]
-        })
+        };
+        color.rotate_left(turn as usize);
+        image::Rgb(color)
     });
     let mut bytes = std::io::Cursor::new(Vec::new());
     image.write_to(&mut bytes, image::ImageFormat::Jpeg).ok()?;
     Some(LoadedPicture::lab(bytes.into_inner()))
+}
+
+/// For most chats, and none for the others.
+pub(in crate::model) fn face(peer: PeerId) -> Option<Arc<Picture>> {
+    let number = peer.0.unsigned_abs() % 1000;
+    (number % 4 != 0).then(|| Picture::lab_face(peer, number as i64, WIDE))
 }
 
 /// Every look which the author of a text can give it.
@@ -179,6 +192,11 @@ pub(in crate::model) fn written(row: &mut Dialog, clock: &ServerClock) {
         9 => Who::You,
         _ => Who::Nobody,
     };
+    // Nobody has read the first of these two.
+    if let ahead @ 0..=1 = 9 - row.peer.0 {
+        row.head.outgoing = true;
+        row.head.id = Some(MessageId(row.top_message.0 - 3 + ahead as i32));
+    }
 }
 
 fn named(row: &mut Message, name: &str, color: u8) {
@@ -187,6 +205,8 @@ fn named(row: &mut Message, name: &str, color: u8) {
         author: author(name, color),
         speaker: author(name, color),
         group: 10 + u64::from(color),
+        // Some of them have a photograph.
+        portrait: oblique_telegram::Portrait::Of(PeerId(1000 + i64::from(color))),
         ..Default::default()
     };
 }

@@ -2407,6 +2407,8 @@ impl eframe::App for App {
             self.tell_drawn(&ctx);
             return;
         }
+        // Not under an open photograph, so that the list behind it stays ready.
+        self.model.previews.begin();
         if self.pending.is_some() || self.protection.is_some() || self.joining {
             self.tell_drawn(&ctx);
             // A panicking worker may not get to issue a repaint.

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Who a history row belongs to and how its bubble ends. MawGram 005e8da8,
-//! Element::computeIsAttachToPrevious, Message::hasFromName and
+//! Element::computeIsAttachToPrevious, Message::hasFromName, hasFromPhoto and
 //! Message::countMessageRounding. For drawing only: nothing here can address
 //! a request, and a forwarded message's hidden origin is never looked up.
-use crate::{Author, Brief, Byline, MessageId, PeerId, RowEnd, chats::peer_id};
+use crate::{Author, Brief, Byline, MessageId, PeerId, Portrait, RowEnd, chats::peer_id};
 use grammers_client::tl::{enums as e, types as t};
 use grammers_session::updates::UpdatesLike;
 use std::{
@@ -108,11 +108,7 @@ impl Names {
         profiles: bool,
     ) {
         if self.known.len() < LIMIT || self.known.contains_key(&id) {
-            let color = match color {
-                Some(e::PeerColor::Color(c)) => c.color.and_then(|n| u8::try_from(n % 7).ok()),
-                _ => None,
-            };
-            let color = color.unwrap_or_else(|| default_color(id));
+            let color = name_color(id, color);
             let name = clean(name);
             let first = if name.starts_with(first) { first } else { "" };
             let first = bytes(if first.is_empty() { &name } else { first });
@@ -338,6 +334,20 @@ impl Names {
             foreign.is_some_and(|f| !(f.imported && origin == Some(peer)))
         };
         let speaker = self.who(sender, hidden);
+        // Message::hasFromPhoto.
+        let beside = if m.post {
+            !hiding
+        } else if peer.0 == VERIFY_CODES || foreign.is_some() && [owner, REPLIES].contains(&peer.0)
+        {
+            !outgoing
+        } else {
+            guest || !m.out && !direct
+        };
+        let portrait = match sender {
+            _ if !beside => Portrait::None,
+            Some(id) => Portrait::Of(id),
+            None => Portrait::Hidden,
+        };
         // HistoryItem::toPreview. A chat with one person needs no name.
         let mixed = [owner, VERIFY_CODES].contains(&peer.0) && foreign.is_some();
         let brief = if hiding || direct && !guest && !mixed {
@@ -367,6 +377,8 @@ impl Names {
             group,
             author: shown.then(|| speaker.clone()),
             speaker: Some(speaker),
+            portrait,
+            own: (m.out != outgoing).then_some(outgoing),
             brief,
             end: end(m),
         }
@@ -458,6 +470,29 @@ fn channel(id: i64) -> Result<PeerId, crate::Failure> {
 }
 
 /// Data::DecideColorIndex works on the ID without the chat type.
+fn name_color(id: PeerId, color: Option<&e::PeerColor>) -> u8 {
+    let color = match color {
+        Some(e::PeerColor::Color(c)) => c.color.and_then(|n| u8::try_from(n % 7).ok()),
+        _ => None,
+    };
+    color.unwrap_or_else(|| default_color(id))
+}
+
+/// A channel as the author of its own posts.
+pub(crate) fn channel_author(chat: &e::Chat) -> Option<(PeerId, Author)> {
+    let (title, color) = match chat {
+        e::Chat::Channel(c) => (&c.title, c.color.as_ref()),
+        e::Chat::ChannelForbidden(c) => (&c.title, None),
+        _ => return None,
+    };
+    let id = chat_id(chat)?;
+    let author = Author {
+        name: clean(title).into(),
+        color: name_color(id, color),
+    };
+    Some((id, author))
+}
+
 fn default_color(id: PeerId) -> u8 {
     let bare = match id.0 {
         id if id >= 0 => id,

@@ -7,7 +7,7 @@ mod profile;
 mod shared;
 pub(crate) use shared::dismiss as forget_filter;
 
-use super::{Glyph, avatar, icon};
+use super::{Glyph, faces::Album, icon};
 use crate::model::Model;
 use crate::theme::Palette;
 use eframe::egui::{self, Align, Frame, Layout, RichText, ScrollArea, Sense, Ui, Vec2, vec2};
@@ -145,7 +145,9 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
         ui.ctx()
             .request_repaint_after(Duration::from_secs_f64(wait));
     }
-    let Some(d) = m.dialog(peer) else { return true };
+    let Some(d) = m.dialog(peer).cloned() else {
+        return true;
+    };
     let close = ui
         .allocate_ui_with_layout(
             vec2(ui.available_width(), 42.),
@@ -165,12 +167,12 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
         .show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(98.), Sense::hover());
-                if hide.avatar {
-                    crate::streamer::avatar(ui, r.center(), 46., p);
-                } else {
-                    let title = if hide.name { "" } else { &d.title };
-                    avatar(ui, r.center(), 46., d.peer, title, p);
-                }
+                Album::new(&m.faces, &mut m.loads, &mut m.previews, p).avatar(
+                    ui,
+                    (r.center(), 46.),
+                    (peer, &d.title),
+                    hide,
+                );
                 ui.add_space(8.);
                 ui.label(RichText::new(hide.name(&d.title)).size(18.).strong());
                 if let Some(group) = group {

@@ -306,6 +306,13 @@ Oblique сначала покажет адрес и спросит. Другие
 стоит имя автора, а перед вашим сообщением слово «Вы». Режим стримера
 скрывает имя вместе с текстом.
 
+Рядом со временем вашего сообщения стоит одна галочка, если Telegram его
+получил, и две, если его прочитали. То же видно в списке чатов, когда последнее
+сообщение ваше. В группе хватает одного читателя, а кто именно прочитал,
+пока не показывается. В «Избранном» и в чате с ботом всегда стоят две
+галочки. У публикаций в самом канале их нет, а в списке чатов у своей
+публикации всегда две.
+
 Фотография занимает в чате своё место с верными пропорциями и показывает
 размытый предпросмотр, который приходит вместе с сообщением. Затем
 загружается сама фотография, но только та, что видна на экране. Если снять
@@ -322,6 +329,19 @@ Oblique хранит загруженные фотографии только в
 в разных центрах данных, а Oblique загружает только из того, где находится
 ваш аккаунт. Для остальных виден размытый предпросмотр и подсказка с причиной.
 Открыть фотографию на весь экран, сохранить её или скопировать пока нельзя.
+
+Вместо букв в списке чатов, в сведениях о чате и в контактах видны фотографии
+людей, групп и каналов. Сначала появляется размытый предпросмотр, затем сама
+фотография, если строка на экране. Для них действуют те же пределы памяти
+и то же правило о центре данных, а выключатель автоматической загрузки на них
+не влияет: они маленькие. Буквы остаются, если фотографии нет или автор её
+скрыл. Режим стримера закрывает эти фотографии и не запрашивает их.
+
+В группах фотография автора стоит рядом с нижним из его сообщений подряд
+и остаётся на экране, пока видно хотя бы одно из них. У пересланного
+сообщения это тот, кто его переслал. В «Избранном» это тот, от кого оно
+сохранено, а если он скрыл себя, видна буква. Нажатие на фотографию пока
+ничего не открывает.
 
 События чата, например новый участник, другое название или закреплённое
 сообщение, стоят короткой строкой посередине. Звонок показан сообщением
@@ -852,8 +872,11 @@ incoming, a place in the unread count. A video, voice message, sticker, file,
 location, contact, link or poll shows the name of its kind, its length or name,
 and its caption. The line in the list also shows when the message has come: the
 time today, the weekday within a week, otherwise the date. In a group the name of
-the author stands before the text, and **Вы** before your own message. None of
-these kinds is downloaded or opened yet, except for the
+the author stands before the text, and **Вы** before your own message. One tick
+beside the time of your message says that Telegram has it, and two that somebody
+has read it, in the chat and in the list. Who has read it in a group is not shown
+yet. Saved Messages and chats with bots always have two. Posts have none in the
+channel itself, and an own post always has two in the list. None of these kinds is downloaded or opened yet, except for the
 ordinary polls and small files that already worked. A photo takes its place in
 the right proportions and shows the blurred preview that comes inside the
 message. Then the photo itself is loaded, but only while it is on the screen.
@@ -862,7 +885,14 @@ after a click. A spoiler needs a click to open first. Loaded photos stay in memo
 8 MiB of files and 24 MiB of pictures. Oblique loads them only from the data
 centre of your account, the others keep their preview and say why. There is no
 larger view, saving or copying yet. Streamer mode hides photos together with the
-texts of a chat and requests nothing for them. Service events stand in the
+texts of a chat and requests nothing for them. The chat list, the details of a
+chat and the contacts show the pictures of people, groups and channels in place
+of letters. They have the same limits and need no click, because they are small.
+Streamer mode covers them and does not ask for them. In a group the picture of the
+author stands beside the lowest of their messages in a row and stays on the screen
+while one of these does. For a forwarded message that is whoever has forwarded it.
+In Saved Messages it is whoever it was saved from, with a letter for somebody who
+hides the account. A click on the picture does nothing yet. Service events stand in the
 middle as one short line, and rare ones are only called **Служебное сообщение**.
 One-time media, paid media, stories and restricted messages stay a neutral line.
 A protected message can be read, but not copied, forwarded or put into a

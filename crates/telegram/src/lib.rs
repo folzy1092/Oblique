@@ -18,6 +18,7 @@ mod delivery;
 pub mod dialog_mute;
 mod documents;
 mod entities;
+mod faces;
 pub mod folder_projection;
 mod forward;
 mod global_search;
@@ -64,10 +65,12 @@ pub mod profile;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 pub use server_clock::ServerClock;
+mod seen;
 mod server_clock;
 mod session;
 mod sharing;
 mod shot;
+mod signed;
 mod sounds;
 pub use sounds::Whose;
 mod transfer_plan;
@@ -405,7 +408,7 @@ pub enum Command {
     /// while checks run, but cannot retract an RPC already sent to Telegram.
     Forward {
         request: u64,
-        source: Message,
+        source: Box<Message>,
         destination: PeerId,
         silent: bool,
         ticket: std::sync::Weak<()>,
@@ -594,6 +597,9 @@ pub enum Event {
     /// People whose private chat forbids to take its messages out, or no
     /// longer does. A chat which was never named here allows it.
     Sharing(Vec<(PeerId, bool)>),
+    /// Another photograph of a person or a chat, or none any more.
+    /// Presentation only.
+    Faces(Vec<(PeerId, Option<std::sync::Arc<Picture>>)>),
     /// Whose notifications may sound. None stands for the choice of the
     /// category, and there for a sound. What was never named here is None.
     Sounds(Vec<(Whose, Option<bool>)>),
@@ -833,6 +839,12 @@ pub enum Event {
         through: MessageId,
         error: Failure,
     },
+    /// How far others have read the own messages. It never goes back, whatever
+    /// the order in which these arrive.
+    Seen(Vec<(PeerId, MessageId)>),
+    /// These channels have stopped showing who writes. The posts which are
+    /// loaded with their authors lose them, and the channel stands there.
+    Unsigned(Vec<(PeerId, Author)>),
     /// Authoritative inbox update, including reads on another device.
     Inbox {
         peer: PeerId,
@@ -953,6 +965,17 @@ pub struct Author {
     pub color: u8,
 }
 
+/// Whose photograph stands beside a row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Portrait {
+    /// The row is an own one, or the chat itself says who writes.
+    #[default]
+    None,
+    Of(PeerId),
+    /// The speaker hides the account.
+    Hidden,
+}
+
 /// What ends a bubble. Only text leaves room for its tail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RowEnd {
@@ -974,6 +997,12 @@ pub struct Byline {
     /// The same author for the header of an answer, which names everybody.
     /// None if Telegram has not described the message.
     pub speaker: Option<Author>,
+    /// The speaker's too.
+    pub portrait: Portrait,
+    /// Whether it stands among the own messages, if [`Message::outgoing`] is
+    /// wrong about that. A post and the saved message of somebody else do not.
+    /// A note in Saved Messages does, and Telegram does not call it outgoing.
+    pub own: Option<bool>,
     pub brief: Brief,
     pub end: RowEnd,
 }

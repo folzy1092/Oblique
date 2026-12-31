@@ -3,7 +3,7 @@
 //! answers show one line of each. They live in the timeline, so they go with it
 //! after a gap, a lock, a sign-out or a change of the account.
 use super::{Auth, Command, Message, MessageId, Model, PeerId, Timeline, content};
-use oblique_telegram::{ANSWERED, Answered, Failure};
+use oblique_telegram::{ANSWERED, Answered, Author, Failure};
 use std::{
     collections::{HashMap, VecDeque},
     time::{Duration, Instant},
@@ -100,6 +100,15 @@ impl Timeline {
     pub(super) fn renew_answered(&mut self, row: &Message) {
         if self.answers.known.contains_key(&row.id) {
             self.note_answered(row.id, Ok(row.answered()));
+        }
+    }
+
+    /// The posts of this channel do not say any more who has written them.
+    pub(super) fn hide_answered(&mut self, channel: &Author) {
+        for answered in self.answers.known.values_mut().flatten() {
+            if answered.author.is_some() {
+                answered.author = Some(channel.clone());
+            }
         }
     }
 

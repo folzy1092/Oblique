@@ -2,7 +2,7 @@
 //! Steps for adding contacts to an existing group: people, confirmation, the
 //! progress and the result. After MawGram 0.7.0 add_participants_box.cpp.
 use super::{
-    Choice,
+    Album, Choice,
     new_group::{Press, Window, members, notices, people, pressed, primary, settled},
 };
 use crate::model::{
@@ -66,7 +66,7 @@ fn choose(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool) -> Op
         m.scope,
         &mut m.contacts,
         &mut m.invite.pick,
-        p,
+        &mut Album::new(&m.faces, &mut m.loads, &mut m.previews, p),
         top,
         settled,
     );
@@ -122,7 +122,8 @@ fn confirm(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool, ordi
             m.send_invites();
         }
     });
-    members(ui, m.scope, &m.invite.pick, p, top);
+    let album = &mut Album::new(&m.faces, &mut m.loads, &mut m.previews, p);
+    members(ui, m.scope, &m.invite.pick, album, top);
 }
 
 fn running(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool) -> Option<Choice> {
@@ -154,7 +155,8 @@ fn running(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool) -> O
     } else {
         "Можно вернуться к чатам: добавление продолжится. Остановить его можно и потом, в сведениях группы."
     });
-    members(ui, m.scope, &m.invite.pick, p, top);
+    let album = &mut Album::new(&m.faces, &mut m.loads, &mut m.previews, p);
+    members(ui, m.scope, &m.invite.pick, album, top);
     choice
 }
 

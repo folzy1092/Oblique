@@ -2,6 +2,7 @@
 //! What a message says about its photograph: the shape, the tiny preview which
 //! comes inside the message, and where the files are. MawGram 005e8da8,
 //! Data::Session::photoApplyFields.
+use crate::PeerId;
 use grammers_client::{
     media::{Downloadable, Photo},
     tl::{enums as e, types as t},
@@ -19,10 +20,12 @@ const PREVIEW: usize = 2048;
 /// A file above these limits is not loaded for the history.
 pub const MAX_PICTURE_FILE: u32 = 512 * 1024;
 pub const MAX_PICTURE_SIDE: u16 = 1280;
+/// Both sides of the small photograph of a person or a chat.
+const FACE: u16 = 160;
 
 /// The same photograph in every message and every page.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PhotoId(i64);
+pub struct PhotoId(pub(crate) i64);
 
 /// One of the JPEG files which the server has made of a photograph.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,9 +37,14 @@ pub struct PictureFile {
 }
 
 impl PictureFile {
-    /// Its whole length.
+    /// Its whole length. Zero if nobody has said it.
     pub fn size(&self) -> usize {
         self.bytes as usize
+    }
+
+    /// Whether it belongs to `Picture::is_face`.
+    pub fn is_face(&self) -> bool {
+        self.bytes == 0
     }
 
     #[cfg(feature = "lab")]
@@ -52,6 +60,10 @@ impl PictureFile {
 
 /// Where the files are. It stays in this process and is never shown.
 struct Source {
+    /// The photograph of a person or a chat, which is asked for by its owner.
+    /// It has neither an access hash nor a reference, and nobody says how long
+    /// its file is.
+    face: Option<Owner>,
     access_hash: i64,
     dc: i32,
     /// Telegram gives a new one from time to time and refuses the old one.
@@ -59,6 +71,11 @@ struct Source {
     /// From the smallest to the largest.
     files: Box<[PictureFile]>,
 }
+
+/// With the access hash of the record which has named the photograph. The
+/// session does not know everybody, such as a contact without a chat. The hash
+/// of a reduced record serves for this purpose only.
+type Owner = (PeerId, Option<i64>);
 
 pub struct Picture {
     id: PhotoId,
@@ -102,6 +119,7 @@ impl Picture {
             height,
             preview: preview.into(),
             source: Some(Source {
+                face: None,
                 access_hash: 0,
                 dc: 0,
                 reference: Default::default(),
@@ -109,6 +127,49 @@ impl Picture {
             }),
             spoiler,
         })
+    }
+
+    /// Of a data centre which does not exist, so that nothing can ask for it.
+    #[cfg(feature = "lab")]
+    pub fn lab_face(peer: PeerId, photo: i64, preview: &[u8]) -> Arc<Self> {
+        Self::face((peer, None), photo, 0, Some(preview)).expect("a photograph has a number")
+    }
+
+    /// The small photograph of a person or a chat. `inputPeerPhotoFileLocation`.
+    pub(crate) fn face(
+        owner: Owner,
+        photo: i64,
+        dc: i32,
+        preview: Option<&[u8]>,
+    ) -> Option<Arc<Self>> {
+        let file = PictureFile {
+            letter: b'a',
+            width: FACE,
+            height: FACE,
+            bytes: 0,
+        };
+        (photo != 0).then(|| {
+            Arc::new(Self {
+                id: PhotoId(photo),
+                width: FACE,
+                height: FACE,
+                preview: usable(preview),
+                source: Some(Source {
+                    face: Some(owner),
+                    access_hash: 0,
+                    dc,
+                    reference: Default::default(),
+                    files: [file].into(),
+                }),
+                spoiler: false,
+            })
+        })
+    }
+
+    /// Of a person or a chat, and not from a message. A message can show the
+    /// same photograph, with the same number and with other files.
+    pub fn is_face(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.face.is_some())
     }
 
     pub fn id(&self) -> PhotoId {
@@ -181,6 +242,7 @@ impl Source {
         let mut files: Vec<_> = photo.sizes.iter().filter_map(|s| file(s, whole)).collect();
         files.sort_by_key(|f| (u32::from(f.width) * u32::from(f.height), f.bytes));
         (!files.is_empty()).then(|| Self {
+            face: None,
             access_hash: photo.access_hash,
             dc: photo.dc_id,
             reference: Mutex::new(photo.file_reference.clone()),
@@ -233,15 +295,19 @@ pub(crate) fn of(media: &t::MessageMediaPhoto, covered: bool) -> Option<Arc<Pict
         e::PhotoSize::PhotoStrippedSize(s) => Some(&s.bytes),
         _ => None,
     });
-    let preview = preview.filter(|b| (4..=PREVIEW).contains(&b.len()) && b[0] == 1);
     Some(Arc::new(Picture {
         id: PhotoId(photo.id),
         width,
         height,
-        preview: preview.map(|b| b.as_slice().into()).unwrap_or_default(),
+        preview: usable(preview.map(Vec::as_slice)),
         source: Source::of(photo, (width, height)),
         spoiler: media.spoiler || covered,
     }))
+}
+
+fn usable(preview: Option<&[u8]>) -> Box<[u8]> {
+    let preview = preview.filter(|b| (4..=PREVIEW).contains(&b.len()) && b[0] == 1);
+    preview.unwrap_or_default().into()
 }
 
 fn shape(sizes: &[e::PhotoSize]) -> Option<(u16, u16)> {

@@ -9,6 +9,7 @@ pub(crate) use details::forget_filter;
 mod dialog_mute;
 mod double_click;
 pub(crate) mod emoji;
+pub(crate) mod faces;
 mod filters;
 mod find;
 pub(crate) mod forward;
@@ -24,11 +25,13 @@ pub(crate) mod older;
 mod pending;
 pub(crate) mod photo;
 pub(crate) mod poll;
+mod portraits;
 mod presence;
 mod reaction_counts;
 pub(crate) mod removal;
 mod rich_text;
 mod row;
+mod ticks;
 pub(crate) use row::Look;
 pub(crate) mod schedule;
 pub(crate) mod shot;
@@ -47,6 +50,7 @@ use eframe::egui::{
     self, Align, Align2, Button, Color32, FontId, Frame, Layout, Panel, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
 };
+use faces::Album;
 use oblique_telegram::{Command, MessageId, MessageLink, PeerId, Scope};
 use std::borrow::Cow;
 
@@ -809,13 +813,13 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     let x = if s.theme.hide_avatars {
                         r.left() + 11.
                     } else {
-                        if hide.avatar {
-                            streamer::avatar(ui, center, radius, p);
-                        } else if hide.name {
-                            avatar(ui, center, radius, d.peer, "", p);
-                        } else {
-                            avatar(ui, center, radius, d.peer, &d.title, p);
-                        }
+                        let who = (d.peer, &*d.title);
+                        Album::new(&m.faces, &mut m.loads, &mut m.previews, p).avatar(
+                            ui,
+                            (center, radius),
+                            who,
+                            hide,
+                        );
                         center.x + radius + 11.
                     };
                     let mut painter = ui.painter_at(Rect::from_min_max(
@@ -829,12 +833,24 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         continue;
                     }
                     let mut preview_clip = painter.clip_rect();
+                    // The durable map can still hold the submitted revision.
+                    // Only the next composition belongs in the draft preview.
+                    let preparing = m.awaiting_submission(d.peer);
+                    let draft = m.saved_composer(d.peer).filter(|text| !text.is_empty());
+                    let message = !preparing && !m.guard.transient(d.peer) && draft.is_none();
                     // Without a line the message itself is not known.
                     let end = pos2(r.right() - 10., center.y - 10.);
                     let end = if d.preview.is_empty() {
                         end.x
                     } else {
-                        times.paint(&painter, end, &d.head, &p)
+                        let end = times.paint(&painter, end, &d.head, &p);
+                        match ticks::last(m, d).filter(|_| message) {
+                            Some(read) => {
+                                ticks::paint(&painter, pos2(end, center.y - 10.), read, p.muted);
+                                end - ticks::ROOM
+                            }
+                            None => end,
+                        }
                     };
                     let mut upper = preview_clip;
                     upper.max.x = end;
@@ -873,10 +889,6 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         streamer::line(&painter, pos2(x, center.y + 12.), 0.66, p.muted);
                         continue;
                     }
-                    // The durable map can still hold the submitted revision.
-                    // Only the next composition belongs in the draft preview.
-                    let preparing = m.awaiting_submission(d.peer);
-                    let draft = m.saved_composer(d.peer).filter(|text| !text.is_empty());
                     let preview = if preparing {
                         Cow::Borrowed("Подготовка…")
                     } else if m.guard.transient(d.peer) {
@@ -885,7 +897,6 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         preview_line(draft.unwrap_or(&d.preview), draft.is_some())
                     };
                     let mut line = pos2(x, center.y + 12.);
-                    let message = !preparing && !m.guard.transient(d.peer) && draft.is_none();
                     if message && !d.preview.is_empty() && !p.streamer.names() {
                         line = when::paint_name(&painter, line, &d.head, &p);
                     }
@@ -1203,6 +1214,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     {
         m.request_history(peer);
     }
+    let reached = m.reached(peer);
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
@@ -1306,6 +1318,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         title: &title,
         width,
         bubble_width,
+        reached,
         markers: markers::Markers {
             complete: t.end,
             unread: first_unread,
@@ -1379,17 +1392,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             t.rows.get(start),
             start.checked_sub(1).and_then(|i| t.rows.get(i)),
         );
+        let mut beside = portraits::Portraits::default();
         for index in start..n {
             let top = t.heights.top(index);
             if top > viewport.max.y + heights::BODY + heights::BOTTOM {
                 break;
             }
             let message = &t.rows[index];
-            let colors = if message.outgoing {
-                p.outgoing
-            } else {
-                p.incoming
-            };
+            let own = portraits::own(message);
+            let colors = if own { p.outgoing } else { p.incoming };
             let upper = edge;
             edge = rows.markers.before(t.rows.get(index + 1), Some(message));
             let joined = upper.joined;
@@ -1404,6 +1415,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 text_top,
                 picture,
                 stamp,
+                ticks,
                 size,
                 inset,
                 reactions,
@@ -1430,16 +1442,19 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             }
             let x = if service {
                 base.x + (width - size.x) * 0.5
-            } else if message.outgoing {
-                base.x + width - size.x - 8.
+            } else if own {
+                base.x + width - size.x - portraits::RIGHT
             } else {
-                base.x + 7.
+                base.x + portraits::left(message)
             };
             let bubble = Rect::from_min_size(pos2(x, base.y + top + inset), size);
+            let places = (bubble, visible, base.y + top + height);
+            let mut album = Album::new(&m.faces, &mut m.loads, &mut m.previews, p);
+            beside.row(ui, message, places, edge.joined, &mut album);
             // A strip can remain visible after the text scrolls away. It
             // never extends the message hit target or its read boundary.
             if let Some(strip) = &reactions {
-                let origin = if message.outgoing {
+                let origin = if own {
                     bubble.right_bottom()
                 } else {
                     bubble.left_bottom()
@@ -1512,6 +1527,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 };
                 let text = match origin.origin(message) {
                     Some((name, before)) => format!("{before}{name}\n{text}"),
+                    None => text,
+                };
+                let text = match ticks {
+                    Some(true) => format!("{text}. Прочитано"),
+                    Some(false) => format!("{text}. Отправлено"),
                     None => text,
                 };
                 let text = match (state.word, state.hint) {
@@ -1821,9 +1841,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 };
                 framed.paint(ui.painter(), &mut m.previews, &p);
                 // The time covers the picture only when somebody looks for it.
-                let last = index + 1 == n && message.outgoing;
+                let last = index + 1 == n && own;
                 if photo::ends(message) && (last || hovered) {
-                    photo::paint_stamp(&painter, rect, stamp.clone(), p.edited_icon);
+                    photo::paint_stamp(&painter, rect, (stamp.clone(), ticks), p.edited_icon);
                 }
             } else {
                 shape.paint(ui.painter(), bubble, colors, highlight);
@@ -1843,7 +1863,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if !photo::ends(message) {
                 let mut stamp_palette = p;
                 stamp_palette.muted = colors.stamp;
-                indicators::paint_stamp(ui, bubble, stamp, stamp_palette);
+                indicators::paint_stamp(ui, bubble, (stamp, ticks), stamp_palette);
             }
         }
         ui.set_height(t.heights.top(n));
@@ -2382,7 +2402,6 @@ pub fn render(
         });
         false
     });
-    m.previews.begin();
     m.guard.enabled = s.paste_guard;
     m.enter_sends = s.enter_sends;
     m.loads.by_hand = s.photos_by_hand;
