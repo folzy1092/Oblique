@@ -359,25 +359,44 @@ fn a_picture_comes_by_itself_after_a_demanded_wait() {
 }
 
 #[test]
-fn what_telegram_does_not_give_is_not_asked_for_again() {
-    for failure in [PictureFailure::Gone, PictureFailure::Elsewhere] {
-        let a = picture(1, false);
-        let mut s = Screen::new();
-        let wanted = s.look(&[&a], 200.);
-        s.fail(&wanted[0], failure);
-        s.wait(3_600_000);
-        assert!(s.look(&[&a], 200.).is_empty());
-        s.draw(&[], 200.);
-        s.wait(3_600_000);
-        assert!(s.look(&[&a], 200.).is_empty());
-        assert!(s.states[0].action.is_none() && s.states[0].word.is_none());
-        assert!(
-            s.states[0]
-                .hint
-                .unwrap()
-                .starts_with("Виден только предпросмотр")
-        );
+fn a_picture_elsewhere_comes_by_itself_later() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let mut wanted = s.look(&[&a], 200.);
+    // More often than a picture is tried after other failures.
+    for rest in [900, 120, 900, 600, 900] {
+        s.fail(&wanted[0], PictureFailure::Elsewhere(rest));
+        assert!(s.draw(&[&a], 200.).is_empty());
+        assert!(s.states[0].word.is_none() && s.states[0].action.is_none());
+        let hint = s.states[0].hint.unwrap();
+        assert!(hint.contains("в другом центре данных") && hint.contains("попробует ещё раз сам"));
+        s.wait(u64::from(rest) * 1000 - 2_000);
+        // Not even for another file of the same photograph.
+        assert!(s.look(&[&a], 700.).is_empty());
+        s.wait(2_000);
+        wanted = s.look(&[&a], 200.);
+        assert_eq!(wanted.len(), 1);
     }
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 200.);
+    s.draw(&[&a], 200.);
+    assert_eq!(s.sizes, [Some([200, 150])]);
+}
+
+#[test]
+fn what_telegram_does_not_give_is_not_asked_for_again() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.);
+    s.fail(&wanted[0], PictureFailure::Gone);
+    s.wait(3_600_000);
+    assert!(s.look(&[&a], 200.).is_empty());
+    s.draw(&[], 200.);
+    s.wait(3_600_000);
+    assert!(s.look(&[&a], 200.).is_empty());
+    assert!(s.states[0].action.is_none() && s.states[0].word.is_none());
+    let hint = s.states[0].hint.unwrap();
+    assert!(hint.starts_with("Виден только предпросмотр"));
 }
 
 #[test]
@@ -588,7 +607,7 @@ fn a_click_in_vain_is_answered_without_the_pointer() {
         s.look(&[&a], 200.);
         s.click(&a, 1, action);
         let wanted = s.look(&[&a], 200.);
-        s.fail(&wanted[0], PictureFailure::Elsewhere);
+        s.fail(&wanted[0], PictureFailure::Elsewhere(900));
         s.draw(&[&a], 200.);
         assert_eq!(s.states[0].word, Some("Недоступно"));
         assert!(s.states[0].action.is_none());
@@ -912,7 +931,7 @@ fn a_word_says_why_the_large_view_is_not_sharp() {
         (Later, "Загрузка…"),
         (Wait(5), "Позже"),
         (Gone, "Недоступно"),
-        (Elsewhere, "Недоступно"),
+        (Elsewhere(900), "Недоступно"),
     ] {
         s.fail(&wanted[0], failure);
         s.enlarge(1, &a, 700.);

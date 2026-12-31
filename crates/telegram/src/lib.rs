@@ -25,6 +25,7 @@ mod global_search;
 mod group_create;
 mod group_invite;
 mod groups;
+mod guest;
 mod headers;
 mod link;
 mod mute;

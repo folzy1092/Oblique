@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Loads the pictures on the screen beside the commands of the account. All
-//! answers come through one connection, so a command can wait for the parts on
-//! their way, and only for these. No trouble with a picture ends the
-//! connection. Only from the home data centre: another one needs an
-//! authorization there.
-use super::{MAX_PICTURE_FILE, PhotoId, Picture, PictureFile};
+//! answers come through the line of the person, so a command can wait for the
+//! parts on their way, and only for these. No trouble with a picture ends the
+//! connection. One which is kept in another data centre is asked for there.
+use super::{
+    MAX_PICTURE_FILE, PhotoId, Picture, PictureFile,
+    shares::{Share, Shares},
+};
 use crate::{
     Event, Failure, MessageId, PeerId, chats,
+    guest::{Guests, Refusal, Shut},
     wire::{Courier, FileRefusal, RpcFailure},
 };
 use grammers_client::tl::{Identifiable, enums as e, functions as f, types as t};
@@ -30,9 +33,11 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
-/// At a time. An answer to a command waits for at most this many parts.
-const LOADING: usize = 2;
-/// Loaded or being loaded, and not yet taken by the window.
+/// At a time from home. An answer to a command waits for at most this many
+/// parts, and for as many others, see `lost` and `Shares`.
+pub(super) const LOADING: usize = 2;
+/// Loaded or being loaded, and not yet taken by the window. From home, and once
+/// more from all other data centres.
 const AHEAD: usize = 4;
 /// As in MawGram. Offsets and lengths are multiples of it.
 const PART: usize = 128 * 1024;
@@ -45,6 +50,8 @@ const QUICK: Duration = Duration::from_secs(1);
 const SLOW: Duration = Duration::from_secs(5);
 /// During a longer wait the window hears that it goes on later.
 const LONG: Duration = Duration::from_secs(5);
+/// The seconds after which the window asks again at the latest.
+const RARELY: u32 = 900;
 /// After this time without an answer a picture which nobody sees loses its
 /// place. Its answer can still come, so only `LOADING` places are given away.
 const LOST: Duration = Duration::from_secs(10);
@@ -84,7 +91,7 @@ impl PartialEq for WantedPicture {
     }
 }
 
-type Key = (PhotoId, PictureFile, u32);
+pub(super) type Key = (PhotoId, PictureFile, u32);
 
 /// A whole JPEG file. No other one is loaded in its place while it exists, so
 /// take the bytes out of the event soon.
@@ -122,8 +129,9 @@ pub enum PictureFailure {
     Wait(u32),
     /// Telegram does not give this file, or it is not what it should be.
     Gone,
-    /// It is kept in another data centre, where Oblique does not sign in.
-    Elsewhere,
+    /// It is kept in another data centre, and nothing comes from there now. It
+    /// is worth asking again after so many seconds.
+    Elsewhere(u32),
 }
 
 enum Trouble {
@@ -143,7 +151,8 @@ impl From<RpcFailure> for Trouble {
     fn from(error: RpcFailure) -> Self {
         Self::Failed(match error {
             RpcFailure::File(FileRefusal::Expired) => return Self::Expired,
-            RpcFailure::File(FileRefusal::Elsewhere) => PictureFailure::Elsewhere,
+            RpcFailure::File(FileRefusal::Elsewhere) => PictureFailure::Elsewhere(RARELY),
+            RpcFailure::File(FileRefusal::Invalid) => PictureFailure::Gone,
             RpcFailure::Other(Failure::FloodWait(_)) => return Self::Stopped,
             RpcFailure::Other(Failure::Denied) => PictureFailure::Gone,
             // A refused session: see `Shared::learn`.
@@ -152,10 +161,20 @@ impl From<RpcFailure> for Trouble {
     }
 }
 
+impl From<Refusal> for Trouble {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Rpc(error) => error.into(),
+            Refusal::Shut | Refusal::Unseen | Refusal::SignedOut => Self::Stopped,
+        }
+    }
+}
+
 type Work = Pin<Box<dyn Future<Output = Result<Zeroizing<Vec<u8>>, Trouble>>>>;
 
 struct Running {
     key: Key,
+    far: Option<i32>,
     room: OwnedSemaphorePermit,
     work: Work,
     /// It has left the list. The request on its way keeps this place, because
@@ -170,6 +189,9 @@ pub(crate) struct Lane {
     events: mpsc::Sender<Event>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     room: Arc<Semaphore>,
+    far_room: Arc<Semaphore>,
+    guests: Rc<Guests>,
+    shares: Rc<Shares>,
     courier: Option<Courier>,
     running: Vec<Running>,
     /// Without a place, and since when. Their answers still take time on the
@@ -187,12 +209,16 @@ impl Lane {
         wanted: &watch::Sender<Vec<WantedPicture>>,
         events: mpsc::Sender<Event>,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        guests: Rc<Guests>,
     ) -> Self {
         Self {
             wanted: wanted.subscribe(),
             events,
             wake,
             room: Arc::new(Semaphore::new(AHEAD)),
+            far_room: Arc::new(Semaphore::new(AHEAD)),
+            guests,
+            shares: Default::default(),
             courier: None,
             running: Vec::new(),
             lost: Vec::new(),
@@ -249,9 +275,10 @@ impl Lane {
         let Some(blocked) = self.start() else {
             return;
         };
-        let room = self.room.clone();
-        let lost = self.running.iter().filter_map(|one| one.left).min();
-        let lost = lost.filter(|_| self.lost.len() < LOADING);
+        let (room, far_room) = (self.room.clone(), self.far_room.clone());
+        let home = self.running.iter().filter(|one| one.far.is_none());
+        let lost = home.filter_map(|one| one.left).min();
+        let lost = lost.filter(|_| self.lost.len() < self.shares.left());
         let gone = self.lost.iter().map(|(since, _)| *since + GONE).min();
         tokio::select! {
             changed = self.wanted.changed() => if changed.is_err() {
@@ -264,24 +291,30 @@ impl Lane {
             _ = until(gone) => (),
             _ = answered(&mut self.lost) => (),
             _ = room.acquire(), if blocked.short => (),
+            // The two sides are apart: the wrong one has room at once, again
+            // and again.
+            _ = far_room.acquire(), if blocked.far_short => (),
+            _ = self.shares.changed.notified() => (),
+            _ = until(self.guests.idle_at()) => self.guests.sweep(),
         }
     }
 
     /// Whatever has left the list stops and loses its place in time.
     fn tidy(&mut self) {
-        {
-            let wanted = self.wanted.borrow_and_update();
-            let listed = |key: &Key| wanted.iter().take(LIST).any(|w| w.key() == *key);
-            self.told.retain(listed);
-            for one in &mut self.running {
-                let stop = !listed(&one.key);
-                one.stop.set(stop);
-                one.left = one.left.filter(|_| stop).or(stop.then(Instant::now));
-            }
+        let wanted = self.wanted.borrow_and_update();
+        let listed = |key: &Key| wanted.iter().take(LIST).any(|w| w.key() == *key);
+        self.told.retain(listed);
+        for one in &mut self.running {
+            let stop = !listed(&one.key);
+            one.stop.set(stop);
+            one.left = one.left.filter(|_| stop).or(stop.then(Instant::now));
         }
         self.lost.retain(|(since, _)| since.elapsed() < GONE);
-        let lost = |one: &Running| one.left.is_some_and(|left| left.elapsed() >= LOST);
-        while self.lost.len() < LOADING
+        // One of another data centre has a place of its own there.
+        let lost = |one: &Running| {
+            one.far.is_none() && one.left.is_some_and(|left| left.elapsed() >= LOST)
+        };
+        while self.lost.len() < self.shares.left()
             && let Some(index) = self.running.iter().position(lost)
         {
             // Whatever takes so long is not fast.
@@ -289,6 +322,7 @@ impl Lane {
             let work = self.running.swap_remove(index).work;
             self.lost.push((Instant::now(), work));
         }
+        self.shares.give(self.lost.len(), listed);
     }
 
     /// Begin whatever can be loaded now, in the order of the list. None if the
@@ -306,43 +340,71 @@ impl Lane {
             if self.told.contains(&key) || self.running.iter().any(|one| one.key == key) {
                 continue;
             }
-            if let Err(failure) = place(&courier, &want) {
-                self.tell(key, Err(failure));
-                return None;
-            }
-            // The server has demanded a wait for files.
-            if let Some(until) = courier.ready_at(FILE) {
+            let far = match place(&courier, &want) {
+                Ok(far) => far,
+                Err(failure) => {
+                    self.tell(key, Err(failure));
+                    return None;
+                }
+            };
+            let shut = match far {
+                Some(dc) => self.guests.shut(dc),
+                None => courier.ready_at(FILE).map(|until| Shut {
+                    until,
+                    demanded: true,
+                }),
+            };
+            if let Some(Shut { until, demanded }) = shut {
                 let rest = until - Instant::now();
                 if rest > LONG {
                     let rest = rest.as_secs().saturating_add(1);
-                    let wait = PictureFailure::Wait(rest.try_into().unwrap_or(u32::MAX));
-                    self.tell(key, Err(wait));
+                    let rest = rest.try_into().unwrap_or(u32::MAX);
+                    let failure = match demanded {
+                        true => PictureFailure::Wait(rest),
+                        false => PictureFailure::Elsewhere(rest.min(RARELY)),
+                    };
+                    self.tell(key, Err(failure));
                     return None;
                 }
-                blocked.paused = Some(until);
+                blocked.paused = Some(blocked.paused.map_or(until, |at| at.min(until)));
                 continue;
             }
-            if self.running.len() >= LOADING {
+            let busy = self.running.iter().filter(|one| one.far == far).count();
+            let (places, room, short) = match far {
+                None => (LOADING, &self.room, &mut blocked.short),
+                Some(_) => (1, &self.far_room, &mut blocked.far_short),
+            };
+            if busy >= places {
                 continue;
             }
-            match self.room.clone().try_acquire_owned() {
-                Ok(room) => self.begin(courier.clone(), want, room),
-                Err(_) => blocked.short = true,
+            match room.clone().try_acquire_owned() {
+                Ok(room) => self.begin(courier.clone(), want, far, room),
+                Err(_) => *short = true,
             }
         }
         Some(blocked)
     }
 
-    fn begin(&mut self, courier: Courier, want: WantedPicture, room: OwnedSemaphorePermit) {
+    fn begin(
+        &mut self,
+        courier: Courier,
+        want: WantedPicture,
+        far: Option<i32>,
+        room: OwnedSemaphorePermit,
+    ) {
         let stop = Rc::new(Cell::new(false));
         let order = Order {
             courier,
+            guests: self.guests.clone(),
+            shares: self.shares.clone(),
             want,
+            far,
             stop: stop.clone(),
             pace: self.pace.clone(),
         };
         self.running.push(Running {
             key: order.want.key(),
+            far,
             room,
             work: Box::pin(order.load()),
             stop,
@@ -383,15 +445,19 @@ struct Blocked {
     paused: Option<Instant>,
     /// The window takes one of those which are ready.
     short: bool,
+    far_short: bool,
 }
 
-/// Whether the picture can be asked for.
-fn place(courier: &Courier, want: &WantedPicture) -> Result<(), PictureFailure> {
+/// The data centre which keeps the picture. None for the one of the account.
+fn place(courier: &Courier, want: &WantedPicture) -> Result<Option<i32>, PictureFailure> {
     let source = want.picture.source.as_ref().ok_or(PictureFailure::Gone)?;
     let home = courier.session.home_dc_id();
-    match home.map_err(|_| PictureFailure::Later)? == source.dc {
-        true => Ok(()),
-        false => Err(PictureFailure::Elsewhere),
+    if home.map_err(|_| PictureFailure::Later)? == source.dc {
+        Ok(None)
+    } else if courier.session.knows(source.dc) {
+        Ok(Some(source.dc))
+    } else {
+        Err(PictureFailure::Elsewhere(RARELY))
     }
 }
 
@@ -430,7 +496,10 @@ async fn finished(running: &mut [Running]) -> (usize, Result<Zeroizing<Vec<u8>>,
 /// One picture to load.
 struct Order {
     courier: Courier,
+    guests: Rc<Guests>,
+    shares: Rc<Shares>,
     want: WantedPicture,
+    far: Option<i32>,
     stop: Rc<Cell<bool>>,
     pace: Rc<Cell<usize>>,
 }
@@ -447,8 +516,44 @@ impl Order {
         }
     }
 
+    /// Room on the line of the person for an answer about a picture which is
+    /// not at home.
+    async fn share(&self) -> Result<Share, Trouble> {
+        let share = self.shares.take(self.want.key()).await;
+        share.filter(|_| !self.stop.get()).ok_or(Trouble::Stopped)
+    }
+
+    /// One part of the file, from wherever it is kept.
+    async fn part(&self, request: &f::upload::GetFile) -> Result<e::upload::File, Trouble> {
+        let Some(dc) = self.far else {
+            let start = Instant::now();
+            let answer = self.courier.ask(request).await;
+            let time = start.elapsed();
+            let full = |file: &e::upload::File| match file {
+                e::upload::File::File(file) => file.bytes.len() == request.limit as usize,
+                _ => false,
+            };
+            if time > SLOW {
+                self.pace.set(FIRST);
+            } else if time < QUICK && answer.as_ref().is_ok_and(full) {
+                self.pace.set(PART);
+            }
+            return Ok(answer?);
+        };
+        // Once more after a new authorization.
+        for _ in 0..2 {
+            self.guests.enter(dc, &self.stop).await?;
+            let _share = self.share().await?;
+            match self.guests.ask(dc, request).await {
+                Err(Refusal::SignedOut) => (),
+                answer => return Ok(answer?),
+            }
+        }
+        Err(Trouble::Stopped)
+    }
+
     async fn fetch(&self) -> Result<Zeroizing<Vec<u8>>, Trouble> {
-        let Self { courier, want, .. } = self;
+        let Self { want, .. } = self;
         let source = want.picture.source.as_ref().ok_or(PictureFailure::Gone)?;
         let peer = match source.face {
             Some(owner) => Some(self.owner(owner).await?),
@@ -465,9 +570,11 @@ impl Order {
             if self.stop.get() {
                 return Err(Trouble::Stopped);
             }
-            // The offset has to be a multiple of the length.
+            // The offset has to be a multiple of the length. Large parts from
+            // elsewhere would take the room which a command needs when the
+            // line slows down.
             let part = match self.pace.get() {
-                part if bytes.len().is_multiple_of(part) => part,
+                part if self.far.is_none() && bytes.len().is_multiple_of(part) => part,
                 _ => FIRST,
             };
             let request = f::upload::GetFile {
@@ -493,13 +600,7 @@ impl Order {
                 offset: bytes.len() as i64,
                 limit: part as i32,
             };
-            let start = Instant::now();
-            let answer = courier.ask(&request).await;
-            let time = start.elapsed();
-            if time > SLOW {
-                self.pace.set(FIRST);
-            }
-            let e::upload::File::File(answer) = answer? else {
+            let e::upload::File::File(answer) = self.part(&request).await? else {
                 return Err(PictureFailure::Gone.into());
             };
             let answer = Zeroizing::new(answer.bytes);
@@ -508,9 +609,6 @@ impl Order {
                 return Err(PictureFailure::Gone.into());
             }
             bytes.extend_from_slice(&answer);
-            if answer.len() == part && time < QUICK {
-                self.pace.set(PART);
-            }
         }
         // Without its last part it is too long.
         if peer.is_some() && !whole {
@@ -547,6 +645,10 @@ impl Order {
         let peer = grammers_session::types::PeerId::from_bot_api_dialog_id(want.peer.0);
         let peer = peer.ok_or(PictureFailure::Gone)?;
         let channel = peer.kind() == PeerKind::Channel;
+        let _share = match self.far {
+            Some(_) => Some(self.share().await?),
+            None => None,
+        };
         let id = vec![t::InputMessageId { id: want.message.0 }.into()];
         let answer = if channel {
             let known = courier.session.peer_ref(peer).await;

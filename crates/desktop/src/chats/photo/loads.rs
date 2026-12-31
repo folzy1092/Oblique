@@ -126,6 +126,14 @@ pub(in crate::chats) struct State {
     pub hint: Option<&'static str>,
 }
 
+/// The worker has said when it can be asked again, for whatever file.
+fn waits(failure: PictureFailure) -> bool {
+    matches!(
+        failure,
+        PictureFailure::Wait(_) | PictureFailure::Elsewhere(_)
+    )
+}
+
 fn sooner(next: &mut Option<Duration>, rest: Duration) {
     *next = Some(next.map_or(rest, |next| next.min(rest)));
 }
@@ -163,11 +171,10 @@ impl Photo {
     }
 
     /// Of the file which is needed now. When a large one does not come, a
-    /// small one still can. A demanded wait is for all files.
+    /// small one still can. A wait is for all files.
     fn failure(&self) -> Option<(PictureFailure, usize, Instant)> {
         let (file, failure, tries, at) = self.failed?;
-        let same = self.file == Some(file) || matches!(failure, PictureFailure::Wait(_));
-        same.then_some((failure, tries, at))
+        (self.file == Some(file) || waits(failure)).then_some((failure, tries, at))
     }
 
     fn unreadable(&self) -> bool {
@@ -190,7 +197,7 @@ impl Photo {
                 let pause = RETRIES.get(tries).copied();
                 at.checked_add(pause.or(face.then_some(RARELY))?)
             }
-            (PictureFailure::Wait(rest), _, at) => {
+            (PictureFailure::Wait(rest) | PictureFailure::Elsewhere(rest), _, at) => {
                 at.checked_add(Duration::from_secs(u64::from(rest.max(1))))
             }
             _ => None,
@@ -238,9 +245,9 @@ impl Photo {
             return only("Виден только предпросмотр: фотография слишком большая.");
         }
         match self.failure() {
-            Some((PictureFailure::Elsewhere, ..)) => only(
+            Some((PictureFailure::Elsewhere(_), ..)) => only(
                 "Виден только предпросмотр. Эта фотография хранится в другом центре данных \
-                 Telegram, загружать оттуда Oblique пока не умеет.",
+                 Telegram, и сейчас оттуда ничего не приходит. Oblique попробует ещё раз сам.",
             ),
             Some((PictureFailure::Gone, ..)) => {
                 only("Виден только предпросмотр: Telegram не отдал эту фотографию.")
@@ -291,6 +298,8 @@ impl Photo {
         let failure = self.failure().map(|(failure, ..)| failure);
         let ended = failure.is_some_and(|failure| match failure {
             PictureFailure::Wait(_) => false,
+            // It is tried again, but perhaps only after a long time.
+            PictureFailure::Elsewhere(_) => true,
             _ => self.retry().is_none(),
         });
         if ended || self.unreadable() || self.file.is_none() {
@@ -603,9 +612,9 @@ impl Loads {
                 photo.bytes = Some((file, Arc::new(loaded.take())));
             }
             Err(failure) => {
-                // A demanded wait is no failure of this picture.
+                // A wait is no failure of this picture.
                 let tries = match photo.failed.filter(|(of, ..)| *of == file) {
-                    Some((_, PictureFailure::Wait(_), tries, _)) => tries,
+                    Some((_, last, tries, _)) if waits(last) => tries,
                     Some((_, _, tries, _)) => tries + 1,
                     None => 0,
                 };

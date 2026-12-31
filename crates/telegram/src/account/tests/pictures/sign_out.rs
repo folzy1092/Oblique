@@ -4,20 +4,20 @@ use super::*;
 
 const LOG_OUT: u32 = f::auth::LogOut::CONSTRUCTOR_ID;
 
-fn left() -> Vec<u8> {
+pub(super) fn left() -> Vec<u8> {
     let out = t::auth::LoggedOut {
         future_auth_token: None,
     };
     e::auth::LoggedOut::Out(out).to_bytes()
 }
 
-fn records(vault: &TestVault) -> [bool; 2] {
+pub(super) fn records(vault: &TestVault) -> [bool; 2] {
     let records = vault.records.lock().unwrap();
     [Record::Session, Record::Outbox].map(|record| records.contains_key(&(AccountId(2), record)))
 }
 
 /// Until the account is offline, and what it has said about that.
-async fn leave(w: &mut Window) -> Option<Failure> {
+pub(super) async fn leave(w: &mut Window) -> Option<Failure> {
     w.submit(Command::Logout);
     while !matches!(w.events.recv().await, Some(Event::Auth(Auth::Offline))) {}
     w.rest(60).await;

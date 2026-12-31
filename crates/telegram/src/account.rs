@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::future::pending;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -14,6 +15,7 @@ use crate::actions::{self, Targets};
 use crate::auth::{self, PhoneChallenge, Proof, Step};
 use crate::chats::{self, Cursor};
 use crate::folder_projection::{self, FolderSet};
+use crate::guest::Guests;
 use crate::link::{self, Link, Repairs};
 use crate::outbox::Outbox;
 use crate::picture::lane::Lane;
@@ -124,7 +126,7 @@ struct Connected<'a> {
     calls: crate::calls::Monitor,
     targets: Targets,
     reads: ReadBarrier,
-    last_sync: Instant,
+    last_sync: tokio::time::Instant,
     dirty: bool,
     next_difference: Instant,
     recovery: recovery::Recovery,
@@ -273,7 +275,9 @@ impl Account {
         let mut issued = 0u64;
         // The window was told that the connection comes back by itself.
         let mut repairing = false;
-        let mut lane = Lane::new(&self.wanted, self.events.clone(), self.wake.clone());
+        let guests = Rc::new(Guests::new(self.vault.clone()));
+        let (events, wake) = (self.events.clone(), self.wake.clone());
+        let mut lane = Lane::new(&self.wanted, events, wake, guests.clone());
         self.emit(Event::Auth(Auth::Offline)).await?;
         loop {
             // Let the outer biased shutdown branch preempt queued commands.
@@ -284,9 +288,12 @@ impl Account {
             });
             let was_authorized = live.as_ref().is_some_and(|c| c.auth == Auth::Authorized);
             let online = live.as_ref().filter(|_| was_authorized);
-            lane.attach(online.map(|c| c.wire.courier()));
+            let courier = online.map(|c| c.wire.courier());
+            lane.attach(courier.clone());
+            guests.attach(courier);
             if let Some(c) = online {
                 c.wire.share_waits(&crate::picture::lane::METHODS);
+                c.wire.share_waits(&guests.waits());
             }
             let mut due = false;
             let input = match live.as_mut() {
@@ -396,9 +403,10 @@ impl Account {
                     {
                         Err(Failure::Pending)
                     } else if let Some(connection) = live.as_mut() {
-                        // If home demands a wait, the next round goes on.
+                        // A picture on its way would hold its data centre. If
+                        // home demands a wait, the next round goes on.
                         lane.attach(None);
-                        let result = connection.logout().await;
+                        let result = connection.logout(&guests).await;
                         if !matches!(result, Err(Failure::FloodWait(_))) {
                             live = None;
                             self.tell(Link::Idle);
@@ -645,7 +653,7 @@ impl<'a> Connected<'a> {
             calls: Default::default(),
             targets: Targets::default(),
             reads: ReadBarrier::default(),
-            last_sync: Instant::now(),
+            last_sync: tokio::time::Instant::now(),
             dirty: false,
             next_difference: Instant::now(),
             recovery: Default::default(),
@@ -693,7 +701,7 @@ impl<'a> Connected<'a> {
         let deadline = if self.auth == Auth::Authorized {
             let due = self.difference_deadline();
             Some(if self.dirty {
-                due.min(self.last_sync + Duration::from_secs(3))
+                due.min((self.last_sync + Duration::from_secs(3)).into())
             } else {
                 due
             })
@@ -1857,7 +1865,7 @@ impl<'a> Connected<'a> {
         Ok(())
     }
 
-    async fn logout(&mut self) -> Result<(), Failure> {
+    async fn logout(&mut self, guests: &Guests) -> Result<(), Failure> {
         self.outbox.check_wait()?;
         match self.wire.invoke(&f::auth::LogOut {}).await {
             Err(RpcFailure::Other(Failure::FloodWait(secs))) => {
@@ -1872,6 +1880,7 @@ impl<'a> Connected<'a> {
         self.outbox.close();
         let erased = [Record::Session, Record::Outbox]
             .map(|record| self.account.vault.erase(self.account.id, record));
+        guests.sign_out().await;
         if let Some(event) = self.account.faces.sign_out() {
             self.account.emit(event).await?;
         }
@@ -2233,7 +2242,7 @@ impl<'a> Connected<'a> {
                 .await?;
             self.wire.session.checkpoint(self.account.vault.as_ref())?;
             self.dirty = false;
-            self.last_sync = Instant::now();
+            self.last_sync = tokio::time::Instant::now();
         }
         Ok(())
     }
