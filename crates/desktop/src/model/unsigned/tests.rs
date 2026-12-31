@@ -58,6 +58,7 @@ fn model() -> Model {
         *t = Timeline::default();
         t.page(peer, rows);
         t.results = vec![post(peer, 1)];
+        t.search.neighbors = vec![post(peer, 5)];
         let mut copy = t.rows[1].answered();
         assert!(copy.origin.is_some());
         t.note_answered(MessageId(91), Ok(copy.clone()));
@@ -73,7 +74,8 @@ fn model() -> Model {
 fn named(m: &Model, peer: PeerId) -> Vec<String> {
     let t = &m.timelines[&peer];
     let mut names = vec![];
-    for row in t.rows.iter().chain(&t.results) {
+    let copies = t.results.iter().chain(&t.search.neighbors);
+    for row in t.rows.iter().chain(copies) {
         let line = &row.byline;
         if line.portrait != Portrait::None {
             names.push(format!("portrait {}", row.id.0));
@@ -107,6 +109,8 @@ fn a_channel_which_hides_its_authors_takes_them_from_the_loaded_posts() {
         "Канал 2",
         "Канал 1",
         "Канал 1",
+        "Канал 5",
+        "Канал 5",
         "Канал 90",
         "Канал 91",
     ];
