@@ -93,8 +93,10 @@ pub(super) fn panel(
         }
         let height =
             (ui.available_height() * 0.55).clamp(64., if context.is_some() { 320. } else { 170. });
+        // Another page begins at its top, but not the message in front of it.
+        let revision = context.is_none().then_some(t.search.revision);
         ScrollArea::vertical()
-            .id_salt(("results", scope, peer, t.search.revision, context))
+            .id_salt(("results", scope, peer, revision, context))
             .max_height(height)
             .show(ui, |ui| {
                 for row in rows {

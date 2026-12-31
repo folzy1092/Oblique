@@ -136,6 +136,7 @@ fn answer(row: &mut Message, id: MessageId, quote: Option<&str>) {
     let reply = Reply {
         to: Target::Here(id),
         quote: quote.map(Into::into),
+        spare: false,
     };
     row.extra.above = Some(Arc::new(Headers {
         reply: Some(reply),

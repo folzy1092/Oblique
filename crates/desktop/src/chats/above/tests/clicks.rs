@@ -397,3 +397,86 @@ fn saved_messages_keep_the_names_as_well() {
     let label = "Ответ на сообщение. Пётр: Слова Петра";
     assert!(x.nodes.iter().any(|(_, n, _)| n == label));
 }
+
+/// The page of results is another list, but the message stands before it.
+#[test]
+fn results_behind_an_answered_message_do_not_move_it() {
+    let mut x = Stand::long(vec![answer(60, 1007, None)]);
+    x.tell(vec![(1007, Some(message(1007, OLD)))]);
+    chat_keys::show_search(&x.ctx, x.m.scope, PEER, true);
+    x.m.timelines.get_mut(&PEER).unwrap().query = "строка".into();
+    x.m.commands.clear();
+    x.m.find(PEER, Find::First);
+    let Some(Command::Search { request, .. }) = x.m.commands.pop() else {
+        panic!()
+    };
+    x.rest();
+    x.click(OLD);
+    let context = x.contexts()[0];
+    let near = |id| message(id, &format!("Рядом {id} ").repeat(25));
+    let mut around: Vec<_> = (1000..1015).map(near).collect();
+    around[7] = message(1007, OLD);
+    x.found_page(context, around);
+    for _ in 0..20 {
+        x.draw(vec![]);
+    }
+    let places = x.texts(OLD);
+    assert_eq!(places.len(), 2);
+    x.found_page(request, vec![message(20, "Строка 20")]);
+    for _ in 0..20 {
+        x.draw(vec![]);
+    }
+    assert_eq!(x.texts(OLD), places);
+}
+
+/// Nobody has seen the page which came behind the message.
+#[test]
+fn a_page_behind_an_answered_message_begins_at_its_top() {
+    let mut x = Stand::long(vec![answer(60, 1007, None)]);
+    x.tell(vec![(1007, Some(message(1007, OLD)))]);
+    chat_keys::show_search(&x.ctx, x.m.scope, PEER, true);
+    x.m.timelines.get_mut(&PEER).unwrap().query = "строка".into();
+    let ask = |x: &mut Stand, find| {
+        x.m.commands.clear();
+        x.m.find(PEER, find);
+        let Some(Command::Search { request, .. }) = x.m.commands.pop() else {
+            panic!()
+        };
+        x.rest();
+        request
+    };
+    let page = |ids: std::ops::Range<i32>| ids.map(|id| message(id, &format!("Найдено {id}")));
+    let first = ask(&mut x, Find::First);
+    let found = Network::Search {
+        peer: PEER,
+        request: first,
+        next: Some(MessageId(400)),
+        messages: page(400..430).collect(),
+    };
+    x.m.ingest(x.m.scope, found);
+    x.rest();
+    let at = x.text("Найдено 428").unwrap().center();
+    x.draw(vec![Event::PointerMoved(at)]);
+    let turn = Event::MouseWheel {
+        unit: eframe::egui::MouseWheelUnit::Point,
+        delta: vec2(0., -300.),
+        source: eframe::egui::MouseWheelSource::Unknown,
+        phase: eframe::egui::TouchPhase::Move,
+        modifiers: Default::default(),
+    };
+    x.draw(vec![turn]);
+    x.rest();
+    assert!(x.text("Найдено 429").is_none());
+    let second = ask(&mut x, Find::Older);
+    x.click(OLD);
+    let context = x.contexts()[0];
+    x.found_page(second, page(370..400).collect());
+    let refused = Network::SearchFailed {
+        peer: PEER,
+        request: context,
+        error: oblique_telegram::Failure::Timeout,
+    };
+    x.m.ingest(x.m.scope, refused);
+    x.rest();
+    assert!(x.text("Найдено 399").is_some());
+}

@@ -148,7 +148,7 @@ impl Timeline {
                     self.resume();
                     return Some(id);
                 };
-                self.note_answered(id, Some(row.answered()));
+                self.note_answered(id, Ok(row.answered()));
                 messages.reverse();
                 self.search.neighbors = messages;
                 self.search.context = Some(id);
