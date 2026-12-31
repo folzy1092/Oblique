@@ -41,6 +41,7 @@ pub(crate) struct Account {
     pub(crate) shown: Arc<watch::Sender<crate::profile::Shown>>,
     pub(crate) clock: crate::ServerClock,
     sharing: crate::sharing::Loaded,
+    sounds: crate::sounds::Loaded,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -155,6 +156,7 @@ impl Account {
             shown: Default::default(),
             clock: Default::default(),
             sharing: Default::default(),
+            sounds: Default::default(),
             wake: None,
         }
     }
@@ -639,6 +641,7 @@ impl<'a> Connected<'a> {
         if state == Auth::Login {
             // Another person can sign in now.
             self.account.sharing.clear();
+            self.account.sounds.clear();
         }
         if state != Auth::Code {
             self.challenge = None;
@@ -1069,7 +1072,12 @@ impl<'a> Connected<'a> {
                     self.account.emit(Event::Owner(PeerId(owner))).await?;
                 }
                 match self.notify_defaults.load(&self.wire, &self.mutes).await {
-                    Ok(event) => event,
+                    Ok(event) => {
+                        // A message which waits for the settings must not
+                        // sound before the window knows about the sound.
+                        self.sharing().await?;
+                        event
+                    }
                     Err(error) if passing(error) => Event::NotifyDefaultsFailed(error),
                     Err(error) => return Err(error),
                 }
@@ -1580,10 +1588,12 @@ impl<'a> Connected<'a> {
     }
 
     async fn sharing(&mut self) -> Result<(), Failure> {
-        match self.account.sharing.answer(&self.wire.sharing) {
-            Some(event) => self.account.emit(event).await,
-            None => Ok(()),
+        let sharing = self.account.sharing.answer(&self.wire.sharing);
+        let sounds = self.account.sounds.answer(&self.wire.sounds);
+        for event in sharing.into_iter().chain(sounds) {
+            self.account.emit(event).await?;
         }
+        Ok(())
     }
 
     async fn logout(&mut self) -> Result<(), Failure> {
@@ -1675,8 +1685,14 @@ impl<'a> Connected<'a> {
             self.account.emit(event).await?;
         }
         let lines = batch.0.iter().map(|(update, _)| update);
-        if let Some(event) = self.account.sharing.changes(lines) {
+        if let Some(event) = self.account.sharing.changes(lines.clone()) {
             self.account.emit(event).await?;
+        }
+        if let Some(event) = self.account.sounds.changes(lines.clone()) {
+            self.account.emit(event).await?;
+        }
+        if let Some(date) = crate::delivery::elsewhere(lines, owner) {
+            self.account.emit(Event::Elsewhere(date)).await?;
         }
         chats::impose_limits(&mut batch.0, &self.restrictions);
         let mut counts = crate::reaction_counts::Changes::default();
@@ -1824,8 +1840,20 @@ impl<'a> Connected<'a> {
                 continue;
             }
             let snapshot = crate::reaction_counts::snapshot(&raw, owner);
+            let news = crate::delivery::news(&raw);
             let row = crate::content::row(raw, document, &self.targets.names, owner)?;
-            if let Some(message) = row {
+            if let Some(mut message) = row {
+                // An edit in the same difference may have replaced the new row.
+                let new = incoming.delivered(&message).unwrap_or(!editing);
+                if new
+                    && let Some(news) = news
+                    && crate::delivery::calls(&message, owner)
+                {
+                    message.extra.delivery = crate::Delivery::new(crate::News {
+                        missed: incoming.missed,
+                        ..news
+                    });
+                }
                 self.reactions
                     .message(&message, snapshot, date, &mut counts);
                 self.account

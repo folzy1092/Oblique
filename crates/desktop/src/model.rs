@@ -1736,6 +1736,7 @@ impl Model {
                     self.want_chat(peer, None);
                 }
             }
+            Event::Sounds(_) | Event::Elsewhere(_) => (),
             Event::NotifyDefaults(defaults) => {
                 let known = |d: NotifyDefaults| [d.users, d.groups, d.channels];
                 // An update may only say that a value is no longer certain.
