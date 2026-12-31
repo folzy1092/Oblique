@@ -130,6 +130,8 @@ pub struct App {
         Option<crate::picker::Picker<(oblique_migration::FrameReport, std::path::PathBuf)>>,
     updates: crate::updates::Updates,
     wallpaper: oblique_wallpaper::Wallpaper,
+    photo_viewer: crate::photo_viewer_integration::Session,
+    photo_viewer_revoke: bool,
     local: Option<Local>,
     model: Model,
     /// Advice about an unknown result waits here until its account is open again.
@@ -214,6 +216,8 @@ impl App {
             report_picker: None,
             updates: Default::default(),
             wallpaper: Default::default(),
+            photo_viewer: Default::default(),
+            photo_viewer_revoke: false,
             model,
             advice: Default::default(),
             choices: Default::default(),
@@ -265,6 +269,25 @@ impl App {
             ctx.request_repaint();
         });
     }
+    fn photo_can_show(&self, ctx: &egui::Context) -> bool {
+        self.page == Page::Chats
+            && self.model.auth == Auth::Authorized
+            && !self.desk.screen_locked
+            && !self.unseen(ctx)
+            && self.pending.is_none()
+            && self.protection.is_none()
+            && self.shield.is_none()
+            && !self.joining
+            && !self.model.split_pick
+            && (self.local.is_some() || self.startup.lab)
+    }
+    fn photo_texture<'a>(
+        m: &'a Model,
+        row: (tg::PeerId, tg::MessageId),
+        picture: &'a std::sync::Arc<tg::Picture>,
+    ) -> Option<&'a egui::TextureHandle> {
+        m.loads.viewer_texture(row, picture)
+    }
     fn go(&mut self, page: Page) {
         if self.page == Page::Wizard && page != Page::Wizard && !self.wizard.leave() {
             return;
@@ -276,6 +299,7 @@ impl App {
             self.model.qr = None;
         }
         if page != Page::Chats {
+            self.photo_viewer_revoke = true;
             self.model.previews = Default::default();
             self.model.typing.clear();
             self.model.profile.forget();
@@ -468,6 +492,7 @@ impl App {
         // Revoke an unfinished document transfer as soon as the user
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
+            self.photo_viewer_revoke = true;
             self.model.change = None;
             self.model.save_document = None;
             self.model.typing.clear();
@@ -672,6 +697,7 @@ impl App {
         submit: impl FnOnce(&Telegram, Scope, Command) -> Result<(), tg::Failure>,
     ) {
         debug_assert!(matches!(action, AfterSave::Lock | AfterSave::Close));
+        self.photo_viewer_revoke = true;
         if self.joining || self.pending == Some(AfterSave::Close) {
             return;
         }
@@ -2225,8 +2251,26 @@ impl eframe::App for App {
         if ctx.input(chats::message_link::left) {
             chats::message_link::interrupt(&mut self.model);
         }
+        // A privacy boundary may be observed in logic even when eframe skips
+        // the UI, or focus may leave and return within the same raw batch.
+        self.photo_viewer_revoke |= self.desk.screen_locked
+            || self.unseen(ctx)
+            || ctx.input(|i| {
+                !chats::active_window(i)
+                    || !i.raw.focused
+                    || i.viewport().focused == Some(false)
+                    || i.viewport().minimized == Some(true)
+                    || i.raw
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+            });
         self.lock_when_idle(ctx);
         self.follow_signals(ctx);
+        self.photo_viewer_revoke |= self.desk.screen_locked || self.unseen(ctx);
         self.model.away = self.desk.screen_locked || !self.idle.attended();
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
@@ -2247,7 +2291,11 @@ impl eframe::App for App {
         {
             self.lock(ctx);
         }
-        let account = self.account_key(ctx);
+        let account = if self.photo_viewer.is_open() {
+            None
+        } else {
+            self.account_key(ctx)
+        };
         self.poll(ctx);
         // Before anything of the new events is drawn.
         if let Some(wait) = self.model.expire() {
@@ -2280,6 +2328,26 @@ impl eframe::App for App {
         crate::streamer::Streamer::cover(&ctx);
         self.model.drawn = [None; 2];
         self.model.loads.begin(&ctx);
+        let revoked = std::mem::take(&mut self.photo_viewer_revoke);
+        let allowed = !revoked && self.photo_can_show(&ctx);
+        let drawn = self.photo_viewer.draw(
+            &ctx,
+            &self.model,
+            self.settings.theme.streamer,
+            allowed,
+            Self::photo_texture,
+        );
+        if drawn.outcome != crate::photo_viewer_egui::Outcome::Hidden {
+            if let Some(keep) = drawn.keep.filter(|keep| keep.scope == self.model.scope) {
+                self.model
+                    .loads
+                    .touch_viewer((keep.peer, keep.message), keep.photo, keep.texture);
+                ctx.request_repaint_after(Duration::from_secs(10));
+            }
+            self.model.typing.clear();
+            self.tell_drawn(&ctx);
+            return;
+        }
         if self.pending.is_some() || self.protection.is_some() || self.joining {
             self.tell_drawn(&ctx);
             // A panicking worker may not get to issue a repaint.
@@ -2505,6 +2573,21 @@ impl eframe::App for App {
                 Some(chats::Route::Save) => self.dirty(&ctx),
                 None => (),
             }
+            let allowed = self.photo_can_show(&ctx);
+            if !self.photo_viewer.begin(
+                &ctx,
+                &self.model,
+                self.settings.theme.streamer,
+                allowed,
+                Self::photo_texture,
+            ) {
+                self.photo_viewer.restore_focus(
+                    &ctx,
+                    &self.model,
+                    self.settings.theme.streamer,
+                    allowed,
+                );
+            }
         } else {
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(p.surface))
@@ -2608,6 +2691,7 @@ mod tests {
     mod new_group;
     mod next_send;
     mod notify_defaults;
+    mod photo_viewer;
     mod start;
     mod streamer;
     mod unlock;
