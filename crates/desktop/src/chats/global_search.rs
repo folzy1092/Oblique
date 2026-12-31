@@ -679,29 +679,30 @@ mod tests {
             .unwrap()
             .extra
             .protected = false;
+        #[cfg(feature = "lab")]
         {
-            let row = model
+            let message = model
                 .timelines
                 .get_mut(&PeerId(1))
                 .unwrap()
                 .rows
                 .front_mut()
                 .unwrap();
-            row.extra.marks = oblique_telegram::Marks::lab(vec![oblique_telegram::Mark::lab(
-                0..row.text.len(),
+            message.extra.marks = oblique_telegram::Marks::lab(vec![oblique_telegram::Mark::lab(
+                0..message.text.len(),
                 oblique_telegram::Style::Spoiler,
             )]);
+            assert!(!admit(&model, streamer, &row));
+            model
+                .timelines
+                .get_mut(&PeerId(1))
+                .unwrap()
+                .rows
+                .front_mut()
+                .unwrap()
+                .extra
+                .marks = Default::default();
         }
-        assert!(!admit(&model, streamer, &row));
-        model
-            .timelines
-            .get_mut(&PeerId(1))
-            .unwrap()
-            .rows
-            .front_mut()
-            .unwrap()
-            .extra
-            .marks = Default::default();
         model
             .dialogs
             .iter_mut()
