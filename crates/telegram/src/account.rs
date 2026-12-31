@@ -402,6 +402,8 @@ impl Account {
                         Err(Failure::State)
                     }
                 }
+                // Whatever a request holds is boxed. Unoptimised code copies the
+                // future of this loop from frame to frame.
                 Ok(input) => match live.as_mut() {
                     Some(c) if c.auth != Auth::Authorized => {
                         in_flight = matches!(
@@ -413,9 +415,9 @@ impl Account {
                                     | Command::SubmitPassword(_)
                             )
                         ) || c.auth == Auth::Qr;
-                        self.login.interruptible(c.process(input)).await
+                        self.login.interruptible(Box::pin(c.process(input))).await
                     }
-                    Some(c) => lane.beside(c.process(input)).await,
+                    Some(c) => lane.beside(Box::pin(c.process(input))).await,
                     None => {
                         // This was rejected locally, without a connection
                         // attempt. Keep the existing retry deadline.
