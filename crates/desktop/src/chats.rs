@@ -1386,6 +1386,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let shift = if let Some(old) = old
         && (edge - old).abs() > 0.5
         && !t.at_bottom
+        && !t.passive
         && !t.seeking_anchor()
         && !t.restoring_saved
         && !activate_history
