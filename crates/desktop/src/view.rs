@@ -254,10 +254,10 @@ impl Model {
     fn restore_pane(&mut self, pane: Pane, secondary: bool) {
         self.split_pick = secondary;
         self.open(pane.peer);
-        let timeline = self.timelines.get_mut(&pane.peer).unwrap();
-        timeline.passive = true;
-        timeline.anchor = pane.anchor;
-        timeline.restore = pane.anchor.is_some();
+        self.timelines
+            .get_mut(&pane.peer)
+            .unwrap()
+            .restore_anchor(pane.anchor);
     }
 
     pub fn capture_view(&mut self) {
@@ -384,6 +384,341 @@ mod tests {
         dialog(&mut m, 1);
         assert_eq!(m.primary, Some(PeerId(2)));
         assert!(m.secondary.is_none());
+    }
+
+    #[test]
+    fn reconnect_anchor_survives_visible_pages_until_the_saved_row_is_reached() {
+        let (mut m, rows) = reconnect(300);
+        let ctx = egui::Context::default();
+        let saved = Some((MessageId(300), 4.5));
+        for from in [451, 401, 351, 301, 251] {
+            deliver(&mut m, &rows, from);
+            assert_eq!(m.timelines[&PeerId(1)].anchor, saved);
+            render_history(&ctx, &mut m, vec![]);
+            let (id, offset) = m.resume.view.primary.unwrap().anchor.unwrap();
+            assert_eq!(id, MessageId(300));
+            assert!((offset - 4.5).abs() < 1.);
+            assert!(m.timelines[&PeerId(1)].passive);
+        }
+        assert!(m.commands.is_empty());
+        assert!(!m.timelines[&PeerId(1)].loading);
+        assert!(!m.timelines[&PeerId(1)].restore);
+        assert_eq!(m.dialog(PeerId(1)).unwrap().unread, 500);
+    }
+
+    #[test]
+    fn reconnect_anchor_pauses_after_eight_pages_and_continues_only_on_request() {
+        let (mut m, rows) = reconnect(11);
+        for from in [451, 401, 351, 301, 251, 201, 151, 101] {
+            deliver(&mut m, &rows, from);
+        }
+        let ctx = egui::Context::default();
+        render_history(&ctx, &mut m, vec![]);
+        assert!(m.commands.is_empty() && !m.timelines[&PeerId(1)].loading);
+        let saved = Some((MessageId(11), 4.5));
+        assert_eq!(m.resume.view.primary.unwrap().anchor, saved);
+        m.request_history(PeerId(1));
+        deliver(&mut m, &rows, 51);
+        deliver(&mut m, &rows, 1);
+        assert_eq!(m.timelines[&PeerId(1)].anchor, saved);
+        render_history(&ctx, &mut m, vec![]);
+        assert_eq!(m.timelines[&PeerId(1)].anchor.unwrap().0, MessageId(11));
+        assert!(m.commands.is_empty());
+    }
+
+    #[test]
+    fn reconnect_anchor_stops_on_navigation_and_rejects_stale_or_failed_pages() {
+        let (mut m, rows) = reconnect(30);
+        deliver(&mut m, &rows, 451);
+        let failed = m.commands[0]
+            .failure_scope()
+            .failed(oblique_telegram::Failure::Busy);
+        m.ingest(
+            Scope {
+                generation: 6,
+                ..scope()
+            },
+            failed,
+        );
+        assert!(m.timelines[&PeerId(1)].loading);
+        m.open(PeerId(2));
+        assert!(matches!(
+            m.commands.pop(),
+            Some(Command::History {
+                peer: PeerId(2),
+                ..
+            })
+        ));
+        deliver(&mut m, &rows, 401);
+        assert!(m.commands.is_empty());
+        assert_eq!(m.primary, Some(PeerId(2)));
+
+        let (mut m, rows) = reconnect(30);
+        deliver(&mut m, &rows, 451);
+        let failed = m.commands.pop().unwrap().failure_scope();
+        m.ingest(scope(), failed.failed(oblique_telegram::Failure::Busy));
+        render_history(&egui::Context::default(), &mut m, vec![]);
+        assert!(!m.timelines[&PeerId(1)].loading && m.commands.is_empty());
+        assert_eq!(
+            m.resume.view.primary.unwrap().anchor,
+            Some((MessageId(30), 4.5))
+        );
+    }
+
+    #[test]
+    fn reconnect_anchor_stops_at_the_nearest_successor_of_a_missing_row() {
+        let (mut m, rows) = reconnect(430);
+        deliver(&mut m, &rows, 451);
+        assert!(matches!(m.commands.as_slice(), [Command::History { .. }]));
+        m.commands.clear();
+        let mut page = rows[400..450].to_vec();
+        page.retain(|row| row.id != MessageId(430));
+        fixture::history(&mut m, PeerId(1), Some(MessageId(401)), page);
+        render_history(&egui::Context::default(), &mut m, vec![]);
+        assert!(m.commands.is_empty());
+        assert_eq!(m.timelines[&PeerId(1)].anchor.unwrap().0, MessageId(431));
+    }
+
+    #[test]
+    fn reconnect_anchor_yields_to_scrolling_during_the_last_request() {
+        let (mut m, rows) = reconnect(430);
+        m.dialogs[m.indices[&PeerId(1)]].unread = 0;
+        deliver(&mut m, &rows, 451);
+        let ctx = egui::Context::default();
+        render_history(&ctx, &mut m, vec![]);
+        scroll_before_late_page(&ctx, &mut m, &rows);
+    }
+
+    #[test]
+    fn manual_input_wins_on_the_frame_that_prepends_a_history_page() {
+        for (saved, editor, wheel) in [
+            (410, false, true),
+            (410, false, false),
+            (410, true, false),
+            (310, false, true),
+        ] {
+            let (mut m, rows) = reconnect(saved);
+            let peer = PeerId(1);
+            if !editor {
+                m.dialogs[m.indices[&peer]].unread = 0;
+            }
+            deliver(&mut m, &rows, 451);
+            let ctx = egui::Context::default();
+            render_history(&ctx, &mut m, vec![]);
+            let pos = if editor {
+                ctx.read_response(crate::chat_keys::composer_id(m.scope, peer))
+                    .unwrap()
+                    .interact_rect
+                    .center()
+            } else {
+                pos2(625., 350.)
+            };
+            let action = if wheel {
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., 120.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                }
+            } else {
+                egui::Event::PointerButton {
+                    pos,
+                    pressed: true,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Default::default(),
+                }
+            };
+            deliver(&mut m, &rows, 401);
+            assert!(m.timelines[&peer].restore);
+            assert_eq!(m.timelines[&peer].loading, saved == 310);
+            render_history(&ctx, &mut m, vec![egui::Event::PointerMoved(pos), action]);
+            let t = &m.timelines[&peer];
+            assert!(t.anchor.is_some_and(|(id, _)| id.0 >= 451));
+            if editor {
+                assert!(t.passive);
+                assert_eq!(m.dialog(peer).unwrap().unread, 500);
+            }
+            if saved == 310 {
+                // Already dispatched before input, but no further requests.
+                deliver(&mut m, &rows, 351);
+                render_history(&ctx, &mut m, vec![]);
+                assert!(m.timelines[&peer].anchor.is_some_and(|(id, _)| id.0 >= 451));
+            }
+            assert!(m.commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn reconnect_anchor_yields_to_the_editor_before_scrolling() {
+        let (mut m, rows) = reconnect(430);
+        m.dialogs[m.indices[&PeerId(1)]].unread = 0;
+        deliver(&mut m, &rows, 451);
+        let ctx = egui::Context::default();
+        render_history(&ctx, &mut m, vec![]);
+        let pos = ctx
+            .read_response(crate::chat_keys::composer_id(m.scope, PeerId(1)))
+            .unwrap()
+            .interact_rect
+            .center();
+        for pressed in [true, false] {
+            render_history(
+                &ctx,
+                &mut m,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        let t = &m.timelines[&PeerId(1)];
+        assert!(t.loading && !t.passive && !t.restore);
+        assert!(t.anchor.is_some_and(|(id, _)| id.0 >= 451));
+        scroll_before_late_page(&ctx, &mut m, &rows);
+    }
+
+    fn scroll_before_late_page(
+        ctx: &egui::Context,
+        m: &mut Model,
+        rows: &[oblique_telegram::Message],
+    ) {
+        render_history(
+            ctx,
+            m,
+            vec![
+                egui::Event::PointerMoved(pos2(625., 350.)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., 250.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        assert!(!m.timelines[&PeerId(1)].passive);
+        deliver(m, rows, 401);
+        render_history(ctx, m, vec![]);
+        let (id, _) = m.timelines[&PeerId(1)].anchor.unwrap();
+        assert!(id.0 >= 451);
+        assert!(m.commands.is_empty());
+    }
+
+    #[test]
+    fn reopening_a_restoring_chat_cancels_the_seek_even_if_the_late_page_is_empty() {
+        let peer = PeerId(1);
+        for keyboard in [false, true] {
+            let (mut m, rows) = reconnect(30);
+            deliver(&mut m, &rows, 451);
+            m.open(PeerId(2));
+            assert!(matches!(
+                m.commands.pop(),
+                Some(Command::History {
+                    peer: PeerId(2),
+                    ..
+                })
+            ));
+            if keyboard {
+                crate::chat_keys::open_passive(&mut m, peer);
+            } else {
+                m.open(peer);
+            }
+            assert_eq!(m.timelines[&peer].passive, keyboard);
+            assert!(m.timelines[&peer].anchor.is_none());
+            assert!(matches!(m.commands.as_slice(), [Command::History { .. }]));
+            m.commands.clear();
+            fixture::history(&mut m, peer, Some(MessageId(401)), vec![]);
+            assert!(m.commands.is_empty());
+            assert!(!m.timelines[&peer].loading);
+            // A deliberate request still continues from the raw cursor.
+            m.request_history(peer);
+            deliver(&mut m, &rows, 351);
+            assert!(m.commands.is_empty());
+        }
+    }
+
+    fn reconnect(anchor: i32) -> (Model, Vec<oblique_telegram::Message>) {
+        let mut m = Model::new(scope());
+        fixture::load(&mut m, 2, 500);
+        let t = m.timelines.get_mut(&PeerId(1)).unwrap();
+        t.anchor = Some((MessageId(anchor), 4.5));
+        let rows = t.rows.iter().cloned().collect();
+        m.dialogs[m.indices[&PeerId(1)]].unread = 500;
+        m.capture_view();
+        let dialogs = m.dialogs.clone();
+        m.ingest(scope(), Event::Auth(Auth::Offline));
+        m.ingest(scope(), Event::Auth(Auth::Authorized));
+        assert!(matches!(m.commands.as_slice(), [Command::Dialogs { .. }]));
+        m.commands.clear();
+        m.ingest(
+            scope(),
+            Event::Dialogs {
+                archived: false,
+                dialogs,
+                more: false,
+            },
+        );
+        (m, rows)
+    }
+
+    fn deliver(m: &mut Model, rows: &[oblique_telegram::Message], from: usize) {
+        let [
+            Command::History {
+                peer: PeerId(1),
+                request,
+                before,
+            },
+        ] = m.commands.as_slice()
+        else {
+            panic!("expected exactly one history request");
+        };
+        assert_eq!(*before, (from < 451).then_some(MessageId(from as i32 + 50)));
+        let request = *request;
+        m.commands.clear();
+        m.ingest(
+            scope(),
+            Event::History {
+                peer: PeerId(1),
+                request,
+                head: None,
+                next: Some(MessageId(from as i32)),
+                messages: rows[from - 1..from + 49].to_vec(),
+            },
+        );
+    }
+
+    fn render_history(ctx: &egui::Context, m: &mut Model, mut events: Vec<egui::Event>) {
+        let mut settings = Settings {
+            active: 3,
+            ..Settings::default()
+        };
+        for _ in 0..3 {
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1440., 800.),
+                    )),
+                    events: std::mem::take(&mut events),
+                    ..Default::default()
+                },
+                |ui| {
+                    let palette = settings.theme.palette(false);
+                    chats::render(ui, m, &mut settings, palette, &mut Default::default());
+                },
+            );
+            frame.textures_delta.clear();
+            // The details of a person ask for the contact list on their own.
+            m.commands
+                .retain(|command| !matches!(command, Command::Contacts { .. }));
+            m.capture_view();
+        }
     }
 
     #[test]

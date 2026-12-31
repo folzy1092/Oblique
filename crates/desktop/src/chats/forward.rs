@@ -125,6 +125,8 @@ pub(crate) fn finished(m: &mut Model, request: u64, result: Result<(), Failure>)
         Err(Failure::Denied | Failure::Stale) => {
             m.warn("Не удалось подтвердить права или исходное сообщение.")
         }
+        // Only the checks before the message are ever cut short like this.
+        Err(Failure::Slow) => m.warn("Telegram отвечает слишком медленно. Сообщение не переслано."),
         Err(_) => m.warn(UNCERTAIN),
     }
 }
@@ -385,6 +387,19 @@ mod tests {
             assert!(shown.ends_with(group) && shown.len() > group.len());
             assert_eq!(m.error, error, "{shown}");
         }
+    }
+
+    #[test]
+    fn a_slow_check_is_reported_as_not_forwarded() {
+        let (mut m, mut f) = picked();
+        f.confirm(&mut m);
+        m.forward = Some(f);
+        let Some(Command::Forward { request, .. }) = m.commands.pop() else {
+            panic!()
+        };
+        finished(&mut m, request, Err(Failure::Slow));
+        let notice = m.notice.unwrap();
+        assert!(m.error && notice.ends_with("не переслано.") && !notice.contains(UNCERTAIN));
     }
 
     #[test]

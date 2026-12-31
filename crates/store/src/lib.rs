@@ -511,7 +511,26 @@ mod tests {
     use super::*;
     pub(super) const PASS: &[u8] = b"isolated-fixture-phrase";
 
-    pub(super) fn fixture() -> tempfile::TempDir {
+    // A spawned child can briefly retain the parent's open file descriptions
+    // until exec, even with CLOEXEC. Keep this one subprocess test separate
+    // from all unit fixtures, without serializing ordinary fixture tests.
+    use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    static SPAWN_FENCE: RwLock<()> = RwLock::new(());
+
+    pub(super) struct Fixture<G> {
+        directory: tempfile::TempDir,
+        // Drop the directory before releasing the fence.
+        _fence: G,
+    }
+
+    impl<G> Fixture<G> {
+        pub(super) fn path(&self) -> &Path {
+            self.directory.path()
+        }
+    }
+
+    fn fixture_root() -> tempfile::TempDir {
         // macOS presents the temporary directory via /var, a symlink. Only
         // resolve the system test root. Product paths keep the no-link check.
         #[cfg(unix)]
@@ -519,6 +538,44 @@ mod tests {
         #[cfg(not(unix))]
         let temp = tempfile::tempdir();
         temp.unwrap()
+    }
+
+    fn fixture_with_read_fence(fence: &RwLock<()>) -> Fixture<RwLockReadGuard<'_, ()>> {
+        let guard = fence.read().unwrap_or_else(PoisonError::into_inner);
+        Fixture {
+            directory: fixture_root(),
+            _fence: guard,
+        }
+    }
+
+    pub(super) fn fixture() -> Fixture<RwLockReadGuard<'static, ()>> {
+        fixture_with_read_fence(&SPAWN_FENCE)
+    }
+
+    pub(super) fn spawn_fixture() -> Fixture<RwLockWriteGuard<'static, ()>> {
+        let guard = SPAWN_FENCE.write().unwrap_or_else(PoisonError::into_inner);
+        Fixture {
+            directory: fixture_root(),
+            _fence: guard,
+        }
+    }
+
+    #[test]
+    fn fixture_fence_keeps_spawn_exclusive_and_other_fixtures_parallel() {
+        use std::sync::TryLockError;
+
+        // Local fence: this test must not wait on unrelated fixture holders.
+        let fence = RwLock::new(());
+        let first = fixture_with_read_fence(&fence);
+        let second = fixture_with_read_fence(&fence);
+        assert!(matches!(fence.try_write(), Err(TryLockError::WouldBlock)));
+        drop(first);
+        assert!(matches!(fence.try_write(), Err(TryLockError::WouldBlock)));
+        drop(second);
+        let spawn = fence.try_write().unwrap();
+        assert!(matches!(fence.try_read(), Err(TryLockError::WouldBlock)));
+        drop(spawn);
+        let _third = fixture_with_read_fence(&fence);
     }
 
     #[cfg(feature = "lab")]

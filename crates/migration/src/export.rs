@@ -5,7 +5,7 @@ use std::{
 };
 
 use cap_std::fs::Dir;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 
 use crate::{Error, Profile, paths};
 
@@ -72,6 +72,48 @@ pub(crate) fn publish_bytes_if(
     publish_export(path, extension, bytes, None, allowed)
 }
 
+/// The open folder and the name of a file that does not exist yet.
+fn destination(
+    path: &Path,
+    extension: &str,
+    reserved: Option<&Path>,
+) -> Result<(Dir, OsString), Error> {
+    let checked = paths::checked_path(path, false)?;
+    if !checked
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+    {
+        return Err(Error::UnsupportedSource);
+    }
+    let name = checked.file_name().ok_or(Error::UnsafePath)?;
+    if reserved.is_some_and(|path| checked.starts_with(path)) {
+        return Err(Error::JournalDestination);
+    }
+    let dir = paths::open_dir(checked.parent().ok_or(Error::UnsafePath)?)?;
+    outside_journal(&dir, reserved)?;
+    match dir.symlink_metadata(name) {
+        Ok(_) => return Err(Error::ExportExists),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    Ok((dir, name.to_owned()))
+}
+
+/// Refuse an unsuitable name or folder before the contents are fetched.
+/// Creates nothing. Both can change later, so publishing checks them again.
+pub(crate) fn check_destination(path: &Path, extension: &str) -> Result<(), Error> {
+    let (dir, _) = destination(path, extension, None)?;
+    #[cfg(windows)]
+    oblique_windows_shell::require_private(&dir).map_err(|_| Error::Permission)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Access, AtFlags, accessat};
+        let new_files = Access::WRITE_OK | Access::EXEC_OK;
+        accessat(&dir, ".", new_files, AtFlags::empty()).map_err(io::Error::from)?;
+    }
+    paths::ensure_space(&dir, 4096)
+}
+
 fn publish_export(
     path: &Path,
     extension: &str,
@@ -87,30 +129,11 @@ fn publish_export(
         }
     };
     guard()?;
-    let checked = paths::checked_path(path, false)?;
-    if !checked
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case(extension))
-    {
-        return Err(Error::UnsupportedSource);
-    }
-    let name = checked.file_name().ok_or(Error::UnsafePath)?;
     let reserved = reserved
         .map(|path| paths::checked_path(path, false))
         .transpose()?;
-    if reserved
-        .as_ref()
-        .is_some_and(|path| checked.starts_with(path))
-    {
-        return Err(Error::JournalDestination);
-    }
-    let dir = paths::open_dir(checked.parent().ok_or(Error::UnsafePath)?)?;
-    outside_journal(&dir, reserved.as_deref())?;
-    match dir.symlink_metadata(name) {
-        Ok(_) => return Err(Error::ExportExists),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
-    }
+    let (dir, name) = destination(path, extension, reserved.as_deref())?;
+    let name = name.as_os_str();
     paths::ensure_space(&dir, bytes.len() as u64 + 4096)?;
     let mut random = [0_u8; 16];
     getrandom::fill(&mut random).map_err(|_| Error::Io)?;

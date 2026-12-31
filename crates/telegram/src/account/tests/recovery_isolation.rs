@@ -801,3 +801,91 @@ async fn ambiguous_denial_does_not_forget_the_channel_interval() {
     c.recover().await.unwrap();
     assert!(c.boxes.get_channel_difference().is_none());
 }
+
+#[tokio::test]
+async fn channel_server_error_retries_without_another_socket_packet() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = with_channel(
+        &a,
+        scripted(vec![
+            (CDIFF, Err(RpcFailure::Other(Failure::Server))),
+            (CDIFF, Err(RpcFailure::Other(Failure::Server))),
+            (
+                CDIFF,
+                Ok(page(
+                    true,
+                    503,
+                    vec![],
+                    (61..=63).map(|id| post_in(CH, id).into()).collect(),
+                )),
+            ),
+        ]),
+    )
+    .await;
+    for pts in [502, 503] {
+        c.process(input(short(new_post(post_in(CH, pts - 440).into(), pts))))
+            .await
+            .unwrap();
+    }
+    c.recovery
+        .promote(&mut c.boxes, Instant::now() + Duration::from_secs(1));
+    for seconds in [5, 10] {
+        assert_eq!(c.boxes.get_channel_difference().unwrap().pts, 500);
+        let before = Instant::now();
+        c.recover().await.unwrap();
+        let due = c.recovery.promote(&mut c.boxes, before).unwrap();
+        assert!(c.difference_deadline() <= due);
+        assert!(due >= before + Duration::from_secs(seconds));
+        assert!(due <= Instant::now() + Duration::from_secs(seconds));
+        assert!(events.try_recv().is_err());
+        assert!(c.boxes.get_channel_difference().is_none());
+        c.recovery.promote(&mut c.boxes, due);
+    }
+    c.recover().await.unwrap();
+    for id in 61..=63 {
+        assert!(matches!(events.try_recv(),Ok(Event::Message(row)) if row.id == MessageId(id)));
+    }
+    assert!(events.try_recv().is_err());
+    c.recovery
+        .promote(&mut c.boxes, Instant::now() + Duration::from_secs(600));
+    assert!(c.boxes.get_channel_difference().is_none());
+}
+
+#[tokio::test]
+async fn waiting_channel_allows_a_neighbour_then_honours_the_method_limit() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = with_channel(
+        &a,
+        scripted(vec![
+            (CDIFF, Err(RpcFailure::Other(Failure::Server))),
+            (CDIFF, Err(RpcFailure::Other(Failure::FloodWait(300)))),
+            (COMMON, Ok(empty_common())),
+        ]),
+    )
+    .await;
+    c.wire
+        .session
+        .cache_peer(channel_info(CH + 1))
+        .await
+        .unwrap();
+    c.boxes.try_set_channel_state(CH + 1, 700);
+    c.process(input(short(hint(CH, None)))).await.unwrap();
+    c.sync().await.unwrap();
+    let due = c.difference_deadline();
+    c.process(input(short(hint(CH, Some(580))))).await.unwrap();
+    assert!(c.boxes.get_channel_difference().is_none());
+    c.process(input(short(hint(CH + 1, None)))).await.unwrap();
+    assert_eq!(c.boxes.get_channel_difference().unwrap().pts, 700);
+    c.next_difference = Instant::now();
+    c.sync().await.unwrap();
+    let limit = c.wire.limits.ready_at(CDIFF).unwrap();
+    c.recovery.promote(&mut c.boxes, due);
+    c.process(input(UpdatesLike::ConnectionClosed))
+        .await
+        .unwrap();
+    c.next_difference = Instant::now();
+    c.sync().await.unwrap();
+    assert!(c.boxes.get_difference().is_none());
+    assert_eq!(c.difference_deadline(), limit);
+    assert_eq!(c.difference_deadline(), limit);
+}

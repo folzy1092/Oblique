@@ -22,7 +22,7 @@ pub(super) async fn send(
     }
     // Resolve the destination before checking the source so that the last
     // read before submission is always the exact selected message.
-    let (from_peer, to_peer) = tokio::time::timeout(Duration::from_secs(12), async {
+    let prepare = async {
         let from = chats::resolve(wire, source.peer).await?;
         let to = chats::resolve(wire, destination).await?;
         documents::check_direct(wire, destination, owner).await?;
@@ -31,9 +31,8 @@ pub(super) async fn send(
             return Err(Failure::Denied);
         }
         Ok((from.into(), to.into()))
-    })
-    .await
-    .map_err(|_| Failure::Timeout)??;
+    };
+    let (from_peer, to_peer) = wire.within(Duration::from_secs(12), prepare).await?;
 
     let rpc = f::messages::ForwardMessages {
         silent,

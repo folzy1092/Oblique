@@ -58,7 +58,7 @@ pub(super) async fn check(
     };
     active()?;
     let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
-    tokio::time::timeout(Duration::from_secs(12), async {
+    wire.within(Duration::from_secs(12), async {
         documents::check_direct(wire, rows[0].peer, owner).await?;
         active()?;
         let response = wire
@@ -90,5 +90,4 @@ pub(super) async fn check(
         })
     })
     .await
-    .map_err(|_| Failure::Timeout)?
 }
