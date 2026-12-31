@@ -153,6 +153,7 @@ pub struct Timeline {
     pub(crate) renewal: Option<renewal::Renewal>,
     holes: renewal::Holes,
     drawn: renewal::Drawn,
+    covered: renewal::Covered,
     /// The answers from which the person has gone up to other messages.
     pub(crate) returns: crate::chats::corner::Returns,
     pub end: bool,
@@ -1927,7 +1928,9 @@ impl Model {
                 }
             }
             Event::Faces(news) => {
+                let named: Vec<_> = news.iter().filter_map(|(_, face)| face.clone()).collect();
                 self.faces.told(news);
+                named.iter().for_each(|face| self.loads.named(face));
             }
             Event::Seen(news) => {
                 for (peer, through) in news {
@@ -2312,7 +2315,9 @@ impl Model {
                     t.renew_answered(&m);
                     t.renew_shown(&m);
                     t.remove_matches(|r| r.id == m.id && *r != m);
+                    let named = m.extra.picture.clone();
                     t.live(m);
+                    named.iter().for_each(|picture| self.loads.named(picture));
                 }
             }
             Event::ReactionCounts { peer, id, counts } => {

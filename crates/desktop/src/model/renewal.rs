@@ -35,8 +35,8 @@ pub(crate) struct Holes {
     after: Vec<MessageId>,
     /// The person has gone past this one and all older ones with the button.
     passed: Option<MessageId>,
-    /// The end was on the screen at the return: the newest row then, and the
-    /// first visible one.
+    /// The end was on the screen before the pages: the last row above anything
+    /// missing, and the first visible one.
     end: Option<(MessageId, Place)>,
 }
 
@@ -47,6 +47,17 @@ pub(crate) struct Drawn {
     /// During a renewal the first visible row, and how far below its top the
     /// text began. The heading of a hole goes to another row when a page comes.
     text: Option<(MessageId, f32)>,
+}
+
+/// While an open photograph lies over the chat.
+#[derive(Default)]
+pub(crate) struct Covered {
+    /// The row of the photograph. It is looked at, so it stays loaded.
+    photo: Option<MessageId>,
+    /// The end was on the screen: the newest row then.
+    end: Option<MessageId>,
+    /// It has just been closed, and the next frame shows what has come below.
+    left: bool,
 }
 
 fn same(a: Place, b: Place) -> bool {
@@ -153,6 +164,33 @@ impl Timeline {
         }
     }
 
+    /// A photograph is open, perhaps one of this chat.
+    pub(crate) fn cover(&mut self, photo: Option<MessageId>) {
+        let last = self
+            .rows
+            .back()
+            .filter(|_| self.at_bottom && !self.restoring_saved);
+        let end = last.map(|row| row.id);
+        self.covered = Covered {
+            photo,
+            end,
+            left: false,
+        };
+    }
+
+    /// It is closed. Nobody has seen what has come below the end meanwhile, so
+    /// the view begins with that. If all of it fits, this is the end again.
+    pub(crate) fn uncover(&mut self) {
+        let Some(last) = std::mem::take(&mut self.covered).end else {
+            return;
+        };
+        let new = self.rows.partition_point(|row| row.id.0 <= last.0);
+        if let Some(id) = self.rows.get(new).map(|row| row.id) {
+            self.begin_at_new(id);
+            self.covered.left = true;
+        }
+    }
+
     /// Whoever goes to the end with the button does not wait for the rest.
     pub(crate) fn pass_holes(&mut self) {
         self.holes.passed = self.holes.after.last().copied();
@@ -183,6 +221,25 @@ impl Timeline {
         if end && let Some((_, place)) = &mut self.holes.end {
             *place = self.anchor;
         }
+        if std::mem::take(&mut self.covered.left)
+            && self.at_bottom
+            && let Some(renewal) = &self.renewal
+            && renewal.from.is_none()
+        {
+            // All of it fits, so this is the same end at another place.
+            self.holes.end = Some((self.seen_to(renewal.kept), self.anchor));
+        }
+    }
+
+    /// The end is on the screen. Above the newest row there can be a hole of an
+    /// earlier break, which the person has not gone past.
+    fn seen_to(&self, newest: MessageId) -> MessageId {
+        let first = self.anchor.map(|(id, _)| id.0);
+        let passed = self.holes.passed.map(|id| id.0);
+        let mut holes = self.holes.after.iter().copied();
+        holes
+            .find(|id| Some(id.0) >= first && Some(id.0) > passed)
+            .unwrap_or(newest)
     }
 
     /// Where the text of this row began if it was the first one.
@@ -253,8 +310,8 @@ impl Timeline {
             self.holes = Default::default();
             return;
         };
-        if self.at_bottom {
-            self.holes.end = Some((kept, self.anchor));
+        if self.at_bottom && !self.restoring_saved {
+            self.holes.end = Some((self.seen_to(kept), self.anchor));
         }
         if self.holes.after.last() != Some(&kept) {
             self.holes.after.push(kept);
@@ -314,7 +371,7 @@ impl Model {
     }
 
     /// The person wants the messages of a chat which is being renewed.
-    pub(super) fn renew_more(&mut self, peer: PeerId) {
+    pub(crate) fn renew_more(&mut self, peer: PeerId) {
         if let Some(t) = self.timelines.get_mut(&peer)
             && let Some(renewal) = &mut t.renewal
         {
@@ -343,7 +400,9 @@ impl Model {
         // Above the first row nothing is missing, it is only not loaded.
         let first = t.rows.front().map_or(i32::MAX, |row| row.id.0);
         t.holes.after.retain(|after| first <= after.0);
-        let seen = t.anchor.map_or(i32::MAX, |(id, _)| id.0);
+        let first = t.anchor.map(|(id, _)| id);
+        let seen = first.into_iter().chain(t.covered.photo);
+        let seen = seen.map(|id| id.0).min().unwrap_or(i32::MAX);
         let covered = |from| from == 0 || seen >= from && t.holes.after.is_empty();
         if renewal.from.is_some_and(covered) {
             t.finish_renewal();
