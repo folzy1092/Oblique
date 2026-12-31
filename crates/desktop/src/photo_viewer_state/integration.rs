@@ -105,14 +105,15 @@ impl Intent {
     }
 
     /// In the best texture there is. If it is not good enough for the window,
-    /// a better one is asked for like any other photograph on the screen.
+    /// a better one is asked for like any other photograph on the screen, and
+    /// a word says why it is not here.
     fn texture<'a>(
         &self,
         ctx: &Context,
         viewer: &Viewer,
         model: &'a mut Model,
         streamer: Streamer,
-    ) -> Option<&'a TextureHandle> {
+    ) -> Option<(&'a TextureHandle, Option<&'static str>)> {
         let picture = self.picture(model, streamer)?.clone();
         let size = photo_viewer_egui::detail(viewer, ctx)?;
         let row = (self.peer, self.message);

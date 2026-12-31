@@ -219,6 +219,34 @@ fn a_renewed_page_keeps_the_loaded_photographs() {
 }
 
 #[test]
+fn a_word_beside_the_percentage_says_what_the_photograph_waits_for() {
+    let row = |_| photo(2, 9001, WHOLE);
+    let (_dir, mut lab) = chat(vec![row(2)]);
+    let at = place(&mut lab);
+    tell(&mut lab, WireEvent::Repairing);
+    assert!(opens(&mut lab, at));
+    let word = |lab: &mut Lab| {
+        lab.app.model.loads.ahead += Duration::from_secs(2);
+        lab.draw(vec![]);
+        let words = ["Нет соединения", "Не обновлено", "Загрузка…"];
+        let texts = texts(lab);
+        words
+            .into_iter()
+            .find(|word| texts.iter().any(|t| t == word))
+    };
+    assert_eq!(word(&mut lab), Some("Нет соединения"));
+    back(&mut lab);
+    assert_eq!(word(&mut lab), Some("Не обновлено"));
+    let dialogs = lab.app.model.dialogs.clone();
+    list(&mut lab, dialogs);
+    pages(&mut lab, (2, 2), row);
+    until(&mut lab, "it stays blurred", |lab| {
+        (shown(lab)[0].1 >= 800).then_some(())
+    });
+    assert_eq!(word(&mut lab), None);
+}
+
+#[test]
 fn a_click_on_an_old_photograph_renews_its_message() {
     let row = |id| match id {
         150 => photo(150, 9001, WHOLE),

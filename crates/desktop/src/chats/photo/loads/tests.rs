@@ -29,6 +29,8 @@ struct Screen {
     loads: Loads,
     states: Vec<State>,
     sizes: Vec<Option<[usize; 2]>>,
+    /// Of the large view.
+    word: Option<&'static str>,
 }
 
 impl Screen {
@@ -41,6 +43,7 @@ impl Screen {
             },
             states: vec![],
             sizes: vec![],
+            word: None,
         }
     }
 
@@ -70,7 +73,8 @@ impl Screen {
             self.loads.begin(ui.ctx());
             let (row, area) = ((PeerId(7), MessageId(id)), vec2(width, width * 0.75));
             let texture = self.loads.enlarge(ui.ctx(), row, picture, area);
-            self.sizes = vec![texture.map(|t| t.resolution())];
+            self.sizes = vec![texture.map(|(t, _)| t.resolution())];
+            self.word = texture.and_then(|(_, word)| word);
             wanted = self.loads.wanted(ui.ctx());
         });
         out.textures_delta.clear();
@@ -820,4 +824,77 @@ fn a_copy_which_is_thrown_away_takes_nothing_along() {
     }
     assert!(s.look(&[&a], 200.).is_empty());
     assert_eq!(s.sizes, [Some([200, 150])]);
+}
+
+#[test]
+fn a_square_photograph_gets_the_points_which_its_file_has() {
+    // Of 2560 x 2560 points, which would not fit into the memory, the largest
+    // file has a quarter.
+    let files = [file(b'x', (800, 800)), file(b'y', (1280, 1280))];
+    let a = Picture::lab_with_files(1, (2560, 2560), &[], false, &files);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 400.);
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 400.);
+    s.enlarge(1, &a, 2560.);
+    s.wait(200);
+    let wanted = s.enlarge(1, &a, 2560.);
+    s.answer(&wanted[0]);
+    let start = Instant::now();
+    while s.sizes != [Some([1280, 1280])] {
+        assert!(start.elapsed() < Duration::from_secs(60), "{:?}", s.sizes);
+        std::thread::sleep(Duration::from_millis(5));
+        s.enlarge(1, &a, 2560.);
+    }
+}
+
+#[test]
+fn a_word_says_why_the_large_view_is_not_sharp() {
+    use PictureFailure::{Elsewhere, Gone, Later, Wait};
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.);
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 200.);
+    // Sharp enough, however long it is open.
+    s.wait(10_000);
+    s.enlarge(1, &a, 200.);
+    assert_eq!(s.word, None);
+    // Mostly the larger file is here at once.
+    let wanted = s.enlarge(1, &a, 700.);
+    assert_eq!((wanted.len(), s.word), (1, None));
+    s.wait(1000);
+    s.enlarge(1, &a, 700.);
+    assert_eq!(s.word, Some("Загрузка…"));
+    for (waits, word) in [
+        (Waits::Connection, "Нет соединения"),
+        (Waits::Chat, "Не обновлено"),
+        (Waits::Message, "Не обновлено"),
+    ] {
+        s.loads.waits = Some(waits);
+        s.enlarge(1, &a, 700.);
+        assert_eq!(s.word, Some(word));
+    }
+    s.loads.waits = None;
+    for (failure, word) in [
+        // The next tries come by themselves.
+        (Later, "Загрузка…"),
+        (Wait(5), "Позже"),
+        (Gone, "Недоступно"),
+        (Elsewhere, "Недоступно"),
+    ] {
+        s.fail(&wanted[0], failure);
+        s.enlarge(1, &a, 700.);
+        assert_eq!(s.word, Some(word), "{failure:?}");
+    }
+    s.loads.click_large(a.id(), (PeerId(7), MessageId(1)));
+    for _ in 0..4 {
+        s.fail(&wanted[0], Later);
+    }
+    s.enlarge(1, &a, 700.);
+    assert_eq!(s.word, Some("Недоступно"));
+    s.loads.click_large(a.id(), (PeerId(7), MessageId(1)));
+    s.answer(&wanted[0]);
+    s.enlarge(1, &a, 700.);
+    assert_eq!(s.word, None);
 }

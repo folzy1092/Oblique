@@ -27,6 +27,10 @@ const LATE: Duration = Duration::from_secs(5);
 const SLOW: Duration = Duration::from_secs(1);
 const TEXTURES: usize = 24 * 1024 * 1024;
 const FILES: usize = 8 * 1024 * 1024;
+const LATER: &str = "Позже";
+const LOADING: &str = "Загрузка…";
+const STALE: &str = "Не обновлено";
+const MISSING: &str = "Недоступно";
 /// Then only a click tries again.
 const RETRIES: [Duration; 3] = [
     Duration::from_secs(5),
@@ -207,7 +211,7 @@ impl Photo {
         };
         // Without the pointer nobody reads a hint, and a click needs an answer.
         let only = |hint| State {
-            word: (self.asked || clicked).then_some("Недоступно"),
+            word: (self.asked || clicked).then_some(MISSING),
             hint: Some(hint),
             ..Default::default()
         };
@@ -240,7 +244,7 @@ impl Photo {
                 only("Виден только предпросмотр: Telegram не отдал эту фотографию.")
             }
             Some((PictureFailure::Wait(_), ..)) => State {
-                word: Some("Позже"),
+                word: Some(LATER),
                 hint: Some("Telegram просит подождать. Потом фотография загрузится сама."),
                 ..Default::default()
             },
@@ -257,14 +261,14 @@ impl Photo {
             None if now.saturating_duration_since(self.since) < SLOW => State::default(),
             None => {
                 let (word, hint) = match waits {
-                    None => ("Загрузка…", None),
+                    None => (LOADING, None),
                     Some(Waits::Connection) => {
                         let hint = "Фотография загрузится, когда вернётся соединение.";
                         (OFFLINE, Some(hint))
                     }
                     Some(_) => {
                         let hint = "Фотография загрузится, когда обновится её сообщение.";
-                        ("Не обновлено", Some(hint))
+                        (STALE, Some(hint))
                     }
                 };
                 State {
@@ -274,6 +278,31 @@ impl Photo {
                 }
             }
         }
+    }
+
+    /// Why the large view is not sharp yet, in the words of `state`. There is
+    /// nothing to click for: what can come comes by itself.
+    fn lack(&self, waits: Option<Waits>, now: Instant) -> Option<&'static str> {
+        if self.sharp() || self.has_bytes() {
+            return None;
+        }
+        let failure = self.failure().map(|(failure, ..)| failure);
+        let ended = failure.is_some_and(|failure| match failure {
+            PictureFailure::Wait(_) => false,
+            _ => self.retry().is_none(),
+        });
+        if ended || self.unreadable() || self.file.is_none() {
+            return Some(MISSING);
+        }
+        if now.saturating_duration_since(self.since) < SLOW {
+            return None;
+        }
+        Some(match (waits, failure) {
+            (Some(Waits::Connection), _) => OFFLINE,
+            (Some(_), _) => STALE,
+            (None, Some(PictureFailure::Wait(_))) => LATER,
+            (None, _) => LOADING,
+        })
     }
 }
 
@@ -438,15 +467,26 @@ impl Loads {
     }
 
     /// The row of the large view, which stands alone on the screen. `area` is
-    /// the size of its photograph there.
+    /// the size of its photograph there. With a word if the texture is not good
+    /// enough for that and a better file is not here.
     pub(crate) fn enlarge(
         &mut self,
         ctx: &Context,
         row: (PeerId, MessageId),
         picture: &Arc<Picture>,
         area: Vec2,
-    ) -> Option<&TextureHandle> {
-        self.draw(ctx, row, picture, area).0
+    ) -> Option<(&TextureHandle, Option<&'static str>)> {
+        let id = key(picture);
+        let file = self.photos.get(&id).and_then(|photo| photo.file);
+        self.draw(ctx, row, picture, area).0?;
+        let now = self.now.unwrap_or_else(|| self.clock());
+        let photo = self.photos.get_mut(&id)?;
+        if photo.file != file {
+            // The person waits for this one only from now on.
+            photo.since = photo.since.max(now.checked_sub(LOOK).unwrap_or(now));
+        }
+        let word = photo.lack(self.waits, now);
+        photo.texture.as_ref().map(|(_, texture)| (texture, word))
     }
 
     /// The worker has named this picture again, for example in an edited
@@ -577,8 +617,12 @@ impl Loads {
         // blurred. The large view is drawn last, so it goes first.
         let frame = self.frame;
         let need = |p: &Photo| {
-            let need = p.pixels.0 as usize * p.pixels.1 as usize * 4;
-            need.saturating_sub(p.texture_bytes())
+            let (mut w, mut h) = p.pixels;
+            if let Some((file, _)) = &p.bytes {
+                // It can have fewer points than its place.
+                (w, h) = (w.min(file.width.into()), h.min(file.height.into()));
+            }
+            (w as usize * h as usize * 4).saturating_sub(p.texture_bytes())
         };
         let (mut shown, mut ready) = (0, Vec::new());
         for photo in self.photos.values().filter(|p| p.frame == frame) {

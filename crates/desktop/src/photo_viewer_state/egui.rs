@@ -88,11 +88,12 @@ fn shield(ctx: &Context, id: Id) {
     });
 }
 
+/// With a word if the texture is not good enough yet.
 pub(crate) fn show(
     viewer: &mut Viewer,
     ctx: &Context,
     id: Id,
-    texture: Option<&TextureHandle>,
+    texture: Option<(&TextureHandle, Option<&'static str>)>,
 ) -> Outcome {
     let fence = id.with("dismissed-frame");
     let frame_nr = ctx.cumulative_frame_nr();
@@ -115,7 +116,7 @@ pub(crate) fn show(
         return Outcome::Hidden;
     }
     let texture = texture.filter(|_| ctx.input(|i| i.focused));
-    let Some((texture, size)) = texture.zip(draw_size(ctx.content_rect().size())) else {
+    let Some(((texture, word), size)) = texture.zip(draw_size(ctx.content_rect().size())) else {
         viewer.close();
         shield(ctx, id);
         return closed(Outcome::Revoked);
@@ -156,6 +157,9 @@ pub(crate) fn show(
                 }
                 zoom = viewer.frame(view).map_or(1.0, |f| f.zoom);
                 ui.label(format!("{:.0}%", zoom * 100.0));
+                if let Some(word) = word {
+                    ui.label(word);
+                }
             });
 
             let (canvas, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
@@ -290,7 +294,12 @@ mod tests {
                     Id::unique("underlying chat"),
                     Sense::click(),
                 );
-                let outcome = show(viewer, ui.ctx(), Id::unique("photo viewer"), texture);
+                let outcome = show(
+                    viewer,
+                    ui.ctx(),
+                    Id::unique("photo viewer"),
+                    texture.map(|t| (t, None)),
+                );
                 assert!(outcome == Outcome::Hidden || !below.clicked());
                 result = (outcome, result.1 | below.clicked());
             });
