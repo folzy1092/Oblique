@@ -279,6 +279,20 @@ impl App {
             ctx.request_repaint();
         });
     }
+    fn sync_inline_copy(&self, ctx: &egui::Context) {
+        if self.photo_viewer_revoke
+            || !self.photo_can_show(ctx)
+            || self.photo_viewer.is_open()
+            || self.settings.theme.streamer.on()
+            || crate::chats::global_search::privacy_lost(ctx)
+            || !crate::chats::inline_copy_modal_free(&self.model)
+        {
+            crate::chats::revoke_inline_copy(ctx);
+        } else {
+            crate::chats::reconcile_inline_copy(ctx, &self.model, true);
+        }
+    }
+
     fn photo_can_show(&self, ctx: &egui::Context) -> bool {
         self.page == Page::Chats
             && self.model.auth == Auth::Authorized
@@ -493,6 +507,7 @@ impl App {
             return;
         }
         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+        crate::chats::revoke_inline_copy(ctx);
         #[cfg(feature = "lab")]
         if self.startup.lab {
             self.lab_select(slot);
@@ -728,6 +743,7 @@ impl App {
         self.login_form = Default::default();
         self.model.qr = None;
         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+        crate::chats::revoke_inline_copy(ctx);
         crate::actions::lock(&mut self.model);
         self.model.save_document = None;
         self.model.typing.clear();
@@ -857,6 +873,7 @@ impl App {
     }
     fn lock_saved(&mut self, ctx: &egui::Context) {
         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+        crate::chats::revoke_inline_copy(ctx);
         self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
@@ -1308,6 +1325,7 @@ impl App {
 
     fn worker_lost(&mut self, ctx: &egui::Context, error: tg::Failure) {
         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+        crate::chats::revoke_inline_copy(ctx);
         // No more completions can arrive. Apply the offline transition before
         // exposing reconnect so cached rows, requests and consent are revoked.
         self.client = None;
@@ -1326,12 +1344,15 @@ impl App {
             tg::Event::Repairing if !self.model.shows_chats() => tg::Event::Auth(Auth::Offline),
             event => event,
         };
+        crate::chats::inline_copy_before_event(ctx, &event);
         self.login_form.observe(&event);
         match event {
             tg::Event::Auth(auth) => self.change_auth(ctx, auth),
             tg::Event::Repairing => self.keep_chats(),
             event => self.desk.deliver(&mut self.model, event),
         }
+        // Keep authorization boundaries sticky across the whole poll batch.
+        crate::chats::reconcile_inline_copy(ctx, &self.model, true);
     }
 
     /// Whatever ends the chats goes through here, so that nothing of them
@@ -1339,6 +1360,7 @@ impl App {
     fn change_auth(&mut self, ctx: &egui::Context, auth: Auth) {
         if auth != Auth::Authorized {
             crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+            crate::chats::revoke_inline_copy(ctx);
         }
         // Refresh slot status without discarding a reorder in progress.
         self.overview.refresh();
@@ -1381,6 +1403,7 @@ impl App {
                         self.pass_exists = true;
                         self.reset_proxy_input();
                         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+                        crate::chats::revoke_inline_copy(ctx);
                         self.activate(self.settings.active);
                         self.start.opened();
                     }
@@ -1391,6 +1414,7 @@ impl App {
                     }
                     Ok(Completion::Switched(selection)) => {
                         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+                        crate::chats::revoke_inline_copy(ctx);
                         self.settings = selection.settings;
                         self.reset_slot(self.settings.active);
                         self.model
@@ -1538,6 +1562,7 @@ impl App {
             #[cfg(feature = "lab")]
             if self.startup.lab {
                 crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+                crate::chats::revoke_inline_copy(ctx);
                 self.lab_drafts.clear();
                 self.settings.slots = profile
                     .map(|p| p.slots().iter().map(|&n| u64::from(n) + 1).collect())
@@ -2397,6 +2422,7 @@ impl eframe::App for App {
         {
             self.lock(ctx);
         }
+        self.sync_inline_copy(ctx);
         crate::chats::global_search::scrub_retired_model(&mut self.model, ctx);
         if self.page != Page::Chats
             || self.settings.theme.streamer.on()
@@ -2410,6 +2436,7 @@ impl eframe::App for App {
             || crate::chats::global_search::privacy_lost(ctx)
         {
             crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+            crate::chats::revoke_inline_copy(ctx);
         }
         let account = if self.photo_viewer.is_open() {
             None
@@ -2421,6 +2448,7 @@ impl eframe::App for App {
         if let Some(wait) = self.model.expire() {
             ctx.request_repaint_after(wait);
         }
+        self.sync_inline_copy(ctx);
         self.model.previews.tidy();
         if self.model.stale_passes > 0 {
             // egui forgets the text of a row at the start of the second pass
@@ -2445,6 +2473,7 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.sync_inline_copy(&ctx);
         crate::chats::global_search::scrub_retired_model(&mut self.model, &ctx);
         crate::streamer::Streamer::cover(&ctx);
         self.model.drawn = [None; 2];
@@ -2721,6 +2750,7 @@ impl eframe::App for App {
                 // A full photo modal hides the global-search list. Revoke
                 // its lease and editor before any subsequent worker poll.
                 crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
+                crate::chats::revoke_inline_copy(&ctx);
             } else {
                 self.photo_viewer.restore_focus(
                     &ctx,
@@ -2776,6 +2806,7 @@ impl eframe::App for App {
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.ask_about_chats(&ctx);
+        self.sync_inline_copy(&ctx);
         self.tell_drawn(&ctx);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
@@ -2825,6 +2856,7 @@ mod tests {
     mod expiry;
     mod held;
     mod idle_lock;
+    mod inline_copy;
     mod invite;
     mod login;
     mod migration_layout;
