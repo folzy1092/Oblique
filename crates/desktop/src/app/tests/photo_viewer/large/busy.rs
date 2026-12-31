@@ -534,3 +534,36 @@ fn only_a_confirmed_photograph_of_a_group_shows_more_detail() {
         }
     }
 }
+
+/// Their panel goes under the photograph and is asked for again behind it.
+#[test]
+fn the_panel_of_pinned_messages_comes_back_without_moving_the_chat() {
+    let row = |id: i32| match id {
+        170 => photo(170, 9001, (640, 480)),
+        _ => text(id),
+    };
+    for at_end in [false, true] {
+        let (_dir, mut lab) = chat((130..=200).map(row).collect());
+        lab.app.model.pinned_bars = Default::default();
+        rest(&mut lab);
+        if !at_end {
+            until(&mut lab, "the photograph is not found", |lab| {
+                wheel(lab, 120.);
+                seen(lab).contains(&169).then_some(())
+            });
+        } else {
+            tell(&mut lab, WireEvent::Message(photo(201, 9002, (640, 480))));
+        }
+        let at = place(&mut lab);
+        rest(&mut lab);
+        let pinned = |lab: &mut Lab| texts(lab).iter().any(|text| text == "Закреплённые");
+        assert!(pinned(&mut lab));
+        let before = loaded(&mut lab, 1);
+        assert!(opens(&mut lab, at));
+        escape(&mut lab);
+        rest(&mut lab);
+        assert!(pinned(&mut lab));
+        assert_eq!(loaded(&mut lab, 1), before, "{at_end}");
+        assert_eq!(lab.app.model.timelines[&PEER].at_bottom, at_end);
+    }
+}

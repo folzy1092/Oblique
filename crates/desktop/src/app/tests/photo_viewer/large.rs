@@ -55,7 +55,15 @@ fn lab(rows: Vec<Message>) -> (tempfile::TempDir, Lab) {
     lab.app.model.commands.clear();
     // Each look has lasted long enough.
     lab.app.model.loads.ahead = Duration::from_secs(2);
+    without_pins(&mut lab);
     (dir, lab)
+}
+
+/// The stand pins the last rows, and their panel takes a part of the chat.
+fn without_pins(lab: &mut Lab) {
+    let m = &mut lab.app.model;
+    let [key, _] = crate::chats::pinned_bar::current_keys(m, Streamer::default(), [true, false]);
+    let _ = m.pinned_bars.dismiss(key.unwrap());
 }
 
 fn tell(lab: &mut Lab, event: WireEvent) {

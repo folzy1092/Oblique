@@ -466,6 +466,7 @@ pub struct Model {
     pub new_channel: new_channel::NewChannel,
     pub invite: invite::Invite,
     pub(crate) global_search: crate::chats::global_search::Search,
+    pub(crate) pinned_bars: crate::chats::pinned_bar::Bars,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -565,6 +566,7 @@ impl Model {
             new_channel: Default::default(),
             invite: Default::default(),
             global_search: Default::default(),
+            pinned_bars: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -673,6 +675,22 @@ impl Model {
         }
         let now = oblique_telegram::dialog_mute::UnixTime::new(now?).ok()?;
         Some(dialog.mute.effective(self.mute_default(dialog), now))
+    }
+
+    /// The worker's current pinned read does not admit Saved Messages.
+    /// A known bot is likewise unsupported; unknown peer facts stay subject to worker preflight.
+    pub(crate) fn pin_peer_supported(&self, peer: PeerId) -> bool {
+        if self.notify_defaults.owner == Some(peer)
+            || matches!(
+                self.profile.presence(peer),
+                Some(oblique_telegram::profile::Presence::Bot { .. })
+            )
+        {
+            return false;
+        }
+        !self.profile.details(peer).and_then(|d| d.data()).is_some_and(|p| {
+            matches!(&p.subject, oblique_telegram::profile::Subject::Person(person) if person.bot || person.own)
+        })
     }
 
     pub fn group_unavailable(&self, peer: PeerId) -> bool {
@@ -876,6 +894,9 @@ impl Model {
         peer: PeerId,
         info: std::sync::Arc<oblique_telegram::GroupInfo>,
     ) -> Option<usize> {
+        if !crate::chats::pinned_bar::allowed_group(&info) {
+            crate::chats::pinned_bar::invalidate(self, Some(peer));
+        }
         let index = *self.indices.get(&peer)?;
         self.dialogs[index].group.as_ref()?;
         let closes = matches!(*info, oblique_telegram::GroupInfo::Unavailable);
@@ -1638,6 +1659,7 @@ impl Model {
         let recovered = matches!(&event, Event::RecoveredMessage(_));
         if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);
+            crate::chats::pinned_bar::changed(self, row.peer, row.id);
             crate::actions::told(self, row);
         }
         match event {
@@ -1656,6 +1678,7 @@ impl Model {
                 }
                 if auth != Auth::Authorized {
                     let _ = self.global_search.close();
+                    let _ = self.pinned_bars.close_all();
                     self.sync_delayed = false;
                     self.muting.clear();
                     self.marking.clear();
@@ -1897,6 +1920,7 @@ impl Model {
                 for (peer, closed) in chats {
                     if closed {
                         self.closed_sharing.insert(peer);
+                        crate::chats::pinned_bar::invalidate(self, Some(peer));
                         if let Some(cancel) = self.global_search.revoke_peer(scope, peer) {
                             crate::chats::global_search::dispatch(
                                 self,
@@ -2090,6 +2114,7 @@ impl Model {
             }
             Event::HistoryReset { peer } => {
                 crate::chats::global_search::cancel(self);
+                crate::chats::pinned_bar::invalidate(self, peer);
                 if let Some(peer) = peer {
                     self.want_chat(peer, None);
                 }
@@ -2165,6 +2190,46 @@ impl Model {
                     self, scope, search, request, error, retryable,
                 );
             }
+            Event::Pins {
+                scope,
+                pane,
+                request,
+                peer,
+                ids,
+                rows,
+                complete,
+                needs_refresh,
+                deferred,
+            } => crate::chats::pinned_bar::receive(
+                self,
+                crate::chats::pinned_bar::Reply {
+                    scope,
+                    pane,
+                    request,
+                    peer,
+                    ids,
+                    rows,
+                    complete,
+                    needs_refresh,
+                    deferred,
+                },
+            ),
+            Event::PinsFailed {
+                scope,
+                pane,
+                request,
+                peer,
+                error,
+            } => crate::chats::pinned_bar::failed(
+                self,
+                crate::chats::pinned_bar::Failed {
+                    scope,
+                    pane,
+                    request,
+                    peer,
+                    error,
+                },
+            ),
             Event::Answered {
                 request,
                 peer,

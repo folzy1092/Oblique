@@ -80,6 +80,9 @@ impl Connected<'_> {
         Ok(())
     }
     fn global_search_peer_allowed(&self, owner: i64, peer: PeerId) -> bool {
+        if self.pin_search_denied.contains(&peer) {
+            return false;
+        }
         if peer.0 == owner {
             owner > 0
         } else if peer.0 > 0 {
