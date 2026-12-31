@@ -158,7 +158,8 @@ impl Intent {
             || row.extra.expires.is_some()
             || row.extra.scheduled
             || row.document.is_some()
-            || !row.text_kind.ordinary()
+            // Telegram's ordinary_text projection explicitly excludes media;
+            // a real photo normally has TextKind::Other, not Plain.
             || !matches!(row.extra.kind, Kind::Photo)
             || hide.text
             || (row.extra.kind.names_people() && streamer.authors())
@@ -194,7 +195,8 @@ impl Intent {
     }
 
     fn ordinary_modal_free(model: &Model) -> bool {
-        model.change.is_none()
+        !model.split_pick
+            && model.change.is_none()
             && model.details.is_none()
             && model.save_document.is_none()
             && model.forward.is_none()
@@ -213,11 +215,39 @@ pub(crate) struct Session {
     viewer: Viewer<PhotoId, TextureId>,
     target: Option<Intent>,
     return_to: Option<Intent>,
+    /// Secondary target was visibly drawn at this width on the opening frame.
+    /// No new chat layout runs while the modal fills the window.
+    secondary_width: Option<f32>,
+}
+
+fn same_width(old: f32, current: f32) -> bool {
+    old.is_finite()
+        && current.is_finite()
+        && old > 0.0
+        && current > 0.0
+        && (old - current).abs() <= 0.5
 }
 
 impl Session {
     pub(crate) fn is_open(&self) -> bool {
         self.viewer.is_open()
+    }
+
+    /// The secondary pane can disappear on a narrow resize. App must revoke
+    /// if this is true and it cannot guarantee both panes remain visible.
+    /// Session records the actual viewport width at entry, and revokes on
+    /// resize rather than guessing split visibility from a fixed cutoff.
+    pub(crate) fn requires_secondary(&self) -> bool {
+        self.target.or(self.return_to).is_some_and(|intent| {
+            intent.panes[1] == Some(intent.peer) && intent.panes[0] != Some(intent.peer)
+        })
+    }
+
+    fn secondary_layout_current(&self, ctx: &Context) -> bool {
+        !self.requires_secondary()
+            || self
+                .secondary_width
+                .is_some_and(|width| same_width(width, ctx.content_rect().width()))
     }
 
     /// Called only after regular Chats rendering for the same frame has
@@ -243,12 +273,19 @@ impl Session {
         {
             return false;
         }
+        let secondary =
+            intent.panes[1] == Some(intent.peer) && intent.panes[0] != Some(intent.peer);
+        let width = ctx.content_rect().width();
+        if secondary && !same_width(width, width) {
+            return false;
+        }
         let witness = intent.witness(model, streamer, texture_for);
         if !self.viewer.open(witness.as_ref()) {
             return false;
         }
         self.return_to = None;
         self.target = Some(intent);
+        self.secondary_width = secondary.then_some(width);
         ctx.request_repaint();
         true
     }
@@ -269,8 +306,10 @@ impl Session {
         allowed: bool,
         texture_for: TextureFor,
     ) -> Drawn {
-        let allowed =
-            allowed && ctx.input(chats::active_window) && Intent::ordinary_modal_free(model);
+        let allowed = allowed
+            && ctx.input(chats::active_window)
+            && Intent::ordinary_modal_free(model)
+            && self.secondary_layout_current(ctx);
         if self
             .return_to
             .is_some_and(|intent| !allowed || intent.picture(model, streamer).is_none())
@@ -305,6 +344,7 @@ impl Session {
             Outcome::Revoked => {
                 self.target = None;
                 self.return_to = None;
+                self.secondary_width = None;
             }
             Outcome::Hidden => {
                 self.target = None;
@@ -318,6 +358,9 @@ impl Session {
                 }
             }
             Outcome::Showing => {}
+        }
+        if self.target.is_none() && self.return_to.is_none() {
+            self.secondary_width = None;
         }
         Drawn { outcome, keep }
     }
@@ -339,12 +382,14 @@ impl Session {
         if !allowed
             || !ctx.input(chats::active_window)
             || !quiet_input(ctx)
+            || !self.secondary_layout_current(ctx)
             || !Intent::ordinary_modal_free(model)
             || egui::Popup::is_any_open(ctx)
             || intent.picture(model, streamer).is_none()
             || !model.drawn.contains(&Some(intent.peer))
         {
             self.return_to = None;
+            self.secondary_width = None;
             return false;
         }
         let layer = ctx.memory(|m| m.top_modal_layer());
@@ -353,6 +398,7 @@ impl Session {
             return false;
         }
         self.return_to = None;
+        self.secondary_width = None;
         let expected = (ctx.cumulative_pass_nr(), intent.opener);
         let drawn = ctx.data_mut(|d| d.get_temp::<(u64, Id)>(focus_drawn_id()));
         if layer.is_some()
@@ -386,7 +432,7 @@ mod tests {
         let t = model.timelines.get_mut(&peer).unwrap();
         let row = t.rows.front_mut().unwrap();
         row.document = None;
-        row.text_kind = TextKind::Plain;
+        row.text_kind = TextKind::Other;
         row.extra.kind = Kind::Photo;
         row.extra.protected = false;
         row.extra.expires = None;
@@ -418,6 +464,34 @@ mod tests {
         model.secondary = None;
         model.timelines.get_mut(&intent.peer).unwrap().history_epoch += 1;
         assert!(intent.picture(&model, streamer).is_none());
+    }
+
+    #[test]
+    fn actual_photo_projection_other_is_admitted_and_split_pick_blocks_modal() {
+        let (mut model, intent) = fixture();
+        let row = model.timelines[&intent.peer].rows.front().unwrap();
+        assert_eq!(row.text_kind, TextKind::Other);
+        assert!(intent.picture(&model, Streamer::default()).is_some());
+        assert!(Intent::ordinary_modal_free(&model));
+        model.split_pick = true;
+        assert!(!Intent::ordinary_modal_free(&model));
+
+        let mut session = Session {
+            target: Some(Intent {
+                panes: [Some(PeerId(2)), Some(intent.peer)],
+                ..intent
+            }),
+            ..Default::default()
+        };
+        assert!(session.requires_secondary());
+        session.return_to = session.target.take();
+        assert!(session.requires_secondary());
+        session.return_to = None;
+        assert!(!session.requires_secondary());
+        assert!(same_width(1250.0, 1250.0));
+        assert!(same_width(1250.0, 1250.5));
+        assert!(!same_width(1250.0, 1249.4));
+        assert!(!same_width(1250.0, f32::NAN));
     }
 
     #[test]
