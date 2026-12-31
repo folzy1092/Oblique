@@ -401,6 +401,8 @@ pub struct Model {
     pub details: Option<(PeerId, eframe::egui::Id)>,
     pub save_document: Option<crate::attachment::Save>,
     pub forward: Option<crate::chats::forward::Forward>,
+    /// The request of a closed one whose answer may still come.
+    pub(crate) forward_left: Option<u64>,
     pub message_link: Option<crate::chats::message_link::PendingLink>,
     pub shot: Option<crate::chats::shot::Shot>,
     pub poll: Option<crate::chats::poll::Panel>,
@@ -513,6 +515,7 @@ impl Model {
             details: None,
             save_document: None,
             forward: None,
+            forward_left: None,
             message_link: None,
             shot: None,
             poll: None,
@@ -1886,6 +1889,10 @@ impl Model {
             }
             // Only for the notifications.
             Event::Elsewhere(_) => (),
+            // The worker also answers for what a break has left in its queue.
+            Event::Forwarded { request, outcome } => {
+                crate::chats::forward::finished(self, request, outcome)
+            }
             _ if self.auth != Auth::Authorized => (),
             Event::Presence(changes) => return self.profile.told(changes),
             Event::Profile {
@@ -2177,9 +2184,6 @@ impl Model {
                     self.dialogs[i].pinned = false;
                     self.reorder();
                 }
-            }
-            Event::Forwarded { request, result } => {
-                crate::chats::forward::finished(self, request, result)
             }
             Event::MessageLink { request, result } => {
                 crate::chats::message_link::finished(self, request, result)

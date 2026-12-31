@@ -879,7 +879,7 @@ impl App {
                         scope,
                         tg::Event::Forwarded {
                             request,
-                            result: Ok(()),
+                            outcome: tg::ForwardOutcome::Sent,
                         },
                     );
                 }

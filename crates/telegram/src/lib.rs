@@ -36,6 +36,7 @@ pub use content::{Extra, Head, Kind, Once, Who};
 pub use delivery::{Delivery, News};
 pub use documents::{Document, DocumentKind};
 pub use entities::{Mark, Marks, Style};
+pub use forward::{ForwardOutcome, ForwardRefusal};
 pub use group_create::{
     GroupCreation, MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, NewGroup, NotAdded, group_title,
 };
@@ -769,9 +770,11 @@ pub enum Event {
         active: bool,
         observed: std::time::Instant,
     },
+    /// The first one for a request counts. The error of the command follows as
+    /// a second one, and by then the connection may have ended.
     Forwarded {
         request: u64,
-        result: Result<(), Failure>,
+        outcome: ForwardOutcome,
     },
     MessageLink {
         request: u64,
@@ -1385,7 +1388,7 @@ impl FailureScope {
             Self::Action => Event::ActionFailed(error),
             Self::Forward(request) => Event::Forwarded {
                 request,
-                result: Err(error),
+                outcome: ForwardOutcome::NotSent(error),
             },
             Self::Poll(request) => Event::PollViewed {
                 request,
@@ -1513,7 +1516,8 @@ impl Event {
             | Self::SendFailed { error, .. }
             | Self::ReadFailed { error, .. }
             | Self::Forwarded {
-                result: Err(error), ..
+                outcome: ForwardOutcome::NotSent(error),
+                ..
             }
             | Self::PollViewed {
                 result: Err(error), ..

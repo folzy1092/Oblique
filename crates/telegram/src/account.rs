@@ -1452,19 +1452,13 @@ impl<'a> Connected<'a> {
                 silent,
                 ref ticket,
             } => {
-                crate::forward::send(
-                    &self.wire,
-                    source,
-                    destination,
-                    silent,
-                    ticket,
-                    self.outbox.fresh_id()?,
-                )
-                .await?;
-                Event::Forwarded {
-                    request,
-                    result: Ok(()),
-                }
+                let id = self.outbox.fresh_id()?;
+                let (outcome, result) =
+                    crate::forward::send(&self.wire, source, destination, silent, ticket, id).await;
+                // Before the error, which can end the connection.
+                let event = Event::Forwarded { request, outcome };
+                self.account.emit(event).await?;
+                return result;
             }
             Command::CopyMessageLink {
                 request,

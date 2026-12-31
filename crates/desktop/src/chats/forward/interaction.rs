@@ -130,7 +130,42 @@ fn only_confirmation_for_the_last_picked_recipient_submits_and_close_revokes_the
     assert!(destination == PeerId(2) && silent && ticket.strong_count() == 1);
     chat.click("Закрыть");
     assert!(chat.model.forward.is_none() && ticket.strong_count() == 0);
-    finished(&mut chat.model, request, Ok(()));
     assert_eq!(chat.model.notice.as_deref(), Some(UNCERTAIN));
+    let late = ForwardOutcome::NotSent(Failure::Stale);
+    finished(&mut chat.model, request, late);
+    let notice = chat.model.notice.as_deref().unwrap();
+    assert!(notice.starts_with(NOT_FORWARDED) && !notice.contains(UNCERTAIN));
     assert!(chat.model.commands.is_empty());
+}
+
+#[test]
+fn a_refusal_stands_in_the_window_which_still_fits_the_screen() {
+    let mut chat = Chat::open_picker();
+    chat.click("2 · Елена");
+    chat.click("Переслать");
+    let Some(Command::Forward { request, .. }) = chat.model.commands.pop() else {
+        panic!("expected a forward");
+    };
+    // The longest reason of all.
+    let failed = ForwardOutcome::NotSent(Failure::ConflictingSession);
+    finished(&mut chat.model, request, failed);
+    let reason = chat.model.notice.clone().unwrap();
+    for _ in 0..3 {
+        chat.draw(vec![]).drop_without_applying_deltas();
+    }
+    let frame = chat.draw(vec![]);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(420., 480.));
+    for wanted in [reason.as_str(), "Отмена", "Переслать"] {
+        let visible = frame.shapes.iter().any(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == wanted => {
+                let bounds = t.visual_bounding_rect();
+                screen.contains_rect(bounds) && s.clip_rect.contains_rect(bounds)
+            }
+            _ => false,
+        });
+        assert!(visible, "{wanted}");
+    }
+    frame.drop_without_applying_deltas();
+    chat.click("Переслать");
+    assert_eq!(chat.model.commands.len(), 1);
 }

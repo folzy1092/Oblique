@@ -4,7 +4,9 @@ use super::{active_window, shot};
 use crate::model::{Model, dialog_search};
 use crate::streamer::Streamer;
 use eframe::egui;
-use oblique_telegram::{Dialog, Failure, Message, MessageId, PeerId, Scope};
+use oblique_telegram::{
+    Dialog, Failure, ForwardOutcome, ForwardRefusal, Message, MessageId, PeerId, Scope,
+};
 use std::collections::HashSet;
 use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
@@ -25,6 +27,8 @@ pub(crate) struct Forward {
     recipient: Option<Recipient>,
     silent: bool,
     pending: Option<(u64, Arc<()>)>,
+    /// Why the last press has not worked. Only the person can try again.
+    trouble: Option<String>,
 }
 
 impl Drop for Forward {
@@ -78,6 +82,7 @@ impl Forward {
             Arc::downgrade(&ticket),
         );
         self.pending = Some((id, ticket));
+        self.trouble = None;
     }
 }
 
@@ -100,16 +105,26 @@ pub(crate) fn begin(m: &mut Model, peer: PeerId, id: MessageId) {
         recipient: None,
         silent: false,
         pending: None,
+        trouble: None,
     });
 }
 
 pub(crate) const UNCERTAIN: &str =
     "Пересылка не подтверждена. Перед повтором проверьте чат получателя.";
 
+const NOT_FORWARDED: &str = "Ничего не переслано.";
+
+/// The window closes before the answer. The worker still gives it, unless the
+/// connection ends with it.
 pub(crate) fn cancel(m: &mut Model) {
-    if m.forward.take().is_some_and(|f| f.pending.is_some()) {
-        m.warn(UNCERTAIN);
-    }
+    let Some((request, _)) = m.forward.take().and_then(|mut f| f.pending.take()) else {
+        return;
+    };
+    // The answer must not settle an earlier doubt, which reads the same.
+    let doubt = |shown: &str| shown.contains(UNCERTAIN);
+    let earlier = m.notice.as_deref().is_some_and(doubt);
+    m.forward_left = (!earlier).then_some(request);
+    m.warn(UNCERTAIN);
 }
 
 pub(crate) fn revoke(m: &mut Model) {
@@ -118,33 +133,69 @@ pub(crate) fn revoke(m: &mut Model) {
     }
 }
 
-pub(crate) fn finished(m: &mut Model, request: u64, result: Result<(), Failure>) {
-    revoke(m);
-    if m.forward
-        .as_ref()
-        .and_then(|f| f.pending.as_ref())
-        .map(|p| p.0)
-        != Some(request)
-    {
-        return;
-    }
-    m.forward = None;
-    let success = "Сообщение переслано.";
-    #[cfg(feature = "lab")]
-    let success = if m.offline_fixture {
-        "Стенд · пересылка проверена без отправки."
-    } else {
-        success
-    };
-    match result {
-        Ok(()) => m.say(success),
-        Err(Failure::Denied | Failure::Stale) => {
-            m.warn("Не удалось подтвердить права или исходное сообщение.")
+pub(crate) fn finished(m: &mut Model, request: u64, outcome: ForwardOutcome) {
+    let own = |f: &mut Forward| f.pending.take_if(|p| p.0 == request).is_some();
+    let waits = m.forward.as_mut().is_some_and(own);
+    if !waits {
+        if m.forward_left.take_if(|left| *left == request).is_none() {
+            return;
         }
-        // Only the checks before the message are ever cut short like this.
-        Err(Failure::Slow) => m.warn("Telegram отвечает слишком медленно. Сообщение не переслано."),
-        Err(_) => m.warn(UNCERTAIN),
+        m.drop_advice(UNCERTAIN);
     }
+    let reason = match outcome {
+        ForwardOutcome::NotSent(error) => not_sent(error),
+        ForwardOutcome::Refused(reason) => refused(reason),
+        outcome => {
+            if waits {
+                m.forward = None;
+            }
+            if outcome == ForwardOutcome::Unknown {
+                return m.warn(UNCERTAIN);
+            }
+            let success = "Сообщение переслано.";
+            #[cfg(feature = "lab")]
+            let success = if m.offline_fixture {
+                "Стенд · пересылка проверена без отправки."
+            } else {
+                success
+            };
+            return m.say(success);
+        }
+    };
+    let text = format!("{NOT_FORWARDED} {reason}");
+    // The window covers the notice. It stays open for another attempt.
+    if waits && let Some(f) = &mut m.forward {
+        f.trouble = Some(text.clone());
+    }
+    m.warn(text);
+    revoke(m);
+}
+
+fn not_sent(error: Failure) -> String {
+    match error {
+        Failure::Denied => "Не удалось подтвердить права или исходное сообщение.".into(),
+        Failure::Changed => "Сообщение изменилось или удалено.".into(),
+        Failure::Stale => "Пересылка отменена до отправки.".into(),
+        // The general texts ask to check a result, and there is none.
+        Failure::Slow | Failure::Timeout => "Telegram отвечает слишком медленно.".into(),
+        error => crate::errors::network(error),
+    }
+}
+
+fn refused(reason: ForwardRefusal) -> String {
+    match reason {
+        ForwardRefusal::Protected => "Из этого чата пересылать запрещено.",
+        ForwardRefusal::Banned => "Telegram пока не разрешает вам писать в публичные группы.",
+        ForwardRefusal::Flood => "Telegram ограничил вам отправку.",
+        ForwardRefusal::Paid => "Этот чат берёт плату за сообщения. Oblique не платит.",
+        ForwardRefusal::TopicClosed => "Тема закрыта.",
+        ForwardRefusal::Voice => "Получатель не принимает голосовые и видеосообщения.",
+        ForwardRefusal::Wait(seconds) => {
+            return crate::errors::network(Failure::FloodWait(seconds));
+        }
+        ForwardRefusal::Other => "Telegram отклонил пересылку.",
+    }
+    .into()
 }
 
 pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: Streamer) {
@@ -169,6 +220,8 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
     f.complete_order(m);
     let mut close = false;
     let mut confirm = false;
+    // Room for the reason above the buttons.
+    let taken = if f.trouble.is_some() { 355. } else { 295. };
     let dialog = egui::Modal::new(egui::Id::unique((
         "forward",
         f.scope,
@@ -177,7 +230,7 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
     )))
     .show(ctx, |ui| {
         ui.set_width((ctx.content_rect().width() - 70.).clamp(240., 460.));
-        let height = (ctx.content_rect().height() - 295.).clamp(65., 350.);
+        let height = (ctx.content_rect().height() - taken).clamp(65., 350.);
         if let Some(r) = &f.recipient {
             ui.heading("Переслать сообщение?");
             let hide = streamer.elsewhere(r.peer, None);
@@ -205,10 +258,14 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
                 ui.weak("Закрытие окна не отзовёт уже отправленное сообщение.");
                 close = ui.button("Закрыть").clicked();
             } else {
+                if let Some(text) = &f.trouble {
+                    ui.colored_label(ui.visuals().error_fg_color, text);
+                }
                 ui.checkbox(&mut f.silent, "Без звука");
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Назад").clicked() {
                         f.recipient = None;
+                        f.trouble = None;
                     }
                     close = ui.button("Отмена").clicked();
                     confirm = ui.button("Переслать").clicked();
@@ -289,6 +346,31 @@ mod tests {
     use crate::model::fixture;
     use oblique_telegram::{AccountId, Auth, Command, Event};
 
+    /// Confirmed, and the worker has the command.
+    fn sent() -> (Model, u64, std::sync::Weak<()>) {
+        let (mut m, mut f) = picked();
+        // The stand has a text of its own.
+        #[cfg(feature = "lab")]
+        {
+            m.offline_fixture = false;
+        }
+        f.confirm(&mut m);
+        m.forward = Some(f);
+        let Some(Command::Forward {
+            request,
+            ref ticket,
+            ..
+        }) = m.commands.pop()
+        else {
+            panic!()
+        };
+        (m, request, ticket.clone())
+    }
+
+    fn told(m: &mut Model, request: u64, outcome: ForwardOutcome) {
+        m.ingest(m.scope, Event::Forwarded { request, outcome });
+    }
+
     fn picked() -> (Model, Forward) {
         let mut m = Model::new(Scope {
             account: AccountId(2),
@@ -334,12 +416,12 @@ mod tests {
             wrong,
             Event::Forwarded {
                 request,
-                result: Ok(()),
+                outcome: ForwardOutcome::Sent,
             },
         );
-        finished(&mut m, request + 1, Ok(()));
+        finished(&mut m, request + 1, ForwardOutcome::Sent);
         assert!(m.forward.is_some() && ticket.strong_count() == 1);
-        finished(&mut m, request, Ok(()));
+        finished(&mut m, request, ForwardOutcome::Sent);
         assert!(m.forward.is_none() && !m.error && ticket.strong_count() == 0);
     }
 
@@ -388,18 +470,13 @@ mod tests {
     fn its_result_keeps_the_advice_about_a_new_group() {
         use crate::model::new_group::{CREATED, UNCERTAIN as GROUP};
         for (result, group, error) in [
-            (Ok(()), GROUP, true),
-            (Err(Failure::Denied), GROUP, true),
-            (Err(Failure::Unconfirmed), GROUP, true),
+            (ForwardOutcome::Sent, GROUP, true),
+            (ForwardOutcome::NotSent(Failure::Denied), GROUP, true),
+            (ForwardOutcome::Unknown, GROUP, true),
             // Two good news are not a warning.
-            (Ok(()), CREATED, false),
+            (ForwardOutcome::Sent, CREATED, false),
         ] {
-            let (mut m, mut f) = picked();
-            f.confirm(&mut m);
-            m.forward = Some(f);
-            let Some(Command::Forward { request, .. }) = m.commands.pop() else {
-                panic!()
-            };
+            let (mut m, request, _) = sent();
             m.notice = Some(group.into());
             m.error = group != CREATED;
             finished(&mut m, request, result);
@@ -410,48 +487,117 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_check_is_reported_as_not_forwarded() {
-        let (mut m, mut f) = picked();
-        f.confirm(&mut m);
-        m.forward = Some(f);
-        let Some(Command::Forward { request, .. }) = m.commands.pop() else {
-            panic!()
-        };
-        finished(&mut m, request, Err(Failure::Slow));
-        let notice = m.notice.unwrap();
-        assert!(m.error && notice.ends_with("не переслано.") && !notice.contains(UNCERTAIN));
+    fn a_known_failure_says_so_and_leaves_the_window_open() {
+        use {ForwardOutcome::*, ForwardRefusal::*};
+        for (outcome, reason) in [
+            (
+                NotSent(Failure::Slow),
+                "Telegram отвечает слишком медленно.",
+            ),
+            (
+                NotSent(Failure::Timeout),
+                "Telegram отвечает слишком медленно.",
+            ),
+            (
+                NotSent(Failure::Changed),
+                "Сообщение изменилось или удалено.",
+            ),
+            (NotSent(Failure::Busy), "Очередь запросов заполнена."),
+            (NotSent(Failure::FloodWait(30)), "подождать 30 с."),
+            (Refused(Wait(30)), "подождать 30 с."),
+            (Refused(Protected), "Из этого чата пересылать запрещено."),
+            (Refused(Other), "Telegram отклонил пересылку."),
+        ] {
+            let (mut m, request, ticket) = sent();
+            told(&mut m, request, outcome);
+            let notice = m.notice.clone().unwrap();
+            assert!(m.error && notice.starts_with(NOT_FORWARDED), "{notice}");
+            assert!(notice.contains(reason), "{notice}");
+            // Neither text sends anybody to look for a result.
+            assert!(!notice.contains(UNCERTAIN) && !notice.contains("Проверьте результат"));
+            let mut f = m.forward.take().unwrap();
+            assert!(f.trouble.as_ref() == Some(&notice) && f.pending.is_none());
+            assert!(ticket.strong_count() == 0 && m.commands.is_empty());
+            // Only another press tries again, as a new request.
+            f.confirm(&mut m);
+            assert!(f.trouble.is_none());
+            assert!(
+                matches!(m.commands[..], [Command::Forward { request: next, .. }] if next > request)
+            );
+        }
     }
 
     #[test]
-    fn revoke_in_flight_or_missing_receipt_never_retries() {
-        for case in 0..4 {
-            let (mut m, mut f) = picked();
-            f.confirm(&mut m);
-            m.forward = Some(f);
-            let Some(Command::Forward {
-                ref ticket,
-                request,
-                ..
-            }) = m.commands.pop()
-            else {
-                panic!()
-            };
-            match case {
-                0 => cancel(&mut m),
-                1 => m.ingest(m.scope, Event::Auth(Auth::Offline)),
-                2 => m.ingest(
-                    m.scope,
-                    Event::Deleted {
-                        peer: Some(PeerId(1)),
-                        ids: vec![MessageId(6)],
-                    },
-                ),
-                _ => finished(&mut m, request, Err(Failure::Unconfirmed)),
-            }
-            finished(&mut m, request, Ok(()));
-            assert!(m.commands.is_empty() && m.forward.is_none() && ticket.strong_count() == 0);
-            assert_eq!(m.notice.as_deref(), Some(UNCERTAIN));
+    fn the_first_outcome_counts_and_a_break_after_it_adds_nothing() {
+        for (outcome, held) in [
+            (ForwardOutcome::Unknown, true),
+            (ForwardOutcome::Unknown, false),
+            (ForwardOutcome::NotSent(Failure::Timeout), true),
+            (ForwardOutcome::NotSent(Failure::Timeout), false),
+        ] {
+            let (mut m, request, _) = sent();
+            told(&mut m, request, outcome);
+            let notice = m.notice.clone().unwrap();
+            assert_eq!(notice == UNCERTAIN, outcome == ForwardOutcome::Unknown);
+            m.ingest(
+                m.scope,
+                if held {
+                    Event::Repairing
+                } else {
+                    Event::Auth(Auth::Offline)
+                },
+            );
+            assert!(m.forward.is_none());
+            told(&mut m, request, ForwardOutcome::NotSent(Failure::Timeout));
+            assert_eq!(m.notice, Some(notice));
         }
+    }
+
+    #[test]
+    fn a_late_answer_to_a_closed_window_ends_the_doubt_and_never_retries() {
+        for case in 0..4 {
+            for (outcome, notice) in [
+                (ForwardOutcome::Sent, "Сообщение переслано."),
+                (ForwardOutcome::Unknown, UNCERTAIN),
+                (
+                    ForwardOutcome::NotSent(Failure::Stale),
+                    "Ничего не переслано. Пересылка отменена до отправки.",
+                ),
+            ] {
+                let (mut m, request, ticket) = sent();
+                match case {
+                    0 => cancel(&mut m),
+                    1 => m.ingest(m.scope, Event::Auth(Auth::Offline)),
+                    2 => m.ingest(m.scope, Event::Repairing),
+                    _ => m.ingest(
+                        m.scope,
+                        Event::Deleted {
+                            peer: Some(PeerId(1)),
+                            ids: vec![MessageId(6)],
+                        },
+                    ),
+                }
+                assert!(m.forward.is_none() && ticket.strong_count() == 0);
+                assert_eq!(m.notice.as_deref(), Some(UNCERTAIN));
+                told(&mut m, request + 1, ForwardOutcome::Sent);
+                assert_eq!(m.notice.as_deref(), Some(UNCERTAIN));
+                told(&mut m, request, outcome);
+                assert_eq!(m.notice.as_deref(), Some(notice), "{case}");
+                told(&mut m, request, ForwardOutcome::NotSent(Failure::Offline));
+                assert_eq!(m.notice.as_deref(), Some(notice), "{case}");
+                assert!(m.commands.is_empty() && m.forward.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_answer_settles_only_its_own_doubt() {
+        let (mut m, request, _) = sent();
+        // An earlier forward has never been confirmed.
+        m.warn(UNCERTAIN);
+        cancel(&mut m);
+        told(&mut m, request, ForwardOutcome::Sent);
+        assert_eq!(m.notice.as_deref(), Some(UNCERTAIN));
     }
 }
 

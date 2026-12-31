@@ -87,6 +87,9 @@
   только его номер.
 * Своё сообщение со ссылкой теперь можно изменить, а сообщение с оформлением
   переслать и удалить.
+* После неудачной пересылки видно, ушло ли сообщение. Если ничего не
+  переслано, Oblique называет причину и оставляет окно открытым для новой
+  попытки. Раньше он почти всегда просил проверить чат получателя.
 * Чат сразу открывается на последнем сообщении. Раньше окно несколько кадров
   подстраивалось под высоту строк.
 * По желанию можно включить переключение мест в сохранённом порядке
@@ -120,6 +123,8 @@ Older messages load while scrolling up, and tall rows no longer push the text aw
 An answer shows the name and a line of the message it answers, or the quoted part.
 A click there shows the message itself. A forwarded message says from whom it is.
 The line above the message field names the answered message instead of its number.
+A forward which has certainly not left says so with the reason and can be tried again.
+Only a truly unknown result still asks to check the other chat.
 The profile can lock itself after 1 minute to 5 hours without input. This is
 off by default, because a locked Oblique is not connected and gets no messages.
 Drafts keep their replies, times and other choices over a lock.
