@@ -63,7 +63,7 @@ async fn a_person_takes_a_message_unless_telegram_would_refuse_or_ask_for_money(
     let clip = || only(document(vec![video(4., false)]).into());
     let deaf = |full: &mut t::UserFull, _: &mut t::User| full.voice_messages_forbidden = true;
     let nothing = |_: &mut t::UserFull, _: &mut t::User| ();
-    let cases: [(About, Vec<t::Message>, Result<(), ForwardStop>); 15] = [
+    let cases: [(About, Vec<t::Message>, Result<(), ForwardStop>); 16] = [
         (nothing, words(), Ok(())),
         (nothing, voice(), Ok(())),
         (|full, _| full.blocked = true, words(), refused(Blocked)),
@@ -100,6 +100,15 @@ async fn a_person_takes_a_message_unless_telegram_would_refuse_or_ask_for_money(
             |_, user| (user.bot, user.bot_info_version) = (true, Some(1)),
             words(),
             Ok(()),
+        ),
+        // Nobody has chosen the topic.
+        (
+            |_, user| {
+                (user.bot, user.bot_info_version) = (true, Some(1));
+                user.bot_forum_view = true;
+            },
+            words(),
+            refused(Topics),
         ),
     ];
     for (case, (change, rows, expected)) in cases.into_iter().enumerate() {

@@ -297,7 +297,7 @@ fn target_bar(bar: TargetBar) -> String {
             let pause = crate::errors::pause(seconds.into());
             return format!("Медленный режим. Следующее сообщение через {pause}.");
         }
-        TargetBar::Topics => "Группы с темами пока не поддерживаются.",
+        TargetBar::Topics => "Чаты с темами пока не поддерживаются.",
         TargetBar::Unknown => "Не удалось проверить чат получателя.",
     };
     text.into()

@@ -260,7 +260,7 @@ Telegram не сообщает, исчезла ли копия на другой
 Перед отправкой Oblique заново спрашивает Telegram о сообщении и об обоих чатах.
 Не пересылаются защищённые, исчезающие и платные сообщения, сообщения
 с таймером удаления, истории, звонки и служебные строки. Чаты, которые берут
-плату за сообщения, и группы с темами не принимают пересылку из Oblique. Если
+плату за сообщения, и чаты с темами не принимают пересылку из Oblique. Если
 одно сообщение альбома переслать нельзя, не уйдёт ничего, а окно назовёт это
 сообщение и причину. Кнопки и карточки сайтов, которых Oblique не показывает,
 уходят вместе с сообщением, и окно предупреждает о них.
@@ -896,7 +896,7 @@ sound. A copy without its caption never shows the name either. Nothing is sent
 before **Переслать** or Ctrl+Enter (Command on macOS), with Shift silently.
 Oblique first asks Telegram again about the message and both chats. Protected,
 one-time and paid messages, those with an auto-delete timer, stories, calls and
-service lines are not forwarded, and neither is anything to groups with topics or
+service lines are not forwarded, and neither is anything to chats with topics or
 to chats which take money for messages. One message of an album which may not go
 stops them all, and the dialog names it with the reason. Buttons and cards of
 sites which Oblique does not show go along, and the dialog says so. Without an

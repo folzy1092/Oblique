@@ -30,7 +30,8 @@ pub enum TargetBar {
     OneByOne,
     /// Slow mode: not for so many seconds.
     Wait(u32),
-    /// Without a chosen topic the message would land in the general one.
+    /// Without a chosen topic the message would land in the general one. A bot
+    /// can have topics too.
     Topics,
     /// Nobody here can say what would happen.
     Unknown,
@@ -63,6 +64,8 @@ pub(crate) fn person(
         Err(TargetBar::Premium)
     } else if info.send_paid_messages_stars.is_some() {
         Err(TargetBar::Paid)
+    } else if user.bot_forum_view {
+        Err(TargetBar::Topics)
     } else {
         Ok(Target::Person {
             voice: !info.voice_messages_forbidden,
