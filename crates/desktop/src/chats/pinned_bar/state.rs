@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Two independent, explicitly opened pinned-message bars. The worker owns
-//! the ordered bounded pin lookup and current rights checks. Desktop keeps
-//! only its admitted IDs; no preview, network request, read or mutation here.
-use oblique_telegram::{Failure, MessageId, PeerId, Scope};
+//! Two independently leased pinned-message bars. The worker owns
+//! the bounded pin order and privacy-checked preview. Desktop never keeps
+//! a preview outside the exact visible pane/scope or mutates a pin.
+use oblique_telegram::{Failure, MessageId, PeerId, PinPreview, Scope};
 use std::collections::BTreeSet;
 use std::sync::{
     Arc, Weak,
@@ -10,6 +10,8 @@ use std::sync::{
 };
 
 const MAX_PINS: usize = 128;
+const MAX_PREVIEW_BYTES: usize = 640;
+const MAX_PENDING_CHANGES: usize = 512;
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 fn next_request() -> Option<u64> {
     NEXT_REQUEST
@@ -52,6 +54,10 @@ pub(crate) struct Key {
 }
 
 impl Key {
+    fn same_chat(self, other: Self) -> bool {
+        self.scope == other.scope && self.pane == other.pane && self.peer == other.peer
+    }
+
     fn valid(self) -> bool {
         (1..=100).contains(&self.scope.account.0)
             && self.scope.generation != 0
@@ -104,12 +110,14 @@ pub(crate) struct Reply {
     pub request: u64,
     pub peer: PeerId,
     pub ids: Option<Vec<MessageId>>,
+    pub rows: Vec<PinPreview>,
     pub complete: bool,
     pub needs_refresh: bool,
 }
 
 struct Snapshot {
     ids: Vec<MessageId>,
+    rows: Vec<PinPreview>,
     complete: bool,
 }
 
@@ -122,6 +130,9 @@ struct Active {
     selected: usize,
     error: Option<Failure>,
     secondary_width: Option<f32>,
+    manual: bool,
+    deleted: BTreeSet<i32>,
+    changed: BTreeSet<i32>,
 }
 
 impl Active {
@@ -136,6 +147,8 @@ impl Active {
 
     fn unknown(&mut self, phase: Phase, error: Option<Failure>) {
         self.snapshot = None;
+        self.deleted.clear();
+        self.changed.clear();
         self.selected = 0;
         self.phase = phase;
         self.error = error;
@@ -163,6 +176,7 @@ pub(crate) struct Shown<'a> {
 #[derive(Default)]
 pub(crate) struct Bars {
     panes: [Option<Active>; 2],
+    dismissed: [Option<Key>; 2],
 }
 
 impl Bars {
@@ -181,20 +195,48 @@ impl Bars {
         self.panes[pane.index()].is_some()
     }
 
-    /// User explicitly opens the bar. No automatic first request from paint.
-    /// A duplicate same-view opening cannot start a second request.
+    /// One automatic read for a newly visible, authorized pane. A user's
+    /// close is respected until that pane's logical key changes.
+    pub(crate) fn auto_open(&mut self, key: Key, admitted: bool) -> Vec<Demand> {
+        if !key.valid() || !admitted {
+            return self.close(key.pane).into_iter().collect();
+        }
+        let slot = key.pane.index();
+        if self.dismissed[slot].is_some_and(|old| !old.same_chat(key)) {
+            self.dismissed[slot] = None;
+        }
+        if self.dismissed[slot].is_some_and(|old| old.same_chat(key)) || self.active(key).is_some() {
+            return vec![];
+        }
+        self.begin(key, false)
+    }
+
+    /// The toolbar can explicitly reveal an empty/loading/failed automatic
+    /// result or open a dismissed panel, without duplicating an active read.
     pub(crate) fn open(&mut self, key: Key, admitted: bool) -> Vec<Demand> {
         if !key.valid() || !admitted {
             return self.close(key.pane).into_iter().collect();
         }
-        if self.active(key).is_some() {
+        self.dismissed[key.pane.index()] = None;
+        if let Some(active) = self.active_mut(key) {
+            active.manual = true;
             return vec![];
         }
-        self.begin(key)
+        self.begin(key, true)
     }
 
-    /// User explicitly refreshes a still-current panel. Old lease drops
-    /// before the new request. No timer/reconnect/pin update invokes this.
+    pub(crate) fn panel_visible(&self, key: Key) -> bool {
+        self.active(key).is_some_and(|a| a.manual
+            || a.snapshot.as_ref().is_some_and(|s| !s.ids.is_empty()))
+    }
+
+    pub(crate) fn dismiss(&mut self, key: Key) -> Option<Demand> {
+        self.dismissed[key.pane.index()] = Some(key);
+        self.close(key.pane)
+    }
+
+    /// Explicit refresh only: a previously admitted preview is not a new
+    /// rights proof. Drop the old lease before the replacement read.
     pub(crate) fn refresh(&mut self, key: Key, admitted: bool) -> Vec<Demand> {
         if !key.valid() || !admitted {
             return self.close(key.pane).into_iter().collect();
@@ -202,10 +244,10 @@ impl Bars {
         if self.active(key).is_none_or(|a| a.phase == Phase::Loading) {
             return vec![];
         }
-        self.begin(key)
+        self.begin(key, true)
     }
 
-    fn begin(&mut self, key: Key) -> Vec<Demand> {
+    fn begin(&mut self, key: Key, manual: bool) -> Vec<Demand> {
         let mut commands = Vec::with_capacity(2);
         commands.extend(self.close(key.pane));
         let Some(request) = next_request() else {
@@ -222,6 +264,9 @@ impl Bars {
             selected: 0,
             error: None,
             secondary_width: None,
+            manual,
+            deleted: BTreeSet::new(),
+            changed: BTreeSet::new(),
         });
         commands.push(Demand::Read {
             key,
@@ -257,16 +302,6 @@ impl Bars {
         }
     }
 
-    pub(crate) fn contains(&self, scope: Scope, peer: PeerId, message: MessageId) -> bool {
-        self.panes.iter().flatten().any(|a| {
-            a.key.scope == scope
-                && a.key.peer == peer
-                && a.snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.ids.contains(&message))
-        })
-    }
-
     pub(crate) fn close(&mut self, pane: Pane) -> Option<Demand> {
         self.panes[pane.index()]
             .take()
@@ -281,6 +316,11 @@ impl Bars {
         let mut result = Vec::new();
         for pane in [Pane::Primary, Pane::Secondary] {
             let slot = pane.index();
+            if let Some(key) = current[slot]
+                && self.dismissed[slot].is_some_and(|dismissed| !dismissed.same_chat(key))
+            {
+                self.dismissed[slot] = None;
+            }
             if self.panes[slot]
                 .as_ref()
                 .is_some_and(|a| current[slot] != Some(a.key) || !a.key.valid())
@@ -309,9 +349,31 @@ impl Bars {
         commands
     }
 
-    /// Account-wide deletion IDs apply only to users/basic groups, never
-    /// channel-local message IDs. Pending reads in the affected namespace
-    /// are conservatively invalidated; unrelated known snapshots stay intact.
+    /// Exact row changes remove cached text, not the other pins. During a
+    /// pending response, remember bounded identities so old text cannot win.
+    pub(crate) fn changed(&mut self, scope: Scope, peer: PeerId, id: MessageId) -> Vec<Demand> {
+        let mut commands = Vec::new();
+        for a in self.panes.iter_mut().flatten() {
+            if a.key.scope != scope || a.key.peer != peer || id.0 <= 0 {
+                continue;
+            }
+            if a.phase == Phase::Loading || a.snapshot.as_ref().is_some_and(|s| s.ids.contains(&id)) {
+                a.changed.insert(id.0);
+                if a.changed.len() > MAX_PENDING_CHANGES {
+                    commands.extend(a.stop_lease());
+                    a.unknown(Phase::NeedsRefresh, None);
+                }
+            }
+            if let Some(snapshot) = &mut a.snapshot {
+                snapshot.rows.retain(|row| row.id != id);
+            }
+        }
+        commands
+    }
+
+    /// Account-wide deletion IDs apply only to users/basic groups. Unrelated
+    /// deletions cannot cancel an in-flight lookup; known hits are removed
+    /// immediately and tombstones fence a racing reply.
     pub(crate) fn deleted(
         &mut self,
         scope: Scope,
@@ -321,23 +383,35 @@ impl Bars {
         let mut commands = Vec::new();
         for a in self.panes.iter_mut().flatten() {
             let matches = peer.map_or(a.key.peer.0 > -1_000_000_000_000, |peer| peer == a.key.peer);
-            let affected = a.phase == Phase::Loading
-                || a.snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.ids.iter().any(|id| ids.contains(id)));
-            if a.key.scope == scope && matches && affected && !ids.is_empty() {
-                commands.extend(a.stop_lease());
-                a.unknown(Phase::NeedsRefresh, None);
+            if a.key.scope != scope || !matches || ids.is_empty() {
+                continue;
+            }
+            if a.phase == Phase::Loading || a.snapshot.as_ref().is_some_and(|s| s.ids.iter().any(|id| ids.contains(id))) {
+                for id in ids {
+                    if id.0 <= 0 || (a.phase != Phase::Loading && !a.snapshot.as_ref().is_some_and(|s| s.ids.contains(id))) { continue; }
+                    a.deleted.insert(id.0);
+                    if a.deleted.len() > MAX_PENDING_CHANGES {
+                        commands.extend(a.stop_lease());
+                        a.unknown(Phase::NeedsRefresh, None);
+                        break;
+                    }
+                }
+            }
+            if let Some(snapshot) = &mut a.snapshot {
+                let chosen = snapshot.ids.get(a.selected).copied();
+                snapshot.ids.retain(|id| !ids.contains(id));
+                snapshot.rows.retain(|row| !ids.contains(&row.id));
+                a.selected = chosen.and_then(|id| snapshot.ids.iter().position(|old| *old == id))
+                    .unwrap_or_else(|| a.selected.min(snapshot.ids.len().saturating_sub(1)));
             }
         }
         commands
     }
 
-    /// Authenticated worker snapshot. Some(empty,true) is authoritative empty;
-    /// Some(empty,false) is incomplete. None is unknown/invalidation, never
-    /// absence. A same-request invalidation wins over a late concrete reply.
-    /// Invalid/malformed data discards old snapshot and lease, atomically.
-    pub(crate) fn reply(&mut self, current: Option<Key>, reply: Reply) -> Option<Demand> {
+    /// An atomic positive snapshot is worker-certified even if incomplete.
+    /// No IDs means unknown rights/order, so discard all cached material.
+    /// Later same-request events can only remove current pins (never resurrect).
+    pub(crate) fn reply(&mut self, current: Option<Key>, mut reply: Reply) -> Option<Demand> {
         let pane = Pane::from_wire(reply.pane)?;
         let a = self.panes[pane.index()].as_mut()?;
         if !a.matches(reply.scope, pane, reply.request, reply.peer) {
@@ -346,54 +420,52 @@ impl Bars {
         if current != Some(a.key) {
             return self.close(pane);
         }
-        if reply.needs_refresh {
-            // A certified transient failure can carry the prior admitted
-            // IDs with complete=false. Never render them as current; discard
-            // them here and preserve the subsequent exact PinsFailed error.
-            let malformed = reply.complete
-                || reply.ids.as_ref().is_some_and(|ids| {
-                    let mut unique = BTreeSet::new();
-                    ids.len() > MAX_PINS || ids.iter().any(|id| id.0 <= 0 || !unique.insert(id.0))
-                });
-            if malformed {
-                a.unknown(Phase::Failed, Some(Failure::Protocol));
-            } else {
-                a.unknown(Phase::NeedsRefresh, None);
-            }
-            return a.stop_lease();
-        }
-        let Some(ids) = reply.ids else {
-            let phase = if reply.complete {
-                Phase::Failed
-            } else {
-                Phase::Unknown
-            };
-            a.unknown(phase, reply.complete.then_some(Failure::Protocol));
+        let Some(mut ids) = reply.ids.take() else {
+            let malformed = reply.complete || !reply.rows.is_empty();
+            let phase = if malformed { Phase::Failed }
+                else if reply.needs_refresh { Phase::NeedsRefresh } else { Phase::Unknown };
+            a.unknown(phase, malformed.then_some(Failure::Protocol));
             return a.stop_lease();
         };
-        if a.phase != Phase::Loading {
-            // Exact repeat is harmless. A different same-request concrete
-            // snapshot is not the worker's invalidation contract; fail closed.
-            if a.snapshot
-                .as_ref()
-                .is_some_and(|s| s.ids == ids && s.complete == reply.complete)
-            {
-                return None;
-            }
-            a.unknown(Phase::Failed, Some(Failure::Protocol));
-            return a.stop_lease();
-        }
         let mut unique = BTreeSet::new();
-        if ids.len() > MAX_PINS || ids.iter().any(|id| id.0 <= 0 || !unique.insert(id.0)) {
+        let mut row_ids = BTreeSet::new();
+        if (reply.complete && reply.needs_refresh) || ids.len() > MAX_PINS || ids.iter().any(|id| id.0 <= 0 || !unique.insert(id.0))
+            || reply.rows.len() > ids.len()
+            || reply.rows.iter().any(|row| !unique.contains(&row.id.0)
+                || !row_ids.insert(row.id.0) || row.text.len() > MAX_PREVIEW_BYTES
+                || row.text.chars().any(|ch| ch.is_control()
+                    || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')))
+        {
             a.unknown(Phase::Failed, Some(Failure::Protocol));
             return a.stop_lease();
         }
+        ids.retain(|id| !a.deleted.contains(&id.0));
+        reply.rows.retain(|row| ids.contains(&row.id) && !a.changed.contains(&row.id.0));
+        let chosen = a.snapshot.as_ref().and_then(|s| s.ids.get(a.selected)).copied();
+        if a.phase != Phase::Loading {
+            let Some(previous) = &a.snapshot else {
+                a.unknown(Phase::Failed, Some(Failure::Protocol));
+                return a.stop_lease();
+            };
+            // A typed delta may remove pins, but a replay may not add one
+            // that has already gone or reshuffle the existing order.
+            let mut remaining = previous.ids.iter();
+            if !ids.iter().all(|id| remaining.by_ref().any(|old| old == id)) {
+                a.unknown(Phase::Failed, Some(Failure::Protocol));
+                return a.stop_lease();
+            }
+            // A changed row's older preview must never reappear.
+            reply.rows.retain(|row| previous.rows.iter().any(|old| old.id == row.id && old.text == row.text));
+        }
+        let count = ids.len();
+        a.selected = chosen.and_then(|id| ids.iter().position(|old| *old == id))
+            .unwrap_or_else(|| a.selected.min(count.saturating_sub(1)));
         a.snapshot = Some(Snapshot {
             ids,
-            complete: reply.complete,
+            rows: reply.rows,
+            complete: reply.complete && !reply.needs_refresh,
         });
-        a.phase = Phase::Ready;
-        a.selected = 0;
+        a.phase = if reply.needs_refresh { Phase::NeedsRefresh } else { Phase::Ready };
         a.error = None;
         None
     }
@@ -420,6 +492,11 @@ impl Bars {
         if current != Some(a.key) {
             return self.close(pane);
         }
+        if a.snapshot.is_some() && matches!(error, Failure::Busy | Failure::Timeout | Failure::Slow) {
+            a.phase = Phase::NeedsRefresh;
+            a.error = Some(error);
+            return None;
+        }
         a.unknown(Phase::Failed, Some(error));
         a.stop_lease()
     }
@@ -436,6 +513,12 @@ impl Bars {
             selected: a.selected,
             error: a.error,
         })
+    }
+
+    pub(crate) fn preview(&self, current: Key, id: MessageId) -> Option<&str> {
+        let active = self.active(current)?;
+        active.lease.as_ref()?;
+        active.snapshot.as_ref()?.rows.iter().find(|row| row.id == id).map(|row| row.text.as_str())
     }
 
     pub(crate) fn select(&mut self, current: Key, admitted: bool, index: usize) -> bool {
@@ -514,6 +597,7 @@ mod tests {
             request,
             peer: key.peer,
             ids: ids.map(|v| v.into_iter().map(MessageId).collect()),
+            rows: vec![],
             complete,
             needs_refresh,
         }
@@ -615,37 +699,75 @@ mod tests {
         assert_eq!(bars.refresh(k, true).len(), 1);
     }
     #[test]
-    fn transient_prior_ids_are_withheld_but_exact_failure_is_preserved() {
+    fn certified_partial_rows_survive_transient_failure_not_rights_loss() {
         let k = key(Pane::Primary, 1, 7);
         let mut bars = Bars::default();
         let (r, w) = request(&mut bars, k);
-        assert!(
-            bars.reply(Some(k), reply(k, r, Some(vec![9]), false, true))
-                .is_some()
-        );
+        let mut positive = reply(k, r, Some(vec![9]), false, true);
+        positive.rows.push(PinPreview { id: MessageId(9), text: "safe preview".into() });
+        assert!(bars.reply(Some(k), positive).is_none());
+        assert_eq!(w.strong_count(), 1);
+        assert_eq!(bars.preview(k, MessageId(9)), Some("safe preview"));
+        assert!(bars.failed(Some(k), Failed { scope: k.scope, pane: k.pane.wire(), request: r, peer: k.peer, error: Failure::Timeout }).is_none());
+        let shown = bars.shown(k, true).unwrap();
+        assert!(shown.phase == Phase::NeedsRefresh && shown.error == Some(Failure::Timeout));
+        assert_eq!(bars.preview(k, MessageId(9)), Some("safe preview"));
+        assert!(bars.reply(Some(k), reply(k, r, None, false, true)).is_some());
         assert_eq!(w.strong_count(), 0);
-        let shown = bars.shown(k, true).unwrap();
-        assert!(shown.phase == Phase::NeedsRefresh && shown.ids.is_none());
-        assert!(
-            bars.failed(
-                Some(k),
-                Failed {
-                    scope: k.scope,
-                    pane: k.pane.wire(),
-                    request: r,
-                    peer: k.peer,
-                    error: Failure::Timeout
-                }
-            )
-            .is_none()
-        );
-        let shown = bars.shown(k, true).unwrap();
-        assert!(
-            shown.phase == Phase::Failed
-                && shown.ids.is_none()
-                && shown.error == Some(Failure::Timeout)
-        );
-        assert_eq!(bars.refresh(k, true).len(), 1);
+        assert!(bars.preview(k, MessageId(9)).is_none());
+    }
+
+    #[test]
+    fn auto_read_once_and_explicit_close_stays_closed_until_another_chat() {
+        let k = key(Pane::Primary, 1, 7);
+        let other = key(Pane::Primary, 1, 8);
+        let mut bars = Bars::default();
+        let demanded = bars.auto_open(k, true);
+        let [Demand::Read { request: r, .. }] = demanded.as_slice() else { panic!("no auto read") };
+        assert!(!bars.panel_visible(k));
+        assert!(bars.auto_open(k, true).is_empty());
+        let mut found = reply(k, *r, Some(vec![9]), true, false);
+        found.rows.push(PinPreview { id: MessageId(9), text: "pin".into() });
+        let _ = bars.reply(Some(k), found);
+        assert!(bars.panel_visible(k));
+        assert!(bars.dismiss(k).is_some());
+        assert!(bars.auto_open(k, true).is_empty());
+        assert_eq!(bars.auto_open(other, true).len(), 1);
+        assert_eq!(bars.auto_open(k, true).len(), 2);
+    }
+
+    #[test]
+    fn pending_unrelated_delete_accepts_reply_and_exact_delete_keeps_others() {
+        let k = key(Pane::Primary, 1, 7);
+        let mut bars = Bars::default();
+        let (r, w) = request(&mut bars, k);
+        assert!(bars.deleted(k.scope, None, &[MessageId(999)]).is_empty());
+        assert_eq!(w.strong_count(), 1);
+        let mut found = reply(k, r, Some(vec![11, 9, 7]), true, false);
+        found.rows = vec![PinPreview {id:MessageId(11),text:"a".into()}, PinPreview{id:MessageId(9),text:"b".into()}];
+        assert!(bars.reply(Some(k), found).is_none());
+        assert!(bars.deleted(k.scope, None, &[MessageId(11)]).is_empty());
+        assert_eq!(bars.shown(k,true).unwrap().ids, Some(&[MessageId(9), MessageId(7)][..]));
+        assert!(bars.preview(k,MessageId(11)).is_none());
+        assert_eq!(bars.preview(k,MessageId(9)),Some("b"));
+        assert!(bars.changed(k.scope,k.peer,MessageId(9)).is_empty());
+        assert!(bars.preview(k,MessageId(9)).is_none());
+        assert_eq!(w.strong_count(),1);
+    }
+
+    #[test]
+    fn unrelated_or_duplicate_preview_rows_are_rejected() {
+        let k = key(Pane::Primary, 1, 7);
+        for id in [MessageId(8), MessageId(9)] {
+            let mut bars = Bars::default();
+            let (r, w) = request(&mut bars, k);
+            let mut found = reply(k, r, Some(vec![9]), true, false);
+            found.rows.push(PinPreview{id,text:"safe".into()});
+            if id == MessageId(9) { found.rows.push(PinPreview{id,text:"duplicate".into()}); }
+            assert!(bars.reply(Some(k),found).is_some());
+            assert_eq!(w.strong_count(),0);
+            assert!(bars.preview(k,id).is_none());
+        }
     }
 
     #[test]

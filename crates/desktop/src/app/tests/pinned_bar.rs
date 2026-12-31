@@ -51,16 +51,15 @@ fn click(lab: &mut Lab, pos: Pos2) {
 }
 
 #[test]
-fn explicit_pinned_header_reads_and_passive_jump_does_not_read_history() {
+fn automatically_loaded_pinned_header_and_passive_jump_does_not_read_history() {
     use crate::chats::pinned_bar::{self, Pane, Phase};
     let (_dir, mut lab) = fixture();
     for _ in 0..3 {
         lab.draw(vec![]);
     }
-    assert!(!lab.app.model.pinned_bars.is_open(Pane::Primary));
-    let button = toolbar(&mut lab, Pane::Primary).unwrap();
+    assert!(lab.app.model.pinned_bars.is_open(Pane::Primary));
+    assert!(toolbar(&mut lab, Pane::Primary).is_some());
     assert!(toolbar(&mut lab, Pane::Secondary).is_none());
-    click(&mut lab, button);
     let key = pinned_bar::current_key(
         &lab.app.model,
         lab.app.settings.theme.streamer,
@@ -85,6 +84,8 @@ fn explicit_pinned_header_reads_and_passive_jump_does_not_read_history() {
         ..Default::default()
     });
     assert!(!lab.app.model.pinned_bars.is_open(Pane::Primary));
+    for _ in 0..3 { lab.draw(vec![]); }
+    assert!(lab.app.model.pinned_bars.is_open(Pane::Primary));
 }
 
 #[test]
@@ -101,10 +102,6 @@ fn actual_split_resize_revokes_only_secondary_pinned_bar() {
     let primary = toolbar(&mut lab, Pane::Primary).unwrap();
     let secondary = toolbar(&mut lab, Pane::Secondary).unwrap();
     assert!(primary.x < secondary.x);
-    click(&mut lab, primary);
-    let secondary = toolbar(&mut lab, Pane::Secondary).unwrap();
-    assert!(toolbar(&mut lab, Pane::Primary).is_none());
-    click(&mut lab, secondary);
     assert!(lab.app.model.pinned_bars.is_open(Pane::Primary));
     assert!(lab.app.model.pinned_bars.is_open(Pane::Secondary));
     lab.viewport = egui::vec2(900., 650.);

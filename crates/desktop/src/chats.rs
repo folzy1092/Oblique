@@ -1373,6 +1373,30 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         t.restore &= t.loading;
         None
     };
+    // A pin header can change height after its response. Keep a settled
+    // history row under the same screen coordinate, but never override a
+    // user scroll or an existing saved-anchor restoration.
+    let edge = ui.available_rect_before_wrap().min.y;
+    let place = egui::Id::unique(("history-edge", m.scope, peer, t.history_epoch));
+    let old = ui.data_mut(|d| {
+        let old = d.get_temp::<f32>(place);
+        d.insert_temp(place, edge);
+        old
+    });
+    let shift = if let Some(old) = old
+        && (edge - old).abs() > 0.5
+        && !t.at_bottom
+        && !t.seeking_anchor()
+        && !t.restoring_saved
+        && !activate_history
+        && let Some((_, offset)) = t.anchor
+        && let Some(index) = t.anchor_index()
+    {
+        area = area.stick_to_bottom(false);
+        Some((shift.unwrap_or(t.heights.top(index) + offset) + edge - old).max(0.))
+    } else {
+        shift
+    };
     if let Some(offset) = shift {
         // The area still remembers the shorter history. It would take the
         // new offset for a pull past the end and let the text spring back.
@@ -2170,6 +2194,7 @@ fn pane(
             } else {
                 m.primary == Some(peer)
             };
+            pinned_bar::auto_load(ui, m, p, pane, visible);
             let mut bars = std::mem::take(&mut m.pinned_bars);
             let demands = pinned_bar::panel(ui, m, p, &mut bars, pane, visible);
             m.pinned_bars = bars;

@@ -641,6 +641,17 @@ impl Model {
         Some(dialog.mute.effective(self.mute_default(dialog), now))
     }
 
+    /// The worker's current pinned read does not admit Saved Messages.
+    /// A known bot is likewise unsupported; unknown peer facts stay subject to worker preflight.
+    pub(crate) fn pin_peer_supported(&self, peer: PeerId) -> bool {
+        if self.notify_defaults.owner == Some(peer)
+            || matches!(self.profile.presence(peer), Some(oblique_telegram::profile::Presence::Bot { .. }))
+        { return false; }
+        !self.profile.details(peer).and_then(|d| d.data()).is_some_and(|p| {
+            matches!(&p.subject, oblique_telegram::profile::Subject::Person(person) if person.bot || person.own)
+        })
+    }
+
     pub fn group_unavailable(&self, peer: PeerId) -> bool {
         matches!(
             self.dialog(peer).and_then(|d| d.group.as_deref()),
@@ -1507,9 +1518,7 @@ impl Model {
         let recovered = matches!(&event, Event::RecoveredMessage(_));
         if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);
-            if self.pinned_bars.contains(scope, row.peer, row.id) {
-                crate::chats::pinned_bar::invalidate(self, Some(row.peer));
-            }
+            crate::chats::pinned_bar::changed(self, row.peer, row.id);
         }
         match event {
             Event::PollViewed { request, result } => {
@@ -2051,6 +2060,7 @@ impl Model {
                 request,
                 peer,
                 ids,
+                rows,
                 complete,
                 needs_refresh,
             } => crate::chats::pinned_bar::receive(
@@ -2061,6 +2071,7 @@ impl Model {
                     request,
                     peer,
                     ids,
+                    rows,
                     complete,
                     needs_refresh,
                 },
