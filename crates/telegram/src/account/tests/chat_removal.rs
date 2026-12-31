@@ -194,6 +194,16 @@ fn state_of(events: &mut mpsc::Receiver<Event>) -> (PeerId, Arc<GroupInfo>) {
     groups.remove(0)
 }
 
+/// Whether the window has been told to load the chat again, and nothing else.
+fn reloaded(events: &mut mpsc::Receiver<Event>, chat: PeerId) -> bool {
+    let Ok(event) = events.try_recv() else {
+        return false;
+    };
+    assert!(matches!(event, Event::HistoryReset { peer: Some(peer) } if peer == chat));
+    assert!(events.try_recv().is_err());
+    true
+}
+
 fn pts(c: &Connected<'_>) -> i32 {
     c.boxes.session_state().pts
 }
@@ -489,13 +499,14 @@ async fn a_withdrawn_confirmation_stops_before_the_next_write() {
             PERSON,
             recorded(vec![members(), history(12, 2, 40)], 2),
             2,
-            Failure::Unconfirmed,
+            Failure::Partly(true),
         ),
     ] {
         let (a, mut events) = account(Arc::new(TestVault::default()));
         let mut c = listed(&a, script, &mut events).await;
         assert_eq!(c.command(remove(peer, &ticket)).await, Err(expected));
-        assert!(events.try_recv().is_err());
+        let partly = matches!(expected, Failure::Partly(_));
+        assert_eq!(reloaded(&mut events, peer), partly);
         assert_eq!(bodies.lock().unwrap().len(), requests);
     }
 }
@@ -555,6 +566,8 @@ async fn a_deletion_ahead_of_a_missing_update_does_not_skip_it() {
     assert_eq!(pts(&c), 13);
 }
 
+/// Whatever is or may be gone has to disappear from the window as well. A lost
+/// connection takes everything that is loaded with it.
 #[tokio::test]
 async fn a_deletion_is_only_reported_when_all_of_it_is_confirmed() {
     let error = |error| fails(write(PERSON), error);
@@ -566,15 +579,20 @@ async fn a_deletion_is_only_reported_when_all_of_it_is_confirmed() {
         // The beginning is gone by now, so none of these means "nothing".
         (
             vec![history(12, 2, 40), error(Failure::Denied)],
-            Failure::Unconfirmed,
+            Failure::Partly(true),
         ),
         (
             vec![history(12, 2, 40), error(Failure::FloodWait(60))],
-            Failure::Unconfirmed,
+            Failure::Partly(true),
         ),
+        // The last request may have deleted the rest as well.
         (
             vec![history(12, 2, 40), error(Failure::Server)],
-            Failure::Unconfirmed,
+            Failure::Partly(false),
+        ),
+        (
+            vec![history(12, 2, 40), history(14, 2, -1)],
+            Failure::Partly(false),
         ),
         (
             vec![history(12, 2, 40), error(Failure::Timeout)],
@@ -596,7 +614,8 @@ async fn a_deletion_is_only_reported_when_all_of_it_is_confirmed() {
         let (script, bodies, ticket) = recorded(script, 9);
         let mut c = listed(&a, script, &mut events).await;
         assert_eq!(c.command(remove(PERSON, &ticket)).await, Err(expected));
-        assert!(events.try_recv().is_err());
+        let gone = matches!(expected, Failure::Partly(_) | Failure::Unconfirmed);
+        assert_eq!(reloaded(&mut events, PERSON), gone, "{expected:?}");
         assert_eq!(bodies.lock().unwrap().len(), 1 + count);
         if limited {
             let again = c.command(remove(PERSON, &ticket)).await;
@@ -614,8 +633,9 @@ async fn an_answer_without_an_end_stops_after_a_fixed_number_of_parts() {
     let mut c = listed(&a, script, &mut events).await;
     assert_eq!(
         c.command(remove(PERSON, &ticket)).await,
-        Err(Failure::Unconfirmed)
+        Err(Failure::Partly(true))
     );
+    assert!(reloaded(&mut events, PERSON));
     assert_eq!(bodies.lock().unwrap().len(), 101);
 }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the menu of one chat changes in the list (OB-CHAT-MENU-01).
-use super::{Command, DialogFilter, MessageId, Model, PeerId, Reading, has_unread};
+use super::{Command, Dialog, DialogFilter, MessageId, Model, PeerId, Reading, has_unread};
 use oblique_telegram::Failure;
 use zeroize::Zeroize;
 
@@ -13,6 +13,25 @@ impl Model {
     /// A message to this chat could still reach Telegram after the chat is gone.
     pub(crate) fn unsent(&self, peer: PeerId) -> bool {
         self.send_requested.contains_key(&peer) || self.pending.iter().any(|p| p.peer == peer)
+    }
+
+    /// This chat is being left or deleted right now, so nothing else may be
+    /// asked about it, and no message may reach it afterwards.
+    pub(crate) fn removing(&self, peer: PeerId) -> bool {
+        self.removal.as_ref().is_some_and(|r| r.pending(peer))
+    }
+
+    /// The newest message may be unknown after a gap, and messages which are
+    /// still unread may follow the one in the list.
+    fn head_known(&self, peer: PeerId) -> bool {
+        self.live_heads.get(&peer) != Some(&false)
+    }
+
+    /// Whether `mark_read` can change anything about this chat now.
+    pub(crate) fn can_read(&self, dialog: &Dialog) -> bool {
+        dialog.unread_mark == Some(true)
+            || dialog.top_message.0 > dialog.read_inbox_max_id.0
+            || self.head_known(dialog.peer)
     }
 
     pub(crate) fn marking(&self, peer: PeerId) -> bool {
@@ -30,8 +49,12 @@ impl Model {
             return;
         };
         let marked = dialog.unread_mark == Some(true);
-        if dialog.unread > 0
-            && through.0 > dialog.read_inbox_max_id.0
+        let read = dialog.read_inbox_max_id;
+        if dialog.unread > 0 && dialog.top_message.0 <= read.0 && self.head_known(peer) {
+            // Telegram has nothing left to confirm. Only the count is wrong.
+            self.inbox(peer, read, Some(0));
+        } else if dialog.unread > 0
+            && through.0 > read.0
             && self.reads.get(&peer).is_none_or(|r| r.failed)
         {
             let request = self.next_edit_request();
@@ -127,6 +150,7 @@ impl Model {
         self.reads.remove(&peer);
         self.marking.remove(&peer);
         self.muting.remove(&peer);
+        self.forget_found(peer);
         if self.details.is_some_and(|(p, _)| p == peer) {
             self.details = None;
         }

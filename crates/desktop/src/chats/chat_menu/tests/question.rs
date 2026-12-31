@@ -26,7 +26,7 @@ fn the_question_names_the_chat_and_only_the_answer_sends_one_request() {
                 "{}",
                 x.text
             );
-            assert!(!x.text.contains("таким названием"));
+            assert!(x.text.contains(&format!("ID {}", peer.0)));
             let screen = Rect::from_min_size(Pos2::ZERO, size);
             assert!(screen.contains_rect(x.area(CANCEL)));
             assert!(screen.contains_rect(x.area(confirm)));
@@ -236,12 +236,84 @@ fn the_list_may_move_while_the_question_stays_with_its_chat() {
 }
 
 #[test]
-fn chats_with_the_same_name_are_told_apart() {
+fn chats_which_look_the_same_are_told_apart() {
+    let same = "О".repeat(60);
+    for (title, other) in [
+        ("Фотоклуб".into(), "Фотоклуб".into()),
+        (format!("{same} первый"), format!("{same} второй")),
+        ("Фото  клуб".into(), "Фото клуб".into()),
+        ("Фотоклуб\u{200b}".into(), "Фотоклуб".to_owned()),
+    ] {
+        let mut x = Screen::new();
+        x.row(SUPERGROUP).title = title;
+        x.row(CHANNEL).title = other;
+        x.ask(SUPERGROUP, LEAVE);
+        let id = format!("ID {}", SUPERGROUP.0);
+        assert!(x.text.lines().any(|line| line == id), "{}", x.text);
+    }
+}
+
+/// A deleted account may have neither a name nor a public name.
+#[test]
+fn a_chat_without_a_visible_name_is_still_named() {
+    for title in ["", "  ", "\u{200b}\u{3164}"] {
+        let mut x = Screen::new();
+        x.row(PERSON).title = title.into();
+        x.ask(PERSON, DELETE);
+        let named = |x: &Screen| {
+            let line = |text: &str| x.text.lines().any(|line| line == text);
+            line("Аккаунт №1 · Без имени") && line("ID 2")
+        };
+        assert!(named(&x), "{}", x.text);
+        x.choose(ERASE);
+        assert!(named(&x) && x.sent().peer == PERSON);
+    }
+}
+
+/// Streamer mode hides the name. Then nobody can tell which chat it would be.
+#[test]
+fn a_hidden_name_is_neither_shown_nor_confirmed() {
+    use crate::streamer::{EVERYWHERE, MODE};
+    const WHY: &str = "Имя скрыто. Чтобы подтвердить, выключите режим стримера.";
+    let hide = |x: &mut Screen, on| {
+        for bit in [MODE, EVERYWHERE] {
+            x.settings.theme.streamer.set(bit, on);
+        }
+        x.settle();
+    };
+    for (peer, item, confirm, title) in [
+        (PERSON, DELETE, ERASE, "Елена"),
+        (SUPERGROUP, LEAVE, EXIT, "Фотоклуб"),
+    ] {
+        let secret = |x: &Screen| x.text.contains(title) || x.text.contains("ID ");
+        let mut x = Screen::new();
+        hide(&mut x, true);
+        x.ask(peer, item);
+        assert!(!secret(&x) && x.text.contains("Аккаунт №1 · •••"));
+        assert!(x.text.contains(WHY) && x.spot(confirm).is_none());
+        // Neither does the keyboard find another button.
+        x.tap(Key::Tab);
+        x.tap(Key::Enter);
+        assert!(x.m.commands.is_empty());
+
+        // The same question can be answered once the name is shown.
+        let mut x = Screen::new();
+        hide(&mut x, true);
+        x.ask(peer, item);
+        hide(&mut x, false);
+        assert!(secret(&x) && !x.text.contains(WHY));
+        x.choose(confirm);
+        assert_eq!(x.sent().peer, peer);
+        // The mode may be switched on while the answer is on its way.
+        hide(&mut x, true);
+        assert!(!secret(&x) && x.text.contains("Ждём ответа Telegram."));
+    }
+    // Channels keep their names by default.
     let mut x = Screen::new();
-    x.row(GROUP).title = "Фотоклуб".into();
-    x.ask(SUPERGROUP, LEAVE);
-    let id = format!("ID этого: {}", SUPERGROUP.0);
-    assert!(x.text.contains(&id), "{}", x.text);
+    hide(&mut x, true);
+    x.ask(CHANNEL, LEAVE_CHANNEL);
+    x.choose(EXIT);
+    assert_eq!(x.sent().peer, CHANNEL);
 }
 
 #[test]
@@ -321,7 +393,11 @@ fn one_request_at_a_time_and_no_new_message_meanwhile() {
     x.ask(PERSON, DELETE);
     x.choose(ERASE);
     let sent = x.sent();
-    // Closing the window neither stops the request nor hides the result.
+    // Closing the message neither stops the request nor hides the result.
+    assert!(
+        x.text
+            .contains("Закрытие этого сообщения не отменит запрос.")
+    );
     x.choose("Закрыть");
     assert!(sent.ticket.strong_count() == 1 && x.m.commands.is_empty());
     x.open(PERSON);
@@ -451,4 +527,203 @@ fn locking_the_screen_takes_the_ticket_back_but_not_the_answer() {
     x.answer(&sent, Ok(true));
     assert!(x.m.dialog(CHANNEL).is_none());
     assert_eq!(x.notice(), "Вы вышли из канала.");
+}
+
+/// The forwarded message would open the chat again right after its deletion.
+#[test]
+fn nothing_is_forwarded_to_a_chat_which_is_being_deleted() {
+    const SOURCE: PeerId = PeerId(1);
+    let begin = |x: &mut Screen| {
+        x.m.open(SOURCE);
+        x.settle();
+        x.m.commands.clear();
+        crate::chats::forward::begin(&mut x.m, SOURCE, MessageId(3));
+        x.settle();
+        x.wait();
+    };
+    let name = format!("{} · Елена", PERSON.0);
+    let mut x = Screen::new();
+    begin(&mut x);
+    assert!(x.spot(&name).is_some());
+    x.choose(CANCEL);
+
+    x.ask(PERSON, DELETE);
+    x.choose(ERASE);
+    let sent = x.sent();
+    x.choose("Закрыть");
+    begin(&mut x);
+    assert!(x.m.forward.is_some() && x.spot(&name).is_none());
+
+    // The same chat was picked before.
+    let removal = x.m.removal.take();
+    x.settle();
+    x.choose(&name);
+    x.wait();
+    let forward = x.area("Переслать").center();
+    x.button(forward, PointerButton::Primary, true);
+    x.m.removal = removal;
+    x.button(forward, PointerButton::Primary, false);
+    x.settle();
+    assert!(x.m.forward.is_none() && x.m.commands.is_empty());
+
+    // A refused deletion makes it a chat like any other.
+    x.answer(&sent, Err(Failure::Denied));
+    begin(&mut x);
+    assert!(x.spot(&name).is_some());
+}
+
+/// The worker first has the window load the chat again.
+#[test]
+fn a_partly_deleted_chat_is_loaded_again_and_says_what_is_left() {
+    for (rest, text) in [
+        (
+            true,
+            "Удалена только часть переписки, остальное осталось в чате.",
+        ),
+        (
+            false,
+            "Часть переписки удалена. Удалилось ли остальное, неизвестно.",
+        ),
+    ] {
+        let mut x = Screen::new();
+        x.m.open(PERSON);
+        fixture::populate(&mut x.m, PERSON, 5);
+        x.settle();
+        x.m.commands.clear();
+        x.ask(PERSON, DELETE);
+        x.choose(ERASE);
+        let sent = x.sent();
+        x.tell(Event::HistoryReset { peer: Some(PERSON) });
+        x.answer(&sent, Err(Failure::Partly(rest)));
+        assert!(x.m.error && x.notice().starts_with(text), "{}", x.notice());
+        assert!(!x.notice().contains("обновлений"));
+        assert!(
+            x.m.commands.iter().any(
+                |c| matches!(c, Command::History { peer, before: None, .. } if *peer == PERSON)
+            )
+        );
+        // It stays until the user has read it or tries again.
+        x.tell(Event::Failed(Failure::Offline));
+        assert!(x.notice().contains(text));
+        x.m.commands.clear();
+        x.ask(PERSON, DELETE);
+        x.choose(ERASE);
+        let sent = x.sent();
+        x.answer(&sent, Ok(true));
+        assert_eq!(x.notice(), "Чат удалён у вас.");
+    }
+}
+
+#[test]
+fn a_refusal_says_that_the_chat_is_still_there() {
+    for (peer, item, confirm, text) in [
+        (PERSON, DELETE, ERASE, "Удалить чат не удалось. "),
+        (CHANNEL, LEAVE_CHANNEL, EXIT, "Выйти из чата не удалось. "),
+    ] {
+        let mut x = Screen::new();
+        x.ask(peer, item);
+        x.choose(confirm);
+        let sent = x.sent();
+        x.answer(&sent, Err(Failure::Stale));
+        assert_eq!(x.notice(), format!("{text}Запрос отменён до отправки."));
+        // The next attempt has a result of its own, and so has any other chat.
+        x.ask(GROUP, LEAVE);
+        x.choose(EXIT);
+        let sent = x.sent();
+        x.answer(&sent, Ok(false));
+        assert!(x.notice().starts_with("Вы вышли") && !x.notice().contains(text.trim()));
+    }
+}
+
+#[test]
+fn an_older_doubt_and_a_new_one_stay_side_by_side() {
+    let forward = crate::chats::forward::UNCERTAIN;
+    let mut x = Screen::new();
+    x.m.warn(forward);
+    x.ask(PERSON, DELETE);
+    x.choose(ERASE);
+    let sent = x.sent();
+    x.tell(Event::Auth(Auth::Offline));
+    x.answer(&sent, Err(Failure::Timeout));
+    x.tell(Event::Failed(Failure::Timeout));
+    for doubt in [forward, removal::DELETE_UNKNOWN] {
+        assert_eq!(x.notice().matches(doubt).count(), 1, "{}", x.notice());
+    }
+}
+
+/// Only the chat which a doubt is about can settle it.
+#[test]
+fn a_doubt_about_one_chat_outlives_the_end_of_another() {
+    let end = |x: &mut Screen, (peer, item, confirm): (PeerId, &str, &str), result| {
+        x.ask(peer, item);
+        x.choose(confirm);
+        let sent = x.sent();
+        x.answer(&sent, result);
+    };
+    let channel = (CHANNEL, LEAVE_CHANNEL, EXIT);
+    let supergroup = (SUPERGROUP, LEAVE, EXIT);
+    let person = (PERSON, DELETE, ERASE);
+    let (left, deleted) = (removal::LEAVE_UNKNOWN, removal::DELETE_UNKNOWN);
+    let other = "Остался вопрос по другому чату.";
+    let lost = || Err(Failure::Unconfirmed);
+
+    let mut x = Screen::new();
+    end(&mut x, person, lost());
+    end(&mut x, channel, Ok(true));
+    assert_eq!(x.notice(), format!("Вы вышли из канала. {other} {deleted}"));
+    assert!(x.m.error);
+    end(&mut x, person, Ok(true));
+    assert_eq!(x.notice(), "Чат удалён у вас.");
+
+    // Two chats may be in doubt in the same words.
+    let mut x = Screen::new();
+    end(&mut x, channel, lost());
+    end(&mut x, supergroup, lost());
+    assert_eq!(x.notice(), left);
+    end(&mut x, channel, Ok(true));
+    assert!(x.notice().ends_with(left));
+    end(&mut x, supergroup, Ok(true));
+    assert_eq!(x.notice(), "Вы вышли из группы.");
+
+    // The user has closed the first one.
+    let mut x = Screen::new();
+    end(&mut x, channel, lost());
+    x.m.notice = None;
+    end(&mut x, supergroup, lost());
+    end(&mut x, supergroup, Ok(true));
+    assert_eq!(x.notice(), "Вы вышли из группы.");
+
+    // After a lock nobody knows which chat it was.
+    let mut x = Screen::new();
+    x.m.recall_advice(left.into());
+    end(&mut x, channel, lost());
+    end(&mut x, channel, Ok(true));
+    assert!(x.notice().ends_with(left));
+}
+
+/// It would disappear together with the chat, or reach a chat which is gone.
+#[test]
+fn nothing_is_typed_into_a_chat_which_is_being_deleted() {
+    const WAITING: &str = "Ждём ответа Telegram о чате…";
+    let typed = |x: &mut Screen| {
+        let id = chat_keys::composer_id(x.m.scope, PERSON);
+        x.ctx.memory_mut(|memory| memory.request_focus(id));
+        x.settle();
+        x.draw(vec![Input::Text("слово".into())]);
+        x.settle();
+        x.m.drafts.get(&PERSON.0).cloned().unwrap_or_default()
+    };
+    let mut x = Screen::new();
+    x.m.open(PERSON);
+    x.settle();
+    x.m.commands.clear();
+    x.ask(PERSON, DELETE);
+    x.choose(ERASE);
+    let sent = x.sent();
+    x.choose("Закрыть");
+    assert_eq!(typed(&mut x), "");
+    assert!(x.text.contains(WAITING) && x.enabled("Отправить") == Some(false));
+    x.answer(&sent, Err(Failure::Denied));
+    assert_eq!(typed(&mut x), "слово");
+    assert!(!x.text.contains(WAITING));
 }

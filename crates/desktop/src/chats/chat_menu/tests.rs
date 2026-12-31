@@ -139,7 +139,7 @@ impl Screen {
         let nodes = out.platform_output.accesskit_update.unwrap().nodes;
         self.text = nodes
             .iter()
-            .flat_map(|(_, node)| [node.label(), node.value()])
+            .flat_map(|(_, node)| [node.label(), node.value(), node.placeholder()])
             .flatten()
             .collect::<Vec<_>>()
             .join("\n");

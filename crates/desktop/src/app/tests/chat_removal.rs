@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The question about the end of a chat inside the whole program.
 use super::*;
+use crate::chats::removal::{self, DELETE_UNKNOWN, NOT_DELETED, WAIT};
+use std::sync::Weak;
+use tg::Failure;
 
 const PEER: tg::PeerId = tg::PeerId(2);
 
@@ -86,5 +89,207 @@ fn another_page_the_lock_and_another_account_withdraw_the_question() {
         }
         assert!(lab.app.model.removal.is_none(), "{case}");
         assert!(lab.app.model.commands.is_empty(), "{case}");
+    }
+}
+
+/// A real profile whose request about the chat waits for its answer.
+fn sent(temp: &tempfile::TempDir) -> (Lab, u64, Weak<()>) {
+    let root = crate::lab_dir(temp).unwrap().join("removal");
+    let mut lab = slot_lab(&root, true);
+    let store = &lab.app.local.as_ref().unwrap().store;
+    let owner = oblique_store::Record::Owner(1);
+    store.write(owner, &900i64.to_le_bytes()).unwrap();
+    let m = &mut lab.app.model;
+    crate::model::fixture::load(m, 3, 4);
+    let defaults = tg::NotifyDefaults {
+        owner: Some(tg::PeerId(900)),
+        ..Default::default()
+    };
+    m.ingest(m.scope, tg::Event::NotifyDefaults(defaults));
+    m.commands.clear();
+    let (request, ticket) = removal::confirmed(m, PEER);
+    assert_eq!(ticket.strong_count(), 1);
+    (lab, request, ticket)
+}
+
+fn arrives(lab: &mut Lab, request: u64, result: Result<bool, Failure>) {
+    let event = tg::Event::ChatRemoved {
+        request,
+        peer: PEER,
+        result,
+    };
+    lab.app.model.ingest(lab.app.model.scope, event);
+}
+
+fn notice(lab: &Lab) -> &str {
+    lab.app.model.notice.as_deref().unwrap_or_default()
+}
+
+/// Several rounds, in which a real worker could also report something.
+fn poll(lab: &mut Lab) {
+    for _ in 0..20 {
+        lab.app.poll(&lab.ctx);
+        thread::sleep(Duration::from_millis(3));
+    }
+}
+
+fn unlock(lab: &mut Lab) {
+    assert!(lab.app.page == Page::Unlock && lab.app.local.is_none());
+    // A locked profile tells nothing.
+    assert_eq!(notice(lab), "");
+    let (local, settings) = Local::unlock(
+        &lab.app.startup.root,
+        Zeroizing::new("synthetic-local-pass".into()),
+        false,
+        lab.app.settings.clone(),
+        lab.ctx.clone(),
+    )
+    .unwrap();
+    lab.app.local = Some(local);
+    lab.app.settings = settings;
+    lab.app.activate(lab.app.settings.active);
+    wait_for_slot(lab);
+}
+
+#[test]
+fn another_account_waits_for_the_answer_about_a_chat() {
+    for action in [AfterSave::Switch(7), AfterSave::Add(8)] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut lab, request, ticket) = sent(&temp);
+        // Saving the profile alone is not a reason to stop anything.
+        lab.app.defer(AfterSave::ConfirmProfile);
+        wait_for_slot(&mut lab);
+        assert_eq!(ticket.strong_count(), 1);
+        lab.app.defer(action);
+        // The next part of a long history is not deleted any more.
+        assert_eq!(ticket.strong_count(), 0);
+        assert!(lab.app.pending.is_none() && lab.app.job.is_none());
+        assert_eq!((lab.app.settings.active, notice(&lab)), (1, WAIT));
+        arrives(&mut lab, request, Err(Failure::Unconfirmed));
+        assert_eq!(notice(&lab), DELETE_UNKNOWN);
+        lab.app.defer(action);
+        assert_eq!(lab.app.pending, Some(action));
+        wait_for_slot(&mut lab);
+        assert_ne!(lab.app.settings.active, 1);
+        // The doubt belongs to the first account and waits there.
+        assert_eq!(notice(&lab), "");
+        lab.app.switch(&lab.ctx.clone(), 1);
+        wait_for_slot(&mut lab);
+        assert_eq!((lab.app.settings.active, notice(&lab)), (1, DELETE_UNKNOWN));
+        assert!(lab.app.model.error);
+        lab.app.local.take().unwrap().finish();
+    }
+}
+
+#[test]
+fn a_lock_waits_for_the_answer_about_a_chat_and_tells_it_later() {
+    for (result, told) in [
+        (Err(Failure::Unconfirmed), DELETE_UNKNOWN),
+        (Err(Failure::Partly(true)), removal::REST_LEFT),
+        (Err(Failure::Partly(false)), removal::REST_UNKNOWN),
+        // Nothing was sent, although the user had confirmed it.
+        (Err(Failure::Stale), NOT_DELETED),
+        (Ok(true), ""),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut lab, request, ticket) = sent(&temp);
+        network::attach_idle_worker(&mut lab);
+        lab.app.lock(&lab.ctx.clone());
+        assert_eq!(ticket.strong_count(), 0);
+        poll(&mut lab);
+        assert_eq!(lab.app.protection, Some(AfterSave::Lock));
+        assert!(lab.app.client.is_some() && lab.app.local.is_some());
+        arrives(&mut lab, request, result);
+        wait_for_slot(&mut lab);
+        assert!(lab.app.client.is_none());
+        unlock(&mut lab);
+        assert_eq!(
+            (notice(&lab), lab.app.model.error),
+            (told, !told.is_empty())
+        );
+        // It is told once.
+        assert!(lab.app.advice.is_empty());
+        lab.app.local.take().unwrap().finish();
+    }
+}
+
+#[test]
+fn closing_the_program_waits_for_the_answer_about_a_chat() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, request, ticket) = sent(&temp);
+    network::attach_idle_worker(&mut lab);
+    let ctx = lab.ctx.clone();
+    lab.app.request_protection(&ctx, AfterSave::Close);
+    poll(&mut lab);
+    assert_eq!(ticket.strong_count(), 0);
+    assert!(!lab.app.joining && lab.app.protection == Some(AfterSave::Close));
+    arrives(&mut lab, request, Ok(true));
+    wait_for_slot(&mut lab);
+    assert!(lab.app.joining);
+    lab.app.client.take().unwrap().shutdown().unwrap();
+    lab.app.local.take().unwrap().finish();
+}
+
+/// Without a worker no answer can come, and without a disk no lock can end.
+#[test]
+fn a_lock_which_cannot_wait_leaves_a_doubt() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, ..) = sent(&temp);
+    lab.app.lock(&lab.ctx.clone());
+    wait_for_slot(&mut lab);
+    unlock(&mut lab);
+    assert_eq!(notice(&lab), DELETE_UNKNOWN);
+    lab.app.local.take().unwrap().finish();
+
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, ..) = sent(&temp);
+    lab.app.save_error = true;
+    lab.app.lock(&lab.ctx.clone());
+    assert_eq!(lab.app.shield, Some(AfterSave::Lock));
+    assert!(lab.app.model.removal.is_none() && notice(&lab).contains(DELETE_UNKNOWN));
+    lab.app.local.take().unwrap().finish();
+}
+
+/// One click without a further frame, in which the worker could answer it.
+fn press(lab: &mut Lab, label: &str) {
+    lab.draw(vec![]);
+    let out = lab.draw(vec![]);
+    let place = out.shapes.iter().find_map(|s| match &s.shape {
+        Shape::Text(t) if t.galley.text() == label => Some(crate::text_layout_bounds(t).center()),
+        _ => None,
+    });
+    let pos = place.unwrap();
+    let button = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Default::default(),
+    };
+    lab.draw(vec![Event::PointerMoved(pos), button(true)]);
+    lab.draw(vec![button(false)]);
+}
+
+/// Otherwise either would wait behind every part of a long history.
+#[test]
+fn leaving_the_network_or_the_session_stops_a_deletion() {
+    for (page, button) in [
+        (Page::Settings, "Отключиться от сети"),
+        (Page::SignOut, "Завершить этот сеанс"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut lab, request, ticket) = sent(&temp);
+        network::attach_idle_worker(&mut lab);
+        lab.viewport.y = 2400.;
+        lab.app.go(page);
+        lab.draw(vec![]);
+        assert_eq!(ticket.strong_count(), 1);
+        press(&mut lab, button);
+        assert_eq!(ticket.strong_count(), 0, "{button}");
+        // The worker still answers before it leaves.
+        assert!(lab.app.model.removal.is_some());
+        arrives(&mut lab, request, Err(Failure::Stale));
+        assert!(notice(&lab).starts_with(NOT_DELETED));
+        lab.app.client.take().unwrap().shutdown().unwrap();
+        lab.app.local.take().unwrap().finish();
     }
 }

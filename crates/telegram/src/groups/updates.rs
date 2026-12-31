@@ -121,6 +121,11 @@ impl Loaded {
         peer.0 > 0 || self.0.get(&peer).is_some_and(|group| group.can_mute())
     }
 
+    pub(crate) fn can_mark(&self, peer: PeerId, unread: bool) -> bool {
+        let group = self.0.get(&peer);
+        peer.0 > 0 || group.is_some_and(|group| group.can_mark(peer, unread))
+    }
+
     pub(crate) fn changes(&mut self, batch: &UpdateAndPeers, owner: i64) -> Option<Event> {
         if self.0.is_empty() {
             return None;

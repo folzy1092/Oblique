@@ -794,6 +794,10 @@ pub enum Failure {
     Protocol,
     #[error("The action could not be confirmed. Check the conversation")]
     Unconfirmed,
+    /// A part of a long history is deleted for certain. True if the rest of it
+    /// certainly is not, false if nobody knows.
+    #[error("Only a part of the history is known to be deleted")]
+    Partly(bool),
     #[error("Resolve pending messages before signing out")]
     Pending,
     #[error("The server could not complete this request")]

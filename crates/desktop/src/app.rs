@@ -308,6 +308,9 @@ impl App {
         self.model.draft_changed = false;
         true
     }
+    fn removing(&self) -> bool {
+        self.model.removal.as_ref().is_some_and(|r| r.busy())
+    }
     fn keep_advice(&mut self) {
         if let Some(advice) = self.model.last_advice() {
             self.advice.insert(self.model.scope.account.0, advice);
@@ -411,6 +414,11 @@ impl App {
             self.model.revoke_contact_change();
             crate::chats::poll::cancel(&mut self.model);
             self.model.revoke_group();
+        }
+        // The answer is told to the account which has asked for it.
+        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_)) && self.removing() {
+            self.model.fail(crate::chats::removal::WAIT);
+            return;
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
@@ -557,6 +565,7 @@ impl App {
         self.entry.zeroize();
         self.repeat.zeroize();
         self.model.qr = None;
+        crate::chats::removal::cancel(&mut self.model);
         self.model.commands.clear();
         self.player = Default::default();
         forget_inputs(ctx);
@@ -617,11 +626,12 @@ impl App {
         };
         // Keep the UI covered while jobs settle. Continue reading send
         // acknowledgements until every submitted composer has a known fate.
+        // The end of a chat is told as well, or remains a doubt after the lock.
         if self.pending.is_some()
             || self.job.is_some()
             || self.wizard.busy()
             || self.updates.busy()
-            || (self.client.is_some() && !self.model.send_requested.is_empty())
+            || (self.client.is_some() && (!self.model.send_requested.is_empty() || self.removing()))
         {
             return;
         }
@@ -689,6 +699,7 @@ impl App {
         self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
+        crate::chats::removal::cancel(&mut self.model);
         self.keep_advice();
         self.model = Model::new(Scope {
             account: AccountId(1),
@@ -1569,6 +1580,7 @@ impl App {
         }
         if self.client.is_some() && self.model.auth == Auth::Authorized {
             if p.action(ui, "Отключиться от сети", false).clicked() {
+                crate::chats::removal::withdraw(&mut self.model);
                 self.submit(Command::Disconnect);
                 self.back();
             } else if p.action(ui, "Завершить этот сеанс…", false).clicked() {
@@ -1978,6 +1990,7 @@ impl App {
                     } else if p.action(ui, "Завершить этот сеанс", false).clicked()
                     {
                         self.model.drop_group();
+                        crate::chats::removal::withdraw(&mut self.model);
                         self.submit(Command::Logout);
                         self.back();
                     }

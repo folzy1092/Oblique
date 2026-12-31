@@ -76,7 +76,7 @@ impl Connected<'_> {
         let gone = match removal {
             ChatRemoval::Leave => self.leave(peer, target, ticket).await?,
             ChatRemoval::Delete => {
-                self.delete_history(target, ticket).await?;
+                self.delete_history(peer, target, ticket).await?;
                 true
             }
         };
@@ -170,7 +170,23 @@ impl Connected<'_> {
         Ok(())
     }
 
-    async fn delete_history(&mut self, target: PeerRef, ticket: &Weak<()>) -> Result<(), Failure> {
+    async fn delete_history(
+        &mut self,
+        peer: PeerId,
+        target: PeerRef,
+        ticket: &Weak<()>,
+    ) -> Result<(), Failure> {
+        let result = self.delete_parts(target, ticket).await;
+        if let Err(Failure::Partly(_) | Failure::Unconfirmed) = result {
+            // No update names the messages which are gone, so the window has to
+            // load the chat again. Every other error either comes before the
+            // first part or ends the connection with everything it has loaded.
+            self.reset_history(Some(peer)).await?;
+        }
+        result
+    }
+
+    async fn delete_parts(&mut self, target: PeerRef, ticket: &Weak<()>) -> Result<(), Failure> {
         let request = f::messages::DeleteHistory {
             just_clear: false,
             revoke: false,
@@ -180,40 +196,50 @@ impl Connected<'_> {
             max_date: None,
         };
         for part in 0..PARTS {
-            let answer = async {
-                confirmed(ticket).await?;
-                self.wire.invoke(&request).await.map_err(Failure::from)
-            };
-            let e::messages::AffectedHistory::History(ack) = match answer.await {
-                Ok(ack) => ack,
-                Err(Failure::Server) => return Err(Failure::Unconfirmed),
+            match self.delete_part(&request, ticket).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => (),
                 // Some of the messages are already gone. Only a lost connection
                 // keeps its own name, because it also has to be opened again.
+                Err(Failure::Unconfirmed) if part > 0 => return Err(Failure::Partly(false)),
                 Err(error @ (Failure::Stale | Failure::Denied | Failure::FloodWait(_)))
                     if part > 0 =>
                 {
                     if let Failure::FloodWait(seconds) = error {
                         self.scoped_wait(seconds, None)?;
                     }
-                    return Err(Failure::Unconfirmed);
+                    return Err(Failure::Partly(true));
                 }
                 Err(error) => return Err(error),
-            };
-            if ack.pts <= 0 || !(0..=ack.pts).contains(&ack.pts_count) || ack.offset < 0 {
-                return Err(Failure::Unconfirmed);
-            }
-            // Grammers 0.12 does not deliver this answer to the socket queue. Pass
-            // the counters through the same check for gaps and for duplicates.
-            let affected = t::messages::AffectedMessages {
-                pts: ack.pts,
-                pts_count: ack.pts_count,
-            };
-            let affected = Box::new(UpdatesLike::AffectedMessages(affected));
-            self.update(affected).await?;
-            if ack.offset == 0 {
-                return Ok(());
             }
         }
-        Err(Failure::Unconfirmed)
+        Err(Failure::Partly(true))
+    }
+
+    /// Returns whether nothing is left after it.
+    async fn delete_part(
+        &mut self,
+        request: &f::messages::DeleteHistory,
+        ticket: &Weak<()>,
+    ) -> Result<bool, Failure> {
+        confirmed(ticket).await?;
+        let answer = self.wire.invoke(request).await.map_err(Failure::from);
+        let e::messages::AffectedHistory::History(ack) = answer.map_err(|error| match error {
+            // It says nothing about what the server had done before.
+            Failure::Server => Failure::Unconfirmed,
+            error => error,
+        })?;
+        if ack.pts <= 0 || !(0..=ack.pts).contains(&ack.pts_count) || ack.offset < 0 {
+            return Err(Failure::Unconfirmed);
+        }
+        // Grammers 0.12 does not deliver this answer to the socket queue. Pass
+        // the counters through the same check for gaps and for duplicates.
+        let affected = t::messages::AffectedMessages {
+            pts: ack.pts,
+            pts_count: ack.pts_count,
+        };
+        let affected = Box::new(UpdatesLike::AffectedMessages(affected));
+        self.update(affected).await?;
+        Ok(ack.offset == 0)
     }
 }

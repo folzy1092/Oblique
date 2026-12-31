@@ -187,8 +187,8 @@ fn a_read_chat_without_loaded_messages_keeps_only_what_came_later() {
 fn reading_is_asked_once_and_only_when_there_is_something_to_read() {
     let mut m = model();
     m.dialogs[1].unread = 2;
-    m.dialogs[1].read_inbox_max_id = MessageId(4);
-    m.mark_read(B, MessageId(4));
+    m.dialogs[1].read_inbox_max_id = MessageId(3);
+    m.mark_read(B, MessageId(3));
     assert!(m.commands.is_empty());
     m.dialogs[1].read_inbox_max_id = MessageId(0);
     m.mark_read(B, MessageId(4));
@@ -209,4 +209,140 @@ fn reading_is_asked_once_and_only_when_there_is_something_to_read() {
     assert_eq!(m.dialog(B).unwrap().unread, 2);
     m.mark_read(B, MessageId(4));
     assert_eq!(m.commands.len(), 1);
+}
+
+/// The server says that everything is read, but its count says otherwise.
+#[test]
+fn a_count_without_unread_messages_is_cleared_here_alone() {
+    let stale = |m: &mut Model| {
+        m.dialogs[1].unread = 3;
+        m.dialogs[1].read_inbox_max_id = m.dialogs[1].top_message;
+    };
+    let mut m = model();
+    stale(&mut m);
+    let top = m.dialogs[1].top_message;
+    assert!(m.can_read(m.dialog(B).unwrap()));
+    m.mark_read(B, top);
+    assert!(m.dialog(B).unwrap().unread == 0 && m.commands.is_empty());
+
+    // A page of the list has brought newer messages since the menu opened.
+    let mut m = model();
+    stale(&mut m);
+    m.dialogs[1].top_message = MessageId(top.0 + 5);
+    m.mark_read(B, top);
+    assert!(m.dialog(B).unwrap().unread == 3 && m.commands.is_empty());
+
+    // After a gap nobody knows whether newer ones exist.
+    let mut m = model();
+    m.ingest(m.scope, Event::HistoryReset { peer: Some(B) });
+    m.commands.clear();
+    stale(&mut m);
+    assert!(!m.can_read(m.dialog(B).unwrap()));
+    m.mark_read(B, top);
+    assert!(m.dialog(B).unwrap().unread == 3 && m.commands.is_empty());
+}
+
+fn listed(id: i64) -> Dialog {
+    Dialog {
+        group: None,
+        peer: PeerId(id),
+        title: "Чат".into(),
+        preview: String::new(),
+        top_message: MessageId(4),
+        read_inbox_max_id: MessageId(4),
+        unread: 0,
+        unread_mark: Some(false),
+        pinned: false,
+        mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
+        archived: false,
+    }
+}
+
+fn page(m: &mut Model, peers: &[i64]) {
+    let page = Event::Dialogs {
+        archived: false,
+        dialogs: peers.iter().copied().map(listed).collect(),
+        more: true,
+    };
+    m.ingest(m.scope, page);
+}
+
+fn looked_up(m: &Model) -> Vec<(u64, PeerId)> {
+    let asked = m.commands.iter().filter_map(|command| match command {
+        Command::PeerDialog { request, peer } => Some((*request, *peer)),
+        _ => None,
+    });
+    asked.collect()
+}
+
+const FOUND: PeerId = PeerId(77);
+const NEXT: PeerId = PeerId(78);
+
+/// A chat outside the pages, asked for by a choice in the contacts.
+fn asked() -> (Model, u64) {
+    let mut m = model();
+    m.pages = Default::default();
+    m.open_contact(FOUND);
+    let [(request, FOUND)] = looked_up(&m)[..] else {
+        panic!("expected a request")
+    };
+    (m, request)
+}
+
+#[test]
+fn a_gone_chat_does_not_wait_behind_the_pages_when_it_returns() {
+    let (mut m, request) = asked();
+    m.commands.clear();
+    let dialog = listed(FOUND.0);
+    m.ingest(m.scope, Event::PeerDialog { request, dialog });
+    assert!(m.dialog(FOUND).is_some());
+    m.forget_chat(FOUND);
+    // Nor is it opened any more.
+    assert_eq!(m.contacts.take_ready(), None);
+    page(&mut m, &[77, 78]);
+    page(&mut m, &[79, 80]);
+    let order = m.dialogs.iter().map(|d| d.peer.0).filter(|id| *id > 70);
+    assert_eq!(order.collect::<Vec<_>>(), [77, 78, 79, 80]);
+    consistent(&m);
+}
+
+/// A refused choice has nothing to say about a chat which is gone.
+#[test]
+fn an_older_refusal_goes_with_its_chat() {
+    let (mut m, request) = asked();
+    let error = Failure::Denied;
+    m.ingest(m.scope, Event::PeerDialogFailed { request, error });
+    page(&mut m, &[77, 78]);
+    m.forget_chat(NEXT);
+    assert_eq!(m.contacts.refused(), Some((FOUND, error)));
+    m.forget_chat(FOUND);
+    assert_eq!(m.contacts.refused(), None);
+}
+
+/// A page brought the chat first, so the answer is not needed any more.
+#[test]
+fn a_request_for_a_gone_chat_neither_waits_nor_blocks_the_next_one() {
+    for (sent, next) in [(false, None), (false, Some(NEXT)), (true, None)] {
+        let (mut m, request) = asked();
+        if sent {
+            m.commands.clear();
+        }
+        page(&mut m, &[77]);
+        if let Some(next) = next {
+            m.open_contact(next);
+        }
+        m.forget_chat(FOUND);
+        assert_eq!(m.contacts.opening(), next);
+        let asked: Vec<_> = looked_up(&m).into_iter().map(|(_, peer)| peer).collect();
+        assert_eq!(asked, Vec::from_iter(next));
+        // A late answer does not bring it back.
+        let dialog = listed(FOUND.0);
+        m.ingest(m.scope, Event::PeerDialog { request, dialog });
+        assert!(m.dialog(FOUND).is_none() && m.contacts.refused().is_none());
+        assert_eq!(m.contacts.opening(), next);
+        // The contacts can still be used.
+        m.open_contact(NEXT);
+        assert_eq!(m.contacts.opening(), Some(NEXT));
+        assert!(looked_up(&m).iter().any(|(_, peer)| *peer == NEXT));
+    }
 }

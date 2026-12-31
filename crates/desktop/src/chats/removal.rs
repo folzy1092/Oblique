@@ -3,8 +3,9 @@
 //! 005e8da8, boxes/moderate_messages_box.cpp. One answer belongs to one chat of
 //! one connection and is used once. Nothing is ever repeated by itself.
 use super::active_window;
-use crate::{model::Model, theme::Palette};
+use crate::{model::Model, streamer::Hide, theme::Palette};
 use eframe::egui::{self, Button, Context, Id, Key, PointerButton, Response, RichText};
+use oblique_telegram::contact_projection::blank;
 use oblique_telegram::{
     Auth, ChatRemoval, Command, Dialog, Failure, GroupInfo, GroupKind, GroupRole, PeerId, Scope,
 };
@@ -83,6 +84,13 @@ impl Kind {
         }
     }
 
+    fn refused(self) -> &'static str {
+        match self {
+            Self::Person => NOT_DELETED,
+            _ => NOT_LEFT,
+        }
+    }
+
     fn unknown(self) -> &'static str {
         match self {
             Self::Person => DELETE_UNKNOWN,
@@ -95,6 +103,19 @@ pub(crate) const LEAVE_UNKNOWN: &str =
     "Неизвестно, вышли ли вы из чата. Проверьте список чатов, прежде чем повторять.";
 pub(crate) const DELETE_UNKNOWN: &str = "Неизвестно, удалился ли чат. Часть переписки могла исчезнуть. \
                               Проверьте чат, прежде чем повторять.";
+pub(crate) const REST_LEFT: &str = "Удалена только часть переписки, остальное осталось в чате. \
+                              Чтобы удалить и его, повторите удаление.";
+pub(crate) const REST_UNKNOWN: &str = "Часть переписки удалена. Удалилось ли остальное, неизвестно. \
+                              Проверьте чат, прежде чем повторять.";
+/// Each of them can stay true about one chat after an action in another one.
+const DOUBTS: [&str; 4] = [LEAVE_UNKNOWN, DELETE_UNKNOWN, REST_LEFT, REST_UNKNOWN];
+pub(crate) const NOT_DELETED: &str = "Удалить чат не удалось.";
+pub(crate) const NOT_LEFT: &str = "Выйти из чата не удалось.";
+/// Said after good news, right before such a doubt.
+const OTHER: &str = "Остался вопрос по другому чату.";
+/// Another account cannot be opened before the answer.
+pub(crate) const WAIT: &str = "Дождитесь ответа о чате и выберите аккаунт ещё раз.";
+const HIDDEN: &str = "Имя скрыто. Чтобы подтвердить, выключите режим стримера.";
 const UNSENT: &str = "В чате есть неотправленные сообщения. Сначала отправьте или удалите их.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -147,8 +168,6 @@ pub(crate) struct Removal {
     peer: PeerId,
     kind: Kind,
     title: Zeroizing<String>,
-    /// Another loaded chat has the same name.
-    twin: bool,
     state: State,
 }
 
@@ -174,6 +193,11 @@ impl Removal {
         self.peer == peer && self.sent().is_some()
     }
 
+    /// Whether any request is waiting for its answer.
+    pub(crate) fn busy(&self) -> bool {
+        self.sent().is_some()
+    }
+
     pub(crate) fn visible(&self) -> bool {
         !matches!(self.state, State::Sent { hidden: true, .. })
     }
@@ -190,19 +214,69 @@ pub(super) fn ask(m: &mut Model, peer: PeerId, kind: Kind) {
         m.warn(UNSENT);
         return;
     }
-    let mut others = m.dialogs.iter().filter(|other| other.peer != peer);
-    let twin = others.any(|other| other.title == *title);
     m.removal = Some(Removal {
         scope: m.scope,
         peer,
         kind,
         title,
-        twin,
         state: State::Asking {
             opened: None,
             ready: false,
         },
     });
+}
+
+/// The request about a chat and its ticket, after a question and its answer.
+#[cfg(test)]
+pub(crate) fn confirmed(m: &mut Model, peer: PeerId) -> (u64, std::sync::Weak<()>) {
+    let Some(Offer::Ask(kind)) = m.dialog(peer).and_then(|d| offer(m, d)) else {
+        panic!("nothing to ask")
+    };
+    ask(m, peer, kind);
+    accept(m);
+    let Some(Command::RemoveChat {
+        request,
+        ref ticket,
+        ..
+    }) = m.commands.pop()
+    else {
+        panic!("no request")
+    };
+    (request, ticket.clone())
+}
+
+/// Every doubt which is still shown, with its chat. Nobody knows the chat after
+/// a lock, because the identifiers are not kept over it.
+fn doubts(m: &mut Model) -> &mut Vec<(Option<PeerId>, &'static str)> {
+    let shown = m.notice.as_deref().unwrap_or_default();
+    m.removal_doubts.retain(|(_, text)| shown.contains(text));
+    &mut m.removal_doubts
+}
+
+fn doubt(m: &mut Model, peer: PeerId, text: &'static str) {
+    doubts(m).push((Some(peer), text));
+    m.warn(text);
+}
+
+/// The notice comes back after a lock or a change of the account.
+pub(crate) fn recalled(m: &mut Model) {
+    m.removal_doubts = DOUBTS.map(|text| (None, text)).into();
+    doubts(m);
+}
+
+/// This chat is about to have an answer of its own. What is said about the
+/// others stays.
+fn settle(m: &mut Model, peer: PeerId) {
+    let left = doubts(m);
+    let own: Vec<_> = left.extract_if(.., |(p, _)| *p == Some(peer)).collect();
+    let left: Vec<_> = left.iter().map(|(_, text)| *text).collect();
+    for (_, text) in own {
+        if !left.contains(&text) {
+            m.drop_advice(text);
+        }
+    }
+    m.drop_advice(NOT_DELETED);
+    m.drop_advice(NOT_LEFT);
 }
 
 fn accept(m: &mut Model) {
@@ -214,9 +288,7 @@ fn accept(m: &mut Model) {
         m.warn(UNSENT);
         return;
     }
-    // This request is going to have an answer of its own.
-    m.drop_advice(LEAVE_UNKNOWN);
-    m.drop_advice(DELETE_UNKNOWN);
+    settle(m, r.peer);
     let (request, ticket) = (m.next_edit_request(), Arc::new(()));
     m.commands.push(Command::RemoveChat {
         request,
@@ -256,14 +328,14 @@ pub(crate) fn withdraw(m: &mut Model) {
     }
 }
 
-/// The connection is gone, and with it the answer.
+/// The connection or the model is gone, and with it the answer.
 pub(crate) fn cancel(m: &mut Model) {
     let Some(r) = m.removal.take() else { return };
     let Some(request) = r.sent() else { return };
     let queued =
         |c: &Command| matches!(c, Command::RemoveChat { request: id, .. } if *id == request);
     if !m.commands.iter().any(queued) {
-        m.warn(r.kind.unknown());
+        doubt(m, r.peer, r.kind.unknown());
     }
 }
 
@@ -284,25 +356,30 @@ pub(crate) fn finished(m: &mut Model, request: u64, peer: PeerId, result: Result
         m.forget_chat(peer);
     }
     use Failure::*;
-    let good = result.is_ok();
-    let text: String = match result {
-        Ok(gone) => kind.done(gone).into(),
-        Err(Stale | State) => "Запрос не отправлен: подключение изменилось.".into(),
-        Err(Changed) => "Чат изменился, поэтому ничего не сделано.".into(),
+    let reason = match result {
+        Ok(gone) => {
+            let mut text = kind.done(gone).to_owned();
+            if !doubts(m).is_empty() {
+                text = format!("{text} {OTHER}");
+            }
+            return m.say(text);
+        }
+        Err(Stale | State) => "Запрос отменён до отправки.".into(),
+        Err(Changed) => "Чат изменился.".into(),
         Err(Pending) => UNSENT.into(),
         Err(Unsupported) if kind != Kind::Person => {
-            "Выйти из этого чата здесь нельзя. Владельцу сначала нужно передать права \
-             в другом клиенте Telegram."
-                .into()
+            "Владельцу сначала нужно передать права в другом клиенте Telegram.".into()
         }
         Err(
             error @ (Denied | FloodWait(_) | Busy | Stopped | Server | UnknownPeer | Input
             | Unsupported),
         ) => crate::errors::network(error),
+        Err(Partly(true)) => return doubt(m, peer, REST_LEFT),
+        Err(Partly(false)) => return doubt(m, peer, REST_UNKNOWN),
         // Everything else can also happen after Telegram has done it.
-        Err(_) => kind.unknown().into(),
+        Err(_) => return doubt(m, peer, kind.unknown()),
     };
-    if good { m.say(text) } else { m.warn(text) }
+    m.warn(format!("{} {reason}", kind.refused()));
 }
 
 /// Long enough for the second click of a double click on the menu item, and to
@@ -339,6 +416,10 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
         .removal
         .as_ref()
         .is_some_and(|r| r.kind != Kind::Group && !m.stored_composer(r.peer).is_empty());
+    let hide = m.removal.as_ref().map_or(Hide::default(), |r| {
+        let group = m.dialog(r.peer).and_then(|d| d.group.as_deref());
+        p.streamer.elsewhere(r.peer, group)
+    });
     let Some(r) = m.removal.as_mut().filter(|r| r.visible()) else {
         return;
     };
@@ -363,23 +444,22 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
             State::Sent { .. } => r.kind.working(),
         });
         // The only place in this file which shows the name of a chat.
-        ui.strong(format!(
-            "Аккаунт №{} · {}",
-            r.scope.account.0,
-            crate::model::short_line(&r.title, 60)
-        ));
-        if r.twin {
-            ui.weak(format!(
-                "Есть другой чат с таким названием. ID этого: {}",
-                r.peer.0
-            ));
+        let title = match crate::model::short_line(&r.title, 60) {
+            title if title.chars().all(blank) => "Без имени".into(),
+            title => title,
+        };
+        let account = r.scope.account.0;
+        ui.strong(format!("Аккаунт №{account} · {}", hide.name(&title)));
+        // Names can be alike. The number would give a hidden one away.
+        if !hide.name {
+            ui.monospace(format!("ID {}", r.peer.0));
         }
         let State::Asking { ready, .. } = r.state else {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Ждём ответа Telegram.");
             });
-            ui.label("Закрытие окна не отменит запрос.");
+            ui.label("Закрытие этого сообщения не отменит запрос.");
             cancelled = ui.button("Закрыть").clicked();
             return;
         };
@@ -387,12 +467,19 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
         if draft {
             ui.colored_label(p.danger, "Черновик этого чата тоже удалится.");
         }
+        // Nobody could tell which chat it would be.
+        if hide.name {
+            ui.label(HIDDEN);
+        }
         ui.horizontal_wrapped(|ui| {
             let cancel = ui.button("Отмена");
             if first {
                 cancel.request_focus();
             }
             cancelled = pressed(ctx, &cancel);
+            if hide.name {
+                return;
+            }
             let label = RichText::new(r.kind.accept()).color(p.danger);
             let accept = ui.add_enabled(ready, Button::new(label));
             // The clicks before this one were meant for something else.

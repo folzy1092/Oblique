@@ -142,6 +142,95 @@ fn reading_and_marking_follow_the_answers_of_the_server() {
     }
 }
 
+/// The server keeps the row, its messages and its mark after leaving.
+#[test]
+fn a_left_ordinary_group_can_still_be_marked_as_read() {
+    for (unread, marked) in [(4, false), (0, true), (4, true)] {
+        let mut x = Screen::new();
+        x.row(GROUP).unread = unread;
+        x.row(GROUP).unread_mark = Some(marked);
+        x.tell(Event::Groups(vec![(GROUP, GroupInfo::Left.into())]));
+        x.open(GROUP);
+        assert_eq!(offered(&x), [Some((READ, true)), None]);
+        x.choose(READ);
+        let read = x.m.commands.iter().any(
+            |c| matches!(c, Command::Read { peer, through: MessageId(70), .. } if *peer == GROUP),
+        );
+        let mark = x.m.commands.iter().any(
+            |c| matches!(c, Command::MarkUnread { peer, unread: false, .. } if *peer == GROUP),
+        );
+        assert_eq!((read, mark), (unread > 0, marked));
+    }
+    // Nothing can be marked as unread there, not even from an older menu.
+    let mut x = Screen::new();
+    x.open(GROUP);
+    x.row(GROUP).unread = 1;
+    x.tell(Event::Groups(vec![(GROUP, GroupInfo::Left.into())]));
+    assert_eq!(x.enabled(UNREAD), Some(false));
+    x.tap(Key::Escape);
+    x.row(GROUP).unread = 0;
+    x.open(GROUP);
+    assert_eq!(offered(&x), [None, None]);
+    // A left channel has no row of its own any more.
+    x.tap(Key::Escape);
+    x.row(CHANNEL).unread = 4;
+    x.tell(Event::Groups(vec![(CHANNEL, GroupInfo::Left.into())]));
+    x.open(CHANNEL);
+    assert_eq!(offered(&x), [None, None]);
+}
+
+/// Every unread message is read already, only the count was left behind.
+#[test]
+fn a_stale_count_is_cleared_by_its_item() {
+    let mut x = Screen::new();
+    x.row(PERSON).unread = 3;
+    x.row(PERSON).read_inbox_max_id = MessageId(70);
+    x.open(PERSON);
+    x.choose(READ);
+    assert!(x.row(PERSON).unread == 0 && x.m.commands.is_empty());
+    // After a gap newer messages may exist, so the item could do nothing.
+    x.row(PERSON).unread = 3;
+    x.tell(Event::HistoryReset { peer: Some(PERSON) });
+    x.open(PERSON);
+    assert_eq!(offered(&x)[0], Some((READ, false)));
+}
+
+/// A pin or a mark would reach the chat after its end.
+#[test]
+fn a_chat_which_is_being_removed_offers_nothing_else() {
+    const ITEMS: [&str; 4] = ["Закрепить", "В архив", "Отключить уведомления", UNREAD];
+    let mut x = Screen::new();
+    x.open(PERSON);
+    let places = ITEMS.map(|label| x.area(label).left_center());
+    assert!(ITEMS.iter().all(|label| x.enabled(label) == Some(true)));
+    x.tap(Key::Escape);
+    x.ask(PERSON, DELETE);
+    x.choose(ERASE);
+    let sent = x.sent();
+    x.choose("Закрыть");
+    // The first menu was already open when the removal began.
+    let removal = x.m.removal.take();
+    x.open(PERSON);
+    x.m.removal = removal;
+    x.settle();
+    for place in places {
+        assert_eq!(ITEMS.map(|label| x.area(label).left_center()), places);
+        assert!(ITEMS.iter().all(|label| x.enabled(label) == Some(false)));
+        x.click(place + vec2(20., 0.), PointerButton::Primary);
+        x.settle();
+        assert!(x.m.commands.is_empty());
+        x.open(PERSON);
+    }
+    // Other chats are not concerned.
+    x.tap(Key::Escape);
+    x.open(GROUP);
+    assert!(ITEMS.iter().all(|label| x.enabled(label) == Some(true)));
+    x.tap(Key::Escape);
+    x.answer(&sent, Err(Failure::Denied));
+    x.open(PERSON);
+    assert!(ITEMS.iter().all(|label| x.enabled(label) == Some(true)));
+}
+
 /// A message which arrives while the menu is open has not been seen in it.
 #[test]
 fn only_messages_known_when_the_menu_opened_are_read() {

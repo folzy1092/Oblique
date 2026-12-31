@@ -320,6 +320,26 @@ impl Model {
         None
     }
 
+    /// The account has just left or deleted this chat. An answer which is still
+    /// on its way finds nobody who waits for it.
+    pub(super) fn forget_found(&mut self, peer: PeerId) {
+        let contacts = &mut self.contacts;
+        contacts.apart.remove(&peer);
+        contacts.ready.take_if(|ready| *ready == peer);
+        contacts.refused.take_if(|(refused, _)| *refused == peer);
+        let Some(lookup) = &mut contacts.lookup else {
+            return;
+        };
+        lookup.wanted.take_if(|wanted| *wanted == peer);
+        let (request, sent) = (lookup.request, lookup.sent);
+        let queued =
+            |c: &Command| matches!(c, Command::PeerDialog { request: id, .. } if *id == request);
+        if sent == peer && self.commands.iter().any(queued) {
+            self.commands.retain(|command| !queued(command));
+            self.settle_lookup(request);
+        }
+    }
+
     /// Neither the page state nor the server's offsets change here.
     fn insert_found(&mut self, dialog: Dialog) -> bool {
         // A row from a page may already have received live updates.

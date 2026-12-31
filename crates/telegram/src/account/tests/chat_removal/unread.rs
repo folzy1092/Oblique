@@ -156,3 +156,19 @@ async fn a_mark_is_refused_where_it_belongs_to_topics_or_to_nobody() {
         assert!(events.try_recv().is_err());
     }
 }
+
+/// The server keeps the row of a left ordinary group, and with it the mark.
+#[tokio::test]
+async fn a_left_ordinary_group_can_only_lose_its_mark() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let left = list(group(|g| g.left = true), channel(|_| {}));
+    let (script, bodies, _) = recorded(vec![left, marked(Ok(true))], 0);
+    let mut c = timed(&a, script, &mut events).await;
+    assert_eq!(
+        c.command(mark(GROUP, true)).await,
+        Err(Failure::Unsupported)
+    );
+    assert_eq!(bodies.lock().unwrap().len(), 1);
+    c.command(mark(GROUP, false)).await.unwrap();
+    assert_eq!(done(&mut events), (GROUP, false));
+}

@@ -593,35 +593,41 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     let items = chat_menu::Items::of(m, d);
                     response.context_menu(|ui| {
                         let opened = items.opened(ui);
-                        if ui
-                            .button(if d.pinned {
+                        let item = |ui: &mut Ui, label: &str| {
+                            ui.add_enabled(items.free(), egui::Button::new(label))
+                                .clicked()
+                        };
+                        if item(
+                            ui,
+                            if d.pinned {
                                 "Открепить"
                             } else {
                                 "Закрепить"
-                            })
-                            .clicked()
-                        {
+                            },
+                        ) {
                             m.commands.push(Command::PinDialog {
                                 peer: d.peer,
                                 pinned: !d.pinned,
                             });
                             ui.close();
                         }
-                        if ui
-                            .button(if d.archived {
+                        if item(
+                            ui,
+                            if d.archived {
                                 "Вернуть из архива"
                             } else {
                                 "В архив"
-                            })
-                            .clicked()
-                        {
+                            },
+                        ) {
                             m.commands.push(Command::Archive {
                                 peer: d.peer,
                                 archived: !d.archived,
                             });
                             ui.close();
                         }
-                        if let Some(change) = mute_menu::show(ui, notifies, muting, now) {
+                        if let Some(change) =
+                            mute_menu::show(ui, notifies, muting, items.free(), now)
+                        {
                             mute = Some((d.peer, change));
                         }
                         if let Some(picked) = opened.mark(ui, items) {
@@ -1560,7 +1566,8 @@ fn pane(
             }
             ui.add_enabled_ui(m.drafts_ready, |ui| {
                 crate::paste_guard::warning(ui, m, peer, p);
-                if unavailable {
+                let removing = m.removing(peer);
+                if unavailable || removing {
                     // A local warning can still discard a transient edit.
                     ui.disable();
                 }
@@ -1598,7 +1605,11 @@ fn pane(
                                 .event_filter(chat_keys::EDIT_KEYS)
                                 .desired_rows(1)
                                 .font(egui::FontId::proportional(16.))
-                                .hint_text("Сообщение…")
+                                .hint_text(if removing {
+                                    "Ждём ответа Telegram о чате…"
+                                } else {
+                                    "Сообщение…"
+                                })
                                 .desired_width(width - padding.sum().x)
                                 .char_limit(indicators::TEXT_LIMIT)
                                 .frame(Frame::NONE);

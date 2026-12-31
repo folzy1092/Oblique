@@ -19,6 +19,8 @@ enum Mark {
 #[derive(Clone, Copy)]
 pub(super) struct Items {
     mark: Option<Mark>,
+    /// Whether the chat could be marked as read, and as unread.
+    can: [bool; 2],
     marking: bool,
     removal: Option<Offer>,
     /// Set while an answer about some chat is on its way. True for this chat.
@@ -35,17 +37,19 @@ impl Items {
     pub(super) fn of(m: &Model, d: &Dialog) -> Self {
         // As with mutes, a forum keeps its marks in topics, and a group which
         // is not known for certain may turn out to be one.
-        let markable = match d.group.as_deref() {
+        let markable = |unread| match d.group.as_deref() {
             None => d.peer.0 > 0,
-            Some(group) => group.can_mute(),
+            Some(group) => group.can_mark(d.peer, unread),
         };
-        let mark = if unread_badge::is_unread(d.unread, d.unread_mark) {
+        let unread = unread_badge::is_unread(d.unread, d.unread_mark);
+        let mark = if unread {
             Mark::Read(d.top_message)
         } else {
             Mark::Unread
         };
         Self {
-            mark: markable.then_some(mark),
+            mark: markable(!unread).then_some(mark),
+            can: [markable(false) && m.can_read(d), markable(true)],
             marking: m.marking(d.peer),
             removal: removal::offer(m, d),
             removing: m.removal.as_ref().map(|r| r.pending(d.peer)),
@@ -56,19 +60,29 @@ impl Items {
         mute_menu::opened(ui, "chat-items", self)
     }
 
+    /// Pins, mutes and marks would reach the chat after its end.
+    pub(super) fn free(self) -> bool {
+        self.removing != Some(true)
+    }
+
     pub(super) fn mark(self, ui: &mut Ui, now: Self) -> Option<Choice> {
-        let (label, choice) = match self.mark? {
-            _ if now.marking => ("Меняем отметку…", None),
-            Mark::Read(through) => ("Пометить прочитанным", Some(Choice::Read(through))),
-            Mark::Unread => ("Пометить непрочитанным", Some(Choice::Unread)),
+        let [read, unread] = now.can;
+        let (label, allowed, choice) = match self.mark? {
+            Mark::Read(through) => ("Пометить прочитанным", read, Choice::Read(through)),
+            Mark::Unread => ("Пометить непрочитанным", unread, Choice::Unread),
         };
-        let allowed = now.mark.is_some() && choice.is_some();
-        let button = ui.add_enabled(allowed, Button::new(label));
-        if !button.clicked() {
-            return None;
-        }
-        ui.close();
-        choice
+        let label = if now.marking {
+            "Меняем отметку…"
+        } else {
+            label
+        };
+        let allowed = allowed && !now.marking && now.free();
+        ui.add_enabled(allowed, Button::new(label))
+            .clicked()
+            .then(|| {
+                ui.close();
+                choice
+            })
     }
 
     pub(super) fn removal(self, ui: &mut Ui, now: Self, p: &Palette) -> Option<Choice> {

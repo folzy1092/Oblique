@@ -1087,9 +1087,7 @@ impl<'a> Connected<'a> {
                 peer,
                 unread,
             } => {
-                // As with mutes: a forum keeps marks in its topics, and a
-                // community has none.
-                if !self.groups.can_mute(peer) {
+                if !self.groups.can_mark(peer, unread) {
                     return Err(Failure::Unsupported);
                 }
                 let marks = &mut self.unread_marks;

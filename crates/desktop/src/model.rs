@@ -343,6 +343,7 @@ pub struct Model {
     pub shot: Option<crate::chats::shot::Shot>,
     pub poll: Option<crate::chats::poll::Panel>,
     pub(crate) removal: Option<crate::chats::removal::Removal>,
+    pub(crate) removal_doubts: Vec<(Option<PeerId>, &'static str)>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
     /// What chats inherit, as far as this connection knows.
@@ -412,6 +413,7 @@ impl Model {
             shot: None,
             poll: None,
             removal: None,
+            removal_doubts: vec![],
             auth: Auth::Offline,
             qr: None,
             notify_defaults: Default::default(),
@@ -793,10 +795,14 @@ impl Model {
         self.error &= !rest.is_empty();
         self.notice = (!rest.is_empty()).then_some(rest);
     }
-    const DOUBTS: [&str; 6] = [
+    const DOUBTS: [&str; 10] = [
         crate::chats::forward::UNCERTAIN,
         crate::chats::removal::LEAVE_UNKNOWN,
         crate::chats::removal::DELETE_UNKNOWN,
+        crate::chats::removal::REST_LEFT,
+        crate::chats::removal::REST_UNKNOWN,
+        crate::chats::removal::NOT_DELETED,
+        crate::chats::removal::NOT_LEFT,
         new_group::UNCERTAIN,
         new_group::NOT_CREATED,
         contacts::people::UNCERTAIN,
@@ -917,7 +923,7 @@ impl Model {
     }
     fn enqueue_send(&mut self, peer: PeerId, force_silent: bool) {
         // The message would open the chat again right after its deletion.
-        if self.removal.as_ref().is_some_and(|r| r.pending(peer)) {
+        if self.removing(peer) {
             self.warn("Дождитесь ответа о чате, прежде чем писать в него.");
             return;
         }
