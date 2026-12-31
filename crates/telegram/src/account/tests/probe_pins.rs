@@ -1,4 +1,5 @@
 // Review probes for PR 92. Synthetic data only. Not for merging.
+mod second;
 use super::*;
 use crate::{GroupInfo, GroupKind};
 use std::cell::Cell;

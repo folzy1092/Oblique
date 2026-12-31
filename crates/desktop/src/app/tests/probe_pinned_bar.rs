@@ -1,6 +1,7 @@
 // Review probes for PR 92. Synthetic data only. Not for merging.
 #![cfg(feature = "lab")]
 
+mod second;
 use super::*;
 use crate::chats::pinned_bar::{self, Pane};
 use egui::{Modifiers, MouseWheelUnit, PointerButton};
