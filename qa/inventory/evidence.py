@@ -104,6 +104,14 @@ def progress(features, project):
            "account-wide mute settings for the badges of chats without their own, scripted replies only")
     record("RPC.api.account.updateNotifySettings", "crates/telegram/src/mute_change.rs",
            "mute period of one chat with its other settings kept, scripted replies, no live acceptance")
+    record("Core.desktopNotify Core.soundNotify Core.notifyView", "crates/desktop/src/notification_policy.rs",
+           "own choices with the same defaults, one notification for each chat, native look unverified")
+    record("Core.nativeNotifications Core.flashBounceNotify", "crates/windows-shell/src/desktop/toasts.rs",
+           "Windows notifications and the flashing button, always on, no hardware check")
+    record("Core.workMode Core.closeBehavior", "crates/desktop/src/app/desktop.rs",
+           "window and tray together, the close button hides or quits, Windows only")
+    record("Core.includeMutedCounter", "crates/desktop/src/model/notices.rs",
+           "number for loaded chats outside the archive, muted chats optional")
     record("RPC.api.messages.markDialogUnread", "crates/telegram/src/unread_change.rs",
            "manual unread mark of one chat, counters untouched, scripted replies, no live acceptance")
     record("RPC.api.messages.getChats RPC.api.channels.getChannels",

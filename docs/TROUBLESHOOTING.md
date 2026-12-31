@@ -136,7 +136,7 @@ After unlocking and before connecting, choose **Настройки** → **Пе�
 → **Откатить перенос**. Review the effects before **Подтвердить откат**.
 Undo may also revert manual edits. After a write failure, check the result
 first. If **Проверить перенос** appears, review the changes before selecting
-**Завершить прерванный откат**. Keep the journal. Close Oblique before
+**Завершить прерванный откат**. Keep the journal. Quit Oblique before
 returning to MawGram. See the [offline walkthrough](FIRST_RUN.md#english).
 
 ### No sound

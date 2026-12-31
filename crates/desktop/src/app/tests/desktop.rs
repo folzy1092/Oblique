@@ -1,8 +1,9 @@
 //! OB-NOTIFY-01: what goes on while nobody looks at the window.
 use super::super::desktop::PRESSED;
 use super::*;
-use crate::desktop_shell::{Look, Shell, Signal};
+use crate::desktop_shell::{Autostart, Look, Obstacle, Shell, Signal};
 use crate::notices::Notice;
+use crate::notification_policy::{Choices, Level};
 use std::{cell::RefCell, rc::Rc};
 use tg::{Event as Update, MessageId, PeerId};
 
@@ -195,6 +196,9 @@ struct Desktop {
     signals: Vec<Signal>,
     no_tray: bool,
     ended: bool,
+    obstacle: Option<Obstacle>,
+    autostart: Option<Autostart>,
+    refused: bool,
 }
 
 struct Line(Stand);
@@ -220,6 +224,19 @@ impl Shell for Line {
     }
     fn signals(&mut self) -> Vec<Signal> {
         std::mem::take(&mut self.0.0.borrow_mut().signals)
+    }
+    fn obstacle(&self) -> Option<Obstacle> {
+        self.0.0.borrow().obstacle
+    }
+    fn autostart(&mut self) -> Option<Autostart> {
+        self.0.0.borrow().autostart
+    }
+    fn set_autostart(&mut self, on: bool) -> bool {
+        let mut desktop = self.0.0.borrow_mut();
+        if !desktop.refused {
+            desktop.autostart = Some(if on { Autostart::On } else { Autostart::Off });
+        }
+        !desktop.refused
     }
 }
 
@@ -904,4 +921,86 @@ fn the_stand_brings_every_kind_of_notification() {
     assert_eq!(text(&told[2][0]), "Новых сообщений: 3, чатов: 3");
     assert!(told[3].iter().all(|told| matches!(told, Told::Remove(_))));
     assert_eq!(told[3].len(), 2);
+}
+
+fn settings_texts(lab: &mut Lab) -> Vec<String> {
+    lab.app.go(Page::Settings);
+    lab.viewport = vec2(1000., 4000.);
+    lab.draw(vec![]);
+    let out = lab.draw(vec![]);
+    let texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
+        Shape::Text(text) => Some(text.galley.text().to_owned()),
+        _ => None,
+    });
+    texts.collect()
+}
+
+#[test]
+fn every_choice_can_be_made_in_the_settings_and_is_saved() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, stand) = profile(&temp);
+    stand.0.borrow_mut().autostart = Some(Autostart::Off);
+    let start = lab.app.settings.notices;
+    assert!(start.enabled && start.sound && start.count_muted && start.to_tray);
+    assert_eq!(start.level, Level::Full);
+    settings_texts(&mut lab);
+    for label in [
+        "Только имя",
+        "Со звуком",
+        "Учитывать чаты без уведомлений в числе на панели задач",
+        "При закрытии окна оставаться в трее",
+        "Уведомлять о новых сообщениях",
+    ] {
+        lab.click(label);
+    }
+    let chosen = Choices {
+        enabled: false,
+        level: Level::Name,
+        sound: false,
+        count_muted: false,
+        to_tray: false,
+        tray_told: false,
+    };
+    assert_eq!(lab.app.settings.notices, chosen);
+    // What a notification contains can be chosen only if there are any.
+    lab.click("Ни имени, ни текста");
+    assert_eq!(lab.app.settings.notices, chosen);
+    lab.click("Запускать вместе с Windows");
+    assert_eq!(stand.0.borrow().autostart, Some(Autostart::On));
+    assert!(lab.app.save_at.is_some());
+    lab.app.defer(AfterSave::ConfirmProfile);
+    wait_for_slot(&mut lab);
+    assert_eq!(saved_slot(&lab).notices, chosen);
+    lab.app.local.take().unwrap().finish();
+}
+
+#[test]
+fn the_settings_say_what_windows_does_not_allow() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = lab(&temp);
+    let any = |texts: &[String], part: &str| texts.iter().any(|text| text.contains(part));
+    // Nothing here can call the person, so there is nothing to choose.
+    let texts = settings_texts(&mut lab);
+    assert!(!any(&texts, "Уведомлять") && !any(&texts, "Запускать вместе"));
+    let stand = Stand::attach_empty(&mut lab);
+    let texts = settings_texts(&mut lab);
+    assert!(any(&texts, "Уведомлять") && !any(&texts, "Запускать вместе"));
+    assert!(!any(&texts, "параметрах Windows") && !any(&texts, "ярлыка"));
+    for (obstacle, part) in [
+        (Obstacle::Off, "параметрах Windows"),
+        (Obstacle::NoShortcut, "ярлыка"),
+    ] {
+        stand.0.borrow_mut().obstacle = Some(obstacle);
+        assert!(any(&settings_texts(&mut lab), part));
+    }
+    stand.0.borrow_mut().autostart = Some(Autostart::Blocked);
+    assert!(any(&settings_texts(&mut lab), "Диспетчере задач"));
+    lab.click("Запускать вместе с Windows");
+    assert_eq!(stand.0.borrow().autostart, Some(Autostart::Blocked));
+    stand.0.borrow_mut().autostart = Some(Autostart::Off);
+    stand.0.borrow_mut().refused = true;
+    lab.click("Запускать вместе с Windows");
+    assert_eq!(stand.0.borrow().autostart, Some(Autostart::Off));
+    let notice = lab.app.model.notice.as_deref().unwrap_or_default();
+    assert!(notice.contains("автозапуск"), "{notice}");
 }

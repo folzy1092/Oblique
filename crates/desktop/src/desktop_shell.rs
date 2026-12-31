@@ -36,6 +36,24 @@ pub enum Signal {
     Dismissed(u64),
 }
 
+/// Whether the program starts together with the system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Autostart {
+    Off,
+    On,
+    /// The person has forbidden it in the system itself.
+    Blocked,
+}
+
+/// Why the system shows no notifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Obstacle {
+    Off,
+    NoShortcut,
+}
+
 pub trait Shell {
     /// The icon is in the tray, so a hidden window can be brought back.
     fn tray(&self) -> bool;
@@ -46,6 +64,11 @@ pub trait Shell {
     /// Say at the icon that the program has not been closed.
     fn stays(&mut self);
     fn signals(&mut self) -> Vec<Signal>;
+    fn obstacle(&self) -> Option<Obstacle>;
+    /// `None` if this copy cannot be started that way.
+    fn autostart(&mut self) -> Option<Autostart>;
+    /// False if the system refuses.
+    fn set_autostart(&mut self, on: bool) -> bool;
 }
 
 /// The lines of the tray menu. `None` is a separator.
@@ -80,7 +103,7 @@ fn tip(look: &Look) -> String {
 
 /// `None` if the system has none or refuses it. That is no reason to stop.
 #[cfg(not(windows))]
-pub fn start(_: &eframe::CreationContext, _: &std::path::Path) -> Option<Box<dyn Shell>> {
+pub fn start(_: &eframe::CreationContext, _: &crate::Startup) -> Option<Box<dyn Shell>> {
     None
 }
 
@@ -89,10 +112,18 @@ pub use windows::start;
 
 #[cfg(windows)]
 mod windows {
-    use super::{Look, Notice, Shell, Signal, menu, tip};
+    use super::{Autostart, Look, Notice, Obstacle, Shell, Signal, menu, tip};
     use oblique_windows_shell::{self as shell, Desktop, Event, Item, Picture, Toast};
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
-    struct Windows(Desktop);
+    struct Windows {
+        desktop: Desktop,
+        /// The file to start. The lab has none, because it needs an argument.
+        program: Option<PathBuf>,
+        /// Windows is not asked again for each picture of the settings.
+        autostart: Option<(Instant, Autostart)>,
+    }
 
     /// The numbers of the menu lines. The menu can stay open while the program
     /// locks itself, so the place of a line would be the wrong number.
@@ -105,7 +136,7 @@ mod windows {
 
     pub fn start(
         window: &eframe::CreationContext,
-        root: &std::path::Path,
+        startup: &crate::Startup,
     ) -> Option<Box<dyn Shell>> {
         let icon = crate::icon();
         let picture = Picture {
@@ -115,16 +146,21 @@ mod windows {
         let ctx = window.egui_ctx.clone();
         let wake = move || ctx.request_repaint();
         let main = shell::window_number(window);
-        let desktop = Desktop::start(&shell::copy_name(root), main, picture, wake).ok()?;
-        Some(Box::new(Windows(desktop)))
+        let desktop = Desktop::start(&shell::copy_name(&startup.root), main, picture, wake).ok()?;
+        let program = std::env::current_exe().ok().filter(|_| !startup.lab);
+        Some(Box::new(Windows {
+            desktop,
+            program,
+            autostart: None,
+        }))
     }
 
     impl Shell for Windows {
         fn tray(&self) -> bool {
-            self.0.tray()
+            self.desktop.tray()
         }
         fn show(&mut self, notice: Notice) {
-            self.0.show(Toast {
+            self.desktop.show(Toast {
                 key: notice.key,
                 title: notice.words.title,
                 text: notice.words.text,
@@ -134,10 +170,10 @@ mod windows {
             });
         }
         fn remove(&mut self, key: u64) {
-            self.0.remove(key);
+            self.desktop.remove(key);
         }
         fn clear(&mut self) {
-            self.0.clear();
+            self.desktop.clear();
         }
         fn look(&mut self, look: &Look) {
             let number = |signal| LINES.iter().find(|(_, s)| *s == signal).map(|(id, _)| *id);
@@ -153,7 +189,7 @@ mod windows {
                     checked: false,
                 },
             });
-            self.0.look(shell::Look {
+            self.desktop.look(shell::Look {
                 tip: tip(look),
                 menu: items.collect(),
                 unread: look.unread,
@@ -163,7 +199,7 @@ mod windows {
         fn stays(&mut self) {
             let text = "Программа продолжает работать в трее и сообщит о новых сообщениях. \
                         Это можно изменить в настройках.";
-            self.0.balloon("Oblique не закрыт", text);
+            self.desktop.balloon("Oblique не закрыт", text);
         }
         fn signals(&mut self) -> Vec<Signal> {
             let signal = |event| match event {
@@ -174,7 +210,32 @@ mod windows {
                 Event::Pressed(key) => Some(Signal::Pressed(key)),
                 Event::Dismissed(key) => Some(Signal::Dismissed(key)),
             };
-            self.0.events().filter_map(signal).collect()
+            self.desktop.events().filter_map(signal).collect()
+        }
+        fn obstacle(&self) -> Option<Obstacle> {
+            match self.desktop.toasts() {
+                shell::Toasts::Ready => None,
+                shell::Toasts::Off => Some(Obstacle::Off),
+                shell::Toasts::Unknown => Some(Obstacle::NoShortcut),
+            }
+        }
+        fn autostart(&mut self) -> Option<Autostart> {
+            let program = self.program.as_ref()?;
+            let fresh = |(at, _): &(Instant, _)| at.elapsed() < Duration::from_secs(2);
+            let read = || match shell::autostart(program) {
+                shell::Autostart::Off => Autostart::Off,
+                shell::Autostart::On => Autostart::On,
+                shell::Autostart::Blocked => Autostart::Blocked,
+            };
+            let state = self.autostart.filter(fresh);
+            let state = state.unwrap_or_else(|| (Instant::now(), read()));
+            self.autostart = Some(state);
+            Some(state.1)
+        }
+        fn set_autostart(&mut self, on: bool) -> bool {
+            self.autostart = None;
+            let program = self.program.as_ref();
+            program.is_some_and(|program| shell::set_autostart(program, on).is_ok())
         }
     }
 }

@@ -126,6 +126,25 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 В автономном стенде уведомления отключены у диалога «Елена». Отдельная
 галочка «Без звука» под историей относится к отправке сообщения.
 
+## Уведомления и трей в Windows
+
+О новом сообщении сообщает уведомление со звуком, а число непрочитанных видно
+на кнопке панели задач. Нажатие на уведомление открывает чат. После закрытия
+окна Oblique остаётся в трее. Чтобы завершить программу, выберите **Выйти**
+в меню значка. Повторный запуск открывает уже работающее окно.
+
+В настройках можно оставить в уведомлении только имя или убрать и его,
+отключить звук, не считать чаты без уведомлений, завершать программу при
+закрытии окна и запускать её вместе с Windows. Коды входа, а в режиме стримера
+и все имена и тексты, в уведомления не попадают. Пока Oblique заблокирован,
+уведомлений нет.
+
+Уведомления приходят только для выбранного аккаунта. Для сборки из ZIP Windows
+может их не показывать, потому что у неё нет ярлыка в меню «Пуск».
+В macOS уведомлений и трея пока нет. После первого закрытия окна в трей
+более старая сборка Oblique этот профиль не откроет.
+[Список проверок][notifications-check].
+
 ## Действия с чатом из списка
 
 Щёлкните чат правой кнопкой мыши.
@@ -359,7 +378,7 @@ Oblique этот файл не откроют. **Экспортировать н
 
 Число сохранённых параметров в мастере может превышать
 число видимых изменений. Откат восстанавливает предыдущую версию локального
-импорта. Чтобы вернуться, закройте Oblique и откройте
+импорта. Чтобы вернуться, завершите Oblique и откройте
 прежнее приложение. Не удаляйте профили, если мастер просит проверить
 состояние после сбоя.
 
@@ -549,6 +568,18 @@ The query matches titles and previews in the current folder's loaded
 dialogs. Use **Ещё диалоги** at the end of the list when available to
 load another page.
 
+On Windows a new message shows a notification with sound, and the taskbar
+button shows the number of unread messages. Selecting a notification opens its
+chat. The close button leaves Oblique in the tray. Choose **Выйти** in the menu
+of the icon to quit. A second start brings the running window up. The settings
+can reduce a notification to the name or to neither name nor text, turn the
+sound off, leave muted chats out of the number, make the close button quit and
+start Oblique with Windows. Sign-in codes never appear in a notification, and
+streamer mode hides every name and text. A locked Oblique shows none. Only the
+selected account notifies. Windows may show nothing for the portable ZIP, which
+has no Start menu shortcut. macOS has neither notifications nor a tray icon yet.
+Older builds cannot open a profile after its window has gone to the tray once.
+
 The composer can silence a notification and suppress a link preview
 independently. Ctrl+Shift+Enter sends silently once. Ctrl+Shift+P toggles
 preview suppression. Use Command on macOS. Choices stay in memory until
@@ -600,7 +631,7 @@ An export writes what is in effect now. To apply the recorded values, choose
 **Sign in manually for each new account.** Oblique does not import
 existing authorizations. Account rosters, messages, media
 and drafts in migration tests are generated. Never place Oblique in a real
-profile or copy authorization files. To switch back, close Oblique and
+profile or copy authorization files. To switch back, quit Oblique and
 use the unchanged original installation.
 
 The [transport][transport] needs the project's own API identity
@@ -638,6 +669,7 @@ On Windows these notices are beside `oblique.exe`. On macOS look in
 [security]: https://github.com/folzy1092/Oblique/blob/main/SECURITY_REGISTER.md
 [sessions]: https://github.com/folzy1092/Oblique/blob/main/docs/reviews/session-compatibility.md
 [first-run]: https://github.com/folzy1092/Oblique/blob/main/docs/FIRST_RUN.md
+[notifications-check]: https://github.com/folzy1092/Oblique/blob/main/docs/WINDOWS_NOTIFICATIONS_CHECK.md
 [first-run-en]: https://github.com/folzy1092/Oblique/blob/main/docs/FIRST_RUN.md#english
 [captures]: https://github.com/folzy1092/Oblique/blob/main/docs/NATIVE_CAPTURES.md
 [migration]: https://github.com/folzy1092/Oblique/blob/main/crates/migration/README.md

@@ -235,7 +235,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let shell = desktop
-                .then(|| desktop_shell::start(cc, &startup.root))
+                .then(|| desktop_shell::start(cc, &startup))
                 .flatten();
             Ok(Box::new(
                 app::App::new(startup, &cc.egui_ctx).with_shell(shell),

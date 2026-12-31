@@ -21,6 +21,7 @@ mod account_keys;
 mod desktop;
 mod login;
 mod network;
+mod notice_settings;
 
 #[cfg(feature = "lab")]
 #[path = "captures.rs"]
@@ -1595,6 +1596,7 @@ impl App {
                 .changed();
             dirty |= self.settings.theme.motion_controls(ui);
         });
+        dirty |= self.notice_settings(ui);
         ui.strong("Безопасность сообщений");
         dirty |= self.settings.theme.streamer.controls(ui);
         dirty |= ui
