@@ -552,26 +552,44 @@ fn the_keys_choose_a_row_and_stop_at_both_ends() {
 }
 
 /// The request for the chat which stands in no page of the list.
-fn chat_asked(m: &mut Model) -> Ticket {
-    let now = Instant::now();
-    m.request_folders_at(now);
-    // The folders themselves are asked for first.
-    if let Some(&Command::Folders { ticket }) = m.commands.last() {
-        m.commands.pop();
-        let refused = Event::Folders {
-            ticket,
-            result: Err(Failure::Server),
-            metadata: vec![],
-        };
-        m.ingest(SCOPE, refused);
+/// Nobody can read the folders themselves here.
+fn chats_asked(m: &mut Model, now: Instant) -> Option<(Ticket, Vec<PeerId>)> {
+    loop {
         m.request_folders_at(now);
+        let index = m.commands.iter().position(|command| {
+            matches!(
+                command,
+                Command::Folders { .. } | Command::FolderChats { .. }
+            )
+        })?;
+        match m.commands.remove(index) {
+            Command::FolderChats { ticket, ref peers } => return Some((ticket, peers.clone())),
+            Command::Folders { ticket } => {
+                let refused = Event::Folders {
+                    ticket,
+                    result: Err(Failure::Server),
+                    metadata: vec![],
+                };
+                m.ingest(SCOPE, refused);
+            }
+            _ => unreachable!(),
+        }
     }
-    let ticket = match m.commands.last() {
-        Some(Command::FolderChats { ticket, peers }) if *peers == [PeerId(900_001)] => *ticket,
-        _ => panic!("this chat has not been asked for"),
-    };
-    m.commands.pop();
+}
+
+/// The request for this chat alone.
+fn chat_asked(m: &mut Model, peer: PeerId) -> Ticket {
+    let (ticket, peers) = chats_asked(m, Instant::now()).expect("a request");
+    assert_eq!(peers, [peer]);
     ticket
+}
+
+/// The message for which the open chat asks.
+fn sought(m: &Model) -> Option<i32> {
+    m.commands.iter().find_map(|command| match command {
+        Command::SearchContext { around, .. } => Some(around.0),
+        _ => None,
+    })
 }
 
 #[test]
@@ -599,13 +617,62 @@ fn a_chat_which_no_page_has_brought_is_read_and_opened_at_the_message() {
     let mut m = results();
     m.open_found((peer, MessageId(35)));
     assert_eq!(m.global_search.awaits(), Some(peer));
-    let ticket = chat_asked(&mut m);
+    let ticket = chat_asked(&mut m, peer);
     let result = Ok((vec![fixture::contact_dialog(peer)], vec![]));
     m.ingest(SCOPE, Event::FolderChats { ticket, result });
     assert_eq!(m.primary, Some(peer));
-    let asks = |c: &Command| matches!(c, Command::SearchContext { around, .. } if around.0 == 35);
-    assert!(m.commands.iter().any(asks));
+    assert_eq!(sought(&m), Some(35));
     assert_eq!(m.global_search.awaits(), None);
+}
+
+/// Soon after a return the list is on the screen, but only an answer of this
+/// connection tells what can be read there.
+#[test]
+fn a_chat_which_is_not_described_yet_opens_at_the_message_as_soon_as_it_is() {
+    let peer = PeerId(2);
+    let returned = || {
+        let mut m = results();
+        m.hold();
+        m.ingest(SCOPE, Event::Auth(Auth::Authorized));
+        m.open_found((peer, MessageId(7)));
+        assert_eq!((m.primary, sought(&m)), (Some(peer), None));
+        assert!(m.notice.is_none() && m.global_search.opens());
+        m
+    };
+    // The answer about this chat alone.
+    let mut m = returned();
+    let ticket = chat_asked(&mut m, peer);
+    let row = m.dialog(peer).unwrap().clone();
+    let result = Ok((vec![row.clone()], vec![]));
+    m.ingest(SCOPE, Event::FolderChats { ticket, result });
+    assert_eq!(sought(&m), Some(7));
+    assert!(!m.global_search.opens());
+    // Or a page of the list.
+    let mut m = returned();
+    m.told(peer);
+    assert_eq!(sought(&m), Some(7));
+    // The chat has been closed in the meantime.
+    let mut m = returned();
+    let ticket = chat_asked(&mut m, peer);
+    m.primary = None;
+    let result = Ok((vec![row], vec![]));
+    m.ingest(SCOPE, Event::FolderChats { ticket, result });
+    assert_eq!((m.primary, sought(&m)), (None, None));
+    assert!(!m.global_search.opens());
+}
+
+#[test]
+fn a_chat_which_cannot_be_described_now_is_told_once() {
+    let mut m = results();
+    m.hold();
+    m.ingest(SCOPE, Event::Auth(Auth::Authorized));
+    m.open_found((PeerId(2), MessageId(7)));
+    let ticket = chat_asked(&mut m, PeerId(2));
+    let result = Err(Failure::FloodWait(30));
+    m.ingest(SCOPE, Event::FolderChats { ticket, result });
+    let notice = m.notice.clone().unwrap_or_default();
+    assert!(notice.contains("Telegram просит подождать"));
+    assert!(!m.global_search.opens());
 }
 
 /// Nobody has told of the deletion before.
@@ -632,12 +699,14 @@ fn a_found_chat_which_cannot_be_read_is_told_and_asked_for_only_by_a_person() {
     let answers = [
         (Ok((vec![], vec![])), "Чат недоступен"),
         (Err(Failure::FloodWait(30)), "Telegram просит подождать"),
+        // There is no result of it which could be looked at.
+        (Err(Failure::Timeout), "отвечает слишком медленно"),
     ];
     for (result, words) in answers {
         let mut m = results();
         let before = m.primary;
         m.open_found((PeerId(900_001), MessageId(35)));
-        let ticket = chat_asked(&mut m);
+        let ticket = chat_asked(&mut m, PeerId(900_001));
         m.ingest(SCOPE, Event::FolderChats { ticket, result });
         assert_eq!((m.primary, m.global_search.awaits()), (before, None));
         assert!(m.notice.as_deref().unwrap_or_default().contains(words));
@@ -645,7 +714,7 @@ fn a_found_chat_which_cannot_be_read_is_told_and_asked_for_only_by_a_person() {
         assert!(m.commands.is_empty());
         // Neither the refusal nor its pause stands in the way of a new choice.
         m.open_found((PeerId(900_001), MessageId(35)));
-        let ticket = chat_asked(&mut m);
+        let ticket = chat_asked(&mut m, PeerId(900_001));
         let result = Ok((vec![fixture::contact_dialog(PeerId(900_001))], vec![]));
         m.ingest(SCOPE, Event::FolderChats { ticket, result });
         assert_eq!(m.primary, Some(PeerId(900_001)));

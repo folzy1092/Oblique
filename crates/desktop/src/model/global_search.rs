@@ -70,7 +70,7 @@ pub(crate) struct Search {
     pub(crate) count: Option<usize>,
     pub(crate) chosen: Option<Key>,
     pub(crate) stage: Stage,
-    /// A chosen message whose chat is not in the list yet.
+    /// A chosen message whose chat this connection has not described yet.
     opening: Option<Key>,
 }
 
@@ -203,6 +203,12 @@ impl Search {
     /// The person has gone somewhere else.
     pub(super) fn leave(&mut self) {
         self.opening = None;
+    }
+
+    /// This connection has described the chat. Returns the message which waits
+    /// for that.
+    pub(super) fn described(&mut self, peer: PeerId) -> Option<Key> {
+        self.opening.take_if(|key| key.0 == peer)
     }
 
     /// Only a found message has a title here. A row which is shown keeps its
@@ -375,15 +381,18 @@ impl Model {
     }
 
     /// Show a found message in its chat. Opening it marks nothing as read.
-    pub(crate) fn open_found(&mut self, (peer, id): Key) {
-        self.global_search.chosen = Some((peer, id));
+    pub(crate) fn open_found(&mut self, key: Key) {
+        let (peer, id) = key;
+        self.global_search.chosen = Some(key);
         if self.dialog(peer).is_some() {
             crate::chat_keys::open_passive(self, peer);
-            self.find(peer, Find::Answered(id));
-        } else {
-            // The folders read chats which no page has brought.
-            self.global_search.opening = Some((peer, id));
+            if !self.online() || !self.untold.contains(&peer) {
+                return self.find(peer, Find::Answered(id));
+            }
         }
+        // The folders read the chats which no page of this connection has
+        // brought.
+        self.global_search.opening = Some(key);
     }
 
     /// The answer about that chat has come.
@@ -396,13 +405,15 @@ impl Model {
             return;
         };
         self.global_search.opening = None;
-        if self.dialog(key.0).is_some() {
-            self.open_found(key);
-        } else {
-            self.warn(crate::errors::network(
-                error.unwrap_or(Failure::UnknownPeer),
-            ));
+        if self.dialog(key.0).is_some() && !self.untold.contains(&key.0) {
+            return self.open_found(key);
         }
+        self.warn(crate::errors::network(match error {
+            None => Failure::UnknownPeer,
+            // Nothing was to be changed, so there is no result to look for.
+            Some(Failure::Timeout) => Failure::Slow,
+            Some(error) => error,
+        }));
     }
 }
 
