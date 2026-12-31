@@ -228,8 +228,9 @@ fn hidden_names_previews_and_messages_reach_neither_the_paint_nor_the_accessibil
 
 /// The details ask for the list of contacts by themselves, and nothing else.
 fn asked(m: &Model) -> bool {
-    let contacts = |command: &_| matches!(command, oblique_telegram::Command::Contacts { .. });
-    !m.commands.iter().all(contacts)
+    use oblique_telegram::Command::{Contacts, Profile};
+    let automatic = |command: &_| matches!(command, Contacts { .. } | Profile { .. });
+    !m.commands.iter().all(automatic)
 }
 
 #[test]

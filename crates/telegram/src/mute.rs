@@ -199,6 +199,10 @@ impl Loaded {
         }
     }
 
+    pub(crate) fn forget(&mut self, peer: PeerId) {
+        self.rows.remove(&peer);
+    }
+
     // Loss of access also clears the desktop badge. Keep both sides in
     // sync so a later identical setting can be delivered after rejoining.
     pub(crate) fn groups(&mut self, event: &Event, stamp: Stamp) {

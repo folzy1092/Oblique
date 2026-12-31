@@ -8,6 +8,7 @@ mod actions;
 mod auth;
 mod authors;
 mod calls;
+mod channel_create;
 mod chats;
 pub mod contact_edit;
 pub mod contact_projection;
@@ -16,14 +17,23 @@ pub mod dialog_mute;
 mod documents;
 pub mod folder_projection;
 mod forward;
+mod group_create;
+mod group_invite;
 mod groups;
 mod mute;
 mod mute_change;
 mod notify_defaults;
 pub use calls::IncomingCall;
+pub use channel_create::{ChannelCreation, ChannelRefusal, MAX_CHANNEL_ABOUT, channel_about};
 pub use contacts::Contact;
 pub use documents::{Document, DocumentKind};
+pub use group_create::{
+    GroupCreation, MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, NewGroup, NotAdded, group_title,
+};
+pub use group_invite::{GroupInvitation, InviteRefusal, Invited, SHOWN_MESSAGES, invite_portion};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
+mod message_link;
+pub use message_link::MessageLink;
 pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
 mod outbox;
@@ -35,6 +45,7 @@ pub mod people_search;
 mod poll_state;
 mod polls;
 pub use polls::PollView;
+pub mod profile;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 pub use server_clock::ServerClock;
@@ -43,6 +54,7 @@ mod session;
 mod shot;
 mod transfer_plan;
 mod typing;
+mod unread_change;
 mod unread_mark;
 mod vault;
 mod wire;
@@ -57,7 +69,7 @@ use std::time::SystemTime;
 use once_cell as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Oblique-local slot, 1 through 100. Never a Telegram user identifier.
@@ -247,6 +259,12 @@ pub enum Command {
     Contacts {
         request: u64,
     },
+    /// Read the details of one chat once, while its details are on the screen.
+    Profile {
+        request: u64,
+        peer: PeerId,
+        ticket: std::sync::Weak<()>,
+    },
     /// Find somebody by an exact public name, or add or remove one contact.
     Person {
         request: u64,
@@ -256,6 +274,38 @@ pub enum Command {
     PeerDialog {
         request: u64,
         peer: PeerId,
+    },
+    /// One explicitly confirmed ordinary group with exactly these people and
+    /// this cleaned name. A revoked ticket prevents submission, but cannot
+    /// retract an RPC already sent to Telegram.
+    CreateGroup {
+        request: u64,
+        scope: Scope,
+        people: Vec<PeerId>,
+        title: String,
+        ticket: std::sync::Weak<()>,
+    },
+    /// One explicitly confirmed private channel with these cleaned texts. The
+    /// ticket works as for a group.
+    CreateChannel {
+        request: u64,
+        scope: Scope,
+        title: String,
+        /// Empty without a description.
+        about: String,
+        ticket: std::sync::Weak<()>,
+    },
+    /// One request of an explicitly confirmed addition: one person for an
+    /// ordinary group, up to 100 for a supergroup. The same ticket covers every
+    /// request of one confirmation, and revoking it stops those not sent yet.
+    InviteToGroup {
+        request: u64,
+        scope: Scope,
+        group: PeerId,
+        people: Vec<PeerId>,
+        /// Show the last messages of an ordinary group to the new member.
+        history: bool,
+        ticket: std::sync::Weak<()>,
     },
     History {
         peer: PeerId,
@@ -291,6 +341,7 @@ pub enum Command {
     },
     /// The native view holds the only strong ticket until cancellation or completion.
     Download {
+        request: u64,
         document: Document,
         ticket: std::sync::Weak<()>,
     },
@@ -301,6 +352,14 @@ pub enum Command {
         source: Message,
         destination: PeerId,
         silent: bool,
+        ticket: std::sync::Weak<()>,
+    },
+    /// Ask once for the link to this message. A dropped ticket stops a command
+    /// which is still waiting.
+    CopyMessageLink {
+        request: u64,
+        peer: PeerId,
+        id: MessageId,
         ticket: std::sync::Weak<()>,
     },
     /// Validate the complete, explicitly requested plain-text selection.
@@ -352,6 +411,20 @@ pub enum Command {
         peer: PeerId,
         change: MuteChange,
     },
+    /// Set or clear the manual unread mark. Never moves the read position.
+    MarkUnread {
+        request: u64,
+        peer: PeerId,
+        unread: bool,
+    },
+    /// One action that the user has confirmed for exactly this chat. Dropping
+    /// the ticket stops it until the request is sent, but not after that.
+    RemoveChat {
+        request: u64,
+        peer: PeerId,
+        removal: ChatRemoval,
+        ticket: std::sync::Weak<()>,
+    },
     Archive {
         peer: PeerId,
         archived: bool,
@@ -367,6 +440,15 @@ pub enum Command {
     Typing(PeerId),
     /// Revokes only this session. Requires explicit user confirmation in UI.
     Logout,
+}
+
+/// What the user agreed to, so that a command can never do the other thing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatRemoval {
+    /// End the membership in a group or a channel. An owner cannot do this here.
+    Leave,
+    /// Delete a private chat for this account only. The other person keeps it.
+    Delete,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,6 +512,14 @@ pub enum Event {
         request: u64,
         error: Failure,
     },
+    Profile {
+        request: u64,
+        peer: PeerId,
+        result: Result<Box<profile::Profile>, Failure>,
+    },
+    /// Latest visits of people in the private chats on the screen, see
+    /// `Telegram::show`. Presentation only.
+    Presence(Vec<(PeerId, profile::Presence)>),
     /// The only answer to this request about a person.
     Person {
         request: u64,
@@ -443,6 +533,21 @@ pub enum Event {
     PeerDialogFailed {
         request: u64,
         error: Failure,
+    },
+    /// The only answer to an explicit request for a new group.
+    GroupCreation {
+        request: u64,
+        outcome: GroupCreation,
+    },
+    /// The only answer to an explicit request for a new channel.
+    ChannelCreation {
+        request: u64,
+        outcome: ChannelCreation,
+    },
+    /// The only answer to one request which adds people to a group.
+    GroupInvitation {
+        request: u64,
+        outcome: GroupInvitation,
     },
     /// Presentation only. Never changes notification delivery or send options.
     DialogMute {
@@ -461,6 +566,21 @@ pub enum Event {
     DialogUnreadMark {
         peer: PeerId,
         marked: Option<bool>,
+    },
+    /// The answer to one `Command::MarkUnread`, with the mark as it is now.
+    /// After `Failure::Unconfirmed` it is not known any more.
+    UnreadMarked {
+        request: u64,
+        peer: PeerId,
+        result: Result<bool, Failure>,
+    },
+    /// The answer to one `Command::RemoveChat`. True means that the chat is gone from
+    /// the account's list. False means an ordinary group that the account has
+    /// left, which stays in the list with its history.
+    ChatRemoved {
+        request: u64,
+        peer: PeerId,
+        result: Result<bool, Failure>,
     },
     DialogPinned {
         peer: PeerId,
@@ -554,6 +674,10 @@ pub enum Event {
         request: u64,
         result: Result<(), Failure>,
     },
+    MessageLink {
+        request: u64,
+        result: Result<MessageLink, Failure>,
+    },
     ShotChecked {
         request: u64,
         result: Result<(), Failure>,
@@ -562,6 +686,11 @@ pub enum Event {
         document: Document,
         ticket: std::sync::Weak<()>,
         bytes: Zeroizing<Vec<u8>>,
+    },
+    /// Only this file. Another command may have started in the meantime.
+    DownloadFailed {
+        request: u64,
+        error: Failure,
     },
     /// Evict deleted rows and rows made ineligible for display by an edit.
     /// A missing peer denotes account-global non-channel message IDs.
@@ -746,6 +875,10 @@ pub enum Failure {
     Proxy,
     #[error("The request timed out. Check for a result before retrying")]
     Timeout,
+    /// Several reads in a row took too long, although some were answered.
+    /// Nothing was changed, and the connection still works.
+    #[error("The server answers too slowly. Try again")]
+    Slow,
     #[error("Wait {0} seconds before trying again")]
     FloodWait(u32),
     #[error("The login code is incorrect")]
@@ -774,6 +907,10 @@ pub enum Failure {
     Protocol,
     #[error("The action could not be confirmed. Check the conversation")]
     Unconfirmed,
+    /// A part of a long history is deleted for certain. True if the rest of it
+    /// certainly is not, false if nobody knows.
+    #[error("Only a part of the history is known to be deleted")]
+    Partly(bool),
     #[error("Resolve pending messages before signing out")]
     Pending,
     #[error("The server could not complete this request")]
@@ -795,6 +932,7 @@ pub struct Telegram {
     observed: u64,
     history_seen: u64,
     login: account::LoginControl,
+    shown: Arc<watch::Sender<profile::Shown>>,
     clock: ServerClock,
     cancelling: AtomicUsize,
     events: mpsc::Receiver<Event>,
@@ -855,6 +993,7 @@ impl Telegram {
         let mut actor = account::Account::new(scope.account, vault, credentials, network, outgoing);
         actor.wake = Some(wake.clone());
         let login = actor.login.clone();
+        let shown = actor.shown.clone();
         let clock = actor.clock.clone();
         let worker = std::thread::Builder::new()
             .name("oblique-telegram".into())
@@ -884,6 +1023,7 @@ impl Telegram {
             observed: 0,
             history_seen: 0,
             login,
+            shown,
             clock,
             cancelling: AtomicUsize::new(0),
             events,
@@ -896,12 +1036,28 @@ impl Telegram {
         self.scope
     }
 
+    /// The chats on the screen. Only their visits are reported from now on.
+    pub fn show(&self, scope: Scope, chats: [Option<PeerId>; 2]) {
+        if scope == self.scope {
+            self.shown
+                .send_if_modified(|shown| std::mem::replace(shown, chats) != chats);
+        }
+    }
+
+    #[cfg(feature = "lab")]
+    pub fn shown(&self) -> [Option<PeerId>; 2] {
+        *self.shown.borrow()
+    }
+
     pub fn submit(&self, scope: Scope, command: Command) -> Result<(), Failure> {
         if scope != self.scope {
             return Err(Failure::Stale);
         }
         if matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
+            || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::CreateChannel { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::InviteToGroup { scope: sent, .. } if *sent != scope)
         {
             return Err(Failure::Stale);
         }
@@ -1018,15 +1174,23 @@ pub enum FailureScope {
     General,
     Action,
     Forward(u64),
+    MessageLink(u64),
     Shot(u64),
+    Download(u64),
     Poll(u64),
     Dialogs(bool),
     Folders(folder_projection::Ticket),
     FolderChats(folder_projection::Ticket),
     NotifyDefaults,
     Mute(u64, PeerId),
+    UnreadMark(u64, PeerId),
+    Removal(u64, PeerId),
     Contacts(u64),
+    Profile(PeerId, u64),
     PeerDialog(u64),
+    GroupCreation(u64),
+    ChannelCreation(u64),
+    GroupInvitation(u64),
     Person(u64),
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
@@ -1048,10 +1212,15 @@ impl FailureScope {
                 request,
                 result: Err(error),
             },
+            Self::MessageLink(request) => Event::MessageLink {
+                request,
+                result: Err(error),
+            },
             Self::Shot(request) => Event::ShotChecked {
                 request,
                 result: Err(error),
             },
+            Self::Download(request) => Event::DownloadFailed { request, error },
             Self::History(peer, request) => Event::HistoryFailed {
                 peer,
                 request,
@@ -1084,8 +1253,35 @@ impl FailureScope {
                 peer,
                 result: Err(error),
             },
+            Self::UnreadMark(request, peer) => Event::UnreadMarked {
+                request,
+                peer,
+                result: Err(error),
+            },
+            Self::Removal(request, peer) => Event::ChatRemoved {
+                request,
+                peer,
+                result: Err(error),
+            },
             Self::Contacts(request) => Event::ContactsFailed { request, error },
+            Self::Profile(peer, request) => Event::Profile {
+                request,
+                peer,
+                result: Err(error),
+            },
             Self::PeerDialog(request) => Event::PeerDialogFailed { request, error },
+            Self::GroupCreation(request) => Event::GroupCreation {
+                request,
+                outcome: GroupCreation::failed(error),
+            },
+            Self::ChannelCreation(request) => Event::ChannelCreation {
+                request,
+                outcome: ChannelCreation::failed(error),
+            },
+            Self::GroupInvitation(request) => Event::GroupInvitation {
+                request,
+                outcome: GroupInvitation::failed(error),
+            },
             Self::Person(request) => Event::Person {
                 request,
                 result: Err(error),
@@ -1115,8 +1311,14 @@ impl Command {
             Self::FolderChats { ticket, .. } => FailureScope::FolderChats(ticket),
             Self::NotifyDefaults => FailureScope::NotifyDefaults,
             Self::Mute { request, peer, .. } => FailureScope::Mute(request, peer),
+            Self::MarkUnread { request, peer, .. } => FailureScope::UnreadMark(request, peer),
+            Self::RemoveChat { request, peer, .. } => FailureScope::Removal(request, peer),
             Self::Contacts { request } => FailureScope::Contacts(request),
+            Self::Profile { peer, request, .. } => FailureScope::Profile(peer, request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
+            Self::CreateGroup { request, .. } => FailureScope::GroupCreation(request),
+            Self::CreateChannel { request, .. } => FailureScope::ChannelCreation(request),
+            Self::InviteToGroup { request, .. } => FailureScope::GroupInvitation(request),
             Self::Person { request, .. } => FailureScope::Person(request),
             Self::Retry(_)
             | Self::Abort(_)
@@ -1131,7 +1333,9 @@ impl Command {
                 peer, id, request, ..
             } => FailureScope::Edit(peer, id, request),
             Self::Forward { request, .. } => FailureScope::Forward(request),
+            Self::CopyMessageLink { request, .. } => FailureScope::MessageLink(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
+            Self::Download { request, .. } => FailureScope::Download(request),
             Self::OpenPoll { request, .. } | Self::VotePoll { request, .. } => {
                 FailureScope::Poll(request)
             }
@@ -1156,6 +1360,25 @@ impl Command {
             }
             Self::SubmitCode(code) => (1..=128).contains(&code.len()) && !code.trim().is_empty(),
             Self::PeerDialog { request, peer } => *request > 0 && peer.0 > 0,
+            Self::CreateGroup {
+                request,
+                people,
+                title,
+                ..
+            } => *request > 0 && group_create::valid(people, title),
+            Self::CreateChannel {
+                request,
+                title,
+                about,
+                ..
+            } => *request > 0 && channel_create::valid(title, about),
+            Self::InviteToGroup {
+                request,
+                group,
+                people,
+                history,
+                ..
+            } => *request > 0 && group_invite::valid(*group, people, *history),
             Self::Person { request, ask } => *request > 0 && ask.valid(),
             Self::SubmitPassword(pass) => (1..=1024).contains(&pass.len()),
             Self::Search { query, before, .. } => {
@@ -1166,6 +1389,18 @@ impl Command {
             Self::Folders { ticket } => ticket.request_id() > 0,
             Self::FolderChats { ticket, peers } => {
                 ticket.request_id() > 0 && (1..=FOLDER_CHATS).contains(&peers.len())
+            }
+            Self::RemoveChat {
+                request,
+                peer,
+                removal,
+                ..
+            } => {
+                *request > 0
+                    && match removal {
+                        ChatRemoval::Leave => peer.0 < 0,
+                        ChatRemoval::Delete => peer.0 > 0,
+                    }
             }
             Self::Forward {
                 request,
@@ -1178,6 +1413,10 @@ impl Command {
                     && *destination != source.peer
                     && shot::valid(std::slice::from_ref(source))
             }
+            Self::CopyMessageLink {
+                request, peer, id, ..
+            } => *request > 0 && MessageLink::private(*peer, *id).is_some(),
+            Self::Profile { request, peer, .. } => *request > 0 && peer.0 != 0,
             Self::CheckShot { rows, request, .. } => *request > 0 && shot::valid(rows),
             Self::OpenPoll {
                 request, peer, id, ..
@@ -1248,10 +1487,15 @@ impl Drop for Command {
             | Self::DeleteForMe {
                 expected: value, ..
             }
+            | Self::CreateGroup { title: value, .. }
             | Self::Send { text: value, .. } => value.zeroize(),
             Self::Edit { expected, text, .. } => {
                 expected.zeroize();
                 text.zeroize();
+            }
+            Self::CreateChannel { title, about, .. } => {
+                title.zeroize();
+                about.zeroize();
             }
             _ => {}
         }

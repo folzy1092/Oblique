@@ -446,7 +446,7 @@ layer	kind	symbol	id	consumer
 233	rpc	channels.checkSearchPostsFlood	22567115	binding only
 233	rpc	channels.checkUsername	10e6bd2c	binding only
 233	rpc	channels.convertToGigagroup	b290c69	binding only
-233	rpc	channels.createChannel	91006707	binding only
+233	rpc	channels.createChannel	91006707	channel_create.rs
 233	rpc	channels.deactivateAllUsernames	a245dd3	binding only
 233	rpc	channels.deleteChannel	c0111fe3	binding only
 233	rpc	channels.deleteHistory	9baa9647	binding only
@@ -457,12 +457,12 @@ layer	kind	symbol	id	consumer
 233	rpc	channels.editLocation	58e63f6d	binding only
 233	rpc	channels.editPhoto	f12e57c9	binding only
 233	rpc	channels.editTitle	566decd0	binding only
-233	rpc	channels.exportMessageLink	e63fadeb	binding only
+233	rpc	channels.exportMessageLink	e63fadeb	message_link.rs
 233	rpc	channels.getAdminLog	33ddf480	binding only
 233	rpc	channels.getAdminedPublicChannels	f8b036af	binding only
 233	rpc	channels.getChannelRecommendations	25a71742	binding only
-233	rpc	channels.getChannels	a7f6bbb	binding only
-233	rpc	channels.getFullChannel	8736a09	binding only
+233	rpc	channels.getChannels	a7f6bbb	account/chat_removal.rs
+233	rpc	channels.getFullChannel	8736a09	profile.rs
 233	rpc	channels.getGroupsForDiscussion	f5dad378	binding only
 233	rpc	channels.getInactiveChannels	11e831ee	binding only
 233	rpc	channels.getLeftChannels	8341ecc0	binding only
@@ -471,9 +471,9 @@ layer	kind	symbol	id	consumer
 233	rpc	channels.getParticipant	a0ab6cc6	binding only
 233	rpc	channels.getParticipants	77ced9d0	binding only
 233	rpc	channels.getSendAs	e785a43f	binding only
-233	rpc	channels.inviteToChannel	c9e33d54	binding only
+233	rpc	channels.inviteToChannel	c9e33d54	group_invite.rs
 233	rpc	channels.joinChannel	7f6a1e22	binding only
-233	rpc	channels.leaveChannel	f836aa95	binding only
+233	rpc	channels.leaveChannel	f836aa95	account/chat_removal.rs
 233	rpc	channels.readHistory	cc104937	chats.rs
 233	rpc	channels.readMessageContents	eab5dc38	binding only
 233	rpc	channels.reorderUsernames	b45ced1d	binding only
@@ -1240,7 +1240,7 @@ layer	kind	symbol	id	consumer
 233	type	messageViews	455b853d	binding only
 233	rpc	messages.acceptEncryption	3dbc0415	binding only
 233	rpc	messages.acceptUrlAuth	18dd4e92	binding only
-233	rpc	messages.addChatUser	cbc6d107	binding only
+233	rpc	messages.addChatUser	cbc6d107	group_invite.rs
 233	rpc	messages.addPollAnswer	19bc4b6d	binding only
 233	type	messages.affectedFoundMessages	ef8d3e6c	binding only
 233	type	messages.affectedHistory	b45c69d1	binding only
@@ -1280,14 +1280,14 @@ layer	kind	symbol	id	consumer
 233	rpc	messages.composeRichMessageWithAI	8d7ae6af	binding only
 233	type	messages.composedMessageWithAI	90d7adfa	binding only
 233	type	messages.composedRichMessageWithAI	4c4537c8	binding only
-233	rpc	messages.createChat	92ceddd4	binding only
+233	rpc	messages.createChat	92ceddd4	group_create.rs
 233	rpc	messages.createForumTopic	2f98c3d5	binding only
 233	rpc	messages.declineUrlAuth	35436bbc	binding only
 233	rpc	messages.deleteChat	5bd0ee50	binding only
-233	rpc	messages.deleteChatUser	a2185cab	binding only
+233	rpc	messages.deleteChatUser	a2185cab	account/chat_removal.rs
 233	rpc	messages.deleteExportedChatInvite	d464a42b	binding only
 233	rpc	messages.deleteFactCheck	d1da940c	binding only
-233	rpc	messages.deleteHistory	b08f922a	binding only
+233	rpc	messages.deleteHistory	b08f922a	account/chat_removal.rs
 233	rpc	messages.deleteMessages	e58e95d2	actions.rs
 233	rpc	messages.deleteParticipantReaction	e3b7f82c	binding only
 233	rpc	messages.deleteParticipantReactions	a0b80cf8	binding only
@@ -1356,7 +1356,7 @@ layer	kind	symbol	id	consumer
 233	rpc	messages.getBotCallbackAnswer	9342ca07	binding only
 233	rpc	messages.getBotWidgetQueryAnswer	5c550579	binding only
 233	rpc	messages.getChatInviteImporters	df04dd4e	binding only
-233	rpc	messages.getChats	49e9528f	binding only
+233	rpc	messages.getChats	49e9528f	account/chat_removal.rs
 233	rpc	messages.getCommonChats	e40ca104	binding only
 233	rpc	messages.getCustomEmojiDocuments	d9ab0f54	binding only
 233	rpc	messages.getDefaultHistoryTTL	658b7188	binding only
@@ -1386,7 +1386,7 @@ layer	kind	symbol	id	consumer
 233	rpc	messages.getFeaturedStickers	64780b14	binding only
 233	rpc	messages.getForumTopics	3ba47bff	binding only
 233	rpc	messages.getForumTopicsByID	af0a4a08	binding only
-233	rpc	messages.getFullChat	aeb00b34	binding only
+233	rpc	messages.getFullChat	aeb00b34	profile.rs
 233	rpc	messages.getFutureChatCreatorAfterLeave	3b7d0ea6	binding only
 233	rpc	messages.getGameHighScores	e822649d	binding only
 233	rpc	messages.getHistory	4423e6c5	chats.rs
@@ -1454,7 +1454,7 @@ layer	kind	symbol	id	consumer
 233	rpc	messages.initHistoryImport	34090c3b	binding only
 233	rpc	messages.installStickerSet	c78fe460	binding only
 233	type	messages.invitedUsers	7f5defa6	binding only
-233	rpc	messages.markDialogUnread	8c5006f8	binding only
+233	rpc	messages.markDialogUnread	8c5006f8	unread_change.rs
 233	type	messages.messageEditData	26b5dde6	binding only
 233	type	messages.messageReactionsList	31bd492d	binding only
 233	type	messages.messageViews	b6c4f543	binding only
@@ -2461,7 +2461,7 @@ layer	kind	symbol	id	consumer
 233	update	updateUserEmojiStatus	28373599	binding only
 233	update	updateUserName	a7848924	binding only
 233	update	updateUserPhone	5492a13	binding only
-233	update	updateUserStatus	e5bdf8de	binding only
+233	update	updateUserStatus	e5bdf8de	profile.rs
 233	update	updateUserTyping	2a17bf5c	binding only
 233	update	updateWalletGaslessInfo	a8ae1cac	binding only
 233	update	updateWalletState	6ac3f2aa	binding only

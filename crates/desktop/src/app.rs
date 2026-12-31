@@ -47,7 +47,8 @@ impl Page {
         match (self, auth) {
             (Self::Login, Auth::Authorized) => Self::Chats,
             (_, Auth::Authorized) => self,
-            (Self::Chats | Self::SignOut | Self::Welcome, _) => Self::Login,
+            // These are of no use without the session.
+            (Self::Chats | Self::Contacts | Self::SignOut | Self::Welcome, _) => Self::Login,
             _ => self,
         }
     }
@@ -117,6 +118,8 @@ pub struct App {
     wallpaper: oblique_wallpaper::Wallpaper,
     local: Option<Local>,
     model: Model,
+    /// Advice about an unknown result waits here until its account is open again.
+    advice: std::collections::HashMap<u64, String>,
     client: Option<Telegram>,
     player: oblique_media::Player,
     job: Option<Receiver<JobResult>>,
@@ -188,6 +191,7 @@ impl App {
             updates: Default::default(),
             wallpaper: Default::default(),
             model,
+            advice: Default::default(),
             local: None,
             client: None,
             player: Default::default(),
@@ -245,9 +249,12 @@ impl App {
         }
         if page != Page::Chats {
             self.model.typing.clear();
-            self.model.shot = None;
+            self.model.profile.forget();
+            crate::chats::shot::cancel(&mut self.model);
             crate::chats::forward::cancel(&mut self.model);
+            crate::chats::removal::close(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
+            crate::chats::message_link::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
         }
@@ -259,9 +266,17 @@ impl App {
         }
         self.overview = Default::default();
         self.model.contacts.leave();
+        self.model.leave_group();
+        self.model.leave_channel();
+        self.model.invite.leave();
         self.page = page;
     }
     fn back(&mut self) {
+        if self.page == Page::Contacts
+            && (self.model.invite_back() || self.model.group_back() || self.model.channel_back())
+        {
+            return;
+        }
         let page = if self.model.auth == Auth::Authorized {
             Page::Chats
         } else if self.local.is_some() {
@@ -314,13 +329,25 @@ impl App {
         self.model.draft_changed = false;
         true
     }
+    fn removing(&self) -> bool {
+        self.model.removal.as_ref().is_some_and(|r| r.busy())
+    }
+    fn keep_advice(&mut self) {
+        if let Some(advice) = self.model.last_advice() {
+            self.advice.insert(self.model.scope.account.0, advice);
+        }
+    }
     fn reset_slot(&mut self, slot: u64) {
         self.diagnostics = Default::default();
+        self.keep_advice();
         self.settings.active = slot;
         self.model = Model::new(Scope {
             account: AccountId(slot),
             generation: self.model.scope.generation + 1,
         });
+        if let Some(advice) = self.advice.remove(&slot) {
+            self.model.recall_advice(advice);
+        }
         self.read_error = false;
         self.go(Page::Login);
     }
@@ -351,6 +378,9 @@ impl App {
             crate::model::fixture::load_at(&mut self.model, 10_000, 100_000, peer);
         } else {
             crate::model::fixture::demo(&mut self.model, 10_000, 100_000);
+        }
+        crate::model::profile::stand::load(&mut self.model, jiff::Timestamp::now().as_second());
+        if view.is_none() {
             self.model.ingest(
                 self.model.scope,
                 tg::Event::DialogUnreadMark {
@@ -404,10 +434,20 @@ impl App {
             self.model.change = None;
             self.model.save_document = None;
             self.model.typing.clear();
-            self.model.shot = None;
+            crate::chats::shot::cancel(&mut self.model);
             crate::chats::forward::cancel(&mut self.model);
+            crate::chats::removal::withdraw(&mut self.model);
             self.model.revoke_contact_change();
             crate::chats::poll::cancel(&mut self.model);
+            crate::chats::message_link::cancel(&mut self.model);
+            self.model.revoke_group();
+            self.model.revoke_channel();
+            self.model.invite.stop();
+        }
+        // The answer is told to the account which has asked for it.
+        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_)) && self.removing() {
+            self.model.fail(crate::chats::removal::WAIT);
+            return;
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
@@ -416,6 +456,25 @@ impl App {
         {
             self.model
                 .fail("Дождитесь подтверждения отправки и выберите аккаунт ещё раз.");
+            return;
+        }
+        // The answer would find neither its account nor its screen.
+        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_)) && self.model.new_group.busy()
+        {
+            self.model.fail(crate::model::new_group::WAIT);
+            return;
+        }
+        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
+            && self.model.new_channel.busy()
+        {
+            self.model.fail(crate::model::new_channel::WAIT);
+            return;
+        }
+        // Nor must the next account take the place of an unread result.
+        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
+            && let Some(reason) = self.model.invite_unsettled()
+        {
+            self.model.fail(reason);
             return;
         }
         if self.job.is_some()
@@ -548,6 +607,7 @@ impl App {
         self.entry.zeroize();
         self.repeat.zeroize();
         self.model.qr = None;
+        crate::chats::removal::cancel(&mut self.model);
         self.model.commands.clear();
         self.player = Default::default();
         forget_inputs(ctx);
@@ -591,10 +651,14 @@ impl App {
         self.model.change = None;
         self.model.save_document = None;
         self.model.typing.clear();
+        self.model.profile.forget();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
+        crate::chats::removal::withdraw(&mut self.model);
         self.model.revoke_contact_change();
         crate::chats::poll::cancel(&mut self.model);
+        crate::chats::message_link::cancel(&mut self.model);
+        self.keep_advice();
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -606,11 +670,12 @@ impl App {
         };
         // Keep the UI covered while jobs settle. Continue reading send
         // acknowledgements until every submitted composer has a known fate.
+        // The end of a chat is told as well, or remains a doubt after the lock.
         if self.pending.is_some()
             || self.job.is_some()
             || self.wizard.busy()
             || self.updates.busy()
-            || (self.client.is_some() && !self.model.send_requested.is_empty())
+            || (self.client.is_some() && (!self.model.send_requested.is_empty() || self.removing()))
         {
             return;
         }
@@ -651,6 +716,12 @@ impl App {
         }
         ctx.request_repaint();
     }
+    /// Only visits of people on the screen may wake the window.
+    fn tell_drawn(&self) {
+        if let Some(client) = &self.client {
+            client.show(self.model.scope, self.model.drawn);
+        }
+    }
     fn shield_ui(&mut self, ui: &mut Ui, action: AfterSave) {
         egui::CentralPanel::default().show(ui,|ui| {
             ui.vertical_centered(|ui| {
@@ -678,6 +749,8 @@ impl App {
         self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
+        crate::chats::removal::cancel(&mut self.model);
+        self.keep_advice();
         self.model = Model::new(Scope {
             account: AccountId(1),
             generation: self.model.scope.generation + 1,
@@ -733,6 +806,15 @@ impl App {
                         },
                     );
                 }
+                Command::CopyMessageLink {
+                    request, peer, id, ..
+                } => {
+                    // Only Telegram knows the public form.
+                    let link = tg::MessageLink::private(peer, id);
+                    let result = link.ok_or(tg::Failure::Unsupported);
+                    self.model
+                        .ingest(scope, tg::Event::MessageLink { request, result });
+                }
                 Command::CheckShot { request, .. } if self.model.offline_fixture => {
                     self.model.ingest(
                         scope,
@@ -745,6 +827,7 @@ impl App {
                 Command::Download {
                     ref document,
                     ref ticket,
+                    ..
                 } => {
                     crate::attachment::fixture::deliver(&mut self.model, document, ticket);
                 }
@@ -771,13 +854,26 @@ impl App {
                         users: Some(tg::dialog_mute::MuteSetting::Audible),
                         groups: Some(tg::dialog_mute::MuteSetting::Forever),
                         channels: Some(tg::dialog_mute::MuteSetting::Forever),
-                        owner: None,
+                        // Nobody in the list, so that no chat could still be
+                        // Saved Messages.
+                        owner: Some(tg::PeerId(900_000)),
                     }),
                 ),
                 Command::Contacts { request } => {
                     let contacts = crate::contacts::lab::contacts(&self.model);
                     self.model
                         .ingest(scope, tg::Event::Contacts { request, contacts });
+                }
+                Command::Profile { request, peer, .. } => {
+                    let result = crate::model::profile::stand::answer(peer);
+                    self.model.ingest(
+                        scope,
+                        tg::Event::Profile {
+                            request,
+                            peer,
+                            result,
+                        },
+                    );
                 }
                 Command::Person { request, ref ask } => {
                     let result = Ok(crate::contacts::lab::answer(&mut self.model, ask));
@@ -788,6 +884,37 @@ impl App {
                     let dialog = crate::contacts::lab::dialog(&self.model, peer);
                     self.model
                         .ingest(scope, tg::Event::PeerDialog { request, dialog });
+                }
+                Command::CreateGroup {
+                    request,
+                    ref people,
+                    ref title,
+                    ref ticket,
+                    ..
+                } if ticket.strong_count() > 0 => {
+                    let outcome = crate::model::fixture::group(request, title, people);
+                    self.model
+                        .ingest(scope, tg::Event::GroupCreation { request, outcome });
+                }
+                Command::CreateChannel {
+                    request,
+                    ref title,
+                    ref ticket,
+                    ..
+                } if ticket.strong_count() > 0 => {
+                    let outcome = crate::model::fixture::channel(request, title);
+                    self.model
+                        .ingest(scope, tg::Event::ChannelCreation { request, outcome });
+                }
+                Command::InviteToGroup {
+                    request,
+                    ref people,
+                    ref ticket,
+                    ..
+                } if ticket.strong_count() > 0 => {
+                    let outcome = crate::model::fixture::invitation(people);
+                    self.model
+                        .ingest(scope, tg::Event::GroupInvitation { request, outcome });
                 }
                 Command::History { peer, .. } => {
                     let empty = self
@@ -962,6 +1089,43 @@ impl App {
                     };
                     self.model.ingest(scope, answer);
                 }
+                Command::MarkUnread {
+                    request,
+                    peer,
+                    unread,
+                } => self.model.ingest(
+                    scope,
+                    tg::Event::UnreadMarked {
+                        request,
+                        peer,
+                        result: Ok(unread),
+                    },
+                ),
+                Command::RemoveChat {
+                    request,
+                    peer,
+                    ref ticket,
+                    ..
+                } => {
+                    // Only an ordinary group stays in the list after leaving.
+                    let group = self.model.dialog(peer).and_then(|d| d.group.as_deref());
+                    let stays = matches!(group, Some(tg::GroupInfo::Active(group))
+                        if group.kind == tg::GroupKind::Group);
+                    let result = match ticket.strong_count() {
+                        0 => Err(tg::Failure::Stale),
+                        _ => Ok(!stays),
+                    };
+                    if result == Ok(false) {
+                        let left = vec![(peer, tg::GroupInfo::Left.into())];
+                        self.model.ingest(scope, tg::Event::Groups(left));
+                    }
+                    let answer = tg::Event::ChatRemoved {
+                        request,
+                        peer,
+                        result,
+                    };
+                    self.model.ingest(scope, answer);
+                }
                 Command::Search {
                     peer,
                     request,
@@ -985,6 +1149,23 @@ impl App {
             .and_then(|c| c.submit(self.model.scope, command));
         if let Err(e) = result {
             self.model.ingest(self.model.scope, scope.failed(e));
+        }
+    }
+
+    /// A hidden window is not drawn. The people who have been confirmed must be
+    /// added now, not whenever it is opened again.
+    fn submit_invites(&mut self) {
+        if self.pending.is_some()
+            || self.protection.is_some()
+            || self.shield.is_some()
+            || self.joining
+        {
+            return;
+        }
+        let invite = |command: &mut Command| matches!(command, Command::InviteToGroup { .. });
+        let next: Vec<_> = self.model.commands.extract_if(.., invite).collect();
+        for command in next {
+            self.submit(command);
         }
     }
 
@@ -1520,6 +1701,7 @@ impl App {
         }
         if self.client.is_some() && self.model.auth == Auth::Authorized {
             if p.action(ui, "Отключиться от сети", false).clicked() {
+                crate::chats::removal::withdraw(&mut self.model);
                 self.submit(Command::Disconnect);
                 self.back();
             } else if p.action(ui, "Завершить этот сеанс…", false).clicked() {
@@ -1928,6 +2110,10 @@ impl App {
                         ui.label("Сначала проверьте неподтверждённые сообщения.");
                     } else if p.action(ui, "Завершить этот сеанс", false).clicked()
                     {
+                        self.model.drop_group();
+                        crate::chats::removal::withdraw(&mut self.model);
+                        self.model.drop_channel();
+                        self.model.drop_invite();
                         self.submit(Command::Logout);
                         self.back();
                     }
@@ -1952,6 +2138,9 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.diagnostics.begin_frame();
+        if ctx.input(chats::message_link::left) {
+            chats::message_link::interrupt(&mut self.model);
+        }
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
         if ctx.input(|i| i.viewport().close_requested())
@@ -1974,13 +2163,17 @@ impl eframe::App for App {
         if let Some(account) = account {
             account.apply(self, ctx);
         }
+        self.submit_invites();
+        crate::contacts::tidy(ctx, &mut self.model);
         // An unlocked or imported profile may have brought its own choice.
         self.settings.theme.streamer.protect(ctx);
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         crate::streamer::Streamer::cover(&ctx);
+        self.model.drawn = [None; 2];
         if self.pending.is_some() || self.protection.is_some() || self.joining {
+            self.tell_drawn();
             // A panicking worker may not get to issue a repaint.
             ctx.request_repaint_after(Duration::from_millis(150));
             egui::CentralPanel::default().show(ui, |ui| {
@@ -1989,6 +2182,7 @@ impl eframe::App for App {
             return;
         }
         if let Some(action) = self.shield {
+            self.tell_drawn();
             self.shield_ui(ui, action);
             return;
         }
@@ -2114,6 +2308,9 @@ impl eframe::App for App {
                     );
                 });
         }
+        if self.page != Page::Chats {
+            self.model.tell_invite();
+        }
         if let Some(notice) = self.model.notice.clone().or_else(|| {
             (self.save_error || self.read_error).then(|| "Хранилище недоступно.".to_owned())
         }) {
@@ -2180,6 +2377,13 @@ impl eframe::App for App {
                 &mut self.wallpaper,
             );
             crate::actions::confirm(&ctx, &mut self.model, p);
+            crate::chats::removal::show(&ctx, &mut self.model, p);
+            crate::contacts::new_group::report(&ctx, &mut self.model, p);
+            crate::contacts::invite::report(&ctx, &mut self.model, p);
+            if let Some(group) = self.model.invite.take_asked() {
+                self.go(Page::Contacts);
+                self.model.invite_to(group);
+            }
             match action {
                 Some(chats::Route::Player) => self.go(Page::Player),
                 Some(chats::Route::Accounts) => self.go(Page::Accounts),
@@ -2239,6 +2443,7 @@ impl eframe::App for App {
         if let Some(wait) = self.model.folders_due() {
             ctx.request_repaint_after(wait);
         }
+        self.tell_drawn();
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);
@@ -2276,11 +2481,17 @@ mod tests {
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
 
     mod account_keys;
+    mod chat_details;
+    mod chat_removal;
     mod contacts;
     mod dialog_order;
+    mod invite;
     mod login;
     mod migration_layout;
     mod network;
+    mod new_channel;
+    mod new_forms;
+    mod new_group;
     mod notify_defaults;
     mod streamer;
 
@@ -3712,6 +3923,7 @@ mod tests {
         }
         assert_eq!(Page::Login.after_auth(Auth::Authorized), Page::Chats);
         assert_eq!(Page::Chats.after_auth(Auth::Offline), Page::Login);
+        assert_eq!(Page::Contacts.after_auth(Auth::Offline), Page::Login);
         assert_eq!(Page::SignOut.after_auth(Auth::Offline), Page::Login);
         assert_eq!(Page::SignOut.after_auth(Auth::Authorized), Page::SignOut);
     }
@@ -3846,6 +4058,109 @@ mod tests {
         assert!(lab.app.model.shot.is_some());
         lab.app.lock(&lab.ctx);
         assert!(lab.app.model.shot.is_none());
+    }
+
+    #[test]
+    fn a_link_reaches_the_clipboard_only_while_its_chat_is_in_front() {
+        use crate::chats::message_link;
+        type Leave = fn(&mut Lab);
+        let cases: [Leave; 7] = [
+            |_| (),
+            |lab| lab.app.go(Page::Settings),
+            |lab| lab.app.defer(AfterSave::Switch(2)),
+            |lab| lab.app.lock(&lab.ctx.clone()),
+            |lab| {
+                lab.draw(vec![Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }]);
+            },
+            |lab| {
+                lab.draw([false, true].map(Event::WindowFocused).into());
+            },
+            |lab| {
+                let scope = lab.app.model.scope;
+                lab.app.model.ingest(scope, tg::Event::Auth(Auth::Offline));
+                lab.app.page = lab.app.page.after_auth(Auth::Offline);
+            },
+        ];
+        for (i, leave) in cases.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("lab"), false);
+            crate::model::fixture::load(&mut lab.app.model, 3, 10);
+            lab.app.go(Page::Chats);
+            lab.draw(vec![]);
+            let (peer, id) = (tg::PeerId(-1_000_000_000_003), tg::MessageId(6));
+            let link = tg::MessageLink::private(peer, id).unwrap();
+            let front = lab.app.model.primary.unwrap();
+            message_link::begin(&lab.ctx, &mut lab.app.model, front, id);
+            // The lab would answer by itself.
+            lab.app.model.commands.clear();
+            leave(&mut lab);
+            assert_eq!(lab.app.model.message_link.is_some(), i == 0, "{i}");
+            // Escape and another window. Someone may be about to paste the link.
+            let told = lab.app.model.notice.as_deref();
+            let told = told.is_some_and(|n| n.starts_with("Ссылка не скопирована"));
+            assert_eq!(told, matches!(i, 4 | 5), "{i}");
+            let answer = |app: &mut App, result| {
+                let event = tg::Event::MessageLink { request: 1, result };
+                app.model.ingest(app.model.scope, event);
+            };
+            answer(&mut lab.app, Ok(link));
+            let out = lab.draw(vec![]);
+            let copy = |c: &_| matches!(c, egui::OutputCommand::CopyText(_));
+            let copied = out.platform_output.commands.iter().any(copy);
+            assert_eq!(copied, i == 0, "{i}");
+            // The worker loses the connection first and explains it next.
+            lab.app.model.notice = None;
+            answer(&mut lab.app, Err(tg::Failure::Timeout));
+            assert_eq!(lab.app.model.notice.is_some(), i == 6, "{i}");
+        }
+        // The lab answers without a network.
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("lab"), false);
+        crate::model::fixture::demo(&mut lab.app.model, 9, 10);
+        lab.app.go(Page::Chats);
+        let (peer, id) = (tg::PeerId(-1_000_000_000_007), tg::MessageId(6));
+        lab.app.model.open(peer);
+        message_link::begin(&lab.ctx, &mut lab.app.model, peer, id);
+        lab.draw(vec![]);
+        let copied = lab.draw(vec![]).platform_output.commands;
+        assert!(
+            copied
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(text)
+            if text == "https://t.me/c/7/6"))
+        );
+    }
+
+    #[test]
+    fn leaving_the_chats_or_the_account_reports_a_lost_copy_and_a_lock_does_not() {
+        for case in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("lab"), false);
+            let m = &mut lab.app.model;
+            crate::model::fixture::load(m, 3, 10);
+            crate::chats::shot::begin(m, tg::PeerId(1), tg::MessageId(6));
+            crate::chats::shot::tests::start_copy(m, false);
+            m.notice = None;
+            // A write in progress keeps the old account on the screen.
+            lab.app.pending = Some(AfterSave::ConfirmProfile);
+            match case {
+                0 => lab.app.go(Page::Settings),
+                1 => lab.app.defer(AfterSave::Switch(2)),
+                _ => lab.app.lock(&lab.ctx),
+            }
+            let m = &lab.app.model;
+            let expected = (case < 2).then_some(crate::chats::shot::NOT_COPIED);
+            assert!(
+                m.shot.is_none() && m.notice.as_deref() == expected,
+                "{case}"
+            );
+        }
     }
 
     #[test]

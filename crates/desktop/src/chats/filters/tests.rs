@@ -15,7 +15,11 @@ fn model(n: usize) -> Model {
 }
 
 fn draw(ctx: &Context, m: &mut Model, size: Vec2, events: Vec<Event>) -> FullOutput {
-    let mut s = Settings::default();
+    // The side panel reads the details of every chat it shows.
+    let mut s = Settings {
+        profile: false,
+        ..Default::default()
+    };
     let mut frame = ctx.run_ui(
         RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -339,9 +343,9 @@ fn genuine_touch_hold_opens_only_the_current_row() {
                 },
             );
             out.textures_delta.clear();
-            // See `draw`.
+            // See `draw`. The panel beside the chat reads the details itself.
             m.commands
-                .retain(|c| !matches!(c, Command::Contacts { .. }));
+                .retain(|c| !matches!(c, Command::Contacts { .. } | Command::Profile { .. }));
         };
         frame(&mut m, 0., vec![]);
         frame(&mut m, 0.1, vec![]);

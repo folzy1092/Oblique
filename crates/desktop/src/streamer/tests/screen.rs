@@ -433,7 +433,10 @@ fn a_hidden_picture_opens_neither_by_a_click_nor_after_the_mode_is_turned_on() {
     let label = label.expect("the picture is visible").0.clone();
     x.click(&label);
     let asked = x.m.commands.pop().expect("a visible picture must open");
-    let oblique_telegram::Command::Download { document, ticket } = &asked else {
+    let oblique_telegram::Command::Download {
+        document, ticket, ..
+    } = &asked
+    else {
         panic!("not a download")
     };
     crate::attachment::fixture::deliver(&mut x.m, document, ticket);

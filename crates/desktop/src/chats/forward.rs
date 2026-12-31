@@ -28,8 +28,13 @@ impl Drop for Forward {
     }
 }
 
-fn eligible(d: &Dialog, source: PeerId) -> bool {
-    d.peer.0 > 0 && d.peer != source && d.group.is_none() && !d.title.trim().is_empty()
+fn eligible(m: &Model, d: &Dialog, source: PeerId) -> bool {
+    d.peer.0 > 0
+        && d.peer != source
+        && d.group.is_none()
+        && !d.title.trim().is_empty()
+        // The message would open the chat again right after its deletion.
+        && !m.removing(d.peer)
 }
 
 impl Forward {
@@ -41,7 +46,7 @@ impl Forward {
                 .is_some_and(|(_, row)| row == &self.source)
             && self.recipient.as_ref().is_none_or(|r| {
                 m.dialog(r.peer).is_some_and(|d| {
-                    d.peer == r.peer && eligible(d, self.source.peer) && d.title == *r.title
+                    d.peer == r.peer && eligible(m, d, self.source.peer) && d.title == *r.title
                 })
             })
     }
@@ -120,6 +125,8 @@ pub(crate) fn finished(m: &mut Model, request: u64, result: Result<(), Failure>)
         Err(Failure::Denied | Failure::Stale) => {
             m.warn("Не удалось подтвердить права или исходное сообщение.")
         }
+        // Only the checks before the message are ever cut short like this.
+        Err(Failure::Slow) => m.warn("Telegram отвечает слишком медленно. Сообщение не переслано."),
         Err(_) => m.warn(UNCERTAIN),
     }
 }
@@ -208,7 +215,7 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
                         .dialogs
                         .iter()
                         .filter(|d| {
-                            eligible(d, f.source.peer)
+                            eligible(m, d, f.source.peer)
                                 && !hidden(d.peer)
                                 && (query.is_empty() || dialog_search::contains(&d.title, &query))
                         })
@@ -233,7 +240,7 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
                             });
                         }
                     }
-                    if m.dialogs.iter().any(|d| eligible(d, f.source.peer) && hidden(d.peer)) {
+                    if m.dialogs.iter().any(|d| eligible(m, d, f.source.peer) && hidden(d.peer)) {
                         ui.label(
                             "Имена скрыты режимом стримера. Выключите его, чтобы выбрать получателя.",
                         );
@@ -355,6 +362,44 @@ mod tests {
             assert!(m.forward.is_none());
             assert_eq!(m.notice.unwrap(), format!("Сбой. {UNCERTAIN}"));
         }
+    }
+
+    #[test]
+    fn its_result_keeps_the_advice_about_a_new_group() {
+        use crate::model::new_group::{CREATED, UNCERTAIN as GROUP};
+        for (result, group, error) in [
+            (Ok(()), GROUP, true),
+            (Err(Failure::Denied), GROUP, true),
+            (Err(Failure::Unconfirmed), GROUP, true),
+            // Two good news are not a warning.
+            (Ok(()), CREATED, false),
+        ] {
+            let (mut m, mut f) = picked();
+            f.confirm(&mut m);
+            m.forward = Some(f);
+            let Some(Command::Forward { request, .. }) = m.commands.pop() else {
+                panic!()
+            };
+            m.notice = Some(group.into());
+            m.error = group != CREATED;
+            finished(&mut m, request, result);
+            let shown = m.notice.unwrap();
+            assert!(shown.ends_with(group) && shown.len() > group.len());
+            assert_eq!(m.error, error, "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_slow_check_is_reported_as_not_forwarded() {
+        let (mut m, mut f) = picked();
+        f.confirm(&mut m);
+        m.forward = Some(f);
+        let Some(Command::Forward { request, .. }) = m.commands.pop() else {
+            panic!()
+        };
+        finished(&mut m, request, Err(Failure::Slow));
+        let notice = m.notice.unwrap();
+        assert!(m.error && notice.ends_with("не переслано.") && !notice.contains(UNCERTAIN));
     }
 
     #[test]

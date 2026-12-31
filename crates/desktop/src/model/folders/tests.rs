@@ -812,6 +812,133 @@ mod open {
     }
 
     #[test]
+    fn a_left_or_deleted_chat_does_not_come_back_through_a_folder() {
+        let mut m = people(4);
+        let folders = || lab_ordered_folder(&[PeerId(1), PeerId(3)]);
+        open(&mut m, folders(), 2);
+        assert_eq!(numbers(&mut m), [1, 3]);
+        // Its last message is being read again when the chat ends.
+        m.ingest(SCOPE, lost(1));
+        let start = Instant::now();
+        assert!(asked_chats(&mut m, start).is_none());
+        let (ticket, peers) = asked_chats(&mut m, start + REVISIT * 2).unwrap();
+        assert_eq!(peers, [PeerId(1)]);
+        m.open(PeerId(1));
+        m.forget_chat(PeerId(1));
+        assert_eq!(numbers(&mut m), [3]);
+        let late = vec![row(PeerId(1), false)];
+        answer_chats(&mut m, ticket, Ok((late, vec![fact(PeerId(1), 900_000)])));
+        assert_eq!(numbers(&mut m), [3]);
+        assert!(m.dialog(PeerId(1)).is_none() && m.folders.date(PeerId(1)).is_none());
+        // The folder still names it, but nobody asks again.
+        let later = start + REVISIT * 1_000;
+        for id in [TabId::All, TabId::Folder(2)] {
+            m.folder_action(Action::Choose(SCOPE, id));
+            assert!(asked_chats(&mut m, later).is_none());
+        }
+        assert!(!m.folder_incomplete());
+        // New definitions may name it because it is back.
+        m.ingest(SCOPE, Event::FoldersInvalidated);
+        let ticket = asked(&mut m, later).unwrap();
+        answer(&mut m, ticket, Ok(folders()));
+        let (ticket, peers) = asked_chats(&mut m, later).unwrap();
+        assert_eq!(peers, [PeerId(1)]);
+        let back = vec![row(PeerId(1), false)];
+        answer_chats(&mut m, ticket, Ok((back, vec![])));
+        assert_eq!(numbers(&mut m), [1, 3]);
+    }
+
+    /// As in MawGram, a folder may name chats which are in no list any more.
+    #[test]
+    fn a_named_chat_is_listed_only_if_the_account_still_has_it() {
+        const CHANNEL: PeerId = PeerId(-1_000_000_000_050);
+        const GROUP: PeerId = PeerId(-50);
+        const PERSON: PeerId = PeerId(50);
+        for (peer, group, last, listed) in [
+            (PERSON, None, 5, true),
+            (PERSON, None, 0, false),
+            (CHANNEL, Some(GroupInfo::Left), 5, false),
+            (CHANNEL, Some(GroupInfo::Unavailable), 5, false),
+            (CHANNEL, Some(GroupInfo::Partial), 5, true),
+            (GROUP, Some(GroupInfo::Left), 5, true),
+            (GROUP, Some(GroupInfo::Left), 0, false),
+            (GROUP, Some(GroupInfo::Migrated), 5, false),
+        ] {
+            let mut m = people(2);
+            open(&mut m, lab_ordered_folder(&[peer, PeerId(2)]), 2);
+            let now = Instant::now();
+            let (ticket, _) = asked_chats(&mut m, now).unwrap();
+            let named = Dialog {
+                group: group.map(Into::into),
+                top_message: MessageId(last),
+                ..row(peer, false)
+            };
+            answer_chats(&mut m, ticket, Ok((vec![named], vec![fact(peer, 5)])));
+            let expected = if listed { vec![peer.0, 2] } else { vec![2] };
+            assert_eq!(numbers(&mut m), expected, "{peer:?} {last}");
+            assert_eq!(m.folders.date(peer).is_some(), listed);
+            assert!(asked_chats(&mut m, now).is_none() && !m.folder_incomplete());
+        }
+    }
+
+    #[test]
+    fn a_mark_changes_a_folder_without_read_chats() {
+        let mut m = people(3);
+        let unread = Rules {
+            exclude_read: true,
+            ..PEOPLE
+        };
+        open(&mut m, folder(unread), 2);
+        assert!(numbers(&mut m).is_empty());
+        let peer = PeerId(2);
+        for (marked, expected) in [(Some(true), &[2][..]), (Some(false), &[])] {
+            m.ingest(SCOPE, Event::DialogUnreadMark { peer, marked });
+            assert_eq!(numbers(&mut m), expected);
+        }
+    }
+
+    #[test]
+    fn a_created_group_goes_by_its_date_in_every_list() {
+        const GROUP: PeerId = PeerId(-77);
+        let mut m = people(3);
+        let groups = Rules {
+            groups: true,
+            ..PEOPLE
+        };
+        open(&mut m, folder(groups), 2);
+        let facts = DialogMetadata {
+            kind: Kind::Group,
+            ..fact(GROUP, 950_000)
+        };
+        m.ingest(SCOPE, Event::FolderMetadata(vec![facts]));
+        let details = GroupDetails {
+            kind: GroupKind::Group,
+            members: Some(2),
+            role: None,
+            protected: false,
+            admin: Box::new([]),
+            personal: None,
+            defaults: None,
+            community: false,
+        };
+        assert!(m.insert_group(Dialog {
+            group: Some(GroupInfo::Active(details).into()),
+            unread_mark: Some(false),
+            mute: DialogMute::Explicit(MuteSetting::Audible),
+            ..row(GROUP, false)
+        }));
+        assert_eq!(numbers(&mut m), [-77, 1, 2, 3]);
+        let news = DialogMetadata {
+            activity: Some((21, 960_000)),
+            ..fact(PeerId(3), 0)
+        };
+        m.ingest(SCOPE, Event::FolderMetadata(vec![news]));
+        assert_eq!(numbers(&mut m), [3, -77, 1, 2]);
+        m.folder_action(Action::Choose(SCOPE, TabId::All));
+        assert_eq!(numbers(&mut m), [3, -77, 1, 2]);
+    }
+
+    #[test]
     fn many_named_chats_come_in_batches_and_a_closed_one_does_not_hide_the_others() {
         let mut m = people(1);
         let named: Vec<_> = (1_001..1_231).map(PeerId).collect();

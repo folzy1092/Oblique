@@ -15,16 +15,16 @@ use serde::{Deserialize, Serialize};
 /// Shown instead of a hidden name or text, as in Streamer::PlaceholderName.
 pub const HIDDEN: &str = "•••";
 
-const MODE: u32 = 1;
+pub(crate) const MODE: u32 = 1;
 const FULL: u32 = 1 << 1;
-const EVERYWHERE: u32 = 1 << 2;
+pub(crate) const EVERYWHERE: u32 = 1 << 2;
 const PRIVATE: u32 = 0b111 << 3;
 const BOTS: u32 = 0b111 << 6;
 const GROUPS: u32 = 0b111 << 9;
 const CHANNELS: u32 = 0b111 << 12;
 const AVATARS: u32 = 0b001_001_001_001 << 3;
-const NAMES: u32 = AVATARS << 1;
-const TEXTS: u32 = AVATARS << 2;
+pub(crate) const NAMES: u32 = AVATARS << 1;
+pub(crate) const TEXTS: u32 = AVATARS << 2;
 const CAPTURE: u32 = 0b11 << 15;
 const ALL: u32 = CAPTURE | 0x7fff;
 const DEFAULT: u32 = PRIVATE | BOTS | GROUPS | TEXTS;

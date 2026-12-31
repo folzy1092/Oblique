@@ -92,6 +92,12 @@ impl Order {
         }
     }
 
+    pub(crate) fn forget(&mut self, peer: PeerId) {
+        self.moved.remove(&peer);
+        self.placed.remove(&peer);
+        self.outdated.remove(&peer);
+    }
+
     pub(super) fn is_placed(&self, peer: PeerId) -> bool {
         self.placed.contains(&peer)
     }

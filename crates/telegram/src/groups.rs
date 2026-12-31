@@ -2,6 +2,7 @@
 //! authorize a later action. No access hashes, invite
 //! links, restriction text, member identities or raw TL objects cross into UI.
 mod updates;
+use crate::PeerId;
 use grammers_client::tl::enums as e;
 pub(crate) use updates::Loaded;
 
@@ -21,6 +22,13 @@ impl GroupInfo {
     pub fn can_mute(&self) -> bool {
         matches!(self, Self::Active(group)
             if !matches!(group.kind, GroupKind::Forum | GroupKind::Community))
+    }
+
+    /// Whether `Command::MarkUnread` suits this group. As with mutes, a forum
+    /// keeps marks in its topics. An ordinary group stays in the list after the
+    /// account has left it, and its marks can only be cleared there.
+    pub fn can_mark(&self, peer: PeerId, unread: bool) -> bool {
+        self.can_mute() || !unread && *self == Self::Left && peer.0 > -1_000_000_000_000
     }
 }
 
@@ -97,6 +105,11 @@ pub enum GroupAction {
     SendPlain,
     EditRank,
     SendReactions,
+}
+
+/// A chat without members cannot be on the screen, so zero is no answer either.
+pub(crate) fn members(count: i32) -> Option<u32> {
+    u32::try_from(count).ok().filter(|n| *n > 0)
 }
 
 fn actions<const N: usize>(flags: [(bool, GroupAction); N]) -> Box<[GroupAction]> {
@@ -279,7 +292,7 @@ impl GroupInfo {
         };
         Self::Active(GroupDetails {
             kind,
-            members: members.and_then(|count| u32::try_from(count).ok()),
+            members: members.and_then(self::members),
             role,
             protected,
             admin,

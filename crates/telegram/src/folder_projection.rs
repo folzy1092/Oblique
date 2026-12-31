@@ -700,6 +700,11 @@ impl MetadataCache {
         added
     }
 
+    /// The account has left or deleted this chat. It may come back as new.
+    pub(crate) fn forget(&mut self, peer: PeerId) {
+        self.rows.remove(&peer);
+    }
+
     pub(crate) fn snapshot(&self) -> Vec<DialogMetadata> {
         self.rows.values().copied().collect()
     }

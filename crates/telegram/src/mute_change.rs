@@ -35,7 +35,10 @@ impl MuteChange {
 /// For the two reads before the change. Nothing has happened yet, so a slow or
 /// odd answer refuses this one action instead of dropping the connection. A
 /// setting unknown to this version is refused too, or the change would drop it.
-async fn read<R: RemoteCall + Identifiable>(wire: &Wire, request: &R) -> Result<R::Return, Failure>
+pub(crate) async fn read<R: RemoteCall + Identifiable>(
+    wire: &Wire,
+    request: &R,
+) -> Result<R::Return, Failure>
 where
     R::Return: Serializable,
 {

@@ -7,7 +7,7 @@ use oblique_telegram::dialog_mute::UnixTime;
 use oblique_telegram::folder_projection::{
     self, DialogMetadata, FolderSet, Invalid, TabId, Ticket,
 };
-use oblique_telegram::{FOLDER_CHATS, Failure};
+use oblique_telegram::{FOLDER_CHATS, Failure, GroupInfo};
 use std::collections::HashSet;
 
 /// Facts which a live update left unknown or out of date are read again after
@@ -63,6 +63,12 @@ impl Plan {
             page: self.page,
             ..Self::default()
         };
+    }
+
+    /// A folder may still name a chat which the account has left or deleted.
+    pub(crate) fn forget(&mut self, peer: PeerId) {
+        self.suspects.retain(|p| *p != peer);
+        self.settled.insert(peer);
     }
 
     /// No attempt is left. Only the user, a change or a new connection helps.
@@ -174,6 +180,20 @@ impl Plan {
         };
         self.page = Instant::now().checked_add(wait).map(|at| (at, pause));
         true
+    }
+}
+
+/// Whether the list shows this chat, which only a folder names. As in MawGram
+/// (History::shouldBeInChatList), a channel which the account has left and a
+/// chat whose history is deleted are not there, however old the folder is.
+fn listed(dialog: &Dialog) -> bool {
+    let channel = dialog.peer.0 < -1_000_000_000_000;
+    let empty = dialog.top_message.0 == 0;
+    match dialog.group.as_deref() {
+        Some(GroupInfo::Active(_) | GroupInfo::Partial) => true,
+        Some(GroupInfo::Migrated) => false,
+        Some(_) => !channel && !empty,
+        None => dialog.pinned || !empty,
     }
 }
 
@@ -309,7 +329,13 @@ impl Model {
             return;
         }
         let error = result.as_ref().err().copied();
-        if let Ok((dialogs, metadata)) = result {
+        if let Ok((mut dialogs, mut metadata)) = result {
+            // The chat may have been left or deleted since it was asked about.
+            let settled = &self.folders.plan.settled;
+            dialogs.retain(|dialog| !settled.contains(&dialog.peer) && listed(dialog));
+            metadata.retain(|row| {
+                self.indices.contains_key(&row.peer) || dialogs.iter().any(|d| d.peer == row.peer)
+            });
             self.learn_folder_facts(metadata);
             self.insert_found(dialogs);
             let plan = &mut self.folders.plan;

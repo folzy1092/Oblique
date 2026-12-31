@@ -729,4 +729,9 @@ fn what_only_telegram_can_tell_again_is_lost_for_the_loaded_chat() {
         ..row(channel)
     };
     assert!(changes == [lost]);
+    // Once the account has left the chat, a page tells about it anew.
+    assert!(cache.page(vec![row(channel)]).is_empty());
+    cache.forget(PeerId(channel));
+    assert!(cache.snapshot() == [row(7)]);
+    assert!(cache.page(vec![row(channel)]) == [row(channel)]);
 }

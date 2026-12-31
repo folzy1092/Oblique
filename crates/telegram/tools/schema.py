@@ -28,16 +28,26 @@ ROUTES = {
     """,
     "documents.rs": "users.getFullUser upload.getFile",
     "forward.rs": "messages.forwardMessages",
+    "message_link.rs": "channels.exportMessageLink",
     "mute.rs": "updateNotifySettings",
     "notify_defaults.rs": "account.getNotifySettings",
     "mute_change.rs": "account.updateNotifySettings",
+    "unread_change.rs": "messages.markDialogUnread",
+    "account/chat_removal.rs": """
+        messages.getChats channels.getChannels messages.deleteChatUser channels.leaveChannel
+        messages.deleteHistory
+    """,
     "contacts.rs": "contacts.getContacts",
+    "profile.rs": "messages.getFullChat channels.getFullChannel updateUserStatus",
     "people_search.rs": "contacts.resolveUsername",
     "contact_edit.rs": "contacts.addContact contacts.deleteContacts",
     "peer_dialog.rs": "messages.getPeerDialogs",
     "folder_projection.rs": """
         messages.getDialogFilters updateDialogFilter updateDialogFilterOrder updateDialogFilters
     """,
+    "group_create.rs": "messages.createChat",
+    "channel_create.rs": "channels.createChannel",
+    "group_invite.rs": "messages.addChatUser channels.inviteToChannel",
     "actions.rs": """
         messages.getMessages channels.getMessages messages.editMessage messages.deleteMessages
         messages.toggleDialogPin folders.editPeerFolders

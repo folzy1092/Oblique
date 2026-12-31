@@ -330,7 +330,12 @@ impl Shot {
             chat_access: core::ChatAccess::ConfirmedOrdinary,
         };
         let options = prefs.options(look.palette);
-        let pixels = core::render_preview(&selection, options, &mut raster::Raster::new(ctx))?;
+        let texts = rows
+            .iter()
+            .flat_map(|r| [Some(r.body), r.timestamp, r.day])
+            .flatten();
+        let mut font = raster::Raster::new(ctx, texts);
+        let pixels = core::render_preview(&selection, options, &mut font)?;
         let size = [pixels.width() as usize, pixels.height() as usize];
         let rgba = Zeroizing::new(pixels.into_rgba());
         Ok(ColorImage::from_rgba_unmultiplied(size, &rgba))
@@ -350,9 +355,26 @@ impl Shot {
     }
 }
 
+pub(crate) const NOT_COPIED: &str = "Изображение не скопировано.";
+
+/// The clipboard keeps its old content until a copy passes its own check. Say
+/// so if there will be no copy, or the user may paste something else.
+fn dropped(m: &mut Model, shot: Shot) {
+    if let Stage::Checking { copy: true, .. } | Stage::Approved { copy: true } = shot.stage {
+        m.warn(NOT_COPIED);
+    }
+}
+
+/// Discard the snapshot for any reason except the user closing it.
+pub(crate) fn cancel(m: &mut Model) {
+    if let Some(shot) = m.shot.take() {
+        dropped(m, shot);
+    }
+}
+
 pub(crate) fn revoke(m: &mut Model) {
     if m.shot.as_ref().is_some_and(|s| !s.current(m)) {
-        m.shot = None;
+        cancel(m);
     }
 }
 
@@ -372,8 +394,11 @@ pub(crate) fn checked(m: &mut Model, request: u64, result: Result<(), Failure>) 
     }
     if result.is_err() || shot.started.elapsed() >= Duration::from_secs(15) {
         m.shot = None;
-        m.notice = Some("Права или текст не удалось подтвердить. Снимок отменён.".into());
-        m.error = true;
+        m.warn(if result == Err(Failure::Slow) {
+            "Telegram отвечает слишком медленно. Снимок отменён."
+        } else {
+            "Права или текст не удалось подтвердить. Снимок отменён."
+        });
     } else {
         shot.stage = Stage::Approved { copy };
     }
@@ -390,13 +415,16 @@ pub(super) fn show(
     let Some(mut shot) = m.shot.take() else {
         return false;
     };
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return false;
+    }
     let group = m.dialog(shot.peer).and_then(|d| d.group.as_deref());
     if !ctx.input(active_window)
         || !shot.current(m)
         || p.streamer.elsewhere(shot.peer, group).text
         || (!split && m.secondary == Some(shot.peer))
-        || ctx.input(|i| i.key_pressed(egui::Key::Escape))
     {
+        dropped(m, shot);
         return false;
     }
     let look = *shot.look.get_or_insert_with(|| Look::new(p));
@@ -456,7 +484,13 @@ pub(super) fn show(
         });
     let (close, copy, changed) = dialog.inner;
     let save = *prefs != before;
-    if close || dialog.should_close() {
+    if close {
+        return save;
+    }
+    // Escape was handled above, so this is a click beside the dialog. It may
+    // be the second click of a double click, since the dialog just shrank.
+    if dialog.should_close() {
+        dropped(m, shot);
         return save;
     }
     if copy || changed {
@@ -465,25 +499,24 @@ pub(super) fn show(
         ctx.request_repaint();
     } else if let Stage::Approved { copy } = shot.stage {
         let Ok(image) = shot.image(ctx, m, *prefs, look) else {
-            m.error = true;
-            m.notice = Some(
-                "Не удалось отрисовать снимок. Проверьте длину текста и доступность символов."
-                    .into(),
-            );
+            let text =
+                "Не удалось отрисовать снимок. Проверьте длину текста и доступность символов.";
+            m.warn(text);
             return save;
         };
         if !shot.current(m) || shot.started.elapsed() >= Duration::from_secs(15) {
+            dropped(m, shot);
             return save;
         }
         let limit = ctx.input(|i| i.max_texture_side);
         if image.resolution().iter().any(|side| *side > limit) {
-            m.error = true;
-            m.notice =
-                Some("Снимок слишком большой для устройства. Выберите меньше текста.".into());
+            let text = "Снимок слишком большой для устройства. Выберите меньше текста.";
+            m.warn(text);
             return save;
         }
         if copy {
             ctx.copy_image(image);
+            m.say("Изображение скопировано.");
             return save;
         }
         shot.stage =
@@ -495,4 +528,4 @@ pub(super) fn show(
     save
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -84,6 +84,15 @@ impl FolderState {
         self.dirty |= self.held.len() != before;
     }
 
+    /// The account has left or deleted this chat.
+    pub fn forget(&mut self, peer: PeerId) {
+        self.metadata.remove(&peer);
+        self.uncertain.retain(|p| *p != peer);
+        self.held.retain(|p| *p != peer);
+        self.order.forget(peer);
+        self.plan.forget(peer);
+    }
+
     pub fn custom(&self, scope: Scope) -> bool {
         matches!(self.book.selected(scope), Some(TabId::Folder(_)))
     }

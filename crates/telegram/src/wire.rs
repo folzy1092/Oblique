@@ -1,5 +1,7 @@
 use std::cell::Cell;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use grammers_client::client::PasswordToken;
@@ -9,7 +11,7 @@ use grammers_session::Session;
 use grammers_session::updates::UpdatesLike;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use zeroize::Zeroizing;
 
 use crate::session::AccountSession;
@@ -25,6 +27,10 @@ pub(crate) enum RpcFailure {
     Migrate(i32),
     Password,
     SlowMode(u32),
+    /// Why people were not added. Only for the two requests which add them.
+    Invite(crate::InviteRefusal),
+    /// Why there is no new channel. Only for the request which creates one.
+    Channel(crate::ChannelRefusal),
     NotModified,
     Other(Failure),
 }
@@ -34,9 +40,21 @@ impl From<RpcFailure> for Failure {
         match value {
             RpcFailure::Migrate(_) | RpcFailure::Password => Self::Protocol,
             RpcFailure::SlowMode(seconds) => Self::FloodWait(seconds),
+            RpcFailure::Invite(_) | RpcFailure::Channel(_) => Self::Denied,
             RpcFailure::NotModified => Self::Denied,
             RpcFailure::Other(err) => err,
         }
+    }
+}
+
+/// A few requests learn the reason of a refusal. All others get a closed error.
+fn failure(err: InvocationError, proxy: bool, method: u32) -> RpcFailure {
+    if let Some(reason) = crate::group_invite::refusal(method, &err) {
+        RpcFailure::Invite(reason)
+    } else if let Some(reason) = crate::channel_create::refusal(method, &err) {
+        RpcFailure::Channel(reason)
+    } else {
+        redact(err, proxy, Some(method))
     }
 }
 
@@ -62,6 +80,8 @@ fn redact(err: InvocationError, proxy: bool, method: Option<u32>) -> RpcFailure 
         Rpc(e) if e.is("SLOWMODE_WAIT") => {
             return RpcFailure::SlowMode(e.value.unwrap_or(60).max(1));
         }
+        // The account is frozen. Waiting does not help.
+        Rpc(e) if e.is("FROZEN_METHOD_INVALID") => Failure::Denied,
         Rpc(e) if e.code == 420 || e.is("FLOOD_WAIT") => {
             Failure::FloodWait(e.value.unwrap_or(60).max(1))
         }
@@ -135,27 +155,78 @@ impl Drop for Live {
     }
 }
 
+type Answer = Result<Vec<u8>, RpcFailure>;
+pub(crate) type Reply = Pin<Box<dyn Future<Output = Answer> + Send>>;
+/// The method, the seconds to wait and when the server said so.
+type Wait = (u32, u32, Instant);
+
+/// A request on its way. If nobody waits for the answer any more, it is still
+/// received: the server may demand a wait before the next such request.
+struct Call {
+    method: u32,
+    reply: Option<Reply>,
+    late: mpsc::UnboundedSender<Wait>,
+}
+
+impl Future for Call {
+    type Output = Answer;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Answer> {
+        let reply = self.reply.as_mut().expect("answered once");
+        let answer = ready!(reply.as_mut().poll(cx));
+        self.reply = None;
+        Poll::Ready(answer)
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        let Some(reply) = self.reply.take() else {
+            return;
+        };
+        let (method, late) = (self.method, self.late.clone());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                match reply.await {
+                    Err(RpcFailure::Other(Failure::FloodWait(seconds))) => {
+                        let _ = late.send((method, seconds, Instant::now()));
+                    }
+                    Ok(body) => drop(Zeroizing::new(body)),
+                    Err(_) => (),
+                }
+            });
+        }
+    }
+}
+
 #[cfg(test)]
-pub(crate) type Script = Box<dyn Fn(Vec<u8>) -> Result<Vec<u8>, RpcFailure>>;
+pub(crate) type Script = Box<dyn Fn(Vec<u8>) -> Answer>;
 
 enum Endpoint {
     Live(Live),
     #[cfg(test)]
     Fixture(Script),
     #[cfg(test)]
-    Stalled(std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>>),
+    Slow(Box<dyn Fn(Vec<u8>) -> Reply>),
 }
 
 pub(crate) struct Wire {
     pub(crate) session: Arc<AccountSession>,
     pub(crate) limits: crate::outbox::Limits,
+    pub(crate) statuses: crate::profile::Statuses,
     // A cached refusal is never a new server wait. Record only actual replies
     // and the precise RPC that failed, even for commands with several requests.
     refused: Cell<Option<(u32, bool)>>,
+    late: (mpsc::UnboundedSender<Wait>, mpsc::UnboundedReceiver<Wait>),
+    /// When the last answer to a request came. See `within`.
+    answered: Cell<Option<Instant>>,
     endpoint: Endpoint,
     updates: mpsc::Receiver<UpdatesLike>,
     #[cfg(test)]
     _keep_alive: Option<mpsc::Sender<UpdatesLike>>,
+    /// The time a scripted server takes for every answer.
+    #[cfg(test)]
+    pub(crate) delay: Duration,
 }
 
 impl Wire {
@@ -178,11 +249,16 @@ impl Wire {
         Self {
             session,
             limits: Default::default(),
+            statuses: Default::default(),
             refused: Cell::new(None),
+            late: mpsc::unbounded_channel(),
+            answered: Cell::new(None),
             endpoint: Endpoint::Live(live),
             updates: pool.updates,
             #[cfg(test)]
             _keep_alive: None,
+            #[cfg(test)]
+            delay: Duration::ZERO,
         }
     }
 
@@ -208,10 +284,14 @@ impl Wire {
         Self {
             session,
             limits: Default::default(),
+            statuses: Default::default(),
             refused: Cell::new(None),
+            late: mpsc::unbounded_channel(),
+            answered: Cell::new(None),
             endpoint: Endpoint::Fixture(script),
             updates,
             _keep_alive: None,
+            delay: Duration::ZERO,
         }
     }
 
@@ -220,15 +300,45 @@ impl Wire {
         session: Arc<AccountSession>,
         started: tokio::sync::oneshot::Sender<()>,
     ) -> Self {
+        let started = Cell::new(Some(started));
+        Self::fixture_slow(
+            session,
+            Box::new(move |_| {
+                let started = started.take().expect("unexpected second RPC");
+                started.send(()).unwrap();
+                Box::pin(std::future::pending())
+            }),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_slow(
+        session: Arc<AccountSession>,
+        script: Box<dyn Fn(Vec<u8>) -> Reply>,
+    ) -> Self {
         let (tx, updates) = mpsc::channel(1);
         Self {
             session,
             limits: Default::default(),
+            statuses: Default::default(),
             refused: Cell::new(None),
-            endpoint: Endpoint::Stalled(std::cell::RefCell::new(Some(started))),
+            late: mpsc::unbounded_channel(),
+            answered: Cell::new(None),
+            endpoint: Endpoint::Slow(script),
             updates,
             _keep_alive: Some(tx),
+            delay: Duration::ZERO,
         }
+    }
+
+    /// Packets already received, but not taken yet.
+    pub(crate) fn waiting(&self) -> usize {
+        self.updates.len()
+    }
+
+    /// Whatever has been received so far is older than these people.
+    pub(crate) fn keep_statuses(&self, users: &[tl::enums::User]) {
+        self.statuses.keep(users, self.waiting());
     }
 
     pub(crate) async fn next(&mut self) -> Result<UpdatesLike, Failure> {
@@ -241,6 +351,13 @@ impl Wire {
     ) -> Option<(u32, Option<crate::PeerId>)> {
         let (method, slow) = self.refused.take()?;
         Some((method, if slow { destination } else { None }))
+    }
+
+    /// A wait demanded in an answer nobody waited for, and what is left of it.
+    pub(crate) fn late_wait(&mut self) -> Option<(u32, u32)> {
+        let (method, seconds, at) = self.late.1.try_recv().ok()?;
+        let passed = u32::try_from(at.elapsed().as_secs()).unwrap_or(u32::MAX);
+        Some((method, seconds.saturating_sub(passed)))
     }
 
     pub(crate) async fn invoke<R: tl::RemoteCall + tl::Identifiable>(
@@ -277,33 +394,37 @@ impl Wire {
         self.limits
             .check(R::CONSTRUCTOR_ID, None)
             .map_err(RpcFailure::Other)?;
-        let body = match &self.endpoint {
+        let reply: Reply = match &self.endpoint {
             Endpoint::Live(live) => {
                 let dc = self
                     .session
                     .home_dc_id()
                     .map_err(|e| RpcFailure::Other(e.into()))?;
-                timeout(
-                    RPC_TIMEOUT,
-                    live.handle.raw_invoke_in_dc(dc, request.to_bytes()),
-                )
-                .await
-                .map_err(|_| RpcFailure::Other(Failure::Timeout))?
-                .map_err(|err| redact(err, live.proxy, Some(R::CONSTRUCTOR_ID)))
+                let (handle, proxy) = (live.handle.clone(), live.proxy);
+                let request = request.to_bytes();
+                Box::pin(async move {
+                    timeout(RPC_TIMEOUT, handle.raw_invoke_in_dc(dc, request))
+                        .await
+                        .map_err(|_| RpcFailure::Other(Failure::Timeout))?
+                        .map_err(|err| failure(err, proxy, R::CONSTRUCTOR_ID))
+                })
             }
             #[cfg(test)]
-            Endpoint::Fixture(script) => script(request.to_bytes()),
-            #[cfg(test)]
-            Endpoint::Stalled(signal) => {
-                signal
-                    .borrow_mut()
-                    .take()
-                    .expect("unexpected second RPC")
-                    .send(())
-                    .unwrap();
-                std::future::pending().await
+            Endpoint::Fixture(script) => {
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                Box::pin(std::future::ready(script(request.to_bytes())))
             }
+            #[cfg(test)]
+            Endpoint::Slow(script) => script(request.to_bytes()),
         };
+        let body = Call {
+            method: R::CONSTRUCTOR_ID,
+            reply: Some(reply),
+            late: self.late.0.clone(),
+        }
+        .await;
         if let Err(error @ (RpcFailure::Other(Failure::FloodWait(_)) | RpcFailure::SlowMode(_))) =
             &body
         {
@@ -312,7 +433,28 @@ impl Wire {
                 matches!(error, RpcFailure::SlowMode(_)),
             )));
         }
+        if body.is_ok() {
+            self.answered.set(Some(Instant::now()));
+        }
         body.map(Zeroizing::new)
+    }
+
+    /// One limit for several reads in a row. Running out of it soon after an
+    /// answer means a slow server, not a broken connection, which must stay
+    /// usable. Silence during the last half of the limit counts as a broken
+    /// one, even if the first requests went well.
+    /// Only reads: the result of an interrupted change would be unknown.
+    pub(crate) async fn within<T>(
+        &self,
+        limit: Duration,
+        reads: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
+        let half = Instant::now() + limit / 2;
+        match timeout(limit, reads).await {
+            Ok(result) => result,
+            Err(_) if self.answered.get().is_some_and(|at| at >= half) => Err(Failure::Slow),
+            Err(_) => Err(Failure::Timeout),
+        }
     }
 
     pub(crate) async fn migrate(&self, dc: i32) -> Result<(), Failure> {
@@ -325,7 +467,7 @@ impl Wire {
                 live.handle.disconnect_from_dc(old);
             }
             #[cfg(test)]
-            Endpoint::Fixture(_) | Endpoint::Stalled(_) => {}
+            Endpoint::Fixture(_) | Endpoint::Slow(_) => {}
         }
         self.session.set_home_dc_id(dc).await?;
         Ok(())
@@ -492,6 +634,64 @@ mod tests {
             ),
             RpcFailure::Other(Failure::Denied)
         );
+    }
+
+    #[test]
+    fn only_the_request_for_a_channel_learns_why_there_is_none() {
+        use crate::ChannelRefusal::*;
+        use tl::Identifiable;
+        use tl::functions::{channels, messages, updates};
+        let refused = |method, code, name: &str| {
+            let error = RpcError {
+                code,
+                name: name.to_owned(),
+                value: None,
+                caused_by: None,
+            };
+            failure(InvocationError::Rpc(error), false, method)
+        };
+        let create = channels::CreateChannel::CONSTRUCTOR_ID;
+        for (code, name, reason) in [
+            (400, "CHANNELS_TOO_MUCH", TooMany),
+            (403, "USER_RESTRICTED", Restricted),
+            (406, "USER_RESTRICTED", Restricted),
+            (400, "NO_CHAT_TITLE", Title),
+            (400, "CHAT_TITLE_EMPTY", Title),
+            (400, "CHAT_ABOUT_TOO_LONG", About),
+        ] {
+            let result = refused(create, code, name);
+            assert_eq!(result, RpcFailure::Channel(reason), "{name}");
+            assert_eq!(Failure::from(result), Failure::Denied);
+            for other in [
+                messages::CreateChat::CONSTRUCTOR_ID,
+                messages::AddChatUser::CONSTRUCTOR_ID,
+                channels::InviteToChannel::CONSTRUCTOR_ID,
+                channels::EditTitle::CONSTRUCTOR_ID,
+                updates::GetChannelDifference::CONSTRUCTOR_ID,
+            ] {
+                let expected = RpcFailure::Other(Failure::Denied);
+                assert_eq!(refused(other, code, name), expected, "{name}");
+            }
+            // An inner error does not tell that there is no channel.
+            let expected = RpcFailure::Other(Failure::Server);
+            assert_eq!(refused(create, 500, name), expected, "{name}");
+        }
+        for (name, reason) in [
+            ("SOMETHING_NEW", RpcFailure::Other(Failure::Denied)),
+            ("FLOOD_WAIT", RpcFailure::Other(Failure::FloodWait(60))),
+        ] {
+            assert_eq!(refused(create, 400, name), reason);
+        }
+        // A frozen account cannot wait until it may.
+        for (name, reason) in [
+            ("FROZEN_METHOD_INVALID", Failure::Denied),
+            ("SOMETHING_NEW", Failure::FloodWait(60)),
+        ] {
+            let expected = RpcFailure::Other(reason);
+            assert_eq!(refused(create, 420, name), expected, "{name}");
+        }
+        let invite = refused(messages::AddChatUser::CONSTRUCTOR_ID, 400, "USER_KICKED");
+        assert_eq!(invite, RpcFailure::Invite(crate::InviteRefusal::Removed));
     }
 
     #[test]
