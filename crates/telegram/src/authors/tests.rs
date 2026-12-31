@@ -596,3 +596,64 @@ fn a_waiting_service_line_has_the_names_of_its_packet_only() {
         assert!(names.packets.len() <= WAITING);
     }
 }
+
+/// HistoryItem::toPreview, the name before the line in the chat list.
+#[test]
+fn the_list_names_whoever_wrote_the_last_message_of_a_group() {
+    let mut names = Names::default();
+    let people = [
+        person(6, " Анна Мария ", "Ильина"),
+        person(7, "", "Ильин"),
+        person(OWNER, "Я", "Сам"),
+    ];
+    names.learn(&people, &[]);
+    let brief = |m: &t::Message| {
+        let row = row(&names, m);
+        let who = match (row.brief, row.speaker) {
+            (Brief::Nobody, _) => crate::Who::Nobody,
+            (Brief::You, _) => crate::Who::You,
+            (Brief::Speaker(first), author) => crate::Who::Person(author.unwrap().name, first),
+        };
+        who.name().map(str::to_owned)
+    };
+    let mut m = text(supergroup(9));
+    for (id, wanted) in [
+        (6, Some("Анна Мария")),
+        (7, Some("Ильин")),
+        (8, None),
+        (OWNER, Some("Вы")),
+    ] {
+        m.from_id = Some(user(id));
+        m.out = id == OWNER;
+        assert_eq!(brief(&m).as_deref(), wanted, "{id}");
+    }
+    // A post, and a chat with one person.
+    m.post = true;
+    assert_eq!(brief(&m), None);
+    let mut m = text(user(6));
+    assert_eq!(brief(&m), None);
+    m.out = true;
+    assert_eq!(brief(&m), None);
+    // Saved Messages name the origin of a forward.
+    let mut m = text(user(OWNER));
+    assert_eq!(brief(&m), None);
+    let mut origin = header();
+    origin.from_id = Some(user(6));
+    m.fwd_from = Some(origin.into());
+    assert_eq!(brief(&m).as_deref(), Some("Анна Мария"));
+    let mut hidden = header();
+    hidden.from_name = Some("Пётр Ильин".into());
+    m.fwd_from = Some(hidden.into());
+    assert_eq!(brief(&m).as_deref(), Some("Пётр Ильин"));
+}
+
+#[test]
+fn a_new_first_name_counts_even_if_the_whole_name_stays() {
+    let mut names = Names::default();
+    let mut m = text(supergroup(9));
+    m.from_id = Some(user(6));
+    for (first, last, bytes) in [("Ann Mary", "Lee", 8), ("Ann", "Mary Lee", 3)] {
+        names.learn(&[person(6, first, last)], &[]);
+        assert_eq!(row(&names, &m).brief, Brief::Speaker(bytes));
+    }
+}

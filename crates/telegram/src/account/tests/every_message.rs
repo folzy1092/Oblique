@@ -1171,7 +1171,7 @@ async fn the_chat_list_describes_a_last_message_without_text() {
     let expected: Vec<_> = cases.iter().map(|(_, line)| *line).collect();
     assert_eq!(shown, expected);
     // The list hides names and removes an expired line without the row.
-    let heads = dialogs.iter().map(|d| d.head);
+    let heads = dialogs.iter().map(|d| &d.head);
     let facts: Vec<_> = heads
         .map(|h| (h.people, h.expires.is_some(), h.counts))
         .collect();

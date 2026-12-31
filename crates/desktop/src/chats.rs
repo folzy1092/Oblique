@@ -33,6 +33,7 @@ pub(crate) mod schedule;
 pub(crate) mod shot;
 pub(crate) mod typing;
 mod unread_mark;
+mod when;
 
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
@@ -675,6 +676,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let mut menu: Option<(PeerId, egui::Popup<'static>)> = None;
     let n = m.filtered.len();
     let mut mutes = dialog_mute::Badges::new(&m.clock);
+    let times = when::Times::new(m, mutes.now());
     let rows = n + usize::from(page != DialogPage::End);
     let salt = crate::folder_view::ScrollSalt {
         scope: m.scope,
@@ -816,27 +818,34 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         streamer::line(&painter, pos2(x, center.y + 12.), 0.66, p.muted);
                         continue;
                     }
-                    if pinned {
-                        ui.painter().circle_filled(
-                            pos2(r.right() - 19., center.y - 11.),
-                            3.,
-                            p.primary,
-                        );
-                    }
                     let mut preview_clip = painter.clip_rect();
+                    // Without a line the message itself is not known.
+                    let end = pos2(r.right() - 10., center.y - 10.);
+                    let end = if d.preview.is_empty() {
+                        end.x
+                    } else {
+                        times.paint(&painter, end, &d.head, &p)
+                    };
+                    let mut upper = preview_clip;
+                    upper.max.x = end;
+                    painter.shrink_clip_rect(upper);
                     if ui.is_rect_visible(r)
                         && let Some(until) = mutes
                             .now()
                             .and_then(|now| m.dialog_muted_until(d.peer, now))
                     {
-                        mutes.paint(ui, &response, pinned, p.muted, until, &mut painter);
+                        mutes.paint(ui, &response, end, p.muted, until, &mut painter);
                     }
                     if let Some(label) =
                         crate::model::unread_label(d, s.theme.disable_number_rounding)
                     {
                         let right = unread_mark::paint(ui, &response, &p, label);
                         preview_clip.max.x = preview_clip.max.x.min(right);
-                        painter.shrink_clip_rect(preview_clip);
+                    } else if pinned {
+                        // The number of new messages takes this place.
+                        let pin = pos2(r.right() - 16., center.y + 12.);
+                        ui.painter().circle_filled(pin, 3., p.primary);
+                        preview_clip.max.x = preview_clip.max.x.min(pin.x - 9.);
                     }
                     if hide.name {
                         streamer::line(&painter, pos2(x, center.y - 10.), 0.6, p.muted);
@@ -865,8 +874,13 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     } else {
                         preview_line(draft.unwrap_or(&d.preview), draft.is_some())
                     };
+                    let mut line = pos2(x, center.y + 12.);
+                    let message = !preparing && !m.guard.transient(d.peer) && draft.is_none();
+                    if message && !d.preview.is_empty() && !p.streamer.names() {
+                        line = when::paint_name(&painter, line, &d.head, &p);
+                    }
                     painter.text(
-                        pos2(x, center.y + 12.),
+                        line,
                         Align2::LEFT_CENTER,
                         preview,
                         FontId::proportional(14.),

@@ -339,6 +339,7 @@ fn a_preview_expires_in_a_chat_which_was_never_opened() {
             expires: Some(expires),
             people: false,
             counts: true,
+            ..Default::default()
         };
     }
     dialogs[1].head.counts = false;
