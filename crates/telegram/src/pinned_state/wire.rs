@@ -130,6 +130,7 @@ struct ProjectedPage {
     rows: Vec<(i32, bool)>,
     total: Option<usize>,
     full: bool,
+    incomplete: bool,
 }
 
 pub(crate) struct Pages {
@@ -233,7 +234,15 @@ impl Pages {
                 && eligible(message);
             rows.push((id, visible));
         }
-        Ok(ProjectedPage { rows, total, full })
+        // An inexact slice never certifies global completeness. A hidden
+        // row also means the bounded visible projection is incomplete.
+        let incomplete = (!full && total.is_none()) || rows.iter().any(|&(_, visible)| !visible);
+        Ok(ProjectedPage {
+            rows,
+            total,
+            full,
+            incomplete,
+        })
     }
 
     fn add(
@@ -379,6 +388,32 @@ mod tests {
         assert_eq!(p.add(&mut pins, &[], None, false).unwrap(), Step::Finished);
         assert!(!pins.shown(key, true).unwrap().complete());
     }
+    #[test]
+    fn typed_inexact_slice_never_certifies_completeness() {
+        use grammers_client::tl::types as t;
+        let (mut pins, key) = state();
+        let mut pages = Pages::start(&mut pins, key, true).unwrap();
+        let response = e::messages::Messages::Slice(t::messages::MessagesSlice {
+            inexact: true,
+            count: 0,
+            next_rate: None,
+            offset_id_offset: None,
+            search_flood: None,
+            messages: vec![],
+            topics: vec![],
+            chats: vec![],
+            users: vec![],
+        });
+        assert!(pages.project(&response, |_| true).unwrap().incomplete);
+        assert_eq!(
+            pages
+                .accept(&mut pins, key, true, 0, &response, |_| true)
+                .unwrap(),
+            Step::Finished
+        );
+        assert!(!pins.shown(key, true).unwrap().complete());
+    }
+
     #[test]
     fn duplicate_or_ascending_rows_are_rejected_before_publication() {
         let (mut pins, key) = state();

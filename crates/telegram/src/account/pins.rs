@@ -30,6 +30,10 @@ pub(super) struct PinIntent {
     retried: bool,
 }
 impl PinIntent {
+    #[cfg(test)]
+    pub(super) fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
     fn matching(&self, scope: Scope, peer: PeerId, ticket: &Weak<()>) -> bool {
         self.scope == scope && self.peer == peer && Weak::ptr_eq(&self.lease, ticket)
     }
@@ -418,11 +422,17 @@ impl Connected<'_> {
             self.pins_pending[index] = Some(intent);
             return Ok(());
         }
-        let current = same && !pending_updates && self.pins_peer_allowed(owner, peer, true);
+        let expired = Instant::now() >= deadline;
+        let current =
+            same && !expired && !pending_updates && self.pins_peer_allowed(owner, peer, true);
         if !current {
             active.state.revoke();
             if result.is_ok() {
-                result = Err(Failure::Stale);
+                result = Err(if expired {
+                    Failure::Timeout
+                } else {
+                    Failure::Stale
+                });
             }
         }
         // Only a new, fully authorized pin proof clears this peer's fence.
