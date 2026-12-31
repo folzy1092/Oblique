@@ -730,6 +730,17 @@ pub(crate) mod lab {
     }
 
     #[cfg(test)]
+    pub(crate) fn dock_history_for_test(
+        m: &mut crate::model::Model,
+    ) -> super::super::forum_history::HistoryAction {
+        let pending = history_for_test(m);
+        // Keep the real side dock visible, with no modal blocking a photo.
+        m.details = None;
+        m.forum_topics.modal = false;
+        pending
+    }
+
+    #[cfg(test)]
     pub(crate) fn pending_for_test(m: &mut crate::model::Model) -> Weak<()> {
         m.offline_fixture = true;
         m.auth = Auth::Authorized;

@@ -271,3 +271,170 @@ fn actual_streamer_policy_revokes_forum_history_before_ingress_and_paint() {
         chats::forum_topics::close(&mut lab.app.model);
     }
 }
+
+#[test]
+fn photo_open_revokes_docked_forum_before_ingress_and_command_drain() {
+    use oblique_telegram::{Extra, Message, MessageId, Picture, PictureFile};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(crate::lab_dir(&temp).unwrap().join("forum-photo"), false);
+    lab.app.model.offline_fixture = true;
+    lab.app.model.auth = Auth::Authorized;
+    lab.app.page = Page::Chats;
+    lab.app.settings.profile = true;
+    lab.app.settings.photos_by_hand = true;
+    lab.viewport = vec2(1600., 950.);
+    chats::forum_topics::lab::open(&mut lab.app.model, egui::Id::unique("forum-photo"));
+    lab.app.model.details = None;
+    let peer = lab.app.model.primary.unwrap();
+    let id = MessageId(208);
+    let file = PictureFile::lab(b'x', 640, 480, 1);
+    let picture = Picture::lab_with_files(9001, (640, 480), &[], false, &[file]);
+    let photo = picture.id();
+    let scope = lab.app.model.scope;
+    lab.app.model.ingest(
+        scope,
+        tg::Event::Message(Message {
+            document: None,
+            peer,
+            id,
+            text: "Synthetic forum photo".into(),
+            date: 1_800_000_045,
+            outgoing: false,
+            text_kind: tg::TextKind::Other,
+            edited: false,
+            byline: Default::default(),
+            extra: Extra {
+                kind: tg::Kind::Photo,
+                picture: Some(picture),
+                ..Default::default()
+            },
+        }),
+    );
+    lab.app.model.commands.clear();
+    lab.click("Загрузить");
+    lab.app.model.loads.ahead = Duration::from_secs(2);
+    let started = Instant::now();
+    loop {
+        lab.draw(vec![]);
+        let row = lab.app.model.timelines[&peer]
+            .rows
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        if App::photo_texture(
+            &lab.app.model,
+            (peer, id),
+            row.extra.picture.as_ref().unwrap(),
+        )
+        .is_some()
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "photo not ready"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!lab.app.photo_viewer.is_open());
+
+    // A real dock, not a blocking information modal. The pending RPC is
+    // synthetic, but passes through the actual App and model admission gates.
+    let pending = chats::forum_topics::lab::dock_history_for_test(&mut lab.app.model);
+    let key = pending.key;
+    let mut late = Some(
+        chats::forum_topics::lab::reply_history(&lab.app.model, key, &pending.ticket).unwrap(),
+    );
+    lab.draw(vec![]);
+    assert_eq!(pending.ticket.strong_count(), 1);
+    assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+
+    let mut frame = eframe::Frame::_new_kittest();
+    let ctx = lab.ctx.clone();
+    let mut checked_opening_pass = false;
+    let output = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, lab.viewport)),
+            ..Default::default()
+        },
+        |ui| {
+            lab.app.logic(ui.ctx(), &mut frame);
+            if ui.ctx().current_pass_index() == 0 {
+                // Both the queued command and a later reply must lose the
+                // same lease when the photo is opened. Use the existing
+                // one-frame intent entry point of the actual photo renderer.
+                let model = &mut lab.app.model;
+                model.commands.push(Command::ForumHistory {
+                    key,
+                    ticket: pending.ticket.clone(),
+                });
+                crate::photo_viewer_integration::offer(
+                    ui.ctx(),
+                    crate::photo_viewer_integration::Intent {
+                        scope,
+                        panes: [model.primary, model.secondary],
+                        history_epoch: model.timelines[&peer].history_epoch,
+                        peer,
+                        message: id,
+                        photo,
+                        opener: egui::Id::unique("forum-photo-opener"),
+                    },
+                );
+            }
+            lab.app.ui(ui, &mut frame);
+            if ui.ctx().current_pass_index() == 0 {
+                assert!(
+                    lab.app.photo_viewer.is_open(),
+                    "photo did not open on this pass"
+                );
+                assert_eq!(
+                    pending.ticket.strong_count(),
+                    0,
+                    "opening pass must revoke before the next poll"
+                );
+                assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+                assert!(lab.app.model.commands.iter().all(|command| !matches!(
+                    command,
+                    Command::ForumTopics { .. } | Command::ForumHistory { .. }
+                )));
+                lab.app.model.ingest(
+                    scope,
+                    tg::Event::ForumHistory {
+                        key,
+                        result: Ok(late.take().unwrap()),
+                    },
+                );
+                assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+                checked_opening_pass = true;
+            }
+        },
+    );
+    drop(output);
+    assert!(checked_opening_pass);
+
+    let out = lab.draw(vec![]);
+    assert!(lab.app.photo_viewer.is_open());
+    assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+    assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+        if t.galley.text().contains("Синтетическое сообщение выбранной темы"))));
+    // Even a reconstructed dock lease cannot survive a pre-ingress poll
+    // while the actual photo session is still open.
+    let covered = chats::forum_topics::lab::dock_history_for_test(&mut lab.app.model);
+    let covered_page =
+        chats::forum_topics::lab::reply_history(&lab.app.model, covered.key, &covered.ticket)
+            .unwrap();
+    assert_eq!(covered.ticket.strong_count(), 1);
+    ctx.run_ui(RawInput::default(), |_| lab.app.poll(&ctx))
+        .drop_without_applying_deltas();
+    assert_eq!(covered.ticket.strong_count(), 0);
+    lab.app.model.ingest(
+        scope,
+        tg::Event::ForumHistory {
+            key: covered.key,
+            result: Ok(covered_page),
+        },
+    );
+    assert!(lab.app.model.forum_history.fixture_rows().is_empty());
+    assert!(lab.app.client.is_none());
+}

@@ -904,6 +904,15 @@ impl App {
         });
     }
     fn submit(&mut self, command: Command) {
+        if self.photo_viewer.is_open()
+            && matches!(
+                &command,
+                Command::ForumTopics { .. } | Command::ForumHistory { .. }
+            )
+        {
+            chats::forum_topics::close(&mut self.model);
+            return;
+        }
         // Every command of the chats comes through here. While they are only
         // held on the screen none may wait anywhere for the next connection.
         if self.model.held.is_some()
@@ -1479,6 +1488,7 @@ impl App {
             || self.protection.is_some()
             || self.shield.is_some()
             || self.joining
+            || self.photo_viewer.is_open()
             || !ctx.input(chats::forum_topics::active_frame)
         {
             chats::forum_topics::close(&mut self.model);
@@ -2869,6 +2879,9 @@ impl eframe::App for App {
                 allowed,
                 Self::photo_texture,
             ) {
+                // The new modal also covers the forum details dock. Revoke its
+                // requests in this very pass, before draining queued commands.
+                chats::forum_topics::close(&mut self.model);
                 // A full photo modal hides the global-search list. Revoke
                 // its lease and editor before any subsequent worker poll.
                 crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
@@ -2938,8 +2951,12 @@ impl eframe::App for App {
             pin_visible,
         );
         self.tell_drawn(&ctx);
-        chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
-        chats::forum_topics::check_surface(&mut self.model, self.settings.profile, true);
+        if self.photo_viewer.is_open() {
+            chats::forum_topics::close(&mut self.model);
+        } else {
+            chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
+            chats::forum_topics::check_surface(&mut self.model, self.settings.profile, true);
+        }
         self.model.commands.retain(|cmd| match cmd {
             Command::ForumTopics { ticket, .. } | Command::ForumHistory { ticket, .. } => {
                 ticket.strong_count() > 0
