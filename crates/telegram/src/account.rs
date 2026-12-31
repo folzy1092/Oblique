@@ -214,6 +214,7 @@ impl Account {
         let mut live: Option<Connected<'_>> = None;
         let mut rejected = false;
         let mut reconnect = None;
+        let mut restore_wait: Option<Instant> = None;
         let mut attempts = 0u32;
         let mut issued = 0u64;
         self.emit(Event::Auth(Auth::Offline)).await?;
@@ -242,9 +243,22 @@ impl Account {
             let background = matches!(input, Ok(Input::Deadline | Input::Update(_)));
             let authorized_command = was_authorized && matches!(input, Ok(Input::Command(_)));
             let mut in_flight = false;
+            let mut restoring = false;
             let result = match input {
                 Ok(Input::Command(Command::Connect)) if live.is_none() => {
-                    reconnect = None;
+                    // A manual Connect cannot shorten a live server wait by
+                    // reopening the outbox after a wall-clock correction.
+                    if let Some(until) = restore_wait {
+                        let left = until.saturating_duration_since(Instant::now());
+                        if !left.is_zero() {
+                            let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
+                            let wait = Failure::FloodWait(seconds.try_into().unwrap_or(u32::MAX));
+                            self.emit(scope.failed(wait)).await?;
+                            continue;
+                        }
+                        restore_wait = None;
+                    }
+                    restoring = reconnect.take().is_some();
                     if std::mem::take(&mut rejected) {
                         self.emit(Event::Auth(Auth::Offline)).await?;
                     }
@@ -398,9 +412,15 @@ impl Account {
                 if fatal && self.login.finish().is_ok() && live.take().is_some() {
                     self.emit(Event::Auth(Auth::Offline)).await?;
                 }
-                // Never replay an operation. Reconnect only an already
-                // authorized session, with bounded exponential jitter.
-                if transient && !unconfirmed && (authorized || attempts > 0) {
+                // Only a previously authorized session can have a pending
+                // reconnect. Restore has already persisted the server wait.
+                // Keep it separate from the capped transport backoff.
+                if restoring && let Failure::FloodWait(seconds) = failure {
+                    let delay = Duration::from_secs(u64::from(seconds.max(1)));
+                    let due = Instant::now().checked_add(delay).ok_or(Failure::Protocol)?;
+                    restore_wait = Some(due);
+                    reconnect = Some(due);
+                } else if transient && !unconfirmed && (authorized || attempts > 0) {
                     reconnect = Some(Instant::now() + reconnect_delay(attempts));
                     attempts = attempts.saturating_add(1);
                 } else if !transient {
@@ -478,6 +498,7 @@ impl<'a> Connected<'a> {
         let gap = self.recovery.promote(&mut self.boxes, Instant::now());
         let idle = self.boxes.check_deadlines();
         let now = Instant::now();
+        self.recovery.defer_early(&mut self.boxes, now);
         let due = |method| self.wire.limits.ready_at(method).unwrap_or(now).max(now);
         let common = self
             .boxes
@@ -491,6 +512,7 @@ impl<'a> Connected<'a> {
             .into_iter()
             .chain(channel)
             .chain(gap)
+            .chain((common.is_none() && channel.is_none() && idle > now).then_some(idle))
             .min()
             .unwrap_or(idle)
             .max(self.next_difference)
@@ -1482,6 +1504,7 @@ impl<'a> Connected<'a> {
         }
         self.recovery.promote(&mut self.boxes, Instant::now());
         self.boxes.check_deadlines();
+        self.recovery.defer_early(&mut self.boxes, Instant::now());
         if Instant::now() < self.next_difference {
             return Ok(());
         }
@@ -1514,6 +1537,7 @@ impl<'a> Connected<'a> {
     }
 
     async fn recover(&mut self) -> Result<(), Failure> {
+        self.recovery.defer_early(&mut self.boxes, Instant::now());
         let mut recovered = None;
         let incoming;
         let mut batch = if let Some(request) = self.boxes.get_difference()
@@ -1551,7 +1575,7 @@ impl<'a> Connected<'a> {
                     self.reset_history(None).await?;
                 }
             }
-            self.recovery.observe_difference(&response);
+            self.recovery.observe_difference(&mut response);
             incoming = common_updates::NewIncoming::common(&response, request.pts);
             common_updates::reconcile(&mut response)?;
             let batch = self.boxes.apply_difference(response);
@@ -1580,7 +1604,8 @@ impl<'a> Connected<'a> {
             request.channel = reference.into();
             request.limit = 100;
             match self.wire.invoke(&request).await {
-                Ok(response) => {
+                Ok(mut response) => {
+                    self.recovery.channel_succeeded(channel);
                     if match &response {
                         e::updates::ChannelDifference::Difference(d) => d.r#final,
                         e::updates::ChannelDifference::TooLong(d) => d.r#final,
@@ -1635,7 +1660,7 @@ impl<'a> Connected<'a> {
                     }
                     recovered = Some(channel);
                     incoming = common_updates::NewIncoming::channel(&response, request.pts);
-                    self.recovery.observe_channel_difference(&response);
+                    self.recovery.observe_channel_difference(&mut response);
                     channel_updates::apply(
                         &mut self.boxes,
                         &mut self.inboxes,
@@ -1645,9 +1670,8 @@ impl<'a> Connected<'a> {
                     )?
                 }
                 Err(RpcFailure::Other(Failure::Server)) => {
-                    self.recovery.finish(Some(channel));
-                    self.boxes
-                        .end_channel_difference(PrematureEndReason::TemporaryServerIssues);
+                    self.recovery
+                        .retry_channel(&mut self.boxes, channel, Instant::now())?;
                     self.next_difference = Instant::now() + Duration::from_millis(250);
                     return Ok(());
                 }
