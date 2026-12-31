@@ -207,6 +207,43 @@ async fn the_newer_text_wins_after_a_gap_whatever_its_limits_are() {
     }
 }
 
+#[tokio::test]
+async fn an_edit_that_empties_a_message_wins_over_every_other_copy() {
+    let mut late = text(60);
+    late.edit_date = Some(9);
+    let emptied = t::MessageEmpty {
+        id: 60,
+        peer_id: Some(late.peer_id.clone()),
+    };
+    let emptied: e::Message = emptied.into();
+    let mut change = late.clone();
+    change.edit_date = Some(8);
+    for (originals, edits) in [
+        (vec![late.clone().into()], vec![edit(emptied.clone(), 13)]),
+        (vec![], vec![edit(emptied, 13), edit(change, 14)]),
+    ] {
+        let answer = e::updates::Difference::Difference(t::updates::Difference {
+            new_messages: originals,
+            new_encrypted_messages: vec![],
+            other_updates: edits,
+            users: vec![],
+            chats: vec![],
+            state: t::updates::State { pts: 15, ..state() }.into(),
+        });
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let script = vec![(
+            f::updates::GetDifference::CONSTRUCTOR_ID,
+            Ok(answer.to_bytes()),
+        )];
+        let mut c = authorized_fixture(&a, scripted(script)).await;
+        c.process(Input::Update(Box::new(UpdatesLike::ConnectionClosed)))
+            .await
+            .unwrap();
+        c.recover().await.unwrap();
+        assert!(drain(&mut events).is_empty());
+    }
+}
+
 /// Read elsewhere while the program was away, then a bot removed the message.
 async fn left(message: impl Into<e::Message>) -> u32 {
     let updates = vec![

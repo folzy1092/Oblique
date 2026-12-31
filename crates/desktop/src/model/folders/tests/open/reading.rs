@@ -333,6 +333,12 @@ fn the_answer_about_a_doubtful_chat_renews_the_whole_row() {
     // The next message counts on from there.
     m.ingest(SCOPE, text(peer, 401, 950_001));
     assert_eq!(state(&m, peer), (401, "сообщение 401", 301));
+    // So does one which only the next difference brings.
+    let Event::Message(late) = text(peer, 402, 950_002) else {
+        unreachable!()
+    };
+    m.ingest(SCOPE, Event::RecoveredMessage(late));
+    assert_eq!(state(&m, peer), (402, "сообщение 402", 302));
 
     // It has gone to the archive, or its messages are gone.
     for archived in [true, false] {
@@ -375,20 +381,46 @@ fn a_deleted_last_message_gives_way_to_the_one_before_it() {
     assert_eq!(numbers(&mut m), [1, 2, 3]);
 }
 
+fn write_to(m: &mut Model, peer: PeerId) {
+    m.pending.push(crate::model::Pending {
+        options: Default::default(),
+        request: None,
+        peer,
+        id: 1,
+        text: "ответ".into(),
+    });
+    m.sending(peer);
+}
+
+/// Telegram does not know that message yet.
+#[test]
+fn an_answer_does_not_sink_a_chat_with_an_own_message_on_its_way() {
+    let peer = PeerId(3);
+    let mut m = people(4);
+    all_chats(&mut m);
+    m.clock.set(970_000, Instant::now());
+    write_to(&mut m, peer);
+    assert_eq!(numbers(&mut m), [3, 1, 2, 4]);
+    m.ingest(SCOPE, Event::HistoryReset { peer: Some(peer) });
+    let mut now = Instant::now();
+    assert!(asked_chats(&mut m, now).is_none());
+    for expected in [[3, 1, 2, 4], [1, 2, 3, 4]] {
+        now += REVISIT * 4;
+        let (ticket, peers) = asked_chats(&mut m, now).unwrap();
+        assert_eq!(peers, [peer]);
+        let (row, facts) = told(peer, 20, 899_997, 0);
+        answer_chats(&mut m, ticket, Ok((vec![row], vec![facts])));
+        assert_eq!(numbers(&mut m), expected);
+        // The user takes it back.
+        m.pending.clear();
+    }
+}
+
 #[test]
 fn what_has_happened_since_the_question_is_newer_than_the_answer() {
     let peer = PeerId(3);
     let muted = DialogMute::Explicit(MuteSetting::Forever);
-    let own = |m: &mut Model| {
-        m.pending.push(crate::model::Pending {
-            options: Default::default(),
-            request: None,
-            peer,
-            id: 1,
-            text: "ответ".into(),
-        });
-        m.sending(peer);
-    };
+    let own = |m: &mut Model| write_to(m, peer);
     let mention = DialogMetadata {
         has_unread_mention: Some(true),
         ..fact(peer, 899_997)
