@@ -105,6 +105,12 @@ pub(crate) fn check_destination(path: &Path, extension: &str) -> Result<(), Erro
     let (dir, _) = destination(path, extension, None)?;
     #[cfg(windows)]
     oblique_windows_shell::require_private(&dir).map_err(|_| Error::Permission)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Access, AtFlags, accessat};
+        let new_files = Access::WRITE_OK | Access::EXEC_OK;
+        accessat(&dir, ".", new_files, AtFlags::empty()).map_err(io::Error::from)?;
+    }
     paths::ensure_space(&dir, 4096)
 }
 

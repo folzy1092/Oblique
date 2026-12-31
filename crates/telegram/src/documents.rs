@@ -264,7 +264,7 @@ impl Selections {
                 *last = self.seen;
                 return;
             }
-            // The one that left the screen longest ago.
+            // The one that arrived longest ago, in a page or in a search.
             if self.files.len() == MAX_SELECTIONS
                 && !self.files.contains_key(&key)
                 && let Some(oldest) = self.files.iter().min_by_key(|(_, (last, _))| *last)
@@ -313,12 +313,24 @@ impl Selections {
         }
         // One bounded transfer on the existing account queue. No retries,
         // authorization export, cross-DC migration, or parallel sender.
-        let bytes = wire.within(LONGEST, fetch(wire, expected, ticket)).await?;
+        // Giving up frees the queue at once, not after the request in flight.
+        let bytes = tokio::select! {
+            biased;
+            result = wire.within(LONGEST, fetch(wire, expected, ticket)) => result?,
+            _ = given_up(ticket) => return Err(Failure::Stale),
+        };
         Ok(Event::Downloaded {
             document: doc.clone(),
             ticket: ticket.clone(),
             bytes,
         })
+    }
+}
+
+/// A weak pointer wakes nobody by itself.
+async fn given_up(ticket: &Weak<()>) {
+    while ticket.strong_count() > 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

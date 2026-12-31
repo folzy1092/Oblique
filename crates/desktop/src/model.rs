@@ -751,7 +751,10 @@ impl Model {
     fn fail_action(&mut self, message: impl Into<String>) {
         crate::chats::forward::cancel(self);
         self.shot = None;
-        self.save_document = None;
+        let mut message = message.into();
+        if let Some(left) = crate::attachment::abandon(self) {
+            message = format!("{message} {left}");
+        }
         self.warn(message);
     }
     /// Worker loss can arrive as Offline followed by a generic failure. Keep
@@ -786,6 +789,8 @@ impl Model {
         for advice in [
             crate::chats::forward::UNCERTAIN,
             contacts::people::UNCERTAIN,
+            crate::attachment::DROPPED,
+            crate::attachment::UNKNOWN,
         ] {
             if shown.contains(advice) && !message.contains(advice) {
                 message.push(' ');
@@ -1167,6 +1172,11 @@ impl Model {
                     crate::chats::forward::cancel(self);
                     crate::chats::poll::cancel(self);
                     self.shot = None;
+                    if let Some(left) = crate::attachment::abandon(self)
+                        && auth == Auth::Offline
+                    {
+                        self.warn(left);
+                    }
                     self.typing.clear();
                     self.incoming_call = None;
                     self.settle_consumed(None);
@@ -1266,6 +1276,7 @@ impl Model {
             | Event::HistoryFailed { error, .. }
             | Event::ContactsFailed { error, .. }
             | Event::PeerDialogFailed { error, .. }
+            | Event::DownloadFailed { error, .. }
             | Event::Muted {
                 result: Err(error), ..
             } if self.auth == Auth::Offline => self.network_error(error),

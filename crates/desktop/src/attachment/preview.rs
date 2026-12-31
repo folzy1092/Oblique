@@ -27,7 +27,7 @@ pub(super) enum Answer {
     Again,
 }
 
-const FORMATS: &str = "Поддерживаются статичные PNG и JPEG до 256 КиБ и 2 097 152 пикселей.";
+const FORMATS: &str = "Поддерживаются статичные PNG и JPEG до 256 КиБ, до 2048 пикселей по каждой стороне и до 2 097 152 пикселей суммарно.";
 
 /// Only transform a clipped texture. Zoom never decodes a second copy or
 /// creates a resized buffer, and closing the modal drops all view state.
@@ -205,7 +205,8 @@ impl Preview {
         }
     }
 
-    /// A `fresh` window stays open when the backdrop is clicked.
+    /// The second click of a double-click must not close a `fresh` window,
+    /// whether it lands on the backdrop or on a button that has just appeared.
     pub(super) fn show(&mut self, ctx: &Context, id: egui::Id, name: &str, fresh: bool) -> Answer {
         if let Self::Decoding(rx, started) = self {
             match rx.try_recv() {
@@ -267,7 +268,8 @@ impl Preview {
                     "Закрыть"
                 }
             };
-            if ui.button(label).clicked() {
+            let end = ui.button(label);
+            if end.clicked() && !(fresh && end.clicked_by(egui::PointerButton::Primary)) {
                 Answer::Close
             } else {
                 Answer::Keep

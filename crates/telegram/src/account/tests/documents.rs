@@ -714,3 +714,54 @@ async fn a_full_table_forgets_the_file_seen_longest_ago() {
     let known = |id| c.targets.documents.get(&file(id), dc()).is_some();
     assert!(known(1) && !known(2) && (3..=2049).all(known));
 }
+
+/// The queue of the account must not wait for an answer nobody needs.
+#[tokio::test(start_paused = true)]
+async fn giving_up_does_not_wait_for_the_request_in_flight() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let raw = rows(Some(message(dc(), 1)));
+    let answer = move |call: Vec<u8>| match u32::from_le_bytes(call[..4].try_into().unwrap()) {
+        ROW => Ok(raw.clone()),
+        USER => Ok(full(false)),
+        _ => panic!("unexpected RPC"),
+    };
+    let mut c = authorized_fixture(&a, Box::new(answer)).await;
+    let doc = obtain(&mut c);
+    let consent = Arc::new(());
+    let command = request(&doc, &consent);
+    c.wire.delay = Duration::from_secs(9);
+    let started = tokio::time::Instant::now();
+    let (result, ()) = tokio::join!(c.command(command), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(consent);
+    });
+    assert_eq!(result, Err(Failure::Stale));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// Silence after a good start is a lost connection as well.
+#[tokio::test(start_paused = true)]
+async fn only_a_recent_answer_means_a_slow_server() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let answer = |_| Ok(vec![user(5, true)].to_bytes());
+    let c = authorized_fixture(&a, Box::new(answer)).await;
+    let seconds = Duration::from_secs;
+    let get = f::users::GetUsers {
+        id: vec![e::InputUser::UserSelf],
+    };
+    for (last, expected) in [
+        (0, Failure::Timeout),
+        (4, Failure::Timeout),
+        (6, Failure::Slow),
+        (9, Failure::Slow),
+    ] {
+        tokio::time::sleep(seconds(60)).await;
+        let reads = async {
+            c.wire.checked(&get).await?;
+            tokio::time::sleep(seconds(last)).await;
+            c.wire.checked(&get).await?;
+            std::future::pending::<Result<(), Failure>>().await
+        };
+        assert_eq!(c.wire.within(seconds(10), reads).await, Err(expected));
+    }
+}

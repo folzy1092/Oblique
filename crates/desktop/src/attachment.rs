@@ -107,12 +107,29 @@ pub fn choose(ctx: &egui::Context, m: &mut Model, document: Document) {
     }
 }
 
+/// Another page is open. A transfer goes on without the chat.
 pub fn cancel_picker(m: &mut Model) {
     if matches!(
         m.save_document.as_ref().map(|s| &s.stage),
         Some(Stage::Choosing(_) | Stage::Checking(..) | Stage::Image(_))
-    ) {
-        m.save_document = None;
+    ) && let Some(left) = abandon(m)
+        && m.auth == Auth::Authorized
+    {
+        m.warn(left);
+    }
+}
+
+pub const DROPPED: &str = "Файл не сохранён. Повторите сохранение.";
+/// The file may have been complete by then.
+pub const UNKNOWN: &str = "Сохранение файла прервано. Проверьте, появился ли файл.";
+
+/// Ends the save because of something else. Says what is left of a file the
+/// user is waiting for. A picture disappears in front of them.
+pub fn abandon(m: &mut Model) -> Option<&'static str> {
+    match m.save_document.take()?.stage {
+        Stage::Image(_) => None,
+        Stage::Saving(_) => Some(UNKNOWN),
+        _ => Some(DROPPED),
     }
 }
 
@@ -184,7 +201,7 @@ fn refusal(error: Failure) -> (String, bool) {
             false,
         ),
         Failure::Denied => (
-            "Чат или отправитель не разрешает загружать этот файл.".into(),
+            "Telegram или настройки этого чата не разрешают загрузить файл.".into(),
             false,
         ),
         Failure::Unsupported => (crate::errors::network(error), false),
@@ -196,24 +213,18 @@ pub fn revoke_if_stale(m: &mut Model) {
     if m.save_document.as_ref().is_none_or(|save| save.current(m)) {
         return;
     }
-    let Some(save) = m.save_document.take() else {
-        return;
-    };
+    let same = m.save_document.as_ref().is_some_and(|s| s.scope == m.scope);
+    let left = abandon(m);
     // Selection can change later in the same frame as the picker reply.
     m.commands
         .retain(|cmd| !matches!(cmd, Command::Download { .. }));
-    // A lost session has its own message, and another account needs none.
-    if m.scope != save.scope || m.auth != Auth::Authorized {
-        return;
-    }
-    match save.stage {
-        // The picture disappears in front of the user.
-        Stage::Image(_) => (),
-        // The file may have been complete by then.
-        Stage::Saving(_) => {
-            m.warn("Чат или сообщение изменились во время сохранения. Проверьте, появился ли файл.")
-        }
-        _ => m.warn("Файл не сохранён: открыт другой чат или сообщение изменилось."),
+    // A lost session tells about its files itself, and another account needs
+    // no message.
+    if let Some(left) = left
+        && same
+        && m.auth == Auth::Authorized
+    {
+        m.warn(format!("Чат закрыт или обновился. {left}"));
     }
 }
 
@@ -264,6 +275,8 @@ pub fn show_preview(
         preview::Answer::Again => {
             *image = preview::Preview::Downloading(Instant::now());
             if let Some(mut save) = m.save_document.take() {
+                // The second click of a double-click lands on the new button.
+                save.opened = Instant::now();
                 save.download(m);
                 m.save_document = Some(save);
             }
@@ -329,6 +342,10 @@ pub fn status(ui: &mut Ui, m: &mut Model) {
                 Poll::Ready(None) => (),
                 Poll::Ready(Some(path)) => match check(path) {
                     Some(stage) => {
+                        // This is the new attempt.
+                        for old in [DROPPED, UNKNOWN] {
+                            m.drop_advice(old);
+                        }
                         save.stage = stage;
                         m.save_document = Some(save);
                         ui.ctx().request_repaint();
@@ -338,7 +355,7 @@ pub fn status(ui: &mut Ui, m: &mut Model) {
             }
             return;
         }
-        Stage::Checking(rx, path) => match finished(rx) {
+        Stage::Checking(rx, path) => match finished(rx, oblique_migration::Error::Io) {
             Some(Ok(())) => {
                 save.stage = Stage::Downloading {
                     path: std::mem::take(path),
@@ -360,7 +377,7 @@ pub fn status(ui: &mut Ui, m: &mut Model) {
             }
             "Проверяем и загружаем текстовый файл…"
         }
-        Stage::Saving(rx) => match finished(rx) {
+        Stage::Saving(rx) => match finished(rx, oblique_migration::Error::CheckAfterRestart) {
             Some(Ok(())) => {
                 m.say("Текстовый файл сохранён.");
                 return;
@@ -405,12 +422,14 @@ fn check(path: PathBuf) -> Option<Stage> {
     Some(Stage::Checking(rx, path))
 }
 
-fn finished(rx: &mpsc::Receiver<ResultCode>) -> Option<ResultCode> {
+/// The thread may end without an answer.
+fn finished(
+    rx: &mpsc::Receiver<ResultCode>,
+    broken: oblique_migration::Error,
+) -> Option<ResultCode> {
     match rx.try_recv() {
         Ok(result) => Some(result),
         Err(mpsc::TryRecvError::Empty) => None,
-        Err(mpsc::TryRecvError::Disconnected) => {
-            Some(Err(oblique_migration::Error::CheckAfterRestart))
-        }
+        Err(mpsc::TryRecvError::Disconnected) => Some(Err(broken)),
     }
 }

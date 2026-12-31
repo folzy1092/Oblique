@@ -104,6 +104,13 @@ mod tests {
             assert!(check_text_destination(&link.join("second.txt")).is_err());
             assert!(!root.join("second.txt").exists());
             use std::os::unix::fs::PermissionsExt;
+            // A folder without write access. The superuser may still write.
+            let closed = root.join("closed");
+            fs::create_dir(&closed).unwrap();
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o500)).unwrap();
+            let target = closed.join("a.txt");
+            let checked = check_text_destination(&target);
+            assert_eq!(checked, export_text_attachment(&target, b"a", || true));
             assert_eq!(
                 fs::metadata(path).unwrap().permissions().mode() & 0o777,
                 0o600

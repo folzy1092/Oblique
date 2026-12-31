@@ -19,6 +19,7 @@ fn model() -> Model {
     m
 }
 
+/// Small enough for the buttons of the preview to cover the message.
 fn frame(ctx: &Context, m: &mut Model, events: Vec<Event>) -> egui::FullOutput {
     let mut settings = Settings::default();
     let raw = egui::RawInput {
@@ -143,6 +144,7 @@ fn explicit_click_shows_a_bounded_preview_then_revokes_the_ticket() {
     assert!(panned.contains_rect(clip));
     click(&ctx, &mut m, "Вписать");
     assert_eq!(bounds(&mut m, vec![]).0, initial);
+    settle(&mut m);
     click(&ctx, &mut m, "Закрыть");
     assert!(m.save_document.is_none() && ticket.strong_count() == 0 && m.commands.is_empty());
 }
@@ -161,6 +163,7 @@ fn cancelled_stale_and_replaced_image_requests_cannot_reopen() {
         else {
             panic!()
         };
+        settle(&mut m);
         match change {
             0 => click(&ctx, &mut m, "Отмена"),
             1 => m.scope.generation += 1,
@@ -237,6 +240,12 @@ fn shows(ctx: &Context, m: &mut Model, text: &str) -> bool {
     found
 }
 
+/// Longer than a double-click takes.
+fn settle(m: &mut Model) {
+    let opened = &mut m.save_document.as_mut().unwrap().opened;
+    *opened = opened.checked_sub(Duration::from_secs(1)).unwrap();
+}
+
 fn asked(m: &mut Model) -> (u64, Document, Weak<()>) {
     match m.commands.pop() {
         Some(Command::Download {
@@ -271,8 +280,7 @@ fn the_second_click_of_a_double_click_keeps_the_preview_open() {
     let corner = egui::pos2(3., 3.);
     press(&ctx, &mut m, corner);
     assert!(m.save_document.is_some());
-    let opened = &mut m.save_document.as_mut().unwrap().opened;
-    *opened = opened.checked_sub(Duration::from_secs(1)).unwrap();
+    settle(&mut m);
     press(&ctx, &mut m, corner);
     assert!(m.save_document.is_none() && ticket.strong_count() == 0);
     click(&ctx, &mut m, "Пейзаж.png");
@@ -294,6 +302,10 @@ fn only_the_refusal_of_the_open_picture_reaches_it_and_offers_a_retry() {
     let mut m = model();
     click(&ctx, &mut m, "Пейзаж.png");
     let (first, _, old) = asked(&mut m);
+    // Nor does a second click on a button that has just appeared under it.
+    click(&ctx, &mut m, "Отмена");
+    assert!(m.save_document.is_some());
+    settle(&mut m);
     click(&ctx, &mut m, "Отмена");
     assert!(m.save_document.is_none());
     click(&ctx, &mut m, "Пейзаж.png");
@@ -303,10 +315,14 @@ fn only_the_refusal_of_the_open_picture_reaches_it_and_offers_a_retry() {
     assert!(m.notice.is_none() && shows(&ctx, &mut m, "Проверяем изображение"));
 
     refused(&mut m, second, Failure::Slow);
+    settle(&mut m);
     assert!(m.notice.is_none() && shows(&ctx, &mut m, "слишком медленно"));
     assert!(!shows(&ctx, &mut m, "PNG и JPEG"));
     click(&ctx, &mut m, "Повторить");
     let (third, document, ticket) = asked(&mut m);
+    // The new button takes the place of the pressed one.
+    click(&ctx, &mut m, "Отмена");
+    assert!(m.save_document.is_some());
     assert!(third > second && ticket.strong_count() == 1);
     // Whatever is left of the slow request must not arrive any more.
     assert_eq!(slow.strong_count(), 0);
@@ -333,8 +349,9 @@ fn a_refused_picture_has_no_retry_and_a_silent_server_is_given_up() {
     click(&ctx, &mut m, "Пейзаж.png");
     let (request, ..) = asked(&mut m);
     refused(&mut m, request, Failure::Denied);
-    assert!(shows(&ctx, &mut m, "не разрешает"));
+    assert!(shows(&ctx, &mut m, "не разрешают"));
     assert!(!shows(&ctx, &mut m, "Повторить"));
+    settle(&mut m);
     click(&ctx, &mut m, "Закрыть");
 
     click(&ctx, &mut m, "Пейзаж.png");
@@ -465,24 +482,97 @@ fn a_save_dropped_by_another_chat_says_so() {
         ),
     ];
     for (stage, expected) in stages {
-        for gone in [false, true] {
-            let mut m = model();
-            chosen(&ctx, &mut m, PathBuf::new());
+        let of = |m: &mut Model| {
+            chosen(&ctx, m, PathBuf::new());
             m.save_document.as_mut().unwrap().stage = stage(&ctx, started);
-            if gone {
-                // The connection has its own message, and so has the lock.
-                m.auth = Auth::Offline;
-            } else {
-                m.primary = Some(PeerId(2));
-            }
+        };
+        let transfer = matches!(stage(&ctx, started), Stage::Downloading { .. })
+            || expected.is_some_and(|text| text.contains("Проверьте"));
+        type End = fn(&mut Model);
+        let ends: [(End, bool, bool); 7] = [
+            (|m| m.primary = Some(PeerId(2)), true, false),
+            // The folder of an open transfer is known already.
+            (cancel_picker, !transfer, transfer),
+            (|m| m.fail("Сбой."), true, false),
+            // The reason of the lost connection comes right after it.
+            (
+                |m| {
+                    m.ingest(m.scope, oblique_telegram::Event::Auth(Auth::Offline));
+                    m.network_error(Failure::Offline);
+                },
+                true,
+                false,
+            ),
+            // The lock, a sign-out and another account say nothing.
+            (|m| m.auth = Auth::Offline, false, false),
+            (
+                |m| m.ingest(m.scope, oblique_telegram::Event::Auth(Auth::Login)),
+                false,
+                false,
+            ),
+            (|m| m.scope.generation += 1, false, false),
+        ];
+        for (n, (end, told, open)) in ends.into_iter().enumerate() {
+            let mut m = model();
+            of(&mut m);
+            end(&mut m);
             revoke_if_stale(&mut m);
-            assert!(m.save_document.is_none());
-            match expected.filter(|_| !gone) {
-                Some(text) => assert!(m.error && m.notice.unwrap().contains(text)),
-                None => assert!(m.notice.is_none()),
-            }
+            assert_eq!(m.save_document.is_some(), open, "{n} {expected:?}");
+            let notice = m.notice.clone().unwrap_or_default().to_lowercase();
+            let said = expected.filter(|_| told);
+            assert_eq!(notice.contains("файл"), said.is_some(), "{n} {notice}");
+            assert!(said.is_none_or(|text| m.error && notice.contains(&text.to_lowercase())));
         }
     }
+    // It stays until the user reads it or tries again.
+    let mut m = model();
+    chosen(&ctx, &mut m, PathBuf::new());
+    m.ingest(m.scope, oblique_telegram::Event::Auth(Auth::Offline));
+    m.network_error(Failure::Offline);
+    m.ingest(m.scope, oblique_telegram::Event::Auth(Auth::Authorized));
+    m.say("Готово.");
+    let notice = m.notice.clone().unwrap();
+    assert!(m.error && notice.starts_with("Готово.") && notice.contains(DROPPED));
+    let (_dir, root) = folder();
+    let mut m = model();
+    m.notice = Some(notice);
+    chosen(&ctx, &mut m, root.join("a.txt"));
+    until(&ctx, &mut m, |m| !m.commands.is_empty());
+    assert_eq!(m.notice.as_deref(), Some("Готово."));
+}
+
+/// The session ends before its last answer, which carries the reason.
+#[test]
+fn a_download_that_ends_the_session_still_names_the_reason() {
+    let ctx = Context::default();
+    for error in [
+        Failure::ConflictingSession,
+        Failure::Revoked,
+        Failure::Protocol,
+        Failure::Timeout,
+    ] {
+        let mut m = model();
+        click(&ctx, &mut m, "Пейзаж.png");
+        let (request, ..) = asked(&mut m);
+        m.ingest(m.scope, oblique_telegram::Event::Auth(Auth::Offline));
+        assert!(m.save_document.is_none());
+        refused(&mut m, request, error);
+        assert!(m.error);
+        assert_eq!(m.notice, Some(crate::errors::network(error).into()));
+    }
+}
+
+/// Nothing was downloaded yet, so there is no file to look for.
+#[test]
+fn a_check_that_breaks_off_does_not_send_the_user_to_look_for_the_file() {
+    let ctx = Context::default();
+    let mut m = model();
+    chosen(&ctx, &mut m, PathBuf::new());
+    let gone = mpsc::sync_channel(1).1;
+    m.save_document.as_mut().unwrap().stage = Stage::Checking(gone, PathBuf::new());
+    until(&ctx, &mut m, |m| m.save_document.is_none());
+    let notice = m.notice.unwrap();
+    assert!(!notice.contains("появился"), "{notice}");
 }
 
 #[test]
