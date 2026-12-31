@@ -23,6 +23,8 @@ struct Fact {
     at: i32,
     /// It has just happened, so it follows even what was true `NOW`.
     live: bool,
+    // Only an authoritative full answer or current live update admits search.
+    current: bool,
 }
 
 /// What the latest answers say, until the account worker collects it.
@@ -36,18 +38,19 @@ impl Facts {
             closed: user.noforwards_my_enabled || user.noforwards_peer_enabled,
             at: NOW,
             live: false,
+            current: true,
         });
     }
 
     /// Lines of an answer can be older than what is known already.
     pub(crate) fn rows(&self, rows: &[e::Message]) {
-        let facts = rows.iter().filter_map(|raw| fact(raw, false));
+        let facts = rows.iter().filter_map(|raw| fact(raw, false, false));
         self.0.borrow_mut().extend(facts);
     }
 }
 
 /// `new_value` is the state of the whole chat after the change.
-fn fact(raw: &e::Message, live: bool) -> Option<Fact> {
+fn fact(raw: &e::Message, live: bool, current: bool) -> Option<Fact> {
     let e::Message::Service(m) = raw else {
         return None;
     };
@@ -60,6 +63,7 @@ fn fact(raw: &e::Message, live: bool) -> Option<Fact> {
         closed: change.new_value,
         at: m.id,
         live,
+        current,
     })
 }
 
@@ -69,7 +73,7 @@ pub(crate) type Earlier = Arc<Mutex<HashSet<PeerId>>>;
 /// For one owner, across connections, like the copy which the window has.
 #[derive(Default)]
 pub(crate) struct Loaded {
-    known: RefCell<HashMap<i64, (bool, i32)>>,
+    known: RefCell<HashMap<i64, (bool, i32, bool)>>,
     pub(crate) earlier: Earlier,
 }
 
@@ -78,9 +82,10 @@ impl Loaded {
     pub(crate) fn changes<'a>(
         &self,
         updates: impl Iterator<Item = &'a e::Update>,
+        current: bool,
     ) -> Option<Event> {
         self.learn(updates.filter_map(|update| match update {
-            e::Update::NewMessage(u) => fact(&u.message, true),
+            e::Update::NewMessage(u) => fact(&u.message, true, current),
             _ => None,
         }))
     }
@@ -96,15 +101,15 @@ impl Loaded {
         let mut seen = HashMap::<i64, (bool, bool)>::new();
         for fact in facts {
             let state = known.get(&fact.person).copied();
-            if !fact.live && fact.at != NOW && state.is_some_and(|(_, at)| at >= fact.at) {
+            if !fact.live && fact.at != NOW && state.is_some_and(|(_, at, _)| at >= fact.at) {
                 continue;
             }
             let earlier = || earlier.contains(&PeerId(fact.person));
-            let before = state.map_or_else(earlier, |(closed, _)| closed);
+            let before = state.map_or_else(earlier, |(closed, _, _)| closed);
             seen.entry(fact.person).or_insert((before, before)).1 = fact.closed;
             // Without room for it the window still hears that a chat is closed.
             if state.is_some() || known.len() < LIMIT {
-                known.insert(fact.person, (fact.closed, fact.at));
+                known.insert(fact.person, (fact.closed, fact.at, fact.current));
             }
         }
         let news = seen
@@ -116,7 +121,7 @@ impl Loaded {
 
     pub(crate) fn knows(&self, peer: PeerId) -> bool {
         let known = self.known.borrow();
-        known.get(&peer.0).is_some_and(|(_, at)| *at != 0)
+        known.get(&peer.0).is_some_and(|(_, at, _)| *at != 0)
     }
 
     /// Search admits no private peer until the cached conversation policy
@@ -127,7 +132,7 @@ impl Loaded {
                 .known
                 .borrow()
                 .get(&peer.0)
-                .is_some_and(|(closed, at)| !closed && *at != 0)
+                .is_some_and(|(closed, at, current)| !closed && *at != 0 && *current)
             && !self
                 .earlier
                 .lock()
@@ -140,12 +145,56 @@ impl Loaded {
         self.known
             .borrow_mut()
             .values_mut()
-            .for_each(|(_, at)| *at = 0);
+            .for_each(|(_, at, current)| {
+                *at = 0;
+                *current = false;
+            });
     }
 
     pub(crate) fn clear(&self) {
         let mut earlier = self.earlier.lock().unwrap_or_else(PoisonError::into_inner);
         earlier.clear();
         self.known.borrow_mut().clear();
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    fn observation(closed: bool, at: i32, live: bool, current: bool) -> Fact {
+        Fact {
+            person: 6,
+            closed,
+            at,
+            live,
+            current,
+        }
+    }
+
+    #[test]
+    fn historic_open_never_grants_search_after_gap() {
+        let loaded = Loaded::default();
+        let peer = PeerId(6);
+        loaded.learn([observation(false, 1, false, false)].into_iter());
+        assert!(!loaded.search_allowed(peer));
+        loaded.learn([observation(false, NOW, false, true)].into_iter());
+        assert!(loaded.search_allowed(peer));
+        loaded.missed();
+        assert!(!loaded.search_allowed(peer));
+        loaded.learn([observation(false, 2, false, false)].into_iter());
+        assert!(!loaded.search_allowed(peer));
+        loaded.learn([observation(false, 3, true, false)].into_iter());
+        assert!(!loaded.search_allowed(peer));
+        loaded.learn([observation(false, 4, true, true)].into_iter());
+        assert!(loaded.search_allowed(peer));
+        loaded.learn([observation(true, 5, false, false)].into_iter());
+        assert!(!loaded.search_allowed(peer));
+        loaded.learn([observation(false, 6, false, false)].into_iter());
+        assert!(!loaded.search_allowed(peer));
+        loaded.learn([observation(false, NOW, false, true)].into_iter());
+        assert!(loaded.search_allowed(peer));
+        loaded.clear();
+        assert!(!loaded.search_allowed(peer));
     }
 }

@@ -204,7 +204,11 @@ fn sharing_line(closed: bool, id: i32) -> e::Message {
         saved_peer_id: None,
         reply_to: None,
         date: 123,
-        action: t::MessageActionNoForwardsToggle { new_value: closed }.into(),
+        action: t::MessageActionNoForwardsToggle {
+            prev_value: !closed,
+            new_value: closed,
+        }
+        .into(),
         reactions: None,
         ttl_period: None,
     }
@@ -218,6 +222,19 @@ async fn global_search_private_sharing_revoke_removes_known_open_hit() {
     let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, Ok(response))])).await;
     c.wire.sharing.rows(&[sharing_line(false, 1)]);
     c.sharing().await.unwrap();
+    assert!(!c.account.sharing.search_allowed(PeerId(6)));
+    c.account.sharing.missed();
+    c.wire.sharing.rows(&[sharing_line(false, 2)]);
+    c.sharing().await.unwrap();
+    assert!(!c.account.sharing.search_allowed(PeerId(6)));
+    let live: e::Update = t::UpdateNewMessage {
+        message: sharing_line(false, 3),
+        pts: 3,
+        pts_count: 1,
+    }
+    .into();
+    c.account.sharing.changes([&live].into_iter(), true);
+    assert!(c.account.sharing.search_allowed(PeerId(6)));
     let lease = Arc::new(());
     c.execute(start(1, 1, &lease)).await.unwrap();
     snapshot(
@@ -227,7 +244,7 @@ async fn global_search_private_sharing_revoke_removes_known_open_hit() {
         Status::Complete,
         &[(PeerId(6), MessageId(20))],
     );
-    c.wire.sharing.rows(&[sharing_line(true, 2)]);
+    c.wire.sharing.rows(&[sharing_line(true, 4)]);
     c.sharing().await.unwrap();
     snapshot(&mut events, 1, 1, Status::Partial, &[]);
     assert!(matches!(events.try_recv().unwrap(), Event::Sharing(_)));

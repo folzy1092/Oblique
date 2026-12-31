@@ -1814,6 +1814,10 @@ impl<'a> Connected<'a> {
     async fn sharing(&mut self) -> Result<(), Failure> {
         let sharing = self.account.sharing.answer(&self.wire.sharing);
         let sounds = self.account.sounds.answer(&self.wire.sounds);
+        if self.global_search.is_some() {
+            let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+            self.global_search_recheck(owner).await?;
+        }
         for event in sharing.into_iter().chain(sounds) {
             self.global_search_peer_event(&event).await?;
             self.account.emit(event).await?;
@@ -1911,7 +1915,10 @@ impl<'a> Connected<'a> {
             self.account.emit(event).await?;
         }
         let lines = batch.0.iter().map(|(update, _)| update);
-        if let Some(event) = self.account.sharing.changes(lines.clone()) {
+        if let Some(event) = self.account.sharing.changes(
+            lines.clone(),
+            observed.is_some() && recovered.is_none() && self.wire.waiting() == 0,
+        ) {
             self.global_search_peer_event(&event).await?;
             self.account.emit(event).await?;
         }
