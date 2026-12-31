@@ -129,6 +129,29 @@ fn a_row_says_when_and_who() {
 }
 
 #[test]
+fn a_long_name_leaves_room_for_the_message() {
+    let mut m = model();
+    let settings = Settings::default();
+    let long = "Объявления жителей дома на улице Академика Королёва";
+    let wide = "\u{1f469}\u{200d}\u{1f4bb}東京の日本語チャンネル".repeat(4);
+    for name in [long, &wide, "Ы".repeat(128).as_str()] {
+        for unread in [0, 7, 12_345] {
+            let d = dialog(&mut m);
+            d.head.who = Who::Person(name.into(), name.len() as u16);
+            (d.unread, d.pinned) = (unread, unread == 0);
+            m.refilter();
+            let row = draw(&mut m, &settings);
+            let (shown, clip) = row.text(name).unwrap();
+            let (line, _) = row.text("Кто идёт?").unwrap();
+            assert!(shown.width() > 40. && shown.right() < line.left());
+            // Where the name begins, up to the number or the pin.
+            let room = clip.right() - shown.left();
+            assert!(clip.right() - line.left() > room * 0.35, "{unread}: {line}");
+        }
+    }
+}
+
+#[test]
 fn a_draft_and_an_unknown_message_have_no_name() {
     let mut m = model();
     let settings = Settings::default();

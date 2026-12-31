@@ -42,6 +42,14 @@ impl Search {
         self.answered || matches!(intent, Some(Find::Answered(_)))
     }
 
+    /// The answered message which is on its way to the screen.
+    pub(super) fn target(&self) -> Option<MessageId> {
+        match self.pending {
+            Some((_, Find::Answered(id))) => Some(id),
+            _ => None,
+        }
+    }
+
     /// Results stand behind the answered message, or will.
     pub(crate) fn searched(&self) -> bool {
         self.shown || self.behind.is_some()
@@ -146,7 +154,7 @@ impl Timeline {
         if intent != Find::Again {
             self.search.revision = request;
         }
-        messages.retain(|r| r.peer == peer && r.id.0 > 0);
+        messages.retain(|r| r.peer == peer && r.id.0 > 0 && !self.removed(r.id));
         messages.sort_unstable_by_key(|r| std::cmp::Reverse(r.id.0));
         messages.dedup_by_key(|r| r.id);
         self.agree(&mut messages);

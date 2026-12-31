@@ -33,6 +33,8 @@ const RETRIES: [Duration; 3] = [
     Duration::from_secs(30),
     Duration::from_secs(120),
 ];
+/// Nobody can click on the small photograph of a person, so it goes on.
+const RARELY: Duration = Duration::from_secs(900);
 
 /// A message can show the photograph of a person as well, in another shape.
 type Key = (PhotoId, bool);
@@ -59,6 +61,9 @@ pub(crate) struct Loads {
     decoding: Option<Decoding>,
     #[cfg(test)]
     pub ahead: Duration,
+    /// A clock which only `ahead` moves.
+    #[cfg(test)]
+    still: Option<Instant>,
 }
 
 struct Decoding {
@@ -111,6 +116,7 @@ pub(in crate::chats) enum Action {
 #[derive(Clone, Copy, Default)]
 pub(in crate::chats) struct State {
     pub action: Option<Action>,
+    pub viewer_ready: bool,
     pub word: Option<&'static str>,
     pub hint: Option<&'static str>,
 }
@@ -155,7 +161,11 @@ impl Photo {
     /// None if it is not tried by itself any more.
     fn retry(&self) -> Option<Instant> {
         match self.failed? {
-            (PictureFailure::Later, tries, at) => at.checked_add(*RETRIES.get(tries)?),
+            (PictureFailure::Later, tries, at) => {
+                let face = self.file.is_some_and(|file| file.is_face());
+                let pause = RETRIES.get(tries).copied();
+                at.checked_add(pause.or(face.then_some(RARELY))?)
+            }
             (PictureFailure::Wait(rest), _, at) => {
                 at.checked_add(Duration::from_secs(u64::from(rest.max(1))))
             }
@@ -174,6 +184,7 @@ impl Photo {
     ) -> State {
         let of = |action, word, hint| State {
             action: Some(action),
+            viewer_ready: false,
             word: Some(word),
             hint: Some(hint),
         };
@@ -252,7 +263,7 @@ impl Photo {
 impl Loads {
     fn clock(&self) -> Instant {
         #[cfg(test)]
-        return Instant::now() + self.ahead;
+        return self.still.unwrap_or_else(Instant::now) + self.ahead;
         #[cfg(not(test))]
         Instant::now()
     }
@@ -379,7 +390,13 @@ impl Loads {
         let covered = picture.spoiler && !open;
         photo.plain = !covered || photo.plain && photo.frame == frame;
         (photo.frame, photo.drawn) = (frame, now);
-        let state = photo.state((covered, open), by_hand, waits, crowded, now);
+        let mut state = photo.state((covered, open), by_hand, waits, crowded, now);
+        state.viewer_ready = !covered
+            && photo.sharp()
+            && photo
+                .picture
+                .upgrade()
+                .is_some_and(|p| Arc::ptr_eq(&p, picture));
         let texture = photo.texture.as_ref().filter(|_| !covered);
         (texture.map(|(_, texture)| texture), state)
     }
@@ -401,6 +418,51 @@ impl Loads {
         }
         // The click is the look, however short the row has been there.
         photo.since = photo.since.checked_sub(LOOK).unwrap_or(photo.since);
+    }
+
+    /// Existing sharp texture for exactly this visible/authorized message.
+    /// The caller checks scope, row and policy before calling; neither this
+    /// accessor nor a viewer keep-alive creates network demand.
+    pub(crate) fn viewer_texture(
+        &self,
+        row: (PeerId, MessageId),
+        picture: &Arc<Picture>,
+    ) -> Option<&TextureHandle> {
+        let photo = self.photos.get(&key(picture))?;
+        if !photo.sharp()
+            || !photo
+                .picture
+                .upgrade()
+                .is_some_and(|p| Arc::ptr_eq(&p, picture))
+            || (picture.spoiler && !photo.open.contains(&row))
+        {
+            return None;
+        }
+        photo.texture.as_ref().map(|(_, handle)| handle)
+    }
+
+    pub(crate) fn touch_viewer(
+        &mut self,
+        row: (PeerId, MessageId),
+        id: PhotoId,
+        texture: eframe::egui::TextureId,
+    ) {
+        let now = self.clock();
+        if let Some(photo) = self.photos.get_mut(&(id, false))
+            && photo.sharp()
+            && photo
+                .picture
+                .upgrade()
+                .is_some_and(|picture| !picture.spoiler || photo.open.contains(&row))
+            && photo
+                .texture
+                .as_ref()
+                .is_some_and(|(_, handle)| handle.id() == texture)
+        {
+            // Keep the admitted cache entry while viewed. Do not mark the
+            // history row as drawn or schedule a file request.
+            photo.drawn = now;
+        }
     }
 
     /// Hidden by the streamer mode. Not even a texture stays, unless another

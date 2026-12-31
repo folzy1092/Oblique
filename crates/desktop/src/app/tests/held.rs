@@ -103,6 +103,14 @@ fn commands(lab: &mut Lab) -> Vec<Command> {
             request,
             around: id,
         },
+        Command::StartGlobalSearch {
+            scope,
+            search: 1,
+            request,
+            query: "чай".into(),
+            include_archive: false,
+            ticket: weak(),
+        },
         Command::OpenPoll {
             request,
             scope,
@@ -117,7 +125,7 @@ fn commands(lab: &mut Lab) -> Vec<Command> {
         },
         Command::Forward {
             request,
-            source: row.clone(),
+            source: Box::new(row.clone()),
             destination: peer,
             silent: false,
             ticket: weak(),

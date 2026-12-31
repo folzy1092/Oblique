@@ -252,3 +252,10 @@ fn main() -> eframe::Result {
     });
     Ok(())
 }
+
+#[path = "photo_viewer_state/egui.rs"]
+mod photo_viewer_egui;
+mod photo_viewer_state;
+
+#[path = "photo_viewer_state/integration.rs"]
+mod photo_viewer_integration;

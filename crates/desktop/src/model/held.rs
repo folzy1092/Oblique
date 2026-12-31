@@ -153,6 +153,8 @@ impl Model {
         self.suspend_pairs(Auth::Offline);
         self.forget_next_sends();
 
+        // The worker has dropped it too.
+        let _ = self.global_search.close();
         // Each of them tells what it leaves in doubt.
         crate::chats::forward::cancel(self);
         crate::chats::removal::cancel(self);

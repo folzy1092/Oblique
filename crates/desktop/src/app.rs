@@ -139,6 +139,8 @@ pub struct App {
         Option<crate::picker::Picker<(oblique_migration::FrameReport, std::path::PathBuf)>>,
     updates: crate::updates::Updates,
     wallpaper: oblique_wallpaper::Wallpaper,
+    photo_viewer: crate::photo_viewer_integration::Session,
+    photo_viewer_revoke: bool,
     local: Option<Local>,
     model: Model,
     /// Advice about an unknown result waits here until its account is open again.
@@ -223,6 +225,8 @@ impl App {
             report_picker: None,
             updates: Default::default(),
             wallpaper: Default::default(),
+            photo_viewer: Default::default(),
+            photo_viewer_revoke: false,
             model,
             advice: Default::default(),
             choices: Default::default(),
@@ -274,6 +278,25 @@ impl App {
             ctx.request_repaint();
         });
     }
+    fn photo_can_show(&self, ctx: &egui::Context) -> bool {
+        self.page == Page::Chats
+            && self.model.auth == Auth::Authorized
+            && !self.desk.screen_locked
+            && !self.unseen(ctx)
+            && self.pending.is_none()
+            && self.protection.is_none()
+            && self.shield.is_none()
+            && !self.joining
+            && !self.model.split_pick
+            && (self.local.is_some() || self.startup.lab)
+    }
+    fn photo_texture<'a>(
+        m: &'a Model,
+        row: (tg::PeerId, tg::MessageId),
+        picture: &'a std::sync::Arc<tg::Picture>,
+    ) -> Option<&'a egui::TextureHandle> {
+        m.loads.viewer_texture(row, picture)
+    }
     fn go(&mut self, page: Page) {
         if self.page == Page::Wizard && page != Page::Wizard && !self.wizard.leave() {
             return;
@@ -285,6 +308,8 @@ impl App {
             self.model.qr = None;
         }
         if page != Page::Chats {
+            self.photo_viewer_revoke = true;
+            crate::chats::global_search::cancel(&mut self.model);
             self.model.previews = Default::default();
             self.model.typing.clear();
             self.model.profile.forget();
@@ -465,6 +490,7 @@ impl App {
         if !self.settings.slots.contains(&slot) || self.job.is_some() || self.wizard.busy() {
             return;
         }
+        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         #[cfg(feature = "lab")]
         if self.startup.lab {
             self.lab_select(slot);
@@ -477,6 +503,8 @@ impl App {
         // Revoke an unfinished document transfer as soon as the user
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
+            self.photo_viewer_revoke = true;
+            crate::chats::global_search::cancel(&mut self.model);
             self.model.change = None;
             self.model.save_document = None;
             self.model.typing.clear();
@@ -677,6 +705,7 @@ impl App {
         submit: impl FnOnce(&Telegram, Scope, Command) -> Result<(), tg::Failure>,
     ) {
         debug_assert!(matches!(action, AfterSave::Lock | AfterSave::Close));
+        self.photo_viewer_revoke = true;
         if self.joining || self.pending == Some(AfterSave::Close) {
             return;
         }
@@ -694,6 +723,7 @@ impl App {
         self.repeat.zeroize();
         self.login_form = Default::default();
         self.model.qr = None;
+        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         crate::actions::lock(&mut self.model);
         self.model.save_document = None;
         self.model.typing.clear();
@@ -821,6 +851,7 @@ impl App {
         });
     }
     fn lock_saved(&mut self, ctx: &egui::Context) {
+        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
@@ -1216,6 +1247,37 @@ impl App {
                     };
                     self.model.ingest(scope, answer);
                 }
+                Command::StartGlobalSearch {
+                    scope: sent,
+                    search,
+                    request,
+                    ref query,
+                    include_archive,
+                    ref ticket,
+                } if self.model.offline_fixture && sent == scope && ticket.strong_count() > 0 => {
+                    let (status, hits) = crate::chats::global_search::fixture_hits(
+                        &self.model,
+                        query,
+                        include_archive,
+                    );
+                    self.model.ingest(
+                        scope,
+                        tg::Event::GlobalSearch {
+                            scope,
+                            search,
+                            request,
+                            status,
+                            hits,
+                        },
+                    );
+                }
+                Command::ContinueGlobalSearch { .. } if self.model.offline_fixture => {
+                    self.model.ingest(
+                        scope,
+                        command.failure_scope().failed(tg::Failure::Unsupported),
+                    );
+                }
+                Command::CancelGlobalSearch { .. } if self.model.offline_fixture => (),
                 Command::Search {
                     peer,
                     request,
@@ -1259,6 +1321,7 @@ impl App {
     }
 
     fn worker_lost(&mut self, ctx: &egui::Context, error: tg::Failure) {
+        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         // No more completions can arrive. Apply the offline transition before
         // exposing reconnect so cached rows, requests and consent are revoked.
         self.client = None;
@@ -1288,6 +1351,9 @@ impl App {
     /// Whatever ends the chats goes through here, so that nothing of them
     /// stays beside an empty page.
     fn change_auth(&mut self, ctx: &egui::Context, auth: Auth) {
+        if auth != Auth::Authorized {
+            crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+        }
         // Refresh slot status without discarding a reorder in progress.
         self.overview.refresh();
         if self.model.shows_chats() && auth != Auth::Authorized {
@@ -1328,6 +1394,7 @@ impl App {
                         self.settings = prefs;
                         self.pass_exists = true;
                         self.reset_proxy_input();
+                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                         self.activate(self.settings.active);
                         self.start.opened();
                     }
@@ -1337,6 +1404,7 @@ impl App {
                         self.client = Some(client);
                     }
                     Ok(Completion::Switched(selection)) => {
+                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                         self.settings = selection.settings;
                         self.reset_slot(self.settings.active);
                         self.model
@@ -1483,6 +1551,7 @@ impl App {
             );
             #[cfg(feature = "lab")]
             if self.startup.lab {
+                crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                 self.lab_drafts.clear();
                 self.settings.slots = profile
                     .map(|p| p.slots().iter().map(|&n| u64::from(n) + 1).collect())
@@ -2298,8 +2367,26 @@ impl eframe::App for App {
         if ctx.input(chats::message_link::left) {
             chats::message_link::interrupt(&mut self.model);
         }
+        // A privacy boundary may be observed in logic even when eframe skips
+        // the UI, or focus may leave and return within the same raw batch.
+        self.photo_viewer_revoke |= self.desk.screen_locked
+            || self.unseen(ctx)
+            || ctx.input(|i| {
+                !chats::active_window(i)
+                    || !i.raw.focused
+                    || i.viewport().focused == Some(false)
+                    || i.viewport().minimized == Some(true)
+                    || i.raw
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+            });
         self.lock_when_idle(ctx);
         self.follow_signals(ctx);
+        self.photo_viewer_revoke |= self.desk.screen_locked || self.unseen(ctx);
         self.model.away = self.desk.screen_locked || !self.idle.attended();
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
@@ -2320,7 +2407,25 @@ impl eframe::App for App {
         {
             self.lock(ctx);
         }
-        let account = self.account_key(ctx);
+        crate::chats::global_search::scrub_retired_model(&mut self.model, ctx);
+        if self.page != Page::Chats
+            || self.settings.theme.streamer.on()
+            || self.desk.screen_locked
+            || self.unseen(ctx)
+            || self.pending.is_some()
+            || self.protection.is_some()
+            || self.shield.is_some()
+            || self.joining
+            || self.photo_viewer.is_open()
+            || crate::chats::global_search::privacy_lost(ctx)
+        {
+            crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+        }
+        let account = if self.photo_viewer.is_open() {
+            None
+        } else {
+            self.account_key(ctx)
+        };
         self.poll(ctx);
         // Before anything of the new events is drawn.
         if let Some(wait) = self.model.expire() {
@@ -2350,9 +2455,33 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        crate::chats::global_search::scrub_retired_model(&mut self.model, &ctx);
         crate::streamer::Streamer::cover(&ctx);
         self.model.drawn = [None; 2];
         self.model.loads.begin(&ctx);
+        let revoked = std::mem::take(&mut self.photo_viewer_revoke);
+        let allowed = !revoked && self.photo_can_show(&ctx);
+        let drawn = self.photo_viewer.draw(
+            &ctx,
+            &self.model,
+            self.settings.theme.streamer,
+            allowed,
+            Self::photo_texture,
+        );
+        if drawn.outcome != crate::photo_viewer_egui::Outcome::Hidden {
+            crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
+            if let Some(keep) = drawn.keep.filter(|keep| keep.scope == self.model.scope) {
+                self.model
+                    .loads
+                    .touch_viewer((keep.peer, keep.message), keep.photo, keep.texture);
+                ctx.request_repaint_after(Duration::from_secs(10));
+            }
+            self.model.typing.clear();
+            self.tell_drawn(&ctx);
+            return;
+        }
+        // Not under an open photograph, so that the list behind it stays ready.
+        self.model.previews.begin();
         if self.pending.is_some() || self.protection.is_some() || self.joining {
             self.tell_drawn(&ctx);
             // A panicking worker may not get to issue a repaint.
@@ -2590,6 +2719,25 @@ impl eframe::App for App {
                 Some(chats::Route::Save) => self.dirty(&ctx),
                 None => (),
             }
+            let allowed = self.photo_can_show(&ctx);
+            if self.photo_viewer.begin(
+                &ctx,
+                &self.model,
+                self.settings.theme.streamer,
+                allowed,
+                Self::photo_texture,
+            ) {
+                // A full photo modal hides the global-search list. Revoke
+                // its lease and editor before any subsequent worker poll.
+                crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
+            } else {
+                self.photo_viewer.restore_focus(
+                    &ctx,
+                    &self.model,
+                    self.settings.theme.streamer,
+                    allowed,
+                );
+            }
         } else {
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(p.surface))
@@ -2694,6 +2842,7 @@ mod tests {
     mod new_group;
     mod next_send;
     mod notify_defaults;
+    mod photo_viewer;
     mod start;
     mod streamer;
     mod unlock;

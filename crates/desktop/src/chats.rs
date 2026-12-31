@@ -14,6 +14,7 @@ pub(crate) mod faces;
 mod filters;
 mod find;
 pub(crate) mod forward;
+pub(crate) mod global_search;
 #[cfg(test)]
 mod inactive;
 pub(crate) mod indicators;
@@ -25,11 +26,13 @@ pub(crate) mod older;
 mod pending;
 pub(crate) mod photo;
 pub(crate) mod poll;
+mod portraits;
 mod presence;
 mod reaction_counts;
 pub(crate) mod removal;
 mod rich_text;
 mod row;
+mod ticks;
 pub(crate) use row::Look;
 pub(crate) mod schedule;
 pub(crate) mod shot;
@@ -644,6 +647,15 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                 filters::search(ui, m, p, search_id);
             });
         });
+    let mut searching = std::mem::take(&mut m.global_search);
+    let global = global_search::panel(ui, m, p, &mut searching);
+    m.global_search = searching;
+    for demand in global.demands {
+        global_search::dispatch(m, p.streamer, demand);
+    }
+    if global.shown {
+        return;
+    }
     if let Some(action) =
         crate::folder_view::show(ui, &m.folders.book, m.scope, m.folders.plan.refused())
     {
@@ -827,12 +839,24 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         continue;
                     }
                     let mut preview_clip = painter.clip_rect();
+                    // The durable map can still hold the submitted revision.
+                    // Only the next composition belongs in the draft preview.
+                    let preparing = m.awaiting_submission(d.peer);
+                    let draft = m.saved_composer(d.peer).filter(|text| !text.is_empty());
+                    let message = !preparing && !m.guard.transient(d.peer) && draft.is_none();
                     // Without a line the message itself is not known.
                     let end = pos2(r.right() - 10., center.y - 10.);
                     let end = if d.preview.is_empty() {
                         end.x
                     } else {
-                        times.paint(&painter, end, &d.head, &p)
+                        let end = times.paint(&painter, end, &d.head, &p);
+                        match ticks::last(m, d).filter(|_| message) {
+                            Some(read) => {
+                                ticks::paint(&painter, pos2(end, center.y - 10.), read, p.muted);
+                                end - ticks::ROOM
+                            }
+                            None => end,
+                        }
                     };
                     let mut upper = preview_clip;
                     upper.max.x = end;
@@ -871,10 +895,6 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         streamer::line(&painter, pos2(x, center.y + 12.), 0.66, p.muted);
                         continue;
                     }
-                    // The durable map can still hold the submitted revision.
-                    // Only the next composition belongs in the draft preview.
-                    let preparing = m.awaiting_submission(d.peer);
-                    let draft = m.saved_composer(d.peer).filter(|text| !text.is_empty());
                     let preview = if preparing {
                         Cow::Borrowed("Подготовка…")
                     } else if m.guard.transient(d.peer) {
@@ -883,7 +903,6 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         preview_line(draft.unwrap_or(&d.preview), draft.is_some())
                     };
                     let mut line = pos2(x, center.y + 12.);
-                    let message = !preparing && !m.guard.transient(d.peer) && draft.is_none();
                     if message && !d.preview.is_empty() && !p.streamer.names() {
                         line = when::paint_name(&painter, line, &d.head, &p);
                     }
@@ -1204,6 +1223,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     {
         m.request_history(peer);
     }
+    let reached = m.reached(peer);
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
@@ -1322,6 +1342,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         title: &title,
         width,
         bubble_width,
+        reached,
         markers: markers::Markers {
             complete: t.end,
             unread: first_unread,
@@ -1408,17 +1429,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             t.rows.get(start),
             start.checked_sub(1).and_then(|i| t.rows.get(i)),
         );
+        let mut beside = portraits::Portraits::default();
         for index in start..n {
             let top = t.heights.top(index);
             if top > viewport.max.y + heights::BODY + heights::BOTTOM {
                 break;
             }
             let message = &t.rows[index];
-            let colors = if message.outgoing {
-                p.outgoing
-            } else {
-                p.incoming
-            };
+            let own = portraits::own(message);
+            let colors = if own { p.outgoing } else { p.incoming };
             let upper = edge;
             edge = rows.markers.before(t.rows.get(index + 1), Some(message));
             let joined = upper.joined;
@@ -1433,6 +1452,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 text_top,
                 picture,
                 stamp,
+                ticks,
                 size,
                 inset,
                 reactions,
@@ -1459,16 +1479,19 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             }
             let x = if service {
                 base.x + (width - size.x) * 0.5
-            } else if message.outgoing {
-                base.x + width - size.x - 8.
+            } else if own {
+                base.x + width - size.x - portraits::RIGHT
             } else {
-                base.x + 7.
+                base.x + portraits::left(message)
             };
             let bubble = Rect::from_min_size(pos2(x, base.y + top + inset), size);
+            let places = (bubble, visible, base.y + top + height);
+            let mut album = Album::new(&m.faces, &mut m.loads, &mut m.previews, p);
+            beside.row(ui, message, places, edge.joined, &mut album);
             // A strip can remain visible after the text scrolls away. It
             // never extends the message hit target or its read boundary.
             if let Some(strip) = &reactions {
-                let origin = if message.outgoing {
+                let origin = if own {
                     bubble.right_bottom()
                 } else {
                     bubble.left_bottom()
@@ -1506,6 +1529,27 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 ui.scope_id().with(("message", m.scope, peer, message.id)),
                 Sense::click(),
             );
+            let photo_ready = place.is_some_and(|rect| rect.intersect(visible).is_positive())
+                && state.viewer_ready
+                && state.action.is_none()
+                && !veiled
+                && can_copy
+                && !message.extra.protected
+                && message.extra.expires.is_none()
+                && !message.extra.scheduled
+                && message.document.is_none()
+                && matches!(message.extra.kind, oblique_telegram::Kind::Photo);
+            let keyboard_caption = (message.extra.marks.has_spoiler() && !open)
+                || (links_seen && links::has_links(message));
+            // Preserve Enter on a caption's own interactive text. Shift+Enter
+            // deliberately selects the separate photo action from that row.
+            let photo_key = photo_ready
+                && !menu
+                && response.has_focus()
+                && ui.input(|i| i.events.iter().any(|e| matches!(e,
+                    egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                    if *modifiers == egui::Modifiers::SHIFT)))
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter));
             response.widget_info(|| {
                 // Every row names its author here, not only the first one.
                 let author = message.byline.author.as_ref();
@@ -1523,6 +1567,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     Some((name, before)) => format!("{before}{name}\n{text}"),
                     None => text,
                 };
+                let text = match ticks {
+                    Some(true) => format!("{text}. Прочитано"),
+                    Some(false) => format!("{text}. Отправлено"),
+                    None => text,
+                };
                 let text = match (state.word, state.hint) {
                     (Some(word), Some(hint)) => format!("{text}. {word}. {hint}"),
                     (Some(word), None) => format!("{text}. {word}"),
@@ -1534,8 +1583,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     Some(author) => format!("{}: {text}", author.name),
                     None => text,
                 };
+                let label = if photo_ready && keyboard_caption {
+                    format!("Открыть фотографию. Shift+Enter для фото, Enter для подписи. {label}")
+                } else if photo_ready {
+                    format!("Открыть фотографию. {label}")
+                } else {
+                    label
+                };
                 egui::WidgetInfo::labeled(
                     if state.action.is_some()
+                        || photo_ready
                         || message.document.is_some()
                         || message.text_kind == oblique_telegram::TextKind::Poll
                     {
@@ -1601,6 +1658,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     && !veiled
                     && response.interact_pointer_pos().is_none()
                     && state.action.is_none()
+                    && !photo_key
                     && message.document.is_none() =>
                 {
                     // A key which is held goes on pressing.
@@ -1765,6 +1823,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             let on_picture = place
                 .zip(pressed)
                 .is_none_or(|(rect, at)| rect.contains(at));
+            if photo_ready {
+                crate::photo_viewer_integration::note_opener(&response);
+            }
             if let Some(action) = state.action
                 && chosen(&response)
                 && on_picture
@@ -1772,6 +1833,28 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 && let Some(picture) = photo::of(message)
             {
                 press = Some((picture.id(), (peer, message.id), action));
+            } else if photo_ready
+                && !menu
+                && !taken
+                && (photo_key || (chosen(&response)
+                    && on_picture
+                    && (response.clicked_by(egui::PointerButton::Primary)
+                        && pointer_released_here(&response, egui::PointerButton::Primary)
+                        || !keyboard_caption
+                            && !response.clicked_by(egui::PointerButton::Primary)
+                            && response.interact_pointer_pos().is_none()
+                            && !ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { repeat: true, .. }))))))
+                && let Some(picture) = photo::of(message)
+            {
+                crate::photo_viewer_integration::offer(ui.ctx(), crate::photo_viewer_integration::Intent {
+                    scope: m.scope,
+                    panes: [m.primary, m.secondary],
+                    history_epoch: t.history_epoch,
+                    peer,
+                    message: message.id,
+                    photo: picture.id(),
+                    opener: response.id,
+                });
             } else if chosen(&response)
                 && response.clicked_by(egui::PointerButton::Primary)
                 && !taken
@@ -1807,9 +1890,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 };
                 framed.paint(ui.painter(), &mut m.previews, &p);
                 // The time covers the picture only when somebody looks for it.
-                let last = index + 1 == n && message.outgoing;
+                let last = index + 1 == n && own;
                 if photo::ends(message) && (last || hovered) {
-                    photo::paint_stamp(&painter, rect, stamp.clone(), p.edited_icon);
+                    photo::paint_stamp(&painter, rect, (stamp.clone(), ticks), p.edited_icon);
                 }
             } else {
                 shape.paint(ui.painter(), bubble, colors, highlight);
@@ -1829,7 +1912,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if !photo::ends(message) {
                 let mut stamp_palette = p;
                 stamp_palette.muted = colors.stamp;
-                indicators::paint_stamp(ui, bubble, stamp, stamp_palette);
+                indicators::paint_stamp(ui, bubble, (stamp, ticks), stamp_palette);
             }
         }
         ui.set_height(t.heights.top(n));
@@ -2380,7 +2463,6 @@ pub fn render(
         });
         false
     });
-    m.previews.begin();
     m.line.begin_frame();
     m.guard.enabled = s.paste_guard;
     m.enter_sends = s.enter_sends;
@@ -2408,7 +2490,18 @@ pub fn render(
     let compact = w < 790.;
     m.apply_dialog_order();
     m.prepare_folder_frame();
-    let keys = chat_keys::handle(ui.ctx(), m, compact);
+    if compact && m.primary.is_some() {
+        global_search::cancel(m);
+    }
+    let (global_escape, cancel) = global_search::escape(ui.ctx(), &mut m.global_search);
+    if let Some(cancel) = cancel {
+        global_search::dispatch(m, p.streamer, cancel);
+    }
+    let keys = if global_escape || m.global_search.is_open() {
+        chat_keys::Navigation::default()
+    } else {
+        chat_keys::handle(ui.ctx(), m, compact)
+    };
     let mut route = None;
     if s.quick && !compact {
         Panel::bottom("quick")

@@ -2,11 +2,11 @@
 //! A photograph in the history: its place, the blurred preview which comes with
 //! the message, and the picture itself when it has been loaded. MawGram 005e8da8,
 //! history/view/media/history_view_photo.cpp and history_view_media_common.cpp.
-use super::{bubbles, indicators};
+use super::{bubbles, indicators, ticks};
 use crate::theme::{Bubble, Palette};
 use eframe::egui::{
-    Align2, Color32, ColorImage, Context, FontId, Galley, Painter, Rect, TextureHandle,
-    TextureOptions, Vec2, epaint::RectShape, pos2, vec2,
+    Align2, Color32, ColorImage, Context, FontId, Painter, Rect, TextureHandle, TextureOptions,
+    Vec2, epaint::RectShape, pos2, vec2,
 };
 use image::{DynamicImage, ImageDecoder, Limits, codecs::jpeg::JpegDecoder};
 use oblique_telegram::{Message, Picture, RowEnd};
@@ -89,7 +89,7 @@ struct Preview {
 }
 
 impl Previews {
-    /// Once before the chats are drawn.
+    /// Once before anything is drawn.
     pub fn begin(&mut self) {
         self.0
             .retain(|_, preview| std::mem::take(&mut preview.shown));
@@ -185,9 +185,10 @@ impl Framed<'_> {
 }
 
 /// The time over a picture. Data::drawInfo, InfoDisplayType::Image.
-pub(super) fn paint_stamp(painter: &Painter, rect: Rect, stamp: Arc<Galley>, icon: bool) {
-    let mut size = stamp.size() + 2. * PAD;
-    size.x -= indicators::narrower(painter, &stamp, icon);
+pub(super) fn paint_stamp(painter: &Painter, rect: Rect, stamp: indicators::Stamp, icon: bool) {
+    let mut size = stamp.0.size() + 2. * PAD;
+    size.x -= indicators::narrower(painter, &stamp.0, icon);
+    size.x += stamp.1.map_or(0., |_| ticks::ROOM);
     let place = Rect::from_min_size(rect.max - size - Vec2::splat(EDGE), size);
     painter.rect_filled(place, size.y * 0.5, PILL);
     let right = place.right_top() + vec2(-PAD.x, PAD.y);

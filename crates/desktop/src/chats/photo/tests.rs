@@ -95,6 +95,7 @@ impl Stand {
         let mut out = self.ctx.run_ui(input, |ui| {
             p.apply(ui);
             self.m.loads.begin(ui.ctx());
+            self.m.previews.begin();
             chats::render(ui, &mut self.m, &mut self.s, p, &mut Default::default());
             self.wanted = self.m.loads.wanted(ui.ctx());
         });
@@ -159,7 +160,7 @@ impl Stand {
 }
 
 fn clock(row: &Message) -> String {
-    super::super::message_clock(row.date, false, false, &jiff::tz::TimeZone::system())
+    super::super::message_clock(row.date, false, false, &jiff::tz::TimeZone::UTC)
 }
 
 #[test]
@@ -617,4 +618,34 @@ fn the_mode_for_streamers_asks_for_no_picture_and_drops_the_loaded_ones() {
     stand.s.theme.streamer = Streamer::default();
     stand.rest();
     assert_eq!((stand.pictures.len(), stand.sharp()), (2, 0));
+}
+
+#[test]
+fn the_time_fits_over_a_narrow_picture() {
+    let mut row = photo(1, "");
+    (row.outgoing, row.edited) = (true, true);
+    row.extra.picture = Some(Picture::lab(300, 2000, &STRIPPED, false));
+    let mut stand = Stand::new(vec![row]);
+    // The longest text which can stand there.
+    (stand.s.theme.edited_icon, stand.s.theme.seconds) = (false, true);
+    stand.rest();
+    let time = stand.texts.iter().find(|(text, _)| text.contains("изм."));
+    let (time, picture) = (time.unwrap().1, stand.pictures[0]);
+    assert!(
+        picture.expand(0.5).contains_rect(time),
+        "{picture:?} {time:?}"
+    );
+}
+
+#[test]
+fn a_caption_alone_decides_the_width_of_a_small_picture() {
+    let caption = "Подпись под маленькой фотографией";
+    let mut row = photo(1, caption);
+    row.extra.picture = Some(Picture::lab(120, 90, &STRIPPED, false));
+    let mut text = row.clone();
+    text.id = MessageId(2);
+    (text.extra, text.text_kind) = (Default::default(), TextKind::Plain);
+    let stand = Stand::new(vec![row, text]);
+    let words = stand.names.iter().find(|(name, _)| name == caption);
+    assert_eq!(stand.pictures[0].width(), words.unwrap().1.width().round());
 }

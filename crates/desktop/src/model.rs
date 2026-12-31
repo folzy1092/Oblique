@@ -442,6 +442,8 @@ pub struct Model {
     pub(crate) previews: crate::chats::photo::Previews,
     pub(crate) loads: crate::chats::photo::Loads,
     pub(crate) faces: crate::chats::faces::Faces,
+    /// How far others have read the own messages.
+    pub(crate) reached: HashMap<PeerId, MessageId>,
     pub(crate) links: crate::chats::links::Links,
     /// Private chats whose messages may only be read, by `Event::Sharing`.
     pub(crate) closed_sharing: HashSet<PeerId>,
@@ -461,6 +463,7 @@ pub struct Model {
     pub new_group: new_group::NewGroup,
     pub new_channel: new_channel::NewChannel,
     pub invite: invite::Invite,
+    pub(crate) global_search: crate::chats::global_search::Search,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -543,6 +546,7 @@ impl Model {
             previews: Default::default(),
             loads: Default::default(),
             faces: Default::default(),
+            reached: Default::default(),
             links: Default::default(),
             closed_sharing: HashSet::new(),
             sounds: HashMap::new(),
@@ -558,6 +562,7 @@ impl Model {
             new_group: Default::default(),
             new_channel: Default::default(),
             invite: Default::default(),
+            global_search: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -1165,7 +1170,7 @@ impl Model {
         let request = self.next_request;
         self.commands.push(Command::Forward {
             request,
-            source,
+            source: Box::new(source),
             destination,
             silent,
             ticket,
@@ -1621,6 +1626,7 @@ impl Model {
     pub(crate) fn forget_account_facts(&mut self) {
         self.forget_facts();
         self.closed_sharing.clear();
+        self.reached.clear();
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1647,6 +1653,7 @@ impl Model {
                     self.forget_account_facts();
                 }
                 if auth != Auth::Authorized {
+                    let _ = self.global_search.close();
                     self.sync_delayed = false;
                     self.muting.clear();
                     self.marking.clear();
@@ -1888,14 +1895,26 @@ impl Model {
                 for (peer, closed) in chats {
                     if closed {
                         self.closed_sharing.insert(peer);
+                        if let Some(cancel) = self.global_search.revoke_peer(scope, peer) {
+                            crate::chats::global_search::dispatch(
+                                self,
+                                crate::streamer::Streamer::default(),
+                                cancel,
+                            );
+                        }
                     } else {
                         self.closed_sharing.remove(&peer);
                     }
                 }
             }
             Event::Faces(news) => {
-                let listed = |peer: PeerId| self.indices.contains_key(&peer);
-                self.faces.told(news, listed);
+                self.faces.told(news);
+            }
+            Event::Seen(news) => {
+                for (peer, through) in news {
+                    let reached = self.reached.entry(peer).or_insert(through);
+                    reached.0 = reached.0.max(through.0);
+                }
             }
             Event::Sounds(news) => {
                 for (whose, sound) in news {
@@ -2058,8 +2077,10 @@ impl Model {
                 if self.folders.custom(self.scope) || refilter {
                     self.refilter_after_event();
                 }
+                crate::chats::global_search::revalidate_model(self);
             }
             Event::HistoryReset { peer } => {
+                crate::chats::global_search::cancel(self);
                 if let Some(peer) = peer {
                     self.want_chat(peer, None);
                 }
@@ -2113,6 +2134,28 @@ impl Model {
                 request,
                 error,
             } => self.find_failed(peer, request, error),
+            Event::GlobalSearch {
+                scope,
+                search,
+                request,
+                status,
+                hits,
+            } => {
+                crate::chats::global_search::worker_snapshot(
+                    self, scope, search, request, status, &hits,
+                );
+            }
+            Event::GlobalSearchFailed {
+                scope,
+                search,
+                request,
+                error,
+                retryable,
+            } => {
+                crate::chats::global_search::worker_failed(
+                    self, scope, search, request, error, retryable,
+                );
+            }
             Event::Answered {
                 request,
                 peer,
@@ -2193,6 +2236,7 @@ impl Model {
                     self.dialogs[i].pinned = false;
                     self.reorder();
                 }
+                crate::chats::global_search::revalidate_model(self);
             }
             Event::Forwarded { request, result } => {
                 crate::chats::forward::finished(self, request, result)
@@ -2284,6 +2328,10 @@ impl Model {
                     p.id == random_id && p.peer == peer && p.options.schedule_date.is_none()
                 }) {
                     let sent = self.pending.remove(idx);
+                    // `SentAt` brings the rest of it.
+                    let group = self.dialog(peer).and_then(|d| d.group.as_deref());
+                    let post = matches!(group, Some(oblique_telegram::GroupInfo::Active(group))
+                        if group.kind == oblique_telegram::GroupKind::Broadcast);
                     let message = Message {
                         document: None,
                         peer,
@@ -2293,7 +2341,10 @@ impl Model {
                         date: 0,
                         text_kind: oblique_telegram::TextKind::Acknowledged,
                         edited: false,
-                        byline: Default::default(),
+                        byline: oblique_telegram::Byline {
+                            own: post.then_some(false),
+                            ..Default::default()
+                        },
                         extra: oblique_telegram::Extra {
                             above: sent.reply_to.map(oblique_telegram::Headers::answer),
                             ..Default::default()
@@ -2506,15 +2557,28 @@ pub mod fixture {
         load_rows(model, dialogs, messages, peer, false);
     }
 
+    #[cfg(all(test, feature = "lab"))]
+    pub fn face(peer: PeerId) -> Option<std::sync::Arc<oblique_telegram::Picture>> {
+        content::stand::face(peer)
+    }
+
     // Imported fixture views refer to numbered users. Only the standalone
     // lab can replace individual positions with group or channel peers.
     #[cfg(feature = "lab")]
     pub fn demo(model: &mut Model, dialogs: usize, messages: usize) {
         content::stand::start(&model.clock);
         load_rows(model, dialogs, messages, PeerId(1), true);
-        let face = |d: &Dialog| (d.peer, content::stand::face(d.peer));
-        let faces = model.dialogs.iter().map(face).collect();
+        // The authors in the groups come after the chats.
+        let authors = (1000..1010).map(PeerId);
+        let peers = model.dialogs.iter().map(|d| d.peer).chain(authors);
+        let faces = peers.map(|peer| (peer, content::stand::face(peer)));
+        let faces = faces.collect();
         model.ingest(model.scope, Event::Faces(faces));
+        // Somebody has read all but the last lines of each chat.
+        let peers = model.dialogs.iter().map(|d| (d.peer, d.top_message.0 - 3));
+        let seen = peers.map(|(peer, id)| (peer, MessageId(id.max(0))));
+        let seen = seen.collect();
+        model.ingest(model.scope, Event::Seen(seen));
     }
 
     fn load_rows(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId, demo: bool) {

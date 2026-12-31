@@ -126,7 +126,7 @@ fn only_confirmation_for_the_last_picked_recipient_submits_and_close_revokes_the
     else {
         panic!("expected exactly one forward");
     };
-    assert!(*source == chat.model.timelines[&PeerId(1)].rows[0]);
+    assert!(**source == chat.model.timelines[&PeerId(1)].rows[0]);
     assert!(destination == PeerId(2) && silent && ticket.strong_count() == 1);
     chat.click("Закрыть");
     assert!(chat.model.forward.is_none() && ticket.strong_count() == 0);

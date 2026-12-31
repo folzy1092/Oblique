@@ -63,7 +63,7 @@ struct Source {
     /// The photograph of a person or a chat, which is asked for by its owner.
     /// It has neither an access hash nor a reference, and nobody says how long
     /// its file is.
-    face: Option<PeerId>,
+    face: Option<Owner>,
     access_hash: i64,
     dc: i32,
     /// Telegram gives a new one from time to time and refuses the old one.
@@ -71,6 +71,11 @@ struct Source {
     /// From the smallest to the largest.
     files: Box<[PictureFile]>,
 }
+
+/// With the access hash of the record which has named the photograph. The
+/// session does not know everybody, such as a contact without a chat. The hash
+/// of a reduced record serves for this purpose only.
+type Owner = (PeerId, Option<i64>);
 
 pub struct Picture {
     id: PhotoId,
@@ -127,12 +132,12 @@ impl Picture {
     /// Of a data centre which does not exist, so that nothing can ask for it.
     #[cfg(feature = "lab")]
     pub fn lab_face(peer: PeerId, photo: i64, preview: &[u8]) -> Arc<Self> {
-        Self::face(peer, photo, 0, Some(preview)).expect("a photograph has a number")
+        Self::face((peer, None), photo, 0, Some(preview)).expect("a photograph has a number")
     }
 
     /// The small photograph of a person or a chat. `inputPeerPhotoFileLocation`.
     pub(crate) fn face(
-        peer: PeerId,
+        owner: Owner,
         photo: i64,
         dc: i32,
         preview: Option<&[u8]>,
@@ -150,7 +155,7 @@ impl Picture {
                 height: FACE,
                 preview: usable(preview),
                 source: Some(Source {
-                    face: Some(peer),
+                    face: Some(owner),
                     access_hash: 0,
                     dc,
                     reference: Default::default(),

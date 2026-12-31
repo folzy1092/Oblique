@@ -7,27 +7,18 @@ use eframe::egui::{Pos2, TextureHandle, Ui, Vec2};
 use oblique_telegram::{MessageId, PeerId, Picture};
 use std::{collections::HashMap, sync::Arc};
 
-/// Large groups bring many strangers.
-const LIMIT: usize = 8192;
-
+/// The worker tells of each change once, and also whom it forgets. So nothing is
+/// dropped here on its own account.
 #[derive(Default)]
 pub(crate) struct Faces(HashMap<PeerId, Arc<Picture>>);
 
 impl Faces {
-    /// Beyond the limit only those stay which a list can show.
-    pub fn told(
-        &mut self,
-        news: Vec<(PeerId, Option<Arc<Picture>>)>,
-        listed: impl Fn(PeerId) -> bool,
-    ) {
+    pub fn told(&mut self, news: Vec<(PeerId, Option<Arc<Picture>>)>) {
         for (peer, face) in news {
             match face {
                 Some(face) => self.0.insert(peer, face),
                 None => self.0.remove(&peer),
             };
-        }
-        if self.0.len() > LIMIT {
-            self.0.retain(|peer, _| listed(*peer));
         }
     }
 

@@ -9,7 +9,7 @@ const FORWARD: u32 = f::messages::ForwardMessages::CONSTRUCTOR_ID;
 fn command(ticket: &Arc<()>, destination: i64) -> Command {
     Command::Forward {
         request: 91,
-        source: chats::project(text(11).into(), None).unwrap().unwrap(),
+        source: Box::new(chats::project(text(11).into(), None).unwrap().unwrap()),
         destination: PeerId(destination),
         silent: true,
         ticket: Arc::downgrade(ticket),
