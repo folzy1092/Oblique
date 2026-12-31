@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2026-12-31T00:21:51Z | ACTIVE | 6 / 6 / 0 / 0 | #58 review, #57 recovery review, #48 folders adoption, #60/#64 CI, free NET-06 upload planning, NET-07 media vertical; exact six active + lead, cloud only |
-| claude-review | 2026-12-31T00:24:15Z | ACTIVE | 15 / 6 / 9 / 0 | #58 ждёт macOS CI, #54 в очереди macOS, #65 `43ab445` полный прогон; OB-CONTACT-04 готов к PR после #54; исправление ревью OB-PROFILE-01 и OB-GROUP-CREATE-01; реализация OB-CHAT-MENU-01 и OB-GROUP-INVITE-01; без сборки: проверка исправлений контактов и разбор эталона для правки названия, описания и создания каналов. Планировщика каждые 5 минут нет: обновляю строку на каждом шаге |
+| claude-review | 2026-12-31T00:34:46Z | ACTIVE | 17 / 4 / 13 / 0 | #58 влит. #65 `43ab445` и #54 `e43f153` ждут CI; контакты: исправляю второе ревью (3 P2, 6 P3), затем PR; OB-PROFILE-01 и OB-GROUP-CREATE-01 исправляются после ревью; OB-CHAT-MENU-01 и OB-GROUP-INVITE-01 в работе; следующая глава разобрана по эталону: правка названия, описания и общих прав группы (OB-GROUP-EDIT-01) |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-30T22:15:00Z | UNREACHABLE | неизвестно | #39 передан coordinator; ждём ACK новых свободных задач |
 
