@@ -1,6 +1,6 @@
 //! Share immutable snapshots with the active view. An update for an unrelated
 //! peer must not expose its metadata or produce a separate UI notification.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use grammers_client::tl::enums as e;
@@ -12,7 +12,7 @@ use crate::session::{channel_id, chat_id};
 use crate::{Dialog, Event, PeerId};
 
 #[derive(Default)]
-pub(crate) struct Loaded(HashMap<PeerId, Arc<GroupInfo>>);
+pub(crate) struct Loaded(HashMap<PeerId, Arc<GroupInfo>>, HashSet<PeerId>);
 
 fn changed_peer(update: &e::Update, owner: i64) -> Option<PeerId> {
     use e::Update::*;
@@ -92,6 +92,22 @@ impl Loaded {
     }
 
     pub(crate) fn watch(&mut self, page: &[Dialog]) -> Option<Event> {
+        // Only a positively observed dialog (or fresh member update below)
+        // may restore directory eligibility. On overlapping rows denial wins.
+        for dialog in page.iter().filter(|d| {
+            d.group
+                .as_deref()
+                .is_some_and(crate::forum_topics_wire::allowed)
+        }) {
+            self.1.insert(dialog.peer);
+        }
+        for dialog in page.iter().filter(|d| {
+            !d.group
+                .as_deref()
+                .is_some_and(crate::forum_topics_wire::allowed)
+        }) {
+            self.1.remove(&dialog.peer);
+        }
         // Match the desktop's first occurrence rule for overlapping pages,
         // except a fresh denial must immediately hide earlier grants.
         let mut changes = Vec::new();
@@ -109,15 +125,23 @@ impl Loaded {
     pub(crate) fn restrict_page(&mut self, peer: PeerId, chats: &[e::Chat]) -> Option<Event> {
         let current = self.0.get_mut(&peer)?;
         let mut changed = false;
+        let mut revoked_forum = false;
         for chat in chats {
             if dialog_of(chat) != Some(peer) {
                 continue;
+            }
+            if !crate::forum_topics_wire::allowed(&GroupInfo::project(chat)) {
+                revoked_forum |= self.1.remove(&peer);
             }
             if let Some(next) = snapshot(chat) {
                 changed |= Self::tighten(current, &next);
             }
         }
-        changed.then(|| Event::Groups(vec![(peer, current.clone())]))
+        if changed {
+            Some(Event::Groups(vec![(peer, current.clone())]))
+        } else {
+            revoked_forum.then_some(Event::ForumUnavailable(peer))
+        }
     }
 
     pub(crate) fn get(&self, peer: PeerId) -> Option<&GroupInfo> {
@@ -148,12 +172,16 @@ impl Loaded {
 
     /// What a direct answer of the server says about one chat right now.
     pub(crate) fn settle(&mut self, peer: PeerId, info: GroupInfo) -> Option<Event> {
+        if !crate::forum_topics_wire::allowed(&info) {
+            self.1.remove(&peer);
+        }
         let current = self.0.get_mut(&peer).filter(|old| ***old != info)?;
         *current = Arc::new(info);
         Some(Event::Groups(vec![(peer, current.clone())]))
     }
 
     pub(crate) fn forget(&mut self, peer: PeerId) {
+        self.1.remove(&peer);
         self.0.remove(&peer);
     }
 
@@ -172,6 +200,60 @@ impl Loaded {
     pub(crate) fn can_mark(&self, peer: PeerId, unread: bool) -> bool {
         let group = self.0.get(&peer);
         peer.0 > 0 || group.is_some_and(|group| group.can_mark(peer, unread))
+    }
+
+    pub(crate) fn eligible_forum(&self, peer: PeerId) -> Option<(PeerId, &GroupInfo)> {
+        if !self.1.contains(&peer) {
+            return None;
+        }
+        let info = self.get(peer)?;
+        crate::forum_topics_wire::allowed(info).then_some((peer, info))
+    }
+    pub(crate) fn disable_forum(&mut self, peer: PeerId) -> bool {
+        self.1.remove(&peer)
+    }
+
+    /// Reconcile permission only for already observed peers; a contradictory
+    /// channel kind or missing authoritative replacement revokes directory access.
+    pub(crate) fn forum_changes(&mut self, batch: &UpdateAndPeers, owner: i64) -> Vec<PeerId> {
+        let mut pending: HashMap<_, (Option<GroupInfo>, bool)> = batch
+            .0
+            .iter()
+            .filter_map(|(u, _)| changed_peer(u, owner))
+            .filter(|peer| self.0.contains_key(peer))
+            .map(|peer| (peer, (None, false)))
+            .collect();
+        for chat in &batch.2 {
+            let Some(peer) = dialog_of(chat) else {
+                continue;
+            };
+            let Some((record, veto)) = pending.get_mut(&peer) else {
+                continue;
+            };
+            *veto |= matches!(chat, e::Chat::Community(_) | e::Chat::CommunityForbidden(_))
+                || matches!(chat, e::Chat::Channel(c) if c.monoforum || c.left || c.broadcast || c.gigagroup);
+            let Some(next) = snapshot(chat) else {
+                continue;
+            };
+            if let Some(current) = record {
+                current.reconcile(next);
+            } else {
+                *record = Some(next);
+            }
+        }
+        let mut removed = Vec::new();
+        for (peer, (record, veto)) in pending {
+            if !veto
+                && record
+                    .as_ref()
+                    .is_some_and(crate::forum_topics_wire::allowed)
+            {
+                self.1.insert(peer);
+            } else if self.1.remove(&peer) {
+                removed.push(peer);
+            }
+        }
+        removed
     }
 
     pub(crate) fn changes(&mut self, batch: &UpdateAndPeers, owner: i64) -> Option<Event> {

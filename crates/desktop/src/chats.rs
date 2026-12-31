@@ -13,6 +13,8 @@ pub(crate) mod emoji;
 pub(crate) mod faces;
 mod filters;
 mod find;
+pub(crate) mod forum_history;
+pub(crate) mod forum_topics;
 pub(crate) mod forward;
 pub(crate) mod global_search;
 #[cfg(test)]

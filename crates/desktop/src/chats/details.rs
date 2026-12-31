@@ -256,6 +256,11 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                     );
                 });
             }
+            if close || jump.is_some() || invite || contact.is_some() {
+                super::forum_topics::close(m);
+            } else {
+                super::forum_topics::present(ui, m, peer, modal, !hide.name && !hide.text);
+            }
         });
     if again {
         m.request_profile(peer);

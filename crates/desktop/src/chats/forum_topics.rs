@@ -318,6 +318,8 @@ fn target_for(m: &crate::model::Model, peer: PeerId, display_allowed: bool) -> O
     let d = m.dialog(peer)?;
     let allowed = display_allowed
         && m.auth == oblique_telegram::Auth::Authorized
+        && m.held.is_none()
+        && !m.global_search.is_open()
         && !m.sync_delayed
         && m.waits(peer).is_none()
         && !m.closed_sharing.contains(&peer)

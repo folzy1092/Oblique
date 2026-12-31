@@ -1011,6 +1011,8 @@ mod empty_channel;
 mod encrypted;
 mod every_message;
 mod folders;
+mod forum_history;
+mod forum_topics;
 mod forward;
 mod global_search;
 mod group_create;
