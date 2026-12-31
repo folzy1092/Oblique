@@ -1389,6 +1389,13 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         && !t.seeking_anchor()
         && !t.restoring_saved
         && !activate_history
+        && !t.older.bar()
+        && !ui.input(|i| {
+            i.pointer.any_down()
+                || i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+        })
         && let Some((_, offset)) = t.anchor
         && let Some(index) = t.anchor_index()
     {

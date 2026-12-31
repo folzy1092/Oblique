@@ -113,6 +113,7 @@ pub(crate) struct Reply {
     pub rows: Vec<PinPreview>,
     pub complete: bool,
     pub needs_refresh: bool,
+    pub deferred: bool,
 }
 
 struct Snapshot {
@@ -131,6 +132,7 @@ struct Active {
     error: Option<Failure>,
     secondary_width: Option<f32>,
     manual: bool,
+    deferred: bool,
     deleted: BTreeSet<i32>,
     changed: BTreeSet<i32>,
 }
@@ -146,6 +148,8 @@ impl Active {
     }
 
     fn unknown(&mut self, phase: Phase, error: Option<Failure>) {
+        self.manual |= self.deferred || self.snapshot.as_ref().is_some_and(|s| !s.ids.is_empty());
+        self.deferred = false;
         self.snapshot = None;
         self.deleted.clear();
         self.changed.clear();
@@ -227,8 +231,9 @@ impl Bars {
     }
 
     pub(crate) fn panel_visible(&self, key: Key) -> bool {
-        self.active(key)
-            .is_some_and(|a| a.manual || a.snapshot.as_ref().is_some_and(|s| !s.ids.is_empty()))
+        self.active(key).is_some_and(|a| {
+            a.manual || a.deferred || a.snapshot.as_ref().is_some_and(|s| !s.ids.is_empty())
+        })
     }
 
     pub(crate) fn dismiss(&mut self, key: Key) -> Option<Demand> {
@@ -266,6 +271,7 @@ impl Bars {
             error: None,
             secondary_width: None,
             manual,
+            deferred: false,
             deleted: BTreeSet::new(),
             changed: BTreeSet::new(),
         });
@@ -432,6 +438,24 @@ impl Bars {
         if current != Some(a.key) {
             return self.close(pane);
         }
+        // The worker alone knows whether a bounded retry for this exact
+        // lease is queued. Unknown data is never a preview authorization.
+        if reply.deferred {
+            if reply.ids.is_some()
+                || !reply.rows.is_empty()
+                || reply.complete
+                || !reply.needs_refresh
+            {
+                a.unknown(Phase::Failed, Some(Failure::Protocol));
+                return a.stop_lease();
+            }
+            a.snapshot = None;
+            a.selected = 0;
+            a.error = None;
+            a.phase = Phase::Loading;
+            a.deferred = true;
+            return None;
+        }
         let Some(mut ids) = reply.ids.take() else {
             let malformed = reply.complete || !reply.rows.is_empty();
             let phase = if malformed {
@@ -501,6 +525,7 @@ impl Bars {
             rows: reply.rows,
             complete: reply.complete && !reply.needs_refresh,
         });
+        a.deferred = false;
         a.phase = if reply.needs_refresh {
             Phase::NeedsRefresh
         } else {
@@ -531,12 +556,6 @@ impl Bars {
         }
         if current != Some(a.key) {
             return self.close(pane);
-        }
-        if a.snapshot.is_some() && matches!(error, Failure::Busy | Failure::Timeout | Failure::Slow)
-        {
-            a.phase = Phase::NeedsRefresh;
-            a.error = Some(error);
-            return None;
         }
         a.unknown(Phase::Failed, Some(error));
         a.stop_lease()
@@ -647,6 +666,7 @@ mod tests {
             rows: vec![],
             complete,
             needs_refresh,
+            deferred: false,
         }
     }
     #[test]
@@ -746,7 +766,7 @@ mod tests {
         assert_eq!(bars.refresh(k, true).len(), 1);
     }
     #[test]
-    fn certified_partial_rows_survive_transient_failure_not_rights_loss() {
+    fn certified_partial_is_visible_but_failure_revokes_all_content() {
         let k = key(Pane::Primary, 1, 7);
         let mut bars = Bars::default();
         let (r, w) = request(&mut bars, k);
@@ -756,7 +776,6 @@ mod tests {
             text: "safe preview".into(),
         });
         assert!(bars.reply(Some(k), positive).is_none());
-        assert_eq!(w.strong_count(), 1);
         assert_eq!(bars.preview(k, MessageId(9)), Some("safe preview"));
         assert!(
             bars.failed(
@@ -769,17 +788,51 @@ mod tests {
                     error: Failure::Timeout
                 }
             )
-            .is_none()
-        );
-        let shown = bars.shown(k, true).unwrap();
-        assert!(shown.phase == Phase::NeedsRefresh && shown.error == Some(Failure::Timeout));
-        assert_eq!(bars.preview(k, MessageId(9)), Some("safe preview"));
-        assert!(
-            bars.reply(Some(k), reply(k, r, None, false, true))
-                .is_some()
+            .is_some()
         );
         assert_eq!(w.strong_count(), 0);
+        let shown = bars.shown(k, true).unwrap();
+        assert!(
+            shown.phase == Phase::Failed
+                && shown.ids.is_none()
+                && shown.error == Some(Failure::Timeout)
+        );
         assert!(bars.preview(k, MessageId(9)).is_none());
+        assert!(bars.navigate(k, true, |_| true).is_none());
+        assert!(bars.panel_visible(k));
+    }
+
+    #[test]
+    fn exact_deferred_retry_keeps_neutral_shell_and_drops_text_until_new_proof() {
+        let k = key(Pane::Primary, 1, 7);
+        let mut bars = Bars::default();
+        let (r, w) = request(&mut bars, k);
+        let mut found = reply(k, r, Some(vec![9]), true, false);
+        found.rows.push(PinPreview {
+            id: MessageId(9),
+            text: "old".into(),
+        });
+        let _ = bars.reply(Some(k), found);
+        let mut pending = reply(k, r, None, false, true);
+        pending.deferred = true;
+        assert!(bars.reply(Some(k), pending).is_none());
+        assert_eq!(w.strong_count(), 1);
+        assert!(bars.panel_visible(k));
+        assert!(bars.shown(k, true).unwrap().ids.is_none());
+        assert!(bars.preview(k, MessageId(9)).is_none());
+        assert!(bars.navigate(k, true, |_| true).is_none());
+        let mut fresh = reply(k, r, Some(vec![10]), true, false);
+        fresh.rows.push(PinPreview {
+            id: MessageId(10),
+            text: "fresh".into(),
+        });
+        assert!(bars.reply(Some(k), fresh).is_none());
+        assert_eq!(bars.preview(k, MessageId(10)), Some("fresh"));
+        let mut impossible = reply(k, r, Some(vec![10]), true, true);
+        impossible.deferred = true;
+        assert!(bars.reply(Some(k), impossible).is_some());
+        assert_eq!(w.strong_count(), 0);
+        assert!(bars.preview(k, MessageId(10)).is_none());
     }
 
     #[test]

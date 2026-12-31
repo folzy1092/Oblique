@@ -791,6 +791,7 @@ mod tests {
                 rows: vec![],
                 complete: true,
                 needs_refresh: false,
+                deferred: false,
             },
         );
         assert_eq!(
@@ -808,6 +809,7 @@ mod tests {
                 rows: vec![],
                 complete: false,
                 needs_refresh: true,
+                deferred: false,
             },
         );
         assert!(m.pinned_bars.shown(key, true).unwrap().ids.is_none());
@@ -846,7 +848,8 @@ mod tests {
                     ids: Some(vec![MessageId(1), MessageId(100)]),
                     rows: vec![],
                     complete: false,
-                    needs_refresh: false
+                    needs_refresh: false,
+                    deferred: false
                 }
             )
             .is_none()
@@ -896,6 +899,7 @@ mod tests {
                 }],
                 complete: true,
                 needs_refresh: false,
+                deferred: false,
             },
         );
         assert!(can_navigate(&m, streamer, key, old, true));

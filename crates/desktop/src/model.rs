@@ -2068,6 +2068,7 @@ impl Model {
                 rows,
                 complete,
                 needs_refresh,
+                deferred,
             } => crate::chats::pinned_bar::receive(
                 self,
                 crate::chats::pinned_bar::Reply {
@@ -2079,6 +2080,7 @@ impl Model {
                     rows,
                     complete,
                     needs_refresh,
+                    deferred,
                 },
             ),
             Event::PinsFailed {
