@@ -167,7 +167,9 @@ pub(super) fn lay(
         let (to, mut words) = match &reply.to {
             Target::Here(id) => {
                 let mut original = t.original(*id);
-                if let (Some(_), Original::Found(answered)) = (&above.forward, &mut original) {
+                if above.copied
+                    && let Original::Found(answered) = &mut original
+                {
                     answered.credit_origin();
                 }
                 (Some(*id), view.original(original))

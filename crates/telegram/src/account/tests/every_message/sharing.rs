@@ -247,7 +247,7 @@ fn the_lines_say_which_of_the_two_happened() {
 /// An answer on the screen names a service line from another time. What it says
 /// about copying was true then, and nobody knows whether it still is.
 #[tokio::test]
-async fn an_old_answered_line_says_nothing_about_copying() {
+async fn an_old_line_says_nothing_about_copying() {
     let rows = f::messages::GetHistory::CONSTRUCTOR_ID;
     let get = f::messages::GetMessages::CONSTRUCTOR_ID;
     for closed in [false, true] {
@@ -259,6 +259,13 @@ async fn an_old_answered_line_says_nothing_about_copying() {
         let script = scripted(vec![
             (rows, Ok(page(vec![answer.into()], vec![]))),
             (get, Ok(page(vec![toggle(20, !closed).into()], vec![]))),
+            (
+                rows,
+                Ok(page(
+                    vec![toggle(21, !closed).into(), text(20).into()],
+                    vec![],
+                )),
+            ),
         ]);
         let mut c = authorized_fixture(&a, script).await;
         if closed {
@@ -274,6 +281,15 @@ async fn an_old_answered_line_says_nothing_about_copying() {
             request: 9,
             peer: PEER,
             ids: vec![MessageId(20)],
+        })
+        .await
+        .unwrap();
+        assert_eq!(told(&mut events), []);
+        // Nor does a line near a message which is shown with its neighbours.
+        c.command(Command::SearchContext {
+            request: 10,
+            peer: PEER,
+            around: MessageId(20),
         })
         .await
         .unwrap();

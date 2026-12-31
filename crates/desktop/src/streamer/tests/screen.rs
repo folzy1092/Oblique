@@ -106,6 +106,7 @@ impl Screen {
                         name: "Источник-секрет".into(),
                         color: 2,
                     }),
+                    copied: true,
                 }));
             }
         }

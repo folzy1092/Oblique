@@ -1079,8 +1079,14 @@ fn header_click() -> egui::Id {
 /// gesture would then hit whatever is under the pointer now.
 fn header_echo(ui: &Ui) -> bool {
     let now = ui.input(|i| i.time);
-    ui.data(|d| d.get_temp::<f64>(header_click()))
-        .is_some_and(|at| now - at < ui.options(|o| o.input_options.max_double_click_delay))
+    let last = ui.data(|d| d.get_temp::<f64>(header_click()));
+    let delay = ui.options(|o| o.input_options.max_double_click_delay);
+    let echo = last.is_some_and(|at| now - at < delay);
+    // An impatient person clicks more than twice.
+    if echo && ui.input(|i| i.pointer.primary_clicked()) {
+        ui.data_mut(|d| d.insert_temp(header_click(), now));
+    }
+    echo
 }
 
 fn found_row(scope: Scope, peer: PeerId) -> egui::Id {

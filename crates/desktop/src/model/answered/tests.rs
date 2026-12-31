@@ -403,7 +403,7 @@ fn a_message_of_another_chat_is_never_asked_for() {
     });
     row.extra.above = Some(Arc::new(Headers {
         reply: Some(Reply { to, quote: None }),
-        forward: None,
+        ..Default::default()
     }));
     assert!(row.extra.answers().is_none());
 }

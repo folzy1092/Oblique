@@ -139,7 +139,7 @@ fn answer(row: &mut Message, id: MessageId, quote: Option<&str>) {
     };
     row.extra.above = Some(Arc::new(Headers {
         reply: Some(reply),
-        forward: None,
+        ..Default::default()
     }));
 }
 
@@ -147,6 +147,7 @@ fn forward(row: &mut Message, name: &str, color: u8) {
     row.extra.above = Some(Arc::new(Headers {
         reply: None,
         forward: author(name, color),
+        copied: true,
     }));
     row.text_kind = TextKind::Other;
 }

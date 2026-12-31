@@ -46,7 +46,7 @@ fn reply(to: Target, quote: Option<&str>) -> Option<Arc<Headers>> {
     let quote = quote.map(Into::into);
     Some(Arc::new(Headers {
         reply: Some(Reply { to, quote }),
-        forward: None,
+        ..Default::default()
     }))
 }
 
@@ -75,6 +75,7 @@ fn forwarded(id: i32, name: &str) -> Message {
     row.extra.above = Some(Arc::new(Headers {
         reply: None,
         forward: Some(person(name, 1)),
+        copied: true,
     }));
     row
 }

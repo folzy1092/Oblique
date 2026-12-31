@@ -152,7 +152,7 @@ pub(super) fn panel(
         return None;
     }
     // An answered message can stand in front of the results of a search.
-    if back || close && answered && t.search.shown {
+    if back || close && answered && t.search.searched() {
         t.leave_context();
         return None;
     }

@@ -132,10 +132,12 @@ impl Model {
                     timeline.remove_rows(&ids, None, &mut self.recent);
                 }
                 timeline.lose_answered(&ids);
-                closed |= timeline.remove_matches(|m| deleted(&m.id));
+                let read = [self.primary, self.secondary].contains(&Some(id));
+                closed |= timeline.remove_matches(|m| deleted(&m.id)) && read;
             }
         }
-        if closed {
+        // A warning is more important.
+        if closed && !(self.error && self.notice.is_some()) {
             self.say(super::answered::GONE);
         }
         // Loaded rows are already marked removed. A live delivery can also
