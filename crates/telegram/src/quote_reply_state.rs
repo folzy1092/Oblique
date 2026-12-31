@@ -4,6 +4,7 @@
 //! The caller owns an authoritative current per-row revision and admission;
 //! this module never turns a visible cached row into a send authorization.
 
+pub mod submit;
 pub mod wire;
 
 use crate::{Kind, Message, MessageId, PeerId, Scope};
