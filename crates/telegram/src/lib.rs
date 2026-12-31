@@ -777,6 +777,8 @@ pub enum Event {
         rows: Vec<PinPreview>,
         complete: bool,
         needs_refresh: bool,
+        /// True only while a bounded same-request revalidation is queued. No IDs or text.
+        deferred: bool,
     },
     PinsFailed {
         scope: Scope,

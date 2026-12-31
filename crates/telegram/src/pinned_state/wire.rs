@@ -190,6 +190,7 @@ impl Pages {
 
     /// A transport/server error without a response does not itself revoke
     /// prior admitted pins. Pass current policy, never infer rights from error.
+    #[cfg(test)]
     pub(crate) fn fail(&self, pins: &mut Pins, current: Key, admitted: bool) -> bool {
         if pins.pending != Some(self.ticket) {
             return false;

@@ -51,6 +51,7 @@ fn snapshot(
         rows,
         complete: full,
         needs_refresh,
+        deferred,
     } = event
     else {
         panic!("unexpected pin event")
@@ -64,12 +65,20 @@ fn snapshot(
         ids.map(|ids| ids.iter().copied().map(MessageId).collect())
     );
     assert_eq!((full, needs_refresh), (complete, refresh));
+    assert!(!deferred);
     assert!(
         rows.iter()
             .all(|row| got.as_ref().is_some_and(|ids| ids.contains(&row.id))
                 && row.text.chars().count() <= 160)
     );
 }
+
+fn pending(events: &mut mpsc::Receiver<Event>, pane: u8, request: u64) {
+    assert!(
+        matches!(events.try_recv().unwrap(),Event::Pins{scope:S,pane:p,request:r,ids:None,rows,complete:false,needs_refresh:true,deferred:true,..} if p==pane && r==request && rows.is_empty())
+    );
+}
+
 fn pin(pinned: bool, ids: Vec<i32>) -> e::Update {
     t::UpdatePinnedMessages {
         pinned,
@@ -124,7 +133,7 @@ async fn pinned_read_only_exact_filter_delta_and_empty_pts() {
 }
 
 #[tokio::test]
-async fn pinned_explicit_refresh_timeout_keeps_only_previous_ids_and_no_retry() {
+async fn pinned_explicit_refresh_timeout_revokes_previous_ids_and_no_retry() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut script = read(&[9, 7]);
     script.extend([
@@ -136,7 +145,7 @@ async fn pinned_explicit_refresh_timeout_keeps_only_previous_ids_and_no_retry() 
     c.execute(open(0, 1, &lease)).await.unwrap();
     snapshot(&mut events, 0, 1, Some(&[9, 7]), true, false);
     c.execute(open(0, 2, &lease)).await.unwrap();
-    snapshot(&mut events, 0, 2, Some(&[9, 7]), false, true);
+    snapshot(&mut events, 0, 2, None, false, true);
     assert!(matches!(
         events.try_recv().unwrap(),
         Event::PinsFailed {
@@ -335,8 +344,9 @@ async fn pinned_split_scopes_close_and_history_gap() {
     snapshot(&mut events, 0, 2, None, false, false);
     c.recovery.missing_seq = true;
     c.pins_sync_barrier().await.unwrap();
-    snapshot(&mut events, 1, 1, None, false, true);
+    pending(&mut events, 1, 1);
     c.execute(open(1, 2, &right)).await.unwrap();
+    pending(&mut events, 1, 2);
     assert!(events.try_recv().is_err());
     c.recovery.missing_seq = false;
     c.resume_pins().await.unwrap();
@@ -505,6 +515,7 @@ async fn pin_intent_waits_for_ordered_gap_and_weak_close_cancels() {
     c.recovery.missing_seq = true;
     let first = Arc::new(());
     c.execute(open(0, 1, &first)).await.unwrap();
+    pending(&mut events, 0, 1);
     assert!(events.try_recv().is_err());
     c.execute(Command::ClosePins {
         scope: S,
@@ -518,6 +529,7 @@ async fn pin_intent_waits_for_ordered_gap_and_weak_close_cancels() {
     snapshot(&mut events, 0, 2, None, false, false);
     let expired = Arc::new(());
     c.execute(open(0, 3, &expired)).await.unwrap();
+    pending(&mut events, 0, 3);
     drop(expired);
     c.recovery.missing_seq = false;
     c.resume_pins().await.unwrap();
