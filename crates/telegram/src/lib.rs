@@ -21,6 +21,7 @@ mod entities;
 pub mod folder_projection;
 mod forward;
 mod global_search;
+mod pinned_state;
 mod group_create;
 mod group_invite;
 mod groups;
@@ -365,6 +366,21 @@ pub enum Command {
         scope: Scope,
         search: u64,
         request: u64,
+        ticket: std::sync::Weak<()>,
+    },
+    /// Explicit read of a visible pinned bar. Each pane owns one strong lease.
+    ReadPins {
+        scope: Scope,
+        pane: u8,
+        request: u64,
+        peer: PeerId,
+        ticket: std::sync::Weak<()>,
+    },
+    ClosePins {
+        scope: Scope,
+        pane: u8,
+        request: u64,
+        peer: PeerId,
         ticket: std::sync::Weak<()>,
     },
     /// A bounded, read-only window. Its rows must not advance the history cursor.
@@ -734,6 +750,24 @@ pub enum Event {
         request: u64,
         error: Failure,
         retryable: bool,
+    },
+    /// Read-only pin IDs, never message bodies. Unknown is distinct from empty.
+    /// Ordered invalidations carry the last request ID, not a new request.
+    Pins {
+        scope: Scope,
+        pane: u8,
+        request: u64,
+        peer: PeerId,
+        ids: Option<Vec<MessageId>>,
+        complete: bool,
+        needs_refresh: bool,
+    },
+    PinsFailed {
+        scope: Scope,
+        pane: u8,
+        request: u64,
+        peer: PeerId,
+        error: Failure,
     },
     /// The answer to one `Command::Answered`, with every message it asked for.
     /// None for one which is deleted or cannot be reached.
@@ -1230,6 +1264,7 @@ impl Telegram {
             || matches!(&command, Command::StartGlobalSearch { scope: sent, .. }
                 | Command::ContinueGlobalSearch { scope: sent, .. }
                 | Command::CancelGlobalSearch { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::ReadPins { scope: sent, .. } | Command::ClosePins { scope: sent, .. } if *sent != scope)
         {
             return Err(Failure::Stale);
         }
@@ -1380,6 +1415,7 @@ pub enum FailureScope {
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
     GlobalSearch(Scope, u64, u64),
+    Pins(Scope, u8, u64, PeerId),
     Answered(PeerId, u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
@@ -1430,6 +1466,7 @@ impl FailureScope {
                 error,
                 retryable: false,
             },
+            Self::Pins(scope, pane, request, peer) => Event::PinsFailed { scope, pane, request, peer, error },
             Self::Answered(peer, request) => Event::Answered {
                 request,
                 peer,
@@ -1512,6 +1549,7 @@ impl Event {
             | Self::EditFailed { error, .. }
             | Self::SearchFailed { error, .. }
             | Self::GlobalSearchFailed { error, .. }
+            | Self::PinsFailed { error, .. }
             | Self::DialogsFailed { error, .. }
             | Self::ContactsFailed { error, .. }
             | Self::PeerDialogFailed { error, .. }
@@ -1626,6 +1664,9 @@ impl Command {
                 request,
                 ..
             } => FailureScope::GlobalSearch(scope, search, request),
+            Self::ReadPins { scope, pane, request, peer, .. } | Self::ClosePins { scope, pane, request, peer, .. } => {
+                FailureScope::Pins(scope, pane, request, peer)
+            }
             Self::Answered { peer, request, .. } => FailureScope::Answered(peer, request),
             Self::Send { peer, request, .. } => FailureScope::Send(peer, request),
             Self::Read {
@@ -1698,6 +1739,9 @@ impl Command {
                 global_search::Scope::new(scope.account.0, scope.generation).is_some()
                     && *search > 0
                     && *request > 0
+            }
+            Self::ReadPins { scope, pane, request, peer, .. } | Self::ClosePins { scope, pane, request, peer, .. } => {
+                *pane < 2 && *request > 0 && pinned_state::actor::key(*scope, *peer).is_some()
             }
             Self::SearchContext { around, .. } => around.0 > 0,
             Self::Answered { request, peer, ids } => {
