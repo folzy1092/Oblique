@@ -1947,7 +1947,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.diagnostics.begin_frame();
         if ctx.input(chats::message_link::left) {
-            chats::message_link::cancel(&mut self.model);
+            chats::message_link::interrupt(&mut self.model);
         }
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
@@ -3881,6 +3881,10 @@ mod tests {
             lab.app.model.commands.clear();
             leave(&mut lab);
             assert_eq!(lab.app.model.message_link.is_some(), i == 0, "{i}");
+            // Escape and another window. Someone may be about to paste the link.
+            let told = lab.app.model.notice.as_deref();
+            let told = told.is_some_and(|n| n.starts_with("Ссылка не скопирована"));
+            assert_eq!(told, matches!(i, 4 | 5), "{i}");
             let answer = |app: &mut App, result| {
                 let event = tg::Event::MessageLink { request: 1, result };
                 app.model.ingest(app.model.scope, event);

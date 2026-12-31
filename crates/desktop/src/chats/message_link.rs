@@ -54,6 +54,13 @@ pub(crate) fn cancel(m: &mut Model) {
     m.message_link = None;
 }
 
+/// The clipboard may already hold something from the other window.
+pub(crate) fn interrupt(m: &mut Model) {
+    if m.message_link.take().is_some() {
+        m.warn("Ссылка не скопирована: действие прервано до ответа Telegram.");
+    }
+}
+
 /// Another window or Escape takes the press back, even if this window has the
 /// focus again within the same frame.
 pub(crate) fn left(input: &egui::InputState) -> bool {
