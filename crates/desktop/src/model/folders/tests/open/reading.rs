@@ -815,8 +815,9 @@ fn the_timer_of_the_last_message_comes_with_the_answer() {
         let (mut m, ticket) = doubted();
         let (mut row, facts) = told(peer, 400, 950_000, 300);
         row.head = oblique_telegram::Head {
+            id: Some(row.top_message),
             expires: ends.then_some(END),
-            service: false,
+            people: false,
             counts: true,
         };
         answer_chats(&mut m, ticket, Ok((vec![row.clone()], vec![facts])));

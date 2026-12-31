@@ -607,7 +607,7 @@ async fn the_facts_of_the_folders_end_with_the_session() {
     assert!(!c.folders_requested && c.folder_references.is_empty());
 }
 
-/// Such a message gives the chat no row, but it does move the chat.
+/// They move the chat like a text, and its row comes before the date.
 #[tokio::test]
 async fn a_photo_and_a_service_message_date_the_loaded_chat() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
@@ -648,15 +648,15 @@ async fn a_photo_and_a_service_message_date_the_loaded_chat() {
             pts_count: 1,
         };
         c.process(live(update, vec![])).await.unwrap();
-        let mut dated = None;
+        let mut told = Vec::new();
         while let Ok(event) = events.try_recv() {
             match event {
-                Event::FolderMetadata(rows) => dated = rows[0].activity,
-                Event::Message(_) => panic!("this message has no row"),
+                Event::FolderMetadata(rows) => told.extend(rows[0].activity),
+                Event::Message(row) => told.push((row.id.0, 0)),
                 _ => {}
             }
         }
-        assert_eq!(dated, Some(date));
+        assert_eq!(told, [(date.0, 0), date]);
     }
 }
 

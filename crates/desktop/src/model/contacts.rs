@@ -355,6 +355,7 @@ impl Model {
             self.revoke_unavailable(&mut dialog);
             self.contacts.apart.insert(dialog.peer);
             self.folders.order.listed(dialog.peer);
+            self.watch_preview(dialog.head.expires);
             pinned |= dialog.pinned;
             self.indices.insert(dialog.peer, self.dialogs.len());
             self.dialogs.push(dialog);

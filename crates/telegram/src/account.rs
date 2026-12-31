@@ -40,6 +40,7 @@ pub(crate) struct Account {
     pub(crate) login: LoginControl,
     pub(crate) shown: Arc<watch::Sender<crate::profile::Shown>>,
     pub(crate) clock: crate::ServerClock,
+    sharing: crate::sharing::Loaded,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -153,6 +154,7 @@ impl Account {
             login: LoginControl::new(),
             shown: Default::default(),
             clock: Default::default(),
+            sharing: Default::default(),
             wake: None,
         }
     }
@@ -634,6 +636,10 @@ impl<'a> Connected<'a> {
             self.restrictions = Default::default();
             self.calls = Default::default();
         }
+        if state == Auth::Login {
+            // Another person can sign in now.
+            self.account.sharing.clear();
+        }
         if state != Auth::Code {
             self.challenge = None;
         }
@@ -776,6 +782,7 @@ impl<'a> Connected<'a> {
         let wall = SystemTime::now();
         let observed = self.typing.observed(&update, now, wall);
         let stamp = self.mutes.stamp(wall, now).live(&update);
+        self.targets.names.arrived(&update);
         chats::check_socket_update(&update, &mut self.restrictions)?;
         channel_updates::socket(&self.boxes, &mut update, &mut self.inboxes)?;
         if let Some(batch) = self.recovery.process(&mut self.boxes, *update)? {
@@ -844,6 +851,9 @@ impl<'a> Connected<'a> {
             self.wire.limits.check(method, Some(peer))?;
         }
         let result = self.execute(command).await;
+        // A refusal is what the caller has to hear first.
+        let told = self.sharing().await;
+        let result = result.and(told);
         if let Err(Failure::FloodWait(seconds)) = result {
             self.scoped_wait(seconds, outbound.map(|(_, peer)| peer))?;
         }
@@ -1528,6 +1538,7 @@ impl<'a> Connected<'a> {
             &self.wire,
             &mut self.targets,
             &mut self.typing,
+            &self.restrictions,
             peer,
             request,
         )
@@ -1559,8 +1570,17 @@ impl<'a> Connected<'a> {
 
     /// Collect the people from an answer before anything else is awaited.
     async fn visits(&mut self) -> Result<(), Failure> {
+        // The window closes a chat before its rows arrive.
+        self.sharing().await?;
         let (people, waiting) = self.wire.statuses.take();
         match self.presence.answer(people, waiting) {
+            Some(event) => self.account.emit(event).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn sharing(&mut self) -> Result<(), Failure> {
+        match self.account.sharing.answer(&self.wire.sharing) {
             Some(event) => self.account.emit(event).await,
             None => Ok(()),
         }
@@ -1652,6 +1672,10 @@ impl<'a> Connected<'a> {
             self.account.emit(event).await?;
         }
         if let Some(event) = self.presence.changes(&batch, self.wire.waiting()) {
+            self.account.emit(event).await?;
+        }
+        let lines = batch.0.iter().map(|(update, _)| update);
+        if let Some(event) = self.account.sharing.changes(lines) {
             self.account.emit(event).await?;
         }
         chats::impose_limits(&mut batch.0, &self.restrictions);
@@ -1932,6 +1956,7 @@ impl<'a> Connected<'a> {
         self.targets.reset_history(peer);
         self.folder_metadata.history_reset(peer);
         if peer.is_none() {
+            self.account.sharing.missed();
             // Aggregates are scoped to private dialogs. Keep access exclusions
             // and protected-message records until ordinary validation clears them.
             self.reactions = Default::default();

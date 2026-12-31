@@ -101,8 +101,9 @@ impl NewIncoming {
 #[derive(Default)]
 struct Versions {
     // Rank edits by pts, snapshots by edit_date (new_messages has no pts).
+    // Nothing can follow an edit that empties the message.
     edit: Option<(bool, i32, i32, usize)>,
-    snapshot: Option<(bool, i32, i32, usize)>,
+    snapshot: Option<(i32, i32, usize)>,
     // Of every copy on the page, for the one that stays.
     limits: Restriction,
 }
@@ -110,17 +111,17 @@ struct Versions {
 impl Versions {
     fn winner(&self) -> Option<usize> {
         match (self.edit, self.snapshot) {
-            (Some((blocked, _, date, edit)), Some((restricted, at, _, snapshot))) => {
+            (Some((emptied, _, date, edit)), Some((at, _, snapshot))) => {
                 // A snapshot can already contain a later revision. With no
-                // proof of that, keep the explicit edit, even at zero pts.
-                // Neither a newer copy nor a missing date cancels a restriction.
-                if !blocked && (restricted || (date > 0 && at > date)) {
+                // proof of that, keep the explicit edit, even at zero pts. The
+                // limits of the other copy are not lost with it.
+                if !emptied && date > 0 && at > date {
                     Some(snapshot)
                 } else {
                     Some(edit)
                 }
             }
-            (Some((_, _, _, i)), None) | (None, Some((_, _, _, i))) => Some(i),
+            (Some((_, _, _, i)), None) | (None, Some((_, _, i))) => Some(i),
             (None, None) => None,
         }
     }
@@ -177,21 +178,20 @@ pub(super) fn reconcile(response: &mut e::updates::Difference) -> Result<(), Fai
             return Err(Failure::Protocol);
         }
         present.insert(id);
-        // Prefer a restricted copy: it can lack what a milder one shows.
-        let (limits, edited_at) = match row {
-            e::Message::Message(m) => (Restriction::of(m), m.edit_date.unwrap_or_default()),
-            _ => (Restriction::default(), 0),
+        let edited_at = match row {
+            e::Message::Message(m) => m.edit_date.unwrap_or_default(),
+            _ => 0,
         };
-        let restricted = limits.any() || edit && !matches!(row, e::Message::Message(_));
         keep[i] = false;
         let candidates = versions.entry((peer, id)).or_default();
-        candidates.limits.join(limits);
-        let (slot, rank) = if edit {
-            (&mut candidates.edit, (restricted, pts, edited_at, i))
+        candidates.limits.join(Restriction::of_any(row));
+        if edit {
+            let emptied = !matches!(row, e::Message::Message(_));
+            let rank = Some((emptied, pts, edited_at, i));
+            candidates.edit = candidates.edit.max(rank);
         } else {
-            (&mut candidates.snapshot, (restricted, edited_at, pts, i))
-        };
-        *slot = (*slot).max(Some(rank));
+            candidates.snapshot = candidates.snapshot.max(Some((edited_at, pts, i)));
+        }
     }
 
     for update in updates.iter() {
@@ -217,9 +217,7 @@ pub(super) fn reconcile(response: &mut e::updates::Difference) -> Result<(), Fai
                     _ => continue,
                 },
             };
-            if let e::Message::Message(m) = row {
-                candidates.limits.impose(m);
-            }
+            candidates.limits.impose(row);
         }
     }
     // Preserve relative order and metadata of all remaining updates,

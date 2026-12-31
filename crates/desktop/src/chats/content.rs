@@ -28,9 +28,9 @@ pub(super) fn service(row: &Message) -> bool {
 }
 
 /// Whether the mode for streamers hides the row. `text` is its choice for the
-/// texts of this chat, and a service line can also name people.
+/// texts of this chat.
 pub(super) fn veiled(row: &Message, text: bool, p: &Palette) -> bool {
-    text || service(row) && p.streamer.authors()
+    text || row.extra.kind.names_people() && p.streamer.authors()
 }
 
 /// What Oblique itself says about the message. It stands above the text.
@@ -53,9 +53,21 @@ fn line(row: &Message) -> Cow<'_, str> {
     }
 }
 
+/// A result of a search, where nothing can be opened.
+pub(super) fn found(row: &Message) -> String {
+    let line = match &row.document {
+        Some(file) => format!("{} · {} Б", file.name(), file.size()),
+        None => line(row).into_owned(),
+    };
+    join(line, row)
+}
+
 /// The whole row in words.
-pub(super) fn label(row: &Message) -> String {
-    let mut label = line(row).into_owned();
+fn label(row: &Message) -> String {
+    join(line(row).into_owned(), row)
+}
+
+fn join(mut label: String, row: &Message) -> String {
     if !label.is_empty() && !row.text.is_empty() {
         label.push('\n');
     }

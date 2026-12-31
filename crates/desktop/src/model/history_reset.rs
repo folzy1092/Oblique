@@ -89,6 +89,8 @@ impl Model {
             let i = self.indices[&p];
             self.live_heads.insert(p, false);
             self.dialogs[i].preview.clear();
+            // The message can have gone during the gap, with its unit.
+            self.dialogs[i].head = Default::default();
             if !self.filter_lower.is_empty() {
                 self.refresh_filter_row(i);
             }
@@ -96,6 +98,7 @@ impl Model {
             for dialog in &mut self.dialogs {
                 self.live_heads.insert(dialog.peer, false);
                 dialog.preview.clear();
+                dialog.head = Default::default();
             }
             if !self.filter_lower.is_empty() {
                 self.refilter();
@@ -157,16 +160,8 @@ impl Model {
             && let Some(latest) = self.timelines[&peer].rows.back()
             && latest.id == head
         {
-            if !dialog
-                .group
-                .as_deref()
-                .is_some_and(oblique_telegram::GroupInfo::hide_preview)
-            {
-                dialog.preview = latest.preview();
-            }
-            dialog.head = latest.head();
-            let expires = dialog.head.expires;
-            self.watch_preview(expires);
+            let (preview, head) = (latest.preview(), latest.head());
+            self.describe(index, preview, head);
         }
         if !self.filter_lower.is_empty() {
             self.refresh_filter_row(index);

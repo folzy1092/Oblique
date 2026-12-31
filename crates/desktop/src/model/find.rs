@@ -88,16 +88,13 @@ impl Timeline {
                 self.search.offsets.pop();
             }
             Find::Around(id) => {
-                let Some(row) = messages.iter().find(|r| r.id == id) else {
-                    self.results.retain(|r| r.id != id);
-                    self.search.unavailable = true;
-                    return;
-                };
-                if !self
-                    .results
-                    .iter()
-                    .any(|r| r.id == id && r.text == row.text && r.extra == row.extra)
-                {
+                // The answer can also bring another copy of any other result.
+                self.results.retain(|hit| {
+                    let copy = messages.iter().find(|row| row.id == hit.id);
+                    copy.is_none_or(|row| row.text == hit.text && row.extra == hit.extra)
+                });
+                let target = |rows: &[Message]| rows.iter().any(|row| row.id == id);
+                if !target(&messages) || !target(&self.results) {
                     self.results.retain(|r| r.id != id);
                     self.search.unavailable = true;
                     return;

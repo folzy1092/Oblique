@@ -36,7 +36,7 @@ fn only_one_known_author_joins_across_uninterrupted_local_history() {
     };
     let mut markers = Markers {
         complete: false,
-        read: None,
+        unread: None,
         zone: &TimeZone::UTC,
         palette: Theme::default().palette(false),
     };
@@ -47,9 +47,9 @@ fn only_one_known_author_joins_across_uninterrupted_local_history() {
     assert!(!joined(&earlier, &later, &markers));
     later.byline = earlier.byline.clone();
     assert!(joined(&earlier, &later, &markers));
-    markers.read = Some(earlier.id);
+    markers.unread = Some(later.id);
     assert!(!joined(&earlier, &later, &markers));
-    markers.read = Some(later.id);
+    markers.unread = None;
     assert!(joined(&earlier, &later, &markers));
     later.date += 1;
     assert!(!joined(&earlier, &later, &markers));

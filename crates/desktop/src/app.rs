@@ -2164,6 +2164,13 @@ impl eframe::App for App {
         if let Some(wait) = self.model.expire() {
             ctx.request_repaint_after(wait);
         }
+        if self.model.stale_passes > 0 {
+            // egui forgets the text of a row at the start of the second pass
+            // without it. A hidden window has no pass unless it asks for one.
+            self.model.stale_passes -= 1;
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+        }
         if let Some(account) = account {
             account.apply(self, ctx);
         }
