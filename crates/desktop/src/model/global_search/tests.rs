@@ -625,6 +625,30 @@ fn a_chat_which_no_page_has_brought_is_read_and_opened_at_the_message() {
     assert_eq!(m.global_search.awaits(), None);
 }
 
+#[test]
+fn a_message_from_before_the_supergroup_opens_in_the_old_group() {
+    let peer = PeerId(GROUP);
+    let moved = || oblique_telegram::Dialog {
+        peer,
+        group: Some(GroupInfo::Migrated.into()),
+        ..fixture::contact_dialog(peer)
+    };
+    let mut m = results();
+    m.open_found((peer, MessageId(35)));
+    let ticket = chat_asked(&mut m, peer);
+    let result = Ok((vec![moved()], vec![]));
+    m.ingest(SCOPE, Event::FolderChats { ticket, result });
+    assert_eq!((m.primary, sought(&m)), (Some(peer), Some(35)));
+    // Without such a wish the old group stays out of the list.
+    let mut m = results();
+    m.open_found((peer, MessageId(35)));
+    let ticket = chat_asked(&mut m, peer);
+    m.open(PeerId(1));
+    let result = Ok((vec![moved()], vec![]));
+    m.ingest(SCOPE, Event::FolderChats { ticket, result });
+    assert!(m.dialog(peer).is_none());
+}
+
 /// Soon after a return the list is on the screen, but only an answer of this
 /// connection tells what can be read there.
 #[test]

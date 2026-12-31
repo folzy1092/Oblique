@@ -205,14 +205,17 @@ impl Model {
         Some(next.saturating_sub(now))
     }
 
+    /// The group has become a supergroup, which is another chat.
+    pub(crate) fn moved(&self, peer: PeerId) -> bool {
+        self.dialog(peer)
+            .is_some_and(|d| matches!(d.group.as_deref(), Some(GroupInfo::Migrated)))
+    }
+
     /// Whether a new message adds to the number of its chat. Own notes are read
     /// at once, and nobody reads a group that has become a supergroup.
     pub(super) fn adds_unread(&self, row: &Message) -> bool {
-        let moved = self
-            .dialog(row.peer)
-            .is_some_and(|d| matches!(d.group.as_deref(), Some(GroupInfo::Migrated)));
         let notes = self.notify_defaults.owner == Some(row.peer);
-        row.counts() && !moved && (!notes || row.extra.scheduled)
+        row.counts() && !self.moved(row.peer) && (!notes || row.extra.scheduled)
     }
 }
 

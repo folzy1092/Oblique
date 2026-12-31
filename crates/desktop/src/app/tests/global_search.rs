@@ -532,6 +532,21 @@ fn the_search_waits_for_the_connection_and_says_so() {
 }
 
 #[test]
+fn nobody_can_write_in_a_group_which_has_become_a_supergroup() {
+    let (_dir, mut lab) = fixture();
+    let m = &mut lab.app.model;
+    m.dialogs[0].group = Some(tg::GroupInfo::Migrated.into());
+    let peer = m.dialogs[0].peer;
+    m.open(peer);
+    let message = crate::chat_keys::composer_id(lab.app.model.scope, peer);
+    assert!(says(&mut lab, "Группа стала супергруппой"));
+    lab.ctx.memory_mut(|memory| memory.request_focus(message));
+    lab.draw(vec![]);
+    lab.draw(vec![Event::Text("привет".into())]);
+    assert_eq!(lab.app.model.composer(peer), "");
+}
+
+#[test]
 fn the_stand_answers_from_what_is_loaded() {
     let (_dir, mut lab) = fixture();
     lab.app.model.offline_fixture = true;

@@ -431,6 +431,14 @@ fn listed(dialog: &Dialog) -> bool {
 }
 
 impl Model {
+    /// The messages from before a group became a supergroup are found as well,
+    /// and the old group is the only way to them. As in MawGram it is no part
+    /// of the list otherwise.
+    fn reads_moved(&self, dialog: &Dialog) -> bool {
+        self.global_search.awaits() == Some(dialog.peer)
+            && matches!(dialog.group.as_deref(), Some(GroupInfo::Migrated))
+    }
+
     /// After the first chats of a connection, after a change on any device and
     /// while chats or facts are missing. Called for every frame.
     pub(crate) fn request_folders(&mut self) {
@@ -690,7 +698,9 @@ impl Model {
                     {
                         again.push(peer);
                     }
-                } else if !self.folders.plan.settled.contains(&peer) && listed(&told) {
+                } else if !self.folders.plan.settled.contains(&peer)
+                    && (listed(&told) || self.reads_moved(&told))
+                {
                     // It has not been left or deleted since the question.
                     found.push(told);
                 }

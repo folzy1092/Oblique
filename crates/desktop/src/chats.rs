@@ -2253,7 +2253,8 @@ fn pane(
             ui.add_enabled_ui(m.drafts_ready, |ui| {
                 crate::paste_guard::warning(ui, m, peer, p);
                 let removing = m.removing(peer);
-                if unavailable || removing {
+                let moved = m.moved(peer);
+                if unavailable || removing || moved {
                     // A local warning can still discard a transient edit.
                     ui.disable();
                 }
@@ -2293,6 +2294,8 @@ fn pane(
                                 .font(egui::FontId::proportional(16.))
                                 .hint_text(if removing {
                                     "Ждём ответа Telegram о чате…"
+                                } else if moved {
+                                    "Группа стала супергруппой"
                                 } else {
                                     "Сообщение…"
                                 })
