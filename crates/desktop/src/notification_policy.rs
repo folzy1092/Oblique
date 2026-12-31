@@ -661,6 +661,22 @@ mod tests {
         }
     }
 
+    /// As the chat list, which closes them too.
+    #[cfg(feature = "lab")]
+    #[test]
+    fn words_below_a_spoiler_stay_covered() {
+        use oblique_telegram::{Mark, Marks, Style};
+        for (kind, line) in [(Kind::Text, ""), (Kind::Photo, "Фотография, ")] {
+            let mut row = of(kind, "Убийца — дворецкий");
+            let start = row.text.find("дворецкий").unwrap();
+            row.extra.marks = Marks::lab(vec![Mark::lab(start..row.text.len(), Style::Spoiler)]);
+            let content = content(&row);
+            let text = words(PERSON, "Анна", false, Some(&content), 1, Level::Full).text;
+            assert!(text.starts_with(&format!("{line}Убийца — ")), "{text}");
+            assert!(!text.contains("дворецкий"), "{text}");
+        }
+    }
+
     #[test]
     fn a_group_names_who_writes() {
         let mut row = message("Привет");

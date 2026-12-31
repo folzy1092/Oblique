@@ -11,11 +11,12 @@ use grammers_session::updates::{MessageBoxes, State, UpdatesLike};
 use crate::actions::Targets;
 use crate::authors::Names;
 use crate::content::{self, Restriction};
+use crate::entities;
 use crate::folder_projection::{DialogMetadata, Kind};
 use crate::outbox::Intent;
 use crate::session::{channel_id, chat_id};
 use crate::wire::Wire;
-use crate::{Dialog, Failure, GroupInfo, Message, MessageId, PeerId};
+use crate::{Dialog, Failure, GroupInfo, Marks, Message, MessageId, PeerId};
 
 pub(crate) const PAGE: i32 = 50;
 /// A page which nobody waits for.
@@ -356,14 +357,17 @@ pub(crate) fn project(
         return Err(Failure::Protocol);
     }
     let poll = crate::polls::row_marker(&message);
-    let (extra, shows_text) = content::extra(&message);
+    let (mut extra, shows_text) = content::extra(&message);
+    if shows_text && !poll {
+        extra.marks = entities::marks(&message.message, message.entities.as_ref());
+    }
     Ok(Some(Message {
         peer: peer_id(&message.peer_id)?,
         id: MessageId(message.id),
         text_kind: if poll {
             crate::TextKind::Poll
-        } else if document.is_none() && crate::actions::plain_text(&message) {
-            crate::TextKind::Plain
+        } else if document.is_none() {
+            crate::actions::text_kind(&message)
         } else {
             crate::TextKind::Other
         },
@@ -857,7 +861,7 @@ pub(crate) async fn send(
     wire: &Wire,
     item: &Intent,
     names: &mut crate::authors::Names,
-) -> Result<(MessageId, Option<(i32, crate::Byline)>), Failure> {
+) -> Result<(MessageId, Option<Sent>), Failure> {
     let reference = resolve(wire, item.peer).await?;
     // The intent may have waited for a connection, a UI slot or an explicit retry.
     item.options.check_schedule()?;
@@ -873,7 +877,10 @@ pub(crate) async fn send(
             allow_paid_floodskip: false,
             peer: reference.into(),
             reply_to: item.reply_to.map(reply),
-            message: item.text.clone(),
+            // Telegram drops the outer space and counts the places of the links
+            // in what is left. The transport repeats a short answer with the
+            // text of this request. As in MawGram, apiwrap.cpp.
+            message: item.text.trim().to_owned(),
             random_id: item.random_id,
             reply_markup: None,
             entities: None,
@@ -892,7 +899,44 @@ pub(crate) async fn send(
     // a failure, which would leave the intent waiting for another attempt.
     let owner = wire.session.owner().ok().flatten();
     let sent = owner.and_then(|owner| names.sent(&response, item.peer, id, owner));
+    let sent = sent.map(|(date, byline)| Sent {
+        date,
+        byline,
+        marks: sent_marks(&response, id, &item.text),
+    });
     Ok((id, sent))
+}
+
+/// What the reply tells about the message which it confirms.
+pub(crate) struct Sent {
+    pub date: i32,
+    pub byline: crate::Byline,
+    pub marks: Marks,
+}
+
+/// Telegram looks for links only after the message has been sent.
+fn sent_marks(response: &e::Updates, id: MessageId, text: &str) -> Marks {
+    let updates = match response {
+        // This reply does not repeat the text, which can have lost its outer
+        // space.
+        e::Updates::UpdateShortSentMessage(m) if text.trim() == text => {
+            return entities::marks(text, m.entities.as_ref());
+        }
+        e::Updates::Updates(u) => &u.updates,
+        e::Updates::Combined(u) => &u.updates,
+        _ => return Marks::default(),
+    };
+    let found = updates.iter().find_map(|update| match update {
+        e::Update::NewMessage(u) => Some(&u.message),
+        e::Update::NewChannelMessage(u) => Some(&u.message),
+        _ => None,
+    });
+    match found {
+        Some(e::Message::Message(m)) if m.id == id.0 && m.message == text => {
+            entities::marks(text, m.entities.as_ref())
+        }
+        _ => Marks::default(),
+    }
 }
 
 fn acknowledgement(response: &tl::enums::Updates, random_id: i64) -> Result<MessageId, Failure> {

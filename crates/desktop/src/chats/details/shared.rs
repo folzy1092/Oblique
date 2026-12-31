@@ -85,7 +85,13 @@ impl Kind {
                 .filter(|file| peer.0 > 0 && file.message() == (peer, row.id))
                 .map(|file| file.name())
                 .filter(|name| matches_filter(name, query)),
-            Self::Link => host(&row.text, query),
+            Self::Link => {
+                // Not one below a closed spoiler.
+                let shown = row.uncovered();
+                let name = host(&shown, query)?;
+                let start = row.text.find(name)?;
+                row.text.get(start..start + name.len())
+            }
         }
     }
 }

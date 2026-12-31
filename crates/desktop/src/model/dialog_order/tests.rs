@@ -199,6 +199,7 @@ fn sent_at_orders_matching_ack_once_without_requiring_a_timeline() {
                 id,
                 date,
                 byline: Default::default(),
+                marks: Default::default(),
             };
             m.ingest(m.scope, Event::Message(row(4, 8, 300)));
             m.ingest(
@@ -522,6 +523,7 @@ fn the_own_message_moves_its_chat_at_once_and_a_cancelled_one_moves_it_back() {
         id,
         date: 450,
         byline: Default::default(),
+        marks: Default::default(),
     };
     frame(&mut m, [sent, sent_at]);
     order(&m, &[1, 6, 2, 3, 7, 4, 5]);
@@ -736,6 +738,7 @@ fn an_open_folder_keeps_its_pins_and_is_put_in_order_once_per_frame() {
         id,
         date: 680,
         byline: Default::default(),
+        marks: Default::default(),
     };
     draw(vec![sent_at], [6, 4, 5, 7, 1, 3, 2], 1);
 }

@@ -204,11 +204,17 @@ impl Drop for Shot {
     }
 }
 
+/// A picture shows no formatting yet, so it would not be the same message.
 pub(super) fn candidate(row: &Message) -> bool {
+    row.text_kind == TextKind::Plain && sendable(row)
+}
+
+/// An ordinary text which Telegram has confirmed.
+pub(super) fn sendable(row: &Message) -> bool {
     row.peer.0 > 0
         && row.id.0 > 0
         && row.date > 0
-        && row.text_kind == TextKind::Plain
+        && row.text_kind.ordinary()
         && row.document.is_none()
         && content::free(row)
         && !row.text.trim().is_empty()

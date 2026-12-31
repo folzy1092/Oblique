@@ -10,8 +10,9 @@ use grammers_session::types::{ChannelKind, PeerInfo, PeerKind, PeerRef};
 use zeroize::Zeroize;
 
 use crate::chats::{peer_id, resolve, row_key, visible};
+use crate::entities::{self, Style};
 use crate::wire::Wire;
-use crate::{Event, Failure, Message, MessageId, PeerId, valid_text};
+use crate::{Event, Failure, Message, MessageId, PeerId, TextKind, valid_text};
 
 type Key = (PeerId, MessageId);
 
@@ -47,20 +48,86 @@ fn own_message(m: &t::Message, owner: i64) -> bool {
     author && m.out && !m.post
 }
 
-fn own_plain(m: &t::Message, owner: i64) -> bool {
-    own_message(m, owner) && plain_text(m)
+fn own_text(m: &t::Message, owner: i64) -> bool {
+    own_message(m, owner) && text_kind(m) != TextKind::Other
 }
 
 /// A visible string may be a caption or a rich/paid post. Do not infer
 /// eligibility for local shortcuts from the rendered text alone. Mutations
 /// additionally require the verified author and a fresh server-side lookup.
-pub(crate) fn plain_text(m: &t::Message) -> bool {
+pub(crate) fn text_kind(m: &t::Message) -> TextKind {
+    let card = Card::of(m);
+    if !ordinary_text(m) || card == Card::Unseen {
+        TextKind::Other
+    } else if card == Card::Chosen || entities::formatted(m.entities.as_ref()) {
+        TextKind::Formatted
+    } else {
+        TextKind::Plain
+    }
+}
+
+/// The view of a page below a text. The window does not show it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Card {
+    None,
+    /// Telegram has added it for a link in the text.
+    Found,
+    /// The author has decided about its page or size. An edit would lose that.
+    Chosen,
+    /// Of a site which no link in the text names. A forward would carry
+    /// something that nobody has seen here.
+    Unseen,
+}
+
+impl Card {
+    fn of(m: &t::Message) -> Self {
+        let Some(e::MessageMedia::WebPage(card)) = &m.media else {
+            return Self::None;
+        };
+        let address = match &card.webpage {
+            e::WebPage::Page(page) => Some(page.url.as_str()),
+            e::WebPage::Pending(page) => page.url.as_deref(),
+            // There is nothing behind the link.
+            e::WebPage::Empty(_) => return Self::None,
+            e::WebPage::NotModified(_) => None,
+        };
+        if card.manual {
+            let marks = entities::marks(&m.message, m.entities.as_ref());
+            let named = address.is_some_and(|address| {
+                let mut links = marks.iter().filter_map(|mark| match &mark.style {
+                    Style::Address => m.message.get(mark.range()),
+                    Style::Hidden(address) => Some(&**address),
+                    _ => None,
+                });
+                links.any(|link| site(link) == site(address))
+            });
+            if !named {
+                return Self::Unseen;
+            }
+        }
+        if card.manual || card.force_large_media || card.force_small_media {
+            Self::Chosen
+        } else {
+            Self::Found
+        }
+    }
+}
+
+fn site(address: &str) -> String {
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.to_lowercase();
+    host.strip_prefix("www.").unwrap_or(&host).to_owned()
+}
+
+fn ordinary_text(m: &t::Message) -> bool {
     !m.post
         && !m.legacy
         && !m.pinned
         && !m.paid_suggested_post_stars
         && !m.paid_suggested_post_ton
-        && m.media.is_none()
+        // Telegram adds a view of the page behind a link by itself.
+        && matches!(m.media, None | Some(e::MessageMedia::WebPage(_)))
         && m.grouped_id.is_none()
         && m.fwd_from.is_none()
         && m.via_bot_id.is_none()
@@ -68,7 +135,6 @@ pub(crate) fn plain_text(m: &t::Message) -> bool {
         && m.guestchat_via_from.is_none()
         && m.post_author.is_none()
         && m.reply_markup.is_none()
-        && m.entities.as_ref().is_none_or(Vec::is_empty)
         && m.rich_message.is_none()
         && m.saved_peer_id.is_none()
         && m.quick_reply_shortcut_id.is_none()
@@ -136,19 +202,25 @@ impl Targets {
         }
     }
 
-    pub(crate) fn remember(&mut self, key: Key, text: &str) {
+    fn revision(&self, text: &str, kind: TextKind) -> u64 {
+        let formatted = kind == TextKind::Formatted;
+        self.hasher.hash_one((text, formatted))
+    }
+
+    pub(crate) fn remember(&mut self, key: Key, text: &str, kind: TextKind) {
         self.forget(key);
         if self.current.len() >= WINDOW {
             self.previous = std::mem::take(&mut self.current);
         }
-        self.current.insert(key, self.hasher.hash_one(text));
+        self.current.insert(key, self.revision(text, kind));
     }
 
     pub(crate) fn observe(&mut self, raw: &e::Message, owner: i64) -> Result<(), Failure> {
         self.documents.observe(raw, owner);
         match raw {
-            e::Message::Message(m) if own_plain(m, owner) => {
-                self.remember((peer_id(&m.peer_id)?, MessageId(m.id)), &m.message);
+            e::Message::Message(m) if own_text(m, owner) => {
+                let key = (peer_id(&m.peer_id)?, MessageId(m.id));
+                self.remember(key, &m.message, text_kind(m));
             }
             raw => {
                 if let (Some(peer), id) = row_key(raw) {
@@ -167,7 +239,7 @@ impl Targets {
         key: Key,
         expected: &str,
         intent: Intent,
-    ) -> Result<(PeerRef, i64, String), Failure> {
+    ) -> Result<(PeerRef, i64, t::Message), Failure> {
         let (peer, id) = key;
         let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
         let reference = resolve(wire, peer).await?;
@@ -196,7 +268,11 @@ impl Targets {
                     .filter(|(candidate, _)| intent == Intent::CheckEdit && *candidate == key)
                     .map(|(_, hash)| hash)
             })
-            .filter(|hash| *hash == self.hasher.hash_one(expected))
+            .filter(|hash| {
+                *hash == self.revision(expected, TextKind::Plain)
+                    || intent == Intent::Delete
+                        && *hash == self.revision(expected, TextKind::Formatted)
+            })
             .ok_or(Failure::Changed)?;
         self.forget(key);
         if intent != Intent::Delete {
@@ -231,8 +307,10 @@ impl Targets {
         };
         if row.id != id.0
             || peer_id(&row.peer_id)? != peer
-            || !own_plain(&row, owner)
+            || !own_text(&row, owner)
             || row.message != expected
+            // The new text would come without the look of the old one.
+            || intent != Intent::Delete && text_kind(&row) != TextKind::Plain
         {
             return Err(Failure::Changed);
         }
@@ -241,7 +319,7 @@ impl Targets {
         }
         // Permit biased worker shutdown and check cancellation after the read.
         tokio::task::yield_now().await;
-        Ok((reference, owner, row.message))
+        Ok((reference, owner, row))
     }
 
     pub(crate) async fn check_edit(
@@ -261,7 +339,7 @@ impl Targets {
         if ticket.strong_count() == 0 {
             return Err(Failure::Stale);
         }
-        self.remember((peer, id), &verified);
+        self.remember((peer, id), &verified.message, TextKind::Plain);
         Ok(())
     }
 
@@ -273,12 +351,15 @@ impl Targets {
         expected: &str,
         text: &str,
     ) -> Result<Message, Failure> {
-        let (reference, owner, _) = self
+        // Telegram drops the outer space, and then it is not what was sent.
+        let text = text.trim();
+        let (reference, owner, row) = self
             .preflight(wire, (peer, id), expected, Intent::Edit)
             .await?;
         let request = EditRequest(f::messages::EditMessage {
-            no_webpage: true,
-            invert_media: false,
+            // A card stays. None appears for a link which had none before.
+            no_webpage: Card::of(&row) == Card::None && entities::links(row.entities.as_ref()),
+            invert_media: row.invert_media,
             peer: reference.into(),
             id: id.0,
             message: Some(text.to_owned()),
@@ -512,6 +593,7 @@ mod tests {
             targets.remember(
                 (if id % 2 == 0 { channel } else { direct }, MessageId(id)),
                 "fixture",
+                TextKind::Plain,
             );
         }
         targets.reset_history(Some(channel));
@@ -527,7 +609,7 @@ mod tests {
     fn target_metadata_has_a_fixed_bound_and_purges_old_rows() {
         let mut targets = Targets::default();
         for id in 1..=(WINDOW * 3 + 1) as i32 {
-            targets.remember((PeerId(6), MessageId(id)), "test");
+            targets.remember((PeerId(6), MessageId(id)), "test", TextKind::Plain);
             assert!(targets.current.len() + targets.previous.len() <= 2 * WINDOW);
         }
         assert!(!targets.current.contains_key(&(PeerId(6), MessageId(1))));

@@ -3442,6 +3442,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "directories",
  "eframe",
+ "idna",
  "image",
  "jiff 0.2.46",
  "oblique-media",
@@ -3461,6 +3462,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "unicode-segmentation",
+ "url",
  "zeroize",
 ]
 

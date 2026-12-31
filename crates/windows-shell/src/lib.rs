@@ -4,6 +4,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod autostart;
+mod browser;
 mod desktop;
 mod media_file_version;
 mod only_copy;
@@ -12,6 +13,7 @@ mod publication;
 mod registration;
 mod space;
 pub use autostart::{Autostart, autostart, set_autostart};
+pub use browser::open_address;
 pub use desktop::{Desktop, Event, Item, Look, Picture, Toast, Toasts};
 pub use media_file_version::{MediaFileRead, MediaFileVersion};
 pub use only_copy::{OnlyCopy, Start, copy_name, only_copy};

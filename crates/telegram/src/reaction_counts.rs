@@ -2,7 +2,7 @@
 //! Read-only aggregates. No participant lists, chosen state, mutation tickets
 //! or access decisions leave the worker. Packet dates only suppress ambiguous
 //! display updates; they are not authoritative revisions for sending reactions.
-use crate::{Event, Message, MessageId, PeerId, TextKind, chats, session::AccountSession};
+use crate::{Event, Message, MessageId, PeerId, chats, session::AccountSession};
 use grammers_client::tl::{enums as e, types as t};
 use grammers_session::{
     Session,
@@ -267,7 +267,7 @@ impl Watches {
         let id = message.id.0;
         let Some(rows) = self.rows(peer) else { return };
         let Some(values) =
-            snapshot.filter(|_| message.text_kind == TextKind::Plain && message.document.is_none())
+            snapshot.filter(|_| message.text_kind.ordinary() && message.document.is_none())
         else {
             if rows.remove(&id).is_some_and(|row| row.shown) {
                 changes.set(peer, id, vec![]);

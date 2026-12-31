@@ -16,7 +16,7 @@ fn command(ticket: &Arc<()>, destination: i64) -> Command {
     }
 }
 
-fn destination(change: impl FnOnce(&mut t::UserFull)) -> Vec<u8> {
+pub(super) fn destination(change: impl FnOnce(&mut t::UserFull)) -> Vec<u8> {
     let e::users::UserFull::Full(mut full) =
         e::users::UserFull::from_bytes(&documents::full(false)).unwrap();
     let e::UserFull::Full(info) = &mut full.full_user;
@@ -26,7 +26,7 @@ fn destination(change: impl FnOnce(&mut t::UserFull)) -> Vec<u8> {
     e::users::UserFull::Full(full).to_bytes()
 }
 
-async fn live(a: &Account, rpc: Script) -> Connected<'_> {
+pub(super) async fn live(a: &Account, rpc: Script) -> Connected<'_> {
     let c = authorized_fixture(a, rpc).await;
     c.wire
         .session

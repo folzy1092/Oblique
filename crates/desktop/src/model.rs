@@ -392,6 +392,7 @@ pub struct Model {
     pub(crate) stale_passes: u8,
     pub(crate) previews: crate::chats::photo::Previews,
     pub(crate) loads: crate::chats::photo::Loads,
+    pub(crate) links: crate::chats::links::Links,
     /// Private chats whose messages may only be read, by `Event::Sharing`.
     pub(crate) closed_sharing: HashSet<PeerId>,
     /// Which notifications may sound, by `Event::Sounds`.
@@ -486,6 +487,7 @@ impl Model {
             stale_passes: 0,
             previews: Default::default(),
             loads: Default::default(),
+            links: Default::default(),
             closed_sharing: HashSet::new(),
             sounds: HashMap::new(),
             reader: Default::default(),
@@ -1491,6 +1493,11 @@ impl Model {
                         self.fail_notice(left);
                     }
                     self.typing.clear();
+                    if auth == Auth::Offline {
+                        self.links.pause();
+                    } else {
+                        self.links.forget();
+                    }
                     self.incoming_call = None;
                     self.settle_consumed(None);
                     self.suspend_pairs(auth);
@@ -2165,6 +2172,7 @@ impl Model {
                 id,
                 date,
                 byline,
+                marks,
             } => {
                 // The chat may be ordered by it without a loaded timeline.
                 if self.dialog(peer).is_some_and(|d| d.top_message == id) {
@@ -2180,6 +2188,11 @@ impl Model {
                 {
                     row.date = date;
                     row.byline = byline;
+                    if marks.fit(&row.text) {
+                        let before = content::row_bytes(row);
+                        row.extra.marks = marks;
+                        t.text_bytes += content::row_bytes(row) - before;
+                    }
                 }
             }
             Event::Aborted(id) => {

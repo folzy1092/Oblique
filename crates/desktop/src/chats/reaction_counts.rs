@@ -2,7 +2,7 @@
 //! Read-only totals for ordinary messages in a direct conversation.
 use crate::theme::Palette;
 use eframe::egui::{Event, FontId, Galley, Pos2, Rect, Ui, pos2, vec2};
-use oblique_telegram::{Message, TextKind};
+use oblique_telegram::Message;
 use std::sync::Arc;
 
 struct Chip {
@@ -42,7 +42,7 @@ impl Strip {
         if counts.is_empty()
             || row.id.0 <= 0
             || row.date <= 0
-            || row.text_kind != TextKind::Plain
+            || !row.text_kind.ordinary()
             || row.document.is_some()
             || row.text.trim().is_empty()
         {
@@ -151,7 +151,7 @@ mod tests {
         theme::Theme,
     };
     use eframe::egui::{Context, FontDefinitions, FontFamily, PointerButton, RawInput, Shape};
-    use oblique_telegram::{AccountId, GroupInfo, MessageId, PeerId, Scope};
+    use oblique_telegram::{AccountId, GroupInfo, MessageId, PeerId, Scope, TextKind};
 
     const PEER: PeerId = PeerId(1);
     const ALL: &[(&str, i32)] = &[

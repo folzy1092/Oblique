@@ -4,7 +4,10 @@
 //! the chat list) and history/history_item.cpp (the service lines). The window
 //! can read no file references or addresses for a request in it, and no bytes
 //! besides the tiny preview of a photograph.
-use crate::{Document, Failure, Message, MessageId, Picture, TextKind, authors, chats, picture};
+use crate::{
+    Document, Failure, Marks, Message, MessageId, Picture, TextKind, authors, chats, entities,
+    picture,
+};
 use grammers_client::tl::{enums as e, types as t};
 use std::{borrow::Cow, sync::Arc};
 
@@ -25,6 +28,8 @@ pub struct Extra {
     pub scheduled: bool,
     /// Only with `Kind::Photo`, and only if its shape is known.
     pub picture: Option<Arc<Picture>>,
+    /// How the text is marked.
+    pub marks: Marks,
     pub delivery: crate::Delivery,
 }
 
@@ -265,7 +270,7 @@ impl Extra {
     /// What it adds to the size of a row in memory.
     pub fn heap_bytes(&self) -> usize {
         let picture = self.picture.as_ref().map_or(0, |p| p.heap_bytes());
-        self.kind.details().len() + picture
+        self.kind.details().len() + picture + self.marks.heap_bytes()
     }
 }
 
@@ -273,13 +278,12 @@ impl Message {
     /// The line for the chat list: the text, the kind or both.
     pub fn preview(&self) -> String {
         let line = self.extra.kind.line();
-        let mut text = if self.text_kind == TextKind::Poll && !line.is_empty() {
-            ""
+        let text = if self.text_kind == TextKind::Poll && !line.is_empty() {
+            "".into()
         } else {
-            self.text.as_str()
-        }
-        .chars()
-        .take(PREVIEW);
+            self.uncovered()
+        };
+        let mut text = text.chars().take(PREVIEW);
         if line.is_empty() {
             return text.collect();
         }
@@ -290,6 +294,15 @@ impl Message {
             result.extend(text);
         }
         result.chars().take(PREVIEW).collect()
+    }
+
+    /// The text for every place where nobody has asked to see a spoiler.
+    pub fn uncovered(&self) -> Cow<'_, str> {
+        if self.extra.marks.has_spoiler() {
+            self.extra.marks.covered(&self.text).into()
+        } else {
+            self.text.as_str().into()
+        }
     }
 
     pub fn head(&self) -> Head {
@@ -422,7 +435,7 @@ fn short(text: &str) -> Box<str> {
 
 fn plain(text: &e::TextWithEntities) -> Box<str> {
     let e::TextWithEntities::Entities(text) = text;
-    short(&text.text)
+    short(&entities::marks(&text.text, Some(&text.entities)).covered(&text.text))
 }
 
 fn seconds(value: i32) -> u32 {
@@ -588,6 +601,7 @@ pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
         expires: expires(m.date, m.ttl_period),
         scheduled: m.out && m.from_scheduled,
         picture,
+        marks: Marks::default(),
         delivery: Default::default(),
     };
     (extra, text)

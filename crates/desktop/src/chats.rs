@@ -13,6 +13,7 @@ pub(crate) mod forward;
 #[cfg(test)]
 mod inactive;
 pub(crate) mod indicators;
+pub(crate) mod links;
 mod markers;
 pub(crate) mod message_link;
 mod mute_menu;
@@ -23,6 +24,7 @@ pub(crate) mod poll;
 mod presence;
 mod reaction_counts;
 pub(crate) mod removal;
+mod rich_text;
 mod row;
 pub(crate) use row::Look;
 pub(crate) mod schedule;
@@ -1146,6 +1148,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut save = None;
     let mut forward_id = None;
     let mut link_id = None;
+    let mut link_press = None;
+    let links_seen = m.links.seen(ui.ctx());
+    let mut uncover = None;
     let mut snapshot = None;
     let width = ui.available_width();
     // MawGram 005e8da8, ui/chat/chat.style msgMaxWidth. The history
@@ -1178,6 +1183,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             palette: p,
         },
         palette: p,
+        links: &m.links,
     };
     let mut area = ScrollArea::vertical()
         .id_salt(("history", m.scope, peer, t.history_epoch))
@@ -1262,7 +1268,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 veiled,
                 heading,
                 name,
-                text: galley,
+                text,
+                open,
                 text_top,
                 picture,
                 stamp,
@@ -1343,7 +1350,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 let text = if veiled {
                     "Скрытое сообщение".to_owned()
                 } else {
-                    content::label(message)
+                    content::label(message, open)
                 };
                 let text = match (state.word, state.hint) {
                     (Some(word), Some(hint)) => format!("{text}. {word}. {hint}"),
@@ -1370,7 +1377,65 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 )
             });
             let hovered = response.hovered();
-            let response = match state.hint {
+            let words = !service && (picture.is_none() || !message.text.is_empty());
+            let origin = bubble.min + vec2(13., text_top);
+            let spot_at = |at: Option<egui::Pos2>| {
+                let at = at.filter(|_| words && !veiled)?;
+                text.spot(at - origin)
+            };
+            let spot = spot_at(response.hover_pos());
+            if spot.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            // What is pressed belongs to the link and not to its message.
+            let pressed_spot = if response.clicked() {
+                spot_at(response.interact_pointer_pos())
+            } else {
+                None
+            };
+            let taken = pressed_spot.is_some();
+            // Such a click only closes the menu.
+            let pressed_spot = pressed_spot.filter(|_| !menu);
+            match pressed_spot {
+                Some(rich_text::Spot::Link(index)) if links_seen => {
+                    link_press = Some((message.id, Some(index)));
+                }
+                Some(rich_text::Spot::Link(_)) => (),
+                Some(rich_text::Spot::Spoiler) => uncover = Some(message.id),
+                // From the keyboard there is no point in the text.
+                None if response.clicked()
+                    && !taken
+                    && !veiled
+                    && response.interact_pointer_pos().is_none()
+                    && state.action.is_none()
+                    && message.document.is_none() =>
+                {
+                    // A key which is held goes on pressing.
+                    let held = ui.input(|i| {
+                        let held = |e: &egui::Event| matches!(e, egui::Event::Key { repeat, .. } if *repeat);
+                        i.events.iter().any(held)
+                    });
+                    let spoiler = message.extra.marks.has_spoiler() && !open;
+                    if spoiler && !held {
+                        uncover = Some(message.id);
+                    } else if links_seen && !held && links::has_links(message) {
+                        link_press = Some((message.id, None));
+                    }
+                }
+                None => (),
+            }
+            let behind = match spot {
+                Some(rich_text::Spot::Link(index)) => links::Link::number(message, index)
+                    .filter(|link| link.unclear)
+                    .map(|link| crate::model::short_line(&link.address, 200)),
+                Some(rich_text::Spot::Spoiler) => Some("Показать скрытый текст".to_owned()),
+                None => None,
+            };
+            let response = match behind {
+                Some(address) => response.on_hover_text_at_pointer(address),
+                None => response,
+            };
+            let response = match state.hint.filter(|_| spot.is_none()) {
                 Some(hint) => response.on_hover_text(hint),
                 None => response,
             };
@@ -1386,6 +1451,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if let Some(file) = &message.document
                 && !hide.text
                 && response.clicked()
+                && !taken
             {
                 save = Some(file.clone());
             }
@@ -1396,7 +1462,28 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             {
                 open_poll = Some(message.id);
             }
+            // The menu stays open while the pointer goes away from the link.
+            let below = response.id.with("link");
+            if response.secondary_clicked() {
+                let link = match spot_at(response.interact_pointer_pos()) {
+                    Some(rich_text::Spot::Link(index)) => {
+                        links::Link::number(message, index).map(|link| (index, link.address))
+                    }
+                    _ => None,
+                };
+                ui.data_mut(|data| data.insert_temp(below, link));
+            }
             response.context_menu(|ui| {
+                let under = ui.data(|data| data.get_temp::<Option<(usize, String)>>(below));
+                if !veiled
+                    && let Some((index, chosen)) = under.flatten()
+                    && let Some(address) = links::Link::number(message, index)
+                    // The author can change the text below an open menu.
+                    && address.address == chosen
+                    && links::menu(ui, &address, can_copy && content::free(message))
+                {
+                    link_press = Some((message.id, Some(index)));
+                }
                 const VEILED: &str = "Сообщения этого чата скрыты режимом стримера.";
                 if let Some(file) = &message.document
                     && ui
@@ -1434,7 +1521,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     m.change = Change::new(m.scope, message, Operation::Delete);
                     ui.close();
                 }
-                if can_copy && shot::candidate(message) && ui.button("Переслать…").clicked()
+                if can_copy && shot::sendable(message) && ui.button("Переслать…").clicked()
                 {
                     forward_id = Some(message.id);
                     ui.close();
@@ -1477,6 +1564,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             {
                 press = Some((picture.id(), (peer, message.id), action));
             } else if response.clicked_by(egui::PointerButton::Primary)
+                && !taken
                 && message.text_kind != oblique_telegram::TextKind::Poll
             {
                 clicked = Some((index, response));
@@ -1485,7 +1573,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 content::pill(
                     ui,
                     bubble,
-                    galley,
+                    text.galley,
                     veiled,
                     highlighted == Some(message.id.0),
                     &p,
@@ -1519,12 +1607,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if let Some(name) = name {
                 painter.galley(bubble.min + vec2(13., 9.), name, colors.text);
             }
-            let origin = bubble.min + vec2(13., text_top);
-            let words = picture.is_none() || !message.text.is_empty();
             if words && veiled {
-                streamer::lines(&painter, origin, &galley, colors.text);
+                streamer::lines(&painter, origin, &text.galley, colors.text);
             } else if words {
-                painter.galley(origin, galley, colors.text);
+                text.paint(&painter, origin, colors, spot);
             }
             if !photo::ends(message) {
                 let mut stamp_palette = p;
@@ -1564,6 +1650,19 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     if let Some(id) = open_poll {
         poll::begin(m, peer, id);
+    }
+    if let Some(id) = uncover
+        && let Some(row) = m.timelines.get(&peer).and_then(|t| {
+            let index = t.rows.binary_search_by_key(&id.0, |row| row.id.0);
+            t.rows.get(index.ok()?)
+        })
+    {
+        m.links.uncover(row, ui.input(|i| i.time));
+        ui.ctx().request_repaint();
+    }
+    if let Some((id, index)) = link_press {
+        links::press(m, peer, id, index);
+        ui.ctx().request_repaint();
     }
     if let Some((photo, row, action)) = press {
         m.loads.click(photo, row, action);

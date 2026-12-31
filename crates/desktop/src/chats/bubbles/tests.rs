@@ -581,6 +581,7 @@ fn a_sent_row_joins_after_the_server_date_and_a_later_projection_wins() {
             group,
             ..Default::default()
         },
+        marks: Default::default(),
     };
     send(&mut m);
     let last = |m: &Model| m.timelines[&PEER].rows.back().unwrap().clone();

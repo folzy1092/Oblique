@@ -249,6 +249,7 @@ impl World {
                 id: number,
                 date,
                 byline,
+                marks: Default::default(),
             },
         );
         self.raise(m, chat, (id, date));
