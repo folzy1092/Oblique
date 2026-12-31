@@ -122,8 +122,12 @@ pub(super) fn person(
     form: Form,
 ) -> Option<String> {
     let presence = m.profile.presence(peer)?;
-    // The only place where visits meet the current time.
-    let now = Timestamp::now().as_second();
+    // The only place where visits meet the current time. The computer's clock
+    // may be wrong, so it only serves until Telegram has named the time.
+    let now = m.clock.now().map_or_else(
+        || Timestamp::now().as_second(),
+        |time| time.as_secs() as i64,
+    );
     let (text, change) = describe(presence, now, form, p.seconds, &TimeZone::system());
     if let Some(change) = change {
         ctx.request_repaint_after(Duration::from_secs(change.clamp(1, DAY) as u64));

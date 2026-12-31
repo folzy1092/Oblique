@@ -35,6 +35,7 @@ impl Screen {
             m
         };
         m.open(peer);
+        list_contacts(&mut m, vec![PERSON]);
         m.commands.clear();
         // The history is not the subject: no spinner and no more pages.
         for t in m.timelines.values_mut() {
@@ -162,6 +163,23 @@ impl Screen {
     }
 }
 
+fn list_contacts(m: &mut Model, peers: Vec<PeerId>) {
+    m.request_contacts();
+    let request = m.commands.iter().find_map(|command| match command {
+        Command::Contacts { request } => Some(*request),
+        _ => None,
+    });
+    let request = request.unwrap();
+    m.commands
+        .retain(|command| !matches!(command, Command::Contacts { .. }));
+    let contacts = peers.into_iter().map(|peer| oblique_telegram::Contact {
+        peer,
+        name: "Елена Стенд".into(),
+    });
+    let contacts = contacts.collect();
+    m.ingest(m.scope, Network::Contacts { request, contacts });
+}
+
 /// Every text of the frame, even if it is scrolled out of view.
 fn everything(out: &FullOutput) -> Vec<String> {
     let update = out.platform_output.accesskit_update.as_ref().unwrap();
@@ -226,8 +244,46 @@ fn both_views_ask_once_and_show_every_told_field() {
 }
 
 #[test]
+fn a_change_of_contacts_is_visible_without_reading_the_details_again() {
+    let mut screen = Screen::new(DOCK, PERSON);
+    screen.settled();
+    screen.answer(PERSON, Ok(full(PERSON)));
+    screen.shows(&["Есть в контактах", "Удалить из контактов"]);
+    // Telegram's older answer still calls this person a contact.
+    list_contacts(&mut screen.m, vec![]);
+    screen.shows(&["Нет в контактах", "Добавить в контакты"]);
+}
+
+#[test]
+fn streamer_mode_hides_everything_that_names_the_person() {
+    use crate::streamer::{EVERYWHERE, MODE, NAMES, TEXTS};
+    for (size, kind, names, about) in [
+        (DOCK, NAMES, false, false),
+        (WINDOW, NAMES, false, false),
+        (DOCK, TEXTS, true, false),
+        (DOCK, 0, true, true),
+    ] {
+        let mut screen = Screen::new(size, PERSON);
+        screen.settled();
+        screen.answer(PERSON, Ok(full(PERSON)));
+        let streamer = &mut screen.s.theme.streamer;
+        *streamer = Default::default();
+        streamer.set(NAMES | TEXTS, false);
+        streamer.set(MODE | EVERYWHERE | kind, true);
+        let seen = everything(&screen.settled()).join("\n");
+        for secret in ["stand_elena", "stand_second", "70000000002"] {
+            assert_eq!(seen.contains(secret), names, "{secret}: {seen}");
+        }
+        assert_eq!(seen.contains("Люблю горы"), about, "{seen}");
+        assert_eq!(seen.contains("•••"), kind != 0);
+        assert!(seen.contains("Общие группы"));
+    }
+}
+
+#[test]
 fn missing_values_are_called_unknown_and_marks_are_spelled_out() {
     let mut screen = Screen::new(DOCK, PERSON);
+    list_contacts(&mut screen.m, vec![]);
     screen.settled();
     let mut profile = fixture::person(PERSON);
     profile.scam = true;
@@ -283,6 +339,7 @@ fn told_values_stand_out_from_unknown_ones_in_both_views() {
     for size in [DOCK, vec2(420., 960.)] {
         for night in [true, false] {
             let mut screen = Screen::new(size, PERSON);
+            list_contacts(&mut screen.m, vec![]);
             screen.s.theme.night = Some(night);
             screen.settled();
             screen.answer(PERSON, Ok(fixture::person(PERSON)));

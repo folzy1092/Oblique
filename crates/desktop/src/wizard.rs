@@ -242,6 +242,20 @@ fn compare(ui: &mut egui::Ui, active: &Settings, preview: &Settings) {
             ui.label(format!("{label}  {} → {}", state(before), state(after)));
         }
     }
+    for (_, bit, label) in crate::streamer::SWITCHES {
+        let (before, after) = (a.streamer.switch(bit), b.streamer.switch(bit));
+        if before != after {
+            ui.label(format!("{label}  {} → {}", state(before), state(after)));
+        }
+    }
+    let [before, after] = [a, b].map(|t| match t.streamer.capture_mode() {
+        0 => "показывать",
+        1 => "чёрный прямоугольник",
+        _ => "не показывать",
+    });
+    if before != after {
+        ui.label(format!("Окно на записи экрана  {before} → {after}"));
+    }
     let (before, after) = (a.shot.theme_label(), b.shot.theme_label());
     if before != after {
         ui.label(format!("Тема снимка  {before} → {after}"));
@@ -447,6 +461,7 @@ pub fn from_preferences(profile: &mig::Preferences) -> Theme {
             background: profile.bool("exd_shot_background").unwrap_or(true),
             hide_date: profile.bool("exd_shot_hide_date").unwrap_or(false),
         },
+        streamer: crate::streamer::Streamer::read(profile, None),
         night: None,
     }
 }
@@ -908,6 +923,12 @@ impl Wizard {
                     "После отката предупреждения перед отправкой паролей и ключей отключатся.",
                 );
             }
+            if active.theme.streamer.reveals(theme.streamer) {
+                ui.colored_label(
+                    p.danger,
+                    "После отката режим стримера будет скрывать меньше, чем сейчас.",
+                );
+            }
         }
     }
 
@@ -1143,6 +1164,12 @@ impl Wizard {
                 ui.colored_label(
                     p.danger,
                     "После переноса предупреждения перед отправкой паролей и ключей отключатся.",
+                );
+            }
+            if active.theme.streamer.reveals(preview.theme.streamer) {
+                ui.colored_label(
+                    p.danger,
+                    "После переноса режим стримера будет скрывать меньше, чем сейчас.",
                 );
             }
             if saved {
@@ -1568,6 +1595,54 @@ mod tests {
         frame.drop_without_applying_deltas();
         assert_eq!(missing, None);
         assert!(!root.join("selection").exists());
+    }
+
+    #[test]
+    fn a_change_which_hides_less_is_announced_before_import_and_undo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&tmp).unwrap();
+        let source = root.join("streamer.mawpreset");
+        std::fs::write(
+            &source,
+            br#"{"format":"mawgram-preset-v1","settings":{"streamer_mode":false,"streamer_capture":0}}"#,
+        )
+        .unwrap();
+        for on in [false, true] {
+            let mut active = Settings::default();
+            let bits = if on { 1 | 1 << 15 } else { 0 };
+            active.theme.streamer = (u32::from(active.theme.streamer) | bits).into();
+            assert_eq!(active.theme.streamer.on(), on);
+            let mut wizard = Wizard {
+                plan: Some(mig::preview_preset(&source).unwrap()),
+                ..Default::default()
+            };
+            let palette = active.theme.palette(false);
+            let frame = egui::Context::default().run_ui(Default::default(), |ui| {
+                wizard.render(ui, palette, root.join("selection"), false, &active, true);
+                Wizard::undo_effects(
+                    ui,
+                    &active,
+                    palette,
+                    Some((Settings::default().theme, false)),
+                    None,
+                );
+                // The list itself is folded until the user opens it.
+                changes(ui, &active, &Settings::default());
+            });
+            let texts = [
+                "После переноса режим",
+                "После отката режим",
+                "Режим стримера  вкл. → выкл.",
+                "Окно на записи экрана  чёрный прямоугольник → показывать",
+            ];
+            let shown = texts.map(|text| {
+                frame.shapes.iter().any(
+                    |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(text)),
+                )
+            });
+            frame.drop_without_applying_deltas();
+            assert_eq!(shown, [on; 4]);
+        }
     }
 
     #[test]

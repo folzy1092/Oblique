@@ -90,9 +90,12 @@ fn draw(
     events: Vec<Event>,
 ) -> FullOutput {
     let output = draw_with_actions(ctx, m, s, size, events);
-    // The one request for the details themselves, see profile/tests.rs.
-    m.commands
-        .retain(|command| !matches!(command, oblique_telegram::Command::Profile { .. }));
+    // The details of a person need the contact list, once per connection. The
+    // one request for the details themselves is tested in profile/tests.rs.
+    m.commands.retain(|command| {
+        use oblique_telegram::Command::{Contacts, Profile};
+        !matches!(command, Contacts { .. } | Profile { .. })
+    });
     assert!(m.commands.is_empty());
     output
 }
@@ -213,6 +216,88 @@ fn docked_panel_renders_only_returned_rights_in_each_style() {
 }
 
 #[test]
+fn only_a_private_chat_offers_a_contact_change_once_the_list_is_known() {
+    let size = vec2(1440., 960.);
+    let mut s = Settings::default();
+    let add = "Добавить в контакты";
+    let mut group = model(false);
+    let ctx = Context::default();
+    draw(&ctx, &mut group, &mut s, size, vec![]);
+    let output = draw(&ctx, &mut group, &mut s, size, vec![]);
+    assert!(position(&output, "Загружено сообщений").is_some());
+    assert!(position(&output, add).is_none());
+
+    let mut m = Model::new(group.scope);
+    crate::model::fixture::load(&mut m, 2, 3);
+    m.auth = oblique_telegram::Auth::Authorized;
+    let ctx = Context::default();
+    draw_with_actions(&ctx, &mut m, &mut s, size, vec![]);
+    let output = draw_with_actions(&ctx, &mut m, &mut s, size, vec![]);
+    assert!(position(&output, add).is_none());
+    let lists = m.commands.iter().filter_map(|command| match command {
+        oblique_telegram::Command::Contacts { request } => Some(*request),
+        _ => None,
+    });
+    let [request] = lists.collect::<Vec<_>>()[..] else {
+        panic!("expected one request for the list");
+    };
+    m.commands.clear();
+    let scope = m.scope;
+    // Without the list nobody is called a stranger, but Telegram can be asked.
+    let error = oblique_telegram::Failure::Unsupported;
+    m.ingest(
+        scope,
+        oblique_telegram::Event::ContactsFailed { request, error },
+    );
+    let output = draw(&ctx, &mut m, &mut s, size, vec![]);
+    let output = (position(&output, "Проверить этот контакт"), output);
+    assert!(output.0.is_some() && position(&output.1, add).is_none());
+    m.request_contacts();
+    let Some(oblique_telegram::Command::Contacts { request }) = m.commands.pop() else {
+        panic!("expected another request")
+    };
+    let contacts = vec![oblique_telegram::Contact {
+        peer: PeerId(1),
+        name: "Анна".into(),
+    }];
+    m.ingest(
+        scope,
+        oblique_telegram::Event::Contacts { request, contacts },
+    );
+    let output = draw(&ctx, &mut m, &mut s, size, vec![]);
+    assert!(position(&output, "Удалить из контактов").is_some());
+    m.request_contacts();
+    let Some(oblique_telegram::Command::Contacts { request }) = m.commands.pop() else {
+        panic!("expected another request")
+    };
+    let contacts = vec![];
+    m.ingest(
+        scope,
+        oblique_telegram::Event::Contacts { request, contacts },
+    );
+    let output = draw(&ctx, &mut m, &mut s, size, vec![]);
+    let pos = position(&output, add).unwrap();
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let press = vec![Event::PointerMoved(pos), button(true)];
+    draw(&ctx, &mut m, &mut s, size, press);
+    draw_with_actions(&ctx, &mut m, &mut s, size, vec![button(false)]);
+    // The names for the window, and nothing which changes the account.
+    use oblique_telegram::{Command, people_search::Ask};
+    assert!(matches!(
+        m.commands[..],
+        [Command::Person {
+            ask: Ask::Card(PeerId(1)),
+            ..
+        }]
+    ));
+}
+
+#[test]
 fn compact_and_split_titles_open_the_matching_modal_and_escape_restores_focus() {
     for (split, size, title, peer, label) in [
         (
@@ -277,7 +362,10 @@ fn compact_and_split_titles_open_the_matching_modal_and_escape_restores_focus() 
             (m.primary, m.secondary),
             (Some(FIRST), split.then_some(SECOND))
         );
-        assert!(ctx.memory(|mem| mem.has_focus(opener)));
+        for _ in 0..3 {
+            draw(&ctx, &mut m, &mut s, size, vec![]);
+        }
+        assert!(ctx.memory(|mem| mem.has_focus(opener)), "{title}");
         assert!(m.timelines.values().all(|t| t.passive));
     }
 }

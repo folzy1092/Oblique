@@ -9,6 +9,7 @@ mod auth;
 mod authors;
 mod calls;
 mod chats;
+pub mod contact_edit;
 pub mod contact_projection;
 mod contacts;
 pub mod dialog_mute;
@@ -16,13 +17,17 @@ mod documents;
 mod forward;
 mod groups;
 mod mute;
+mod mute_change;
 mod notify_defaults;
 pub use calls::IncomingCall;
 pub use contacts::Contact;
 pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
+pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
 mod outbox;
+mod peer_dialog;
+pub mod people_search;
 // The independently tested contract includes unsupported types and future
 // adapters; this first vertical deliberately admits only ordinary polls.
 #[allow(dead_code)]
@@ -32,6 +37,8 @@ pub use polls::PollView;
 pub mod profile;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
+pub use server_clock::ServerClock;
+mod server_clock;
 mod session;
 mod shot;
 mod transfer_plan;
@@ -228,6 +235,16 @@ pub enum Command {
         peer: PeerId,
         ticket: std::sync::Weak<()>,
     },
+    /// Find somebody by an exact public name, or add or remove one contact.
+    Person {
+        request: u64,
+        ask: people_search::Ask,
+    },
+    /// Find one private chat which no loaded page contains.
+    PeerDialog {
+        request: u64,
+        peer: PeerId,
+    },
     History {
         peer: PeerId,
         request: u64,
@@ -317,6 +334,12 @@ pub enum Command {
         peer: PeerId,
         pinned: bool,
     },
+    /// Changes when one chat notifies and nothing else in its settings.
+    Mute {
+        request: u64,
+        peer: PeerId,
+        change: MuteChange,
+    },
     Archive {
         peer: PeerId,
         archived: bool,
@@ -367,6 +390,9 @@ pub enum Event {
         archived: bool,
         error: Failure,
     },
+    /// The person who signed in, whose own chat is Saved Messages. Sent before
+    /// the answer to `Command::NotifyDefaults`, even when that one fails.
+    Owner(PeerId),
     /// Presentation only, like `DialogMute`. Replaces all three categories.
     NotifyDefaults(NotifyDefaults),
     /// The user did not ask for them. Only the end of a session needs a message.
@@ -388,10 +414,31 @@ pub enum Event {
     /// Latest visits of people in the private chats on the screen, see
     /// `Telegram::show`. Presentation only.
     Presence(Vec<(PeerId, profile::Presence)>),
+    /// The only answer to this request about a person.
+    Person {
+        request: u64,
+        result: Result<people_search::Answer, Failure>,
+    },
+    /// One row outside the pages. It never moves their continuation points.
+    PeerDialog {
+        request: u64,
+        dialog: Dialog,
+    },
+    PeerDialogFailed {
+        request: u64,
+        error: Failure,
+    },
     /// Presentation only. Never changes notification delivery or send options.
     DialogMute {
         peer: PeerId,
         mute: dialog_mute::DialogMute,
+    },
+    /// The answer to one `Command::Mute`. With `Failure::Unconfirmed` the
+    /// server may have made the change, so the setting is not known any more.
+    Muted {
+        request: u64,
+        peer: PeerId,
+        result: Result<dialog_mute::DialogMute, Failure>,
     },
     /// Manual server mark for an existing dialog. None removes an
     /// unconfirmed hint. This never changes counters or read receipts.
@@ -726,6 +773,7 @@ pub struct Telegram {
     history_seen: u64,
     login: account::LoginControl,
     shown: Arc<watch::Sender<profile::Shown>>,
+    clock: ServerClock,
     cancelling: AtomicUsize,
     events: mpsc::Receiver<Event>,
     stop: Option<oneshot::Sender<()>>,
@@ -786,6 +834,7 @@ impl Telegram {
         actor.wake = Some(wake.clone());
         let login = actor.login.clone();
         let shown = actor.shown.clone();
+        let clock = actor.clock.clone();
         let worker = std::thread::Builder::new()
             .name("oblique-telegram".into())
             .stack_size(8 * 1024 * 1024)
@@ -815,6 +864,7 @@ impl Telegram {
             history_seen: 0,
             login,
             shown,
+            clock,
             cancelling: AtomicUsize::new(0),
             events,
             stop: Some(stop),
@@ -869,6 +919,11 @@ impl Telegram {
                 command,
             },
         )
+    }
+
+    /// Dates from the server need the server's time.
+    pub fn clock(&self) -> ServerClock {
+        self.clock.clone()
     }
 
     /// Check dispatch and completion against the same account generation.
@@ -954,8 +1009,11 @@ pub enum FailureScope {
     Poll(u64),
     Dialogs(bool),
     NotifyDefaults,
+    Mute(u64, PeerId),
     Contacts(u64),
     Profile(PeerId, u64),
+    PeerDialog(u64),
+    Person(u64),
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
@@ -997,10 +1055,20 @@ impl FailureScope {
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
             Self::NotifyDefaults => Event::NotifyDefaultsFailed(error),
+            Self::Mute(request, peer) => Event::Muted {
+                request,
+                peer,
+                result: Err(error),
+            },
             Self::Contacts(request) => Event::ContactsFailed { request, error },
             Self::Profile(peer, request) => Event::Profile {
                 request,
                 peer,
+                result: Err(error),
+            },
+            Self::PeerDialog(request) => Event::PeerDialogFailed { request, error },
+            Self::Person(request) => Event::Person {
+                request,
                 result: Err(error),
             },
             Self::Send(peer, request) => Event::SendFailed {
@@ -1023,8 +1091,11 @@ impl Command {
         match *self {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
             Self::NotifyDefaults => FailureScope::NotifyDefaults,
+            Self::Mute { request, peer, .. } => FailureScope::Mute(request, peer),
             Self::Contacts { request } => FailureScope::Contacts(request),
             Self::Profile { peer, request, .. } => FailureScope::Profile(peer, request),
+            Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
+            Self::Person { request, .. } => FailureScope::Person(request),
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {
                 peer, id, request, ..
@@ -1057,11 +1128,14 @@ impl Command {
                 (5..=15).contains(&number.len()) && number.as_bytes().iter().all(u8::is_ascii_digit)
             }
             Self::SubmitCode(code) => (1..=128).contains(&code.len()) && !code.trim().is_empty(),
+            Self::PeerDialog { request, peer } => *request > 0 && peer.0 > 0,
+            Self::Person { request, ask } => *request > 0 && ask.valid(),
             Self::SubmitPassword(pass) => (1..=1024).contains(&pass.len()),
             Self::Search { query, before, .. } => {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
             }
             Self::SearchContext { around, .. } => around.0 > 0,
+            Self::Mute { change, .. } => change.valid(),
             Self::Forward {
                 request,
                 source,

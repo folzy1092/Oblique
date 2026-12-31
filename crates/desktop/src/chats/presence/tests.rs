@@ -204,6 +204,20 @@ fn clock() -> i32 {
 }
 
 #[test]
+fn a_wrong_clock_of_the_computer_does_not_move_a_visit() {
+    let mut header = Header::new();
+    // The computer runs two hours late.
+    let server = clock() + 2 * 3600;
+    header.tell(Presence::LastSeen {
+        at: server - 5 * 60 - 10,
+    });
+    header.m.clock.set(server, std::time::Instant::now());
+    let (text, delay) = header.line(300.);
+    assert_eq!(text.as_deref(), Some("был(а) 5 минут назад"));
+    assert!((40..=50).contains(&delay.as_secs()), "{delay:?}");
+}
+
+#[test]
 fn the_window_wakes_only_for_the_next_change_of_the_text() {
     let mut header = Header::new();
     assert_eq!(header.line(300.), (None, Duration::MAX));

@@ -29,6 +29,12 @@ pub const EDIT_KEYS: egui::EventFilter = egui::EventFilter {
     escape: true,
 };
 
+/// Whether a key which presses buttons is down. A focus given back meanwhile
+/// would let its repeats press the button which gets it.
+pub fn held(ctx: &Context) -> bool {
+    ctx.input(|i| i.key_down(Key::Enter) || i.key_down(Key::Space))
+}
+
 pub fn search_open(ctx: &Context, scope: Scope, peer: PeerId) -> bool {
     ctx.data(|d| {
         d.get_temp(search_id(scope, peer).with("open"))
@@ -589,6 +595,9 @@ mod tests {
             chats::render(ui, m, &mut settings, palette, &mut wallpaper);
         })
         .drop_without_applying_deltas();
+        // The details of a person ask for the contact list by themselves.
+        m.commands
+            .retain(|c| !matches!(c, Command::Contacts { .. }));
     }
 
     #[test]

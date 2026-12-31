@@ -15,6 +15,15 @@ pub enum GroupInfo {
     Active(GroupDetails),
 }
 
+impl GroupInfo {
+    /// Whether `Command::Mute` suits this group. A forum notifies by topic and
+    /// a community has a request of its own, so an uncertain kind is refused.
+    pub fn can_mute(&self) -> bool {
+        matches!(self, Self::Active(group)
+            if !matches!(group.kind, GroupKind::Forum | GroupKind::Community))
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct GroupDetails {
     pub kind: GroupKind,

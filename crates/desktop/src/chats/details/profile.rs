@@ -3,6 +3,7 @@
 //! and again only if the person asks. Unknown values are named as such.
 use super::super::{active_window, presence};
 use super::{Model, Palette, PeerId, card, egui};
+use crate::streamer::{HIDDEN, Hide};
 use egui::{Button, Id, Label, RichText, Ui, UiBuilder};
 use oblique_telegram::profile::{Person, Profile, Room, Subject};
 use oblique_telegram::{Failure, GroupInfo};
@@ -26,7 +27,7 @@ pub(super) fn refusal(error: Failure) -> String {
 }
 
 /// Returns true if the person asks to read the details again.
-pub(super) fn show(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
+pub(super) fn show(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId, hide: Hide) -> bool {
     let Some(details) = m.profile.details(peer) else {
         return false;
     };
@@ -45,7 +46,14 @@ pub(super) fn show(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
                 Some(GroupInfo::Active(info)) => info.members,
                 _ => None,
             };
-            Fields { p, copy, members }.all(ui, profile);
+            Fields {
+                p,
+                copy,
+                members,
+                contact: m.contacts.certain(peer),
+                hide,
+            }
+            .all(ui, profile);
         } else if let Some(error) = details.error() {
             ui.colored_label(p.danger, refusal(error));
         }
@@ -75,6 +83,9 @@ struct Fields {
     p: Palette,
     copy: bool,
     members: Option<u32>,
+    /// What the loaded list says. It also knows a change made since then.
+    contact: Option<bool>,
+    hide: Hide,
 }
 
 impl Fields {
@@ -163,6 +174,7 @@ impl Fields {
 
     fn about(&self, ui: &mut Ui, profile: &Profile, title: &str, missing: &str) {
         match &profile.about {
+            Some(_) if self.hide.name || self.hide.text => self.unknown(ui, title, HIDDEN),
             Some(about) => {
                 self.title(ui, title);
                 self.copied(ui, about, "Копировать описание");
@@ -174,6 +186,7 @@ impl Fields {
     fn usernames(&self, ui: &mut Ui, profile: &Profile) {
         let title = match profile.usernames.len() {
             0 => return self.unknown(ui, "Имя пользователя", "Не указано"),
+            _ if self.hide.name => return self.unknown(ui, "Имя пользователя", HIDDEN),
             1 => "Имя пользователя",
             _ => "Имена пользователя",
         };
@@ -186,6 +199,7 @@ impl Fields {
     fn person(&self, ui: &mut Ui, person: &Person) {
         const PHONE: &str = "Телефон";
         match &person.phone {
+            Some(_) if self.hide.name => self.unknown(ui, PHONE, HIDDEN),
             Some(phone) => {
                 self.title(ui, PHONE);
                 self.short(ui, &format!("+{}", phone.as_str()), "Копировать телефон");
@@ -197,7 +211,7 @@ impl Fields {
         if person.own || person.bot {
             return;
         }
-        let contact = if person.contact {
+        let contact = if self.contact.unwrap_or(person.contact) {
             "Есть в контактах"
         } else {
             "Нет в контактах"

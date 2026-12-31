@@ -2,7 +2,7 @@
 use super::*;
 use crate::model::fixture;
 use egui::{Context, Event, FullOutput, Key, Modifiers, PointerButton, RawInput};
-use oblique_telegram::{AccountId, Scope};
+use oblique_telegram::{AccountId, Command, Scope};
 
 fn model(n: usize) -> Model {
     let mut m = Model::new(Scope {
@@ -34,6 +34,9 @@ fn draw(ctx: &Context, m: &mut Model, size: Vec2, events: Vec<Event>) -> FullOut
         },
     );
     frame.textures_delta.clear();
+    // The details of a person ask for the contact list by themselves.
+    m.commands
+        .retain(|c| !matches!(c, Command::Contacts { .. }));
     frame
 }
 
