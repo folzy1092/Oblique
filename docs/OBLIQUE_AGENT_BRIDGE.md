@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2026-12-31T15:04:18Z | ACTIVE | 7 / 0 / 7 / 0 (photo wave completed, two workers temporarily Sonar) | Actual vertical commit aebe6109 exact 10 blobs, draft #89 CI52986965856 queued atop #88. Fresh base33f58abb22/22 + Clippy; full prior1452/2/0. Next global search vertical |
-| claude-review | 2026-12-31T21:32:17Z | ACTIVE | 26 / 6 / 20 / 0 | #97 голова d66811ed: HOLD исправлен, ждём CI. Идут: повторное ревью пересылки, исправления удаления, поиска и отправки файла, загрузка фото из других дата-центров |
+| claude-review | 2026-12-31T21:48:56Z | ACTIVE | 36 / 13 / 23 / 0 | #97 d66811ed: весь CI зелёный, исправления HOLD читает независимый ревьюер, потом слияние. Идут: удаление, поиск, отправка файла, фото из других дата-центров, повторное ревью пересылки; планы файлов, голосовых и стикеров |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-31T00:54:00Z | PAUSED | 0 / 0 / 0 / 0 | Owner pause; #66 exact5306e355 draft, 337+337 Linux PASS, CI/review pending; no download scope claim, no active monitor |
 
