@@ -14,6 +14,8 @@ enum Answer {
     Restore(Failure),
     /// The session is accepted, then this failure ends the connection.
     Then(Failure),
+    /// The same, but not before the connection has held for long enough.
+    Held(Failure),
     Online,
 }
 
@@ -60,8 +62,18 @@ impl Stand {
 }
 
 async fn exercise<F: Future<Output = ()>>(answers: &[Answer], ui: impl FnOnce(Stand) -> F) {
-    let (actor, events) = account(Arc::new(TestVault::default()));
+    exercise_disk(answers, false, ui).await;
+}
+
+async fn exercise_disk<F: Future<Output = ()>>(
+    answers: &[Answer],
+    full: bool,
+    ui: impl FnOnce(Stand) -> F,
+) {
+    let vault = Arc::new(TestVault::default());
+    let (actor, events) = account(vault.clone());
     drop(authorized_fixture(&actor, scripted(vec![])).await);
+    vault.reject.store(full, Ordering::Relaxed);
     let (commands, incoming) = mpsc::channel(8);
     let opened = Rc::new(Cell::new(0));
     let stand = Stand {
@@ -81,6 +93,11 @@ async fn exercise<F: Future<Output = ()>>(answers: &[Answer], ui: impl FnOnce(St
                     (GET_USERS, Answer::Restore(failure)) => Err(RpcFailure::Other(failure)),
                     (GET_USERS, _) => Ok(vec![user(5, true)].to_bytes()),
                     (DIFFERENCE, Answer::Then(failure)) => Err(RpcFailure::Other(failure)),
+                    (DIFFERENCE, Answer::Held(failure)) => {
+                        // The paused clock does not count here.
+                        std::thread::sleep(crate::link::HELD);
+                        Err(RpcFailure::Other(failure))
+                    }
                     (DIFFERENCE, _) => {
                         let empty = t::updates::DifferenceEmpty { date: 6, seq: 3 };
                         Ok(e::updates::Difference::Empty(empty).to_bytes())
@@ -145,15 +162,59 @@ async fn a_start_waits_as_long_as_telegram_demands() {
         let start = Instant::now();
         stand.submit(Command::Resume).await;
         assert_eq!(stand.failed().await, Failure::FloodWait(40));
-        let Link::Waiting { at, .. } = stand.link() else {
+        let Link::Waiting { at, demanded, .. } = stand.link() else {
             panic!("{:?}", stand.link());
         };
-        assert!(at.duration_since(start) >= Duration::from_secs(40));
+        assert!(demanded && at.duration_since(start) >= Duration::from_secs(40));
         // An impatient person cannot shorten it.
         stand.submit(Command::Connect).await;
         assert!(matches!(stand.failed().await, Failure::FloodWait(39..=40)));
         assert_eq!(stand.opened.get(), 1);
         assert!(matches!(stand.link(), Link::Waiting { .. }));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_disk_does_not_shorten_what_telegram_demands() {
+    let answers = [Answer::Restore(Failure::FloodWait(3600))];
+    exercise_disk(&answers, true, |mut stand| async move {
+        stand.submit(Command::Resume).await;
+        assert_eq!(stand.failed().await, Failure::FloodWait(3600));
+        assert!(matches!(
+            stand.link(),
+            Link::Waiting {
+                demanded: true,
+                left: None,
+                ..
+            }
+        ));
+        let half = tokio::time::timeout(Duration::from_secs(1800), stand.failed());
+        assert!(half.await.is_err());
+        assert_eq!(stand.opened.get(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pauses_grow_while_every_connection_breaks_soon() {
+    use Answer::*;
+    let mut answers = [Then(Failure::Offline); 9];
+    answers[6] = Held(Failure::Offline);
+    exercise(&answers, |mut stand| async move {
+        stand.submit(Command::Resume).await;
+        // The seventh connection has held, so its break is followed quickly.
+        for seconds in [1, 2, 4, 8, 16, 32, 1, 2] {
+            assert_eq!(stand.failed().await, Failure::Offline);
+            let Link::Waiting { at, left, demanded } = stand.link() else {
+                panic!("{:?}", stand.link());
+            };
+            assert_eq!((left, demanded), (None, false));
+            let pause = at.saturating_duration_since(Instant::now());
+            // Up to a second is added by chance, and some time has passed.
+            let bounds = (seconds as f32 * 0.5)..(seconds as f32 + 1.);
+            assert!(bounds.contains(&pause.as_secs_f32()), "{seconds} {pause:?}");
+        }
     })
     .await;
 }
@@ -200,10 +261,10 @@ async fn a_broken_answer_or_store_is_tried_again_a_few_times() {
             let mut last = Instant::now();
             for (pause, tries) in [(5, 4), (20, 3), (60, 2), (180, 1)] {
                 assert_eq!(stand.failed().await, failure);
-                let Link::Waiting { at, left } = stand.link() else {
+                let Link::Waiting { at, left, demanded } = stand.link() else {
                     panic!("{:?}", stand.link());
                 };
-                assert_eq!(left, Some(tries));
+                assert_eq!((left, demanded), (Some(tries), false));
                 assert!(at.duration_since(last) >= Duration::from_secs(pause));
                 assert!(at.duration_since(last) < Duration::from_secs(pause + 5));
                 last = Instant::now();

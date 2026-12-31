@@ -11,6 +11,16 @@ use oblique_telegram::{Auth, MessageId, PeerId, Scope};
 use std::collections::HashMap;
 use zeroize::Zeroizing;
 
+/// Told after unlocking. It names neither the text nor its chat.
+pub(crate) const LOST: &str = "Oblique заблокировался, и набранный текст с возможным паролем или ключом не сохранился. Такой текст хранится только в памяти.";
+
+/// Everything else in the composers has been saved by now.
+pub(crate) fn lock(m: &mut Model) {
+    if m.guard.has_transient() {
+        m.say(LOST);
+    }
+}
+
 pub fn default_enabled() -> bool {
     true
 }
@@ -60,6 +70,11 @@ impl Prompt {
     }
 
     pub fn current(&self, m: &Model) -> bool {
+        self.unchanged(m) && !m.send_requested.contains_key(&self.peer)
+    }
+
+    /// The same text with the same choices, still open in this account.
+    pub(crate) fn unchanged(&self, m: &Model) -> bool {
         self.scope == m.scope
             && self.selected == m.send_options(self.peer)
             && self.reply == m.replies.get(&self.peer).copied()
@@ -70,7 +85,6 @@ impl Prompt {
             && m.dialog(self.peer).is_some()
             && !m.group_unavailable(self.peer)
             && (m.primary == Some(self.peer) || m.secondary == Some(self.peer))
-            && !m.send_requested.contains_key(&self.peer)
     }
 }
 

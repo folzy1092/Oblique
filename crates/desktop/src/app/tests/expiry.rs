@@ -117,3 +117,13 @@ fn a_covered_window_forgets_the_laid_out_text_and_then_rests() {
     assert!(galley.upgrade().is_none());
     assert_eq!(painted, 2);
 }
+
+#[test]
+fn a_new_worker_starts_without_the_chats_closed_by_the_last_one() {
+    let (_dir, mut lab) = stand();
+    let news = vec![(PEER, true)];
+    let scope = lab.app.model.scope;
+    lab.app.model.ingest(scope, tg::Event::Sharing(news));
+    lab.app.worker_lost(&lab.ctx.clone(), tg::Failure::Stopped);
+    assert!(lab.app.model.closed_sharing.is_empty());
+}

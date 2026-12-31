@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Older messages come while the person scrolls up. Nothing else asks for
 //! them: neither a page which has just arrived nor an idle pane near the top.
-use super::{Palette, active_window};
+use super::Palette;
 use crate::model::Timeline;
 use eframe::egui::{self, Align, Layout, Rect, Sense, Ui, UiBuilder, scroll_area, vec2};
 
@@ -18,6 +18,14 @@ pub struct Older {
     row: bool,
     offset: f32,
     dragged: bool,
+    bar: bool,
+}
+
+impl Older {
+    /// The scroll bar was held in the last frame.
+    pub(super) fn bar(&self) -> bool {
+        self.bar
+    }
 }
 
 /// The way for the keyboard and after a failure. True asks for a page.
@@ -43,10 +51,11 @@ pub(super) fn row(ui: &mut Ui, t: &mut Timeline, p: Palette) -> bool {
     ui.small_button("Предыдущие сообщения").clicked()
 }
 
-/// The history takes the wheel for itself, so ask before it is shown.
+/// The history takes the wheel for itself, so ask before it is shown. The
+/// system may turn the wheel over a window which has no keyboard focus.
 pub(super) fn wheel_up(ui: &Ui, area: Rect) -> bool {
     ui.rect_contains_pointer(area)
-        && ui.input(|i| active_window(i) && i.smooth_scroll_delta().y > 0.)
+        && ui.input(|i| i.viewport().visible() != Some(false) && i.smooth_scroll_delta().y > 0.)
 }
 
 /// Whether the person has just scrolled up close to the first loaded row.
@@ -58,10 +67,20 @@ pub(super) fn wanted<R>(
 ) -> bool {
     let y = scroll.state.clamped_offset().y;
     let up = y < std::mem::replace(&mut t.older.offset, y);
+    // Nothing moves under a finger at the first row, and a short history has
+    // no area to drag either.
+    let finger = ui.input(|i| {
+        let start = i.pointer.press_origin().filter(|_| i.any_touches())?;
+        let down = i.pointer.is_decidedly_dragging() && i.pointer.delta().y > 0.;
+        scroll.inner_rect.contains(start).then_some(down)
+    });
     let held = [scroll.id.with(1_usize), scroll.id.with("area")];
-    let scrolled = if held.iter().any(|&id| ui.ctx().is_being_dragged(id)) {
+    // It takes the pointer before the first points count as a drag.
+    let bar = ui.ctx().read_response(held[0]);
+    t.older.bar = bar.is_some_and(|bar| bar.is_pointer_button_down_on());
+    let scrolled = if finger.is_some() || held.iter().any(|&id| ui.ctx().is_being_dragged(id)) {
         // A page under a held scroll bar would pull the text away from it.
-        t.older.dragged |= up;
+        t.older.dragged |= up || (y <= 0. && finger == Some(true));
         false
     } else {
         // What a finger has set in motion goes on after its release.

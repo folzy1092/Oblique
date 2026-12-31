@@ -215,6 +215,11 @@ impl Plan {
         self.settled.insert(peer);
     }
 
+    /// Telegram does not show this chat, or no attempt to ask for it is left.
+    pub(super) fn given_up(&self, peer: PeerId) -> bool {
+        self.settled.contains(&peer) || self.chats.refused() && self.chats.0.is_none()
+    }
+
     /// No attempt is left. Only the user, a change or a new connection helps.
     pub(crate) fn refused(&self) -> bool {
         self.retry.refused() || self.chats.refused()
@@ -702,11 +707,7 @@ impl Model {
             return;
         }
         match action {
-            Action::Refresh(scope) if scope == self.scope => {
-                self.folders.plan.outdated();
-                self.folders.plan.settled = HashSet::new();
-                self.folders.plan.complete = false;
-            }
+            Action::Refresh(scope) if scope == self.scope => self.folders.plan.outdated(),
             Action::Choose(scope, id) if scope == self.scope => {
                 if self.folders.book.selected(scope) != Some(id) {
                     self.folders.release(&[]);

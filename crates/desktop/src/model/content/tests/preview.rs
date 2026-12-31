@@ -170,6 +170,27 @@ fn the_last_message_which_is_left_stands_in_the_list() {
 }
 
 #[test]
+fn after_a_gap_the_list_shows_what_has_arrived_since() {
+    let mut m = setup();
+    m.ingest(m.scope, Event::HistoryReset { peer: Some(PEER) });
+    for id in [6, 7] {
+        live(&mut m, text(PEER, id, None));
+    }
+    deleted(&mut m, None, 7);
+    assert_eq!(state(&m, PEER).0, "строка 6");
+    // The page after the gap has a newer revision of it.
+    let mut newer = text(PEER, 6, None);
+    newer.text = "правка".into();
+    history(&mut m, PEER, vec![text(PEER, 4, None), newer]);
+    assert_eq!(state(&m, PEER).0, "правка");
+    let mut m = setup();
+    m.ingest(m.scope, Event::HistoryReset { peer: Some(PEER) });
+    live(&mut m, text(PEER, 7, None));
+    deleted(&mut m, None, 7);
+    assert_eq!(state(&m, PEER).0, "");
+}
+
+#[test]
 fn a_filter_finds_the_chat_by_the_message_which_is_left() {
     let mut m = setup();
     live(&mut m, text(PEER, 6, None));
@@ -335,4 +356,7 @@ fn a_private_chat_closes_and_opens_as_the_worker_says() {
     assert!(m.closed_sharing.contains(&PEER));
     m.ingest(m.scope, Event::Auth(Auth::Login));
     assert!(m.closed_sharing.is_empty());
+    // It can come before the window knows that the sign-in is complete.
+    told(&mut m, true);
+    assert!(m.closed_sharing.contains(&PEER));
 }

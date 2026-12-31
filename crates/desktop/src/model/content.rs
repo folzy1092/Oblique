@@ -110,11 +110,10 @@ impl Model {
 
     /// The message in the list has gone. Show the last one which is still here.
     pub(super) fn earlier_preview(&mut self, peer: PeerId) -> bool {
-        let last = match (self.indices.get(&peer), self.timelines.get(&peer)) {
-            (Some(&index), Some(t)) if !t.refreshing_head => t.rows.back().map(|row| (index, row)),
-            _ => None,
+        let (Some(&index), Some(t)) = (self.indices.get(&peer), self.timelines.get(&peer)) else {
+            return false;
         };
-        let Some((index, row)) = last else {
+        let Some(row) = t.rows.back() else {
             return false;
         };
         let (preview, head) = (row.preview(), row.head());

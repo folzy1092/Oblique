@@ -13,7 +13,19 @@ fn within_limit(rows: usize, updates: usize, encrypted: usize) -> bool {
 /// Evidence of delivery before reconciliation suppresses superseded rows.
 /// Exists for one page only. Never retain the originals or their contents.
 #[derive(Default)]
-pub(super) struct NewIncoming(HashMap<(crate::PeerId, crate::MessageId), bool>);
+pub(super) struct NewIncoming {
+    rows: HashMap<(crate::PeerId, crate::MessageId), Evidence>,
+    /// There was a page at all, whatever it brings.
+    pub(super) missed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Evidence {
+    /// Every copy says that this delivery is the first one.
+    new: bool,
+    /// And that it came from somebody else.
+    incoming: bool,
+}
 
 impl NewIncoming {
     pub(super) fn common(page: &e::updates::Difference, from: i32) -> Self {
@@ -31,7 +43,7 @@ impl NewIncoming {
                 d.new_encrypted_messages.len(),
                 &d.intermediate_state,
             ),
-            Empty(_) | TooLong(_) => return Self::default(),
+            Empty(_) | TooLong(_) => return Self::missed(),
         };
         let e::updates::State::State(state) = state;
         Self::collect(rows, updates, encrypted, from, state.pts, false)
@@ -39,10 +51,17 @@ impl NewIncoming {
 
     pub(super) fn channel(page: &e::updates::ChannelDifference, from: i32) -> Self {
         let e::updates::ChannelDifference::Difference(d) = page else {
-            return Self::default();
+            return Self::missed();
         };
         // validate_page verifies the exact requested channel before delivery.
         Self::collect(&d.new_messages, &d.other_updates, 0, from, d.pts, true)
+    }
+
+    fn missed() -> Self {
+        Self {
+            missed: true,
+            ..Self::default()
+        }
     }
 
     fn collect(
@@ -53,7 +72,7 @@ impl NewIncoming {
         through: i32,
         channel: bool,
     ) -> Self {
-        let mut result = Self::default();
+        let mut result = Self::missed();
         if from < 0 || through <= from || !within_limit(rows.len(), updates.len(), encrypted) {
             return result;
         }
@@ -78,23 +97,41 @@ impl NewIncoming {
     }
 
     fn observe(&mut self, row: &e::Message, channel: bool, fresh: bool) {
-        let e::Message::Message(m) = row else { return };
-        if m.id <= 0 || matches!(m.peer_id, e::Peer::Channel(_)) != channel {
+        let (id, peer, out) = match row {
+            e::Message::Message(m) => (m.id, &m.peer_id, m.out),
+            e::Message::Service(m) => (m.id, &m.peer_id, m.out),
+            e::Message::Empty(_) => return,
+        };
+        if id <= 0 || matches!(peer, e::Peer::Channel(_)) != channel {
             return;
         }
-        let Ok(peer) = chats::peer_id(&m.peer_id) else {
+        let Ok(peer) = chats::peer_id(peer) else {
             return;
         };
         // Contradictory copies never establish a new incoming delivery,
         // regardless of the order in which the two vectors were populated.
-        let confirmed = fresh && !m.out;
-        *self.0.entry((peer, crate::MessageId(m.id))).or_insert(true) &= confirmed;
+        let row = self.rows.entry((peer, crate::MessageId(id)));
+        let row = row.or_insert(Evidence {
+            new: true,
+            incoming: true,
+        });
+        row.new &= fresh;
+        row.incoming &= fresh && !out;
+    }
+
+    /// Whether the message has just been delivered, if this page tells.
+    pub(super) fn delivered(&self, message: &crate::Message) -> Option<bool> {
+        let row = self.rows.get(&(message.peer, message.id));
+        row.map(|row| row.new)
     }
 
     pub(super) fn contains(&self, message: &crate::Message) -> bool {
         message.edited
             && !message.outgoing
-            && self.0.get(&(message.peer, message.id)) == Some(&true)
+            && self
+                .rows
+                .get(&(message.peer, message.id))
+                .is_some_and(|row| row.incoming)
     }
 }
 
@@ -111,11 +148,12 @@ struct Versions {
 impl Versions {
     fn winner(&self) -> Option<usize> {
         match (self.edit, self.snapshot) {
-            (Some((emptied, _, date, edit)), Some((at, _, snapshot))) => {
+            (Some((_, _, date, edit)), Some((at, _, snapshot))) => {
                 // A snapshot can already contain a later revision. With no
-                // proof of that, keep the explicit edit, even at zero pts. The
-                // limits of the other copy are not lost with it.
-                if !emptied && date > 0 && at > date {
+                // proof of that, keep the explicit edit, even at zero pts. An
+                // edit that empties the message has no date. The limits of the
+                // other copy are not lost with it.
+                if date > 0 && at > date {
                     Some(snapshot)
                 } else {
                     Some(edit)

@@ -15,6 +15,7 @@ struct Stand {
     ctx: egui::Context,
     m: Model,
     time: f64,
+    focused: bool,
     shapes: Vec<egui::epaint::ClippedShape>,
 }
 
@@ -30,6 +31,7 @@ fn stand(newest: i32) -> Stand {
         ctx: Default::default(),
         m,
         time: 0.,
+        focused: true,
         shapes: vec![],
     };
     stand.answer(newest);
@@ -41,7 +43,7 @@ impl Stand {
     fn frame(&mut self, events: Vec<Event>) {
         self.time += 1. / 60.;
         let input = egui::RawInput {
-            focused: true,
+            focused: self.focused,
             time: Some(self.time),
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 700.))),
             events,
@@ -90,6 +92,36 @@ impl Stand {
                 modifiers: Default::default(),
             },
         ]);
+    }
+
+    fn finger(&mut self, pos: Pos2, phase: egui::TouchPhase) {
+        let mut events = vec![
+            Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos,
+                force: None,
+            },
+            Event::PointerMoved(pos),
+        ];
+        if phase != egui::TouchPhase::Move {
+            events.push(Event::PointerButton {
+                pos,
+                pressed: phase == egui::TouchPhase::Start,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            });
+        }
+        self.frame(events);
+    }
+
+    /// One movement of a finger over six frames.
+    fn swipe(&mut self, from: Pos2, y: f32) {
+        self.finger(from, egui::TouchPhase::Start);
+        for step in 1..=6 {
+            self.finger(from + vec2(0., y * step as f32), egui::TouchPhase::Move);
+        }
     }
 
     fn requests(&self) -> usize {
@@ -216,6 +248,19 @@ fn a_short_history_asks_only_when_scrolled_up() {
 }
 
 #[test]
+fn the_wheel_works_over_a_window_without_the_keyboard() {
+    let mut s = stand(500);
+    s.m.commands.clear();
+    s.focused = false;
+    s.climb();
+    // Reading them does not count as long as another window is in front.
+    assert_eq!(s.m.commands.len(), 1);
+    s.answer(450);
+    s.rest();
+    assert_eq!(s.requests(), 0);
+}
+
+#[test]
 fn the_wheel_over_the_list_of_chats_belongs_to_the_list() {
     let mut s = stand(500);
     s.climb();
@@ -313,41 +358,22 @@ fn the_text_stays_in_its_place_while_a_page_comes() {
 #[test]
 fn a_flick_asks_on_its_way_and_a_finger_which_rests_does_not() {
     let mut s = stand(500);
-    let finger = |s: &mut Stand, pos: Pos2, phase| {
-        let mut events = vec![Event::Touch {
-            device_id: egui::TouchDeviceId(1),
-            id: egui::TouchId(1),
-            phase,
-            pos,
-            force: None,
-        }];
-        events.push(Event::PointerMoved(pos));
-        if phase != egui::TouchPhase::Move {
-            events.push(Event::PointerButton {
-                pos,
-                pressed: phase == egui::TouchPhase::Start,
-                button: egui::PointerButton::Primary,
-                modifiers: Default::default(),
-            });
-        }
-        s.frame(events);
-    };
     let from = pos2(HAND.x, 150.);
     // The window learns from the first touch that it can be dragged.
-    finger(&mut s, from, egui::TouchPhase::Start);
-    finger(&mut s, from, egui::TouchPhase::End);
+    s.finger(from, egui::TouchPhase::Start);
+    s.finger(from, egui::TouchPhase::End);
     s.rest();
     let place = |s: &Stand| s.rows()[0].clone();
     let before = place(&s);
-    finger(&mut s, from, egui::TouchPhase::Start);
+    s.finger(from, egui::TouchPhase::Start);
     for step in 1..=6 {
         let pos = from + vec2(0., step as f32 * 60.);
-        finger(&mut s, pos, egui::TouchPhase::Move);
+        s.finger(pos, egui::TouchPhase::Move);
     }
     // The text follows the finger, still more than three screens away.
     assert_ne!(place(&s), before);
     assert_eq!(s.requests(), 0);
-    finger(&mut s, from + vec2(0., 420.), egui::TouchPhase::End);
+    s.finger(from + vec2(0., 420.), egui::TouchPhase::End);
     assert_eq!(s.requests(), 0);
     s.rest();
     assert_eq!(s.requests(), 1);
@@ -371,4 +397,35 @@ fn a_held_scroll_bar_asks_after_its_release() {
     s.press(pos2(bar.x, top), false);
     s.rest();
     assert_eq!(s.requests(), 1);
+}
+
+#[test]
+fn a_finger_pulls_older_messages_into_a_short_history() {
+    let mut s = stand(500);
+    let t = s.m.timelines.get_mut(&PEER).unwrap();
+    let rows: Vec<_> = t.rows.iter().rev().take(3).cloned().collect();
+    *t = Default::default();
+    t.page(PEER, rows);
+    s.rest();
+    let from = pos2(HAND.x, 300.);
+    // Up means newer, and a tap means nothing.
+    s.swipe(from, -30.);
+    s.finger(from - vec2(0., 180.), egui::TouchPhase::End);
+    s.finger(from, egui::TouchPhase::Start);
+    s.finger(from, egui::TouchPhase::End);
+    s.rest();
+    assert_eq!(s.requests(), 0);
+    s.swipe(from, 40.);
+    assert_eq!(s.requests(), 0);
+    s.finger(from + vec2(0., 240.), egui::TouchPhase::End);
+    s.rest();
+    assert_eq!(s.requests(), 1);
+    // The list of chats has fingers of its own.
+    s.m.commands.clear();
+    s.m.timelines.get_mut(&PEER).unwrap().loading = false;
+    let list = pos2(120., 300.);
+    s.swipe(list, 40.);
+    s.finger(list + vec2(0., 240.), egui::TouchPhase::End);
+    s.rest();
+    assert_eq!(s.requests(), 0);
 }

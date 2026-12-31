@@ -359,8 +359,7 @@ pub(super) fn jump(ctx: &egui::Context, m: &mut Model, peer: PeerId, id: Message
     // Same local anchor and transient highlight as a search result. Leave
     // the other pane, focused composer, outbox and read cursor alone.
     t.passive = true;
-    t.anchor = Some((id, 0.));
-    t.restore = true;
+    t.begin_at(id);
     t.reset_search();
     chat_keys::show_search(ctx, m.scope, peer, false);
     let highlight = Id::unique(("found-row", m.scope, peer));

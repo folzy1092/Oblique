@@ -25,6 +25,7 @@ pub struct Extra {
     pub scheduled: bool,
     /// Only with `Kind::Photo`, and only if its shape is known.
     pub picture: Option<Arc<Picture>>,
+    pub delivery: crate::Delivery,
 }
 
 /// What the chat list has to know about the message which its preview shows.
@@ -198,6 +199,34 @@ impl Kind {
             Self::Unsupported => "Этот вид сообщений пока не поддерживается".into(),
             Self::Call(line) | Self::Service(line) => line.as_ref().into(),
         }
+    }
+
+    /// The same without anything of the message itself, such as a file name or
+    /// a length. Empty for a text and for a line which says what has happened.
+    pub fn bare(&self) -> Cow<'static, str> {
+        let none = || "".into();
+        let bare = match self {
+            Self::Video { .. } => Self::Video { seconds: 0 },
+            Self::Voice { .. } => Self::Voice { seconds: 0 },
+            Self::Round { .. } => Self::Round { seconds: 0 },
+            Self::Audio { .. } => Self::Audio { name: none() },
+            Self::Sticker { .. } => Self::Sticker { emoji: none() },
+            Self::File { .. } => Self::File { name: none() },
+            Self::Link { .. } => Self::Link { page: none() },
+            Self::Venue { .. } => Self::Location,
+            Self::Contact { .. } => Self::Contact { name: none() },
+            Self::Poll { .. } => Self::Poll { question: none() },
+            Self::Checklist { .. } => Self::Checklist { title: none() },
+            Self::Dice { .. } => Self::Dice {
+                emoji: none(),
+                value: 0,
+            },
+            Self::Game { .. } => Self::Game { title: none() },
+            Self::Invoice { .. } => Self::Invoice { title: none() },
+            Self::Call(_) | Self::Service(_) => Self::Text,
+            other => other.clone(),
+        };
+        bare.line().into_owned().into()
     }
 
     /// Only this line may stand for the message. Its content stays closed.
@@ -559,6 +588,7 @@ pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
         expires: expires(m.date, m.ttl_period),
         scheduled: m.out && m.from_scheduled,
         picture,
+        delivery: Default::default(),
     };
     (extra, text)
 }
