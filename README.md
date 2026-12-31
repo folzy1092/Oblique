@@ -198,12 +198,44 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 ## Контакты
 
 Кнопка с адресной книгой на боковой панели открывает контакты текущего
-аккаунта Telegram. Список загружается при первом открытии, есть поиск по
-имени. Нажмите на контакт, чтобы перейти в его чат. Если чат ещё не загружен
-в список диалогов, под именем будет пометка, и открыть его пока нельзя.
+аккаунта Telegram. Список загружается при первом открытии или вместе с панелью
+сведений личного чата, есть поиск по имени. Нажмите на контакт, чтобы перейти в его чат. Если чата ещё нет в
+загруженной части списка, Oblique запросит у Telegram только его и поставит
+строку после загруженных чатов. Если переписки ещё не было, откроется пустой
+чат, где можно написать первое сообщение. При ошибке на странице появится
+её причина и кнопка «Повторить». Сам Oblique запрос не повторяет.
 
-Oblique не читает адресную книгу компьютера и не сохраняет контакты на диск.
-Время последнего посещения, добавление и удаление контактов пока недоступны.
+В том же поле можно найти человека по точному имени: `@имя`, `имя` или ссылка
+`t.me/имя`. Пока вы не нажмёте кнопку поиска, набранное не отправляется.
+Найденного человека или бота можно открыть в чате. Для группы и канала Oblique
+пока показывает только название.
+
+Добавить в контакты можно найденного человека или собеседника из панели
+сведений личного чата. Имя и фамилию перед добавлением можно изменить. Если
+ваши настройки скрывают номер телефона от этого человека, окно предложит его
+показать. По умолчанию эта отметка снята. Крестик в строке или клавиша Delete
+удаляет контакт после подтверждения, чат при этом остаётся. Если Telegram не
+подтвердил изменение, Oblique ничего не повторит сам: обновите список контактов.
+Если список не загружается, в сведениях чата есть **Проверить этот контакт**.
+
+Oblique не читает адресную книгу компьютера и не сохраняет список контактов на
+диск. Если вы запросили чат с человеком, его ID и ключ доступа без имени
+останутся в файле сеанса, как для любого загруженного чата, даже если вы затем
+выбрали другой. Время последнего посещения и добавление по номеру телефона
+пока недоступны.
+
+Кнопка «Новая группа» на этой странице создаёт обычную группу. Отметьте до
+199 контактов, введите название до 128 символов и нажмите «Создать». После
+подтверждения Telegram группа появится в списке чатов и откроется. Если
+Telegram кого-то не добавил, Oblique покажет имена, но не станет приглашать
+этих людей другим способом. После отказа выбор и название сохраняются для новой
+попытки. Если ответа нет, группа могла быть создана: переподключитесь и
+проверьте список чатов, прежде чем повторять. Oblique не отправляет запрос
+повторно. Пока ответа нет, сменить аккаунт нельзя. Если заблокировать профиль,
+результат будет показан после разблокировки. Выбор и название хранятся только
+в памяти до блокировки, выхода или смены аккаунта. Таймер автоудаления из
+настроек Telegram новой группе не передаётся. Фото, ссылки-приглашения,
+супергруппы и каналы пока недоступны.
 
 ## Быстрое переключение аккаунтов
 
@@ -246,14 +278,14 @@ Oblique этот файл не откроют. **Экспортировать н
 Оба варианта показывают состав файла перед сохранением. Файл не зашифрован.
 В него не входят аккаунты, переписка, адрес прокси и сохранённая коллекция.
 
-Для 222 настроек есть правила переноса. С интерфейсом связаны 45 из них, включая
+Для 222 настроек есть правила переноса. С интерфейсом связан 61 параметр, включая
 режим, акцент имени, точный счётчик непрочитанных, форму и скругление аватара,
 некоторые размеры, прозрачность и параметры
 анимированных обоев. В разделе «Ввод и правки» можно убрать уголок сообщения.
 Тема, фон и время на снимке сообщений выбираются в окне снимка.
 Если вы переносили настройки в более старой версии Oblique, проверьте вручную
-уголок сообщения, параметры снимка, пружинное движение, остановку фона
-в неактивном окне и облегчённый фон. Старая версия могла сохранить их в журнале,
+уголок сообщения, параметры снимка, режим стримера, пружинное движение,
+остановку фона в неактивном окне и облегчённый фон. Старая версия могла сохранить их в журнале,
 не применяя к оформлению. Экспорт записывает то, что действует сейчас. Чтобы применить
 сохранённые значения, нажмите «Откатить перенос» и откройте тот же файл ещё раз.
 
@@ -272,6 +304,24 @@ Oblique этот файл не откроют. **Экспортировать н
 предстоящие изменения перед нажатием «Завершить прерванный откат».
 Для разных тестовых версий используйте отдельные профили ОС. Старые сборки
 не читают [новую отметку о сохранении расположения панелей][migration].
+
+## Режим стримера
+
+Включите **Настройки → Безопасность сообщений → Режим стримера**, чтобы скрыть
+имена, аватары и сообщения на экране. По умолчанию скрывается только список
+чатов. В разделе «Что скрывать» можно распространить режим на открытый чат,
+контакты, поиск, сведения и окна подтверждения, а также выбрать части для
+личных чатов, ботов, групп и каналов. Пока режим включён, в боковой панели есть кнопка
+с перечёркнутым глазом для его выключения.
+
+Скрытые вложения и опросы не открываются, а снимок скрытого сообщения сделать нельзя.
+Чтобы переслать сообщение в чат со скрытым именем, сначала выключите режим.
+
+Режим меняет только показ. Поле ввода, поисковый запрос, текст открытой правки, сведения
+об аккаунтах и скопированный текст остаются видимыми. Oblique пока не отличает
+ботов от людей и не поддерживает исключения для отдельных чатов. Пункт
+«Не показывать окно на записи экрана» просит об этом систему в Windows и macOS.
+Проверьте запись перед эфиром.
 
 ## Параметры отправки
 
@@ -397,9 +447,27 @@ Distribution builds reject lab flags. Standard builds run with
 `cargo run --locked -p oblique`.
 
 The address book button in the side rail lists this account's Telegram
-contacts, with a search by name. A contact opens its chat once that chat is in
-the loaded list. Oblique never reads the computer's address book and keeps the
-contacts in memory only. Last seen times, adding and removing are not available.
+contacts, with a search by name. The details of a private chat load this list as
+well. Choosing a contact opens its chat. If the
+loaded part of the list does not contain that chat, Oblique asks Telegram for
+this one chat and puts it after the loaded ones. Without any messages yet, an
+empty chat opens for the first one. A failure is explained on the page and
+repeated only on request.
+
+The same field finds somebody by an exact public name: `@name`, `name` or a
+`t.me/name` link. Nothing typed leaves the computer until the search button is
+pressed. A person or a bot can then be opened as a chat. Groups and channels are
+only named, because opening them this way is not available yet. A person found
+this way, or the other side of an open private chat, can be added to contacts.
+The window shows the names, which can be changed. If your privacy settings hide
+your phone number from this person, it offers to show the number, and this choice
+is off at first. The cross in a contact's row or the Delete key removes one
+contact after a confirmation, and the chat stays. An unconfirmed change is never
+repeated by itself: Oblique calls the result unknown and offers to load the list
+again. If the list cannot be loaded, the details of the chat can check this person. Oblique never reads the computer's address book and keeps the contact list
+in memory only. Once you ask for a person's chat, that person's ID and access key,
+without the name, stay in the session file as for any loaded chat, even if you then
+choose another one. Last seen times and adding by phone number are not available.
 
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded
@@ -437,12 +505,13 @@ set or the current appearance, including manual edits. The new v3 display file
 is unencrypted. It excludes the account roster, network address, local history
 and separate presets. Older builds cannot read v3. Use separate test OS users
 across versions. Older readers may reject an overlay journal from this build.
-45 of the 222 typed preferences have runtime bindings. If you imported
+61 of the 222 typed preferences have runtime bindings. If you imported
 settings with an older build, check these manually. That build may have only
 recorded them:
 
 - the message tail under **Ввод и правки**
 - the theme, background and time options in the snapshot window
+- streamer mode under **Безопасность сообщений**
 - spring motion, pausing the wallpaper in an inactive window and the light
   wallpaper mode
 

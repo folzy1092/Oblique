@@ -72,8 +72,7 @@ impl Model {
         } else {
             return true;
         };
-        self.error = true;
-        self.notice = Some(warning.into());
+        self.warn(warning);
         false
     }
 

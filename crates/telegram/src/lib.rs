@@ -9,11 +9,13 @@ mod auth;
 mod authors;
 mod calls;
 mod chats;
+pub mod contact_edit;
 pub mod contact_projection;
 mod contacts;
 pub mod dialog_mute;
 mod documents;
 mod forward;
+mod group_create;
 mod groups;
 mod mute;
 mod mute_change;
@@ -21,10 +23,15 @@ mod notify_defaults;
 pub use calls::IncomingCall;
 pub use contacts::Contact;
 pub use documents::{Document, DocumentKind};
+pub use group_create::{
+    GroupCreation, MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, NewGroup, NotAdded, group_title,
+};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
 mod outbox;
+mod peer_dialog;
+pub mod people_search;
 // The independently tested contract includes unsupported types and future
 // adapters; this first vertical deliberately admits only ordinary polls.
 #[allow(dead_code)]
@@ -226,6 +233,26 @@ pub enum Command {
     Contacts {
         request: u64,
     },
+    /// Find somebody by an exact public name, or add or remove one contact.
+    Person {
+        request: u64,
+        ask: people_search::Ask,
+    },
+    /// Find one private chat which no loaded page contains.
+    PeerDialog {
+        request: u64,
+        peer: PeerId,
+    },
+    /// One explicitly confirmed ordinary group with exactly these people and
+    /// this cleaned name. A revoked ticket prevents submission, but cannot
+    /// retract an RPC already sent to Telegram.
+    CreateGroup {
+        request: u64,
+        scope: Scope,
+        people: Vec<PeerId>,
+        title: String,
+        ticket: std::sync::Weak<()>,
+    },
     History {
         peer: PeerId,
         request: u64,
@@ -394,6 +421,9 @@ pub enum Event {
         archived: bool,
         error: Failure,
     },
+    /// The person who signed in, whose own chat is Saved Messages. Sent before
+    /// the answer to `Command::NotifyDefaults`, even when that one fails.
+    Owner(PeerId),
     /// Presentation only, like `DialogMute`. Replaces all three categories.
     NotifyDefaults(NotifyDefaults),
     /// The user did not ask for them. Only the end of a session needs a message.
@@ -406,6 +436,25 @@ pub enum Event {
     ContactsFailed {
         request: u64,
         error: Failure,
+    },
+    /// The only answer to this request about a person.
+    Person {
+        request: u64,
+        result: Result<people_search::Answer, Failure>,
+    },
+    /// One row outside the pages. It never moves their continuation points.
+    PeerDialog {
+        request: u64,
+        dialog: Dialog,
+    },
+    PeerDialogFailed {
+        request: u64,
+        error: Failure,
+    },
+    /// The only answer to an explicit request for a new group.
+    GroupCreation {
+        request: u64,
+        outcome: GroupCreation,
     },
     /// Presentation only. Never changes notification delivery or send options.
     DialogMute {
@@ -873,6 +922,7 @@ impl Telegram {
         }
         if matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
+            || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
         {
             return Err(Failure::Stale);
         }
@@ -991,6 +1041,9 @@ pub enum FailureScope {
     UnreadMark(u64, PeerId),
     Removal(u64, PeerId),
     Contacts(u64),
+    PeerDialog(u64),
+    GroupCreation(u64),
+    Person(u64),
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
@@ -1048,6 +1101,15 @@ impl FailureScope {
                 result: Err(error),
             },
             Self::Contacts(request) => Event::ContactsFailed { request, error },
+            Self::PeerDialog(request) => Event::PeerDialogFailed { request, error },
+            Self::GroupCreation(request) => Event::GroupCreation {
+                request,
+                outcome: GroupCreation::failed(error),
+            },
+            Self::Person(request) => Event::Person {
+                request,
+                result: Err(error),
+            },
             Self::Send(peer, request) => Event::SendFailed {
                 peer,
                 request,
@@ -1072,6 +1134,9 @@ impl Command {
             Self::MarkUnread { request, peer, .. } => FailureScope::UnreadMark(request, peer),
             Self::RemoveChat { request, peer, .. } => FailureScope::Removal(request, peer),
             Self::Contacts { request } => FailureScope::Contacts(request),
+            Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
+            Self::CreateGroup { request, .. } => FailureScope::GroupCreation(request),
+            Self::Person { request, .. } => FailureScope::Person(request),
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {
                 peer, id, request, ..
@@ -1104,6 +1169,14 @@ impl Command {
                 (5..=15).contains(&number.len()) && number.as_bytes().iter().all(u8::is_ascii_digit)
             }
             Self::SubmitCode(code) => (1..=128).contains(&code.len()) && !code.trim().is_empty(),
+            Self::PeerDialog { request, peer } => *request > 0 && peer.0 > 0,
+            Self::CreateGroup {
+                request,
+                people,
+                title,
+                ..
+            } => *request > 0 && group_create::valid(people, title),
+            Self::Person { request, ask } => *request > 0 && ask.valid(),
             Self::SubmitPassword(pass) => (1..=1024).contains(&pass.len()),
             Self::Search { query, before, .. } => {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
@@ -1203,6 +1276,7 @@ impl Drop for Command {
             | Self::DeleteForMe {
                 expected: value, ..
             }
+            | Self::CreateGroup { title: value, .. }
             | Self::Send { text: value, .. } => value.zeroize(),
             Self::Edit { expected, text, .. } => {
                 expected.zeroize();

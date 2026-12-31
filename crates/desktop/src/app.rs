@@ -103,6 +103,8 @@ pub struct App {
     wallpaper: oblique_wallpaper::Wallpaper,
     local: Option<Local>,
     model: Model,
+    /// Advice about an unknown result waits here until its account is open again.
+    advice: std::collections::HashMap<u64, String>,
     client: Option<Telegram>,
     player: oblique_media::Player,
     job: Option<Receiver<JobResult>>,
@@ -174,6 +176,7 @@ impl App {
             updates: Default::default(),
             wallpaper: Default::default(),
             model,
+            advice: Default::default(),
             local: None,
             client: None,
             player: Default::default(),
@@ -245,9 +248,14 @@ impl App {
             self.setup = None;
         }
         self.overview = Default::default();
+        self.model.contacts.leave();
+        self.model.leave_group();
         self.page = page;
     }
     fn back(&mut self) {
+        if self.page == Page::Contacts && self.model.group_back() {
+            return;
+        }
         let page = if self.model.auth == Auth::Authorized {
             Page::Chats
         } else if self.local.is_some() {
@@ -300,13 +308,22 @@ impl App {
         self.model.draft_changed = false;
         true
     }
+    fn keep_advice(&mut self) {
+        if let Some(advice) = self.model.last_advice() {
+            self.advice.insert(self.model.scope.account.0, advice);
+        }
+    }
     fn reset_slot(&mut self, slot: u64) {
         self.diagnostics = Default::default();
+        self.keep_advice();
         self.settings.active = slot;
         self.model = Model::new(Scope {
             account: AccountId(slot),
             generation: self.model.scope.generation + 1,
         });
+        if let Some(advice) = self.advice.remove(&slot) {
+            self.model.recall_advice(advice);
+        }
         self.read_error = false;
         self.go(Page::Login);
     }
@@ -391,7 +408,9 @@ impl App {
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
             crate::chats::removal::withdraw(&mut self.model);
+            self.model.revoke_contact_change();
             crate::chats::poll::cancel(&mut self.model);
+            self.model.revoke_group();
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
@@ -400,6 +419,12 @@ impl App {
         {
             self.model
                 .fail("Дождитесь подтверждения отправки и выберите аккаунт ещё раз.");
+            return;
+        }
+        // The answer would find neither its account nor its screen.
+        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_)) && self.model.new_group.busy()
+        {
+            self.model.fail(crate::model::new_group::WAIT);
             return;
         }
         if self.job.is_some()
@@ -578,7 +603,9 @@ impl App {
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
         crate::chats::removal::withdraw(&mut self.model);
+        self.model.revoke_contact_change();
         crate::chats::poll::cancel(&mut self.model);
+        self.keep_advice();
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -662,6 +689,7 @@ impl App {
         self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
+        self.keep_advice();
         self.model = Model::new(Scope {
             account: AccountId(1),
             generation: self.model.scope.generation + 1,
@@ -744,12 +772,38 @@ impl App {
                     }),
                 ),
                 Command::Contacts { request } => {
-                    let contacts = crate::model::fixture::contacts(&self.model);
+                    let contacts = crate::contacts::lab::contacts(&self.model);
                     self.model
                         .ingest(scope, tg::Event::Contacts { request, contacts });
                 }
+                Command::Person { request, ref ask } => {
+                    let result = Ok(crate::contacts::lab::answer(&mut self.model, ask));
+                    self.model
+                        .ingest(scope, tg::Event::Person { request, result });
+                }
+                Command::PeerDialog { request, peer } => {
+                    let dialog = crate::contacts::lab::dialog(&self.model, peer);
+                    self.model
+                        .ingest(scope, tg::Event::PeerDialog { request, dialog });
+                }
+                Command::CreateGroup {
+                    request,
+                    ref people,
+                    ref title,
+                    ref ticket,
+                    ..
+                } if ticket.strong_count() > 0 => {
+                    let outcome = crate::model::fixture::group(request, title, people);
+                    self.model
+                        .ingest(scope, tg::Event::GroupCreation { request, outcome });
+                }
                 Command::History { peer, .. } => {
-                    crate::model::fixture::populate(&mut self.model, peer, 35)
+                    let empty = self
+                        .model
+                        .dialog(peer)
+                        .is_some_and(|d| d.top_message.0 == 0);
+                    let rows = if empty { 0 } else { 35 };
+                    crate::model::fixture::populate(&mut self.model, peer, rows)
                 }
                 Command::Read {
                     peer,
@@ -1457,6 +1511,7 @@ impl App {
             dirty |= self.settings.theme.motion_controls(ui);
         });
         ui.strong("Безопасность сообщений");
+        dirty |= self.settings.theme.streamer.controls(ui);
         dirty |= ui
             .checkbox(
                 &mut self.settings.paste_guard,
@@ -1922,6 +1977,7 @@ impl App {
                         ui.label("Сначала проверьте неподтверждённые сообщения.");
                     } else if p.action(ui, "Завершить этот сеанс", false).clicked()
                     {
+                        self.model.drop_group();
                         self.submit(Command::Logout);
                         self.back();
                     }
@@ -1968,9 +2024,12 @@ impl eframe::App for App {
         if let Some(account) = account {
             account.apply(self, ctx);
         }
+        // An unlocked or imported profile may have brought its own choice.
+        self.settings.theme.streamer.protect(ctx);
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        crate::streamer::Streamer::cover(&ctx);
         if self.pending.is_some() || self.protection.is_some() || self.joining {
             // A panicking worker may not get to issue a repaint.
             ctx.request_repaint_after(Duration::from_millis(150));
@@ -2172,6 +2231,7 @@ impl eframe::App for App {
             );
             crate::actions::confirm(&ctx, &mut self.model, p);
             crate::chats::removal::show(&ctx, &mut self.model, p);
+            crate::contacts::new_group::report(&ctx, &mut self.model, p);
             match action {
                 Some(chats::Route::Player) => self.go(Page::Player),
                 Some(chats::Route::Accounts) => self.go(Page::Accounts),
@@ -2223,6 +2283,7 @@ impl eframe::App for App {
                         });
                 });
         }
+        crate::contacts::window::show(&ctx, &mut self.model, p);
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.model.request_notify_defaults();
@@ -2268,7 +2329,9 @@ mod tests {
     mod login;
     mod migration_layout;
     mod network;
+    mod new_group;
     mod notify_defaults;
+    mod streamer;
 
     struct Lab {
         ctx: egui::Context,

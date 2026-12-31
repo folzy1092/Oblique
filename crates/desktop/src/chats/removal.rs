@@ -91,18 +91,11 @@ impl Kind {
     }
 }
 
-const LEAVE_UNKNOWN: &str =
+pub(crate) const LEAVE_UNKNOWN: &str =
     "Неизвестно, вышли ли вы из чата. Проверьте список чатов, прежде чем повторять.";
-const DELETE_UNKNOWN: &str = "Неизвестно, удалился ли чат. Часть переписки могла исчезнуть. \
+pub(crate) const DELETE_UNKNOWN: &str = "Неизвестно, удалился ли чат. Часть переписки могла исчезнуть. \
                               Проверьте чат, прежде чем повторять.";
 const UNSENT: &str = "В чате есть неотправленные сообщения. Сначала отправьте или удалите их.";
-
-/// The advice at the end of a notice which has to survive later errors.
-pub(crate) fn advice(notice: Option<&str>) -> Option<&'static str> {
-    let all = [super::forward::UNCERTAIN, LEAVE_UNKNOWN, DELETE_UNKNOWN];
-    all.into_iter()
-        .find(|text| notice.is_some_and(|n| n.ends_with(text)))
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Offer {
@@ -194,7 +187,7 @@ pub(super) fn ask(m: &mut Model, peer: PeerId, kind: Kind) {
     }
     let title = Zeroizing::new(d.title.clone());
     if m.unsent(peer) {
-        m.tell(true, UNSENT);
+        m.warn(UNSENT);
         return;
     }
     let mut others = m.dialogs.iter().filter(|other| other.peer != peer);
@@ -218,15 +211,12 @@ fn accept(m: &mut Model) {
         return;
     }
     if m.unsent(r.peer) {
-        m.tell(true, UNSENT);
+        m.warn(UNSENT);
         return;
     }
     // This request is going to have an answer of its own.
-    let old = advice(m.notice.as_deref());
-    if [LEAVE_UNKNOWN, DELETE_UNKNOWN].map(Some).contains(&old) {
-        m.error = false;
-        m.notice = None;
-    }
+    m.drop_advice(LEAVE_UNKNOWN);
+    m.drop_advice(DELETE_UNKNOWN);
     let (request, ticket) = (m.next_edit_request(), Arc::new(()));
     m.commands.push(Command::RemoveChat {
         request,
@@ -273,7 +263,7 @@ pub(crate) fn cancel(m: &mut Model) {
     let queued =
         |c: &Command| matches!(c, Command::RemoveChat { request: id, .. } if *id == request);
     if !m.commands.iter().any(queued) {
-        m.tell(true, r.kind.unknown());
+        m.warn(r.kind.unknown());
     }
 }
 
@@ -294,7 +284,8 @@ pub(crate) fn finished(m: &mut Model, request: u64, peer: PeerId, result: Result
         m.forget_chat(peer);
     }
     use Failure::*;
-    let text = match result {
+    let good = result.is_ok();
+    let text: String = match result {
         Ok(gone) => kind.done(gone).into(),
         Err(Stale | State) => "Запрос не отправлен: подключение изменилось.".into(),
         Err(Changed) => "Чат изменился, поэтому ничего не сделано.".into(),
@@ -311,7 +302,7 @@ pub(crate) fn finished(m: &mut Model, request: u64, peer: PeerId, result: Result
         // Everything else can also happen after Telegram has done it.
         Err(_) => kind.unknown().into(),
     };
-    m.tell(result.is_err(), text);
+    if good { m.say(text) } else { m.warn(text) }
 }
 
 /// Long enough for the second click of a double click on the menu item, and to

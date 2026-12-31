@@ -323,6 +323,9 @@ pub(super) mod tests {
             )
             .drop_without_applying_deltas();
         }
+        // The details of a person ask for the contact list by themselves.
+        m.commands
+            .retain(|c| !matches!(c, Command::Contacts { .. }));
         m.commands
             .iter()
             .filter_map(|c| match c {

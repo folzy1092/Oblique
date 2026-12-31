@@ -93,7 +93,7 @@ impl Model {
         match result {
             Ok(marked) => self.unread_marked(peer, Some(marked)),
             Err(Failure::Unconfirmed) => {
-                self.tell(true, "Telegram не подтвердил отметку. Выберите её ещё раз.");
+                self.warn("Telegram не подтвердил отметку. Выберите её ещё раз.");
                 self.unread_marked(peer, None);
             }
             Err(error) => self.network_error(error),

@@ -571,7 +571,7 @@ layer	kind	symbol	id	consumer
 233	type	contactBirthday	1d998733	binding only
 233	type	contactStatus	16d9703b	binding only
 233	rpc	contacts.acceptContact	f831a20f	binding only
-233	rpc	contacts.addContact	d9ba2e54	binding only
+233	rpc	contacts.addContact	d9ba2e54	contact_edit.rs
 233	rpc	contacts.block	2e2e8734	binding only
 233	rpc	contacts.blockFromReplies	29a8962c	binding only
 233	type	contacts.blocked	ade1591	binding only
@@ -580,7 +580,7 @@ layer	kind	symbol	id	consumer
 233	type	contacts.contacts	eae87e42	binding only
 233	type	contacts.contactsNotModified	b74ba9d2	binding only
 233	rpc	contacts.deleteByPhones	1013fd9e	binding only
-233	rpc	contacts.deleteContacts	96a0e00	binding only
+233	rpc	contacts.deleteContacts	96a0e00	contact_edit.rs
 233	rpc	contacts.editCloseFriends	ba6705f0	binding only
 233	rpc	contacts.exportContactToken	f8654027	binding only
 233	rpc	contacts.exportNoPaidMessagesToken	83c586ae	binding only
@@ -601,7 +601,7 @@ layer	kind	symbol	id	consumer
 233	rpc	contacts.resetSaved	879537f1	binding only
 233	rpc	contacts.resetTopPeerRating	1ae373ac	binding only
 233	rpc	contacts.resolvePhone	8af94344	binding only
-233	rpc	contacts.resolveUsername	725afbbc	binding only
+233	rpc	contacts.resolveUsername	725afbbc	people_search.rs
 233	type	contacts.resolvedPeer	7f077ad9	binding only
 233	rpc	contacts.search	5f58d0f	binding only
 233	rpc	contacts.setBlocked	94c65c76	binding only
@@ -1280,7 +1280,7 @@ layer	kind	symbol	id	consumer
 233	rpc	messages.composeRichMessageWithAI	8d7ae6af	binding only
 233	type	messages.composedMessageWithAI	90d7adfa	binding only
 233	type	messages.composedRichMessageWithAI	4c4537c8	binding only
-233	rpc	messages.createChat	92ceddd4	binding only
+233	rpc	messages.createChat	92ceddd4	group_create.rs
 233	rpc	messages.createForumTopic	2f98c3d5	binding only
 233	rpc	messages.declineUrlAuth	35436bbc	binding only
 233	rpc	messages.deleteChat	5bd0ee50	binding only
@@ -1404,7 +1404,7 @@ layer	kind	symbol	id	consumer
 233	rpc	messages.getOnlines	6e2be050	binding only
 233	rpc	messages.getOutboxReadDate	8c4bfe5d	binding only
 233	rpc	messages.getPaidReactionPrivacy	472455aa	binding only
-233	rpc	messages.getPeerDialogs	e470bcfd	binding only
+233	rpc	messages.getPeerDialogs	e470bcfd	peer_dialog.rs
 233	rpc	messages.getPeerSettings	efd9a6a2	binding only
 233	rpc	messages.getPersonalChannelHistory	55fb0996	binding only
 233	rpc	messages.getPinnedDialogs	d6b94df2	binding only

@@ -119,12 +119,11 @@ impl Model {
                 requested = true;
             }
         }
-        let notice = if requested {
+        self.warn(if requested {
             "Часть обновлений пропущена. Загружаем историю заново."
         } else {
             "Часть обновлений пропущена. История обновится при открытии чата."
-        };
-        self.tell(true, notice);
+        });
     }
 
     // A snapshot is not a new incoming message. Update the preview and the
