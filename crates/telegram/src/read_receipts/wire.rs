@@ -8,9 +8,35 @@
 
 use grammers_client::tl::{enums as e, types as t};
 
-use crate::{MessageId, PeerId, Scope};
+use crate::{GroupInfo, GroupKind, MessageId, PeerId, Scope};
 
-use super::{Change, Key, PeerKind, Receipt, Source, Ticket};
+use super::{Change, Key, Mark, PeerKind, Receipt, Source, Ticket};
+
+/// This is authoritative peer metadata, never guessed from signed IDs.
+/// User must explicitly exclude Saved Messages and other special chats.
+#[derive(Clone, Copy)]
+pub(crate) enum Eligibility<'a> {
+    User { ordinary: bool },
+    Group(&'a GroupInfo),
+}
+
+impl Eligibility<'_> {
+    fn kind(self) -> Option<PeerKind> {
+        match self {
+            Self::User { ordinary: true } => Some(PeerKind::User),
+            Self::Group(GroupInfo::Active(g))
+                if !g.protected && !g.community && g.role.is_some() =>
+            {
+                match g.kind {
+                    GroupKind::Group => Some(PeerKind::BasicGroup),
+                    GroupKind::Supergroup => Some(PeerKind::Supergroup),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
 
 pub(crate) struct Admission {
     key: Key,
@@ -23,11 +49,11 @@ impl Admission {
     pub(crate) fn new(
         scope: Scope,
         peer: PeerId,
-        kind: PeerKind,
+        eligibility: Eligibility<'_>,
         ticket: Ticket,
-        allowed: bool,
     ) -> Option<Self> {
-        if !allowed || kind == PeerKind::Broadcast {
+        let kind = eligibility.kind()?;
+        if ticket.lifetime == 0 {
             return None;
         }
         let key = Key::new(scope.account.0, scope.generation, peer.0, kind)?;
@@ -50,12 +76,28 @@ impl Admission {
         raw: &e::Peer,
         source: Source,
         max: MessageId,
-        still_allowed: bool,
+        current: Eligibility<'_>,
     ) -> Change {
-        if !still_allowed || !self.accepts_peer(raw) {
+        // Rights and peer-kind transitions must invalidate pending admissions,
+        // even if access is restored before a queued response returns.
+        if current.kind() != Some(self.key.kind) {
+            if receipt.ticket() == self.ticket {
+                receipt.revoke();
+            }
+            return Change::Rejected;
+        }
+        if !self.accepts_peer(raw) {
             return Change::Rejected;
         }
         receipt.observe(self.ticket, source, max.0)
+    }
+
+    /// Invoke on every authoritative metadata/rights change, even if no
+    /// receipt update is pending. Never restore old state after a denial.
+    pub(crate) fn revalidate(&self, receipt: &mut Receipt, current: Eligibility<'_>) {
+        if current.kind() != Some(self.key.kind) && receipt.ticket() == self.ticket {
+            receipt.revoke();
+        }
     }
 
     /// Take only Dialog.read_outbox_max_id. Inbound read counts or absent
@@ -64,15 +106,40 @@ impl Admission {
         &self,
         receipt: &mut Receipt,
         raw: &t::Dialog,
-        still_allowed: bool,
+        current: Eligibility<'_>,
     ) -> Change {
+        if !self.accepts_peer(&raw.peer) {
+            return Change::Rejected;
+        }
+        if raw.view_forum_as_messages {
+            if receipt.ticket() == self.ticket {
+                receipt.revoke();
+            }
+            return Change::Rejected;
+        }
         self.apply(
             receipt,
             &raw.peer,
             Source::DialogSnapshot,
             MessageId(raw.read_outbox_max_id),
-            still_allowed,
+            current,
         )
+    }
+
+    /// Display only an ordinary outgoing row. Topic-scoped rows never
+    /// consume the dialog-wide watermark, even during metadata transitions.
+    pub(crate) fn mark(
+        &self,
+        receipt: &Receipt,
+        message: MessageId,
+        current: Eligibility<'_>,
+        eligible: bool,
+        topic_scoped: bool,
+    ) -> Mark {
+        if receipt.ticket() != self.ticket || current.kind() != Some(self.key.kind) {
+            return Mark::Unknown;
+        }
+        receipt.mark(self.key, message.0, eligible && !topic_scoped)
     }
 
     /// Only call from the existing ordered and validated update path.
@@ -81,7 +148,7 @@ impl Admission {
         &self,
         receipt: &mut Receipt,
         raw: &e::Update,
-        still_allowed: bool,
+        current: Eligibility<'_>,
     ) -> Option<Change> {
         let (peer, source, max) = match raw {
             e::Update::ReadHistoryOutbox(u) => (u.peer.clone(), Source::HistoryOutbox, u.max_id),
@@ -95,15 +162,54 @@ impl Admission {
             ),
             _ => return None,
         };
-        Some(self.apply(receipt, &peer, source, MessageId(max), still_allowed))
+        Some(self.apply(receipt, &peer, source, MessageId(max), current))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AccountId;
-    use crate::read_receipts::Mark;
+    use crate::{AccountId, GroupDetails, GroupRole};
+
+    const USER: Eligibility<'static> = Eligibility::User { ordinary: true };
+    const DENIED: Eligibility<'static> = Eligibility::User { ordinary: false };
+
+    fn group(kind: GroupKind) -> GroupInfo {
+        GroupInfo::Active(GroupDetails {
+            kind,
+            members: Some(5),
+            role: Some(GroupRole::Member),
+            protected: false,
+            admin: Box::new([]),
+            personal: None,
+            defaults: None,
+            community: false,
+        })
+    }
+
+    fn dialog(peer: e::Peer, inbox: i32, outbox: i32) -> t::Dialog {
+        t::Dialog {
+            pinned: false,
+            unread_mark: false,
+            view_forum_as_messages: false,
+            peer,
+            top_message: 99,
+            read_inbox_max_id: inbox,
+            read_outbox_max_id: outbox,
+            unread_count: 0,
+            unread_mentions_count: 0,
+            unread_reactions_count: 0,
+            unread_poll_votes_count: 0,
+            notify_settings: t::PeerNotifySettings {
+                show_previews: None, silent: None, mute_until: None,
+                ios_sound: None, android_sound: None, other_sound: None,
+                stories_muted: None, stories_hide_sender: None,
+                stories_ios_sound: None, stories_android_sound: None,
+                stories_other_sound: None,
+            }.into(),
+            pts: None, draft: None, folder_id: None, ttl_period: None,
+        }
+    }
 
     fn scope(generation: u64) -> Scope {
         Scope {
@@ -130,27 +236,23 @@ mod tests {
     fn actual_history_update_is_scoped_and_positive() {
         let k = Key::new(1, 1, 42, PeerKind::User).unwrap();
         let mut r = Receipt::new(k).unwrap();
-        let a = Admission::new(scope(1), PeerId(42), PeerKind::User, r.ticket(), true).unwrap();
+        let a = Admission::new(scope(1), PeerId(42), USER, r.ticket()).unwrap();
         assert_eq!(
-            a.update(&mut r, &history(43, 9), true),
+            a.update(&mut r, &history(43, 9), USER),
             Some(Change::Rejected)
         );
         assert_eq!(
-            a.update(&mut r, &history(42, 0), true),
-            Some(Change::Rejected)
-        );
-        assert_eq!(
-            a.update(&mut r, &history(42, 9), false),
+            a.update(&mut r, &history(42, 0), USER),
             Some(Change::Rejected)
         );
         assert_eq!(r.mark(k, 1, true), Mark::Unknown);
         assert_eq!(
-            a.update(&mut r, &history(42, 9), true),
+            a.update(&mut r, &history(42, 9), USER),
             Some(Change::Advanced)
         );
         assert_eq!(r.mark(k, 9, true), Mark::Read);
         assert_eq!(
-            a.update(&mut r, &history(42, 8), true),
+            a.update(&mut r, &history(42, 8), USER),
             Some(Change::Unchanged)
         );
     }
@@ -160,17 +262,19 @@ mod tests {
         let peer = PeerId(-1_000_000_000_004);
         let k = Key::new(1, 1, peer.0, PeerKind::Supergroup).unwrap();
         let mut r = Receipt::new(k).unwrap();
-        let a = Admission::new(scope(1), peer, PeerKind::Supergroup, r.ticket(), true).unwrap();
+        let g = group(GroupKind::Supergroup);
+        let eligible = Eligibility::Group(&g);
+        let a = Admission::new(scope(1), peer, eligible, r.ticket()).unwrap();
         assert_eq!(
-            a.update(&mut r, &channel(i64::MIN, 9), true),
+            a.update(&mut r, &channel(i64::MIN, 9), eligible),
             Some(Change::Rejected)
         );
         assert_eq!(
-            a.update(&mut r, &channel(5, 9), true),
+            a.update(&mut r, &channel(5, 9), eligible),
             Some(Change::Rejected)
         );
         assert_eq!(
-            a.update(&mut r, &channel(4, 9), true),
+            a.update(&mut r, &channel(4, 9), eligible),
             Some(Change::Advanced)
         );
         assert_eq!(r.mark(k, 9, true), Mark::Read);
@@ -180,12 +284,12 @@ mod tests {
     fn captured_admission_cannot_be_reused_after_reset() {
         let k = Key::new(1, 1, 42, PeerKind::User).unwrap();
         let r = Receipt::new(k).unwrap();
-        let a = Admission::new(scope(1), PeerId(42), PeerKind::User, r.ticket(), true).unwrap();
-        assert!(Admission::new(scope(2), PeerId(42), PeerKind::User, r.ticket(), true).is_none());
-        assert!(Admission::new(scope(1), PeerId(42), PeerKind::User, r.ticket(), false).is_none());
+        let a = Admission::new(scope(1), PeerId(42), USER, r.ticket()).unwrap();
+        assert!(Admission::new(scope(2), PeerId(42), USER, r.ticket()).is_none());
+        assert!(Admission::new(scope(1), PeerId(42), DENIED, r.ticket()).is_none());
         let mut recreated = r.invalidate().unwrap();
         assert_eq!(
-            a.update(&mut recreated, &history(42, 20), true),
+            a.update(&mut recreated, &history(42, 20), USER),
             Some(Change::Rejected)
         );
         assert_eq!(recreated.mark(k, 1, true), Mark::Unknown);
@@ -195,15 +299,15 @@ mod tests {
     fn snapshot_zero_is_distinct_from_unknown_and_negative() {
         let k = Key::new(1, 1, 42, PeerKind::User).unwrap();
         let mut r = Receipt::new(k).unwrap();
-        let a = Admission::new(scope(1), PeerId(42), PeerKind::User, r.ticket(), true).unwrap();
-        let raw = t::PeerUser { user_id: 42 }.into();
+        let a = Admission::new(scope(1), PeerId(42), USER, r.ticket()).unwrap();
+        let raw: e::Peer = t::PeerUser { user_id: 42 }.into();
         assert_eq!(
-            a.apply(&mut r, &raw, Source::DialogSnapshot, MessageId(-1), true),
+            a.snapshot(&mut r, &dialog(raw.clone(), 99, -1), USER),
             Change::Rejected
         );
         assert_eq!(r.mark(k, 1, true), Mark::Unknown);
         assert_eq!(
-            a.apply(&mut r, &raw, Source::DialogSnapshot, MessageId(0), true),
+            a.snapshot(&mut r, &dialog(raw, 99, 0), USER),
             Change::Advanced
         );
         assert_eq!(r.mark(k, 1, true), Mark::NotReached);
@@ -212,8 +316,52 @@ mod tests {
     #[test]
     fn broadcast_never_admitted() {
         let peer = PeerId(-1_000_000_000_004);
-        let k = Key::new(1, 1, peer.0, PeerKind::Broadcast).unwrap();
+        let k = Key::new(1, 1, peer.0, PeerKind::Supergroup).unwrap();
         let r = Receipt::new(k).unwrap();
-        assert!(Admission::new(scope(1), peer, PeerKind::Broadcast, r.ticket(), true).is_none());
+        for kind in [GroupKind::Broadcast, GroupKind::Forum, GroupKind::Community, GroupKind::Gigagroup] {
+            let g = group(kind);
+            assert!(Admission::new(scope(1), peer, Eligibility::Group(&g), r.ticket()).is_none());
+        }
+    }
+    #[test]
+    fn protected_and_unknown_groups_are_denied() {
+        let peer = PeerId(-1_000_000_000_004);
+        let k = Key::new(1, 1, peer.0, PeerKind::Supergroup).unwrap();
+        let r = Receipt::new(k).unwrap();
+        let mut protected = group(GroupKind::Supergroup);
+        if let GroupInfo::Active(g) = &mut protected {
+            g.protected = true;
+        }
+        for g in [protected, GroupInfo::Partial, GroupInfo::Unavailable, GroupInfo::Left, GroupInfo::Inactive, GroupInfo::Migrated] {
+            assert!(Admission::new(scope(1), peer, Eligibility::Group(&g), r.ticket()).is_none());
+        }
+    }
+
+    #[test]
+    fn forum_and_rights_transition_retires_group_watermark_and_old_ticket() {
+        let peer = PeerId(-1_000_000_000_004);
+        let k = Key::new(1, 1, peer.0, PeerKind::Supergroup).unwrap();
+        let mut r = Receipt::new(k).unwrap();
+        let ordinary = group(GroupKind::Supergroup);
+        let allowed = Eligibility::Group(&ordinary);
+        let forum = group(GroupKind::Forum);
+        let a = Admission::new(scope(1), peer, allowed, r.ticket()).unwrap();
+        assert_eq!(a.update(&mut r, &channel(4, 9), allowed), Some(Change::Advanced));
+        assert_eq!(a.mark(&r, MessageId(9), allowed, true, true), Mark::Unknown);
+        assert_eq!(a.mark(&r, MessageId(9), Eligibility::Group(&forum), true, false), Mark::Unknown);
+        a.revalidate(&mut r, Eligibility::Group(&forum));
+        assert_eq!(r.mark(k, 9, true), Mark::Unknown);
+        assert!(Admission::new(scope(1), peer, Eligibility::Group(&forum), r.ticket()).is_none());
+        assert_eq!(a.update(&mut r, &channel(4, 12), allowed), Some(Change::Rejected));
+        let next = Admission::new(scope(1), peer, allowed, r.ticket()).unwrap();
+        let discussion: e::Update = t::UpdateReadChannelDiscussionOutbox {
+            channel_id: 4, top_msg_id: 1, read_max_id: 20,
+        }.into();
+        assert_eq!(next.update(&mut r, &discussion, allowed), None);
+        let mut d = dialog(t::PeerChannel { channel_id: 4 }.into(), 99, 20);
+        d.view_forum_as_messages = true;
+        assert_eq!(next.snapshot(&mut r, &d, allowed), Change::Rejected);
+        assert_eq!(r.mark(k, 9, true), Mark::Unknown);
+        assert_eq!(next.update(&mut r, &channel(4, 30), allowed), Some(Change::Rejected));
     }
 }
