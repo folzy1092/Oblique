@@ -130,7 +130,6 @@ struct ProjectedPage {
     rows: Vec<(i32, bool)>,
     total: Option<usize>,
     full: bool,
-    incomplete: bool,
 }
 
 pub(crate) struct Pages {
@@ -221,16 +220,11 @@ impl Pages {
             return Err(Failure::Protocol);
         }
         let mut rows = Vec::with_capacity(raw.len());
-        let mut incomplete = false;
         for message in raw {
             let (peer, id) = chats::row_key(message);
-            let Some(peer) = peer else {
-                // A peerless empty row cannot establish identity or a safe
-                // continuation. Stop at this partial page, never grant it.
-                incomplete = true;
-                continue;
-            };
-            if chats::peer_id(peer)?.0 != self.key.peer {
+            // An anonymous deleted row could be a stricter duplicate of
+            // any already admitted ID. Its ownership cannot be inferred.
+            if chats::peer_id(peer.ok_or(Failure::Protocol)?)?.0 != self.key.peer {
                 return Err(Failure::Protocol);
             }
             let visible = matches!(message, e::Message::Message(_))
@@ -238,12 +232,7 @@ impl Pages {
                 && eligible(message);
             rows.push((id, visible));
         }
-        Ok(ProjectedPage {
-            rows,
-            total,
-            full: full || incomplete,
-            incomplete,
-        })
+        Ok(ProjectedPage { rows, total, full })
     }
 
     fn add(

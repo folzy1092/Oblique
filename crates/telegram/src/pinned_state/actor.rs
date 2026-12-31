@@ -80,8 +80,7 @@ fn preview(
     let text = if hidden {
         String::new()
     } else {
-        m.message.chars().filter(|c| !c.is_control() && !matches!(*c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-            .take(160).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+        crate::authors::one_line(&m.message, 160)
     };
     Some(PinPreview {
         id: MessageId(m.id),
@@ -413,27 +412,33 @@ impl Actor {
                 self.gate(wire, current, admitted).await?;
                 exact_group(&full.chats, self.peer, Kind::BasicGroup).map_err(semantic)?;
                 let e::ChatFull::Full(info) = full.full_chat else {
-                    return Err(Failure::Denied);
+                    return Err(Failure::Unconfirmed);
                 };
+                if info.id != chat_id {
+                    return Err(Failure::Unconfirmed);
+                }
+                if info.ttl_period.is_some() {
+                    return Err(Failure::Denied);
+                }
                 let e::ChatParticipants::Participants(participants) = info.participants else {
-                    return Err(Failure::Denied);
+                    return Err(Failure::Unconfirmed);
                 };
-                if info.id != chat_id
-                    || info.ttl_period.is_some()
-                    || participants.chat_id != chat_id
-                    || participants.participants.len() > 10_000
-                    || participants
-                        .participants
-                        .iter()
-                        .filter(|p| match p {
-                            e::ChatParticipant::Participant(p) => p.user_id == self.owner,
-                            e::ChatParticipant::Creator(p) => p.user_id == self.owner,
-                            e::ChatParticipant::Admin(p) => p.user_id == self.owner,
-                        })
-                        .count()
-                        != 1
-                {
-                    return Err(Failure::Denied);
+                if participants.chat_id != chat_id || participants.participants.len() > 10_000 {
+                    return Err(Failure::Unconfirmed);
+                }
+                let members = participants
+                    .participants
+                    .iter()
+                    .filter(|p| match p {
+                        e::ChatParticipant::Participant(p) => p.user_id == self.owner,
+                        e::ChatParticipant::Creator(p) => p.user_id == self.owner,
+                        e::ChatParticipant::Admin(p) => p.user_id == self.owner,
+                    })
+                    .count();
+                match members {
+                    0 => return Err(Failure::Denied),
+                    1 => (),
+                    _ => return Err(Failure::Unconfirmed),
                 }
             }
             Kind::Channel => {
@@ -446,12 +451,15 @@ impl Actor {
                 let e::Chat::Channel(chat) =
                     exact_group(&full.chats, self.peer, Kind::Channel).map_err(semantic)?
                 else {
-                    return Err(Failure::Denied);
+                    return Err(Failure::Unconfirmed);
                 };
                 let e::ChatFull::ChannelFull(info) = full.full_chat else {
-                    return Err(Failure::Denied);
+                    return Err(Failure::Unconfirmed);
                 };
-                if info.id != chat.id || info.ttl_period.is_some() {
+                if info.id != chat.id {
+                    return Err(Failure::Unconfirmed);
+                }
+                if info.ttl_period.is_some() {
                     return Err(Failure::Denied);
                 }
             }
@@ -516,10 +524,14 @@ impl Actor {
             let result = async {
                 self.gate(wire, current, admitted).await?;
                 let request = wire::request(key, input.clone(), offset).map_err(semantic)?;
-                let response = wire
-                    .checked_read_origin(&request)
-                    .await
-                    .map_err(read_error)?;
+                let response = wire.checked_read_origin(&request).await.map_err(|error| {
+                    match read_error(error) {
+                        Failure::Denied | Failure::UnknownPeer | Failure::Changed => {
+                            Failure::Unconfirmed
+                        }
+                        other => other,
+                    }
+                })?;
                 self.gate(wire, current, admitted).await?;
                 page_rights(&response, self.peer, key.kind).map_err(semantic)?;
                 // Accept the validated page before another await, so any
