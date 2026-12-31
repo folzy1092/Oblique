@@ -22,17 +22,40 @@ fn foreign(label: &str) -> bool {
 }
 
 /// The alphabet of a letter. None for a sign which can look like the end of
-/// a name, also if it counts as a letter.
+/// a name, also if it counts as a letter, and for whatever is not known here.
 fn alphabet(c: char) -> Option<u8> {
     Some(match c {
-        // These three look like a slash.
-        'ノ' | '〳' | '丿' | '\u{a700}'..='\u{a7ff}' => return None,
+        // Vowels of Hindi and Thai are not letters by themselves.
+        '\u{900}'..='\u{963}' | '\u{966}'..='\u{96f}' | '\u{971}'..='\u{97f}' => 6,
+        '\u{e01}'..='\u{e3a}' | '\u{e40}'..='\u{e4e}' | '\u{e50}'..='\u{e59}' => 7,
+        // The apostrophe inside of Ukrainian words.
+        '\u{2bc}' => 2,
+        // These two look like a slash.
+        'ノ' | '丿' => return None,
         c if !c.is_alphanumeric() => return None,
         ..='\u{24f}' | '\u{1e00}'..='\u{1eff}' => 0,
         '\u{370}'..='\u{3ff}' | '\u{1f00}'..='\u{1fff}' => 1,
         '\u{400}'..='\u{52f}' => 2,
-        _ => 3,
+        '\u{530}'..='\u{58f}' => 3,
+        '\u{590}'..='\u{5ff}' => 4,
+        '\u{600}'..='\u{6ff}' | '\u{750}'..='\u{77f}' => 5,
+        '\u{10a0}'..='\u{10ff}' => 8,
+        '\u{ac00}'..='\u{d7a3}' => 9,
+        '々' | '\u{3041}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' => 10,
+        _ => return None,
     })
+}
+
+/// Whether the name on the screen is the one which opens. The standard drops
+/// blank letters without a word and turns others into new ones.
+fn written(named: &str, host: &str) -> bool {
+    let typed = named.rsplit('@').next().unwrap_or(named);
+    let typed = typed.split(':').next().unwrap_or(typed);
+    // A capital I among small letters is a small l for everybody who reads it.
+    let mixed =
+        |label: &str| label.contains(char::is_lowercase) && label.chars().skip(1).any(|c| c == 'I');
+    let lower = typed.to_lowercase();
+    !typed.split('.').any(mixed) && (lower == host || lower == idna::domain_to_unicode(host).0)
 }
 
 /// Whether a part of a name has only letters of one alphabet.
@@ -88,12 +111,14 @@ impl Address {
             .host_str()
             .filter(|host| !host.is_empty() && (whole || host.contains('.')))?;
         // A computer can be written as one number, which tells nobody anything.
-        let named = text.split_once("://").map_or(text, |(_, rest)| rest);
+        let named = scheme
+            .filter(|_| whole)
+            .map_or(text, |scheme| &text[scheme.len() + 3..]);
         let named = named.split(['/', '?', '#', '\\']).next()?;
         let unclear = match url.host()? {
             Host::Ipv4(ip) => !named.contains(&ip.to_string()),
             Host::Ipv6(_) => false,
-            Host::Domain(_) => imitates(host),
+            Host::Domain(_) => imitates(host) || !written(named, host),
         };
         let doubtful = unclear || !url.username().is_empty() || url.password().is_some();
         Self::short(url, doubtful)
@@ -311,6 +336,22 @@ mod tests {
             "http://2130706433/",
             "http://2130706433/?127.0.0.1",
             "http://0x7f.1/",
+            "2130706433/?u=https://127.0.0.1/",
+            // Blank letters, which the name of the site loses.
+            "https://bank.ru\u{3164}\u{3164}.example.org/",
+            "https://bank.ru\u{ffa0}\u{ffa0}.example.org/",
+            "https://bank.ru\u{115f}\u{1160}.example.org/",
+            "https://банк.рф\u{3164}\u{3164}.пример.рф/",
+            "https://bank.ru\u{ad}.example.org/",
+            // Letters which become other ones.
+            "https://ſacebook.com/login",
+            "https://bank.ru。example.org/",
+            "https://%65xample.org/",
+            // They look like a slash.
+            "https://银行.中国ⳇ登录.例子.中国/",
+            "https://银行.中国ノ登录.例子.中国/",
+            // A capital I looks like a small l.
+            "https://www.paypaI.com/",
             // Letters of two alphabets.
             "https://сбербαнк.рф/",
             "https://bank.example=login.example.org/",
@@ -332,6 +373,19 @@ mod tests {
             "https://www.пример.укр/",
             "https://пример.онлайн/",
             "https://банк-24.рф/",
+            "https://Example.ORG:443/",
+            "https://Instagram.com/a",
+            "https://IBM.com/",
+            "https://ПРИМЕР.РФ/",
+            "https://обʼєкт.укр/",
+            "https://παράδειγμα.ελ/",
+            "https://דוגמה.קום/",
+            "https://مثال.مصر/",
+            "https://हिन्दी.भारत/",
+            "https://รถยนต์.ไทย/",
+            "https://例子.中国/",
+            "https://例え.コム/",
+            "https://예시.한국/",
             "https://my_site.example.org/",
             "http://[::1]/",
         ] {
