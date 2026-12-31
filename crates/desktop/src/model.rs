@@ -1496,8 +1496,7 @@ impl Model {
             }
             Event::PeerDialog { request, dialog } => self.found_dialog(request, dialog),
             Event::PeerDialogFailed { request, error } => self.lookup_failed(request, error),
-            _ if self.auth != Auth::Authorized => (),
-            Event::Presence(changes) => return self.profile.told(changes),
+            // Said once, so it must not be lost in any state.
             Event::Sharing(chats) => {
                 for (peer, closed) in chats {
                     if closed {
@@ -1507,6 +1506,8 @@ impl Model {
                     }
                 }
             }
+            _ if self.auth != Auth::Authorized => (),
+            Event::Presence(changes) => return self.profile.told(changes),
             Event::Profile {
                 request,
                 peer,

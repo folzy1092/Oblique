@@ -1134,6 +1134,8 @@ impl App {
         // No more completions can arrive. Apply the offline transition before
         // exposing reconnect so cached rows, requests and consent are revoked.
         self.client = None;
+        // The next worker starts without these facts and tells only news.
+        self.model.closed_sharing.clear();
         self.player = Default::default();
         self.login_form = Default::default();
         self.entry.zeroize();

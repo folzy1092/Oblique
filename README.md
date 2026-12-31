@@ -216,8 +216,9 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 Защищённое сообщение можно прочитать, но нельзя скопировать, переслать
 или добавить на снимок. То же касается всего личного чата, если вы или
 собеседник запретили копировать и пересылать сообщения. Oblique узнаёт
-об этом из события в чате и из подробностей о собеседнике. До этого
-запрещает сам Telegram: он отклоняет пересылку, снимок и загрузку файла.
+об этом из события в чате и из подробностей о собеседнике. До этого текст
+в таком чате ещё можно скопировать, а перед пересылкой, снимком и загрузкой
+файла Oblique каждый раз спрашивает Telegram.
 
 Сообщение с автоудалением исчезает из окна и из памяти Oblique в свой срок
 по часам Telegram, а пока они неизвестны, по часам компьютера. В автономном
@@ -579,9 +580,10 @@ One-time media, paid media, stories and restricted messages stay a neutral line.
 A protected message can be read, but not copied, forwarded or put into a
 snapshot. The same holds for a whole private chat in which you or the other
 person has forbidden it. Oblique learns this from the event in the chat and from
-the details of the person. A message with an auto-delete timer leaves the window
-and the memory of Oblique in time, by Telegram's clock, or by the clock of the
-computer until Telegram's is known.
+the details of the person. Until then a text can still be copied there, while
+forwarding, a snapshot and a file download ask Telegram each time. A message
+with an auto-delete timer leaves the window and the memory of Oblique in time,
+by Telegram's clock, or by the clock of the computer until Telegram's is known.
 
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded
