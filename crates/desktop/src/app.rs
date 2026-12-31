@@ -616,7 +616,7 @@ impl App {
         let store = local.store.clone();
         let add = !self.settings.slots.contains(&prepared.settings.active);
         // Even a panic while joining must leave no authorized screen behind.
-        self.model.forget_facts();
+        self.model.forget_account_facts();
         self.desk.submitted(&Command::Disconnect);
         self.desk
             .deliver(&mut self.model, tg::Event::Auth(Auth::Offline));

@@ -5,7 +5,11 @@ use super::{HashMap, Model, PeerId};
 use crate::paste_guard::Prompt;
 
 #[derive(Default)]
-pub(crate) struct NextSends(HashMap<PeerId, NextSend>);
+pub(crate) struct NextSends(
+    HashMap<PeerId, NextSend>,
+    /// The chat of the last `LEFT`.
+    Option<PeerId>,
+);
 
 struct NextSend {
     prompt: Prompt,
@@ -29,6 +33,11 @@ impl NextSends {
 
     pub(super) fn forget(&mut self, peer: PeerId) {
         self.0.remove(&peer);
+    }
+
+    /// Whether the message which has been left behind is on its way now.
+    pub(super) fn made_up(&mut self, peer: PeerId) -> bool {
+        self.1.take_if(|left| *left == peer).is_some()
     }
 
     pub(super) fn staged(&mut self, peer: PeerId, request: u64) {
@@ -76,6 +85,7 @@ impl Model {
                 || !next.prompt.unchanged(self)
             {
                 if next.prompt.left(self) {
+                    self.next_sends.1 = Some(peer);
                     self.warn(LEFT);
                 }
                 continue;

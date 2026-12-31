@@ -154,21 +154,26 @@ async fn cancellation_hides_a_queued_qr_image_even_after_an_older_offline_event(
 
 #[tokio::test]
 async fn flood_wait_during_request_cancel_code_or_verification_survives_reconnect() {
-    for limited_rpc in [
+    // With a full disk only the worker remembers the wait.
+    for (limited_rpc, full) in [
         f::auth::SendCode::CONSTRUCTOR_ID,
         f::auth::CancelCode::CONSTRUCTOR_ID,
         f::users::GetUsers::CONSTRUCTOR_ID,
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|rpc| [(rpc, false), (rpc, true)])
+    {
         let during_cancel_code = limited_rpc == f::auth::CancelCode::CONSTRUCTOR_ID;
         let vault = Arc::new(TestVault::default());
         let (actor, events) = account(vault.clone());
         let (mut client, commands) = handle(&actor, events);
         let login = actor.login.clone();
+        let disk = vault.clone();
         let mut opened = false;
         let worker = actor.run_with_transport(commands, move |session, _, _| {
             assert!(!opened, "reconnected while rate limited");
             opened = true;
-            let login = login.clone();
+            let (login, disk) = (login.clone(), disk.clone());
             Wire::fixture_active(
                 session,
                 Box::new(move |bytes| {
@@ -190,6 +195,7 @@ async fn flood_wait_during_request_cancel_code_or_verification_survives_reconnec
                         });
                         return Ok(accepted.to_bytes());
                     }
+                    disk.reject.store(full, Ordering::Relaxed);
                     if !during_cancel_code {
                         login.cancel().unwrap();
                     }

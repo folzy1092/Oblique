@@ -128,8 +128,11 @@ fn an_unseen_window_loads_no_photographs() {
         let picture = tg::Picture::lab_with_files(1, (800, 600), &[], false, &[file]);
         message.extra.picture = Some(picture);
         tell(&mut lab, Update::Message(message));
-        // It has been seen, but not for long enough.
-        lab.draw(vec![]);
+        // It has been seen, but not for long enough. The list needs a frame to
+        // move to the new row.
+        while lab.app.model.loads.drawn() == 0 {
+            lab.draw(vec![]);
+        }
         assert_eq!(lab.app.model.loads.answered(), 0);
         lab.app.model.loads.ahead += Duration::from_secs(1);
         for _ in 0..3 {
