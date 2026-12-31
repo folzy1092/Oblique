@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Messages which are missing between the old rows and the new ones.
+use super::*;
+
+const BACK: &str = "К пропущенным сообщениям";
+/// The pages which come without the person.
+const FIRST: i32 = PAGE as i32 * PAGES as i32;
+
+/// So many messages have been missed by somebody who had read to the end.
+fn missed(count: i32) -> Stand {
+    let mut s = stand(300);
+    s.t().passive = false;
+    s.cut();
+    s.back(count);
+    assert_eq!(s.serve_all(), usize::from(PAGES));
+    let new = 300 + count - FIRST + 1;
+    assert!(s.ids().contains(&300) && s.ids().contains(&new) && !s.ids().contains(&(new - 1)));
+    s
+}
+
+fn down(s: &mut Stand, turns: usize) {
+    for _ in 0..turns {
+        s.wheel(-300.);
+    }
+    s.rest();
+}
+
+fn corner(s: &mut Stand) {
+    let round = s.shapes.iter().find_map(|c| match &c.shape {
+        Shape::Circle(circle) if (circle.radius - 21.).abs() < 0.1 => Some(circle.center),
+        _ => None,
+    });
+    s.press(round.expect("the round button"));
+    s.rest();
+}
+
+fn whole(s: &mut Stand) -> bool {
+    s.ids().windows(2).all(|pair| pair[0] + 1 == pair[1])
+}
+
+/// The person goes on until nothing is missing.
+fn fill(s: &mut Stand) {
+    for _ in 0..10 {
+        if s.t().renewal.is_none() {
+            break;
+        }
+        if s.find(RENEW).is_some() {
+            s.click(RENEW);
+        }
+        s.serve_all();
+    }
+    assert!(s.t().renewal.is_none() && s.t().holes.after.is_empty() && whole(s));
+}
+
+#[test]
+fn one_missed_message_leaves_the_end_on_the_screen() {
+    for count in [1, 2] {
+        let mut s = stand(300);
+        s.cut();
+        s.rest();
+        s.back(count);
+        s.rest();
+        s.serve();
+        // The first picture has to be right, because nothing asks for another.
+        s.frame(vec![]);
+        for id in 298..=300 + count {
+            assert!(s.find(&format!("text {id}")).is_some(), "{id} of {count}");
+        }
+        assert!(s.t().at_bottom);
+    }
+}
+
+#[test]
+fn the_heading_stays_until_the_hole_is_filled_and_a_button_leads_back_to_it() {
+    let mut s = missed(1_000);
+    assert!(s.find(RENEW).is_some());
+    // Nothing more is asked until the person moves.
+    s.rest();
+    assert_eq!(s.requests(), []);
+    down(&mut s, 60);
+    // What was asked for on the way does not fill it.
+    s.serve_all();
+    assert!(s.top().0 > 900 && s.ids().contains(&300) && s.t().renewal.is_some());
+    assert!(s.find(LOADING).is_none() && s.find(MISSING).is_none());
+    s.click(BACK);
+    s.rest();
+    assert!(s.find(BACK).is_none() && s.find(LOADING).is_some());
+    fill(&mut s);
+    // What has come begins right there.
+    assert_eq!(s.top().0, 301);
+    assert!(s.find(LOADING).is_none() && s.find(MISSING).is_none());
+}
+
+#[test]
+fn reading_on_towards_a_hole_loads_what_is_missing() {
+    let mut s = missed(1_200);
+    let mut pages = 0;
+    for _ in 0..60 {
+        s.wheel(-30.);
+        s.rest();
+        let words = s.find(MISSING).or(s.find(LOADING)).is_some();
+        let old = s.top().0 <= 300;
+        assert!(old || words || whole(&mut s), "{}", s.top().0);
+        pages += s.serve_all();
+    }
+    // The first of them have come already.
+    assert_eq!(pages, 24 - usize::from(PAGES) + 1);
+    assert!(s.t().renewal.is_none() && whole(&mut s));
+}
+
+#[test]
+fn the_round_button_leads_to_the_hole_first_and_then_to_the_end() {
+    let mut s = missed(600);
+    s.climb(3);
+    corner(&mut s);
+    // What fills the hole comes below its heading.
+    fill(&mut s);
+    assert_eq!(s.top().0, 301);
+
+    let mut s = missed(600);
+    s.climb(3);
+    corner(&mut s);
+    assert!(s.find(LOADING).is_some() && s.top().0 > 900 - FIRST);
+    assert_eq!(s.receipts(), 0, "nobody has seen what is missing");
+    corner(&mut s);
+    assert!(s.t().at_bottom && s.find("text 900").is_some());
+    // Whoever goes past it reads the rest, but it is not forgotten.
+    assert_eq!(s.receipts(), 1);
+    assert!(s.find(BACK).is_some() && s.ids().contains(&300));
+    s.click(BACK);
+    s.rest();
+    fill(&mut s);
+    assert_eq!(s.top().0, 301);
+}
+
+#[test]
+fn scrolling_down_past_a_hole_reads_nothing_of_it() {
+    let mut s = missed(1_000);
+    down(&mut s, 120);
+    s.serve_all();
+    assert!(s.t().at_bottom && s.t().renewal.is_some());
+    assert_eq!(s.receipts(), 0);
+}
+
+#[test]
+fn another_break_keeps_both_sides_of_a_hole() {
+    let mut s = missed(1_000);
+    down(&mut s, 60);
+    s.climb(5);
+    let place = s.top();
+    let ids = s.ids();
+    assert!(place.0 > 900);
+    s.cut();
+    s.rest();
+    assert!(s.top() == place && s.ids() == ids);
+    // The next one is right behind it.
+    s.back(600);
+    s.serve_all();
+    assert_eq!(s.top(), place);
+    assert_eq!(s.t().holes.after, [MessageId(300), MessageId(1_300)]);
+    s.click(BACK);
+    s.rest();
+    assert!(s.find(LOADING).is_some());
+    fill(&mut s);
+    assert!(s.top().0 == 301 && s.ids().last() == Some(&1_900));
+}
+
+#[test]
+fn whoever_goes_to_the_end_while_pages_come_stays_there() {
+    let mut s = stand(300);
+    s.t().passive = false;
+    s.cut();
+    s.back(120);
+    s.frame(vec![]);
+    s.serve();
+    s.rest();
+    down(&mut s, 40);
+    assert!(s.t().at_bottom && s.t().renewal.is_some());
+    for id in 421..=426 {
+        s.server.insert(id, message(id));
+        s.m.ingest(s.m.scope, Reply::Message(message(id)));
+        s.rest();
+        assert!(s.t().at_bottom && s.find(&format!("text {id}")).is_some());
+    }
+    s.serve_all();
+    assert!(s.t().at_bottom && s.t().renewal.is_none());
+}
+
+#[test]
+fn moving_far_up_goes_on_with_the_renewal_and_an_idle_window_sleeps() {
+    let mut s = stand(1_500);
+    for _ in 0..20 {
+        for _ in 0..60 {
+            s.wheel(300.);
+        }
+        s.serve();
+    }
+    s.rest();
+    s.serve();
+    s.cut();
+    s.back(2);
+    s.serve_all();
+    assert!(s.t().renewal.is_some());
+    s.m.pages = [crate::model::DialogPage::End; 2];
+    s.m.notice = None;
+    s.rest();
+    assert!(s.sleep > SOON, "{:?}", s.sleep);
+    assert_eq!(s.requests(), []);
+    s.wheel(300.);
+    s.rest();
+    assert_eq!(s.serve_all(), usize::from(PAGES));
+}
+
+#[test]
+fn the_row_above_the_history_moves_no_text_when_it_comes() {
+    // The whole chat is loaded, so nothing older can be asked for.
+    for turns in [8, 20] {
+        let mut s = stand(50);
+        s.climb(turns);
+        // The new row covers the first one.
+        let row = format!("text {} ", s.top().0 + 1);
+        let place = s.find(&row).unwrap();
+        assert!(s.t().end && s.find("Предыдущие").is_none());
+        s.cut();
+        s.back(3);
+        s.serve_all();
+        assert!(s.find("Предыдущие").is_some());
+        let now = s.find(&row).unwrap();
+        assert!((place - now).length() < 1., "{place} {now}");
+    }
+}

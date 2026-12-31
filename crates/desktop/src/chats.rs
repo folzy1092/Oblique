@@ -44,7 +44,7 @@ use crate::model::{
     DialogPage, Model,
     answered::Original,
     held::{OFFLINE, Waits},
-    renewal, text_prefix,
+    text_prefix,
 };
 use crate::profile::Settings;
 use crate::streamer;
@@ -1290,10 +1290,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     // renders text, without the wide-post and media layout exceptions.
     let bubble_width = (width * 0.81).clamp(150., 430.);
     t.restore |= t.heights.prepare(bubble_width, t.rows.len());
-    // While the chat is renewed, a new page must not carry the view over what
-    // was missed.
-    let renews = t.renewal.is_some();
-    if t.restore && t.at_bottom && !renews && !t.restoring_saved && !t.seeking_anchor() {
+    // A new page must not carry the view over what was missed.
+    let old_end = t.at_old_end();
+    if t.restore && t.at_bottom && !old_end && !t.restoring_saved && !t.seeking_anchor() {
         // Whatever has changed, the end stays the end, and a message which has
         // come in the same moment is seen.
         t.anchor = None;
@@ -1306,9 +1305,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     };
     #[cfg(not(feature = "lab"))]
     let zone = jiff::tz::TimeZone::system();
-    let missed = t.missed(std::time::Instant::now());
-    if renews && missed.is_none() {
-        ui.ctx().request_repaint_after(renewal::SOON);
+    let moment = std::time::Instant::now();
+    let missed = t.missed(moment);
+    if let Some(wait) = t.hole_waits(moment) {
+        ui.ctx().request_repaint_after(wait);
     }
     let first_unread = read.and_then(|read| markers::first_unread(&t.rows, read, t.end));
     let rows = row::Rows {
@@ -1330,7 +1330,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     };
     let mut area = ScrollArea::vertical()
         .id_salt(("history", m.scope, peer, t.history_epoch))
-        .stick_to_bottom(!renews)
+        .stick_to_bottom(!old_end)
         .auto_shrink([false, false]);
     // A row which is loaded keeps its place even if the next page is already
     // under way. One which is not may still come with it.
@@ -1355,6 +1355,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             rows.measure_above(ui, t, index, room);
             t.settled = settled;
         }
+        if t.restore {
+            rows.measure_above(ui, t, t.rows.len() - 1, room);
+        }
+        // What follows can be too little to fill the view.
+        let most = (t.heights.top(t.rows.len()) - room).max(0.);
         let top = t.heights.top(index);
         // The row may have become shorter than it was, and large histories
         // can round the final point up to the next row.
@@ -1364,7 +1369,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         if restore {
             area = area.stick_to_bottom(false);
         }
-        if restore || top + offset >= end {
+        if restore {
+            Some(last.min(most))
+        } else if top + offset >= end {
             Some(last)
         } else {
             (top != before).then_some(top + offset)
@@ -1863,11 +1870,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             }
             corner::Way::Unread(id) => {
                 t.leave_context();
-                t.begin_at(id);
+                t.begin_at_new(id);
             }
             corner::Way::End => {
                 t.leave_context();
                 t.go_to_end();
+                t.pass_holes();
             }
         }
         // Whoever asks for the new messages reads them.

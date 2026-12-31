@@ -256,9 +256,7 @@ impl Model {
             .retain(|peer| open.contains(&Some(*peer)));
         for t in self.timelines.values_mut() {
             t.interrupt();
-            if !t.refreshing_head {
-                t.begin_renewal();
-            }
+            t.begin_renewal();
         }
     }
 

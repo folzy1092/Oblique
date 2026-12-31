@@ -150,6 +150,7 @@ pub struct Timeline {
     history_followups: u8,
     pub(crate) older: crate::chats::older::Older,
     pub(crate) renewal: Option<renewal::Renewal>,
+    holes: renewal::Holes,
     /// The answers from which the person has gone up to other messages.
     pub(crate) returns: crate::chats::corner::Returns,
     pub end: bool,
@@ -1367,7 +1368,7 @@ impl Model {
             || self
                 .timelines
                 .get(&peer)
-                .is_none_or(|t| t.passive || t.renewal.is_some())
+                .is_none_or(|t| t.passive || t.covers_missed(through))
             || self.dialog(peer).is_none_or(|d| {
                 // A stale cursor and changes to a manual mark cannot on
                 // their own establish that any message needs a receipt.
