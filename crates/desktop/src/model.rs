@@ -633,8 +633,11 @@ impl Model {
         let start = self.dialogs.len();
         let mut pinned = !found.is_empty();
         for dialog in dialogs {
-            if self.dialogs.len() + found.len() == MAX_DIALOGS {
-                break;
+            // A waiting row has its place already, even in a full list.
+            if self.dialogs.len() + found.len() == MAX_DIALOGS
+                && !found.iter().any(|row| row.peer == dialog.peer)
+            {
+                continue;
             }
             // Overlapping pages must not undo a later live pin, move or edit.
             if dialog.archived != archived || self.indices.contains_key(&dialog.peer) {
