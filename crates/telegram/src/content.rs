@@ -38,8 +38,9 @@ pub struct Extra {
     pub mark: u64,
     /// Messages with the same number belong together.
     pub album: Option<i64>,
-    /// The message also has buttons, or a page which nobody can see here. They
-    /// would go along with a forward.
+    /// The message also has buttons, a page which no link in it names, or a poll
+    /// with pictures or files. They would go along with a forward, and its
+    /// question does not show them.
     pub more: bool,
     /// The message is a page of its own, and every copy says whose it is.
     pub rich: bool,
@@ -650,6 +651,22 @@ pub(crate) fn attached(media: &e::MessageMedia) -> Kind {
     }
 }
 
+/// What a poll has besides its words, for the question and for the answers.
+pub(crate) fn poll_media(m: &t::Message) -> impl Iterator<Item = &e::MessageMedia> {
+    let poll = match &m.media {
+        Some(e::MessageMedia::Poll(media)) => Some(media),
+        _ => None,
+    };
+    poll.into_iter().flat_map(|media| {
+        let e::Poll::Poll(poll) = &media.poll;
+        let answers = poll.answers.iter().filter_map(|answer| match answer {
+            e::PollAnswer::Answer(answer) => answer.media.as_ref(),
+            _ => None,
+        });
+        media.attached_media.iter().chain(answers)
+    })
+}
+
 /// The part of a row which the text does not say. The second value is false
 /// for a kind which must not show the text or caption of the message.
 pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
@@ -661,6 +678,7 @@ pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
         _ => None,
     };
     let buttons = matches!(m.reply_markup, Some(e::ReplyMarkup::ReplyInlineMarkup(_)));
+    let more = buttons || m.rich_message.is_some() || actions::hides_page(m);
     let mut extra = Extra {
         kind,
         protected: limits.protected || limits.withheld,
@@ -672,7 +690,7 @@ pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
         delivery: Default::default(),
         mark: 0,
         album: m.grouped_id,
-        more: buttons || m.rich_message.is_some() || actions::hides_page(m),
+        more: more || poll_media(m).next().is_some(),
         rich: m.rich_message.is_some(),
         inline: if text {
             crate::inline_buttons::project(m)

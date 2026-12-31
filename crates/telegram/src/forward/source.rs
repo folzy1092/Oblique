@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use grammers_client::tl::{Serializable, enums as e, types as t};
 
-use crate::{Extra, GroupInfo, Kind, MessageId, content};
+use crate::{Extra, GroupInfo, Kind, MessageId, actions, content};
 
 /// One message as the window has shown it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,16 +193,18 @@ fn stored(line: i64, m: &t::Message, extra: &Extra) -> u64 {
     digest(hasher, m, extra)
 }
 
-/// One number for what a row shows of its message, and for the picture or file
-/// behind it. A changed message has another number, even if nobody sees that it
-/// was edited. Views, reactions, votes and a page which has finished loading do
-/// not count.
+/// One number for what a row shows of its message, and for the pictures, files
+/// and pages which go with it. A changed message has another number, even if
+/// nobody sees that it was edited. Views, reactions, votes, a page which has
+/// finished loading and the page of a link in the text do not count.
 fn digest(mut hasher: impl Hasher, m: &t::Message, extra: &Extra) -> u64 {
-    let file = match &m.media {
-        Some(e::MessageMedia::Photo(media)) => media.photo.as_ref().map(e::Photo::id),
-        Some(e::MessageMedia::Document(media)) => media.document.as_ref().map(e::Document::id),
-        _ => None,
-    };
+    // Telegram finds the page of a link by itself, and without an edit.
+    let named = extra.kind == Kind::Text && !actions::hides_page(m);
+    let own = m.media.iter().filter(|_| !named);
+    let media: Vec<_> = own
+        .chain(content::poll_media(m))
+        .filter_map(number)
+        .collect();
     let kind = match &extra.kind {
         Kind::Link { .. } => &Kind::Link { page: "".into() },
         kind => kind,
@@ -210,6 +212,21 @@ fn digest(mut hasher: impl Hasher, m: &t::Message, extra: &Extra) -> u64 {
     let look = m.entities.as_ref().filter(|list| !list.is_empty());
     let look = look.map(|list| list.to_bytes());
     let shown = (&m.message, look, kind, extra.more, extra.album);
-    (shown, file, edited(m)).hash(&mut hasher);
+    (shown, media, edited(m)).hash(&mut hasher);
     hasher.finish()
+}
+
+/// A page keeps its number while it loads.
+fn number(media: &e::MessageMedia) -> Option<i64> {
+    match media {
+        e::MessageMedia::Photo(media) => media.photo.as_ref().map(e::Photo::id),
+        e::MessageMedia::Document(media) => media.document.as_ref().map(e::Document::id),
+        e::MessageMedia::WebPage(media) => match &media.webpage {
+            e::WebPage::Page(page) => Some(page.id),
+            e::WebPage::Pending(page) => Some(page.id),
+            e::WebPage::Empty(page) => Some(page.id),
+            e::WebPage::NotModified(_) => None,
+        },
+        _ => None,
+    }
 }

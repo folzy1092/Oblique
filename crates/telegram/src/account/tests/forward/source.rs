@@ -277,14 +277,14 @@ async fn an_answer_which_does_not_describe_the_chat_is_not_enough() {
     }
 }
 
-fn page(address: &str, title: Option<&str>) -> e::WebPage {
+fn page(id: i64, address: &str, title: Option<&str>) -> e::WebPage {
     // Flags, number, address, short address and hash.
     let mut bare = vec![0; 12];
     bare.extend_from_slice(&address.to_owned().to_bytes());
     bare.extend_from_slice(&"example.org".to_owned().to_bytes());
     bare.extend_from_slice(&[0; 4]);
     let mut page = t::WebPage::from_bytes(&bare).unwrap();
-    page.title = title.map(Into::into);
+    (page.id, page.title) = (id, title.map(Into::into));
     page.into()
 }
 
@@ -347,9 +347,9 @@ fn a_mark_follows_what_the_row_shows_and_nothing_else() {
     };
     words.entities = Some(vec![entity.into()]);
     let mut card = words.clone();
-    card.media = Some(linked(page("https://example.org/a", None), true));
+    card.media = Some(linked(page(1, "https://example.org/a", None), true));
     now = card.clone();
-    now.media = Some(linked(page("https://elsewhere.org/", None), true));
+    now.media = Some(linked(page(1, "https://elsewhere.org/", None), true));
     assert_ne!(seen(&now), seen(&card));
     let more = |m: &t::Message| content::extra(m).0.more;
     assert!(!more(&words) && !more(&card) && more(&now));
@@ -391,23 +391,6 @@ fn a_mark_follows_what_the_row_shows_and_nothing_else() {
     };
     document.file_reference = vec![9];
     assert_eq!(seen(&now), seen(&file));
-    // The page has loaded, below a text and alone.
-    for text in ["https://example.org/a", ""] {
-        let mut early = words.clone();
-        early.message = text.into();
-        if text.is_empty() {
-            early.entities = None;
-        }
-        let pending = t::WebPagePending {
-            id: 1,
-            url: Some("https://example.org/a".into()),
-            date: 1,
-        };
-        early.media = Some(linked(pending.into(), false));
-        let mut now = early.clone();
-        now.media = Some(linked(page("https://example.org/a", Some("News")), false));
-        assert_eq!(seen(&now), seen(&early));
-    }
     // The votes.
     let mut poll = own(GROUP, 20);
     poll.media = Some(every_message::poll("Where?", false));
@@ -418,6 +401,92 @@ fn a_mark_follows_what_the_row_shows_and_nothing_else() {
     let e::PollResults::Results(results) = &mut media.results;
     results.total_voters = Some(9);
     assert_eq!(seen(&now), seen(&poll));
+}
+
+/// Telegram finds the page of a link in the text by itself, and nobody hears
+/// when. A page which is the message, or which no link names, is another matter.
+#[tokio::test]
+async fn a_page_counts_if_it_is_the_message_or_if_nobody_sees_it() {
+    let address = "https://example.org/a";
+    let raw = |text: &str, media: Option<M>| {
+        let mut raw = own(GROUP, 20);
+        (raw.message, raw.media) = (text.into(), media);
+        raw
+    };
+    // The text, whether its author has chosen the page, and whether it counts.
+    for (text, manual, counts) in [
+        (address, false, false),
+        ("", false, true),
+        ("Without a link", true, true),
+    ] {
+        let of = |page| raw(text, Some(linked(page, manual)));
+        let url = Some(address.to_owned());
+        let pending = t::WebPagePending {
+            id: 1,
+            url,
+            date: 1,
+        };
+        let early = of(pending.into());
+        assert_eq!(content::extra(&early).0.more, manual);
+        assert_eq!(seen(&of(page(1, address, Some("News")))), seen(&early));
+        let mut other = of(page(2, address, Some("News")));
+        (other.edit_date, other.edit_hide) = (Some(500), true);
+        assert_eq!(seen(&other) != seen(&early), counts, "{text}");
+        let changed = changed(early.clone(), other).await;
+        let stop = ForwardStop::Message(MessageId(20), Changed);
+        assert_eq!(changed, if counts { Err(stop) } else { Ok(()) }, "{text}");
+        if !manual {
+            let none = t::WebPageEmpty { id: 1, url: None };
+            assert_eq!(seen(&of(none.into())), seen(&early), "{text}");
+        }
+        if !counts {
+            for media in [None, Some(M::Empty)] {
+                assert_eq!(seen(&raw(text, media)), seen(&early));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_poll_tells_of_its_pictures_and_stays_if_they_have_changed() {
+    let picture = |id| {
+        let M::Photo(mut media) = photo(None) else {
+            panic!()
+        };
+        media.photo = Some(t::PhotoEmpty { id }.into());
+        M::from(media)
+    };
+    let poll = |above: Option<M>, beside: Option<M>| {
+        let M::Poll(mut media) = every_message::poll("Where?", false) else {
+            panic!()
+        };
+        media.attached_media = above;
+        let e::Poll::Poll(poll) = &mut media.poll;
+        let answer = |media| t::PollAnswer {
+            text: every_message::words("Here"),
+            option: vec![1],
+            media,
+            added_by: None,
+            date: None,
+        };
+        poll.answers = vec![answer(None).into(), answer(beside).into()];
+        in_group(with(M::Poll(media)))
+    };
+    let more = |raw: &t::Message| content::extra(raw).0.more;
+    let plain = poll(None, None);
+    assert!(!more(&plain));
+    for (shown, other) in [
+        (poll(Some(picture(1)), None), poll(Some(picture(2)), None)),
+        (poll(None, Some(picture(1))), poll(None, Some(picture(2)))),
+        (poll(Some(picture(1)), None), plain),
+    ] {
+        assert!(more(&shown));
+        assert_eq!(changed(shown.clone(), shown.clone()).await, Ok(()));
+        let mut now = other;
+        (now.edit_date, now.edit_hide) = (Some(500), true);
+        let stop = ForwardStop::Message(MessageId(shown.id), Changed);
+        assert_eq!(changed(shown, now).await, Err(stop));
+    }
 }
 
 #[tokio::test]
@@ -441,7 +510,7 @@ async fn an_own_text_goes_as_soon_as_telegram_has_confirmed_it() {
         (|_| (), [None; 2]),
         // The link in it has got its page.
         (
-            |m| m.media = Some(linked(page("https://example.org", None), false)),
+            |m| m.media = Some(linked(page(1, "https://example.org", None), false)),
             [None; 2],
         ),
         // Somebody has reacted to it.
