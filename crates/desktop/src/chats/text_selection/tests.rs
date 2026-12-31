@@ -545,7 +545,7 @@ fn actual_history_drag_menu_stages_only_explicit_quote_and_keeps_draft() {
         "quote menu must not activate read"
     );
     assert_eq!(model.text_selection.preview(&model, peer), Some("😀 B"));
-    assert!(model.replies.get(&peer).is_none());
+    assert!(!model.replies.contains_key(&peer));
     // The explicit submit creates only the typed quote command.
     model.drafts.insert(peer.0, "my reply".into());
     model.commands.clear();
@@ -605,7 +605,7 @@ fn actual_history_drag_menu_stages_only_explicit_quote_and_keeps_draft() {
     assert!(model.text_selection.has_pending(peer));
     assert!(!model.text_selection.waiting(peer));
     assert_eq!(model.composer(peer), "my reply");
-    assert!(model.replies.get(&peer).is_none());
+    assert!(!model.replies.contains_key(&peer));
     assert!(model.text_selection.preview(&model, peer).is_none());
     model.request_send(peer);
     assert!(
