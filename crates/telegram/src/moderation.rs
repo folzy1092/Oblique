@@ -520,8 +520,7 @@ pub(crate) async fn remove_with(
         }
         Err(_) => return Err(Failure::Unconfirmed),
     }
-    let (view, refresh_wait) = match load(wire, shown.scope, shown.peer, shown.owner, ticket).await
-    {
+    let (view, refresh_wait) = match load(wire, admission, shown.owner, ticket).await {
         Ok((v, _)) => (Some(v), None),
         Err(Failure::FloodWait(seconds)) => (None, Some(seconds)),
         Err(_) => (None, None),
