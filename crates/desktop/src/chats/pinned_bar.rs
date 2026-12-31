@@ -151,6 +151,13 @@ fn preview(model: &Model, streamer: Streamer, key: Key, message: MessageId) -> O
     Some(result)
 }
 
+fn unloaded(model: &Model, key: Key, id: MessageId) -> bool {
+    model
+        .timelines
+        .get(&key.peer)
+        .is_some_and(|t| t.rows.iter().all(|row| row.id != id))
+}
+
 /// Revalidation hook for the parent when consuming Navigate. Never call
 /// Open/Find solely from a stale row or a stored result count.
 pub(crate) fn can_navigate(
@@ -279,6 +286,12 @@ pub(crate) fn dispatch(
             request,
             message,
         } => {
+            if unloaded(model, key, message)
+                && current_key(model, streamer, key.pane, visible) == Some(key)
+            {
+                model.find(key.peer, crate::model::Find::Answered(message));
+                return;
+            }
             if !super::global_search::privacy_lost(ctx)
                 && can_navigate(model, streamer, key, message, visible)
                 && matches!(model.pinned_bars.navigate(key,true,|id| id==message),Some(Demand::Navigate{request:r,message:m,..}) if r==request && m==message)
@@ -451,6 +464,8 @@ pub(crate) fn panel(
                     navigate = ui.small_button("Перейти").clicked();
                 } else {
                     ui.weak("Закреплённое сообщение не загружено или недоступно");
+                    navigate = id.is_some_and(|id| unloaded(model, key, id))
+                        && ui.small_button("Перейти").clicked();
                 }
             }
         }
@@ -474,7 +489,7 @@ pub(crate) fn panel(
         ui.ctx().request_repaint();
     } else if navigate {
         demands.extend(bars.navigate(key, true, |id| {
-            can_navigate(model, p.streamer, key, id, visible)
+            can_navigate(model, p.streamer, key, id, visible) || unloaded(model, key, id)
         }));
     }
     demands

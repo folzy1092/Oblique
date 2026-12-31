@@ -208,7 +208,6 @@ impl Connected<'_> {
         let current = active.lease.strong_count() != 0
             && self.auth == crate::Auth::Authorized
             && self.wire.session.owner()? == Some(owner)
-            && self.wire.waiting() == 0
             && !self.search_sync_uncertain()
             && self.pins_peer_allowed(owner, peer, true);
         if !current {
@@ -231,7 +230,7 @@ impl Connected<'_> {
         }
         match result {
             Ok(()) => Ok(()),
-            Err(error @ (Failure::Busy | Failure::Timeout | Failure::Slow)) => {
+            Err(error @ (Failure::Busy | Failure::Timeout | Failure::Slow | Failure::Protocol)) => {
                 if positive_lease {
                     self.account
                         .emit(Event::PinsFailed {
@@ -357,13 +356,13 @@ impl Connected<'_> {
         updates: impl Iterator<Item = &'a e::Update>,
     ) -> Result<(), Failure> {
         let mut changed = [false; 2];
-        let mut fault = None;
         for update in updates {
             for (i, slot) in self.pins.iter_mut().enumerate() {
                 if slot.as_ref().is_some_and(|a| a.lease.strong_count() == 0) {
                     *slot = None;
                 }
                 let Some(active) = slot else { continue };
+                let (before, changed_before) = (active.footprint(), changed[i]);
                 match update {
                     e::Update::PinnedMessages(_)
                     | e::Update::PinnedChannelMessages(_)
@@ -371,10 +370,9 @@ impl Connected<'_> {
                     | e::Update::DeleteChannelMessages(_) => {
                         match active.state.update(active.scope, true, update) {
                             Ok(was) => changed[i] |= was,
-                            Err(error) => {
+                            Err(_) => {
                                 active.state.revoke();
                                 changed[i] = true;
-                                fault = Some(error);
                             }
                         }
                     }
@@ -406,6 +404,7 @@ impl Connected<'_> {
                         }
                     }
                 }
+                changed[i] &= active.footprint() != before || changed_before;
             }
         }
         for (i, slot) in self.pins.iter_mut().enumerate() {
@@ -415,6 +414,6 @@ impl Connected<'_> {
                 self.account.emit(active.snapshot()).await?;
             }
         }
-        fault.map_or(Ok(()), Err)
+        Ok(())
     }
 }

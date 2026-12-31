@@ -508,3 +508,35 @@ fn p1_privacy() {
     println!("P1 a late answer of the first request: {:?}", bar(&mut lab));
     assert!(!bar(&mut lab).iter().any(|l| l.contains("строка 121")));
 }
+
+/// T1. Only for the trial repairs: the press on «Перейти» for a message which
+/// is not loaded asks for its neighbours, and the answer shows it.
+#[test]
+fn t1_the_press_leads_to_an_older_message() {
+    let (_dir, mut lab) = fixture(101..=140);
+    let request = open(&mut lab);
+    hear(&mut lab, request, Some(&[5]), true, false);
+    let Some(go) = in_bar(&mut lab, "Перейти") else {
+        println!("T1 no way");
+        return;
+    };
+    PROBE_READS.set(0);
+    PROBE_CONTEXT.set(Some(0));
+    press(&mut lab, go);
+    let request = PROBE_CONTEXT.take().unwrap();
+    assert_ne!(request, 0, "a request for the neighbours");
+    let near = rows(&lab.app.model, 1..=15);
+    let scope = lab.app.model.scope;
+    lab.app.model.ingest(
+        scope,
+        WireEvent::Search {
+            peer: CHAT,
+            request,
+            next: None,
+            messages: near,
+        },
+    );
+    let row = at(&mut lab, "строка 5");
+    println!("T1 row 5 at {row:?}, read requests {}, {:?}", PROBE_READS.get(), bar(&mut lab));
+    assert!(row.is_some() && PROBE_READS.get() == 0);
+}

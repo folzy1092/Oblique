@@ -193,6 +193,16 @@ impl Pins {
         if !self.matches_kind(current, kind) {
             return false;
         }
+        // Nothing which the bar shows or waits for is touched.
+        if delta != Delta::Pin
+            && self.pending.is_none()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| !s.ids.iter().any(|id| ids.contains(id)))
+        {
+            return true;
+        }
         let mut unique = BTreeSet::new();
         if ids.is_empty()
             || ids.len() > MAX_UPDATE_IDS

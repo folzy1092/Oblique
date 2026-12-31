@@ -168,6 +168,7 @@ pub struct App {
 #[cfg(test)]
 thread_local! {
     static PROBE_PINS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static PROBE_CONTEXT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static PROBE_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -872,6 +873,14 @@ impl App {
         #[cfg(test)]
         if let Command::ReadPins { request, .. } = &command {
             PROBE_PINS.set(Some(*request));
+        }
+        #[cfg(test)]
+        if let Command::SearchContext { request, .. } = &command
+            && PROBE_CONTEXT.get().is_some()
+        {
+            // The stand would answer from the loaded rows. T1 answers itself.
+            PROBE_CONTEXT.set(Some(*request));
+            return;
         }
         #[cfg(test)]
         if matches!(&command, Command::Read { .. }) {

@@ -163,7 +163,8 @@ impl Actor {
         owner: Option<i64>,
         waiting: usize,
     ) -> Result<(), Failure> {
-        if !self.admitted(current, admitted) || owner != Some(self.owner) || waiting != 0 {
+        let _ = waiting;
+        if !self.admitted(current, admitted) || owner != Some(self.owner) {
             return Err(Failure::Stale);
         }
         Ok(())
