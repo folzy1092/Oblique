@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2026-12-31T08:56:55Z | ACTIVE | 6 / 6 / 0 / 0 | New independent read receipts, pinned messages, folder badge, global search, upload plan and read-only forum recheck; exact scope registered below, cloud only |
-| claude-review | 2026-12-31T08:33:24Z | ACTIVE | 52 / 7 / 45 / 0 | [#81](https://github.com/folzy1092/Oblique/pull/81) открыт: запуск, Enter, автоблокировка, догрузка; ждёт CI и ревью исправлений. Прокрутка исправлена после ревью, фотографии исправлены, загрузка фото и ссылки на ревью, уведомления дорабатываются. Следом OB-RECONNECT-VIEW-01 |
+| claude-review | 2026-12-31T09:06:02Z | ACTIVE | 52 / 7 / 45 / 0 | [#81](https://github.com/folzy1092/Oblique/pull/81) и [#82](https://github.com/folzy1092/Oblique/pull/82): CI зелёный, дочитывается независимое ревью. Уведомления на повторном ревью. Загрузка фото и ссылки: находки ревью исправляются. Ответы и пересылки в работе. Следом OB-RECONNECT-VIEW-01 |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-31T00:54:00Z | PAUSED | 0 / 0 / 0 / 0 | Owner pause; #66 exact5306e355 draft, 337+337 Linux PASS, CI/review pending; no download scope claim, no active monitor |
 
