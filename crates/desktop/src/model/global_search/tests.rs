@@ -699,6 +699,18 @@ fn a_chat_which_cannot_be_described_now_is_told_once() {
     assert!(!m.global_search.opens());
 }
 
+#[test]
+fn a_result_in_the_second_pane_leaves_the_first_one_where_it_is() {
+    let mut m = results();
+    m.open(PeerId(1));
+    m.split_pick = true;
+    m.open(PeerId(2));
+    m.open_found((PeerId(2), MessageId(7)));
+    assert_eq!((m.primary, m.secondary), (Some(PeerId(1)), Some(PeerId(2))));
+    assert!(!m.split_pick && m.timelines[&PeerId(2)].passive);
+    assert_eq!(sought(&m), Some(7));
+}
+
 /// Nobody has told of the deletion before.
 #[test]
 fn a_result_which_turns_out_to_be_deleted_leaves_the_list() {

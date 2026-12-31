@@ -385,6 +385,8 @@ impl Model {
         let (peer, id) = key;
         self.global_search.chosen = Some(key);
         if self.dialog(peer).is_some() {
+            // The second one of two chats stays where it is.
+            self.split_pick |= self.secondary == Some(peer);
             crate::chat_keys::open_passive(self, peer);
             if !self.online() || !self.untold.contains(&peer) {
                 return self.find(peer, Find::Answered(id));

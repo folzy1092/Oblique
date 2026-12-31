@@ -546,6 +546,24 @@ fn nobody_can_write_in_a_group_which_has_become_a_supergroup() {
     assert_eq!(lab.app.model.composer(peer), "");
 }
 
+/// The keys of a chat mean the one which was looked at last.
+#[test]
+fn a_result_makes_the_second_chat_the_active_one() {
+    for (words, peer) in [("второй чай", PeerId(2)), ("первый чай", CHAT)] {
+        let (_dir, mut lab) = results();
+        let m = &mut lab.app.model;
+        m.split_pick = true;
+        m.open(PeerId(2));
+        let scope = m.scope;
+        lab.click(words);
+        press(&mut lab, Key::F, Modifiers::COMMAND);
+        for chat in [CHAT, PeerId(2)] {
+            let open = crate::chat_keys::search_open(&lab.ctx, scope, chat);
+            assert_eq!(open, chat == peer, "{words}");
+        }
+    }
+}
+
 #[test]
 fn the_stand_answers_from_what_is_loaded() {
     let (_dir, mut lab) = fixture();

@@ -446,9 +446,10 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
         .into_iter()
         .flatten()
         .find(|&peer| focused(composer_id(scope, peer)) || focused(search_id(scope, peer)));
-    let active = editor
-        .or_else(|| m.secondary.filter(|&peer| focused(row_id(scope, peer))))
-        .or(m.primary);
+    // A row of the list or a found message can have led to the second chat.
+    let found = m.global_search.chosen.map(|(peer, _)| peer);
+    let led = |peer: &PeerId| found == Some(*peer) || focused(row_id(scope, *peer));
+    let active = editor.or(m.secondary.filter(led)).or(m.primary);
     match action {
         Action::Search => {
             if let Some(peer) = active {
