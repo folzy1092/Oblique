@@ -12,6 +12,7 @@ pub(crate) mod emoji;
 mod filters;
 mod find;
 pub(crate) mod forward;
+pub(crate) mod global_search;
 #[cfg(test)]
 mod inactive;
 pub(crate) mod indicators;
@@ -638,6 +639,15 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                 filters::search(ui, m, p, search_id);
             });
         });
+    let mut searching = std::mem::take(&mut m.global_search);
+    let global = global_search::panel(ui, m, p, &mut searching);
+    m.global_search = searching;
+    for demand in global.demands {
+        global_search::dispatch(m, p.streamer, demand);
+    }
+    if global.shown {
+        return;
+    }
     if let Some(action) =
         crate::folder_view::show(ui, &m.folders.book, m.scope, m.folders.plan.refused())
     {
@@ -2340,7 +2350,18 @@ pub fn render(
     let compact = w < 790.;
     m.apply_dialog_order();
     m.prepare_folder_frame();
-    let keys = chat_keys::handle(ui.ctx(), m, compact);
+    if compact && m.primary.is_some() {
+        global_search::cancel(m);
+    }
+    let (global_escape, cancel) = global_search::escape(ui.ctx(), &mut m.global_search);
+    if let Some(cancel) = cancel {
+        global_search::dispatch(m, p.streamer, cancel);
+    }
+    let keys = if global_escape || m.global_search.is_open() {
+        chat_keys::Navigation::default()
+    } else {
+        chat_keys::handle(ui.ctx(), m, compact)
+    };
     let mut route = None;
     if s.quick && !compact {
         Panel::bottom("quick")

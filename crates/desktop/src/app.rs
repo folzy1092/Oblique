@@ -276,6 +276,7 @@ impl App {
             self.model.qr = None;
         }
         if page != Page::Chats {
+            crate::chats::global_search::cancel(&mut self.model);
             self.model.previews = Default::default();
             self.model.typing.clear();
             self.model.profile.forget();
@@ -689,6 +690,7 @@ impl App {
         self.repeat.zeroize();
         self.login_form = Default::default();
         self.model.qr = None;
+        crate::chats::global_search::cancel(&mut self.model);
         crate::actions::lock(&mut self.model);
         self.model.save_document = None;
         self.model.typing.clear();
@@ -1178,6 +1180,37 @@ impl App {
                     };
                     self.model.ingest(scope, answer);
                 }
+                Command::StartGlobalSearch {
+                    scope: sent,
+                    search,
+                    request,
+                    ref query,
+                    include_archive,
+                    ref ticket,
+                } if self.model.offline_fixture && sent == scope && ticket.strong_count() > 0 => {
+                    let (status, hits) = crate::chats::global_search::fixture_hits(
+                        &self.model,
+                        query,
+                        include_archive,
+                    );
+                    self.model.ingest(
+                        scope,
+                        tg::Event::GlobalSearch {
+                            scope,
+                            search,
+                            request,
+                            status,
+                            hits,
+                        },
+                    );
+                }
+                Command::ContinueGlobalSearch { .. } if self.model.offline_fixture => {
+                    self.model.ingest(
+                        scope,
+                        command.failure_scope().failed(tg::Failure::Unsupported),
+                    );
+                }
+                Command::CancelGlobalSearch { .. } if self.model.offline_fixture => (),
                 Command::Search {
                     peer,
                     request,
@@ -2246,6 +2279,18 @@ impl eframe::App for App {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L))
         {
             self.lock(ctx);
+        }
+        if self.page != Page::Chats
+            || self.settings.theme.streamer.on()
+            || self.desk.screen_locked
+            || self.unseen(ctx)
+            || self.pending.is_some()
+            || self.protection.is_some()
+            || self.shield.is_some()
+            || self.joining
+            || !ctx.input(chats::active_window)
+        {
+            crate::chats::global_search::cancel(&mut self.model);
         }
         let account = self.account_key(ctx);
         self.poll(ctx);
