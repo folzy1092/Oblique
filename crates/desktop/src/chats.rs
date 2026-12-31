@@ -33,7 +33,7 @@ use eframe::egui::{
     self, Align, Align2, Button, Color32, FontId, Frame, Layout, Panel, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
 };
-use oblique_telegram::{Command, PeerId};
+use oblique_telegram::{Command, MessageLink, PeerId};
 use std::borrow::Cow;
 
 pub enum Route {
@@ -898,10 +898,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let hide = p
         .streamer
         .elsewhere(peer, dialog.and_then(|d| d.group.as_deref()));
-    let link_allowed = !hide.name
-        && !hide.text
-        && m.message_link.is_none()
-        && message_link::panel_allowed(m, peer);
+    // A public link names the chat.
+    let link = (!hide.name && !hide.text)
+        .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
     let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
     if m.timelines.get(&peer).is_some_and(|t| !t.loading && !t.end)
@@ -1262,9 +1261,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     snapshot = Some(message.id);
                     ui.close();
                 }
-                if link_allowed
-                    && message_link::row_candidate(message, peer)
-                    && ui.button("Проверить и скопировать ссылку").clicked()
+                if let Some(label) = link
+                    && MessageLink::private(peer, message.id).is_some()
+                    && ui.button(label).clicked()
                 {
                     link_id = Some(message.id);
                     ui.close();
@@ -1329,9 +1328,6 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     if let Some(id) = open_poll {
         poll::begin(m, peer, id);
-        if m.poll.is_some() {
-            message_link::cancel(m);
-        }
     }
     if let Some((index, response)) = clicked {
         double_click::handle(m, peer, index, &response, theme);
@@ -1351,7 +1347,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         shot::begin(m, peer, id);
     }
     if let Some(id) = link_id {
-        message_link::begin(ui.ctx(), m, peer, id, p.streamer);
+        message_link::begin(ui.ctx(), m, peer, id);
     }
 }
 
@@ -1786,16 +1782,13 @@ pub fn render(
     if !active || m.primary.is_none() {
         m.typing.clear();
         forward::cancel(m);
-        message_link::cancel(m);
         m.shot = None;
     }
-    message_link::revoke_hidden(m, s.theme.streamer);
+    message_link::show(ui.ctx(), m, p.streamer);
     calls::notice(ui, m, p);
     crate::attachment::status(ui, m);
     let w = ui.available_width();
     let compact = w < 790.;
-    // Capture before keyboard routing can consume Escape.
-    let link_frame_allowed = ui.ctx().input(message_link::input_allowed);
     let keys = chat_keys::handle(ui.ctx(), m, compact);
     let mut route = None;
     if s.quick && !compact {
@@ -1931,14 +1924,6 @@ pub fn render(
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split, p.streamer);
     poll::show(ui.ctx(), m, split, p.streamer);
-    message_link::show(
-        ui.ctx(),
-        m,
-        split,
-        link_frame_allowed,
-        route.as_ref(),
-        s.theme.streamer,
-    );
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
     }

@@ -24,6 +24,7 @@ pub use contacts::Contact;
 pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 mod message_link;
+pub use message_link::MessageLink;
 pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
 mod outbox;
@@ -286,10 +287,12 @@ pub enum Command {
         silent: bool,
         ticket: std::sync::Weak<()>,
     },
-    /// Export one public message link only for the current explicit copy action.
+    /// Ask once for the link to this message. A dropped ticket stops a command
+    /// which is still waiting.
     CopyMessageLink {
         request: u64,
-        source: Message,
+        peer: PeerId,
+        id: MessageId,
         ticket: std::sync::Weak<()>,
     },
     /// Validate the complete, explicitly requested plain-text selection.
@@ -528,7 +531,7 @@ pub enum Event {
     },
     MessageLink {
         request: u64,
-        result: Result<Zeroizing<String>, Failure>,
+        result: Result<MessageLink, Failure>,
     },
     ShotChecked {
         request: u64,
@@ -1149,8 +1152,8 @@ impl Command {
                     && shot::valid(std::slice::from_ref(source))
             }
             Self::CopyMessageLink {
-                request, source, ..
-            } => *request > 0 && message_link::valid(source),
+                request, peer, id, ..
+            } => *request > 0 && MessageLink::private(*peer, *id).is_some(),
             Self::CheckShot { rows, request, .. } => *request > 0 && shot::valid(rows),
             Self::OpenPoll {
                 request, peer, id, ..
@@ -1205,9 +1208,7 @@ impl Command {
 impl Drop for Command {
     fn drop(&mut self) {
         match self {
-            Self::Forward { source, .. } | Self::CopyMessageLink { source, .. } => {
-                source.text.zeroize();
-            }
+            Self::Forward { source, .. } => source.text.zeroize(),
             Self::CheckShot { rows, .. } => {
                 for row in rows {
                     row.text.zeroize();

@@ -717,17 +717,6 @@ impl App {
         });
     }
     fn submit(&mut self, command: Command) {
-        if let Command::CopyMessageLink { source, ticket, .. } = &command
-            && (ticket.strong_count() == 0
-                || !chats::message_link::privacy_allowed(
-                    &self.model,
-                    source.peer,
-                    self.settings.theme.streamer,
-                ))
-        {
-            chats::message_link::revoke_hidden(&mut self.model, self.settings.theme.streamer);
-            return;
-        }
         #[cfg(feature = "lab")]
         if self.startup.lab {
             let scope = self.model.scope;
@@ -745,15 +734,14 @@ impl App {
                         },
                     );
                 }
-                Command::CopyMessageLink { request, .. } => {
-                    // The lab never obtains or copies a real public link.
-                    self.model.ingest(
-                        scope,
-                        tg::Event::MessageLink {
-                            request,
-                            result: Err(tg::Failure::Unsupported),
-                        },
-                    );
+                Command::CopyMessageLink {
+                    request, peer, id, ..
+                } => {
+                    // Only Telegram knows the public form.
+                    let link = tg::MessageLink::private(peer, id);
+                    let result = link.ok_or(tg::Failure::Unsupported);
+                    self.model
+                        .ingest(scope, tg::Event::MessageLink { request, result });
                 }
                 Command::CheckShot { request, .. } if self.model.offline_fixture => {
                     self.model.ingest(
@@ -1011,7 +999,6 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        chats::message_link::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         if let Some(rx) = &self.job {
             let res = match rx.try_recv() {
                 Ok(res) => Some(res),
@@ -1126,8 +1113,6 @@ impl App {
         if self.pending.is_some() {
             return;
         }
-        // Unlock/switch completion may have replaced the active policy.
-        chats::message_link::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         if let Some(client) = &mut self.client {
             self.model.clock = client.clock();
             if self.model.auth == Auth::Qr {
@@ -1155,10 +1140,6 @@ impl App {
                     self.page = self.page.after_auth(*auth);
                 }
                 self.model.ingest(self.model.scope, event);
-                // A Groups event can change which streamer category applies.
-                // Revoke between events so a later permitted projection in
-                // this batch cannot restore the old consent or ready link.
-                chats::message_link::revoke_hidden(&mut self.model, self.settings.theme.streamer);
                 if event_number == 63 {
                     ctx.request_repaint();
                 }
@@ -1228,7 +1209,6 @@ impl App {
                 ctx.request_repaint_after(deadline - now);
             }
         }
-        chats::message_link::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         self.advance_protection(ctx);
     }
     fn about(&mut self, ui: &mut Ui, p: Palette) {
@@ -1966,15 +1946,8 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.diagnostics.begin_frame();
-        if self.page != Page::Chats
-            || self.model.auth != Auth::Authorized
-            || self.pending.is_some()
-            || self.protection.is_some()
-            || self.shield.is_some()
-            || self.joining
-            || !ctx.input(crate::chats::message_link::input_allowed)
-        {
-            crate::chats::message_link::cancel(&mut self.model);
+        if ctx.input(chats::message_link::left) {
+            chats::message_link::cancel(&mut self.model);
         }
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
@@ -2259,7 +2232,6 @@ impl eframe::App for App {
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.model.request_notify_defaults();
-        chats::message_link::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);
@@ -3866,6 +3838,79 @@ mod tests {
         assert!(lab.app.model.shot.is_some());
         lab.app.lock(&lab.ctx);
         assert!(lab.app.model.shot.is_none());
+    }
+
+    #[test]
+    fn a_link_reaches_the_clipboard_only_while_its_chat_is_in_front() {
+        use crate::chats::message_link;
+        type Leave = fn(&mut Lab);
+        let cases: [Leave; 7] = [
+            |_| (),
+            |lab| lab.app.go(Page::Settings),
+            |lab| lab.app.defer(AfterSave::Switch(2)),
+            |lab| lab.app.lock(&lab.ctx.clone()),
+            |lab| {
+                lab.draw(vec![Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }]);
+            },
+            |lab| {
+                lab.draw([false, true].map(Event::WindowFocused).into());
+            },
+            |lab| {
+                let scope = lab.app.model.scope;
+                lab.app.model.ingest(scope, tg::Event::Auth(Auth::Offline));
+                lab.app.page = lab.app.page.after_auth(Auth::Offline);
+            },
+        ];
+        for (i, leave) in cases.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("lab"), false);
+            crate::model::fixture::load(&mut lab.app.model, 3, 10);
+            lab.app.go(Page::Chats);
+            lab.draw(vec![]);
+            let (peer, id) = (tg::PeerId(-1_000_000_000_003), tg::MessageId(6));
+            let link = tg::MessageLink::private(peer, id).unwrap();
+            let front = lab.app.model.primary.unwrap();
+            message_link::begin(&lab.ctx, &mut lab.app.model, front, id);
+            // The lab would answer by itself.
+            lab.app.model.commands.clear();
+            leave(&mut lab);
+            assert_eq!(lab.app.model.message_link.is_some(), i == 0, "{i}");
+            let answer = |app: &mut App, result| {
+                let event = tg::Event::MessageLink { request: 1, result };
+                app.model.ingest(app.model.scope, event);
+            };
+            answer(&mut lab.app, Ok(link));
+            let out = lab.draw(vec![]);
+            let copy = |c: &_| matches!(c, egui::OutputCommand::CopyText(_));
+            let copied = out.platform_output.commands.iter().any(copy);
+            assert_eq!(copied, i == 0, "{i}");
+            // The worker loses the connection first and explains it next.
+            lab.app.model.notice = None;
+            answer(&mut lab.app, Err(tg::Failure::Timeout));
+            assert_eq!(lab.app.model.notice.is_some(), i == 6, "{i}");
+        }
+        // The lab answers without a network.
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("lab"), false);
+        crate::model::fixture::demo(&mut lab.app.model, 9, 10);
+        lab.app.go(Page::Chats);
+        let (peer, id) = (tg::PeerId(-1_000_000_000_007), tg::MessageId(6));
+        lab.app.model.open(peer);
+        message_link::begin(&lab.ctx, &mut lab.app.model, peer, id);
+        lab.draw(vec![]);
+        let copied = lab.draw(vec![]).platform_output.commands;
+        assert!(
+            copied
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(text)
+            if text == "https://t.me/c/7/6"))
+        );
     }
 
     #[test]

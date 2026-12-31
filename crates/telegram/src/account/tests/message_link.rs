@@ -1,342 +1,168 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Synthetic TL only. The scripted Wire cannot reach a real account or server.
 use super::*;
-use crate::Message;
+use grammers_session::types::PeerAuth;
 use std::cell::Cell;
 
-const ROW: u32 = f::channels::GetMessages::CONSTRUCTOR_ID;
 const LINK: u32 = f::channels::ExportMessageLink::CONSTRUCTOR_ID;
-const ID: i64 = 73;
+const PEER: PeerId = PeerId(-1_000_000_000_073);
 
-fn channel() -> t::Channel {
-    let mut bare = vec![0; 8];
-    bare.extend_from_slice(&ID.to_le_bytes());
-    bare.extend_from_slice(&"Public fixture".to_owned().to_bytes());
-    bare.extend_from_slice(&e::ChatPhoto::Empty.to_bytes());
-    bare.extend_from_slice(&1_i32.to_le_bytes());
-    let mut c = t::Channel::from_bytes(&bare).unwrap();
-    c.access_hash = Some(0);
-    c.broadcast = true;
-    c.username = Some("fixture_name".into());
-    c
-}
-
-fn deny_view() -> e::ChatBannedRights {
-    let mut rights = t::ChatBannedRights::from_bytes(&[0; 8]).unwrap();
-    rights.view_messages = true;
-    rights.into()
-}
-
-fn row() -> t::Message {
-    let mut r = text(42);
-    r.peer_id = t::PeerChannel { channel_id: ID }.into();
-    r.post = true;
-    r
-}
-
-fn source() -> Message {
-    chats::project(row().into(), None).unwrap().unwrap()
-}
-
-fn page(r: t::Message, groups: Vec<e::Chat>) -> Vec<u8> {
-    e::messages::Messages::Messages(t::messages::Messages {
-        messages: vec![r.into()],
-        chats: groups,
-        topics: vec![],
-        users: vec![],
-    })
-    .to_bytes()
-}
-
-fn link(value: &str) -> Vec<u8> {
+fn answer(link: &str) -> Vec<u8> {
     e::ExportedMessageLink::Link(t::ExportedMessageLink {
-        link: value.into(),
+        link: link.into(),
         html: "<b>ignored</b>".into(),
     })
     .to_bytes()
 }
 
+/// The peer kind is all the session knows, as before the chat's details load.
 async fn live(a: &Account, rpc: Script) -> Connected<'_> {
     let c = authorized_fixture(a, rpc).await;
-    c.wire
-        .session
-        .cache_peers(vec![PeerInfo::from(e::Chat::Channel(channel()))])
-        .await
-        .unwrap();
+    let channel = PeerInfo::Channel {
+        id: 73,
+        auth: Some(PeerAuth::default()),
+        kind: None,
+    };
+    c.wire.session.cache_peer(channel).await.unwrap();
+    c.wire.session.publish(a.vault.as_ref(), 5).unwrap();
     c
 }
 
-#[tokio::test]
-async fn public_link_uses_exact_checked_tl_and_revalidates_before_return() {
-    let (a, _) = account(Arc::new(TestVault::default()));
-    let step = Rc::new(Cell::new(0));
-    let calls = step.clone();
-    let rpc = Box::new(move |bytes: Vec<u8>| {
-        let n = calls.get();
-        calls.set(n + 1);
-        let tag = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-        if n == 1 {
-            assert_eq!(tag, LINK);
-            let q = f::channels::ExportMessageLink::from_boxed_bytes(&bytes).unwrap();
-            assert!(matches!(q.channel, e::InputChannel::Channel(c) if c.channel_id == ID));
-            assert_eq!(q.id, 42);
-            assert!(!q.grouped && !q.thread);
-            Ok(link("https://t.me/fixture_name/42"))
-        } else {
-            assert!(n == 0 || n == 2);
-            assert_eq!(tag, ROW);
-            let q = f::channels::GetMessages::from_boxed_bytes(&bytes).unwrap();
-            assert!(matches!(q.channel, e::InputChannel::Channel(c) if c.channel_id == ID));
-            assert!(matches!(q.id.as_slice(), [e::InputMessage::Id(i)] if i.id == 42));
-            Ok(page(row(), vec![channel().into()]))
-        }
-    });
-    let c = live(&a, rpc).await;
-    let ticket = Arc::new(());
-    let result = crate::message_link::export(&c.wire, &source(), &Arc::downgrade(&ticket))
-        .await
-        .unwrap();
-    assert_eq!(result.as_str(), "https://t.me/fixture_name/42");
-    assert_eq!(step.get(), 3);
-}
-
-#[tokio::test]
-async fn preflight_denies_private_protected_unknown_changed_and_duplicates() {
-    let (a, _) = account(Arc::new(TestVault::default()));
-    let ticket = Arc::new(());
-    for i in 0..14 {
-        let mut ch = channel();
-        let mut r = row();
-        match i {
-            0 => ch.noforwards = true,
-            1 => ch.username = None,
-            2 => ch.min = true,
-            3 => ch.left = true,
-            4 => ch.restricted = true,
-            5 => ch.id += 1,
-            6 => r.noforwards = true,
-            7 => r.ttl_period = Some(60),
-            8 => r.message = "changed".into(),
-            9 => r.peer_id = t::PeerChannel { channel_id: ID + 1 }.into(),
-            12 => ch.default_banned_rights = Some(deny_view()),
-            13 => ch.banned_rights = Some(deny_view()),
-            _ => {}
-        }
-        let groups = match i {
-            10 => vec![],
-            11 => vec![ch.clone().into(), ch.into()],
-            _ => vec![ch.into()],
-        };
-        let c = live(&a, scripted(vec![(ROW, Ok(page(r, groups)))])).await;
-        assert!(
-            crate::message_link::export(&c.wire, &source(), &Arc::downgrade(&ticket))
-                .await
-                .is_err(),
-            "restriction {i}"
-        );
-    }
-    let c = live(&a, scripted(vec![])).await;
-    let private = chats::project(text(42).into(), None).unwrap().unwrap();
-    assert!(matches!(
-        crate::message_link::export(&c.wire, &private, &Arc::downgrade(&ticket)).await,
-        Err(Failure::Input)
-    ));
-}
-
-#[tokio::test]
-async fn malformed_or_unrelated_export_never_returns_a_link() {
-    let (a, _) = account(Arc::new(TestVault::default()));
-    let ticket = Arc::new(());
-    for bad in [
-        "https://t.me/c/73/42",
-        "https://t.me/fixture_name/43",
-        "https://t.me/other_name/42",
-        "https://example.test/fixture_name/42",
-        "https://t.me/fixture_name/42?single",
-    ] {
-        let c = live(
-            &a,
-            scripted(vec![
-                (ROW, Ok(page(row(), vec![channel().into()]))),
-                (LINK, Ok(link(bad))),
-            ]),
-        )
-        .await;
-        assert!(matches!(
-            crate::message_link::export(&c.wire, &source(), &Arc::downgrade(&ticket)).await,
-            Err(Failure::Changed)
-        ));
-    }
-    let c = live(
-        &a,
-        scripted(vec![
-            (ROW, Ok(page(row(), vec![channel().into()]))),
-            (LINK, Err(RpcFailure::Other(Failure::Timeout))),
-        ]),
-    )
-    .await;
-    assert!(matches!(
-        crate::message_link::export(&c.wire, &source(), &Arc::downgrade(&ticket)).await,
-        Err(Failure::Timeout)
-    ));
-}
-
-#[tokio::test]
-async fn changed_permission_or_username_after_export_withholds_link() {
-    let (a, _) = account(Arc::new(TestVault::default()));
-    let ticket = Arc::new(());
-    for i in 0..5 {
-        let mut ch = channel();
-        let mut r = row();
-        match i {
-            0 => ch.noforwards = true,
-            1 => ch.username = Some("renamed".into()),
-            2 => r.message = "changed".into(),
-            3 => ch.default_banned_rights = Some(deny_view()),
-            _ => ch.banned_rights = Some(deny_view()),
-        }
-        let c = live(
-            &a,
-            scripted(vec![
-                (ROW, Ok(page(row(), vec![channel().into()]))),
-                (LINK, Ok(link("https://t.me/fixture_name/42"))),
-                (ROW, Ok(page(r, vec![ch.into()]))),
-            ]),
-        )
-        .await;
-        assert!(
-            crate::message_link::export(&c.wire, &source(), &Arc::downgrade(&ticket))
-                .await
-                .is_err()
-        );
+fn copy(request: u64, ticket: &Arc<()>) -> Command {
+    Command::CopyMessageLink {
+        request,
+        peer: PEER,
+        id: MessageId(42),
+        ticket: Arc::downgrade(ticket),
     }
 }
 
 #[tokio::test]
-async fn cancellation_before_or_during_reads_stops_exact_request() {
-    let (a, _) = account(Arc::new(TestVault::default()));
-    let c = live(&a, scripted(vec![])).await;
-    let cancelled = Arc::downgrade(&Arc::new(()));
-    assert!(matches!(
-        crate::message_link::export(&c.wire, &source(), &cancelled).await,
-        Err(Failure::Stale)
-    ));
-    for cancel_at in 0..=2 {
-        let ticket = Arc::new(());
-        let weak = Arc::downgrade(&ticket);
-        let holder = RefCell::new(Some(ticket));
-        let n = Cell::new(0);
+async fn one_press_sends_exactly_one_export_and_nothing_else() {
+    for link in ["https://t.me/name/42", "https://t.me/c/73/42?single"] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let calls = Rc::new(Cell::new(0));
+        let seen = calls.clone();
         let rpc = Box::new(move |bytes: Vec<u8>| {
-            let at = n.get();
-            n.set(at + 1);
-            assert!(at <= cancel_at);
-            if at == cancel_at {
-                holder.borrow_mut().take();
-            }
-            let expected = if at == 1 { LINK } else { ROW };
-            assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), expected);
-            Ok(if at == 1 {
-                link("https://t.me/fixture_name/42")
-            } else {
-                page(row(), vec![channel().into()])
-            })
+            seen.set(seen.get() + 1);
+            assert_eq!(bytes[..4], LINK.to_le_bytes());
+            let sent = f::channels::ExportMessageLink::from_boxed_bytes(&bytes).unwrap();
+            assert!(matches!(sent.channel, e::InputChannel::Channel(c) if c.channel_id == 73));
+            assert!(sent.id == 42 && !sent.grouped && !sent.thread);
+            Ok(answer(link))
         });
-        let c = live(&a, rpc).await;
+        let mut c = live(&a, rpc).await;
+        let taken_back = copy(91, &Arc::new(()));
+        assert_eq!(c.command(taken_back).await, Err(Failure::Stale));
+        assert_eq!(calls.get(), 0);
+        let ticket = Arc::new(());
+        c.command(copy(92, &ticket)).await.unwrap();
         assert!(matches!(
-            crate::message_link::export(&c.wire, &source(), &weak).await,
-            Err(Failure::Stale)
+            events.try_recv(),
+            Ok(Event::MessageLink { request: 92, result: Ok(found) }) if found.as_str() == link
         ));
+        assert!(events.try_recv().is_err());
+        assert_eq!(calls.get(), 1);
     }
 }
 
 #[tokio::test]
-async fn command_route_emits_only_scoped_result_and_failure() {
-    let (a, mut events) = account(Arc::new(TestVault::default()));
+async fn only_messages_of_channels_reach_the_server() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = live(&a, scripted(vec![])).await;
     let ticket = Arc::new(());
-    let mut c = live(
-        &a,
-        scripted(vec![
-            (ROW, Ok(page(row(), vec![channel().into()]))),
-            (LINK, Ok(link("https://t.me/fixture_name/42"))),
-            (ROW, Ok(page(row(), vec![channel().into()]))),
-        ]),
-    )
-    .await;
-    c.command(Command::CopyMessageLink {
-        request: 91,
-        source: source(),
-        ticket: Arc::downgrade(&ticket),
-    })
-    .await
-    .unwrap();
-    assert!(
-        matches!(events.try_recv(), Ok(Event::MessageLink {request: 91, result: Ok(value)}) if value.as_str() == "https://t.me/fixture_name/42")
-    );
-    assert!(events.try_recv().is_err());
-
-    let cancelled = Arc::downgrade(&Arc::new(()));
-    let command = Command::CopyMessageLink {
-        request: 92,
-        source: source(),
-        ticket: cancelled,
-    };
-    let scope = command.failure_scope();
-    assert_eq!(c.command(command).await, Err(Failure::Stale));
-    assert!(matches!(
-        scope.failed(Failure::Stale),
-        Event::MessageLink {
-            request: 92,
-            result: Err(Failure::Stale)
-        }
-    ));
-    assert!(events.try_recv().is_err());
+    for (request, peer, id) in [
+        (0, PEER, 42),
+        (1, PEER, 0),
+        (1, PEER, -42),
+        (1, PeerId(6), 42),
+        (1, PeerId(-73), 42),
+    ] {
+        let command = Command::CopyMessageLink {
+            request,
+            peer,
+            id: MessageId(id),
+            ticket: Arc::downgrade(&ticket),
+        };
+        assert_eq!(c.command(command).await, Err(Failure::Input));
+    }
 }
 
 #[test]
-fn reset_barrier_rejects_old_link_dispatches_before_any_rpc() {
-    let peer = source().peer;
-    let other = PeerId(-1_000_000_000_074);
-    let owner = Arc::new(());
-    let dispatch = |peer, seen| {
-        let mut row = source();
-        row.peer = peer;
-        let mut d = disconnected(Command::CopyMessageLink {
-            request: 17,
-            source: row,
-            ticket: Arc::downgrade(&owner),
-        });
-        d.history_seen = seen;
-        d
-    };
+fn a_history_reset_does_not_withdraw_a_link() {
     let mut barrier = ReadBarrier::default();
-    assert!(!barrier.stale(&dispatch(peer, 0)));
-    assert!(barrier.stale(&dispatch(peer, 1)));
-    barrier.reset(Some(peer)).unwrap();
-    assert!(barrier.stale(&dispatch(peer, 0)));
-    assert!(!barrier.stale(&dispatch(other, 0)));
-    assert!(!barrier.stale(&dispatch(peer, 1)));
+    barrier.reset(Some(PEER)).unwrap();
     barrier.reset(None).unwrap();
-    for target in [peer, other] {
-        assert!(barrier.stale(&dispatch(target, 1)));
-        assert!(!barrier.stale(&dispatch(target, 2)));
-        assert!(barrier.stale(&dispatch(target, 3)));
-    }
+    assert!(!barrier.stale(&disconnected(copy(17, &Arc::new(())))));
 }
 
 #[tokio::test]
-async fn stale_link_dispatch_gets_scoped_failure_without_exporting() {
+async fn refusals_are_scoped_and_only_silence_ends_the_connection() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    let mut c = authorized_fixture(&a, scripted(vec![])).await;
-    c.process(Input::Stale(crate::FailureScope::MessageLink(17)))
-        .await
-        .unwrap();
-    assert!(matches!(
-        events.try_recv(),
-        Ok(Event::MessageLink {
-            request: 17,
-            result: Err(Failure::Stale),
-        })
-    ));
-    assert!(events.try_recv().is_err());
-    assert_eq!(c.auth, Auth::Authorized);
+    drop(live(&a, scripted(vec![])).await);
+    let (tx, commands) = mpsc::channel(8);
+    let script = Rc::new(RefCell::new(VecDeque::from([
+        // A strange link, a refusal and a server error.
+        Ok(answer("https://t.me/c/74/42")),
+        Err(RpcFailure::Other(Failure::Denied)),
+        Err(RpcFailure::Other(Failure::Server)),
+        Ok(answer("https://t.me/name/42")),
+        Err(RpcFailure::Other(Failure::Timeout)),
+    ])));
+    let mut started = false;
+    let worker = a.run_with_transport(commands, move |session, _, _| {
+        assert!(!std::mem::replace(&mut started, true), "a reconnect");
+        let script = script.clone();
+        let rpc = move |bytes: Vec<u8>| match u32::from_le_bytes(bytes[..4].try_into().unwrap()) {
+            f::users::GetUsers::CONSTRUCTOR_ID => Ok(vec![user(5, true)].to_bytes()),
+            f::updates::GetDifference::CONSTRUCTOR_ID => {
+                let empty = t::updates::DifferenceEmpty { date: 6, seq: 3 };
+                Ok(e::updates::Difference::Empty(empty).to_bytes())
+            }
+            LINK => script.borrow_mut().pop_front().unwrap(),
+            _ => panic!("unexpected RPC"),
+        };
+        Wire::fixture_active(session, Box::new(rpc))
+    });
+    let ui = async move {
+        let ticket = Arc::new(());
+        tx.try_send(disconnected(Command::Connect)).unwrap();
+        while !matches!(events.recv().await, Some(Event::Auth(Auth::Authorized))) {}
+        for (request, observed) in [(1, 1), (2, 1), (3, 1), (4, 0), (5, 1), (6, 1)] {
+            let command = copy(request, &ticket);
+            let dispatch = Dispatch {
+                observed,
+                ..disconnected(command)
+            };
+            tx.try_send(dispatch).unwrap();
+        }
+        for (expected, reason) in [
+            (1, Some(Failure::Unsupported)),
+            (2, Some(Failure::Denied)),
+            (3, Some(Failure::Server)),
+            (4, Some(Failure::Stale)),
+            (5, None),
+        ] {
+            let Some(Event::MessageLink { request, result }) = events.recv().await else {
+                panic!("the connection was lost");
+            };
+            assert_eq!((request, result.err()), (expected, reason));
+        }
+        // The window hears of the lost connection first and of the reason next.
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::Auth(Auth::Offline))
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::MessageLink {
+                request: 6,
+                result: Err(Failure::Timeout)
+            })
+        ));
+    };
+    tokio::select! {
+        result = worker => panic!("worker ended: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), ui) => result.unwrap(),
+    }
 }

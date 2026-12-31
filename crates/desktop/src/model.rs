@@ -717,7 +717,6 @@ impl Model {
         if !self.indices.contains_key(&peer) {
             return;
         }
-        crate::chats::message_link::cancel(self);
         self.resume.cancel();
         if self.split_pick && self.primary.is_some() && self.primary != Some(peer) {
             self.secondary = Some(peer);
@@ -760,7 +759,6 @@ impl Model {
     fn fail_action(&mut self, message: impl Into<String>) {
         self.connection_failure = None;
         crate::chats::forward::cancel(self);
-        crate::chats::message_link::cancel(self);
         self.shot = None;
         let mut message = message.into();
         if let Some(left) = crate::attachment::abandon(self) {
@@ -842,19 +840,21 @@ impl Model {
         });
         request
     }
-    pub(crate) fn enqueue_message_link(
+    pub(crate) fn copy_link(
         &mut self,
-        source: Message,
+        peer: PeerId,
+        id: MessageId,
         ticket: std::sync::Weak<()>,
-    ) -> Option<u64> {
-        let request = self.next_request.checked_add(1)?;
-        self.next_request = request;
+    ) -> u64 {
+        self.next_request += 1;
+        let request = self.next_request;
         self.commands.push(Command::CopyMessageLink {
             request,
-            source,
+            peer,
+            id,
             ticket,
         });
-        Some(request)
+        request
     }
     pub(crate) fn check_shot(&mut self, rows: Vec<Message>, ticket: std::sync::Weak<()>) -> u64 {
         self.next_request += 1;
@@ -1303,7 +1303,6 @@ impl Model {
             }
             Event::Qr(image) => {
                 crate::chats::forward::cancel(self);
-                crate::chats::message_link::cancel(self);
                 self.shot = None;
                 self.incoming_call = None;
                 self.typing.clear();
@@ -1366,6 +1365,9 @@ impl Model {
             | Event::Muted {
                 result: Err(error), ..
             } if self.auth == Auth::Offline => self.network_error(error),
+            Event::MessageLink {
+                result: Err(error), ..
+            } if self.auth == Auth::Offline => crate::chats::message_link::failed(self, error),
             Event::Person {
                 result: Err(error), ..
             } if self.auth == Auth::Offline => self.fail_action(crate::errors::network(error)),
@@ -1555,7 +1557,6 @@ impl Model {
                     }
                 }
                 crate::chats::poll::history_reset(self, peer);
-                crate::chats::message_link::history_reset(self, peer);
                 self.reset_history(peer);
             }
             Event::History { peer, .. } | Event::Search { peer, .. }
@@ -1796,7 +1797,6 @@ impl Model {
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
         crate::chats::poll::revoke(self);
-        crate::chats::message_link::revoke(self);
     }
 }
 

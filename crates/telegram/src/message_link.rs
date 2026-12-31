@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Public channel message-link export, as an explicit one-shot UI action.
-//! No clipboard, URL launch, persistence, download, or automatic retry here.
-//! The caller owns the live account-generation/request ticket and must
-//! revalidate its current row and group permission before consuming the result.
+//! The link to one message of a channel or supergroup. One request for one
+//! press, and the only place which decides what such a link may look like.
 //!
 //! The ExportMessageLink request mapping is adapted from Oxigram
 //! core/src/actions.rs:181-200 at 4c0445b14c6d3fb0b205690aef258637c3e23508.
@@ -23,214 +21,176 @@
 //! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //! SOFTWARE.
 
-use crate::{
-    Failure, GroupAction, GroupInfo, GroupKind, Message, TextKind, actions, chats, wire::Wire,
-};
-use grammers_client::tl::{enums as e, functions as f, types as t};
-use grammers_session::types::{PeerId as Id, PeerKind, PeerRef};
-use std::{sync::Weak, time::Duration};
-use zeroize::{Zeroize, Zeroizing};
+use crate::{Failure, MessageId, PeerId, chats, people_search::Username, wire::Wire};
+use grammers_client::tl::{enums as e, functions as f};
+use grammers_session::types::{PeerId as Id, PeerKind};
+use std::sync::Weak;
 
-/// Reject credentials, private /c paths, query strings, percent-encoded text,
-/// redirects, other hosts, unrelated usernames/IDs, and noncanonical numbers.
-fn username(value: &str) -> bool {
-    (1..=32).contains(&value.len())
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-fn public_link(value: &str, name: &str, message: i32) -> bool {
-    if message <= 0 || !username(name) || value.len() > 64 {
-        return false;
-    }
-    let Some((user, id)) = value
-        .strip_prefix("https://t.me/")
-        .and_then(|path| path.split_once('/'))
-    else {
-        return false;
-    };
-    username(user) && user.eq_ignore_ascii_case(name) && id == message.to_string()
+const SITE: &str = "https://t.me/";
+
+/// Only `private` and `parse` make one, so it needs no other check before the
+/// clipboard. Intentionally no Debug.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MessageLink(String);
+
+fn channel(peer: PeerId) -> Option<i64> {
+    Id::from_bot_api_dialog_id(peer.0)
+        .filter(|id| id.kind() == PeerKind::Channel)?
+        .bare_id()
 }
 
-/// Local candidate only; the worker still requires an authoritative row and
-/// public username in the exact response. Broadcast text posts are projected
-/// as Other by the general-purpose Message model.
-pub(crate) fn valid(source: &Message) -> bool {
-    Id::from_bot_api_dialog_id(source.peer.0).is_some_and(|id| id.kind() == PeerKind::Channel)
-        && source.id.0 > 0
-        && source.date > 0
-        && source.text_kind != TextKind::Acknowledged
-        && source.document.is_none()
-        && crate::valid_text(&source.text)
+/// Exactly as Telegram writes it, without a sign or leading zeros.
+fn number(text: &str) -> Option<i32> {
+    let number = text.parse().ok().filter(|n: &i32| *n > 0)?;
+    (number.to_string() == text).then_some(number)
 }
 
-fn active(ticket: &Weak<()>) -> Result<(), Failure> {
-    if ticket.strong_count() == 0 {
-        Err(Failure::Stale)
-    } else {
-        Ok(())
+impl MessageLink {
+    /// The form which only members can open. It needs no request. None for
+    /// private chats, ordinary groups and rows without a server ID.
+    pub fn private(peer: PeerId, id: MessageId) -> Option<Self> {
+        let channel = channel(peer)?;
+        (id.0 > 0).then(|| Self(format!("{SITE}c/{channel}/{}", id.0)))
     }
-}
 
-fn matching_row(raw: &t::Message, source: &Message, kind: GroupKind) -> bool {
-    if raw.id != source.id.0
-        || chats::peer_id(&raw.peer_id) != Ok(source.peer)
-        || raw.date != source.date
-        || raw.out != source.outgoing
-        || (raw.edit_date.is_some() && !raw.edit_hide) != source.edited
-        || raw.message != source.text
-        || raw.from_scheduled
-        || raw.offline
-        || raw.media_unread
-        || raw.report_delivery_until_date.is_some()
-        || raw.reply_to.is_some()
-        || (raw.post && kind != GroupKind::Broadcast)
-    {
-        return false;
+    /// A public name or this very channel, the topic if it is a forum, this
+    /// very message and the mark for one part of an album. Nothing else.
+    pub fn parse(link: &str, peer: PeerId, id: MessageId) -> Option<Self> {
+        let own = channel(peer)?.to_string();
+        let path = link.strip_prefix(SITE)?;
+        let path = path.strip_suffix("?single").unwrap_or(path);
+        let parts: Vec<_> = path.split('/').collect();
+        let place = match parts.as_slice() {
+            ["c", channel, place @ ..] if *channel == own => place,
+            [name, place @ ..] if Username::parse(name).is_some_and(|n| n.as_str() == *name) => {
+                place
+            }
+            _ => return None,
+        };
+        let message = match place {
+            [message] => message,
+            [topic, message] if number(topic).is_some() => message,
+            _ => return None,
+        };
+        (number(message)? == id.0).then(|| Self(link.to_owned()))
     }
-    // Existing ordinary-text predicate additionally rejects pinned, media,
-    // forwarded, rich, paid and other special message variants. A normal
-    // broadcast text post differs by the post flag alone.
-    let mut ordinary = raw.clone();
-    ordinary.post = false;
-    let permitted = actions::plain_text(&ordinary);
-    ordinary.message.zeroize();
-    permitted
-}
 
-/// A single current read gives both exact selected row and authoritative
-/// channel state. Minimal, missing, duplicate or protected channel metadata
-/// cannot authorize export. Only public, ordinary broadcast/supergroup
-/// messages are supported by this first route; forum/album/thread are not.
-async fn preflight(
-    wire: &Wire,
-    peer: PeerRef,
-    source: &Message,
-    ticket: &Weak<()>,
-) -> Result<String, Failure> {
-    active(ticket)?;
-    let response = wire
-        .checked(&f::channels::GetMessages {
-            channel: peer.into(),
-            id: vec![t::InputMessageId { id: source.id.0 }.into()],
-        })
-        .await?;
-    active(ticket)?;
-    let (rows, groups) = match response {
-        e::messages::Messages::Messages(batch) => (batch.messages, batch.chats),
-        e::messages::Messages::ChannelMessages(batch) => (batch.messages, batch.chats),
-        _ => return Err(Failure::Changed),
-    };
-    let [e::Chat::Channel(channel)] = groups.as_slice() else {
-        return Err(Failure::Denied);
-    };
-    if crate::session::channel_id(channel.id) != Some(peer.id) {
-        return Err(Failure::Changed);
+    pub fn is_public(&self) -> bool {
+        !self.0.starts_with("https://t.me/c/")
     }
-    let GroupInfo::Active(group) = GroupInfo::project(&groups[0]) else {
-        return Err(Failure::Denied);
-    };
-    if group.protected
-        || group.role.is_none()
-        || [group.personal.as_ref(), group.defaults.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|limits| limits.actions.contains(&GroupAction::ViewMessages))
-        || !matches!(group.kind, GroupKind::Broadcast | GroupKind::Supergroup)
-    {
-        return Err(Failure::Denied);
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
-    let name = channel
-        .username
-        .as_ref()
-        .filter(|s| username(s))
-        .ok_or(Failure::Denied)?;
-    let [e::Message::Message(raw)] = rows.as_slice() else {
-        return Err(Failure::Changed);
-    };
-    if !matching_row(raw, source, group.kind) {
-        return Err(Failure::Changed);
-    }
-    Ok(name.clone())
 }
 
 pub(crate) async fn export(
     wire: &Wire,
-    source: &Message,
+    peer: PeerId,
+    id: MessageId,
     ticket: &Weak<()>,
-) -> Result<Zeroizing<String>, Failure> {
-    active(ticket)?;
-    if !valid(source) {
-        return Err(Failure::Input);
+) -> Result<MessageLink, Failure> {
+    // The press may have been taken back while the command was waiting.
+    if ticket.strong_count() == 0 {
+        return Err(Failure::Stale);
     }
-    wire.session.owner()?.ok_or(Failure::Identity)?;
-    tokio::time::timeout(Duration::from_secs(20), async {
-        let peer = chats::resolve(wire, source.peer).await?;
-        if peer.id.kind() != PeerKind::Channel {
-            return Err(Failure::Denied);
-        }
-        let name = preflight(wire, peer, source, ticket).await?;
-        tokio::task::yield_now().await;
-        active(ticket)?;
-        let e::ExportedMessageLink::Link(mut reply) = wire
-            .checked(&f::channels::ExportMessageLink {
-                channel: peer.into(),
-                grouped: false,
-                thread: false,
-                id: source.id.0,
-            })
-            .await?;
-        reply.html.zeroize(); // Never render or expose Telegram's HTML response.
-        let link = Zeroizing::new(reply.link);
-        active(ticket)?;
-        if !public_link(&link, &name, source.id.0) {
-            // The row or public username may have changed concurrently.
-            // Reject the result without treating the whole session as broken.
-            return Err(Failure::Changed);
-        }
-        // Public status, permissions, username or the row may have changed
-        // during the export RPC. Re-read before handing a link to the UI.
-        let current_name = preflight(wire, peer, source, ticket).await?;
-        if !current_name.eq_ignore_ascii_case(&name) {
-            return Err(Failure::Changed);
-        }
-        active(ticket)?;
-        Ok(link)
-    })
-    .await
-    .map_err(|_| Failure::Timeout)?
+    let channel = chats::resolve(wire, peer).await?.into();
+    // As in MawGram outside a thread. The server marks a part of an album.
+    let request = f::channels::ExportMessageLink {
+        grouped: false,
+        thread: false,
+        channel,
+        id: id.0,
+    };
+    let e::ExportedMessageLink::Link(reply) = wire.checked(&request).await?;
+    // A strange link is no reason to give up the connection.
+    MessageLink::parse(&reply.link, peer, id).ok_or(Failure::Unsupported)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PEER: PeerId = PeerId(-1_000_000_000_073);
+    const ID: MessageId = MessageId(42);
+
     #[test]
-    fn public_exact_link_only() {
-        for good in ["https://t.me/Public_Name/42", "https://t.me/public_name/42"] {
-            assert!(public_link(good, "Public_Name", 42));
-        }
-        for bad in [
-            "http://t.me/Public_Name/42",
-            "https://telegram.me/Public_Name/42",
-            "https://t.me.evil/Public_Name/42",
-            "https://evil@t.me/Public_Name/42",
-            "https://t.me:443/Public_Name/42",
-            "https://t.me/c/123/42",
-            "https://t.me/Public_Name/042",
-            "https://t.me/Public_Name/43",
-            "https://t.me/Other_Name/42",
-            "https://t.me/Public_Name/42?single",
-            "https://t.me/Public_Name/42#anchor",
-            "https://t.me/Public_Name/42/",
-            "https://t.me/%50ublic_Name/42",
-            "https://t.me/Public_Name/42\n",
-            "https://t.me/Public_Name/42 ",
+    fn only_a_link_to_this_very_message_passes() {
+        for (link, public) in [
+            ("https://t.me/Public_Name/42", true),
+            ("https://t.me/name/42?single", true),
+            ("https://t.me/forum/7/42", true),
+            ("https://t.me/forum/7/42?single", true),
+            ("https://t.me/c/73/42", false),
+            ("https://t.me/c/73/42?single", false),
+            ("https://t.me/c/73/7/42", false),
         ] {
-            assert!(!public_link(bad, "Public_Name", 42), "{bad}");
+            let parsed = MessageLink::parse(link, PEER, ID).expect(link);
+            assert!(parsed.as_str() == link && parsed.is_public() == public);
         }
-        assert!(!public_link("https://t.me/Public_Name/42", "", 42));
-        assert!(!public_link("https://t.me/Public_Name/0", "Public_Name", 0));
-        assert!(!username(&"a".repeat(33)));
-        assert!(!username("name\u{200d}"));
+        for link in [
+            "",
+            "http://t.me/name/42",
+            "HTTPS://t.me/name/42",
+            "https://telegram.me/name/42",
+            "https://t.me.evil/name/42",
+            "https://evil@t.me/name/42",
+            "https://t.me:443/name/42",
+            "https://t.me//name/42",
+            "https://t.me/name",
+            "https://t.me/name/",
+            "https://t.me/name/42/",
+            "https://t.me/name/43",
+            "https://t.me/name/042",
+            "https://t.me/name/+42",
+            "https://t.me/name/42/43",
+            "https://t.me/name/42#part",
+            "https://t.me/name/42?comment=5",
+            "https://t.me/name/42?single&t=5",
+            "https://t.me/name/42?single?single",
+            "https://t.me/name/42?Single",
+            "https://t.me/name/42?",
+            "https://t.me/name/42 ",
+            "https://t.me/name/42\n",
+            "https://t.me/ name/42",
+            "https://t.me/@name/42",
+            "https://t.me/%6eame/42",
+            "https://t.me/na\u{200d}me/42",
+            "https://t.me/7name/42",
+            "https://t.me/bot/42",
+            "https://t.me/name/0/42",
+            "https://t.me/name/07/42",
+            "https://t.me/name/topic/42",
+            "https://t.me/name/7/8/42",
+            // Another channel must not pass for a chat named `c` with a topic.
+            "https://t.me/c/74/42",
+            "https://t.me/c/073/42",
+            "https://t.me/c/74/7/42",
+            "https://t.me/c/42",
+            "https://t.me/C/73/42",
+            "https://t.me/c/73/43",
+            "https://t.me/c/73",
+        ] {
+            assert!(MessageLink::parse(link, PEER, ID).is_none(), "{link}");
+        }
+    }
+
+    #[test]
+    fn a_link_exists_only_in_channels_and_for_server_ids() {
+        let own = MessageLink::private(PEER, ID).unwrap();
+        assert!(own.as_str() == "https://t.me/c/73/42" && !own.is_public());
+        assert!(MessageLink::parse(own.as_str(), PEER, ID) == Some(own));
+        for (peer, id) in [
+            (PeerId(73), ID),
+            (PeerId(-73), ID),
+            (PeerId(0), ID),
+            (PEER, MessageId(0)),
+            (PEER, MessageId(-42)),
+        ] {
+            assert!(MessageLink::private(peer, id).is_none(), "{peer:?} {id:?}");
+            for link in ["https://t.me/name/42", "https://t.me/name/0"] {
+                assert!(MessageLink::parse(link, peer, id).is_none());
+            }
+        }
     }
 }
