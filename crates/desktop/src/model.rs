@@ -431,7 +431,7 @@ pub struct Model {
     pub commands: Vec<Command>,
     send_options: HashMap<PeerId, SendOptions>,
     reconnect: reconnect::Reconnect,
-    next_sends: next_send::NextSends,
+    pub(crate) next_sends: next_send::NextSends,
     /// The pointer has just opened this chat, and its composer comes next.
     pub(crate) take_focus: Option<PeerId>,
     /// It has got the focus from there, and nobody has written in it yet.
@@ -1475,11 +1475,15 @@ impl Model {
                     self.suspend_choices(auth);
                     self.suspend_view();
                 } else if self.auth != Auth::Authorized {
-                    if self.connection_failure.is_some()
-                        && (self.notice.is_none() || self.showing_connection_failure())
-                    {
-                        self.notice = None;
-                        self.error = false;
+                    if let Some(failure) = self.connection_failure {
+                        let failure = crate::errors::network(failure);
+                        let shown = self.notice.as_deref().unwrap_or_default();
+                        if shown.is_empty() || shown.contains(&failure) {
+                            // The news beside it is still true.
+                            self.drop_advice(&failure);
+                            let rest = self.notice.as_deref().unwrap_or_default();
+                            self.error = Self::doubtful(rest);
+                        }
                     }
                     self.connection_failure = None;
                     self.restore_choices();

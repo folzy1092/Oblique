@@ -5,7 +5,7 @@ use super::{HashMap, Model, PeerId};
 use crate::paste_guard::Prompt;
 
 #[derive(Default)]
-pub(super) struct NextSends(HashMap<PeerId, NextSend>);
+pub(crate) struct NextSends(HashMap<PeerId, NextSend>);
 
 struct NextSend {
     prompt: Prompt,
@@ -13,7 +13,20 @@ struct NextSend {
     after: Option<u64>,
 }
 
+/// Told when the press is lost although the text and its choices are the same.
+const LEFT: &str =
+    "Последнее сообщение не отправлено, потому что вы ушли из чата. Текст остался в его поле.";
+
 impl NextSends {
+    /// The first word after the press starts a line of its own, so that two
+    /// messages do not become one word. A sign belongs to the text before it.
+    pub(crate) fn next_line(&self, peer: PeerId, text: &str) -> Option<String> {
+        let sent = self.0.get(&peer)?.prompt.text();
+        let rest = text.strip_prefix(sent)?;
+        let word = !sent.ends_with(char::is_whitespace) && rest.starts_with(char::is_alphanumeric);
+        word.then(|| format!("{sent}\n{rest}"))
+    }
+
     pub(super) fn forget(&mut self, peer: PeerId) {
         self.0.remove(&peer);
     }
@@ -37,6 +50,9 @@ impl Model {
         }
         // A blank field and a composition do not hold the next message yet.
         if !self.awaiting_submission(peer) {
+            // Pressed twice, the message is silent if one of them was.
+            let silent = |next: &NextSend| next.prompt.force_silent && next.prompt.unchanged(self);
+            let force_silent = force_silent || self.next_sends.0.get(&peer).is_some_and(silent);
             let prompt = Prompt::new(self, peer, force_silent);
             self.next_sends.0.insert(peer, NextSend { prompt, after });
         }
@@ -59,6 +75,9 @@ impl Model {
             if self.send_requested.get(&peer).map(|s| s.request) != next.after
                 || !next.prompt.unchanged(self)
             {
+                if next.prompt.left(self) {
+                    self.warn(LEFT);
+                }
                 continue;
             }
             if next.after.is_some() {

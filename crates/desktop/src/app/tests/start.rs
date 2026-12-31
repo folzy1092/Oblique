@@ -405,3 +405,33 @@ fn an_unsaved_proxy_holds_the_connection_back() {
     assert!(count(&dials) == 1 && lab.app.client.is_none());
     finish(lab);
 }
+
+/// What the way to the import takes without a word.
+#[test]
+fn the_way_to_the_import_tells_of_a_text_which_goes() {
+    const CLOSE: &str = "Закрыть подключение и открыть перенос";
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, _dials) = stand(&crate::lab_dir(&temp).unwrap().join("memory"));
+    open(&mut lab, 4);
+    crate::model::fixture::load(&mut lab.app.model, 3, 3);
+    lab.app.go(Page::Chats);
+    lab.app.model.primary = Some(tg::PeerId(1));
+    lab.draw(vec![]);
+    let composer = crate::chat_keys::composer_id(lab.app.model.scope, tg::PeerId(1));
+    lab.ctx.memory_mut(|mem| mem.request_focus(composer));
+    lab.draw(vec![]);
+    let words = "ключ AKIAABCDEFGHIJKLMNOP и ещё три абзаца";
+    lab.draw(vec![Event::Text(words.into())]);
+    lab.app.go(Page::Settings);
+    lab.app.model.commands.clear();
+    lab.draw(vec![]);
+    lab.app.model.notice = None;
+    lab.click(CLOSE);
+    wait_for_slot(&mut lab);
+    lab.draw(vec![]);
+    let notice = lab.app.model.notice.clone().unwrap_or_default();
+    let told = notice.contains("не сохранился") && notice.contains("паролем");
+    lab.app.model.draft_changed = false;
+    finish(lab);
+    assert!(told, "the text is gone and nothing says so");
+}
