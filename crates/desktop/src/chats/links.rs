@@ -17,6 +17,8 @@ use std::{
 
 const FAILED: &str = "Не удалось открыть ссылку. Скопируйте её и откройте сами.";
 const COVERS: usize = 512;
+/// Telegram itself takes no more marks of an ordinary message.
+const LISTED: usize = 100;
 
 #[derive(Default)]
 pub(crate) struct Links {
@@ -25,6 +27,10 @@ pub(crate) struct Links {
     chosen: Vec<Address>,
     opening: Vec<Opening>,
     covers: Covers,
+    /// When the last spoiler has been opened.
+    uncovered_at: Option<f64>,
+    /// Gets the keyboard back when the question has gone.
+    focus: Option<Id>,
 }
 
 /// Messages whose spoilers are open, with their revision.
@@ -41,7 +47,10 @@ struct Question {
     links: Vec<Link>,
     /// Copying is allowed for this message.
     free: bool,
-    shown: bool,
+    /// When it has appeared.
+    since: Option<f64>,
+    /// What had the keyboard before it.
+    focus: Option<Id>,
 }
 
 pub(super) struct Link {
@@ -62,9 +71,14 @@ impl Link {
             _ => return None,
         };
         let seen = !matches!(mark.style, Style::Hidden(_));
+        // The author can put the mark on a part of a longer address.
+        let std::ops::Range { start, end } = mark.range();
+        let ends = |c: Option<char>| c.is_none_or(char::is_whitespace);
+        let whole =
+            ends(row.text[..start].chars().next_back()) && ends(row.text[end..].chars().next());
         let clear = page
             .as_ref()
-            .is_some_and(|page| !page.doubtful && (seen || page.is(words)));
+            .is_some_and(|page| !page.doubtful && (seen || whole && page.is(words)));
         Some(Self {
             address: address.trim().to_owned(),
             unclear: !clear,
@@ -93,7 +107,8 @@ impl Links {
             && self.covers.open.get(&key) == Some(&self.covers.revision(row))
     }
 
-    pub fn uncover(&mut self, row: &Message) {
+    pub fn uncover(&mut self, row: &Message, now: f64) {
+        self.uncovered_at = Some(now);
         if self.covers.open.len() >= COVERS {
             self.covers.open.clear();
         }
@@ -101,10 +116,23 @@ impl Links {
         self.covers.open.insert((row.peer, row.id), revision);
     }
 
-    /// Nothing of another person stays after a lock or a sign-out.
-    pub fn forget(&mut self) {
+    /// The second press of a double click on a cover would open a link which
+    /// nobody has seen yet.
+    pub fn seen(&self, ctx: &Context) -> bool {
+        let now = ctx.input(|i| i.time);
+        let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+        self.uncovered_at.is_none_or(|at| now - at > delay)
+    }
+
+    /// A lost connection. The person still knows what they have uncovered.
+    pub fn pause(&mut self) {
         self.question = None;
         self.chosen.clear();
+    }
+
+    /// Nothing of another person stays after a lock or a sign-out.
+    pub fn forget(&mut self) {
+        self.pause();
         self.covers.open.clear();
     }
 }
@@ -136,7 +164,8 @@ pub(super) fn press(m: &mut Model, peer: PeerId, id: MessageId, index: Option<us
             id,
             links,
             free,
-            shown: false,
+            since: None,
+            focus: None,
         });
     }
 }
@@ -167,76 +196,124 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
         m.warn(FAILED);
     }
     let Some(mut question) = m.links.question.take() else {
+        // egui takes the focus from everything below a window, also in the
+        // frame after its last one.
+        if m.links.focus.is_some() {
+            if ctx.memory(|memory| memory.top_modal_layer().is_some()) {
+                ctx.request_repaint();
+            } else if let Some(focus) = m.links.focus.take()
+                && ctx.memory(|memory| memory.focused().is_none())
+            {
+                ctx.memory_mut(|memory| memory.request_focus(focus));
+                ctx.request_repaint();
+            }
+        }
         return;
     };
     if !question.valid(m, &p) {
         return;
     }
-    let first = !std::mem::replace(&mut question.shown, true);
-    let (mut closed, mut chosen) = (false, None);
+    let (now, escape) = ctx.input(|i| (i.time, i.key_pressed(egui::Key::Escape)));
+    let first = question.since.is_none();
+    let since = *question.since.get_or_insert(now);
+    if first {
+        question.focus = ctx.memory(|memory| memory.focused());
+    }
+    // The second press of a double click belongs to the link. It would close
+    // the question unseen, or open the address.
+    let settled = now - since > ctx.options(|o| o.input_options.max_double_click_delay);
+    let (mut closed, mut copied, mut chosen) = (false, false, None);
     let id = Id::unique(("message-links", question.scope, question.peer));
-    let dialog = egui::Modal::new(id).show(ctx, |ui| {
+    // The system can have another theme than Oblique.
+    let frame = egui::Frame::new()
+        .fill(p.surface)
+        .corner_radius(p.round)
+        .inner_margin(14);
+    let dialog = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
+        p.apply(ui);
         ui.set_width((ctx.content_rect().width() - 64.).clamp(210., 440.));
-        let one = question.links.len() == 1;
-        let opens = question.links.iter().any(|link| link.page.is_some());
-        ui.heading(if one && !opens {
+        let links = &question.links;
+        let one = links.len() == 1;
+        ui.heading(if one && links[0].page.is_none() {
             "Эту ссылку Oblique не открывает"
         } else if one {
             "Открыть ссылку?"
         } else {
             "Ссылки в сообщении"
         });
+        let mut buttons = |ui: &mut egui::Ui, index: usize, link: &Link| {
+            if link.page.is_some() && ui.button("Открыть").clicked() && settled {
+                chosen = Some(index);
+            }
+            if question.free && ui.button("Скопировать").clicked() && settled {
+                ui.ctx().copy_text(link.address.clone());
+                copied = true;
+            }
+        };
         let height = (ctx.content_rect().height() - 220.).max(80.);
-        ScrollArea::vertical().max_height(height).show(ui, |ui| {
-            for (index, link) in question.links.iter().enumerate() {
+        // The area remembers the height of an earlier question.
+        let area = ScrollArea::vertical().max_height(height);
+        area.min_scrolled_height(height).show(ui, |ui| {
+            for (index, link) in links.iter().take(LISTED).enumerate() {
                 ui.push_id(index, |ui| {
-                    if let Some(site) = link.page.as_ref().and_then(Address::site) {
-                        ui.label(RichText::new(format!("Сайт: {site}")).strong());
+                    describe(ui, link, p);
+                    if !one {
+                        ui.horizontal_wrapped(|ui| buttons(ui, index, link));
                     }
-                    let shown = crate::model::short_line(&link.address, 400);
-                    ui.add(egui::Label::new(RichText::new(shown).monospace()).wrap());
-                    match &link.page {
-                        None => {
-                            ui.label("Открываются только сайты и почта.");
-                        }
-                        Some(page) if page.doubtful => {
-                            let text = "Адрес может вводить в заблуждение. Проверьте имя сайта.";
-                            ui.colored_label(p.danger, text);
-                        }
-                        Some(_) => (),
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if link.page.is_some() && ui.button("Открыть").clicked() {
-                            chosen = Some(index);
-                        }
-                        if question.free && ui.button("Скопировать").clicked() {
-                            ui.ctx().copy_text(link.address.clone());
-                            closed = true;
-                        }
-                        if one {
-                            let cancel = ui.button("Отмена");
-                            if first {
-                                cancel.request_focus();
-                            }
-                            closed |= cancel.clicked();
-                        }
-                    });
                 });
             }
+            if links.len() > LISTED {
+                ui.weak(format!("Показаны первые {LISTED} ссылок."));
+            }
         });
-        if !one {
-            let close = ui.button("Закрыть");
+        ui.horizontal_wrapped(|ui| {
+            if one {
+                buttons(ui, 0, &links[0]);
+            }
+            let close = ui.button(if one {
+                "Отмена"
+            } else {
+                "Закрыть"
+            });
             if first {
                 close.request_focus();
             }
-            closed |= close.clicked();
-        }
+            closed |= close.clicked() && settled;
+        });
     });
-    if let Some(index) = chosen {
-        let page = question.links.swap_remove(index).page;
-        m.links.chosen.extend(page);
-    } else if !closed && !(dialog.should_close() && !first) {
+    closed |= copied || dialog.should_close() && (settled || escape && !first);
+    if closed || chosen.is_some() {
+        // The keyboard goes on where it was.
+        m.links.focus = question.focus;
+        ctx.request_repaint();
+        if let Some(index) = chosen {
+            m.links
+                .chosen
+                .extend(question.links.swap_remove(index).page);
+        }
+    } else {
         m.links.question = Some(question);
+    }
+}
+
+fn describe(ui: &mut egui::Ui, link: &Link, p: Palette) {
+    if let Some(site) = link.page.as_ref().and_then(Address::site) {
+        ui.label(RichText::new(format!("Сайт: {site}")).strong());
+    }
+    let shown = crate::model::short_line(&link.address, 400);
+    ui.add(egui::Label::new(RichText::new(shown).monospace()).wrap());
+    match &link.page {
+        None if web::elsewhere(&link.address) => {
+            ui.label("Открываются только сайты и почта.");
+        }
+        None => {
+            ui.label("Oblique не может открыть этот адрес.");
+        }
+        Some(page) if page.doubtful => {
+            let text = "Адрес может вводить в заблуждение. Проверьте имя сайта.";
+            ui.colored_label(p.danger, text);
+        }
+        Some(_) => (),
     }
 }
 

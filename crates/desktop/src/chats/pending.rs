@@ -16,6 +16,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
     let items = || m.pending.iter().filter(|item| item.peer == peer);
     let count = items().count();
     let preparing = m.send_requested.get(&peer);
+    let follows = m.sends_next(peer);
     if count == 0 && preparing.is_none() {
         return;
     }
@@ -60,6 +61,9 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
         .show(ui, |ui| {
             if let Some(submitted) = preparing {
                 let mut status = format!("Подготовка…{}", answer(submitted.reply));
+                if follows {
+                    status.push_str(" Следующее уйдёт сразу за ним.");
+                }
                 if !unavailable
                     && let Some(text) = submitted.preparing_preview()
                 {

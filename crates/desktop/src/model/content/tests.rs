@@ -7,6 +7,8 @@ use oblique_telegram::{
 use std::{sync::Arc, time::Duration, time::Instant};
 
 mod preview;
+#[cfg(feature = "lab")]
+mod sent;
 
 const PEER: PeerId = PeerId(1);
 const OTHER: PeerId = PeerId(2);

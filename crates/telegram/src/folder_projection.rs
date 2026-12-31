@@ -1024,6 +1024,14 @@ pub fn lab_folders(folders: &[(&str, &[PeerId], Rules)]) -> FolderSet {
     }
 }
 
+/// The same folders after another device has put one of them before the others.
+#[cfg(feature = "lab")]
+pub fn lab_moved_to_front(mut folders: FolderSet, id: i32) -> FolderSet {
+    let front = |tab: &Tab| [TabId::Folder(id), TabId::All].contains(&tab.id());
+    folders.tabs.sort_by_key(|tab| !front(tab));
+    folders
+}
+
 #[cfg(feature = "lab")]
 pub fn lab_ordered_folder(pins: &[PeerId]) -> FolderSet {
     lab_folders(&[("Тестовая папка", pins, Rules::default())])

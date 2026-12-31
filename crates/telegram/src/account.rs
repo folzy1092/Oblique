@@ -45,6 +45,7 @@ pub(crate) struct Account {
     pub(crate) link: Arc<watch::Sender<Link>>,
     pub(crate) clock: crate::ServerClock,
     sharing: crate::sharing::Loaded,
+    sounds: crate::sounds::Loaded,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -161,6 +162,7 @@ impl Account {
             link: Default::default(),
             clock: Default::default(),
             sharing: Default::default(),
+            sounds: Default::default(),
             wake: None,
         }
     }
@@ -257,6 +259,8 @@ impl Account {
         let mut reconnect = None;
         let mut restore_wait: Option<Instant> = None;
         let mut attempts = 0u32;
+        // Connections in a row which have broken soon.
+        let mut broken = 0u32;
         let mut issued = 0u64;
         let mut lane = Lane::new(&self.wanted, self.events.clone(), self.wake.clone());
         self.emit(Event::Auth(Auth::Offline)).await?;
@@ -265,14 +269,13 @@ impl Account {
             tokio::task::yield_now().await;
             self.tell(match &live {
                 Some(_) => Link::Working,
-                None => Link::offline(reconnect, left, refused),
+                None => Link::offline(reconnect, restore_wait, left, refused),
             });
             let was_authorized = live.as_ref().is_some_and(|c| c.auth == Auth::Authorized);
             let online = live.as_ref().filter(|_| was_authorized);
             lane.attach(online.map(|c| || c.wire.courier()));
             if let Some(c) = online {
-                let files = f::upload::GetFile::CONSTRUCTOR_ID;
-                lane.wait_until(c.wire.limits.ready_at(files));
+                c.wire.share_waits(&crate::picture::lane::METHODS);
             }
             let mut due = false;
             let input = match live.as_mut() {
@@ -328,7 +331,6 @@ impl Account {
                     match self.connect(&mut start).await {
                         Ok(connection) => {
                             live = Some(connection);
-                            attempts = 0;
                             Ok(())
                         }
                         Err(Failure::Revoked) => {
@@ -483,17 +485,28 @@ impl Account {
                 let lost = fatal && self.login.finish().is_ok() && live.take().is_some();
                 refused |= live.is_none() && link::hopeless(failure);
                 if live.is_none() {
-                    repairs.offline(Instant::now());
+                    // An answer alone proves little. A connection which breaks
+                    // right after it must not be repeated at full speed.
+                    // The attempts of an outage before it say nothing here.
+                    match repairs.offline(Instant::now()) {
+                        Some(held) if held >= link::HELD => (attempts, broken) = (0, 1),
+                        Some(_) => (attempts, broken) = (broken, broken.saturating_add(1)),
+                        None => (),
+                    }
                     left = None;
                 }
                 // Only a previously authorized session can have a pending
                 // reconnect. Restore has already persisted the server wait.
                 // Keep it separate from the capped transport backoff.
-                if restoring && let Failure::FloodWait(seconds) = failure {
+                if live.is_none()
+                    && let Failure::FloodWait(seconds) = failure
+                {
                     let delay = Duration::from_secs(u64::from(seconds.max(1)));
                     let due = Instant::now().checked_add(delay).ok_or(Failure::Protocol)?;
                     restore_wait = Some(due);
-                    reconnect = Some(due);
+                    if restoring {
+                        reconnect = Some(due);
+                    }
                 } else if transient && !unconfirmed && (authorized || restoring || attempts > 0) {
                     reconnect = Some(Instant::now() + reconnect_delay(attempts));
                     attempts = attempts.saturating_add(1);
@@ -509,7 +522,7 @@ impl Account {
                 }
                 if live.is_none() {
                     // The window learns what follows together with the failure.
-                    self.tell(Link::offline(reconnect, left, refused));
+                    self.tell(Link::offline(reconnect, restore_wait, left, refused));
                 }
                 if lost {
                     self.emit(Event::Auth(Auth::Offline)).await?;
@@ -707,6 +720,7 @@ impl<'a> Connected<'a> {
         if state == Auth::Login {
             // Another person can sign in now.
             self.account.sharing.clear();
+            self.account.sounds.clear();
         }
         if state != Auth::Code {
             self.challenge = None;
@@ -721,7 +735,9 @@ impl<'a> Connected<'a> {
     async fn restore(&mut self) -> Result<(), Failure> {
         let result = self.authorize(Proof::Restore).await;
         if let Err(Failure::FloodWait(seconds)) = result {
-            self.outbox.defer(seconds)?;
+            // The worker keeps this wait even if the disk cannot. A failure
+            // of the storage would be tried again after a few seconds.
+            let _ = self.outbox.defer(seconds);
         }
         result
     }
@@ -1138,7 +1154,12 @@ impl<'a> Connected<'a> {
                     self.account.emit(Event::Owner(PeerId(owner))).await?;
                 }
                 match self.notify_defaults.load(&self.wire, &self.mutes).await {
-                    Ok(event) => event,
+                    Ok(event) => {
+                        // A message which waits for the settings must not
+                        // sound before the window knows about the sound.
+                        self.sharing().await?;
+                        event
+                    }
                     Err(error) if passing(error) => Event::NotifyDefaultsFailed(error),
                     Err(error) => return Err(error),
                 }
@@ -1690,10 +1711,12 @@ impl<'a> Connected<'a> {
     }
 
     async fn sharing(&mut self) -> Result<(), Failure> {
-        match self.account.sharing.answer(&self.wire.sharing) {
-            Some(event) => self.account.emit(event).await,
-            None => Ok(()),
+        let sharing = self.account.sharing.answer(&self.wire.sharing);
+        let sounds = self.account.sounds.answer(&self.wire.sounds);
+        for event in sharing.into_iter().chain(sounds) {
+            self.account.emit(event).await?;
         }
+        Ok(())
     }
 
     async fn logout(&mut self) -> Result<(), Failure> {
@@ -1785,8 +1808,14 @@ impl<'a> Connected<'a> {
             self.account.emit(event).await?;
         }
         let lines = batch.0.iter().map(|(update, _)| update);
-        if let Some(event) = self.account.sharing.changes(lines) {
+        if let Some(event) = self.account.sharing.changes(lines.clone()) {
             self.account.emit(event).await?;
+        }
+        if let Some(event) = self.account.sounds.changes(lines.clone()) {
+            self.account.emit(event).await?;
+        }
+        if let Some(date) = crate::delivery::elsewhere(lines, owner) {
+            self.account.emit(Event::Elsewhere(date)).await?;
         }
         chats::impose_limits(&mut batch.0, &self.restrictions);
         let mut counts = crate::reaction_counts::Changes::default();
@@ -1934,8 +1963,20 @@ impl<'a> Connected<'a> {
                 continue;
             }
             let snapshot = crate::reaction_counts::snapshot(&raw, owner);
+            let news = crate::delivery::news(&raw);
             let row = crate::content::row(raw, document, &self.targets.names, owner)?;
-            if let Some(message) = row {
+            if let Some(mut message) = row {
+                // An edit in the same difference may have replaced the new row.
+                let new = incoming.delivered(&message).unwrap_or(!editing);
+                if new
+                    && let Some(news) = news
+                    && crate::delivery::calls(&message, owner)
+                {
+                    message.extra.delivery = crate::Delivery::new(crate::News {
+                        missed: incoming.missed,
+                        ..news
+                    });
+                }
                 self.reactions
                     .message(&message, snapshot, date, &mut counts);
                 self.account

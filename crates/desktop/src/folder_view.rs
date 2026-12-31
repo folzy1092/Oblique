@@ -293,11 +293,7 @@ impl FolderState {
         self.unknown = visible.unknown.len();
         self.uncertain = visible.unknown.clone();
         self.uncertain.retain(|peer| missing.contains(peer));
-        // The others are asked about anyway.
-        let doubted = |f: &&DialogFacts| {
-            self.mentions.contains(&f.peer) && !self.order.outdated.contains(&f.peer)
-        };
-        let doubted = facts.iter().filter(doubted);
+        let doubted = facts.iter().filter(|f| self.mentions.contains(&f.peer));
         let doubted = doubted.filter(|f| self.book.needs_mention(scope, **f));
         self.uncertain.extend(doubted.map(|f| f.peer));
         Some(visible)

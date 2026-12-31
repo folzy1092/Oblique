@@ -27,6 +27,7 @@ mod reaction_counts;
 pub(crate) mod removal;
 mod rich_text;
 mod row;
+pub(crate) use row::Look;
 pub(crate) mod schedule;
 pub(crate) mod shot;
 pub(crate) mod typing;
@@ -911,7 +912,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     }
     if let Some((peer, pointer)) = picked {
         if pointer {
-            m.open(peer);
+            chat_keys::open_by_pointer(ui.ctx(), m, peer);
         } else {
             chat_keys::open_passive(m, peer);
         }
@@ -1064,8 +1065,7 @@ fn show_row(
 ) {
     t.passive = true;
     t.reset_search();
-    t.anchor = Some((id, 0.));
-    t.restore = true;
+    t.begin_at(id);
     chat_keys::show_search(ctx, scope, peer, false);
     let end = ctx.input(|i| i.time) + 2.0;
     ctx.data_mut(|d| d.insert_temp(found_row(scope, peer), (id.0, end)));
@@ -1193,11 +1193,14 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut reply = None;
     let mut clicked = None;
     let mut press = None;
+    // Such a click only closes it.
+    let menu = egui::Popup::is_any_open(ui.ctx());
     let mut open_poll = None;
     let mut save = None;
     let mut forward_id = None;
     let mut link_id = None;
     let mut link_press = None;
+    let links_seen = m.links.seen(ui.ctx());
     let mut uncover = None;
     let mut snapshot = None;
     let mut answered = None;
@@ -1215,8 +1218,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     // MawGram 005e8da8, ui/chat/chat.style msgMaxWidth. The history
     // renders text, without the wide-post and media layout exceptions.
     let bubble_width = (width * 0.81).clamp(150., 430.);
-    if t.heights.prepare(bubble_width, t.rows.len()) && !t.at_bottom {
-        t.restore = true;
+    t.restore |= t.heights.prepare(bubble_width, t.rows.len());
+    if t.restore && t.at_bottom && !t.restoring_saved && !t.seeking_anchor() {
+        // Whatever has changed, the end stays the end, and a message which has
+        // come in the same moment is seen.
+        t.anchor = None;
     }
     #[cfg(feature = "lab")]
     let zone = if m.offline_fixture {
@@ -1258,21 +1264,28 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         t.restore = false;
         rows.measure_above(ui, t, t.rows.len() - 1, room);
         Some((t.heights.top(t.rows.len()) - room).max(0.))
-    } else if let Some((_, offset)) = t.anchor
+    } else if let Some((message, offset)) = t.anchor
         && let Some(index) = t.anchor_index()
     {
         let before = t.heights.top(index);
-        if t.restore || t.settled != t.anchor {
+        // A held scroll bar means a share of the whole height. Each row which
+        // grows above would move the text against the hand.
+        let settled = Some(((message, offset), rows.look(ui)));
+        if t.restore || t.settled != settled && !t.older.bar() {
             rows.measure_above(ui, t, index, room);
-            t.settled = t.anchor;
+            t.settled = settled;
         }
         let top = t.heights.top(index);
-        if std::mem::take(&mut t.restore) {
+        // The row may have become shorter than it was, and large histories
+        // can round the final point up to the next row.
+        let end = t.heights.top(index + 1);
+        let last = (top + offset.min(end - top - 1.)).min(end.next_down());
+        let restore = std::mem::take(&mut t.restore);
+        if restore {
             area = area.stick_to_bottom(false);
-            // The row may have become shorter than it was, and large
-            // histories can round the final point up to the next row.
-            let end = t.heights.top(index + 1);
-            Some((top + offset.min(end - top - 1.)).min(end.next_down()))
+        }
+        if restore || top + offset >= end {
+            Some(last)
         } else {
             (top != before).then_some(top + offset)
         }
@@ -1412,6 +1425,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     Some((name, before)) => format!("{before}{name}\n{text}"),
                     None => text,
                 };
+                let text = match (state.word, state.hint) {
+                    (Some(word), Some(hint)) => format!("{text}. {word}. {hint}"),
+                    (Some(word), None) => format!("{text}. {word}"),
+                    (None, Some(hint)) => format!("{text}. {hint}"),
+                    (None, None) => text,
+                };
                 let label = match author.filter(|a| !a.name.trim().is_empty()) {
                     Some(_) if p.streamer.authors() => text,
                     Some(author) => format!("{}: {text}", author.name),
@@ -1443,7 +1462,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 };
                 let header = ui.interact(link.rect, id, sense);
                 header.widget_info(|| egui::WidgetInfo::labeled(role, true, link.label));
-                if chosen(&header) {
+                if chosen(&header) && !menu {
                     ui.data_mut(|d| d.insert_temp(header_click, now));
                     answered = link.to;
                 }
@@ -1470,11 +1489,17 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 None
             };
             let taken = pressed_spot.is_some();
+            // Such a click only closes the menu.
+            let pressed_spot = pressed_spot.filter(|_| !menu);
             match pressed_spot {
-                Some(rich_text::Spot::Link(index)) => link_press = Some((message.id, Some(index))),
+                Some(rich_text::Spot::Link(index)) if links_seen => {
+                    link_press = Some((message.id, Some(index)));
+                }
+                Some(rich_text::Spot::Link(_)) => (),
                 Some(rich_text::Spot::Spoiler) => uncover = Some(message.id),
                 // From the keyboard there is no point in the text.
                 None if chosen(&response)
+                    && !taken
                     && !veiled
                     && response.interact_pointer_pos().is_none()
                     && state.action.is_none()
@@ -1496,7 +1521,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 None => None,
             };
             let response = match behind {
-                Some(address) => response.on_hover_text(address),
+                Some(address) => response.on_hover_text_at_pointer(address),
                 None => response,
             };
             let response = match state.hint.filter(|_| spot.is_none()) {
@@ -1534,17 +1559,21 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 None => response.clone(),
             };
             if whole.secondary_clicked() {
-                let index = match spot_at(whole.interact_pointer_pos()) {
-                    Some(rich_text::Spot::Link(index)) => Some(index),
+                let link = match spot_at(whole.interact_pointer_pos()) {
+                    Some(rich_text::Spot::Link(index)) => {
+                        links::Link::number(message, index).map(|link| (index, link.address))
+                    }
                     _ => None,
                 };
-                ui.data_mut(|data| data.insert_temp(below, index));
+                ui.data_mut(|data| data.insert_temp(below, link));
             }
             whole.context_menu(|ui| {
-                let index = ui.data(|data| data.get_temp::<Option<usize>>(below));
+                let under = ui.data(|data| data.get_temp::<Option<(usize, String)>>(below));
                 if !veiled
-                    && let Some(index) = index.flatten()
+                    && let Some((index, chosen)) = under.flatten()
                     && let Some(address) = links::Link::number(message, index)
+                    // The author can change the text below an open menu.
+                    && address.address == chosen
                     && links::menu(ui, &address, can_copy && content::free(message))
                 {
                     link_press = Some((message.id, Some(index)));
@@ -1624,9 +1653,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if let Some(action) = state.action
                 && chosen(&response)
                 && on_picture
+                && !menu
                 && let Some(picture) = photo::of(message)
             {
-                press = Some((picture.id(), action));
+                press = Some((picture.id(), (peer, message.id), action));
             } else if chosen(&response)
                 && response.clicked_by(egui::PointerButton::Primary)
                 && !taken
@@ -1733,26 +1763,27 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             t.rows.get(index.ok()?)
         })
     {
-        m.links.uncover(row);
+        m.links.uncover(row, ui.input(|i| i.time));
         ui.ctx().request_repaint();
     }
     if let Some((id, index)) = link_press {
         links::press(m, peer, id, index);
         ui.ctx().request_repaint();
     }
-    if let Some((photo, action)) = press {
-        m.loads.click(photo, action);
+    if let Some((photo, row, action)) = press {
+        m.loads.click(photo, row, action);
         ui.ctx().request_repaint();
     }
     if let Some((index, response)) = clicked {
         double_click::handle(m, peer, index, &response, theme);
     }
     if let Some(id) = last
+        && !m.away
         && ui.ctx().input(active_window)
     {
         m.request_read(peer, id, retry);
     }
-    if ui.ctx().input(active_window) {
+    if !m.away && ui.ctx().input(active_window) {
         m.read_missing(peer, retry);
     }
     if let Some(file) = save {
@@ -2058,6 +2089,7 @@ fn pane(
                                     return None;
                                 }
                             }
+                            chat_keys::settle_focus(ui, m, peer);
                             let transient = m.guard.transient(peer);
                             let awaiting = m.awaiting_submission(peer);
                             if was_transient || transient || awaiting {
@@ -2264,7 +2296,7 @@ pub fn render(
                 });
                 if let Some((peer, pointer)) = pick {
                     if pointer {
-                        m.open(peer);
+                        chat_keys::open_by_pointer(ui.ctx(), m, peer);
                     } else {
                         chat_keys::open_passive(m, peer);
                     }
@@ -2346,6 +2378,7 @@ pub fn render(
     }
     let mut route = pane(ui, m, peer, false, &mut style, s, split).or(route);
     crate::attachment::show_preview(ui.ctx(), m, split, p.streamer);
+    m.take_focus = None;
     details::modal(ui.ctx(), m, p, split, panel);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split, p.streamer);

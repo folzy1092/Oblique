@@ -196,7 +196,8 @@ fn a_link_can_be_told_from_the_text_in_every_bubble() {
                         });
                         let format = &shown.galley.job.sections[0].format;
                         let line = format.underline != Stroke::NONE;
-                        assert!(line || format.color != colors.text, "{mode:?} {dark}");
+                        assert_eq!(line, colors.lines_links(), "{mode:?} {dark}");
+                        assert!(line || format.color != colors.text);
                     }
                 }
             }

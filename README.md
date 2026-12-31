@@ -126,6 +126,47 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 В автономном стенде уведомления отключены у диалога «Елена». Отдельная
 галочка «Без звука» под историей относится к отправке сообщения.
 
+## Уведомления и трей в Windows
+
+О новом сообщении сообщает уведомление со звуком, а число непрочитанных видно
+на кнопке панели задач. Нажатие на уведомление открывает чат. После закрытия
+окна Oblique остаётся в трее. Чтобы завершить программу, выберите **Выйти**
+в меню значка. Повторный запуск открывает уже работающее окно.
+
+В настройках можно оставить в уведомлении только имя или убрать и его,
+отключить звук, не считать чаты без уведомлений, завершать программу при
+закрытии окна и запускать её вместе с Windows. Коды входа, а в режиме стримера
+и все имена и тексты, в уведомления не попадают. Пока Oblique заблокирован,
+уведомлений нет.
+
+О сообщениях, которые пришли без связи, говорит одно общее уведомление.
+Группа, где за это время пришло больше сотни сообщений, видна только в числе.
+Сообщения без звука и чаты с отключённым звуком не звенят. Ответ вам или
+упоминание приходит и из группы без уведомлений. Пока вы переписываетесь
+на другом устройстве, уведомление ждёт до 30 секунд. Исчезающее сообщение
+вовремя уходит и из списка уведомлений Windows.
+
+Без связи с Telegram значок в трее серый, а подсказка называет причину. Если
+связь прекратилась совсем, а окна не видно, об этом приходит уведомление. Число
+складывается из всего списка чатов без архива, но не больше чем из 9900 самых
+новых. Список для него читается постепенно, поэтому после входа число может
+ещё расти.
+
+Уведомления приходят только для выбранного аккаунта. Если Telegram не называет
+чат, в уведомлении нет имени. При запуске Oblique записывает в реестр текущего
+пользователя своё имя, чтобы Windows показывала уведомления и сборки из ZIP,
+у которой нет ярлыка в меню «Пуск». На настоящей Windows это ещё не проверено.
+Перед удалением программы выключите в настройках запуск вместе с Windows.
+
+Если вы полминуты не трогали окно, открытый чат не считается прочитанным:
+о новом сообщении придёт уведомление, а прочитанным оно станет, когда вы
+вернётесь. Пока заблокирована сама Windows, в уведомлениях нет имён и текста.
+Слова под спойлером закрыты и в уведомлении.
+
+В macOS уведомлений и трея пока нет. После первого закрытия окна в трей
+более старая сборка Oblique этот профиль не откроет.
+[Список проверок][notifications-check].
+
 ## Действия с чатом из списка
 
 Щёлкните чат правой кнопкой мыши.
@@ -215,7 +256,10 @@ Oblique сначала покажет адрес и спросит. Другие
 Хэштеги, @имена и ссылки на `t.me` внутри Oblique пока не работают: ссылка
 откроется в браузере. Оформить свой текст пока нельзя. Сообщение с оформлением
 можно переслать и удалить, но нельзя изменить или добавить на снимок, чтобы
-оформление не пропало.
+оформление не пропало. Это относится и к сообщению, для которого автор сам
+выбрал размер или адрес карточки сайта. Сами карточки Oblique пока не
+показывает, поэтому сообщение с карточкой другого сайта, чем в тексте, можно
+только прочитать.
 
 ## Ответы и пересланные сообщения
 
@@ -251,13 +295,14 @@ Oblique сначала покажет адрес и спросит. Другие
 загружается сама фотография, но только та, что видна на экране. Если снять
 «Загружать фотографии автоматически» в настройках, она загрузится после
 щелчка. Фотография, которую автор или Telegram пометили как скрытую, закрыта
-словом **Спойлер**: она откроется и загрузится тоже после щелчка. Время снимка
+словом **Спойлер**. Она откроется после щелчка, а загрузится сразу или после
+ещё одного щелчка, если автоматическая загрузка выключена. Время снимка
 без подписи видно, если навести на него указатель. Режим стримера вместе
 с текстами чата скрывает фотографии и ничего для них не запрашивает.
 
 Oblique хранит загруженные фотографии только в памяти: до 8 МиБ файлов
 и до 24 МиБ картинок. На диск они не попадают, поэтому после запуска
-загружаются снова. Пока это умеет не каждая фотография: Telegram хранит их
+загружаются снова. Пока загружаются не все фотографии: Telegram хранит их
 в разных центрах данных, а Oblique загружает только из того, где находится
 ваш аккаунт. Для остальных виден размытый предпросмотр и подсказка с причиной.
 Открыть фотографию на весь экран, сохранить её или скопировать пока нельзя.
@@ -271,8 +316,9 @@ Oblique хранит загруженные фотографии только в
 Защищённое сообщение можно прочитать, но нельзя скопировать, переслать
 или добавить на снимок. То же касается всего личного чата, если вы или
 собеседник запретили копировать и пересылать сообщения. Oblique узнаёт
-об этом из события в чате и из подробностей о собеседнике. До этого
-запрещает сам Telegram: он отклоняет пересылку, снимок и загрузку файла.
+об этом из события в чате и из подробностей о собеседнике. До этого текст
+в таком чате ещё можно скопировать, а перед пересылкой, снимком и загрузкой
+файла Oblique каждый раз спрашивает Telegram.
 
 Сообщение с автоудалением исчезает из окна и из памяти Oblique в свой срок
 по часам Telegram, а пока они неизвестны, по часам компьютера. В автономном
@@ -416,8 +462,10 @@ Oblique не загружает список участников и поэто�
 После разблокировки и после смены аккаунта Oblique подключается сам, если
 в этом месте есть запись сеанса. На экране видно, что происходит, а кнопка
 «Остановить подключение» прекращает попытки. Если сети нет, Oblique ждёт всё
-дольше, но не больше минуты, и пробует снова. Срок, который назвал Telegram,
-соблюдается полностью.
+дольше, но не больше минуты, и пробует снова. Паузы растут и тогда, когда
+соединение каждый раз рвётся раньше чем через минуту. Срок, который назвал
+Telegram, соблюдается полностью, его нельзя сократить кнопкой.
+Кнопка «Подключиться к Telegram» без сети пробует один раз.
 
 Если ответ Telegram не удалось проверить или хранилище профиля временно
 недоступно, Oblique пробует ещё четыре раза: через 5 секунд, 20 секунд,
@@ -428,7 +476,8 @@ Oblique не загружает список участников и поэто�
 Сам Oblique не подключается после «Отключиться от сети» и «Остановить
 подключение», пока вы не подключитесь или не перезапустите программу.
 Он также ждёт вас после отклонённого сеанса, при несохранённой правке прокси
-и при несогласованном переносе настроек.
+и при несогласованном переносе настроек. Когда перенос согласован, Oblique
+подключается сам.
 
 ## Автоблокировка
 
@@ -439,9 +488,15 @@ Oblique не загружает список участников и поэто�
 подключается сам, если вы не отключались от сети.
 Действием считаются нажатия, движения указателя и касания в окне Oblique.
 Музыка и новые сообщения не считаются. Время сна компьютера учитывается,
-а первое нажатие после срока ничего не вводит. Черновики сохраняются
-так же, как по кнопке «Заблокировать». Запись файла и перенос настроек
-сначала завершаются. Во время входа в аккаунт автоблокировка не действует.
+а первое нажатие после срока ничего не вводит. Запись файла и перенос
+настроек сначала завершаются. Во время входа в аккаунт автоблокировка
+не действует.
+
+При автоблокировке и по кнопке «Заблокировать» черновики сохраняются вместе
+с ответом, временем, «Без звука» и «Без превью ссылок». Не сохраняются
+начатая правка отправленного сообщения и текст с возможным паролем или
+ключом. Об этом Oblique скажет после разблокировки. На экране блокировки
+курсор уже стоит в поле фразы, Enter открывает профиль.
 
 ## Старые сообщения
 
@@ -483,7 +538,10 @@ MawGram 0.7.0 при чтении этого файла выбирает «Со�
 стандартные настройки версии 0.7.0, v2 — Oblique. В старых файлах v1 исходный
 выбор мог быть утрачен. Сверьте оформление в предпросмотре.
 
-После разблокировки откройте **Настройки → Перенос настроек**. Выберите
+После разблокировки откройте **Настройки → Перенос настроек**. Перенос
+возможен только без подключения. Если Oblique подключён, на этом месте стоит
+кнопка **Закрыть подключение и открыть перенос**. Когда вы закончите, он
+подключится сам, если вы не отключались от сети раньше. Выберите
 **Экспортировать текущее оформление**, чтобы сохранить и ручные изменения.
 Файл v3 включает тему, обои Studio, расположение кнопок, вид списка чатов,
 действия двойного щелчка и предупреждения перед отправкой. Старые версии
@@ -516,7 +574,7 @@ Oblique этот файл не откроют. **Экспортировать н
 
 Число сохранённых параметров в мастере может превышать
 число видимых изменений. Откат восстанавливает предыдущую версию локального
-импорта. Чтобы вернуться, закройте Oblique и откройте
+импорта. Чтобы вернуться, завершите Oblique и откройте
 прежнее приложение. Не удаляйте профили, если мастер просит проверить
 состояние после сбоя.
 
@@ -554,14 +612,20 @@ Oblique этот файл не откроют. **Экспортировать н
 **Enter** отправляет сообщение, **Shift+Enter** начинает новую строку.
 В «Настройки» → «Ввод и правки» можно выбрать отправку по Ctrl+Enter,
 тогда Enter начинает новую строку. Профиль, созданный в прежней сборке,
-сохраняет Ctrl+Enter, пока вы не измените выбор.
+сохраняет Ctrl+Enter, пока вы не измените выбор. В окне правки сообщения
+Enter всегда начинает новую строку.
+
+Следующее сообщение можно отправлять, пока предыдущее ещё готовится: Oblique
+запомнит нажатие и отправит текст сразу за ним. Если до этого изменить текст,
+ответ или параметры, уйти из чата или потерять связь, текст останется в поле
+и нажать нужно ещё раз. Щелчок по чату ставит курсор в поле сообщения.
 
 В Windows **Ctrl+Shift+Enter** отправляет одно сообщение без звука,
 а **Ctrl+Shift+P** переключает показ превью. На Mac используйте Command
 вместо Ctrl. [Все сочетания в чатах](docs/CHAT_KEYS.md).
 
 В каждом чате свой выбор. До постановки в очередь он хранится только
-в памяти. Если запись не удалась, флажки остаются у черновика.
+в памяти: остаётся после блокировки, но не после перезапуска программы. Если запись не удалась, флажки остаются у черновика.
 В очереди кнопка «Повторить» использует исходные параметры даже после
 перезапуска. Автоматической повторной отправки нет. Старые сборки
 могут не открыть очередь с новыми параметрами.
@@ -741,7 +805,9 @@ Oblique shows the address first and asks. Other addresses, such as `tg://` and
 the link below the pointer, and Enter does it for the message chosen with Tab.
 Hashtags, @names and `t.me` links do not work inside Oblique yet. A message with
 such a look can be forwarded and deleted, but not edited or put into a snapshot,
-because it would lose its look.
+because it would lose its look. The same goes for a message whose author has
+chosen the size or the address of the card of a site. Oblique shows no cards yet,
+so a message with a card of another site than its text can only be read.
 
 An answer shows the name and one line of the message it answers above its text,
 or the part which the sender has quoted, in at most two lines. A click there, or
@@ -764,8 +830,8 @@ and its caption. None of these is downloaded or opened yet, except for the
 ordinary polls and small files that already worked. A photo takes its place in
 the right proportions and shows the blurred preview that comes inside the
 message. Then the photo itself is loaded, but only while it is on the screen.
-Without **Загружать фотографии автоматически** in the settings, or under a
-spoiler, it is loaded after a click. Loaded photos stay in memory only, up to
+Without **Загружать фотографии автоматически** in the settings it is loaded
+after a click. A spoiler needs a click to open first. Loaded photos stay in memory only, up to
 8 MiB of files and 24 MiB of pictures. Oblique loads them only from the data
 centre of your account, the others keep their preview and say why. There is no
 larger view, saving or copying yet. Streamer mode hides photos together with the
@@ -775,9 +841,10 @@ One-time media, paid media, stories and restricted messages stay a neutral line.
 A protected message can be read, but not copied, forwarded or put into a
 snapshot. The same holds for a whole private chat in which you or the other
 person has forbidden it. Oblique learns this from the event in the chat and from
-the details of the person. A message with an auto-delete timer leaves the window
-and the memory of Oblique in time, by Telegram's clock, or by the clock of the
-computer until Telegram's is known.
+the details of the person. Until then a text can still be copied there, while
+forwarding, a snapshot and a file download ask Telegram each time. A message
+with an auto-delete timer leaves the window and the memory of Oblique in time,
+by Telegram's clock, or by the clock of the computer until Telegram's is known.
 
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded
@@ -789,8 +856,12 @@ itself when a new message arrives there or the chat is pinned.
 5 minutes, 1 hour or 5 hours without input in this window. It is off until
 you choose a time. While Oblique is locked it is not connected, and messages
 and notifications come only after unlocking. It then connects by itself
-unless you had gone offline. Sleep counts, music does not. Drafts are saved
-as with **Заблокировать**.
+unless you had gone offline. Sleep counts, music does not.
+
+This lock and **Заблокировать** save the drafts and keep their replies, times
+and other choices. An unfinished correction of a sent message and a text that
+may hold a password or key are not saved. Oblique tells you so after
+unlocking. The passphrase field has the cursor, and Enter unlocks.
 
 Older messages load while you scroll up in a chat, one page at a time.
 After a failure, or from the keyboard, use **Предыдущие сообщения** above
@@ -798,12 +869,56 @@ the history.
 
 **Enter** sends and **Shift+Enter** starts a line. Under **Ввод и правки**
 you can choose Ctrl+Enter instead, so that Enter starts a line. Profiles from
-earlier builds keep Ctrl+Enter until you change it.
+earlier builds keep Ctrl+Enter until you change it. In the window for editing
+a message Enter always starts a line.
+
+You can send the next message while the one before is still being prepared.
+Oblique remembers the key and sends the text right behind it. If the text, the
+reply or the options change first, or you leave the chat or lose the
+connection, the text stays in the field and you press again. A click on a chat
+puts the cursor into the message field.
+
+On Windows a new message shows a notification with sound, and the taskbar
+button shows the number of unread messages. Selecting a notification opens its
+chat. The close button leaves Oblique in the tray. Choose **Выйти** in the menu
+of the icon to quit. A second start brings the running window up. The settings
+can reduce a notification to the name or to neither name nor text, turn the
+sound off, leave muted chats out of the number, make the close button quit and
+start Oblique with Windows. Sign-in codes never appear in a notification, and
+streamer mode hides every name and text. A locked Oblique shows none.
+
+Messages which came without a connection are announced together. A group
+with more than a hundred of them changes only the number. Messages sent
+without sound and chats whose sound is off do not ring. An answer to you or a
+mention calls from a muted group too. While you write on another device, a
+notification waits for up to 30 seconds. A disappearing message leaves the
+notification list of Windows in time.
+
+Without a connection to Telegram the tray icon is grey, and its tooltip tells
+why. If the connection has ended for good while the window cannot be seen, a
+notification says so. The number covers the whole chat list without the
+archive, but no more than its newest 9,900 chats. The list is read step by
+step, so the number can still grow after the start.
+
+Only the selected account notifies. A chat which Telegram does not describe is
+announced without its name. Oblique writes its name into the registry of the
+current user when it starts, so that Windows shows the notifications of the
+portable ZIP too, which has no Start menu shortcut. This has not been tried on
+a real Windows yet. Turn off the start with Windows before you remove the
+program.
+
+If you have not touched the window for half a minute, the open chat is not read
+for you: a new message notifies, and it is marked as read when you come back.
+While Windows itself is locked, notifications have neither names nor text.
+Words below a spoiler stay covered in a notification too.
+
+macOS has neither notifications nor a tray icon yet. Older builds cannot open a
+profile after its window has gone to the tray once.
 
 The composer can silence a notification and suppress a link preview
 independently. Ctrl+Shift+Enter sends silently once. Ctrl+Shift+P toggles
 preview suppression. Use Command on macOS. Choices stay in memory until
-queued. Explicit retries keep the original choices across a restart.
+queued. They outlive a lock, but not a restart of the program. Explicit retries keep the original choices across a restart.
 Older builds may reject queued messages with these options.
 
 **Отложить** schedules text in UTC. Choose a preset or use **Дата и время…**
@@ -825,11 +940,14 @@ Switching waits for the current profile to save and closes its connection.
 After unlocking and after a switch, Oblique connects by itself if this place
 has a stored session. The screen shows the attempt, and **Остановить
 подключение** ends it. Without a network the pauses grow to about a minute.
+They also grow while every connection breaks within a minute. Nobody can
+shorten a wait which Telegram demands. **Подключиться к Telegram** pressed
+without a network tries once.
 After an answer that cannot be verified, or while the profile storage is
 unavailable, it tries four more times and then waits for the button.
 Oblique waits for you after **Отключиться от сети** or a stopped attempt
-until you connect or restart it, after a rejected session, and while a proxy
-edit is unsaved.
+until you connect or restart it, after a rejected session, while a proxy
+edit is unsaved, and until an import matches the profile.
 
 Keep your existing installation and data intact. The [importer][migration]
 accepts a selected version 0.7.0 test folder containing `extera.json` and
@@ -838,7 +956,10 @@ A portable `.mawpreset` with a pentagon or hexagon gets a visual
 comparison in the preview. Oblique keeps the polygon. The 0.7.0 file
 reader selects Sun. Both clients use the polygon for a locally saved set.
 Check the preview before committing. Undo restores the preceding Oblique
-import. Once unlocked, the wizard can export either the last imported main
+import. The import needs a closed connection. While Oblique is connected,
+Settings offer **Закрыть подключение и открыть перенос** instead of
+**Перенос настроек**, and Oblique connects again when you leave the wizard.
+Once unlocked, the wizard can export either the last imported main
 set or the current appearance, including manual edits. The new v3 display file
 is unencrypted. It excludes the account roster, network address, local history
 and separate presets. Older builds cannot read v3. Use separate test OS users
@@ -859,7 +980,7 @@ An export writes what is in effect now. To apply the recorded values, choose
 **Sign in manually for each new account.** Oblique does not import
 existing authorizations. Account rosters, messages, media
 and drafts in migration tests are generated. Never place Oblique in a real
-profile or copy authorization files. To switch back, close Oblique and
+profile or copy authorization files. To switch back, quit Oblique and
 use the unchanged original installation.
 
 The [transport][transport] needs the project's own API identity
@@ -897,6 +1018,7 @@ On Windows these notices are beside `oblique.exe`. On macOS look in
 [security]: https://github.com/folzy1092/Oblique/blob/main/SECURITY_REGISTER.md
 [sessions]: https://github.com/folzy1092/Oblique/blob/main/docs/reviews/session-compatibility.md
 [first-run]: https://github.com/folzy1092/Oblique/blob/main/docs/FIRST_RUN.md
+[notifications-check]: https://github.com/folzy1092/Oblique/blob/main/docs/WINDOWS_NOTIFICATIONS_CHECK.md
 [first-run-en]: https://github.com/folzy1092/Oblique/blob/main/docs/FIRST_RUN.md#english
 [captures]: https://github.com/folzy1092/Oblique/blob/main/docs/NATIVE_CAPTURES.md
 [migration]: https://github.com/folzy1092/Oblique/blob/main/crates/migration/README.md

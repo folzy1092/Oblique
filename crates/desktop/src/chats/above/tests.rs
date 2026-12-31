@@ -371,8 +371,10 @@ fn nothing_of_a_header_leaves_its_bubble() {
             .collect();
         assert_eq!(shown.len(), 8);
         let message = |name: &str| {
-            let texts = ["Ответ 50", "Ответ 51", "Ответ 52", "Да", LONG];
-            !name.starts_with("Ответ на") && texts.iter().any(|text| name.ends_with(text))
+            // After a photograph the name also says how its loading goes.
+            let texts = ["Ответ 50", "Ответ 51", "Ответ 52"];
+            let whole = ["Да", LONG].iter().any(|text| name.ends_with(text));
+            !name.starts_with("Ответ на") && (whole || texts.iter().any(|t| name.contains(t)))
         };
         let bubbles = x.nodes.iter().filter(|(_, name, _)| message(name));
         let bubbles: Vec<_> = bubbles

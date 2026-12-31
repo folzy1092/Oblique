@@ -544,6 +544,8 @@ pub(crate) fn project_dialogs(
             anchors.push((peer, dialog.top_message, date));
         }
         let mute = crate::mute::project(&dialog.notify_settings);
+        let whose = crate::sounds::Whose::Chat(peer);
+        wire.sounds.learn(whose, &dialog.notify_settings);
         let mention =
             (dialog.unread_mentions_count >= 0).then_some(dialog.unread_mentions_count > 0);
         let Some(Identity { title, group, kind }) = titles.remove(&peer) else {
@@ -928,7 +930,10 @@ pub(crate) async fn send(
             allow_paid_floodskip: false,
             peer: reference.into(),
             reply_to: item.reply_to.map(reply),
-            message: item.text.clone(),
+            // Telegram drops the outer space and counts the places of the links
+            // in what is left. The transport repeats a short answer with the
+            // text of this request. As in MawGram, apiwrap.cpp.
+            message: item.text.trim().to_owned(),
             random_id: item.random_id,
             reply_markup: None,
             entities: None,

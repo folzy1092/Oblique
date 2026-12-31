@@ -447,3 +447,30 @@ fn a_closed_edit_keeps_the_doubt_about_another_chat() {
         assert!(told.ends_with(LEAVE_UNKNOWN), "{told}");
     }
 }
+
+#[test]
+fn a_lock_tells_what_happens_to_a_correction() {
+    let told = |mut m: Model| {
+        lock(&mut m);
+        assert!(m.change.is_none() && !m.error);
+        m.last_advice()
+    };
+    assert_eq!(told(editing()).as_deref(), Some(LOST));
+    // Telegram may still get this one.
+    let mut m = editing();
+    let scope = submit(&mut m);
+    assert_eq!(told(m).as_deref(), Some(UNKNOWN));
+    let mut m = editing();
+    submit(&mut m);
+    m.ingest(m.scope, scope.failed(Failure::Timeout));
+    assert!(m.change.as_ref().unwrap().unconfirmed_write);
+    assert_eq!(told(m).as_deref(), Some(UNKNOWN));
+    // Nothing has been typed here.
+    for operation in [Operation::Edit, Operation::Replace, Operation::Delete] {
+        let mut m = editing();
+        let row = m.timelines[&A].rows[1].clone();
+        m.change = Change::new(m.scope, &row, operation);
+        assert!(m.change.is_some());
+        assert_eq!(told(m), None);
+    }
+}

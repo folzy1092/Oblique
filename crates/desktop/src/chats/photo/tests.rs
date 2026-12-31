@@ -140,8 +140,14 @@ impl Stand {
             .map(|(_, rect)| *rect)
     }
 
+    /// The name goes on with why there is only a preview.
     fn named(&self, name: &str) -> Option<Rect> {
-        self.names.iter().find(|(n, _)| n == name).map(|(_, r)| *r)
+        let of = |n: &str| {
+            n.strip_prefix(name)
+                .is_some_and(|n| n.starts_with(". Виден"))
+        };
+        let mut names = self.names.iter();
+        names.find(|(n, _)| of(n)).map(|(_, r)| *r)
     }
 
     fn heights(&self) -> Vec<f32> {
@@ -517,6 +523,33 @@ fn a_click_opens_a_spoiler_and_nothing_else() {
     stand.load();
     assert_eq!(stand.sharp(), 1);
     assert!(stand.m.replies.is_empty() && stand.m.change.is_none());
+}
+
+#[test]
+fn a_click_which_only_closes_the_menu_opens_no_spoiler() {
+    let mut stand = Stand::new(vec![loadable(1, "", true)]);
+    let rect = stand.pictures[0];
+    let at = rect.left_top() + vec2(30., 30.);
+    stand.draw(vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        stand.draw(vec![Event::PointerButton {
+            pos: at,
+            button: eframe::egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        }]);
+    }
+    stand.rest();
+    let menu = stand.text("Ответить").unwrap();
+    let away = rect.right_bottom() - vec2(20., 20.);
+    assert!(!menu.expand(80.).contains(away));
+    stand.click(away);
+    stand.rest();
+    assert!(stand.text("Ответить").is_none());
+    assert!(stand.text("Спойлер").is_some());
+    stand.click(away);
+    stand.rest();
+    assert!(stand.text("Спойлер").is_none());
 }
 
 #[test]

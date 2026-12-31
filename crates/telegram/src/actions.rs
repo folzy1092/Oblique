@@ -10,8 +10,9 @@ use grammers_session::types::{ChannelKind, PeerInfo, PeerKind, PeerRef};
 use zeroize::Zeroize;
 
 use crate::chats::{peer_id, resolve, row_key, visible};
+use crate::entities::{self, Style};
 use crate::wire::Wire;
-use crate::{Event, Failure, Message, MessageId, PeerId, TextKind, entities, valid_text};
+use crate::{Event, Failure, Message, MessageId, PeerId, TextKind, valid_text};
 
 type Key = (PeerId, MessageId);
 
@@ -55,13 +56,68 @@ fn own_text(m: &t::Message, owner: i64) -> bool {
 /// eligibility for local shortcuts from the rendered text alone. Mutations
 /// additionally require the verified author and a fresh server-side lookup.
 pub(crate) fn text_kind(m: &t::Message) -> TextKind {
-    if !ordinary_text(m) {
+    let card = Card::of(m);
+    if !ordinary_text(m) || card == Card::Unseen {
         TextKind::Other
-    } else if entities::formatted(m.entities.as_ref()) {
+    } else if card == Card::Chosen || entities::formatted(m.entities.as_ref()) {
         TextKind::Formatted
     } else {
         TextKind::Plain
     }
+}
+
+/// The view of a page below a text. The window does not show it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Card {
+    None,
+    /// Telegram has added it for a link in the text.
+    Found,
+    /// The author has decided about its page or size. An edit would lose that.
+    Chosen,
+    /// Of a site which no link in the text names. A forward would carry
+    /// something that nobody has seen here.
+    Unseen,
+}
+
+impl Card {
+    fn of(m: &t::Message) -> Self {
+        let Some(e::MessageMedia::WebPage(card)) = &m.media else {
+            return Self::None;
+        };
+        let address = match &card.webpage {
+            e::WebPage::Page(page) => Some(page.url.as_str()),
+            e::WebPage::Pending(page) => page.url.as_deref(),
+            // There is nothing behind the link.
+            e::WebPage::Empty(_) => return Self::None,
+            e::WebPage::NotModified(_) => None,
+        };
+        if card.manual {
+            let marks = entities::marks(&m.message, m.entities.as_ref());
+            let named = address.is_some_and(|address| {
+                let mut links = marks.iter().filter_map(|mark| match &mark.style {
+                    Style::Address => m.message.get(mark.range()),
+                    Style::Hidden(address) => Some(&**address),
+                    _ => None,
+                });
+                links.any(|link| site(link) == site(address))
+            });
+            if !named {
+                return Self::Unseen;
+            }
+        }
+        if card.manual || card.force_large_media || card.force_small_media {
+            Self::Chosen
+        } else {
+            Self::Found
+        }
+    }
+}
+
+fn site(address: &str) -> String {
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.to_lowercase();
+    host.strip_prefix("www.").unwrap_or(&host).to_owned()
 }
 
 fn ordinary_text(m: &t::Message) -> bool {
@@ -295,12 +351,14 @@ impl Targets {
         expected: &str,
         text: &str,
     ) -> Result<Message, Failure> {
+        // Telegram drops the outer space, and then it is not what was sent.
+        let text = text.trim();
         let (reference, owner, row) = self
             .preflight(wire, (peer, id), expected, Intent::Edit)
             .await?;
         let request = EditRequest(f::messages::EditMessage {
-            // A view of a page stays, and none appears by itself.
-            no_webpage: row.media.is_none(),
+            // A card stays. None appears for a link which had none before.
+            no_webpage: Card::of(&row) == Card::None && entities::links(row.entities.as_ref()),
             invert_media: row.invert_media,
             peer: reference.into(),
             id: id.0,

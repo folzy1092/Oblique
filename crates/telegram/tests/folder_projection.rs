@@ -639,6 +639,13 @@ fn lab_ordered_fixture_is_scoped_and_keeps_pin_order() {
             .peers,
         vec![PeerId(7), PeerId(2)]
     );
+    let all = [
+        ("Б", &[][..], Rules::default()),
+        ("А", &[], Rules::default()),
+    ];
+    let tabs = lab_moved_to_front(lab_folders(&all), 3);
+    let tabs: Vec<_> = tabs.tabs().iter().map(Tab::id).collect();
+    assert_eq!(tabs, [TabId::All, TabId::Folder(3), TabId::Folder(2)]);
 }
 
 #[test]

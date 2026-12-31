@@ -2,7 +2,7 @@
 //! Addresses from messages. Another person has written them, so only pages and
 //! e-mail leave Oblique, in the encoded form, and only after a click.
 use std::{io, sync::mpsc};
-use url::Url;
+use url::{Host, Url};
 
 /// Windows takes no longer one.
 const LONGEST: usize = 2048;
@@ -14,6 +14,31 @@ pub(crate) struct Address {
     pub doubtful: bool,
 }
 
+/// Letters which look like Latin ones.
+const LIKE_LATIN: &str = "асеорхуіѕјӏһԁԛԝ";
+
+fn foreign(label: &str) -> bool {
+    label.starts_with("xn--")
+}
+
+/// Whether a host in the encoded form can be taken for another one.
+fn imitates(host: &str) -> bool {
+    let mixed = |label: &str| {
+        let label = idna::domain_to_unicode(label).0;
+        let latin = label.contains(|c: char| c.is_ascii_alphabetic());
+        latin && !label.is_ascii()
+    };
+    let mut labels = host.trim_end_matches('.').rsplit('.');
+    let country = labels.next().unwrap_or_default();
+    if !foreign(country) {
+        return labels.any(foreign);
+    }
+    // A country with its own letters has names in these letters. In other
+    // places they can imitate a known name.
+    let shown = idna::domain_to_unicode(country).0;
+    shown.chars().all(|c| LIKE_LATIN.contains(c)) || mixed(country) || labels.any(mixed)
+}
+
 impl Address {
     /// None if Oblique does not open it.
     pub fn page(text: &str) -> Option<Self> {
@@ -22,7 +47,9 @@ impl Address {
         if text.is_empty() || text.contains(|c: char| c.is_control() || c.is_whitespace()) {
             return None;
         }
-        let whole = text.contains("://");
+        // Another address can stand in the later parts of this one.
+        let scheme = text.find("://").map(|end| &text[..end]);
+        let whole = scheme.is_some_and(|scheme| !scheme.contains(['/', '?', '#']));
         let url = if whole {
             Url::parse(text)
         } else if let Some(mail) = strip(text, "mailto:") {
@@ -37,14 +64,10 @@ impl Address {
         let host = url
             .host_str()
             .filter(|host| !host.is_empty() && (whole || host.contains('.')))?;
-        // A country with its own letters has only names in these letters. In
-        // other places they can imitate a known name.
-        let foreign = |label: &str| label.starts_with("xn--");
-        let mut labels = host.trim_end_matches('.').rsplit('.');
-        let country = labels.next().is_some_and(foreign);
-        let doubtful = !country && labels.any(foreign)
-            || !url.username().is_empty()
-            || url.password().is_some();
+        // A computer can be written as one number, which tells nobody anything.
+        let number = matches!(url.host(), Some(Host::Ipv4(ip)) if !text.contains(&ip.to_string()));
+        let doubtful =
+            number || imitates(host) || !url.username().is_empty() || url.password().is_some();
         Self::short(url, doubtful)
     }
 
@@ -82,15 +105,34 @@ impl Address {
         self.url.as_str()
     }
 
-    /// The site, or nothing for e-mail.
-    pub fn site(&self) -> Option<&str> {
-        self.url.host_str()
+    /// The site as a person reads it, or nothing for e-mail. One which can
+    /// mislead stays in the encoded form.
+    pub fn site(&self) -> Option<String> {
+        let host = self.url.host_str()?;
+        Some(match idna::domain_to_unicode(host) {
+            (shown, Ok(())) if !self.doubtful => shown,
+            _ => host.to_owned(),
+        })
     }
 
-    /// Whether a text shows this address and no other one.
+    /// Whether a text shows this address and no other one. A date can be read
+    /// as a number of a computer.
     pub fn is(&self, text: &str) -> bool {
-        Self::page(text).is_some_and(|shown| shown.url == self.url)
+        Self::page(text).is_some_and(|shown| !shown.doubtful && shown.url == self.url)
     }
+}
+
+/// Whether an address is meant for neither a browser nor a mail program.
+pub(crate) fn elsewhere(text: &str) -> bool {
+    let Some((scheme, _)) = text.trim().split_once(':') else {
+        return false;
+    };
+    let own = ["http", "https", "mailto"];
+    scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-".contains(c))
+        && !own.iter().any(|own| scheme.eq_ignore_ascii_case(own))
 }
 
 fn strip<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
@@ -171,6 +213,11 @@ mod tests {
             ("example.org:8080/x", "https://example.org:8080/x"),
             ("www.пример.рф", "https://www.xn--e1afmkfd.xn--p1ai/"),
             ("t.me/durov", "https://t.me/durov"),
+            (
+                "example.org/login?next=https://example.com/a",
+                "https://example.org/login?next=https://example.com/a",
+            ),
+            ("http://127.0.0.1:8080/", "http://127.0.0.1:8080/"),
             ("mailto:name@example.org", "mailto:name@example.org"),
             (
                 "MAILTO:a@b.org?subject=x&attach=/etc/passwd",
@@ -201,6 +248,8 @@ mod tests {
             "mailto:\"x\"@example.org",
             "C:\\Windows\\calc.exe",
             "\\\\server\\share",
+            "javascript:alert(1)//://",
+            "example.org:x/https://",
         ] {
             assert_eq!(page(text), None, "{text}");
         }
@@ -227,10 +276,40 @@ mod tests {
             "https://gооgle.com/",
             "https://аррӏе.com/",
             "https://sub.пример.com/",
+            // The same in the last part.
+            "https://google.соm/",
+            "https://google.со/",
+            "https://gооgle.рф/",
+            "http://2130706433/",
+            "http://0x7f.1/",
         ] {
             assert!(page(text).unwrap().1, "{text}");
         }
-        assert!(!page("https://xn--80aesfpebagmfblc0a.xn--p1ai/").unwrap().1);
+        for text in [
+            "https://xn--80aesfpebagmfblc0a.xn--p1ai/",
+            "https://www.пример.укр/",
+            "https://пример.онлайн/",
+        ] {
+            assert!(!page(text).unwrap().1, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_site_is_named_as_it_is_read() {
+        let site = |text| Address::page(text).unwrap().site().unwrap();
+        assert_eq!(site("https://WWW.Пример.рф/a"), "www.пример.рф");
+        assert_eq!(site("https://gооgle.com/"), "xn--ggle-55da.com");
+        assert_eq!(site("http://[::1]:80/"), "[::1]");
+        for (text, wanted) in [
+            ("tg://x", true),
+            ("C:\\a", true),
+            ("https://a b", false),
+            ("MailTo:x", false),
+            ("example.org:8080/x y", false),
+            ("example.org/a b", false),
+        ] {
+            assert_eq!(elsewhere(text), wanted, "{text}");
+        }
     }
 
     #[test]

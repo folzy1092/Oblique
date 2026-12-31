@@ -50,13 +50,18 @@ impl Timeline {
                         && !row.text.trim().is_empty()
                 })
         {
-            return self.reactions.remove(&id).is_some();
+            let gone = self.reactions.remove(&id).is_some();
+            if gone {
+                self.settled = None;
+            }
+            return gone;
         }
         if self.reaction_counts(id) == counts {
             return false;
         }
         counts.shrink_to_fit();
         self.reactions.insert(id, counts);
+        self.settled = None;
         true
     }
 }
@@ -143,6 +148,9 @@ mod tests {
             assert!(t.set_reaction_counts(ID, invalid));
             assert!(t.reaction_counts(ID).is_empty());
         }
+        t.rows[2].text_kind = TextKind::Formatted;
+        assert!(t.set_reaction_counts(ID, vec![("👍", 1)]));
+        assert!(t.set_reaction_counts(ID, vec![]));
         t.rows[2].text_kind = TextKind::Other;
         assert!(!t.set_reaction_counts(ID, vec![("👍", 1)]));
     }

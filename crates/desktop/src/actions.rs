@@ -8,6 +8,12 @@ use zeroize::Zeroize;
 
 const LATE_WRITE: &str = "Результат правки неизвестен. Проверка и повтор не отменяют прежний запрос. Telegram может выполнить его позже.";
 
+/// Told after unlocking, because the lock closes the window of a correction.
+pub(crate) const LOST: &str =
+    "Oblique заблокировался, и начатая правка сообщения не сохранилась. Внесите её ещё раз.";
+pub(crate) const UNKNOWN: &str =
+    "Oblique заблокировался, пока сохранялась правка сообщения. Проверьте это сообщение в чате.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Edit,
@@ -29,6 +35,8 @@ pub struct Change {
     pub peer: PeerId,
     pub id: MessageId,
     expected: String,
+    /// The same text without the words which nobody has uncovered.
+    shown: String,
     replacement: Option<String>,
     operation: Operation,
     fresh: bool,
@@ -65,6 +73,7 @@ impl Change {
             peer: row.peer,
             id: row.id,
             expected: row.text.clone(),
+            shown: row.uncovered().into_owned(),
             replacement: match operation {
                 Operation::Edit => Some(row.text.clone()),
                 Operation::Replace => Some(String::new()),
@@ -132,7 +141,7 @@ impl Change {
         match self.replacement.as_ref() {
             Some(text)
                 if !text.trim().is_empty()
-                    && text != &expected
+                    && text.trim() != expected.trim()
                     && indicators::excess(text) == 0
                     && (!matches!(self.state, EditState::Verified) || self.confirmed)
                     && (!model.guard.enabled
@@ -196,6 +205,21 @@ pub(crate) fn edit_failed(
     change.fresh = true;
 }
 
+/// The window goes with its text. A lock must not take either in silence.
+pub(crate) fn lock(m: &mut Model) {
+    let Some(change) = m.change.take() else {
+        return;
+    };
+    if change.unconfirmed_write || matches!(change.state, EditState::Saving(_)) {
+        m.say(UNKNOWN);
+    } else if let Some(text) = &change.replacement
+        && !text.is_empty()
+        && *text != change.expected
+    {
+        m.say(LOST);
+    }
+}
+
 // A successful edit is delivered as an ordinary server message. Both that
 // acknowledgement and a concurrent change invalidate the captured revision.
 pub(crate) fn revoke(m: &mut Model) {
@@ -209,6 +233,7 @@ pub(crate) fn revoke(m: &mut Model) {
 impl Drop for Change {
     fn drop(&mut self) {
         self.expected.zeroize();
+        self.shown.zeroize();
         if let Some(value) = &mut self.replacement {
             value.zeroize();
         }
@@ -301,7 +326,7 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
                 .min_scrolled_height(28.)
                 .max_height(preview_height)
                 .show(ui, |ui| {
-                    let preview = crate::model::text_prefix(&change.expected, 128);
+                    let preview = crate::model::text_prefix(&change.shown, 128);
                     ui.add(egui::Label::new(hide.text(preview)).selectable(false));
                 });
         }
@@ -345,7 +370,7 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
             if let Some((label, color)) = indicators::count_label(ui, editor, value, excess, p) {
                 ui.colored_label(color, label);
             }
-            value != &change.expected
+            value.trim() != change.expected.trim()
                 && !value.trim().is_empty()
                 && excess == 0
                 && (!verified || change.confirmed)

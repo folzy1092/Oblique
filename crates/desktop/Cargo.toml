@@ -23,6 +23,7 @@ zeroize = "1.8"
 unicode-segmentation = "=1.14.0"
 # Already part of the Telegram transport.
 url = "=2.5.9"
+idna = "=1.1.0"
 oblique-media = { path = "../media" }
 oblique-update = { path = "../update" }
 oblique-store = { path = "../store" }

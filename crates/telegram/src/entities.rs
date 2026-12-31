@@ -141,6 +141,10 @@ pub(crate) fn formatted(entities: Option<&Vec<E>>) -> bool {
     entities.is_some_and(|list| !list.iter().all(found))
 }
 
+pub(crate) fn links(entities: Option<&Vec<E>>) -> bool {
+    entities.is_some_and(|list| list.iter().any(|entity| matches!(entity, E::Url(_))))
+}
+
 /// What Oblique shows of it: the beginning and the length, and how.
 fn shown(entity: &E) -> Option<(i32, i32, Style)> {
     Some(match entity {
@@ -165,13 +169,14 @@ pub(crate) fn marks(text: &str, entities: Option<&Vec<E>>) -> Marks {
     let entities = entities.map(Vec::as_slice).unwrap_or_default();
     let raw: Vec<_> = entities
         .iter()
-        .take(MARKS)
         .filter_map(|entity| {
             let (start, length, style) = shown(entity)?;
             let start = usize::try_from(start).ok()?;
             Some((start, start + usize::try_from(length).ok()?, style))
         })
         .filter(|(start, end, _)| start < end)
+        // Those without a look of their own take no place.
+        .take(MARKS)
         .collect();
     if raw.is_empty() {
         return Marks::default();

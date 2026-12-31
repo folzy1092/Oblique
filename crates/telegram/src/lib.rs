@@ -14,6 +14,7 @@ pub mod contact_edit;
 pub mod contact_projection;
 mod contacts;
 mod content;
+mod delivery;
 pub mod dialog_mute;
 mod documents;
 mod entities;
@@ -31,6 +32,7 @@ pub use calls::IncomingCall;
 pub use channel_create::{ChannelCreation, ChannelRefusal, MAX_CHANNEL_ABOUT, channel_about};
 pub use contacts::Contact;
 pub use content::{Extra, Head, Kind, Once};
+pub use delivery::{Delivery, News};
 pub use documents::{Document, DocumentKind};
 pub use entities::{Mark, Marks, Style};
 pub use group_create::{
@@ -65,6 +67,8 @@ mod server_clock;
 mod session;
 mod sharing;
 mod shot;
+mod sounds;
+pub use sounds::Whose;
 mod transfer_plan;
 mod typing;
 mod unread_change;
@@ -553,6 +557,12 @@ pub enum Event {
     /// People whose private chat forbids to take its messages out, or no
     /// longer does. A chat which was never named here allows it.
     Sharing(Vec<(PeerId, bool)>),
+    /// Whose notifications may sound. None stands for the choice of the
+    /// category, and there for a sound. What was never named here is None.
+    Sounds(Vec<(Whose, Option<bool>)>),
+    /// Until this second by Telegram's clock the person is active in another
+    /// program of the account, or was.
+    Elsewhere(i32),
     /// The only answer to this request about a person.
     Person {
         request: u64,
@@ -1395,6 +1405,73 @@ impl FailureScope {
                 through,
                 error,
             },
+        }
+    }
+}
+
+impl Event {
+    /// The error of a request, or of the connection as a whole. The reverse of
+    /// `FailureScope::failed`.
+    pub fn failure(&self) -> Option<Failure> {
+        match self {
+            Self::Failed(error)
+            | Self::ActionFailed(error)
+            | Self::NotifyDefaultsFailed(error)
+            | Self::DownloadFailed { error, .. }
+            | Self::HistoryFailed { error, .. }
+            | Self::EditFailed { error, .. }
+            | Self::SearchFailed { error, .. }
+            | Self::DialogsFailed { error, .. }
+            | Self::ContactsFailed { error, .. }
+            | Self::PeerDialogFailed { error, .. }
+            | Self::SendFailed { error, .. }
+            | Self::ReadFailed { error, .. }
+            | Self::Forwarded {
+                result: Err(error), ..
+            }
+            | Self::PollViewed {
+                result: Err(error), ..
+            }
+            | Self::MessageLink {
+                result: Err(error), ..
+            }
+            | Self::ShotChecked {
+                result: Err(error), ..
+            }
+            | Self::Folders {
+                result: Err(error), ..
+            }
+            | Self::FolderChats {
+                result: Err(error), ..
+            }
+            | Self::Muted {
+                result: Err(error), ..
+            }
+            | Self::UnreadMarked {
+                result: Err(error), ..
+            }
+            | Self::ChatRemoved {
+                result: Err(error), ..
+            }
+            | Self::Profile {
+                result: Err(error), ..
+            }
+            | Self::Person {
+                result: Err(error), ..
+            }
+            | Self::GroupCreation {
+                outcome: GroupCreation::Refused(error),
+                ..
+            }
+            | Self::ChannelCreation {
+                outcome: ChannelCreation::Refused(error),
+                ..
+            }
+            | Self::GroupInvitation {
+                outcome: GroupInvitation::Refused(error),
+                ..
+            } => Some(*error),
+            _ => None,
         }
     }
 }

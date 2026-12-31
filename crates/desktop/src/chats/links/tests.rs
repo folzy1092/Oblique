@@ -160,6 +160,8 @@ impl Stand {
     }
 
     fn button(&mut self, label: &str) {
+        // Not the second press of a double click.
+        self.time += 1.;
         let at = self.text(label).expect(label).center();
         self.click(at);
     }
@@ -198,6 +200,9 @@ impl Stand {
 }
 
 const SHOWN: &str = "https://example.org/shown";
+
+mod clicks;
+mod kinds;
 
 #[test]
 fn a_visible_address_opens_at_once_and_nothing_else_happens() {
@@ -427,13 +432,13 @@ fn a_question_does_not_outlive_its_message_or_account() {
             &[("Вот ", None), ("здесь адрес", hidden(SHOWN))],
         )]
     };
-    for end in ["deleted", "closed", "signed out"] {
+    for end in ["deleted", "closed", "offline", "signed out"] {
         let mut s = Stand::new(rows());
         let link = s.part(1, "здесь адрес");
         s.click(link);
         assert!(s.m.links.question.is_some());
         let row = s.m.timelines[&PEER].rows[0].clone();
-        s.m.links.uncover(&row);
+        s.m.links.uncover(&row, 0.);
         match end {
             "deleted" => {
                 let ids = vec![MessageId(1)];
@@ -441,8 +446,9 @@ fn a_question_does_not_outlive_its_message_or_account() {
                 s.m.ingest(s.m.scope, Network::Deleted { peer, ids });
             }
             "closed" => s.m.primary = None,
+            "offline" => s.m.ingest(s.m.scope, Network::Auth(Auth::Offline)),
             _ => {
-                s.m.ingest(s.m.scope, Network::Auth(Auth::Offline));
+                s.m.ingest(s.m.scope, Network::Auth(Auth::Login));
                 assert!(s.m.links.covers.open.is_empty());
             }
         }
@@ -462,3 +468,5 @@ fn the_stand_starts_no_browser() {
     assert!(s.m.links.opening.is_empty() && s.m.links.chosen.is_empty());
     assert!(s.m.notice.as_deref().unwrap().contains("Стенд"));
 }
+
+mod shown;
