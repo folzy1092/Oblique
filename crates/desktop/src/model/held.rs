@@ -265,6 +265,7 @@ impl Model {
     pub(super) fn told(&mut self, peer: PeerId) {
         if self.untold.remove(&peer) && self.is_open(peer) {
             self.request_history(peer);
+            self.renew_found(peer);
             if let Some(t) = self.timelines.get_mut(&peer) {
                 t.seek_saved_place();
             }

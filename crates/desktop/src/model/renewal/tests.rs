@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 mod any_order;
 mod correction;
+mod found;
 mod holes;
 mod refused;
 
@@ -96,6 +97,7 @@ impl Stand {
         let mut out = self.ctx.run_ui(input, |ui| {
             let palette = settings.theme.palette(false);
             chats::render(ui, m, &mut settings, palette, &mut Default::default());
+            chats::links::show(ui.ctx(), m, palette);
         });
         out.textures_delta.clear();
         self.sleep = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;

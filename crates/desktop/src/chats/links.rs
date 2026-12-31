@@ -194,20 +194,31 @@ impl Links {
 
     /// A lost connection. The person still knows what they have uncovered.
     pub fn pause(&mut self) {
-        self.question = None;
+        if let Some(question) = self.question.take() {
+            // The keyboard goes on where it was.
+            self.focus = question.focus;
+        }
         self.chosen.clear();
     }
 
     /// Nothing of another person stays after a lock or a sign-out.
     pub fn forget(&mut self) {
         self.pause();
+        self.focus = None;
         self.covers.open.clear();
     }
 }
 
+/// An old copy of a message can be read, and so can its links.
+fn loaded(m: &Model, peer: PeerId, id: MessageId) -> Option<&Message> {
+    let rows = &m.timelines.get(&peer)?.rows;
+    let index = rows.binary_search_by_key(&id.0, |row| row.id.0).ok()?;
+    Some(&rows[index])
+}
+
 /// A press on one link, or on a whole row from the keyboard.
 pub(super) fn press(m: &mut Model, peer: PeerId, id: MessageId, index: Option<usize>) {
-    let Some(row) = super::shot::loaded(m, peer, id).map(|(_, row)| row) else {
+    let Some(row) = loaded(m, peer, id) else {
         return;
     };
     let mut links: Vec<Link> = match index {
@@ -239,15 +250,14 @@ pub(super) fn press(m: &mut Model, peer: PeerId, id: MessageId, index: Option<us
 impl Question {
     /// Copying is allowed now. That can end while the question is open.
     fn free(&self, m: &Model) -> bool {
-        super::may_copy(m, self.peer)
-            && super::shot::loaded(m, self.peer, self.id).is_some_and(|(_, row)| content::free(row))
+        super::may_copy(m, self.peer) && loaded(m, self.peer, self.id).is_some_and(content::free)
     }
 
     /// The message is still there, and nobody has hidden its chat.
     fn valid(&self, m: &Model, p: &Palette) -> bool {
         self.scope == m.scope
             && [m.primary, m.secondary].contains(&Some(self.peer))
-            && super::shot::loaded(m, self.peer, self.id).is_some()
+            && loaded(m, self.peer, self.id).is_some()
             && !m.group_unavailable(self.peer)
             && m.dialog(self.peer)
                 .is_some_and(|d| !p.streamer.elsewhere(self.peer, d.group.as_deref()).text)

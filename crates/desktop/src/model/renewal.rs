@@ -352,6 +352,7 @@ impl Model {
         let gone: Vec<_> = gone.collect();
         t.lose_answered(&gone);
         t.remove_rows(&gone, None, &mut self.recent);
+        let closed = t.remove_matches(|hit| gone.contains(&hit.id));
         for mut row in messages {
             // An equal row is replaced too: the access to its photograph is new.
             // A timer which has started here still counts.
@@ -364,6 +365,9 @@ impl Model {
         t.restore = true;
         if follows && let Some((_, place)) = &mut t.holes.end {
             *place = t.anchor;
+        }
+        if closed {
+            self.say_gone(peer);
         }
     }
 }

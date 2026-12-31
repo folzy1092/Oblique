@@ -141,7 +141,7 @@ impl Model {
                 }
             }
         }
-        let mut closed = false;
+        let mut closed = Vec::new();
         for (&id, timeline) in &mut self.timelines {
             if applies(id) {
                 if let Some(&index) = self.indices.get(&id) {
@@ -157,13 +157,13 @@ impl Model {
                     timeline.remove_rows(&ids, None, &mut self.recent);
                 }
                 timeline.lose_answered(&ids);
-                let read = [self.primary, self.secondary].contains(&Some(id));
-                closed |= timeline.remove_matches(|m| deleted(&m.id)) && read;
+                if timeline.remove_matches(|m| deleted(&m.id)) {
+                    closed.push(id);
+                }
             }
         }
-        // A warning is more important.
-        if closed && !(self.error && self.notice.is_some()) {
-            self.say(super::answered::GONE);
+        for id in closed {
+            self.say_gone(id);
         }
         // Loaded rows are already marked removed. A live delivery can also
         // have advanced a chat that was never opened or has been evicted.

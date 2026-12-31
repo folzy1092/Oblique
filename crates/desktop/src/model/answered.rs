@@ -178,6 +178,14 @@ impl Model {
         None
     }
 
+    /// The panel with an answered message of this chat has closed.
+    pub(super) fn say_gone(&mut self, peer: PeerId) {
+        // A warning is more important.
+        if self.is_open(peer) && !(self.error && self.notice.is_some()) {
+            self.say(GONE);
+        }
+    }
+
     /// A failure stays quiet: the headers go on waiting, and nobody has asked
     /// for them.
     pub(super) fn receive_answered(
@@ -197,8 +205,13 @@ impl Model {
             Ok(found) => {
                 t.answers.later = None;
                 t.answers.failures = 0;
+                let mut closed = false;
                 for (id, answered) in found.into_iter().take(ANSWERED) {
+                    closed |= answered.is_none() && t.remove_matches(|hit| hit.id == id);
                     t.note_answered(id, answered.ok_or(Gone::Missing));
+                }
+                if closed {
+                    self.say_gone(peer);
                 }
             }
             Err(error) => {
