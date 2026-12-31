@@ -67,11 +67,21 @@ fn found(peer: i64, id: i32, text: &str) -> FoundMessage {
     FoundMessage { title, message }
 }
 
-fn answer(lab: &mut Lab, rows: Vec<FoundMessage>, end: End) {
+fn page(lab: &mut Lab, rows: Vec<FoundMessage>, end: End, hidden: bool, count: Option<usize>) {
     let request = waits(lab).expect("a request");
     let scope = lab.app.model.scope;
-    let answer = tg::Event::GlobalSearch { request, rows, end };
+    let answer = tg::Event::GlobalSearch {
+        request,
+        rows,
+        end,
+        hidden,
+        count,
+    };
     lab.app.model.ingest(scope, answer);
+}
+
+fn answer(lab: &mut Lab, rows: Vec<FoundMessage>, end: End) {
+    page(lab, rows, end, false, None);
 }
 
 fn results() -> (tempfile::TempDir, Lab) {
@@ -464,6 +474,47 @@ fn the_panel_says_what_is_the_matter() {
     lab.draw(vec![]);
     answer(&mut lab, vec![], End::Complete);
     assert!(says(&mut lab, "Ничего не найдено"));
+}
+
+/// Telegram says that there is more behind this page.
+fn more() -> End {
+    End::More(tg::GlobalSearchCursor {
+        rate: 7,
+        peer: CHAT,
+        id: MessageId(3),
+    })
+}
+
+#[test]
+fn the_panel_says_whether_the_results_are_everything() {
+    let all = "Найдено 1";
+    let hidden = "Часть найденного скрыта или недоступна.";
+    for (rows, end, left_out, count, words) in [
+        (1, more(), false, None, "Показано 1, есть ещё"),
+        (1, more(), false, Some(312), "Показано 1 из 312"),
+        (1, more(), false, Some(1), "Показано 1, есть ещё"),
+        (1, End::Complete, false, None, all),
+        (1, End::Complete, true, None, hidden),
+        (1, End::Partial, false, None, "уточните запрос"),
+        (0, End::Complete, false, None, "Ничего не найдено"),
+        (0, End::Complete, true, None, "Показать можно не всё"),
+        (0, End::Partial, false, None, "Показать можно не всё"),
+    ] {
+        let (_dir, mut lab) = fixture();
+        ask(&mut lab, "чай");
+        let rows = (0..rows).map(|_| found(1, 3, "первый чай")).collect();
+        page(&mut lab, rows, end, left_out, count);
+        assert!(says(&mut lab, words), "{words}");
+        assert_eq!(says(&mut lab, all), words == all);
+    }
+    // What an earlier page has left out is still missing at the end.
+    let (_dir, mut lab) = fixture();
+    ask(&mut lab, "чай");
+    let rows = vec![found(1, 3, "первый чай")];
+    page(&mut lab, rows, more(), true, None);
+    lab.click("Ещё сообщения");
+    answer(&mut lab, vec![], End::Complete);
+    assert!(says(&mut lab, hidden));
 }
 
 #[test]

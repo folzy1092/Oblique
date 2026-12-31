@@ -1253,6 +1253,8 @@ impl App {
                         request,
                         rows: self.model.stand_found(query),
                         end: tg::GlobalSearchEnd::Complete,
+                        hidden: false,
+                        count: None,
                     };
                     self.model.ingest(scope, answer);
                 }

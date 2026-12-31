@@ -64,6 +64,10 @@ pub(crate) struct Search {
     archive: bool,
     pages: u8,
     pub(crate) rows: Vec<Row>,
+    /// Telegram has found more than what stands here.
+    pub(crate) hidden: bool,
+    /// How many messages there are, as Telegram has said it with the last page.
+    pub(crate) count: Option<usize>,
     pub(crate) chosen: Option<Key>,
     pub(crate) stage: Stage,
     /// A chosen message whose chat is not in the list yet.
@@ -333,6 +337,8 @@ impl Model {
         request: u64,
         found: Vec<FoundMessage>,
         end: GlobalSearchEnd,
+        hidden: bool,
+        count: Option<usize>,
     ) {
         let search = &mut self.global_search;
         if !matches!(search.stage, Stage::Waits { request: own, .. } if own == request) {
@@ -342,6 +348,8 @@ impl Model {
             search.put(Some(title), &message);
         }
         search.pages += 1;
+        search.hidden |= hidden;
+        search.count = count;
         search.stage = match end {
             GlobalSearchEnd::More(next) if search.pages < MAX_PAGES => Stage::More(next),
             GlobalSearchEnd::Complete => Stage::Complete,

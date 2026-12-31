@@ -77,7 +77,9 @@ fn ask(request: u64, after: Option<Cursor>, lease: &Arc<()>) -> Command {
 
 fn found(event: Event) -> (u64, Vec<crate::FoundMessage>, End) {
     match event {
-        Event::GlobalSearch { request, rows, end } => (request, rows, end),
+        Event::GlobalSearch {
+            request, rows, end, ..
+        } => (request, rows, end),
         _ => panic!("no answer of the search"),
     }
 }
@@ -264,7 +266,9 @@ async fn rows_keep_their_marks_and_those_which_nobody_may_find_are_left_out() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, Ok(answer))])).await;
     c.command(ask(1, None, &Arc::new(()))).await.unwrap();
-    let (_, rows, _) = found(events.try_recv().unwrap());
+    let answer = events.try_recv().unwrap();
+    assert!(matches!(answer, Event::GlobalSearch { hidden: true, .. }));
+    let (_, rows, _) = found(answer);
     // An own message which left at a chosen time is one like the others.
     assert_eq!(ids(&rows), [20, 19, 18, 16, 20]);
     assert!(rows[0].message.extra.protected && rows[4].message.extra.protected);
@@ -441,7 +445,27 @@ fn gone(channel_id: i64) -> UpdatesLike {
     }))
 }
 
-/// Only the search has brought this group, and still the window hears that the
+#[tokio::test]
+async fn the_answer_says_how_many_messages_there_are_if_telegram_knows() {
+    let counted = |inexact| {
+        let answer = page(vec![private(5, 10)], Some(7), vec![]);
+        let mut answer = e::messages::Messages::from_bytes(&answer).unwrap();
+        if let e::messages::Messages::Slice(page) = &mut answer {
+            (page.count, page.inexact) = (312, inexact);
+        }
+        (SEARCH, Ok(answer.to_bytes()))
+    };
+    let script = scripted(vec![counted(false), counted(true)]);
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, script).await;
+    for (request, expected) in [(1, Some(312)), (2, None)] {
+        c.command(ask(request, None, &Arc::new(()))).await.unwrap();
+        let answer = events.try_recv().unwrap();
+        assert!(matches!(answer, Event::GlobalSearch { count, .. } if count == expected));
+    }
+}
+
+/// Only the search has brought this channel, and still the window hears that the
 /// account has left it.
 #[tokio::test]
 async fn revoked_retry_boundary_is_terminal_partial_without_rpc() {

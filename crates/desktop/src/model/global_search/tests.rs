@@ -72,7 +72,14 @@ fn search(m: &mut Model, query: &str) -> u64 {
 }
 
 fn answer(m: &mut Model, request: u64, rows: Vec<FoundMessage>, end: GlobalSearchEnd) {
-    m.ingest(SCOPE, Event::GlobalSearch { request, rows, end });
+    let answer = Event::GlobalSearch {
+        request,
+        rows,
+        end,
+        hidden: false,
+        count: None,
+    };
+    m.ingest(SCOPE, answer);
 }
 
 fn keys(m: &Model) -> Vec<(i64, i32)> {

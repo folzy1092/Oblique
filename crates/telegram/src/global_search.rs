@@ -18,6 +18,9 @@ const PAGE: usize = 50;
 pub(crate) struct Page {
     pub rows: Vec<FoundMessage>,
     pub end: GlobalSearchEnd,
+    /// Telegram has found more than these rows.
+    pub hidden: bool,
+    pub count: Option<usize>,
     pub chats: Vec<e::Chat>,
 }
 
@@ -28,6 +31,8 @@ impl Page {
         Self {
             rows: Vec::new(),
             end: GlobalSearchEnd::Partial,
+            hidden: false,
+            count: None,
             chats: Vec::new(),
         }
     }
@@ -71,9 +76,12 @@ pub(crate) async fn page(
     };
     let answer = wire.invoke_apart(&request).await;
     request.q.zeroize();
-    let (messages, users, chats, rate) = match answer? {
-        e::messages::Messages::Messages(m) => (m.messages, m.users, m.chats, None),
-        e::messages::Messages::Slice(m) => (m.messages, m.users, m.chats, m.next_rate),
+    let (messages, users, chats, rate, count) = match answer? {
+        e::messages::Messages::Messages(m) => (m.messages, m.users, m.chats, None, None),
+        e::messages::Messages::Slice(m) => {
+            let count = usize::try_from(m.count).ok().filter(|_| !m.inexact);
+            (m.messages, m.users, m.chats, m.next_rate, count)
+        }
         _ => return Err(Failure::Unsupported),
     };
     if messages.len() > PAGE {
@@ -83,6 +91,7 @@ pub(crate) async fn page(
     wire.keep_statuses(&users);
     names.learn(&users, &chats);
     let end = end(&messages, rate, after);
+    let all = messages.len();
     let titles = chats::names(users, chats.clone());
     let rows = chats::rows(messages, names, known, owner).map_err(apart)?;
     let rows = rows.into_iter().filter_map(|message| {
@@ -94,9 +103,12 @@ pub(crate) async fn page(
             message,
         })
     });
+    let rows: Vec<_> = rows.collect();
     Ok(Page {
-        rows: rows.collect(),
+        hidden: rows.len() < all,
+        rows,
         end,
+        count,
         chats,
     })
 }

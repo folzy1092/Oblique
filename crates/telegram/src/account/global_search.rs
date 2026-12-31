@@ -47,8 +47,10 @@ impl Connected<'_> {
         self.account
             .emit(Event::GlobalSearch {
                 request,
+                hidden: page.hidden,
                 rows: page.rows,
                 end: page.end,
+                count: page.count,
             })
             .await
     }

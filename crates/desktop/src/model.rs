@@ -2136,9 +2136,13 @@ impl Model {
                 request,
                 error,
             } => self.find_failed(peer, request, error),
-            Event::GlobalSearch { request, rows, end } => {
-                self.found_everywhere(request, rows, end);
-            }
+            Event::GlobalSearch {
+                request,
+                rows,
+                end,
+                hidden,
+                count,
+            } => self.found_everywhere(request, rows, end, hidden, count),
             Event::GlobalSearchFailed { request, error } => {
                 self.everywhere_failed(request, error);
             }

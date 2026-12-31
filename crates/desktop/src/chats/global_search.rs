@@ -65,9 +65,19 @@ fn status(search: &Search) -> Cow<'static, str> {
         Stage::Idle => "Запрос уходит в Telegram только по Enter или кнопке «Найти».".into(),
         Stage::Waits { .. } => "Поиск…".into(),
         Stage::More(_) if found == 0 => "На этой странице нет доступных сообщений".into(),
-        Stage::Complete if found == 0 => "Ничего не найдено".into(),
-        Stage::More(_) | Stage::Complete => format!("Найдено {found}").into(),
-        Stage::Partial => format!("Найдено {found}. Если нужного нет, уточните запрос.").into(),
+        Stage::More(_) => match search.count.filter(|&count| count > found) {
+            Some(count) => format!("Показано {found} из {count}").into(),
+            None => format!("Показано {found}, есть ещё").into(),
+        },
+        Stage::Complete if !search.hidden && found == 0 => "Ничего не найдено".into(),
+        Stage::Complete if !search.hidden => format!("Найдено {found}").into(),
+        Stage::Complete | Stage::Partial if found == 0 => {
+            "Показать можно не всё: часть найденного скрыта или недоступна.".into()
+        }
+        Stage::Complete => {
+            format!("Показано {found}. Часть найденного скрыта или недоступна.").into()
+        }
+        Stage::Partial => format!("Показано {found}. Если нужного нет, уточните запрос.").into(),
         Stage::Failed { error, .. } => crate::errors::network(*error).into(),
         Stage::Outdated => "История обновилась. Повторите поиск.".into(),
     }

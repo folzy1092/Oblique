@@ -733,6 +733,10 @@ pub enum Event {
         request: u64,
         rows: Vec<FoundMessage>,
         end: GlobalSearchEnd,
+        /// Telegram has found more on this page than the rows show.
+        hidden: bool,
+        /// How many messages there are on all pages, if Telegram knows it.
+        count: Option<usize>,
     },
     GlobalSearchFailed {
         request: u64,
