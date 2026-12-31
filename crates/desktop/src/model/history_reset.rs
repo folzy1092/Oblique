@@ -112,6 +112,7 @@ impl Model {
         }
         self.capture_view();
         crate::chats::forward::revoke(self);
+        crate::chats::shot::revoke(self);
         let mut requested = false;
         for p in [self.primary, self.secondary].into_iter().flatten() {
             if affected(p) && !self.group_unavailable(p) {
@@ -119,18 +120,12 @@ impl Model {
                 requested = true;
             }
         }
-        let mut notice = if requested {
+        let notice = if requested {
             String::from("Часть обновлений пропущена. Загружаем историю заново.")
         } else {
             String::from("Часть обновлений пропущена. История обновится при открытии чата.")
         };
-        let warning = crate::chats::forward::UNCERTAIN;
-        if self.notice.as_deref().is_some_and(|s| s.ends_with(warning)) {
-            notice.push(' ');
-            notice.push_str(warning);
-        }
-        self.error = true;
-        self.notice = Some(notice);
+        self.fail_notice(notice);
     }
 
     // A snapshot is not a new incoming message. Update the preview and the

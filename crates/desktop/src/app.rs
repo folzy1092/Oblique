@@ -231,7 +231,7 @@ impl App {
         }
         if page != Page::Chats {
             self.model.typing.clear();
-            self.model.shot = None;
+            crate::chats::shot::cancel(&mut self.model);
             crate::chats::forward::cancel(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
@@ -388,7 +388,7 @@ impl App {
             self.model.change = None;
             self.model.save_document = None;
             self.model.typing.clear();
-            self.model.shot = None;
+            crate::chats::shot::cancel(&mut self.model);
             crate::chats::forward::cancel(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
         }
@@ -3743,6 +3743,32 @@ mod tests {
         assert!(lab.app.model.shot.is_some());
         lab.app.lock(&lab.ctx);
         assert!(lab.app.model.shot.is_none());
+    }
+
+    #[test]
+    fn leaving_the_chats_or_the_account_reports_a_lost_copy_and_a_lock_does_not() {
+        for case in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("lab"), false);
+            let m = &mut lab.app.model;
+            crate::model::fixture::load(m, 3, 10);
+            crate::chats::shot::begin(m, tg::PeerId(1), tg::MessageId(6));
+            crate::chats::shot::tests::start_copy(m, false);
+            m.notice = None;
+            // A write in progress keeps the old account on the screen.
+            lab.app.pending = Some(AfterSave::ConfirmProfile);
+            match case {
+                0 => lab.app.go(Page::Settings),
+                1 => lab.app.defer(AfterSave::Switch(2)),
+                _ => lab.app.lock(&lab.ctx),
+            }
+            let m = &lab.app.model;
+            let expected = (case < 2).then_some(crate::chats::shot::NOT_COPIED);
+            assert!(
+                m.shot.is_none() && m.notice.as_deref() == expected,
+                "{case}"
+            );
+        }
     }
 
     #[test]

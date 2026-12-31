@@ -48,6 +48,15 @@ upstream code or assets.
    permission to copy. A remote change after the final check can still
    race the handoff. Closing the preview cannot recall an image already
    handed to the operating system.
+5. After the handoff the notice says «Изображение скопировано.» It cannot
+   confirm that the system clipboard took the image. If a requested copy
+   is discarded before the handoff, the notice says «Изображение не
+   скопировано.» or names a more exact cause, because the clipboard still
+   has its old content. A click beside the dialog counts as a loss, since
+   it can be the second click on **Копировать изображение**. Escape and
+   **Отмена** discard a copy without a notice. So does a lock, which covers
+   the notice and then replaces the account state. A preview without a
+   requested copy is discarded without a notice.
 
 ## Rendering and limits
 
@@ -96,7 +105,7 @@ and IEND chunks. The desktop clipboard path uses the raw image.
 | MS-01 | Selection | One direct chat and up to eight adjacent loaded rows. Noncontiguous selection is pending. |
 | MS-02 | PNG and preview | Standalone tests compare the encoded image with preview pixels. File export is pending. |
 | MS-03 | Fonts and layout | Tests cover Russian text, every emoji of the picker, joined and marked characters, missing glyphs and texture limits. Synthetic fonts stand in for system fonts. The color emoji fonts of Windows and macOS, pixel parity and accessibility remain open. |
-| MS-04 | Interaction | [Windows checks](reviews/windows-wave2.md) covered one and two messages and cancellation. Tests inspect the egui copy command without changing the system clipboard. |
+| MS-04 | Interaction | [Windows checks](reviews/windows-wave2.md) covered one and two messages and cancellation. Tests inspect the egui copy command and the notice of a finished or lost copy without changing the system clipboard. |
 | MS-05 | Authority | Scripted reads cover cancellation, incomplete replies and changed permissions between preview and copy. Live Telegram interoperability remains unverified. |
 | MS-06 | Other content | Media, avatars, reactions, badges and reply context are omitted. |
 | MS-07 | Platforms | Signed packages and comparison on a physical macOS device remain pending. |

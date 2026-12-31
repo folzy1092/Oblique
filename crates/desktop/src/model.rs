@@ -747,19 +747,22 @@ impl Model {
     }
     fn fail_action(&mut self, message: impl Into<String>) {
         crate::chats::forward::cancel(self);
-        self.shot = None;
+        crate::chats::shot::cancel(self);
         self.save_document = None;
-        self.error = true;
-        // Worker loss can arrive as Offline followed by a generic failure.
-        // Keep the advice visible until the user dismisses the notice.
-        let mut message = message.into();
-        let warning = crate::chats::forward::UNCERTAIN;
-        if self.notice.as_deref().is_some_and(|s| s.ends_with(warning))
-            && !message.ends_with(warning)
-        {
-            message.push(' ');
-            message.push_str(warning);
+        self.fail_notice(message.into());
+    }
+    /// Worker loss can arrive as Offline followed by a generic failure. Keep
+    /// the outcome of a user's action visible until the notice is dismissed.
+    fn fail_notice(&mut self, mut message: String) {
+        use crate::chats::{forward::UNCERTAIN, shot::NOT_COPIED};
+        let shown = self.notice.take().unwrap_or_default();
+        for outcome in [NOT_COPIED, UNCERTAIN] {
+            if shown.contains(outcome) {
+                message.push(' ');
+                message.push_str(outcome);
+            }
         }
+        self.error = true;
         self.notice = Some(message);
     }
     pub(crate) fn change_mute(&mut self, peer: PeerId, change: oblique_telegram::MuteChange) {
@@ -1120,7 +1123,7 @@ impl Model {
                     self.muting.clear();
                     crate::chats::forward::cancel(self);
                     crate::chats::poll::cancel(self);
-                    self.shot = None;
+                    crate::chats::shot::cancel(self);
                     self.typing.clear();
                     self.incoming_call = None;
                     self.settle_consumed(None);

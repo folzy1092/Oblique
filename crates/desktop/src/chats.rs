@@ -1748,7 +1748,7 @@ pub fn render(
     if !active || m.primary.is_none() {
         m.typing.clear();
         forward::cancel(m);
-        m.shot = None;
+        shot::cancel(m);
     }
     calls::notice(ui, m, p);
     crate::attachment::status(ui, m);

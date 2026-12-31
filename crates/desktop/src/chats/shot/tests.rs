@@ -34,6 +34,52 @@ fn frame(ctx: &Context, m: &mut Model) -> egui::FullOutput {
     })
 }
 
+/// Request a copy of the open snapshot. An approved one waits for its frame.
+pub(crate) fn start_copy(m: &mut Model, approved: bool) {
+    let mut shot = m.shot.take().unwrap();
+    shot.stage = if approved {
+        Stage::Approved { copy: true }
+    } else {
+        checking(m, &shot.rows, true)
+    };
+    m.shot = Some(shot);
+}
+
+fn age(m: &mut Model, seconds: u64) {
+    let started = &mut m.shot.as_mut().unwrap().started;
+    *started = started.checked_sub(Duration::from_secs(seconds)).unwrap();
+}
+
+/// Draw one frame and tell whether it copied an image.
+fn draw(ctx: &Context, m: &mut Model, focused: bool, events: Vec<egui::Event>) -> bool {
+    let input = egui::RawInput {
+        focused,
+        events,
+        ..Default::default()
+    };
+    let output = ctx.run_ui(input, |ui| {
+        show(ui.ctx(), m, false, &mut Prefs::default(), night());
+    });
+    let copied = |c: &egui::OutputCommand| matches!(c, egui::OutputCommand::CopyImage(_));
+    let copied = output.platform_output.commands.iter().any(copied);
+    output.drop_without_applying_deltas();
+    copied
+}
+
+type Nodes = [(egui::accesskit::NodeId, egui::accesskit::Node)];
+
+/// Activate a control by its label like assistive technology does.
+fn click(nodes: &Nodes, label: &str) -> Vec<egui::Event> {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    let found = nodes.iter().find(|(_, n)| n.label() == Some(label));
+    vec![egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: found.unwrap_or_else(|| panic!("{label}")).0,
+        data: None,
+    })]
+}
+
 #[test]
 fn shaped_russian_text_wraps_and_missing_glyphs_are_rejected() {
     let ctx = Context::default();
@@ -187,6 +233,197 @@ fn change_deletion_lost_focus_and_lock_revoke_the_ticket() {
 }
 
 #[test]
+fn a_lost_copy_is_reported_and_a_lost_preview_is_not() {
+    type Loss = (&'static str, fn(&Context, &mut Model));
+    let losses: [Loss; 9] = [
+        ("another window", |ctx, m| {
+            draw(ctx, m, false, vec![]);
+        }),
+        ("another window, whole chat page", |ctx, m| {
+            let input = egui::RawInput {
+                focused: false,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let (mut settings, mut wallpaper) = Default::default();
+                crate::chats::render(ui, m, &mut settings, night(), &mut wallpaper);
+            })
+            .drop_without_applying_deltas();
+        }),
+        ("offline", |_, m| {
+            m.ingest(m.scope, Event::Auth(Auth::Offline))
+        }),
+        ("deleted", |_, m| {
+            let (peer, ids) = (Some(PeerId(1)), vec![MessageId(6)]);
+            m.ingest(m.scope, Event::Deleted { peer, ids });
+        }),
+        ("edited", |_, m| {
+            let mut row = m.shot.as_ref().unwrap().rows[0].clone();
+            row.text.push('!');
+            m.ingest(m.scope, Event::Message(row));
+        }),
+        ("another chat", |ctx, m| {
+            m.open(PeerId(2));
+            draw(ctx, m, true, vec![]);
+        }),
+        ("too late", |ctx, m| {
+            age(m, 31);
+            draw(ctx, m, true, vec![]);
+        }),
+        ("hidden pane", |ctx, m| {
+            m.secondary = Some(PeerId(1));
+            draw(ctx, m, true, vec![]);
+        }),
+        ("streamer mode", |ctx, m| {
+            let mut p = night();
+            p.streamer = 3.into();
+            let input = egui::RawInput {
+                focused: true,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                show(ui.ctx(), m, false, &mut Prefs::default(), p);
+            })
+            .drop_without_applying_deltas();
+        }),
+    ];
+    for (loss, lose) in losses {
+        for copy in [None, Some(false), Some(true)] {
+            let mut m = model();
+            if let Some(approved) = copy {
+                start_copy(&mut m, approved);
+            }
+            lose(&Context::default(), &mut m);
+            assert!(m.shot.is_none(), "{loss}");
+            let expected = copy.map(|_| NOT_COPIED);
+            assert_eq!(m.notice.as_deref(), expected, "{loss}");
+            assert_eq!(m.error, copy.is_some(), "{loss}");
+        }
+    }
+}
+
+#[test]
+fn only_the_user_closes_a_copy_silently() {
+    let press = |pressed| egui::Event::PointerButton {
+        pos: egui::pos2(2., 2.),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    for (way, expected) in [
+        ("Отмена", None),
+        ("Escape", None),
+        ("beside", Some(NOT_COPIED)),
+    ] {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut m = model();
+        start_copy(&mut m, false);
+        // The first frame of a modal only measures it.
+        frame(&ctx, &mut m).drop_without_applying_deltas();
+        let output = frame(&ctx, &mut m);
+        let nodes = output.platform_output.accesskit_update.clone();
+        output.drop_without_applying_deltas();
+        assert!(m.shot.is_some() && m.notice.is_none());
+        let frames = match way {
+            "Отмена" => vec![click(&nodes.unwrap().nodes, way)],
+            "Escape" => vec![vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]],
+            _ => vec![
+                vec![egui::Event::PointerMoved(egui::pos2(2., 2.)), press(true)],
+                vec![press(false)],
+            ],
+        };
+        for events in frames {
+            draw(&ctx, &mut m, true, events);
+        }
+        assert!(m.shot.is_none(), "{way}");
+        assert_eq!(m.notice.as_deref(), expected, "{way}");
+    }
+}
+
+#[test]
+fn a_copy_ends_with_one_exact_notice_that_keeps_the_forward_warning() {
+    let end = |case: usize, m: &mut Model| {
+        let ctx = Context::default();
+        match case {
+            0 => {
+                start_copy(m, true);
+                return draw(&ctx, m, true, vec![]);
+            }
+            1 => {
+                start_copy(m, true);
+                age(m, 16);
+                return draw(&ctx, m, true, vec![]);
+            }
+            2 => {
+                start_copy(m, false);
+                let Some(Command::CheckShot { request, .. }) = m.commands.last() else {
+                    panic!()
+                };
+                checked(m, *request, Err(Failure::Denied));
+            }
+            3 => {
+                m.shot = None;
+                m.timelines.get_mut(&PeerId(1)).unwrap().rows[5].text = "\u{10ffff}".into();
+                begin(m, PeerId(1), MessageId(6));
+                start_copy(m, true);
+                return draw(&ctx, m, true, vec![]);
+            }
+            4 => {
+                m.shot = None;
+                m.timelines.get_mut(&PeerId(1)).unwrap().rows[5].text = "тест\n".repeat(220);
+                begin(m, PeerId(1), MessageId(6));
+                start_copy(m, true);
+                return draw(&ctx, m, true, vec![]);
+            }
+            5 => {
+                start_copy(m, false);
+                m.fail("Сбой.");
+            }
+            6 => {
+                start_copy(m, false);
+                m.ingest(m.scope, Event::Auth(Auth::Offline));
+                m.fail("Сбой.");
+            }
+            _ => {
+                start_copy(m, false);
+                m.ingest(m.scope, Event::HistoryReset { peer: None });
+            }
+        }
+        false
+    };
+    let texts = [
+        "Изображение скопировано.",
+        NOT_COPIED,
+        "Права или текст не удалось подтвердить. Снимок отменён.",
+        "Не удалось отрисовать снимок. Проверьте длину текста и доступность символов.",
+        "Снимок слишком большой для устройства. Выберите меньше текста.",
+        "Сбой. Изображение не скопировано.",
+        "Сбой. Изображение не скопировано.",
+        "Часть обновлений пропущена. Загружаем историю заново. Изображение не скопировано.",
+    ];
+    for (case, text) in texts.into_iter().enumerate() {
+        let mut m = model();
+        (m.notice, m.error) = (Some("Старое сообщение.".into()), true);
+        assert_eq!(end(case, &mut m), case == 0, "{text}");
+        assert_eq!(m.notice.as_deref(), Some(text));
+        assert_eq!(m.error, case != 0, "{text}");
+
+        let mut m = model();
+        m.notice = Some(forward::UNCERTAIN.into());
+        end(case, &mut m);
+        assert_eq!(m.notice, Some(format!("{text} {}", forward::UNCERTAIN)));
+        assert!(m.error, "{text}");
+    }
+}
+
+#[test]
 fn legacy_theme_numbers_choose_a_palette_and_survive_other_changes() {
     use crate::message_shot::Theme::{Dark, Light};
     let current = Look::new(night()).palette;
@@ -219,7 +456,6 @@ fn legacy_theme_numbers_choose_a_palette_and_survive_other_changes() {
 
 #[test]
 fn a_saved_choice_changes_the_image_and_a_new_one_requires_another_check() {
-    use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
     let ctx = Context::default();
     ctx.enable_accesskit();
     let run = |m: &mut Model, prefs: &mut Prefs, events| {
@@ -245,21 +481,6 @@ fn a_saved_choice_changes_the_image_and_a_new_one_requires_another_check() {
         output.drop_without_applying_deltas();
         (saved, nodes)
     };
-    let node = |nodes: &[(NodeId, egui::accesskit::Node)], label: &str| {
-        nodes
-            .iter()
-            .find(|(_, n)| n.label() == Some(label))
-            .unwrap_or_else(|| panic!("{label}"))
-            .0
-    };
-    let click = |target| {
-        vec![egui::Event::AccessKitActionRequest(ActionRequest {
-            action: Action::Click,
-            target_tree: TreeId::ROOT,
-            target_node: target,
-            data: None,
-        })]
-    };
     let mut m = model();
     let mut prefs = Prefs::default();
     checked(&mut m, 1, Ok(()));
@@ -281,7 +502,7 @@ fn a_saved_choice_changes_the_image_and_a_new_one_requires_another_check() {
     assert_eq!(corner(&m, prefs), 255);
 
     let requests = m.commands.len();
-    let (saved, _) = run(&mut m, &mut prefs, click(node(&nodes, "Прозрачный фон")));
+    let (saved, _) = run(&mut m, &mut prefs, click(&nodes, "Прозрачный фон"));
     assert!(saved && !prefs.background && prefs.theme == 0 && !prefs.hide_date);
     assert!(matches!(
         m.shot.as_ref().unwrap().stage,
