@@ -126,6 +126,12 @@ pub(crate) enum Step {
     Finished,
 }
 
+struct ProjectedPage {
+    rows: Vec<(i32, bool)>,
+    total: Option<usize>,
+    full: bool,
+}
+
 pub(crate) struct Pages {
     key: Key,
     ticket: Ticket,
@@ -170,7 +176,7 @@ impl Pages {
         }
         let result = self
             .project(response, eligible)
-            .and_then(|(rows, total, full)| self.add(pins, &rows, total, full));
+            .and_then(|page| self.add(pins, &page.rows, page.total, page.full));
         if result.is_err() && pins.pending == Some(self.ticket) {
             pins.revoke();
         }
@@ -194,7 +200,7 @@ impl Pages {
         &self,
         response: &e::messages::Messages,
         eligible: impl Fn(&e::Message) -> bool,
-    ) -> Result<(Vec<(i32, bool)>, Option<usize>, bool), Failure> {
+    ) -> Result<ProjectedPage, Failure> {
         let (raw, total, full) = match response {
             e::messages::Messages::Messages(m) => (&m.messages, None, true),
             e::messages::Messages::Slice(m) => {
@@ -219,7 +225,7 @@ impl Pages {
                 && eligible(message);
             rows.push((id, visible));
         }
-        Ok((rows, total, full))
+        Ok(ProjectedPage { rows, total, full })
     }
 
     fn add(

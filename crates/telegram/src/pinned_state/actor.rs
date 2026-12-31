@@ -86,13 +86,17 @@ fn page_rights(response: &e::messages::Messages, peer: PeerId, kind: Kind) -> Re
     if users.len().saturating_add(chats.len()) > 10_000 { return Err(Failure::Protocol); }
     if kind == Kind::User {
         let mut matching = users.iter().filter(|u| u.id() == peer.0);
-        if let Some(raw) = matching.next() {
-            if matching.next().is_some() || !allowed_user(raw, peer) { return Err(Failure::Denied); }
+        if let Some(raw) = matching.next()
+            && (matching.next().is_some() || !allowed_user(raw, peer))
+        {
+            return Err(Failure::Denied);
         }
     } else {
         let mut matching = chats.iter().filter(|c| PeerInfo::from(*c).id().bot_api_dialog_id() == Some(peer.0));
-        if let Some(raw) = matching.next() {
-            if matching.next().is_some() || !readable_group(raw, kind) { return Err(Failure::Denied); }
+        if let Some(raw) = matching.next()
+            && (matching.next().is_some() || !readable_group(raw, kind))
+        {
+            return Err(Failure::Denied);
         }
     }
     Ok(())

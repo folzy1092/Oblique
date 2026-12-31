@@ -217,14 +217,14 @@ impl Pins {
     /// disappear immediately rather than survive until final pagination.
     /// Ticket matching prevents a late page from redacting a newer snapshot.
     fn redact_pending(&mut self, ticket: Ticket, ids: &BTreeSet<i32>) {
-        if self.pending == Some(ticket) {
-            if let Some(snapshot) = &mut self.snapshot {
-                let previous = snapshot.ids.len();
-                snapshot.ids.retain(|id| !ids.contains(id));
-                if snapshot.ids.len() != previous {
-                    snapshot.complete = false;
-                    self.needs_refresh = true;
-                }
+        if self.pending == Some(ticket)
+            && let Some(snapshot) = &mut self.snapshot
+        {
+            let previous = snapshot.ids.len();
+            snapshot.ids.retain(|id| !ids.contains(id));
+            if snapshot.ids.len() != previous {
+                snapshot.complete = false;
+                self.needs_refresh = true;
             }
         }
     }
@@ -232,6 +232,7 @@ impl Pins {
     /// The adapter must validate the update's peer and TL kind. A matching
     /// update invalidates even a currently pending request; a new request
     /// receives a fresh process-unique ticket, so late results cannot revive it.
+    #[cfg(test)]
     pub fn update(&mut self, current: Key, kind: UpdateKind) -> bool {
         if !self.matches_kind(current, kind) {
             return false;
