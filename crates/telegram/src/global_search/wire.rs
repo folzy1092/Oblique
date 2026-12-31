@@ -162,7 +162,12 @@ impl WireSearch {
             let (_, id) = crate::chats::row_key(raw);
             Hit::new(peer.0, id).is_some_and(|hit| !self.search.excluded(hit)) && admit(peer, raw)
         });
-        let (rows, rate, partial, count) = match projected {
+        let Projected {
+            rows,
+            rate,
+            partial,
+            count,
+        } = match projected {
             Ok(x) => x,
             Err(err) => {
                 self.fail(ticket);
@@ -288,10 +293,17 @@ fn scope_key(scope: crate::Scope) -> Option<Scope> {
     Scope::new(scope.account.0, scope.generation)
 }
 
+struct Projected {
+    rows: Vec<ResultRow>,
+    rate: Option<i32>,
+    partial: bool,
+    count: Option<usize>,
+}
+
 fn project(
     response: &e::messages::Messages,
     admit: &mut impl FnMut(PeerId, &e::Message) -> bool,
-) -> Result<(Vec<ResultRow>, Option<i32>, bool, Option<usize>), Failure> {
+) -> Result<Projected, Failure> {
     let (messages, rate, mut partial, count) = match response {
         e::messages::Messages::Messages(page) => (&page.messages, None, false, None),
         e::messages::Messages::Slice(page) if page.count >= 0 => (
@@ -329,7 +341,12 @@ fn project(
             ResultRow::new(hit, admitted)
         })
         .collect();
-    Ok((rows, rate, partial, count))
+    Ok(Projected {
+        rows,
+        rate,
+        partial,
+        count,
+    })
 }
 
 #[cfg(test)]

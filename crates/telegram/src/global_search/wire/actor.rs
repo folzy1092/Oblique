@@ -96,6 +96,13 @@ fn group_access(raw: &e::Message, chats: &[e::Chat]) -> bool {
                 && matches!(g.kind, GroupKind::Group | GroupKind::Supergroup | GroupKind::Broadcast | GroupKind::Gigagroup))
 }
 
+pub(crate) struct PageRequest<'a> {
+    pub(crate) scope: Scope,
+    pub(crate) owner: i64,
+    pub(crate) ticket: &'a Weak<()>,
+    pub(crate) retry: bool,
+}
+
 /// A single explicitly requested page or user retry. No implicit retry.
 /// `current` must check current cached group/direct access and UI policy
 /// (including known chat-wide protection); no RPC or side effects in it.
@@ -103,13 +110,16 @@ fn group_access(raw: &e::Message, chats: &[e::Chat]) -> bool {
 pub(crate) async fn page(
     state: &mut WireSearch,
     wire: &Wire,
-    scope: Scope,
-    owner: i64,
-    ticket: &Weak<()>,
-    retry: bool,
+    request: PageRequest<'_>,
     known: &chats::PrivateRestrictions,
     mut current: impl FnMut(PeerId, &e::Message) -> bool,
 ) -> Result<bool, Failure> {
+    let PageRequest {
+        scope,
+        owner,
+        ticket,
+        retry,
+    } = request;
     if scope_key(scope) != Some(state.search.scope) {
         return Err(Failure::Stale);
     }
@@ -288,10 +298,12 @@ mod tests {
             page(
                 &mut state,
                 &wire,
-                S,
-                6,
-                &ticket,
-                false,
+                PageRequest {
+                    scope: S,
+                    owner: 6,
+                    ticket: &ticket,
+                    retry: false
+                },
                 &Default::default(),
                 |p, m| {
                     assert_eq!(p, PeerId(7));
@@ -313,10 +325,12 @@ mod tests {
             !page(
                 &mut state,
                 &wire,
-                S,
-                6,
-                &ticket,
-                false,
+                PageRequest {
+                    scope: S,
+                    owner: 6,
+                    ticket: &ticket,
+                    retry: false
+                },
                 &Default::default(),
                 |_, _| panic!()
             )
@@ -345,10 +359,12 @@ mod tests {
             page(
                 &mut state,
                 &wire,
-                S,
-                6,
-                &ticket,
-                false,
+                PageRequest {
+                    scope: S,
+                    owner: 6,
+                    ticket: &ticket,
+                    retry: false
+                },
                 &Default::default(),
                 |_, _| panic!("queued update cannot admit")
             )
@@ -366,10 +382,12 @@ mod tests {
             page(
                 &mut state,
                 &wire,
-                S,
-                6,
-                &ticket,
-                false,
+                PageRequest {
+                    scope: S,
+                    owner: 6,
+                    ticket: &ticket,
+                    retry: false
+                },
                 &Default::default(),
                 |_, _| panic!()
             )
