@@ -300,6 +300,7 @@ pub enum Command {
     },
     /// The native view holds the only strong ticket until cancellation or completion.
     Download {
+        request: u64,
         document: Document,
         ticket: std::sync::Weak<()>,
     },
@@ -565,6 +566,11 @@ pub enum Event {
         ticket: std::sync::Weak<()>,
         bytes: Zeroizing<Vec<u8>>,
     },
+    /// Only this file. Another command may have started in the meantime.
+    DownloadFailed {
+        request: u64,
+        error: Failure,
+    },
     /// Evict deleted rows and rows made ineligible for display by an edit.
     /// A missing peer denotes account-global non-channel message IDs.
     Deleted {
@@ -621,6 +627,8 @@ pub enum Event {
         byline: Byline,
     },
     Aborted(i64),
+    /// An explicit mutation failed. Reconnecting does not retry the action.
+    ActionFailed(Failure),
     Failed(Failure),
 }
 
@@ -746,6 +754,10 @@ pub enum Failure {
     Proxy,
     #[error("The request timed out. Check for a result before retrying")]
     Timeout,
+    /// Several reads in a row took too long, although some were answered.
+    /// Nothing was changed, and the connection still works.
+    #[error("The server answers too slowly. Try again")]
+    Slow,
     #[error("Wait {0} seconds before trying again")]
     FloodWait(u32),
     #[error("The login code is incorrect")]
@@ -1013,8 +1025,10 @@ fn valid_text(text: &str) -> bool {
 #[derive(Clone, Copy)]
 pub enum FailureScope {
     General,
+    Action,
     Forward(u64),
     Shot(u64),
+    Download(u64),
     Poll(u64),
     Dialogs(bool),
     NotifyDefaults,
@@ -1035,6 +1049,7 @@ impl FailureScope {
     pub fn failed(self, error: Failure) -> Event {
         match self {
             Self::General => Event::Failed(error),
+            Self::Action => Event::ActionFailed(error),
             Self::Forward(request) => Event::Forwarded {
                 request,
                 result: Err(error),
@@ -1047,6 +1062,7 @@ impl FailureScope {
                 request,
                 result: Err(error),
             },
+            Self::Download(request) => Event::DownloadFailed { request, error },
             Self::History(peer, request) => Event::HistoryFailed {
                 peer,
                 request,
@@ -1110,6 +1126,11 @@ impl Command {
             Self::CreateGroup { request, .. } => FailureScope::GroupCreation(request),
             Self::InviteToGroup { request, .. } => FailureScope::GroupInvitation(request),
             Self::Person { request, .. } => FailureScope::Person(request),
+            Self::Retry(_)
+            | Self::Abort(_)
+            | Self::Archive { .. }
+            | Self::PinDialog { .. }
+            | Self::DeleteForMe { .. } => FailureScope::Action,
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {
                 peer, id, request, ..
@@ -1119,6 +1140,7 @@ impl Command {
             } => FailureScope::Edit(peer, id, request),
             Self::Forward { request, .. } => FailureScope::Forward(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
+            Self::Download { request, .. } => FailureScope::Download(request),
             Self::OpenPoll { request, .. } | Self::VotePoll { request, .. } => {
                 FailureScope::Poll(request)
             }

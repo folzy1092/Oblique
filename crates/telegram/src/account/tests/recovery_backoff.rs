@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! CR-T13. Exercise the real account loop with an entirely scripted transport.
+//! CR-T13 and CR-T20. Exercise the real account loop with an entirely scripted transport.
 use super::*;
 use std::cell::Cell;
 
@@ -262,4 +262,159 @@ async fn channel_recovery_can_progress_and_flood_wait_still_wins() {
     c.sync().await.unwrap();
     assert_eq!(a.common_retry.get().unwrap().failures, 1);
     assert!(c.boxes.get_difference().is_some() && events.try_recv().is_err());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestoreWait {
+    Resume,
+    Disconnect,
+    FirstConnect,
+}
+
+async fn exercise_restore_wait(case: RestoreWait) {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    drop(authorized_fixture(&a, scripted(vec![])).await);
+    let (tx, commands) = mpsc::channel(4);
+    let (observed, mut calls) = mpsc::channel(4);
+    let mut attempt = 0;
+    let worker = a.run_with_transport(commands, move |session, _, _| {
+        let n = attempt;
+        attempt += 1;
+        let observed = observed.clone();
+        let script: Script =
+            Box::new(
+                move |bytes| match u32::from_le_bytes(bytes[..4].try_into().unwrap()) {
+                    f::users::GetUsers::CONSTRUCTOR_ID => {
+                        observed.try_send(Instant::now()).unwrap();
+                        match (case, n) {
+                            (RestoreWait::FirstConnect, 0)
+                            | (RestoreWait::Disconnect, 1)
+                            | (RestoreWait::Resume, 2) => {
+                                Err(RpcFailure::Other(Failure::FloodWait(1)))
+                            }
+                            (RestoreWait::Resume, 1) => {
+                                Err(RpcFailure::Other(Failure::FloodWait(2)))
+                            }
+                            (RestoreWait::Resume | RestoreWait::Disconnect, 0)
+                            | (RestoreWait::Resume, 3) => Ok(vec![user(5, true)].to_bytes()),
+                            _ => panic!("unexpected restore"),
+                        }
+                    }
+                    COMMON => Ok(e::updates::Difference::Empty(t::updates::DifferenceEmpty {
+                        date: 6,
+                        seq: 3,
+                    })
+                    .to_bytes()),
+                    _ => panic!("unexpected login or replayed command"),
+                },
+            );
+        if n == 0 && case != RestoreWait::FirstConnect {
+            Wire::fixture(session, script)
+        } else {
+            Wire::fixture_active(session, script)
+        }
+    });
+    let ui = async {
+        tx.send(disconnected(Command::Connect)).await.unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::Auth(Auth::Offline))
+        ));
+        if case != RestoreWait::FirstConnect {
+            assert!(matches!(
+                events.recv().await,
+                Some(Event::Auth(Auth::Authorized))
+            ));
+            assert!(matches!(
+                events.recv().await,
+                Some(Event::Auth(Auth::Offline))
+            ));
+            assert!(matches!(
+                events.recv().await,
+                Some(Event::Failed(Failure::Offline))
+            ));
+            calls.recv().await.unwrap();
+        }
+        let first = calls.recv().await.unwrap();
+        if case == RestoreWait::Resume {
+            assert!(matches!(
+                events.recv().await,
+                Some(Event::Failed(Failure::FloodWait(2)))
+            ));
+            // An early manual request cannot open another socket or cancel
+            // the automatic retry that is already waiting.
+            tx.send(disconnected(Command::Connect)).await.unwrap();
+            assert!(matches!(
+                events.recv().await,
+                Some(Event::Failed(Failure::FloodWait(1..=2)))
+            ));
+            tx.send(disconnected(Command::Send {
+                request: 44,
+                peer: PeerId(6),
+                text: "test".into(),
+                reply_to: None,
+                options: SendOptions::default(),
+                draft: None,
+            }))
+            .await
+            .unwrap();
+            assert!(matches!(
+                events.recv().await,
+                Some(Event::SendFailed {
+                    request: 44,
+                    error: Failure::Offline,
+                    ..
+                })
+            ));
+            let second = calls.recv().await.unwrap();
+            assert!(second.duration_since(first) >= Duration::from_secs(2));
+            assert!(matches!(
+                events.recv().await,
+                Some(Event::Failed(Failure::FloodWait(1)))
+            ));
+            assert!(calls.recv().await.unwrap().duration_since(second) >= Duration::from_secs(1));
+            assert!(matches!(
+                events.recv().await,
+                Some(Event::Auth(Auth::Authorized))
+            ));
+            assert!(calls.try_recv().is_err() && events.try_recv().is_err());
+            return;
+        }
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::Failed(Failure::FloodWait(1)))
+        ));
+        if case == RestoreWait::Disconnect {
+            tx.send(disconnected(Command::Disconnect)).await.unwrap();
+            assert!(matches!(
+                events.recv().await,
+                Some(Event::Auth(Auth::Offline))
+            ));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(2200), events.recv())
+                .await
+                .is_err()
+        );
+        assert!(calls.try_recv().is_err());
+    };
+    tokio::select! {
+        result = worker => panic!("worker ended early: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(12), ui) => result.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn reconnect_respects_successive_restore_waits_without_replaying_a_send() {
+    exercise_restore_wait(RestoreWait::Resume).await;
+}
+
+#[tokio::test]
+async fn disconnect_cancels_the_restore_wait_timer() {
+    exercise_restore_wait(RestoreWait::Disconnect).await;
+}
+
+#[tokio::test]
+async fn initial_connect_does_not_schedule_a_restore_wait_retry() {
+    exercise_restore_wait(RestoreWait::FirstConnect).await;
 }
