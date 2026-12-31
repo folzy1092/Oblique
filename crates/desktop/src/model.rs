@@ -2375,6 +2375,21 @@ impl Model {
 #[cfg(any(test, feature = "lab"))]
 pub mod fixture {
     use super::*;
+
+    /// Small and good enough to mix the steps of a test.
+    #[cfg(all(test, feature = "lab"))]
+    pub(crate) struct Dice(pub(crate) u64);
+
+    #[cfg(all(test, feature = "lab"))]
+    impl Dice {
+        pub(crate) fn roll(&mut self, sides: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % sides
+        }
+    }
+
     #[cfg(test)]
     pub fn load(model: &mut Model, dialogs: usize, messages: usize) {
         load_at(model, dialogs, messages, PeerId(1));

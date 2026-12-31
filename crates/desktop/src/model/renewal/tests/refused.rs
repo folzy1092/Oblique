@@ -112,7 +112,9 @@ fn a_group_which_refuses_offers_another_attempt_and_no_endless_spinner() {
 
 #[test]
 fn an_open_chat_is_renewed_after_the_last_refused_question() {
-    for error in [Failure::Timeout, Failure::Server, Failure::Slow] {
+    let errors = [Failure::Timeout, Failure::Server, Failure::Slow];
+    let cases = errors.map(|error| [(error, true), (error, false)]);
+    for (error, by_hand) in cases.concat() {
         let mut s = with_group();
         // Both chats beside each other.
         s.width = 1400.;
@@ -127,15 +129,19 @@ fn an_open_chat_is_renewed_after_the_last_refused_question() {
         s.click("Предыдущие сообщения");
         assert!(s.requests().is_empty());
         let trouble = |second: u64, _: &[PeerId]| (second < 130).then_some(error);
-        live(&mut s, 0..3600, trouble);
+        live(&mut s, 0..600, trouble);
         // The messages of a person can be read without the answer.
         s.serve_all();
         assert_eq!(s.ids().last(), Some(&61), "{error:?}");
         assert!(s.m.confirmed(PEER, MessageId(60)));
-        // For a group the person decides.
+        // For a group the person can press the button, or wait for a while.
         assert!(s.m.untold.contains(&GROUP) && !history(&s, GROUP));
-        s.click(RENEW);
-        assert_eq!(live(&mut s, 3600..3630, trouble), 1, "{error:?}");
+        if by_hand {
+            s.click(RENEW);
+        }
+        let again = if by_hand { 600..630 } else { 600..1200 };
+        assert_eq!(live(&mut s, again, trouble), 1, "{error:?}");
         assert!(!s.m.untold.contains(&GROUP) && history(&s, GROUP));
+        assert!(s.find(RENEW).is_none());
     }
 }

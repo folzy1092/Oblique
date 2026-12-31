@@ -2,18 +2,7 @@
 //! Everything which can happen around a break, in an order nobody has thought
 //! of. The numbers are fixed, so a failure can be repeated.
 use super::*;
-
-/// Small and good enough to mix the steps.
-struct Dice(u64);
-
-impl Dice {
-    fn roll(&mut self, sides: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % sides
-    }
-}
+use crate::model::fixture::Dice;
 
 /// What must be true after every step.
 fn check(s: &mut Stand, what: &str) {

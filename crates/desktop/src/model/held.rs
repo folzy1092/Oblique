@@ -264,6 +264,9 @@ impl Model {
     /// can be asked now.
     pub(super) fn told(&mut self, peer: PeerId) {
         if self.untold.remove(&peer) && self.is_open(peer) {
+            if let Some(t) = self.timelines.get_mut(&peer) {
+                t.older.failed = false;
+            }
             self.request_history(peer);
             self.renew_found(peer);
             if let Some(t) = self.timelines.get_mut(&peer) {

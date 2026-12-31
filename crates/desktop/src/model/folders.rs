@@ -18,6 +18,9 @@ const RAREST_REVISIT: Duration = Duration::from_secs(300);
 /// show, it is twice as long each time.
 const PAUSE: Duration = Duration::from_secs(60);
 const LONGEST_PAUSE: Duration = Duration::from_secs(3600);
+/// Chats from before a break wait for an answer, so their questions go on after
+/// the last attempt, but only so often.
+const SELDOM: Duration = Duration::from_secs(600);
 /// Commands of the user wait for each request, so there is a pause after so
 /// many of them which look for the closed chats.
 const SEARCHES: u8 = 20;
@@ -28,6 +31,8 @@ pub(crate) struct Plan {
     /// The next attempt to read the folders, and the one to read chats.
     retry: Attempts,
     chats: Attempts,
+    /// When the questions go on after the last attempt.
+    seldom: Option<Instant>,
     /// The chats of the request under way, and what the list says about them.
     sent: Vec<PeerId>,
     before: HashMap<PeerId, Asked>,
@@ -51,18 +56,23 @@ pub(crate) struct Plan {
 #[derive(Default)]
 struct Attempts(Option<Instant>, u8);
 
+/// How long Telegram has to be left alone after a refusal.
+fn demanded(error: Failure) -> Duration {
+    match error {
+        Failure::FloodWait(seconds) => Duration::from_secs(u64::from(seconds) + 1),
+        _ => PAUSE,
+    }
+}
+
 impl Attempts {
     fn refused(&self) -> bool {
         self.1 >= 3
     }
 
     fn refuse(&mut self, error: Failure, now: Instant) {
-        let wait = match error {
-            Failure::FloodWait(seconds) => Duration::from_secs(u64::from(seconds) + 1),
-            _ => PAUSE,
-        };
         self.1 = (self.1 + 1).min(3);
-        self.0 = now.checked_add(wait.max(PAUSE)).filter(|_| self.1 < 3);
+        let next = now.checked_add(demanded(error).max(PAUSE));
+        self.0 = next.filter(|_| self.1 < 3);
     }
 
     fn ready(&self, now: Instant) -> bool {
@@ -160,6 +170,14 @@ impl Plan {
         }
     }
 
+    /// The next attempt for the chats which nobody has described since a break.
+    fn go_on(&mut self, now: Instant) {
+        if self.gave_up() && self.seldom.take_if(|at| *at <= now).is_some() {
+            self.skipped = Default::default();
+            self.chats.0 = Some(now);
+        }
+    }
+
     /// The wanted chats of the next request.
     fn next_wanted(&mut self, size: usize, now: Instant) -> Vec<PeerId> {
         let due = |want: &Want| want.news && want.after.is_none_or(|(at, _)| at <= now);
@@ -239,7 +257,8 @@ impl Plan {
         self.chats.refused() && self.chats.0.is_none()
     }
 
-    /// No attempt is left. Only the user, a change or a new connection helps.
+    /// No attempt is left. Only the user, a change, a new connection or much
+    /// time helps.
     pub(crate) fn refused(&self) -> bool {
         self.retry.refused() || self.chats.refused()
     }
@@ -277,6 +296,8 @@ impl Plan {
         if error.is_none() || closed {
             self.chats = Default::default();
         }
+        let wait = error.map_or(SELDOM, |error| demanded(error).max(SELDOM));
+        self.seldom = now.checked_add(wait).filter(|_| self.gave_up());
         if let Some(search) = &mut self.search {
             if error.is_none() || closed {
                 search.suspects.retain(|peer| !sent.contains(peer));
@@ -425,6 +446,9 @@ impl Model {
             }
             return;
         }
+        if !self.untold.is_empty() {
+            plan.go_on(now);
+        }
         // The list needs its chats even if the folders cannot be read.
         if !plan.chats.ready(now) {
             return;
@@ -487,6 +511,7 @@ impl Model {
             // The chat exists, whatever an answer since the return has said.
             if message.is_some() && !plan.sent.contains(&peer) {
                 plan.settled.remove(&peer);
+                plan.skipped.remove(&peer);
                 self.folders.order.outdated.insert(peer);
                 plan.once_more(Instant::now());
             }
@@ -506,7 +531,8 @@ impl Model {
         let page = page.map(|(at, _)| at);
         let wanted = plan.wanted.values().filter(|want| want.news);
         let wanted = wanted.filter_map(|want| want.after.map(|(at, _)| at));
-        let times = [plan.retry.0, plan.chats.0, revisit, page];
+        let seldom = plan.seldom.filter(|_| !self.untold.is_empty());
+        let times = [plan.retry.0, plan.chats.0, seldom, revisit, page];
         let waits = times.into_iter().flatten().chain(wanted);
         let waits = waits.map(|at| at.saturating_duration_since(now));
         waits.filter(|wait| !wait.is_zero()).min()
@@ -560,6 +586,7 @@ impl Model {
             return;
         }
         plan.settled.remove(&peer);
+        plan.skipped.remove(&peer);
         outdated.insert(peer);
         if let Some(t) = self.timelines.get_mut(&peer) {
             t.older.failed = false;

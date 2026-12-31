@@ -614,6 +614,27 @@ fn an_empty_chat_is_read_again_after_the_return() {
 }
 
 #[test]
+fn a_chat_whose_messages_all_expire_during_the_break_shows_the_missed_ones() {
+    let mut s = stand(300);
+    s.m.clock.set(1_900_000_000, Instant::now());
+    let ids = s.ids();
+    for id in &ids {
+        let mut row = message(*id);
+        row.edited = true;
+        row.extra.expires = Some(1_900_000_600);
+        s.m.ingest(s.m.scope, Reply::Message(row));
+    }
+    s.cut();
+    s.m.clock.sleep(3600);
+    s.m.expire();
+    assert!(s.ids().is_empty() && s.t().before.is_some());
+    s.back(5);
+    s.server.retain(|id, _| !ids.contains(id));
+    s.serve_all();
+    assert_eq!(s.ids(), Vec::from_iter((206..=250).chain(301..=305)));
+}
+
+#[test]
 fn a_break_while_a_gap_is_read_anew_keeps_no_deleted_message() {
     let mut s = stand(60);
     s.m.ingest(s.m.scope, Reply::HistoryReset { peer: None });
