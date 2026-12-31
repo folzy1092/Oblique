@@ -95,6 +95,8 @@ struct Connected<'a> {
     mutes: crate::mute::Loaded,
     notify_defaults: crate::notify_defaults::Loaded,
     unread_marks: crate::unread_mark::Loaded,
+    folder_metadata: crate::folder_projection::MetadataCache,
+    folders_requested: bool,
     typing: crate::typing::Ingress,
     reactions: crate::reaction_counts::Watches,
     poll_watch: Option<(i64, std::sync::Weak<()>)>,
@@ -471,6 +473,8 @@ impl<'a> Connected<'a> {
             mutes: crate::mute::Loaded::new(account.clock.clone()),
             notify_defaults: Default::default(),
             unread_marks: Default::default(),
+            folder_metadata: Default::default(),
+            folders_requested: false,
             typing: Default::default(),
             reactions: Default::default(),
             poll_watch: None,
@@ -560,6 +564,8 @@ impl<'a> Connected<'a> {
             self.mutes = crate::mute::Loaded::new(self.account.clock.clone());
             self.notify_defaults = Default::default();
             self.unread_marks = Default::default();
+            self.folder_metadata = Default::default();
+            self.folders_requested = false;
             self.typing = Default::default();
             self.reactions = Default::default();
             self.restrictions = Default::default();
@@ -656,7 +662,8 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Mute(..)
                     | crate::FailureScope::PeerDialog(..)
                     | crate::FailureScope::Person(..)
-                    | crate::FailureScope::Search(..) => {
+                    | crate::FailureScope::Search(..)
+                    | crate::FailureScope::Folders(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }
                     _ => Ok(()),
@@ -798,8 +805,9 @@ impl<'a> Connected<'a> {
             Command::Dialogs { archived } => {
                 let index = usize::from(archived);
                 let cursor = self.cursors[index];
-                let (mut dialogs, next) =
-                    chats::dialogs(&self.wire, archived, cursor, &mut self.boxes).await?;
+                let (mut dialogs, next, folder_metadata) =
+                    chats::dialogs_with_metadata(&self.wire, archived, cursor, &mut self.boxes)
+                        .await?;
                 let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
                 if cursor != Cursor::End {
                     self.dirty = true;
@@ -811,10 +819,66 @@ impl<'a> Connected<'a> {
                     self.group_update(event, stamp).await?;
                 }
                 self.unread_marks.watch(&mut dialogs, stamp);
-                Event::Dialogs {
+                let metadata = self.folder_metadata.page(folder_metadata);
+                let event = Event::Dialogs {
                     archived,
                     dialogs,
                     more: next != Cursor::End,
+                };
+                if self.folders_requested && !metadata.is_empty() {
+                    self.account.emit(Event::FolderMetadata(metadata)).await?;
+                }
+                event
+            }
+            Command::Folders { ticket } => {
+                if ticket.scope().account != self.account.id {
+                    return Err(Failure::Stale);
+                }
+                let own = self
+                    .wire
+                    .session
+                    .owner()?
+                    .map(PeerId)
+                    .ok_or(Failure::Identity)?;
+                // A malformed/unsupported folder definition is a scoped
+                // read failure, not a reason to discard an authorized account.
+                let result = match self
+                    .wire
+                    .checked(&crate::folder_projection::request())
+                    .await
+                {
+                    Ok(response) => crate::folder_projection::FolderSet::from_tl(response, own)
+                        .map_err(|_| Failure::Protocol),
+                    Err(error @ (Failure::Protocol | Failure::Unsupported)) => Err(error),
+                    Err(error) => return Err(error),
+                };
+                let metadata = if result.is_ok() {
+                    // Only a subsequent explicit refresh can revisit a small
+                    // fair batch of already-loaded unresolved dialog facts.
+                    if self.folders_requested {
+                        let requested = self.folder_metadata.unknown_batch();
+                        if !requested.is_empty() {
+                            match chats::refresh_folder_metadata(&self.wire, &requested).await {
+                                Ok(rows) => self.folder_metadata.refresh(&requested, rows),
+                                Err(
+                                    Failure::Protocol
+                                    | Failure::Unsupported
+                                    | Failure::UnknownPeer
+                                    | Failure::Denied,
+                                ) => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
+                    self.folders_requested = true;
+                    self.folder_metadata.snapshot()
+                } else {
+                    Vec::new()
+                };
+                Event::Folders {
+                    ticket,
+                    result,
+                    metadata,
                 }
             }
             Command::NotifyDefaults => {
@@ -926,7 +990,8 @@ impl<'a> Connected<'a> {
                 }
             }
             Command::PeerDialog { request, peer } => {
-                let mut dialog = crate::peer_dialog::load(&self.wire, &self.contacts, peer).await?;
+                let (mut dialog, metadata) =
+                    crate::peer_dialog::load(&self.wire, &self.contacts, peer).await?;
                 let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
                 // The row brings its person into the session, as a page does.
                 self.dirty = true;
@@ -934,6 +999,10 @@ impl<'a> Connected<'a> {
                 let row = std::slice::from_mut(&mut dialog);
                 self.mutes.watch(row, stamp);
                 self.unread_marks.watch(row, stamp);
+                let metadata = self.folder_metadata.page(metadata);
+                if self.folders_requested && !metadata.is_empty() {
+                    self.account.emit(Event::FolderMetadata(metadata)).await?;
+                }
                 Event::PeerDialog { request, dialog }
             }
             Command::Forward {
@@ -1113,6 +1182,13 @@ impl<'a> Connected<'a> {
                     byline,
                 })
                 .await?;
+            // The same server-confirmed date belongs to the loaded folder head.
+            // Keep the worker's cached fact even before folders are requested.
+            if let Some(row) = self.folder_metadata.sent_at(peer, id.0, date)
+                && self.folders_requested
+            {
+                self.account.emit(Event::FolderMetadata(vec![row])).await?;
+            }
         }
         Ok(())
     }
@@ -1231,6 +1307,17 @@ impl<'a> Connected<'a> {
         chats::cache(&self.wire, users, chats).await?;
         self.targets.names.learn(users, chats);
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+        let (metadata, changed_folders) = self
+            .folder_metadata
+            .observe(users, updates.iter().map(|(update, _)| update));
+        if self.folders_requested {
+            if changed_folders {
+                self.account.emit(Event::FoldersInvalidated).await?;
+            }
+            if !metadata.is_empty() {
+                self.account.emit(Event::FolderMetadata(metadata)).await?;
+            }
+        }
         if let Some(event) = self.calls.changes(&mut batch, owner) {
             self.account.emit(event).await?;
         }
@@ -1527,6 +1614,7 @@ impl<'a> Connected<'a> {
     async fn reset_history(&mut self, peer: Option<PeerId>) -> Result<(), Failure> {
         self.reads.reset(peer)?;
         self.targets.reset_history(peer);
+        self.folder_metadata.history_reset(peer);
         if peer.is_none() {
             // Aggregates are scoped to private dialogs. Keep access exclusions
             // and protected-message records until ordinary validation clears them.

@@ -1009,6 +1009,7 @@ mod contacts;
 mod documents;
 mod empty_channel;
 mod encrypted;
+mod folders;
 mod forward;
 mod history_cursor;
 mod mutations;

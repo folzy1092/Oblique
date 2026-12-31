@@ -500,11 +500,33 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                 filters::search(ui, m, p, search_id);
             });
         });
+    if let Some(action) = crate::folder_view::show(ui, &m.folders.book, m.scope) {
+        m.folder_action(action);
+    }
+    let custom = m.folders.custom(m.scope);
+    if custom {
+        m.folders.schedule_mute_refresh(ui.ctx());
+        crate::folder_view::loaded_hint(
+            ui,
+            m.folders.unknown,
+            m.pages.iter().any(|page| *page != DialogPage::End),
+            m.folders.limited,
+        );
+        if m.pages[1] == DialogPage::Loading {
+            ui.small("Загрузка архивных чатов…");
+        } else if m.pages[1] != DialogPage::End
+            && ui.small_button("Загрузить ещё архивные чаты").clicked()
+        {
+            m.request_folder_archive();
+        }
+    }
     if m.split_pick {
         ui.colored_label(p.primary, "Выберите второй чат");
     }
     if m.filtered.is_empty() && m.page() != DialogPage::Loading {
-        if let Some(text) = filters::empty(m) {
+        if custom {
+            ui.label("Среди загруженных чатов нет совпадений в папке");
+        } else if let Some(text) = filters::empty(m) {
             ui.label(text);
         } else if m.page() == DialogPage::End {
             ui.label(if m.archived {
@@ -523,7 +545,16 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let n = m.filtered.len();
     let mut mutes = dialog_mute::Badges::new(&m.clock);
     let rows = n + usize::from(m.page() != DialogPage::End);
-    let salt = ("dialogs", m.scope, m.archived, m.dialog_filter());
+    let salt = crate::folder_view::ScrollSalt {
+        scope: m.scope,
+        archived: m.archived,
+        filter: m.dialog_filter(),
+        custom: m
+            .folders
+            .book
+            .selected(m.scope)
+            .filter(|id| matches!(id, oblique_telegram::folder_projection::TabId::Folder(_))),
+    };
     let mut dialogs_scroll_area = ScrollArea::vertical();
     if let Some(row) = reveal {
         let top = row as f32 * stride;
@@ -565,6 +596,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         continue;
                     }
                     let d = &m.dialogs[m.filtered[row]];
+                    let pinned = m.custom_folder_pinned(d.peer);
                     let selected = Some(d.peer) == m.primary || Some(d.peer) == m.secondary;
                     let hide = p.streamer.list(d.peer, d.group.as_deref());
                     let (_, r) = ui.allocate_space(vec2(ui.available_width(), height));
@@ -590,10 +622,11 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     let muting = m.muting.contains_key(&d.peer);
                     response.context_menu(|ui| {
                         if ui
-                            .button(if d.pinned {
-                                "Открепить"
-                            } else {
-                                "Закрепить"
+                            .button(match (custom, d.pinned) {
+                                (true, true) => "Открепить в общем списке",
+                                (true, false) => "Закрепить в общем списке",
+                                (false, true) => "Открепить",
+                                (false, false) => "Закрепить",
                             })
                             .clicked()
                         {
@@ -675,7 +708,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         streamer::line(&painter, pos2(x, center.y + 12.), 0.66, p.muted);
                         continue;
                     }
-                    if d.pinned {
+                    if pinned {
                         ui.painter().circle_filled(
                             pos2(r.right() - 19., center.y - 11.),
                             3.,
@@ -688,7 +721,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                             .now()
                             .and_then(|now| m.dialog_muted_until(d.peer, now))
                     {
-                        mutes.paint(ui, &response, d.pinned, p.muted, until, &mut painter);
+                        mutes.paint(ui, &response, pinned, p.muted, until, &mut painter);
                     }
                     if let Some(label) =
                         crate::model::unread_label(d, s.theme.disable_number_rounding)
@@ -1773,6 +1806,7 @@ pub fn render(
     crate::attachment::status(ui, m);
     let w = ui.available_width();
     let compact = w < 790.;
+    m.prepare_folder_frame();
     let keys = chat_keys::handle(ui.ctx(), m, compact);
     let mut route = None;
     if s.quick && !compact {

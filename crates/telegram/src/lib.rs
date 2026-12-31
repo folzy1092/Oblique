@@ -14,6 +14,7 @@ pub mod contact_projection;
 mod contacts;
 pub mod dialog_mute;
 mod documents;
+pub mod folder_projection;
 mod forward;
 mod groups;
 mod mute;
@@ -222,6 +223,10 @@ pub enum Command {
     Dialogs {
         archived: bool,
     },
+    /// Read-only custom folders for the active authenticated scope.
+    Folders {
+        ticket: folder_projection::Ticket,
+    },
     /// Read what chats without their own mute setting inherit.
     NotifyDefaults,
     /// Read the account's own contact list once. Changes nothing on the server.
@@ -377,6 +382,13 @@ pub enum Event {
         dialogs: Vec<Dialog>,
         more: bool,
     },
+    Folders {
+        ticket: folder_projection::Ticket,
+        result: Result<folder_projection::FolderSet, Failure>,
+        metadata: Vec<folder_projection::DialogMetadata>,
+    },
+    FolderMetadata(Vec<folder_projection::DialogMetadata>),
+    FoldersInvalidated,
     /// Membership and permissions for dialogs already loaded by this generation.
     Groups(Vec<(PeerId, Arc<GroupInfo>)>),
     DialogsFailed {
@@ -870,6 +882,9 @@ impl Telegram {
             return Err(Failure::Stale);
         }
         command.validate()?;
+        if matches!(&command, Command::Folders { ticket } if ticket.scope() != scope) {
+            return Err(Failure::Stale);
+        }
         if self.commands.is_closed() {
             return Err(Failure::Stopped);
         }
@@ -980,6 +995,7 @@ pub enum FailureScope {
     Shot(u64),
     Poll(u64),
     Dialogs(bool),
+    Folders(folder_projection::Ticket),
     NotifyDefaults,
     Mute(u64, PeerId),
     Contacts(u64),
@@ -1026,6 +1042,11 @@ impl FailureScope {
                 error,
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
+            Self::Folders(ticket) => Event::Folders {
+                ticket,
+                result: Err(error),
+                metadata: vec![],
+            },
             Self::NotifyDefaults => Event::NotifyDefaultsFailed(error),
             Self::Mute(request, peer) => Event::Muted {
                 request,
@@ -1057,6 +1078,7 @@ impl Command {
     pub fn failure_scope(&self) -> FailureScope {
         match *self {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
+            Self::Folders { ticket } => FailureScope::Folders(ticket),
             Self::NotifyDefaults => FailureScope::NotifyDefaults,
             Self::Mute { request, peer, .. } => FailureScope::Mute(request, peer),
             Self::Contacts { request } => FailureScope::Contacts(request),
@@ -1107,6 +1129,7 @@ impl Command {
             }
             Self::SearchContext { around, .. } => around.0 > 0,
             Self::Mute { change, .. } => change.valid(),
+            Self::Folders { ticket } => ticket.request_id() > 0,
             Self::Forward {
                 request,
                 source,

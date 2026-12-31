@@ -486,11 +486,14 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
 fn jump(m: &mut Model, action: Action, active: Option<PeerId>) -> Option<usize> {
     let current = active
         .and_then(|peer| m.indices.get(&peer))
-        .and_then(|i| m.filtered.binary_search(i).ok());
+        .and_then(|i| m.filtered_position(*i));
     let mut row = match action {
         // Model::reorder keeps pinned dialogs first and filtering preserves
         // that order. Resolve against this frame, including live unpins.
-        Action::Pinned(slot) if m.details.is_none() && m.dialogs[*m.filtered.get(slot)?].pinned => {
+        Action::Pinned(slot)
+            if m.details.is_none()
+                && m.custom_folder_pinned(m.dialogs[*m.filtered.get(slot)?].peer) =>
+        {
             slot
         }
         Action::First => 0,
@@ -1049,6 +1052,37 @@ mod tests {
         draw(&ctx, &mut m, key(Key::A, shift));
         assert!(m.archived && m.commands.is_empty());
         assert_eq!(m.page(), crate::model::DialogPage::Retry);
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn custom_folder_keyboard_navigation_follows_folder_pin_order() {
+        use oblique_telegram::folder_projection::{TabId, lab_ordered_folder};
+        let mut m = model();
+        let scope = m.scope;
+        m.folders.book.activate(scope);
+        let ticket = m.folders.book.begin(scope).unwrap();
+        let a = m.dialogs[1].peer;
+        let b = m.dialogs[0].peer;
+        assert!(
+            m.folders
+                .book
+                .complete(ticket, Ok(lab_ordered_folder(&[a, b])))
+        );
+        m.folder_action(crate::folder_view::Action::Choose(scope, TabId::Folder(2)));
+        assert_eq!(
+            m.filtered
+                .iter()
+                .map(|&i| m.dialogs[i].peer)
+                .collect::<Vec<_>>(),
+            vec![a, b]
+        );
+        assert_eq!(jump(&mut m, Action::Pinned(0), None), Some(0));
+        assert_eq!(m.primary, Some(a));
+        assert_eq!(jump(&mut m, Action::Next, Some(a)), Some(1));
+        assert_eq!(m.primary, Some(b));
+        assert_eq!(jump(&mut m, Action::Previous, Some(b)), Some(0));
+        assert_eq!(m.primary, Some(a));
     }
 
     #[test]

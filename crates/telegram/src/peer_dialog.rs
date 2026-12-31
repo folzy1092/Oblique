@@ -8,6 +8,7 @@ use grammers_session::types::PeerInfo;
 use grammers_session::updates::MessageBoxes;
 
 use crate::contacts::References;
+use crate::folder_projection::DialogMetadata;
 use crate::wire::Wire;
 use crate::{Dialog, Failure, PeerId, chats};
 
@@ -20,7 +21,7 @@ pub(crate) async fn load(
     wire: &Wire,
     contacts: &References,
     peer: PeerId,
-) -> Result<Dialog, Failure> {
+) -> Result<(Dialog, Vec<DialogMetadata>), Failure> {
     let reference = match chats::resolve(wire, peer).await {
         Err(Failure::UnknownPeer) => contacts.get(peer).ok_or(Failure::UnknownPeer)?,
         known => known?,
@@ -51,9 +52,9 @@ pub(crate) async fn load(
     let mut rows = match rows {
         // Impossible counters and IDs in a decoded reply.
         Err(Failure::Protocol) => return Err(Failure::Unsupported),
-        rows => rows?.0,
+        rows => rows?,
     };
-    let dialog = rows.pop().ok_or(Failure::Unsupported)?;
+    let dialog = rows.dialogs.pop().ok_or(Failure::Unsupported)?;
     // Without a usable reference the chat could be shown but never read. An
     // incomplete person brings none, so keep the one which has just worked.
     match chats::resolve(wire, peer).await {
@@ -70,7 +71,7 @@ pub(crate) async fn load(
             known?;
         }
     }
-    Ok(dialog)
+    Ok((dialog, rows.metadata))
 }
 
 /// Exactly the requested chat, its last message and its person. A forwarded or
