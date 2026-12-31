@@ -645,11 +645,10 @@ mod tests {
         assert!(a.snapshot(scope(1), true).is_none());
     }
     #[test]
-    fn queued_update_denies_publish_and_transient_retention() {
+    fn queued_update_denies_any_publication() {
         let (_ticket, a) = actor(42);
         assert!(a.observed(scope(1), true, Some(77), 0).is_ok());
-        // Both normal and transient paths call the same gate; no queued
-        // deletion or auth update may be outrun by the provisional result.
+        // No queued deletion or auth update may be outrun by a result.
         for waiting in [1, 2, usize::MAX] {
             assert!(matches!(
                 a.observed(scope(1), true, Some(77), waiting),
@@ -662,7 +661,7 @@ mod tests {
         ));
     }
     #[test]
-    fn rights_unknown_and_nontransient_errors_fail_closed() {
+    fn rights_unknown_and_transport_errors_keep_exact_classification() {
         assert!(!allowed_user(
             &e::User::Empty(t::UserEmpty { id: 42 }),
             PeerId(42)
@@ -675,10 +674,14 @@ mod tests {
             Failure::Server,
             Failure::Offline,
         ] {
-            assert!(!transient(&e));
+            assert_eq!(read_error(CheckedReadError::Transport(e.clone())), e);
         }
         for e in [Failure::Timeout, Failure::Slow, Failure::FloodWait(4)] {
-            assert!(transient(&e));
+            assert_eq!(read_error(CheckedReadError::Transport(e.clone())), e);
         }
+        assert_eq!(
+            read_error(CheckedReadError::Payload(Failure::Protocol)),
+            Failure::Unconfirmed
+        );
     }
 }
