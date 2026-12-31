@@ -165,9 +165,11 @@ impl Row {
     fn replace(&mut self, date: Option<i32>, values: ReactionCounts) -> Option<ReactionCounts> {
         // Equal-second identical full packets (including an own RPC replay) are
         // not conflicting evidence. A contradictory tie clears rather than guesses.
-        if date == Some(self.through) && self.shown
+        if date == Some(self.through)
+            && self.shown
             && values.len() == self.values.len()
-            && values.iter().all(|value| self.values.contains(value)) {
+            && values.iter().all(|value| self.values.contains(value))
+        {
             return None;
         }
         if self.confirmed && date.is_some_and(|at| at < self.through) {
@@ -310,9 +312,16 @@ impl Watches {
 
     /// Only call after a matching, authorized, exact successful mutation and
     /// after the actor has processed its ordered privacy/rights fences.
-    pub(crate) fn confirm(&mut self, peer: PeerId, id: MessageId, date: i32,
-                          values: ReactionCounts) -> Option<Changes> {
-        if date <= 0 { return None; }
+    pub(crate) fn confirm(
+        &mut self,
+        peer: PeerId,
+        id: MessageId,
+        date: i32,
+        values: ReactionCounts,
+    ) -> Option<Changes> {
+        if date <= 0 {
+            return None;
+        }
         let row = self.rows(peer)?.get_mut(&id.0)?;
         row.confirm(date, values.clone());
         let mut changes = Changes::default();
@@ -354,7 +363,10 @@ mod convergence_tests {
     #[test]
     fn exact_same_second_duplicate_keeps_visible_row() {
         let mut row = Row::default();
-        assert_eq!(row.replace(Some(10), vec![("👍", 1)]), Some(vec![("👍", 1)]));
+        assert_eq!(
+            row.replace(Some(10), vec![("👍", 1)]),
+            Some(vec![("👍", 1)])
+        );
         assert_eq!(row.replace(Some(10), vec![("👍", 1)]), None);
         assert!(row.shown);
         assert_eq!(row.replace(Some(10), vec![("🔥", 1)]), Some(vec![]));
@@ -371,7 +383,10 @@ mod convergence_tests {
         assert!(row.shown);
         assert_eq!(row.replace(Some(10), vec![("🔥", 1)]), Some(vec![]));
         assert!(!row.shown);
-        assert_eq!(row.replace(Some(11), vec![("👏", 1)]), Some(vec![("👏", 1)]));
+        assert_eq!(
+            row.replace(Some(11), vec![("👏", 1)]),
+            Some(vec![("👏", 1)])
+        );
         row.confirm(12, vec![]);
         assert_eq!(row.replace(Some(11), vec![("👏", 1)]), None);
         assert_eq!(row.replace(Some(12), vec![]), None);

@@ -63,6 +63,7 @@ mod polls;
 pub use polls::PollView;
 pub mod profile;
 mod reaction_counts;
+mod reaction_send;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 pub use server_clock::ServerClock;
 mod seen;
