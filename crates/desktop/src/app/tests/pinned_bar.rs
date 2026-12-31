@@ -84,7 +84,9 @@ fn automatically_loaded_pinned_header_and_passive_jump_does_not_read_history() {
         ..Default::default()
     });
     assert!(!lab.app.model.pinned_bars.is_open(Pane::Primary));
-    for _ in 0..3 { lab.draw(vec![]); }
+    for _ in 0..3 {
+        lab.draw(vec![]);
+    }
     assert!(lab.app.model.pinned_bars.is_open(Pane::Primary));
 }
 

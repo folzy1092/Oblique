@@ -645,8 +645,13 @@ impl Model {
     /// A known bot is likewise unsupported; unknown peer facts stay subject to worker preflight.
     pub(crate) fn pin_peer_supported(&self, peer: PeerId) -> bool {
         if self.notify_defaults.owner == Some(peer)
-            || matches!(self.profile.presence(peer), Some(oblique_telegram::profile::Presence::Bot { .. }))
-        { return false; }
+            || matches!(
+                self.profile.presence(peer),
+                Some(oblique_telegram::profile::Presence::Bot { .. })
+            )
+        {
+            return false;
+        }
         !self.profile.details(peer).and_then(|d| d.data()).is_some_and(|p| {
             matches!(&p.subject, oblique_telegram::profile::Subject::Person(person) if person.bot || person.own)
         })

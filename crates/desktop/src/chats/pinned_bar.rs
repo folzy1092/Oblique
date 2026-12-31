@@ -147,23 +147,43 @@ fn preview(model: &Model, streamer: Streamer, key: Key, message: MessageId) -> O
         }
     }
     if result.trim().is_empty() {
-        result = if matches!(row.extra.kind, Kind::Photo) { "Фото" } else { "Закреплённое сообщение" }.into();
+        result = if matches!(row.extra.kind, Kind::Photo) {
+            "Фото"
+        } else {
+            "Закреплённое сообщение"
+        }
+        .into();
     }
     Some(result)
 }
 
 fn unloaded(model: &Model, key: Key, message: MessageId) -> bool {
     model.timelines.get(&key.peer).is_some_and(|timeline| {
-        timeline.rows.binary_search_by_key(&message.0, |row| row.id.0).is_err()
+        timeline
+            .rows
+            .binary_search_by_key(&message.0, |row| row.id.0)
+            .is_err()
     })
 }
 
-fn admitted_preview(model: &Model, bars: &Bars, streamer: Streamer, key: Key, message: MessageId) -> Option<String> {
+fn admitted_preview(
+    model: &Model,
+    bars: &Bars,
+    streamer: Streamer,
+    key: Key,
+    message: MessageId,
+) -> Option<String> {
     if current_key(model, streamer, key.pane, true) != Some(key) {
         return None;
     }
     if unloaded(model, key, message) {
-        bars.preview(key, message).map(|text| if text.is_empty() { "Закреплённое сообщение".into() } else { text.to_owned() })
+        bars.preview(key, message).map(|text| {
+            if text.is_empty() {
+                "Закреплённое сообщение".into()
+            } else {
+                text.to_owned()
+            }
+        })
     } else {
         preview(model, streamer, key, message)
     }
@@ -467,7 +487,9 @@ pub(crate) fn panel(
             Phase::Ready | Phase::NeedsRefresh => {
                 if phase == Phase::NeedsRefresh {
                     ui.weak("Список требует обновления");
-                    if let Some(error) = error { ui.weak(crate::errors::network(error)); }
+                    if let Some(error) = error {
+                        ui.weak(crate::errors::network(error));
+                    }
                 }
                 ui.horizontal_wrapped(|ui| {
                     if count > 1 {
@@ -855,23 +877,46 @@ mod tests {
         let streamer = Streamer::default();
         let key = current_key(&m, streamer, Pane::Primary, true).unwrap();
         let commands = m.pinned_bars.auto_open(key, true);
-        let [Demand::Read { request, .. }] = commands.as_slice() else { panic!("no auto read") };
+        let [Demand::Read { request, .. }] = commands.as_slice() else {
+            panic!("no auto read")
+        };
         let request = *request;
         let old = MessageId(100);
-        m.ingest(m.scope, oblique_telegram::Event::Pins {
-            scope: key.scope, pane: 0, request, peer, ids: Some(vec![old]),
-            rows: vec![oblique_telegram::PinPreview {id:old,text:"synthetic older pin".into()}],
-            complete: true, needs_refresh: false,
-        });
+        m.ingest(
+            m.scope,
+            oblique_telegram::Event::Pins {
+                scope: key.scope,
+                pane: 0,
+                request,
+                peer,
+                ids: Some(vec![old]),
+                rows: vec![oblique_telegram::PinPreview {
+                    id: old,
+                    text: "synthetic older pin".into(),
+                }],
+                complete: true,
+                needs_refresh: false,
+            },
+        );
         assert!(can_navigate(&m, streamer, key, old, true));
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput { focused:true, ..Default::default() }, |ui| {
-            let demand = m.pinned_bars.navigate(key, true, |id| id == old).unwrap();
-            dispatch(ui.ctx(), &mut m, streamer, demand, true);
-        });
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                let demand = m.pinned_bars.navigate(key, true, |id| id == old).unwrap();
+                dispatch(ui.ctx(), &mut m, streamer, demand, true);
+            },
+        );
         assert!(m.commands.iter().any(|c| matches!(c, Command::SearchContext { peer: p, around, .. } if *p == peer && *around == old)));
         assert!(m.timelines[&peer].passive);
-        assert!(m.commands.iter().all(|c| !matches!(c, Command::Read { .. })));
+        assert!(
+            m.commands
+                .iter()
+                .all(|c| !matches!(c, Command::Read { .. }))
+        );
         let timeline = m.timelines.get_mut(&peer).unwrap();
         let mut row = timeline.rows.back().unwrap().clone();
         row.id = old;
@@ -879,10 +924,25 @@ mod tests {
         timeline.rows.push_back(row);
         assert!(!can_navigate(&m, streamer, key, old, true));
         m.commands.clear();
-        let _ = ctx.run_ui(egui::RawInput { focused:true, ..Default::default() }, |ui| {
-            dispatch(ui.ctx(), &mut m, streamer, Demand::Navigate {key,request,message:old}, true);
-        });
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                dispatch(
+                    ui.ctx(),
+                    &mut m,
+                    streamer,
+                    Demand::Navigate {
+                        key,
+                        request,
+                        message: old,
+                    },
+                    true,
+                );
+            },
+        );
         assert!(m.commands.is_empty());
     }
-
 }

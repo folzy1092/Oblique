@@ -205,7 +205,8 @@ impl Bars {
         if self.dismissed[slot].is_some_and(|old| !old.same_chat(key)) {
             self.dismissed[slot] = None;
         }
-        if self.dismissed[slot].is_some_and(|old| old.same_chat(key)) || self.active(key).is_some() {
+        if self.dismissed[slot].is_some_and(|old| old.same_chat(key)) || self.active(key).is_some()
+        {
             return vec![];
         }
         self.begin(key, false)
@@ -226,8 +227,8 @@ impl Bars {
     }
 
     pub(crate) fn panel_visible(&self, key: Key) -> bool {
-        self.active(key).is_some_and(|a| a.manual
-            || a.snapshot.as_ref().is_some_and(|s| !s.ids.is_empty()))
+        self.active(key)
+            .is_some_and(|a| a.manual || a.snapshot.as_ref().is_some_and(|s| !s.ids.is_empty()))
     }
 
     pub(crate) fn dismiss(&mut self, key: Key) -> Option<Demand> {
@@ -357,7 +358,8 @@ impl Bars {
             if a.key.scope != scope || a.key.peer != peer || id.0 <= 0 {
                 continue;
             }
-            if a.phase == Phase::Loading || a.snapshot.as_ref().is_some_and(|s| s.ids.contains(&id)) {
+            if a.phase == Phase::Loading || a.snapshot.as_ref().is_some_and(|s| s.ids.contains(&id))
+            {
                 a.changed.insert(id.0);
                 if a.changed.len() > MAX_PENDING_CHANGES {
                     commands.extend(a.stop_lease());
@@ -386,9 +388,18 @@ impl Bars {
             if a.key.scope != scope || !matches || ids.is_empty() {
                 continue;
             }
-            if a.phase == Phase::Loading || a.snapshot.as_ref().is_some_and(|s| s.ids.iter().any(|id| ids.contains(id))) {
+            if a.phase == Phase::Loading
+                || a.snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.ids.iter().any(|id| ids.contains(id)))
+            {
                 for id in ids {
-                    if id.0 <= 0 || (a.phase != Phase::Loading && !a.snapshot.as_ref().is_some_and(|s| s.ids.contains(id))) { continue; }
+                    if id.0 <= 0
+                        || (a.phase != Phase::Loading
+                            && !a.snapshot.as_ref().is_some_and(|s| s.ids.contains(id)))
+                    {
+                        continue;
+                    }
                     a.deleted.insert(id.0);
                     if a.deleted.len() > MAX_PENDING_CHANGES {
                         commands.extend(a.stop_lease());
@@ -401,7 +412,8 @@ impl Bars {
                 let chosen = snapshot.ids.get(a.selected).copied();
                 snapshot.ids.retain(|id| !ids.contains(id));
                 snapshot.rows.retain(|row| !ids.contains(&row.id));
-                a.selected = chosen.and_then(|id| snapshot.ids.iter().position(|old| *old == id))
+                a.selected = chosen
+                    .and_then(|id| snapshot.ids.iter().position(|old| *old == id))
                     .unwrap_or_else(|| a.selected.min(snapshot.ids.len().saturating_sub(1)));
             }
         }
@@ -422,26 +434,44 @@ impl Bars {
         }
         let Some(mut ids) = reply.ids.take() else {
             let malformed = reply.complete || !reply.rows.is_empty();
-            let phase = if malformed { Phase::Failed }
-                else if reply.needs_refresh { Phase::NeedsRefresh } else { Phase::Unknown };
+            let phase = if malformed {
+                Phase::Failed
+            } else if reply.needs_refresh {
+                Phase::NeedsRefresh
+            } else {
+                Phase::Unknown
+            };
             a.unknown(phase, malformed.then_some(Failure::Protocol));
             return a.stop_lease();
         };
         let mut unique = BTreeSet::new();
         let mut row_ids = BTreeSet::new();
-        if (reply.complete && reply.needs_refresh) || ids.len() > MAX_PINS || ids.iter().any(|id| id.0 <= 0 || !unique.insert(id.0))
+        if (reply.complete && reply.needs_refresh)
+            || ids.len() > MAX_PINS
+            || ids.iter().any(|id| id.0 <= 0 || !unique.insert(id.0))
             || reply.rows.len() > ids.len()
-            || reply.rows.iter().any(|row| !unique.contains(&row.id.0)
-                || !row_ids.insert(row.id.0) || row.text.len() > MAX_PREVIEW_BYTES
-                || row.text.chars().any(|ch| ch.is_control()
-                    || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')))
+            || reply.rows.iter().any(|row| {
+                !unique.contains(&row.id.0)
+                    || !row_ids.insert(row.id.0)
+                    || row.text.len() > MAX_PREVIEW_BYTES
+                    || row.text.chars().any(|ch| {
+                        ch.is_control()
+                            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    })
+            })
         {
             a.unknown(Phase::Failed, Some(Failure::Protocol));
             return a.stop_lease();
         }
         ids.retain(|id| !a.deleted.contains(&id.0));
-        reply.rows.retain(|row| ids.contains(&row.id) && !a.changed.contains(&row.id.0));
-        let chosen = a.snapshot.as_ref().and_then(|s| s.ids.get(a.selected)).copied();
+        reply
+            .rows
+            .retain(|row| ids.contains(&row.id) && !a.changed.contains(&row.id.0));
+        let chosen = a
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.ids.get(a.selected))
+            .copied();
         if a.phase != Phase::Loading {
             let Some(previous) = &a.snapshot else {
                 a.unknown(Phase::Failed, Some(Failure::Protocol));
@@ -455,17 +485,27 @@ impl Bars {
                 return a.stop_lease();
             }
             // A changed row's older preview must never reappear.
-            reply.rows.retain(|row| previous.rows.iter().any(|old| old.id == row.id && old.text == row.text));
+            reply.rows.retain(|row| {
+                previous
+                    .rows
+                    .iter()
+                    .any(|old| old.id == row.id && old.text == row.text)
+            });
         }
         let count = ids.len();
-        a.selected = chosen.and_then(|id| ids.iter().position(|old| *old == id))
+        a.selected = chosen
+            .and_then(|id| ids.iter().position(|old| *old == id))
             .unwrap_or_else(|| a.selected.min(count.saturating_sub(1)));
         a.snapshot = Some(Snapshot {
             ids,
             rows: reply.rows,
             complete: reply.complete && !reply.needs_refresh,
         });
-        a.phase = if reply.needs_refresh { Phase::NeedsRefresh } else { Phase::Ready };
+        a.phase = if reply.needs_refresh {
+            Phase::NeedsRefresh
+        } else {
+            Phase::Ready
+        };
         a.error = None;
         None
     }
@@ -492,7 +532,8 @@ impl Bars {
         if current != Some(a.key) {
             return self.close(pane);
         }
-        if a.snapshot.is_some() && matches!(error, Failure::Busy | Failure::Timeout | Failure::Slow) {
+        if a.snapshot.is_some() && matches!(error, Failure::Busy | Failure::Timeout | Failure::Slow)
+        {
             a.phase = Phase::NeedsRefresh;
             a.error = Some(error);
             return None;
@@ -518,7 +559,13 @@ impl Bars {
     pub(crate) fn preview(&self, current: Key, id: MessageId) -> Option<&str> {
         let active = self.active(current)?;
         active.lease.as_ref()?;
-        active.snapshot.as_ref()?.rows.iter().find(|row| row.id == id).map(|row| row.text.as_str())
+        active
+            .snapshot
+            .as_ref()?
+            .rows
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.text.as_str())
     }
 
     pub(crate) fn select(&mut self, current: Key, admitted: bool, index: usize) -> bool {
@@ -704,15 +751,33 @@ mod tests {
         let mut bars = Bars::default();
         let (r, w) = request(&mut bars, k);
         let mut positive = reply(k, r, Some(vec![9]), false, true);
-        positive.rows.push(PinPreview { id: MessageId(9), text: "safe preview".into() });
+        positive.rows.push(PinPreview {
+            id: MessageId(9),
+            text: "safe preview".into(),
+        });
         assert!(bars.reply(Some(k), positive).is_none());
         assert_eq!(w.strong_count(), 1);
         assert_eq!(bars.preview(k, MessageId(9)), Some("safe preview"));
-        assert!(bars.failed(Some(k), Failed { scope: k.scope, pane: k.pane.wire(), request: r, peer: k.peer, error: Failure::Timeout }).is_none());
+        assert!(
+            bars.failed(
+                Some(k),
+                Failed {
+                    scope: k.scope,
+                    pane: k.pane.wire(),
+                    request: r,
+                    peer: k.peer,
+                    error: Failure::Timeout
+                }
+            )
+            .is_none()
+        );
         let shown = bars.shown(k, true).unwrap();
         assert!(shown.phase == Phase::NeedsRefresh && shown.error == Some(Failure::Timeout));
         assert_eq!(bars.preview(k, MessageId(9)), Some("safe preview"));
-        assert!(bars.reply(Some(k), reply(k, r, None, false, true)).is_some());
+        assert!(
+            bars.reply(Some(k), reply(k, r, None, false, true))
+                .is_some()
+        );
         assert_eq!(w.strong_count(), 0);
         assert!(bars.preview(k, MessageId(9)).is_none());
     }
@@ -723,11 +788,16 @@ mod tests {
         let other = key(Pane::Primary, 1, 8);
         let mut bars = Bars::default();
         let demanded = bars.auto_open(k, true);
-        let [Demand::Read { request: r, .. }] = demanded.as_slice() else { panic!("no auto read") };
+        let [Demand::Read { request: r, .. }] = demanded.as_slice() else {
+            panic!("no auto read")
+        };
         assert!(!bars.panel_visible(k));
         assert!(bars.auto_open(k, true).is_empty());
         let mut found = reply(k, *r, Some(vec![9]), true, false);
-        found.rows.push(PinPreview { id: MessageId(9), text: "pin".into() });
+        found.rows.push(PinPreview {
+            id: MessageId(9),
+            text: "pin".into(),
+        });
         let _ = bars.reply(Some(k), found);
         assert!(bars.panel_visible(k));
         assert!(bars.dismiss(k).is_some());
@@ -744,15 +814,27 @@ mod tests {
         assert!(bars.deleted(k.scope, None, &[MessageId(999)]).is_empty());
         assert_eq!(w.strong_count(), 1);
         let mut found = reply(k, r, Some(vec![11, 9, 7]), true, false);
-        found.rows = vec![PinPreview {id:MessageId(11),text:"a".into()}, PinPreview{id:MessageId(9),text:"b".into()}];
+        found.rows = vec![
+            PinPreview {
+                id: MessageId(11),
+                text: "a".into(),
+            },
+            PinPreview {
+                id: MessageId(9),
+                text: "b".into(),
+            },
+        ];
         assert!(bars.reply(Some(k), found).is_none());
         assert!(bars.deleted(k.scope, None, &[MessageId(11)]).is_empty());
-        assert_eq!(bars.shown(k,true).unwrap().ids, Some(&[MessageId(9), MessageId(7)][..]));
-        assert!(bars.preview(k,MessageId(11)).is_none());
-        assert_eq!(bars.preview(k,MessageId(9)),Some("b"));
-        assert!(bars.changed(k.scope,k.peer,MessageId(9)).is_empty());
-        assert!(bars.preview(k,MessageId(9)).is_none());
-        assert_eq!(w.strong_count(),1);
+        assert_eq!(
+            bars.shown(k, true).unwrap().ids,
+            Some(&[MessageId(9), MessageId(7)][..])
+        );
+        assert!(bars.preview(k, MessageId(11)).is_none());
+        assert_eq!(bars.preview(k, MessageId(9)), Some("b"));
+        assert!(bars.changed(k.scope, k.peer, MessageId(9)).is_empty());
+        assert!(bars.preview(k, MessageId(9)).is_none());
+        assert_eq!(w.strong_count(), 1);
     }
 
     #[test]
@@ -762,11 +844,19 @@ mod tests {
             let mut bars = Bars::default();
             let (r, w) = request(&mut bars, k);
             let mut found = reply(k, r, Some(vec![9]), true, false);
-            found.rows.push(PinPreview{id,text:"safe".into()});
-            if id == MessageId(9) { found.rows.push(PinPreview{id,text:"duplicate".into()}); }
-            assert!(bars.reply(Some(k),found).is_some());
-            assert_eq!(w.strong_count(),0);
-            assert!(bars.preview(k,id).is_none());
+            found.rows.push(PinPreview {
+                id,
+                text: "safe".into(),
+            });
+            if id == MessageId(9) {
+                found.rows.push(PinPreview {
+                    id,
+                    text: "duplicate".into(),
+                });
+            }
+            assert!(bars.reply(Some(k), found).is_some());
+            assert_eq!(w.strong_count(), 0);
+            assert!(bars.preview(k, id).is_none());
         }
     }
 
