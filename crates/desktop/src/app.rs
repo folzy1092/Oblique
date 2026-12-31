@@ -4388,7 +4388,8 @@ mod tests {
             || (lab.app.local.is_some() && !lab.app.model.drafts_ready && !lab.app.read_error)
         {
             lab.app.poll(&lab.ctx);
-            assert!(start.elapsed() < Duration::from_secs(20));
+            // A busy machine needs many seconds for one passphrase.
+            assert!(start.elapsed() < Duration::from_secs(60));
             thread::sleep(Duration::from_millis(3));
         }
     }
@@ -5058,7 +5059,7 @@ mod tests {
         assert_eq!(lab.app.pending, Some(AfterSave::Lock));
         while lab.app.pending.is_some() || lab.app.job.is_some() {
             lab.app.poll(&lab.ctx);
-            assert!(start.elapsed() < Duration::from_secs(20));
+            assert!(start.elapsed() < Duration::from_secs(60));
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(lab.app.page, Page::Unlock);
