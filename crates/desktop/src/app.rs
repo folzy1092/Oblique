@@ -743,6 +743,7 @@ impl App {
                 Command::Download {
                     ref document,
                     ref ticket,
+                    ..
                 } => {
                     crate::attachment::fixture::deliver(&mut self.model, document, ticket);
                 }

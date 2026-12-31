@@ -648,6 +648,7 @@ impl<'a> Connected<'a> {
                     crate::FailureScope::Send(..)
                     | crate::FailureScope::Forward(..)
                     | crate::FailureScope::Shot(..)
+                    | crate::FailureScope::Download(..)
                     | crate::FailureScope::Poll(..)
                     | crate::FailureScope::Read(..)
                     | crate::FailureScope::Edit(..)
@@ -971,6 +972,7 @@ impl<'a> Connected<'a> {
             Command::Download {
                 ref document,
                 ref ticket,
+                ..
             } => {
                 self.targets
                     .documents

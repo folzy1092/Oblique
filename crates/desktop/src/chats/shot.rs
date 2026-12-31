@@ -394,8 +394,11 @@ pub(crate) fn checked(m: &mut Model, request: u64, result: Result<(), Failure>) 
     }
     if result.is_err() || shot.started.elapsed() >= Duration::from_secs(15) {
         m.shot = None;
-        let text = "Права или текст не удалось подтвердить. Снимок отменён.";
-        m.warn(text);
+        m.warn(if result == Err(Failure::Slow) {
+            "Telegram отвечает слишком медленно. Снимок отменён."
+        } else {
+            "Права или текст не удалось подтвердить. Снимок отменён."
+        });
     } else {
         shot.stage = Stage::Approved { copy };
     }

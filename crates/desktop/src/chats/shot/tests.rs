@@ -361,12 +361,13 @@ fn a_copy_ends_with_one_exact_notice_that_keeps_the_forward_warning() {
                 age(m, 16);
                 return draw(&ctx, m, true, vec![]);
             }
-            2 => {
+            2 | 8 => {
                 start_copy(m, false);
                 let Some(Command::CheckShot { request, .. }) = m.commands.last() else {
                     panic!()
                 };
-                checked(m, *request, Err(Failure::Denied));
+                let refusals = [Failure::Denied, Failure::Slow];
+                checked(m, *request, Err(refusals[usize::from(case == 8)]));
             }
             3 => {
                 m.shot = None;
@@ -407,6 +408,7 @@ fn a_copy_ends_with_one_exact_notice_that_keeps_the_forward_warning() {
         "Сбой. Изображение не скопировано.",
         "Сбой. Изображение не скопировано.",
         "Часть обновлений пропущена. Загружаем историю заново. Изображение не скопировано.",
+        "Telegram отвечает слишком медленно. Снимок отменён.",
     ];
     for (case, text) in texts.into_iter().enumerate() {
         let mut m = model();
