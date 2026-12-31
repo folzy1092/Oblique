@@ -246,6 +246,7 @@ mod tests {
             outgoing: false,
             text_kind: TextKind::Plain,
             edited: false,
+            extra: Default::default(),
         }
     }
     fn model() -> Model {

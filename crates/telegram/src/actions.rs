@@ -9,7 +9,7 @@ use grammers_session::Session;
 use grammers_session::types::{ChannelKind, PeerInfo, PeerKind, PeerRef};
 use zeroize::Zeroize;
 
-use crate::chats::{peer_id, project, resolve, visible};
+use crate::chats::{peer_id, resolve, row_key, visible};
 use crate::wire::Wire;
 use crate::{Event, Failure, Message, MessageId, PeerId, valid_text};
 
@@ -146,12 +146,14 @@ impl Targets {
 
     pub(crate) fn observe(&mut self, raw: &e::Message, owner: i64) -> Result<(), Failure> {
         self.documents.observe(raw, owner);
-        if let e::Message::Message(m) = raw {
-            let key = (peer_id(&m.peer_id)?, MessageId(m.id));
-            if own_plain(m, owner) {
-                self.remember(key, &m.message);
-            } else {
-                self.forget(key);
+        match raw {
+            e::Message::Message(m) if own_plain(m, owner) => {
+                self.remember((peer_id(&m.peer_id)?, MessageId(m.id)), &m.message);
+            }
+            raw => {
+                if let (Some(peer), id) = row_key(raw) {
+                    self.forget((peer_id(peer)?, MessageId(id)));
+                }
             }
         }
         Ok(())
@@ -310,10 +312,11 @@ impl Targets {
         }
         let raw = confirmed.ok_or(Failure::Unconfirmed)?;
         self.observe(&raw, owner)?;
-        let byline = self.names.byline(&raw, owner);
-        let mut row = project(raw, None)?.ok_or(Failure::Unconfirmed)?;
-        row.byline = byline;
-        Ok(row)
+        // A text that has become protected or expiring confirms nothing.
+        if !matches!(&raw, e::Message::Message(m) if visible(m)) {
+            return Err(Failure::Unconfirmed);
+        }
+        crate::content::row(raw, None, &self.names, owner)?.ok_or(Failure::Unconfirmed)
     }
 
     pub(crate) async fn delete_for_me(

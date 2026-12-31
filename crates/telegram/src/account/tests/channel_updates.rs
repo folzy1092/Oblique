@@ -590,8 +590,9 @@ async fn newer_restriction_prevents_transient_projection_of_an_earlier_edit() {
         let mut c = connected(&a, scripted(vec![(CDIFF, Ok(reply.to_bytes()))])).await;
         c.process(packet(hint(None))).await.unwrap();
         c.recover().await.unwrap();
+        // Only the protected copy, and the window never sees the other one.
         assert!(
-            matches!(events.try_recv(), Ok(Event::Deleted { peer: Some(_), ids }) if ids == [MessageId(60)])
+            matches!(events.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(60) && m.extra.protected)
         );
         assert!(events.try_recv().is_err());
     }

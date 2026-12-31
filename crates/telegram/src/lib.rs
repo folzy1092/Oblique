@@ -12,6 +12,7 @@ mod chats;
 pub mod contact_edit;
 pub mod contact_projection;
 mod contacts;
+mod content;
 pub mod dialog_mute;
 mod documents;
 mod forward;
@@ -23,6 +24,7 @@ mod mute_change;
 mod notify_defaults;
 pub use calls::IncomingCall;
 pub use contacts::Contact;
+pub use content::{Extra, Kind, Once};
 pub use documents::{Document, DocumentKind};
 pub use group_create::{
     GroupCreation, MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, NewGroup, NotAdded, group_title,
@@ -639,7 +641,7 @@ pub enum Event {
         request: u64,
         error: Failure,
     },
-    /// Evict deleted rows and rows made ineligible for display by an edit.
+    /// Evict deleted rows and rows that an edit has emptied.
     /// A missing peer denotes account-global non-channel message IDs.
     Deleted {
         peer: Option<PeerId>,
@@ -764,6 +766,7 @@ pub struct Message {
     pub edited: bool,
     pub document: Option<Document>,
     pub byline: Byline,
+    pub extra: Extra,
 }
 
 /// The name to show above a group of rows.

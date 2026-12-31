@@ -290,19 +290,18 @@ async fn unsupported_or_unobserved_messages_fail_before_any_rpc() {
             _ => m.pinned = true,
         }
         c.targets.observe(&own().into(), 5).unwrap();
-        let projected = chats::project(m.clone().into(), None).unwrap();
-        if matches!(variant, 2 | 3 | 9) {
-            assert!(projected.is_none());
+        // Both incoming and outgoing plain text can use local shortcuts.
+        // Author checks remain independent for mutations. A protected, an
+        // expiring and a withheld row are shown, but never as plain text.
+        let projected = chats::project(m.clone().into(), None).unwrap().unwrap();
+        let expected = if variant < 2 {
+            crate::TextKind::Plain
         } else {
-            // Both incoming and outgoing plain text can use local
-            // shortcuts. Author checks remain independent for mutations.
-            let expected = if variant < 2 {
-                crate::TextKind::Plain
-            } else {
-                crate::TextKind::Other
-            };
-            assert_eq!(projected.unwrap().text_kind, expected);
-        }
+            crate::TextKind::Other
+        };
+        assert_eq!(projected.text_kind, expected);
+        assert_eq!(projected.extra.protected, matches!(variant, 2 | 9));
+        assert_eq!(projected.text.is_empty(), variant == 9);
         c.targets.observe(&m.into(), 5).unwrap();
         assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
         assert_eq!(c.command(delete(PEER, "test")).await, Err(Failure::Changed));
@@ -905,7 +904,7 @@ async fn asynchronous_changes_revoke_targets_and_update_the_dialog() {
         })
     ));
     assert!(
-        matches!(events.try_recv(), Ok(Event::Deleted { peer: Some(PEER), ids }) if ids == [ID])
+        matches!(events.try_recv(), Ok(Event::Message(m)) if m.peer == PEER && m.id == ID && m.extra.protected)
     );
     assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
     assert!(events.try_recv().is_err());
@@ -1000,7 +999,7 @@ fn incoming(update: e::Update) -> Input {
 }
 
 #[tokio::test]
-async fn edits_that_lose_their_text_projection_purge_the_original_row() {
+async fn edits_that_lose_their_text_replace_or_purge_the_original_row() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut c = authorized_fixture(&a, scripted(vec![])).await;
     let mut ttl = own();
@@ -1026,16 +1025,16 @@ async fn edits_that_lose_their_text_projection_purge_the_original_row() {
         ttl_period: None,
     };
     let variants = [
-        (ttl.into(), Some(PEER)),
-        (empty_text.into(), Some(PEER)),
-        (service.into(), Some(PEER)),
+        (ttl.into(), Ok("test")),
+        (empty_text.into(), Ok("Пустое сообщение")),
+        (service.into(), Ok("Служебное сообщение")),
         (
             t::MessageEmpty {
                 id: ID.0,
                 peer_id: Some(peer()),
             }
             .into(),
-            Some(PEER),
+            Err(Some(PEER)),
         ),
         (
             t::MessageEmpty {
@@ -1043,10 +1042,10 @@ async fn edits_that_lose_their_text_projection_purge_the_original_row() {
                 peer_id: None,
             }
             .into(),
-            None,
+            Err(None),
         ),
     ];
-    for (i, (message, expected_peer)) in variants.into_iter().enumerate() {
+    for (i, (message, shown)) in variants.into_iter().enumerate() {
         c.targets.observe(&own().into(), 5).unwrap();
         c.process(incoming(
             t::UpdateEditMessage {
@@ -1058,8 +1057,15 @@ async fn edits_that_lose_their_text_projection_purge_the_original_row() {
         ))
         .await
         .unwrap();
-        assert!(matches!(events.try_recv(), Ok(Event::Deleted { peer, ids })
-            if peer == expected_peer && ids == [ID]));
+        match shown {
+            Ok(line) => assert!(
+                matches!(events.try_recv(), Ok(Event::Message(m)) if m.id == ID && m.preview() == line)
+            ),
+            Err(expected) => assert!(
+                matches!(events.try_recv(), Ok(Event::Deleted { peer, ids }) if peer == expected && ids == [ID])
+            ),
+        }
+        assert!(events.try_recv().is_err());
         assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
     }
     c.process(Input::Update(Box::new(UpdatesLike::AffectedMessages(

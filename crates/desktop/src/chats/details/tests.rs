@@ -400,6 +400,7 @@ fn revocation_evicts_only_this_scopes_preview_and_timeline_and_preserves_drafts(
         text_kind: oblique_telegram::TextKind::Plain,
         edited: false,
         document: None,
+        extra: Default::default(),
     };
     m.ingest(m.scope, Network::Message(message.clone()));
     m.drafts.insert(FIRST.0, "my draft".into());
@@ -574,6 +575,7 @@ fn search_selection_can_only_reach_the_clipboards_while_copy_is_allowed() {
                     text_kind: oblique_telegram::TextKind::Plain,
                     edited: false,
                     document: None,
+                    extra: Default::default(),
                 }],
             },
         );
@@ -648,6 +650,7 @@ fn jump_to_search_result_is_passive_scoped_and_keeps_history_contiguous() {
             text_kind: oblique_telegram::TextKind::Plain,
             edited: false,
             document: None,
+            extra: Default::default(),
         })
         .collect();
     let found = rows[149].clone();

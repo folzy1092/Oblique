@@ -300,6 +300,7 @@ pub(super) mod tests {
             date: id,
             document: None,
             byline: Default::default(),
+            extra: Default::default(),
         }
     }
 

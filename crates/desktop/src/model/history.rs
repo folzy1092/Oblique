@@ -191,6 +191,7 @@ mod tests {
             text: format!("text {id}"),
             document: None,
             text_kind: oblique_telegram::TextKind::Plain,
+            extra: Default::default(),
         }
     }
 

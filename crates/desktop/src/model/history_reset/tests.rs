@@ -52,6 +52,7 @@ fn incoming(peer: PeerId, id: i32, text: &str) -> Message {
         text_kind: TextKind::Plain,
         document: None,
         date: id,
+        extra: Default::default(),
     }
 }
 

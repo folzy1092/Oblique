@@ -3,6 +3,7 @@
 //! on both full and sliced account differences. Select the final projection
 //! before either list can publish stale text or restore a deleted row.
 use super::{Failure, chats, e};
+use crate::content::Restriction;
 use std::collections::{HashMap, HashSet};
 
 fn within_limit(rows: usize, updates: usize, encrypted: usize) -> bool {
@@ -86,7 +87,7 @@ impl NewIncoming {
         };
         // Contradictory copies never establish a new incoming delivery,
         // regardless of the order in which the two vectors were populated.
-        let confirmed = fresh && !m.out && !chats::restricted(m);
+        let confirmed = fresh && !m.out;
         *self.0.entry((peer, crate::MessageId(m.id))).or_insert(true) &= confirmed;
     }
 
@@ -102,10 +103,12 @@ struct Versions {
     // Rank edits by pts, snapshots by edit_date (new_messages has no pts).
     edit: Option<(bool, i32, i32, usize)>,
     snapshot: Option<(bool, i32, i32, usize)>,
+    // Of every copy on the page, for the one that stays.
+    limits: Restriction,
 }
 
 impl Versions {
-    fn winner(self) -> Option<usize> {
+    fn winner(&self) -> Option<usize> {
         match (self.edit, self.snapshot) {
             (Some((blocked, _, date, edit)), Some((restricted, at, _, snapshot))) => {
                 // A snapshot can already contain a later revision. With no
@@ -174,13 +177,15 @@ pub(super) fn reconcile(response: &mut e::updates::Difference) -> Result<(), Fai
             return Err(Failure::Protocol);
         }
         present.insert(id);
-        // Keep a restricted copy for the existing batch revocation pass.
-        let (restricted, edited_at) = match row {
-            e::Message::Message(m) => (chats::restricted(m), m.edit_date.unwrap_or_default()),
-            _ => (edit, 0),
+        // Prefer a restricted copy: it can lack what a milder one shows.
+        let (limits, edited_at) = match row {
+            e::Message::Message(m) => (Restriction::of(m), m.edit_date.unwrap_or_default()),
+            _ => (Restriction::default(), 0),
         };
+        let restricted = limits.any() || edit && !matches!(row, e::Message::Message(_));
         keep[i] = false;
         let candidates = versions.entry((peer, id)).or_default();
+        candidates.limits.join(limits);
         let (slot, rank) = if edit {
             (&mut candidates.edit, (restricted, pts, edited_at, i))
         } else {
@@ -204,6 +209,17 @@ pub(super) fn reconcile(response: &mut e::updates::Difference) -> Result<(), Fai
             && let Some(index) = candidates.winner()
         {
             keep[index] = true;
+            let row = match index.checked_sub(updates.len()) {
+                Some(index) => &mut rows[index],
+                None => match &mut updates[index] {
+                    e::Update::EditMessage(u) => &mut u.message,
+                    e::Update::NewMessage(u) => &mut u.message,
+                    _ => continue,
+                },
+            };
+            if let e::Message::Message(m) = row {
+                candidates.limits.impose(m);
+            }
         }
     }
     // Preserve relative order and metadata of all remaining updates,

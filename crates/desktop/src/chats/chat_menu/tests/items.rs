@@ -247,6 +247,7 @@ fn only_messages_known_when_the_menu_opened_are_read() {
         text_kind: oblique_telegram::TextKind::Plain,
         edited: false,
         byline: Default::default(),
+        extra: Default::default(),
     };
     x.tell(Event::Message(message));
     assert_eq!(x.row(PERSON).unread, 4);

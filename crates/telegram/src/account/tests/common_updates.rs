@@ -199,7 +199,7 @@ async fn a_channel_with_the_same_id_is_outside_the_common_deletion() {
 }
 
 #[tokio::test]
-async fn an_edit_cannot_bypass_a_restricted_copy() {
+async fn an_edit_cannot_bypass_a_protected_copy() {
     for restricted_edit in [false, true] {
         let (a, mut events) = account(Arc::new(TestVault::default()));
         let mut old = text(60);
@@ -215,7 +215,7 @@ async fn an_edit_cannot_bypass_a_restricted_copy() {
         let mut c = authorized_fixture(&a, scripted(vec![(COMMON, Ok(data))])).await;
         recover(&mut c).await;
         assert!(
-            matches!(events.try_recv(), Ok(Event::Deleted { peer:Some(PeerId(6)), ids }) if ids == [MessageId(60)])
+            matches!(events.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(60) && m.extra.protected)
         );
         assert!(events.try_recv().is_err());
     }
@@ -239,7 +239,7 @@ async fn newer_edited_snapshot_wins_over_an_older_edit_on_the_same_page() {
 }
 
 #[tokio::test]
-async fn restricted_basic_group_original_revokes_the_previous_projection() {
+async fn protected_basic_group_original_protects_the_row_of_a_later_edit() {
     for slice in [false, true] {
         let (a, mut events) = account(Arc::new(TestVault::default()));
         let mut row = text(60);
@@ -250,19 +250,22 @@ async fn restricted_basic_group_original_revokes_the_previous_projection() {
             pts: 14,
             pts_count: 1,
         };
+        // Neither copy loses the limit that only the other one names.
         row.noforwards = true;
+        row.ttl_period = Some(60);
         let data = reply(slice, vec![row.into()], vec![edit.into()]);
         let mut c = authorized_fixture(&a, scripted(vec![(COMMON, Ok(data))])).await;
         recover(&mut c).await;
         assert!(
-            matches!(events.try_recv(), Ok(Event::Deleted { peer:Some(p), ids }) if p == group && ids == [MessageId(60)])
+            matches!(events.try_recv(), Ok(Event::Message(m)) if m.peer == group && m.id == MessageId(60)
+                && m.extra.protected && m.extra.expires == Some(183))
         );
         assert!(events.try_recv().is_err());
     }
 }
 
 #[tokio::test]
-async fn single_restricted_group_snapshot_revokes_text_and_expiring_attachment() {
+async fn single_protected_group_snapshot_shows_its_text_and_no_one_time_attachment() {
     for slice in [false, true] {
         let (a, mut events) = account(Arc::new(TestVault::default()));
         let mut row = text(60);
@@ -279,9 +282,11 @@ async fn single_restricted_group_snapshot_revokes_text_and_expiring_attachment()
         let data = reply(slice, vec![row.into(), attachment.into()], vec![]);
         let mut c = authorized_fixture(&a, scripted(vec![(COMMON, Ok(data))])).await;
         recover(&mut c).await;
-        for id in [60, 61] {
+        for (id, body, preview) in [(60, "test", "test"), (61, "", "Видео больше недоступно")]
+        {
             assert!(
-                matches!(events.try_recv(), Ok(Event::Deleted { peer:Some(p), ids }) if p == group && ids == [MessageId(id)])
+                matches!(events.try_recv(), Ok(Event::Message(m)) if m.peer == group && m.id == MessageId(id)
+                    && m.extra.protected && m.text == body && m.preview() == preview)
             );
         }
         assert!(events.try_recv().is_err());
@@ -289,7 +294,7 @@ async fn single_restricted_group_snapshot_revokes_text_and_expiring_attachment()
 }
 
 #[tokio::test]
-async fn newer_empty_caption_revokes_the_previous_text_instead_of_replaying_an_edit() {
+async fn newer_empty_caption_replaces_the_previous_text_instead_of_replaying_an_edit() {
     for slice in [false, true] {
         for target in [peer(), t::PeerChat { chat_id: 42 }.into()] {
             let (a, mut events) = account(Arc::new(TestVault::default()));
@@ -307,8 +312,10 @@ async fn newer_empty_caption_revokes_the_previous_text_instead_of_replaying_an_e
             let data = reply(slice, vec![latest.into()], vec![edit.into()]);
             let mut c = authorized_fixture(&a, scripted(vec![(COMMON, Ok(data))])).await;
             recover(&mut c).await;
+            // The row arrives for the first time, so it also counts as new.
             assert!(
-                matches!(events.try_recv(), Ok(Event::Deleted { peer: Some(p), ids }) if p == peer && ids == [MessageId(60)])
+                matches!(events.try_recv(), Ok(Event::RecoveredMessage(m)) if m.peer == peer && m.id == MessageId(60)
+                    && m.text.is_empty() && m.extra.kind == crate::Kind::Empty)
             );
             assert!(events.try_recv().is_err());
         }

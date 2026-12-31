@@ -130,6 +130,7 @@ mod tests {
             text_kind: oblique_telegram::TextKind::Plain,
             edited: false,
             document: None,
+            extra: Default::default(),
         }
     }
 

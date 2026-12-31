@@ -405,6 +405,7 @@ mod tests {
             date: 1,
             edited: false,
             document: None,
+            extra: Default::default(),
         };
         t.page(peer, (1..=count).map(|id| row(id, "text")).collect());
         let mut page = Page::new(Id::unique("filtered"), Kind::Link, &t);
@@ -455,6 +456,7 @@ mod tests {
                 date: 1,
                 edited: false,
                 document: None,
+                extra: Default::default(),
             });
         }
         let mut page = Page::new(Id::unique("test"), Kind::Link, &t);

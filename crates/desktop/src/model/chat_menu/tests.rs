@@ -39,6 +39,7 @@ fn message(peer: PeerId, id: i32) -> Message {
         text_kind: TextKind::Plain,
         edited: false,
         byline: Default::default(),
+        extra: Default::default(),
     }
 }
 

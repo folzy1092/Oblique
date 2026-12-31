@@ -47,7 +47,7 @@ fn limits() -> t::ChatBannedRights {
 }
 
 #[tokio::test]
-async fn protected_pages_revoke_copy_and_conflicting_rows_before_history_or_search() {
+async fn protected_pages_close_copying_before_history_and_protect_conflicting_rows() {
     let id = 73;
     let peer = PeerId(-id);
     let dialog_page = |protected| {
@@ -136,12 +136,8 @@ async fn protected_pages_revoke_copy_and_conflicting_rows_before_history_or_sear
             assert!(matches!(events.try_recv(), Ok(Event::Dialogs { .. })));
         }
         assert!(
-            matches!(events.try_recv(), Ok(Event::Deleted { peer: Some(p), ids })
-            if p == peer && ids == [MessageId(1)])
-        );
-        assert!(
             matches!(events.try_recv(), Ok(Event::History { messages, .. })
-            if messages.len() == 1 && messages[0].id == MessageId(2))
+            if messages.iter().map(|m| (m.id.0, m.extra.protected)).eq([(1, true), (2, false)]))
         );
         c.command(Command::Search {
             peer,
@@ -156,10 +152,6 @@ async fn protected_pages_revoke_copy_and_conflicting_rows_before_history_or_sear
         };
         assert!(matches!(changes.as_slice(), [(p, detail)]
             if *p == peer && matches!(detail.as_ref(), GroupInfo::Unavailable)));
-        assert!(
-            matches!(events.try_recv(), Ok(Event::Deleted { peer: Some(p), ids })
-            if p == peer && ids == [MessageId(1)])
-        );
         assert!(
             matches!(events.try_recv(), Ok(Event::Search { messages, .. }) if messages.is_empty())
         );

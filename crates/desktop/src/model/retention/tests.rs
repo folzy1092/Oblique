@@ -48,6 +48,7 @@ fn row(peer: PeerId, id: i32, bytes: usize) -> Message {
         edited: false,
         date: id,
         document: None,
+        extra: Default::default(),
     }
 }
 

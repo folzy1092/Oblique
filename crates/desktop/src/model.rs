@@ -1845,6 +1845,7 @@ impl Model {
                         text_kind: oblique_telegram::TextKind::Acknowledged,
                         edited: false,
                         byline: Default::default(),
+                        extra: Default::default(),
                     };
                     // A live projection at the same ID may already include an edit.
                     if self.dialog(peer).is_some_and(|d| d.top_message.0 < id.0) {
@@ -2156,6 +2157,7 @@ pub mod fixture {
                     group: 1 + u64::from(i % 5 == 1 || i % 5 == 2),
                     ..Default::default()
                 },
+                extra: Default::default(),
             })
             .collect();
         history(model, peer, None, messages);
