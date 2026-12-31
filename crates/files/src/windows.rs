@@ -21,6 +21,10 @@ pub fn free(folder: &Path) -> io::Result<u64> {
     shell::available_space(&folder)
 }
 
+pub fn sync(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
 /// Tell Windows that the file comes from the internet. SmartScreen and Office
 /// look at this before they open it. The rename takes the mark along.
 pub fn mark(stage: &Path) -> io::Result<()> {

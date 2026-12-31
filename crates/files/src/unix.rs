@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::stage::place;
 use rustix::{
-    fs::{CWD, RenameFlags, renameat_with, statvfs},
+    fs::{CWD, RenameFlags, fsync, renameat_with, statvfs},
     io::Errno,
 };
 use std::{
@@ -14,6 +14,24 @@ use std::{
 pub fn free(folder: &Path) -> io::Result<u64> {
     let disk = statvfs(folder)?;
     Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+}
+
+/// Rust asks a Mac only for F_FULLFSYNC, which some network drives refuse.
+pub fn sync(file: &File) -> io::Result<()> {
+    let strict = file.sync_all();
+    if cfg!(target_vendor = "apple") {
+        return or_plain(strict, || Ok(fsync(file)?));
+    }
+    strict
+}
+
+/// Any other error is final, because a second try can hide lost bytes.
+fn or_plain(strict: io::Result<()>, plain: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let error = strict.as_ref().err().and_then(Errno::from_io_error);
+    match error {
+        Some(Errno::NOTSUP | Errno::NOTTY | Errno::INVAL) => plain(),
+        _ => strict,
+    }
 }
 
 pub fn mark(_: &Path) -> io::Result<()> {
@@ -68,7 +86,7 @@ pub fn discard(file: File, path: &Path) -> io::Result<()> {
 }
 
 pub fn confirmed(folder: &Path) -> bool {
-    File::open(folder).and_then(|f| f.sync_all()).is_ok()
+    File::open(folder).and_then(|f| sync(&f)).is_ok()
 }
 
 #[cfg(test)]
@@ -106,6 +124,20 @@ mod tests {
         // Not a plain file.
         let null = Path::new("/dev/null");
         assert!(identity(&File::open(null).unwrap(), null).is_err());
+    }
+
+    #[test]
+    fn only_a_disk_which_does_not_know_the_strict_way_is_asked_again() {
+        for unknown in [Errno::NOTSUP, Errno::NOTTY, Errno::INVAL] {
+            assert!(or_plain(Err(unknown.into()), || Ok(())).is_ok());
+            let error = or_plain(Err(unknown.into()), || Err(Errno::IO.into())).unwrap_err();
+            assert_eq!(Errno::from_io_error(&error), Some(Errno::IO));
+        }
+        for real in [Errno::IO, Errno::NOSPC, Errno::BADF] {
+            let error = or_plain(Err(real.into()), || panic!("asked again")).unwrap_err();
+            assert_eq!(Errno::from_io_error(&error), Some(real));
+        }
+        assert!(or_plain(Ok(()), || panic!("asked again")).is_ok());
     }
 
     #[test]

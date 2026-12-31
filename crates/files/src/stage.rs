@@ -90,7 +90,7 @@ impl Stage {
 
     /// Tell only what survives a power cut.
     pub fn keep(&mut self) -> Result<Kept, Trouble> {
-        self.sync(File::sync_data)?;
+        self.sync()?;
         // Some disks give a file its number only with its first byte.
         let file = system::identity(&self.file, &self.folder.join(&self.now.part));
         self.now.file = file.map_err(|error| self.trouble(&error))?;
@@ -104,7 +104,7 @@ impl Stage {
         if self.now.done != self.size || long != self.size {
             return Err(Trouble::Changed);
         }
-        self.sync(File::sync_all)?;
+        self.sync()?;
         let (folder, part) = (self.folder, self.now.part);
         let name = system::publish(self.file, &folder.join(part), &stored_name(name));
         let name = name.map_err(|error| trouble(&error, &folder, 0))?;
@@ -121,9 +121,10 @@ impl Stage {
         system::discard(self.file, &path).map_err(|error| trouble(&error, &self.folder, 0))
     }
 
-    fn sync(&mut self, sync: fn(&File) -> io::Result<()>) -> Result<(), Trouble> {
+    fn sync(&mut self) -> Result<(), Trouble> {
         if self.doubt.is_none() {
-            self.doubt = sync(&self.file).err().map(|error| self.trouble(&error));
+            let done = system::sync(&self.file);
+            self.doubt = done.err().map(|error| self.trouble(&error));
         }
         self.doubt.map_or(Ok(()), Err)
     }
