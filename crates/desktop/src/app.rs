@@ -39,6 +39,20 @@ enum Page {
     Contacts,
     About,
 }
+
+impl Page {
+    // Login is the only page waiting to enter the chats. The user can
+    // navigate elsewhere while a connection or a retry is in flight.
+    fn after_auth(self, auth: Auth) -> Self {
+        match (self, auth) {
+            (Self::Login, Auth::Authorized) => Self::Chats,
+            (_, Auth::Authorized) => self,
+            (Self::Chats | Self::SignOut | Self::Welcome, _) => Self::Login,
+            _ => self,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AfterSave {
     Switch(u64),
@@ -965,9 +979,10 @@ impl App {
         forget_inputs(ctx);
         self.model
             .ingest(self.model.scope, tg::Event::Auth(Auth::Offline));
-        self.overview = Default::default();
-        self.page = Page::Login;
-        self.model.fail(crate::errors::network(error));
+        self.overview.refresh();
+        self.page = self.page.after_auth(Auth::Offline);
+        self.model
+            .ingest(self.model.scope, tg::Event::Failed(error));
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -1102,19 +1117,14 @@ impl App {
                 self.diagnostics.received(event_number == 63);
                 self.login_form.observe(&event);
                 if let tg::Event::Auth(auth) = &event {
-                    // An auth event can change the local record and redirect
-                    // directly, without going through go().
-                    self.overview = Default::default();
+                    // Refresh slot status without discarding a reorder in progress.
+                    self.overview.refresh();
                     if self.model.auth == Auth::Authorized && *auth != Auth::Authorized {
                         self.player = Default::default();
                         forget_inputs(ctx);
                     }
                     self.entry.zeroize();
-                    self.page = if *auth == Auth::Authorized {
-                        Page::Chats
-                    } else {
-                        Page::Login
-                    };
+                    self.page = self.page.after_auth(*auth);
                 }
                 self.model.ingest(self.model.scope, event);
                 if event_number == 63 {
@@ -3651,6 +3661,67 @@ mod tests {
                 .unwrap()
                 .contains(&crate::chats::schedule::label(date))
         );
+    }
+
+    #[test]
+    fn background_auth_redirects_only_the_pending_login_or_lost_chat_session() {
+        for page in [
+            Page::Accounts,
+            Page::Settings,
+            Page::About,
+            Page::Player,
+            Page::Wizard,
+            Page::Unlock,
+        ] {
+            assert_eq!(page.after_auth(Auth::Offline), page);
+            assert_eq!(page.after_auth(Auth::RestoreRejected), page);
+            assert_eq!(page.after_auth(Auth::Authorized), page);
+        }
+        for step in [
+            Auth::Offline,
+            Auth::Login,
+            Auth::Code,
+            Auth::Password,
+            Auth::Qr,
+        ] {
+            assert_eq!(Page::Login.after_auth(step), Page::Login);
+        }
+        assert_eq!(Page::Login.after_auth(Auth::Authorized), Page::Chats);
+        assert_eq!(Page::Chats.after_auth(Auth::Offline), Page::Login);
+        assert_eq!(Page::SignOut.after_auth(Auth::Offline), Page::Login);
+        assert_eq!(Page::SignOut.after_auth(Auth::Authorized), Page::SignOut);
+    }
+
+    #[test]
+    fn background_auth_keeps_the_page_chosen_after_starting_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lab = slot_lab(&crate::lab_dir(&dir).unwrap().join("background-auth"), true);
+        assert_eq!(lab.app.page, Page::Login);
+        // An idle worker only posts its initial Offline. Never submit Connect.
+        lab.app.client = Some(
+            Telegram::with_profile(
+                lab.app.model.scope,
+                lab.app.local.as_ref().unwrap().store.clone(),
+                tg::Credentials::new(1, "0".repeat(32)).unwrap(),
+                Network::default(),
+                Arc::new(|| {}),
+            )
+            .unwrap(),
+        );
+        lab.app.go(Page::Settings);
+        // Wait for consumption, not a fixed number of frames. Auth always
+        // wipes this input, even when the visible page should not change.
+        lab.app.entry.push_str("synthetic");
+        let start = Instant::now();
+        while !lab.app.entry.is_empty() {
+            lab.app.poll(&lab.ctx);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+        lab.app.client.take().unwrap().shutdown().unwrap();
+        lab.app.local.take().unwrap().finish();
+        assert_eq!(lab.app.page, Page::Settings);
+        assert!(lab.app.model.commands.is_empty());
     }
 
     #[test]
