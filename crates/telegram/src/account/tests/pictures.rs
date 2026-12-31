@@ -43,7 +43,9 @@ impl Window {
                         .filter(|w| w.picture.id() == photo && w.file == file);
                     return (same.next().expect("nobody asked").clone(), result);
                 }
-                Event::Auth(Auth::Offline) => panic!("a picture has ended the connection"),
+                Event::Repairing | Event::Auth(Auth::Offline) => {
+                    panic!("a picture has ended the connection")
+                }
                 _ => (),
             }
         }

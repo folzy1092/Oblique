@@ -325,10 +325,7 @@ async fn exercise_restore_wait(case: RestoreWait) {
                 events.recv().await,
                 Some(Event::Auth(Auth::Authorized))
             ));
-            assert!(matches!(
-                events.recv().await,
-                Some(Event::Auth(Auth::Offline))
-            ));
+            assert!(matches!(events.recv().await, Some(Event::Repairing)));
             assert!(matches!(
                 events.recv().await,
                 Some(Event::Failed(Failure::Offline))

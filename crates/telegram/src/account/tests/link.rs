@@ -6,6 +6,7 @@ use std::cell::Cell;
 
 const GET_USERS: u32 = f::users::GetUsers::CONSTRUCTOR_ID;
 const DIFFERENCE: u32 = f::updates::GetDifference::CONSTRUCTOR_ID;
+const LOG_OUT: u32 = f::auth::LogOut::CONSTRUCTOR_ID;
 
 /// What the server says to one connection after another.
 #[derive(Clone, Copy)]
@@ -16,6 +17,8 @@ enum Answer {
     Then(Failure),
     /// The same, but not before the connection has held for long enough.
     Held(Failure),
+    /// The connection works until the sign-out fails.
+    SignOut(Failure),
     Online,
 }
 
@@ -33,6 +36,28 @@ impl Stand {
                 return failure;
             }
         }
+    }
+
+    /// What the window is told about the connection up to the next failure.
+    /// `None` is a break which the worker repairs.
+    async fn told(&mut self) -> (Vec<Option<Auth>>, Failure) {
+        let mut states = vec![];
+        loop {
+            match self.events.recv().await.unwrap() {
+                Event::Auth(auth) => states.push(Some(auth)),
+                Event::Repairing => states.push(None),
+                Event::Failed(failure) => return (states, failure),
+                _ => (),
+            }
+        }
+    }
+
+    /// The first connection, and its break which the worker repairs.
+    async fn broken(&mut self, failure: Failure) {
+        self.submit(Command::Resume).await;
+        let states = vec![Some(Auth::Offline), Some(Auth::Authorized), None];
+        assert_eq!(self.told().await, (states, failure));
+        assert!(matches!(self.link(), Link::Waiting { .. }));
     }
 
     async fn online(&mut self) {
@@ -102,6 +127,7 @@ async fn exercise_disk<F: Future<Output = ()>>(
                         let empty = t::updates::DifferenceEmpty { date: 6, seq: 3 };
                         Ok(e::updates::Difference::Empty(empty).to_bytes())
                     }
+                    (LOG_OUT, Answer::SignOut(failure)) => Err(RpcFailure::Other(failure)),
                     _ => panic!("a command was repeated"),
                 }
             }),
@@ -366,6 +392,187 @@ async fn the_first_break_after_a_long_outage_is_repaired_at_once() {
         // Seven attempts of the outage, and the first one after it.
         assert!(pauses[6] > 30 && pauses[7] <= 1, "{pauses:?}");
         stand.online().await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repaired_break_is_told_once_and_ends_with_authorized() {
+    use Answer::*;
+    let answers = [
+        Then(Failure::Offline),
+        Restore(Failure::Offline),
+        Restore(Failure::Proxy),
+        Restore(Failure::Timeout),
+        Online,
+    ];
+    exercise(&answers, |mut stand| async move {
+        stand.broken(Failure::Offline).await;
+        for failure in [Failure::Offline, Failure::Proxy, Failure::Timeout] {
+            assert_eq!(stand.told().await, (vec![], failure));
+        }
+        let next = stand.events.recv().await;
+        assert!(matches!(next, Some(Event::Auth(Auth::Authorized))));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_used_attempt_ends_in_one_offline_before_its_failure() {
+    for failure in [Failure::Protocol, Failure::Vault(VaultError::Unavailable)] {
+        let mut answers = [Answer::Restore(failure); 5];
+        answers[0] = Answer::Then(failure);
+        exercise(&answers, |mut stand| async move {
+            stand.broken(failure).await;
+            for _ in 0..3 {
+                assert_eq!(stand.told().await, (vec![], failure));
+            }
+            let last = (vec![Some(Auth::Offline)], failure);
+            assert_eq!(stand.told().await, last);
+            assert_eq!(stand.link(), Link::Idle);
+            stand.quiet().await;
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revoked_session_during_the_repair_is_rejected_without_an_offline_after_it() {
+    let answers = [
+        Answer::Then(Failure::Offline),
+        Answer::Restore(Failure::Revoked),
+    ];
+    exercise(&answers, |mut stand| async move {
+        stand.broken(Failure::Offline).await;
+        let end = (vec![Some(Auth::RestoreRejected)], Failure::Revoked);
+        assert_eq!(stand.told().await, end);
+        stand.quiet().await;
+        assert_eq!(stand.link(), Link::Refused);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hopeless_failure_is_offline_at_once() {
+    for failure in [
+        Failure::Revoked,
+        Failure::ConflictingSession,
+        Failure::Identity,
+        Failure::Credentials,
+        Failure::Vault(VaultError::Corrupt),
+        Failure::Vault(VaultError::Locked),
+    ] {
+        exercise(&[Answer::Then(failure)], |mut stand| async move {
+            stand.submit(Command::Resume).await;
+            let states = [Auth::Offline, Auth::Authorized, Auth::Offline].map(Some);
+            assert_eq!(stand.told().await, (states.into(), failure));
+            stand.quiet().await;
+        })
+        .await;
+        if failure == Failure::Revoked {
+            continue;
+        }
+        // The same if only an attempt of the repair brings it.
+        let answers = [Answer::Then(Failure::Offline), Answer::Restore(failure)];
+        exercise(&answers, |mut stand| async move {
+            stand.broken(Failure::Offline).await;
+            let end = (vec![Some(Auth::Offline)], failure);
+            assert_eq!(stand.told().await, end);
+            stand.quiet().await;
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disconnect_during_the_wait_is_offline() {
+    exercise(&[Answer::Then(Failure::Offline)], |mut stand| async move {
+        stand.broken(Failure::Offline).await;
+        stand.submit(Command::Disconnect).await;
+        let next = stand.events.recv().await;
+        assert!(matches!(next, Some(Event::Auth(Auth::Offline))));
+        assert_eq!(stand.link(), Link::Idle);
+        stand.quiet().await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_during_the_wait_is_refused_and_never_runs_later() {
+    let answers = [Answer::Then(Failure::Offline), Answer::Online];
+    exercise(&answers, |mut stand| async move {
+        stand.broken(Failure::Offline).await;
+        let send = |request| Dispatch {
+            observed: 1,
+            ..disconnected(Command::Send {
+                request,
+                peer: PeerId(5),
+                text: "test".into(),
+                reply_to: None,
+                options: SendOptions::default(),
+                draft: None,
+            })
+        };
+        stand.commands.send(send(7)).await.unwrap();
+        assert!(matches!(
+            stand.events.recv().await,
+            Some(Event::SendFailed {
+                request: 7,
+                error: Failure::Offline,
+                ..
+            })
+        ));
+        stand.online().await;
+        // The window has not read of the return yet. The server of this test
+        // knows no command, so it would complain about a repeated one.
+        stand.commands.send(send(8)).await.unwrap();
+        assert!(matches!(
+            stand.events.recv().await,
+            Some(Event::SendFailed {
+                request: 8,
+                error: Failure::Stale,
+                ..
+            })
+        ));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_demanded_wait_during_the_repair_keeps_the_state() {
+    let wait = Failure::FloodWait(40);
+    let answers = [Answer::Then(Failure::Offline), Answer::Restore(wait)];
+    exercise(&answers, |mut stand| async move {
+        stand.broken(Failure::Offline).await;
+        assert_eq!(stand.told().await, (vec![], wait));
+        assert!(matches!(stand.link(), Link::Waiting { demanded: true, .. }));
+        stand.submit(Command::Connect).await;
+        let (states, again) = stand.told().await;
+        assert!(states.is_empty() && matches!(again, Failure::FloodWait(39..=40)));
+        assert_eq!(stand.opened.get(), 2);
+    })
+    .await;
+}
+
+/// The worker may plan an attempt then. The chats still have to go, because
+/// nobody knows whether the session has ended.
+#[tokio::test(start_paused = true)]
+async fn a_failed_sign_out_is_offline_even_if_a_reconnect_is_planned() {
+    let answers = [
+        Answer::Then(Failure::Offline),
+        Answer::SignOut(Failure::Offline),
+    ];
+    exercise(&answers, |mut stand| async move {
+        stand.broken(Failure::Offline).await;
+        stand.online().await;
+        let leave = Dispatch {
+            observed: 2,
+            ..disconnected(Command::Logout)
+        };
+        stand.commands.send(leave).await.unwrap();
+        let end = (vec![Some(Auth::Offline)], Failure::Offline);
+        assert_eq!(stand.told().await, end);
+        assert!(matches!(stand.link(), Link::Waiting { .. }));
     })
     .await;
 }

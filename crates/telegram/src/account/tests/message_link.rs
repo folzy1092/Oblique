@@ -149,10 +149,7 @@ async fn refusals_are_scoped_and_only_silence_ends_the_connection() {
             assert_eq!((request, result.err()), (expected, reason));
         }
         // The window hears of the lost connection first and of the reason next.
-        assert!(matches!(
-            events.recv().await,
-            Some(Event::Auth(Auth::Offline))
-        ));
+        assert!(matches!(events.recv().await, Some(Event::Repairing)));
         assert!(matches!(
             events.recv().await,
             Some(Event::MessageLink {

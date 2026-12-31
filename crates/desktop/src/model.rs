@@ -1472,6 +1472,8 @@ impl Model {
                 crate::chats::poll::finished(self, request, result)
             }
             Event::PollChanged { poll } => crate::chats::poll::changed(self, poll),
+            // Not told apart yet: both clear the chats.
+            Event::Repairing => return self.ingest(scope, Event::Auth(Auth::Offline)),
             Event::Auth(auth) => {
                 if auth == Auth::Login {
                     // The worker forgets them too. They outlive a connection.

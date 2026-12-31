@@ -1345,6 +1345,8 @@ impl App {
             }
             for event_number in 0..64 {
                 let event = match client.poll_scoped(self.model.scope) {
+                    // Not told apart yet: both clear the chats.
+                    Ok(Some(tg::Event::Repairing)) => tg::Event::Auth(Auth::Offline),
                     Ok(Some(e)) => e,
                     Ok(None) => break,
                     Err(e) => {

@@ -967,10 +967,7 @@ async fn a_lost_answer_reconnects_without_a_repeat() {
             let command = invite(ORDINARY, &[NEAR], &ticket);
             commands.send(dispatch(1, command)).await.unwrap();
         }
-        assert!(matches!(
-            next(&mut events).await,
-            Event::Auth(Auth::Offline)
-        ));
+        assert!(matches!(next(&mut events).await, Event::Repairing));
         assert!(matches!(
             next(&mut events).await,
             Event::GroupInvitation {

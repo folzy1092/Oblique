@@ -724,7 +724,7 @@ async fn a_lost_answer_reconnects_without_a_repeat() {
                 .await
                 .unwrap();
         }
-        assert!(matches!(next().await, Event::Auth(Auth::Offline)));
+        assert!(matches!(next().await, Event::Repairing));
         assert!(matches!(
             next().await,
             Event::GroupCreation {
