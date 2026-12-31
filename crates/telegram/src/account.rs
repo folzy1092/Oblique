@@ -85,9 +85,14 @@ impl ReadBarrier {
     }
 
     fn stale(&self, d: &Dispatch) -> bool {
-        matches!(&d.command, Command::Read { peer, .. }
-            if d.history_seen < self.channels.get(peer).copied().unwrap_or(self.all)
-                || d.history_seen > self.issued)
+        let peer = match &d.command {
+            Command::Read { peer, .. } => *peer,
+            Command::SharedHistory { request, .. } => PeerId(request.key().peer),
+            Command::SharedHistoryOpen { jump, .. } => PeerId(jump.key().peer),
+            _ => return false,
+        };
+        d.history_seen < self.channels.get(&peer).copied().unwrap_or(self.all)
+            || d.history_seen > self.issued
     }
 }
 
@@ -870,6 +875,8 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::GroupInvitation(..)
                     | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..)
+                    | crate::FailureScope::SharedHistory(..)
+                    | crate::FailureScope::SharedHistoryOpen(..)
                     | crate::FailureScope::GlobalSearch(..)
                     | crate::FailureScope::Answered(..)
                     | crate::FailureScope::Folders(..)
@@ -1532,6 +1539,52 @@ impl<'a> Connected<'a> {
                     request,
                     result: Ok(()),
                 }
+            }
+            Command::SharedHistory {
+                id,
+                ref request,
+                ref ticket,
+            } => {
+                if self.search_sync_uncertain() {
+                    return Err(Failure::Busy);
+                }
+                use crate::shared_history_wire::ReadError;
+                let result = match Box::pin(crate::shared_history_wire::fetch(
+                    &self.wire,
+                    self.account.id,
+                    request,
+                    ticket,
+                ))
+                .await
+                {
+                    Ok(page) => Ok(page),
+                    Err(ReadError::Scoped(error)) => Err(error),
+                    Err(ReadError::Account(error)) => return Err(error),
+                };
+                Event::SharedHistory { id, result }
+            }
+            Command::SharedHistoryOpen {
+                id,
+                ref jump,
+                ref ticket,
+            } => {
+                if self.search_sync_uncertain() {
+                    return Err(Failure::Busy);
+                }
+                use crate::shared_history_wire::ReadError;
+                let result = match Box::pin(crate::shared_history_wire::open(
+                    &self.wire,
+                    self.account.id,
+                    jump,
+                    ticket,
+                ))
+                .await
+                {
+                    Ok(context) => Ok(context),
+                    Err(ReadError::Scoped(error)) => Err(error),
+                    Err(ReadError::Account(error)) => return Err(error),
+                };
+                Event::SharedHistoryContext { id, result }
             }
             Command::Download {
                 ref document,

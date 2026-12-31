@@ -39,6 +39,7 @@ pub(crate) use reconnect::Reconnect as KeptChoices;
 mod retention;
 #[cfg(test)]
 mod scaling;
+mod shared_history;
 #[cfg(test)]
 mod type_ahead;
 mod unread_recovery;
@@ -407,6 +408,7 @@ pub struct Model {
     pub change: Option<crate::actions::Change>,
     pub details: Option<(PeerId, eframe::egui::Id)>,
     pub save_document: Option<crate::attachment::Save>,
+    shared_history: Option<shared_history::SharedHistory>,
     pub forward: Option<crate::chats::forward::Forward>,
     pub message_link: Option<crate::chats::message_link::PendingLink>,
     pub shot: Option<crate::chats::shot::Shot>,
@@ -523,6 +525,7 @@ impl Model {
             change: None,
             details: None,
             save_document: None,
+            shared_history: None,
             forward: None,
             message_link: None,
             shot: None,
@@ -1010,6 +1013,7 @@ impl Model {
         let Some(&index) = self.indices.get(&peer) else {
             return;
         };
+        self.shared_history_cancel();
         self.folders.hold(&self.dialogs[index]);
         self.resume.cancel();
         if self.split_pick && self.primary.is_some() && self.primary != Some(peer) {
@@ -1051,6 +1055,7 @@ impl Model {
         self.fail_action(message);
     }
     fn fail_action(&mut self, message: impl Into<String>) {
+        self.shared_history_cancel();
         self.connection_failure = None;
         crate::chats::forward::cancel(self);
         crate::chats::shot::cancel(self);
@@ -1638,6 +1643,31 @@ impl Model {
         if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);
             crate::actions::told(self, row);
+        }
+        // Invalidate before applying any related live row/rights change,
+        // including deletion of a row outside the currently loaded window.
+        match &event {
+            Event::Auth(auth) if *auth != Auth::Authorized => self.shared_history_cancel(),
+            Event::Qr(_) | Event::Repairing | Event::SyncDelayed(true) => {
+                self.shared_history_cancel()
+            }
+            Event::Message(row) | Event::RecoveredMessage(row) => {
+                self.shared_history_cancel_peer(Some(row.peer))
+            }
+            Event::Deleted { peer, .. } | Event::HistoryReset { peer } => {
+                self.shared_history_cancel_peer(*peer)
+            }
+            Event::Groups(changes) => {
+                for (peer, _) in changes {
+                    self.shared_history_cancel_peer(Some(*peer));
+                }
+            }
+            Event::Sharing(changes) => {
+                for (peer, _) in changes {
+                    self.shared_history_cancel_peer(Some(*peer));
+                }
+            }
+            _ => (),
         }
         match event {
             Event::PollViewed { request, result } => {
@@ -2253,6 +2283,8 @@ impl Model {
             Event::ShotChecked { request, result } => {
                 crate::chats::shot::checked(self, request, result)
             }
+            Event::SharedHistory { id, result } => self.shared_history_page(id, result),
+            Event::SharedHistoryContext { id, result } => self.shared_history_context(id, result),
             Event::Downloaded {
                 document,
                 ticket,

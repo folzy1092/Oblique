@@ -1037,6 +1037,7 @@ mod receipts;
 mod recovery_backoff;
 mod recovery_isolation;
 mod sent_author;
+mod shared_history;
 mod shot;
 mod strangers;
 mod sync_recovery;

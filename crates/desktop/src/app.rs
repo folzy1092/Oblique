@@ -322,6 +322,7 @@ impl App {
             self.model.qr = None;
         }
         if page != Page::Chats {
+            self.model.shared_history_cancel();
             self.photo_viewer_revoke = true;
             crate::chats::global_search::cancel(&mut self.model);
             self.model.previews = Default::default();
@@ -518,6 +519,7 @@ impl App {
         // Revoke an unfinished document transfer as soon as the user
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
+            self.model.shared_history_cancel();
             self.photo_viewer_revoke = true;
             crate::chats::global_search::cancel(&mut self.model);
             self.model.change = None;
@@ -742,6 +744,7 @@ impl App {
         crate::chats::revoke_inline_copy(ctx);
         crate::actions::lock(&mut self.model);
         self.model.save_document = None;
+        self.model.shared_history_cancel();
         self.model.typing.clear();
         self.model.profile.forget();
         self.model.shot = None;
@@ -895,7 +898,43 @@ impl App {
             Ok(Completion::Locked)
         });
     }
+    fn shared_history_route_allowed(&self) -> bool {
+        self.page == Page::Chats
+            && self.pending.is_none()
+            && self.protection.is_none()
+            && self.shield.is_none()
+            && !self.joining
+            && self.job.is_none()
+            && self.model.held.is_none()
+            && !self.desk.screen_locked
+            && !self.photo_viewer.is_open()
+            && !self.model.global_search.is_open()
+    }
+    fn revoke_shared_history(&mut self, ctx: &egui::Context) {
+        self.model
+            .shared_history_streamer(self.settings.theme.streamer);
+        if !self.shared_history_route_allowed()
+            || self.unseen(ctx)
+            || !ctx.input(crate::chats::shared_history_input_allowed)
+        {
+            self.model.shared_history_cancel();
+        }
+    }
     fn submit(&mut self, command: Command) {
+        if matches!(
+            &command,
+            Command::SharedHistory { .. } | Command::SharedHistoryOpen { .. }
+        ) {
+            self.model
+                .shared_history_streamer(self.settings.theme.streamer);
+            if !self.shared_history_route_allowed() {
+                self.model.shared_history_cancel();
+                return;
+            }
+            if !self.model.shared_history_admits_command(&command) {
+                return;
+            }
+        }
         // Every command of the chats comes through here. While they are only
         // held on the screen none may wait anywhere for the next connection.
         if self.model.held.is_some()
@@ -948,6 +987,32 @@ impl App {
                             result: Ok(()),
                         },
                     );
+                }
+                Command::SharedHistory {
+                    id,
+                    ref request,
+                    ref ticket,
+                } => {
+                    let result = if self.model.offline_fixture && ticket.strong_count() > 0 {
+                        Ok(tg::shared_history::RawPage::lab(request))
+                    } else {
+                        Err(tg::Failure::Unsupported)
+                    };
+                    self.model
+                        .ingest(scope, tg::Event::SharedHistory { id, result });
+                }
+                Command::SharedHistoryOpen {
+                    id,
+                    ref jump,
+                    ref ticket,
+                } => {
+                    let result = if self.model.offline_fixture && ticket.strong_count() > 0 {
+                        Ok(tg::shared_history::Context::lab(jump))
+                    } else {
+                        Err(tg::Failure::Unsupported)
+                    };
+                    self.model
+                        .ingest(scope, tg::Event::SharedHistoryContext { id, result });
                 }
                 Command::Download {
                     ref document,
@@ -1338,6 +1403,7 @@ impl App {
     }
 
     fn worker_lost(&mut self, ctx: &egui::Context, error: tg::Failure) {
+        self.model.shared_history_cancel();
         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         crate::chats::revoke_inline_copy(ctx);
         // No more completions can arrive. Apply the offline transition before
@@ -2453,6 +2519,7 @@ impl eframe::App for App {
         } else {
             self.account_key(ctx)
         };
+        self.revoke_shared_history(ctx);
         self.poll(ctx);
         // Before anything of the new events is drawn.
         if let Some(wait) = self.model.expire() {
@@ -2498,6 +2565,7 @@ impl eframe::App for App {
             Self::photo_texture,
         );
         if drawn.outcome != crate::photo_viewer_egui::Outcome::Hidden {
+            self.model.shared_history_cancel();
             crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
             if let Some(keep) = drawn.keep.filter(|keep| keep.scope == self.model.scope) {
                 self.model
@@ -2511,7 +2579,9 @@ impl eframe::App for App {
         }
         // Not under an open photograph, so that the list behind it stays ready.
         self.model.previews.begin();
+        self.model.shared_history_begin_frame();
         if self.pending.is_some() || self.protection.is_some() || self.joining {
+            self.model.shared_history_cancel();
             self.tell_drawn(&ctx);
             // A panicking worker may not get to issue a repaint.
             ctx.request_repaint_after(Duration::from_millis(150));
@@ -2521,11 +2591,13 @@ impl eframe::App for App {
             return;
         }
         if let Some(action) = self.shield {
+            self.model.shared_history_cancel();
             self.tell_drawn(&ctx);
             self.shield_ui(ui, action);
             return;
         }
         if self.skip_picture(&ctx) {
+            self.model.shared_history_cancel();
             return;
         }
         #[cfg(feature = "lab")]
@@ -2689,6 +2761,7 @@ impl eframe::App for App {
         }
         // A retry in the banner can start a barrier during this frame.
         if self.pending == Some(AfterSave::ConfirmProfile) {
+            self.model.shared_history_cancel();
             ui.label("Сохранение…");
             ctx.request_repaint();
             return;
@@ -2756,6 +2829,7 @@ impl eframe::App for App {
                 allowed,
                 Self::photo_texture,
             ) {
+                self.model.shared_history_cancel();
                 // A full photo modal hides the global-search list. Revoke
                 // its lease and editor before any subsequent worker poll.
                 crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
@@ -2817,6 +2891,8 @@ impl eframe::App for App {
         self.ask_about_chats(&ctx);
         self.sync_inline_copy(&ctx);
         self.tell_drawn(&ctx);
+        self.revoke_shared_history(&ctx);
+        self.model.shared_history_end_frame();
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);
@@ -5516,5 +5592,44 @@ mod tests {
         assert_eq!(lab.app.model.timelines[&peer].rows.len(), 100_000);
         assert_eq!(lab.app.model.drafts[&1], "independent");
         assert_eq!(lab.app.model.secondary, Some(tg::PeerId(2)));
+    }
+    #[test]
+    fn shared_request_is_revoked_before_deferred_switch_or_hidden_submit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut lab = Lab::new(crate::lab_dir(&tmp).unwrap().join("shared"), false);
+        let peer = tg::PeerId(1);
+        crate::model::fixture::load(&mut lab.app.model, 3, 5);
+        lab.app.go(Page::Chats);
+        lab.app.model.commands.clear();
+        lab.app
+            .model
+            .shared_history_start(peer, tg::shared_history::Kind::Link);
+        let command = lab.app.model.commands.pop().unwrap();
+        let Command::SharedHistory { ref ticket, .. } = command else {
+            panic!("expected shared page");
+        };
+        let ticket = ticket.clone();
+        assert!(lab.app.model.shared_history_admits_command(&command));
+        // Even a refused save must not retain an old account's panel consent.
+        lab.app.save_error = true;
+        lab.app.defer(AfterSave::Switch(2));
+        assert_eq!(ticket.strong_count(), 0);
+        assert!(lab.app.model.shared_history_display(peer).is_none());
+        lab.app.submit(command);
+        assert!(lab.app.model.shared_history_display(peer).is_none());
+
+        lab.app.save_error = false;
+        lab.app
+            .model
+            .shared_history_start(peer, tg::shared_history::Kind::Link);
+        let command = lab.app.model.commands.pop().unwrap();
+        let Command::SharedHistory { ref ticket, .. } = command else {
+            panic!("expected shared page");
+        };
+        let ticket = ticket.clone();
+        lab.app.settings.theme.streamer = 3u32.into();
+        lab.app.submit(command);
+        assert_eq!(ticket.strong_count(), 0);
+        assert!(lab.app.model.shared_history_display(peer).is_none());
     }
 }
