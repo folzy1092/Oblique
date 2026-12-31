@@ -305,7 +305,7 @@ fn compact_and_split_titles_open_the_matching_modal_and_escape_restores_focus() 
             vec2(420., 480.),
             "Мастерская",
             FIRST,
-            "Администратор",
+            "Добавить участников",
         ),
         (
             true,
