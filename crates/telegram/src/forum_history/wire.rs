@@ -205,7 +205,15 @@ fn project(key: PageKey, channel: i64, found: e::messages::Messages) -> Result<P
                     m.message.zeroize();
                     return Err(Failure::Changed);
                 }
-                if m.date > 0 && actions::plain_text(&m) && valid_body(&m.message) {
+                // Preserve the original strict text-only subset: the newer TextKind
+                // can mark ordinary link cards as Plain, so explicitly exclude them
+                // and every entity, not just formatting that changes rendering.
+                if m.date > 0
+                    && m.media.is_none()
+                    && m.entities.as_ref().is_none_or(Vec::is_empty)
+                    && actions::text_kind(&m) == crate::TextKind::Plain
+                    && valid_body(&m.message)
+                {
                     rows.push(Row {
                         id,
                         date: m.date,

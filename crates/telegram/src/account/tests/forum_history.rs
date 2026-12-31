@@ -619,3 +619,54 @@ async fn malformed_success_is_scoped_but_raw_transport_remains_protocol() {
         );
     }
 }
+
+#[tokio::test]
+async fn plain_history_projection_excludes_media_entities_and_grouped_rows() {
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let k = key();
+    let lease = Arc::new(());
+    let mut media = row(28, TOPIC);
+    media.media = Some(e::MessageMedia::Empty);
+    let mut formatted = row(27, TOPIC);
+    formatted.entities = Some(vec![
+        t::MessageEntityBold {
+            offset: 0,
+            length: 1,
+        }
+        .into(),
+    ]);
+    let mut grouped = row(26, TOPIC);
+    grouped.grouped_id = Some(42);
+    let c = live(
+        &a,
+        scripted(vec![
+            (META, Ok(good_meta())),
+            (
+                HISTORY,
+                Ok(history(
+                    vec![
+                        row(29, TOPIC).into(),
+                        media.into(),
+                        formatted.into(),
+                        grouped.into(),
+                    ],
+                    4,
+                )),
+            ),
+            (META, Ok(good_meta())),
+        ]),
+    )
+    .await;
+    let page = crate::forum_history_wire::fetch(
+        &c.wire,
+        k.target.scope,
+        k,
+        (PEER, &forum()),
+        &Arc::downgrade(&lease),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].id, 29);
+    assert_eq!(page.omitted, 3);
+}
