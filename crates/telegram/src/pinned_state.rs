@@ -180,7 +180,7 @@ mod tests {
         let t = p.begin(key, true).unwrap();
         assert!(p.finish(t, &[], true));
         assert!(p.shown(key, true).unwrap().complete());
-        assert_eq!(p.shown(key, true).unwrap().ids(), &[]);
+        assert!(p.shown(key, true).unwrap().ids().is_empty());
         let t = p.begin(key, true).unwrap();
         assert!(p.finish(t, &[9, 3, 5], false));
         assert_eq!(p.shown(key, true).unwrap().ids(), &[9, 3, 5]);
