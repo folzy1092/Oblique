@@ -738,3 +738,124 @@ fn an_opened_chat_leaves_the_focus_where_it_belongs() {
     click_chat(&mut s, other, false);
     assert_eq!((s.m.primary, focus(&s)), (Some(other), Some(search)));
 }
+
+impl Stand {
+    fn all(&self) -> Vec<(PeerId, &str, bool)> {
+        let all = self.m.commands.iter().filter_map(|c| match c {
+            Command::Send {
+                peer,
+                text,
+                options,
+                ..
+            } => Some((*peer, text.as_str(), options.silent)),
+            _ => None,
+        });
+        all.collect()
+    }
+
+    fn type_and_send(&mut self, value: &str) {
+        self.draw(vec![text(value)]);
+        self.draw(enter(Modifiers::NONE));
+    }
+}
+
+/// Three messages, each with its Enter, before the first is on its way.
+#[test]
+fn three_messages_in_one_wait_do_not_become_one_word() {
+    let mut s = stand(true, "");
+    s.type_and_send("раз");
+    s.type_and_send("два");
+    s.type_and_send("три");
+    s.staged("раз");
+    s.draw(vec![]);
+    assert_eq!(s.sent(), ["раз", "два\nтри"]);
+}
+
+/// Enter, and then another chat before the one before is on its way.
+#[test]
+fn a_message_left_behind_in_its_chat_is_told() {
+    let mut s = stand(true, "");
+    s.m.timelines.entry(PeerId(2)).or_default().passive = true;
+    s.two();
+    click_chat(&mut s, PeerId(2), false);
+    s.staged("раз");
+    for _ in 0..3 {
+        s.draw(vec![]);
+    }
+    assert_eq!(s.sent(), ["раз"]);
+    let notice = s.m.notice.as_deref().unwrap_or_default();
+    assert!(notice.contains("вы ушли из чата"), "{notice}");
+    assert_eq!(s.m.stored_composer(PEER), "два");
+}
+
+/// Silent first, then an impatient Enter for the same text.
+#[test]
+fn an_impatient_enter_keeps_a_silent_press_silent() {
+    let mut s = stand(true, "");
+    s.type_and_send("раз");
+    s.draw(vec![text("два")]);
+    s.draw(enter(CTRL | Modifiers::SHIFT));
+    s.draw(enter(Modifiers::NONE));
+    s.staged("раз");
+    s.draw(vec![]);
+    let waited = s.all()[1].2;
+    // Without a wait the first press alone would have decided.
+    let mut s = stand(true, "два");
+    s.draw(enter(CTRL | Modifiers::SHIFT));
+    s.draw(enter(Modifiers::NONE));
+    assert!(
+        waited && s.all()[0].2,
+        "the silent press has become a loud one"
+    );
+}
+
+/// Two open chats, each with a press which waits.
+#[test]
+fn two_panes_with_a_waiting_press_each_send_to_their_own_chat() {
+    let other = PeerId(2);
+    let mut s = stand(true, "");
+    s.m.timelines.entry(other).or_default().passive = true;
+    s.m.secondary = Some(other);
+    s.type_and_send("раз");
+    s.type_and_send("два");
+    let id = composer_id(s.m.scope, other);
+    s.draw(vec![]);
+    s.ctx.memory_mut(|mem| mem.request_focus(id));
+    s.draw(vec![]);
+    s.type_and_send("one");
+    s.type_and_send("two");
+    for (peer, value) in [(other, "one"), (PEER, "раз")] {
+        let request = s.request(value);
+        let event = Reply::Pending {
+            options: Default::default(),
+            request: Some(request),
+            peer,
+            random_id: 900 + request as i64,
+            text: value.into(),
+        };
+        s.m.ingest(s.m.scope, event);
+        s.draw(vec![]);
+    }
+    let texts: Vec<_> = s.all().iter().map(|a| (a.0, a.1)).collect();
+    let expected = [(PEER, "раз"), (other, "one"), (other, "two"), (PEER, "два")];
+    assert_eq!(texts, expected);
+}
+
+/// One letter of the next message, while the one before still waits.
+#[test]
+fn one_letter_behind_a_waiting_message_starts_a_line() {
+    let mut s = stand(true, "");
+    s.two();
+    s.draw(vec![text("т")]);
+    s.staged("раз");
+    s.draw(vec![]);
+    // The cursor stays behind the letter.
+    s.draw(vec![text("ри")]);
+    s.draw(enter(Modifiers::NONE));
+    assert_eq!(s.sent(), ["раз", "два\nтри"]);
+    // A sign corrects the message which waits, and starts nothing.
+    let mut s = stand(true, "");
+    s.two();
+    s.draw(vec![text("!")]);
+    assert_eq!(s.m.composer(PEER), "два!");
+}

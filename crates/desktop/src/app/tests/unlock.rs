@@ -267,3 +267,33 @@ fn enter_unlocks_without_a_click_into_the_field() {
     unlock(&mut lab);
     lab.app.local.take().unwrap().finish();
 }
+
+/// A lock with an open correction, then no network, then a connection.
+#[test]
+fn a_failure_leaves_the_screen_and_the_news_of_a_lock_stays() {
+    let mut wrong = false;
+    for advice in [
+        None,
+        Some(crate::actions::LOST),
+        Some(crate::paste_guard::LOST),
+    ] {
+        let mut m = Model::new(Scope {
+            account: AccountId(1),
+            generation: 7,
+        });
+        if let Some(advice) = advice {
+            m.recall_advice(advice.into());
+        }
+        m.ingest(m.scope, tg::Event::Failed(tg::Failure::Offline));
+        m.ingest(m.scope, tg::Event::Auth(Auth::Authorized));
+        let stale = m
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains(&crate::errors::network(tg::Failure::Offline)));
+        wrong |= stale;
+    }
+    assert!(
+        !wrong,
+        "connected, and the screen says that there is no network"
+    );
+}
