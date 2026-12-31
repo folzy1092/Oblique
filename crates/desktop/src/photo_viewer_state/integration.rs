@@ -118,7 +118,9 @@ impl Intent {
         let size = photo_viewer_egui::detail(viewer, ctx)?;
         let row = (self.peer, self.message);
         model.loads.waits = model.waits_for(self.peer, self.message);
-        model.loads.enlarge(ctx, row, &picture, size)
+        // What has been shown stays, but nobody knows yet what the group allows.
+        let still = self.peer.0 < 0 && model.waits(self.peer).is_some();
+        model.loads.enlarge(ctx, row, &picture, size, still)
     }
 
     fn ordinary_modal_free(model: &Model) -> bool {
@@ -281,6 +283,8 @@ impl Session {
             && !egui::Popup::is_any_open(ctx)
             && intent.picture(model, streamer).is_some()
             && model.drawn.contains(&Some(intent.peer))
+            // egui also knows the rows of the frame before.
+            && ctx.viewport(|v| v.this_pass.widgets.contains(intent.opener))
             && ctx
                 .read_response(intent.opener)
                 .is_some_and(|r| r.enabled() && r.visible())
@@ -403,6 +407,36 @@ mod tests {
             assert!(take_offer(ui.ctx()).is_none());
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn only_a_row_of_the_same_frame_gets_the_focus_back() {
+        let (model, intent) = fixture();
+        for shown in [false, true] {
+            let ctx = Context::default();
+            let mut session = Session::default();
+            let mut frame = |shown: bool, back: bool| {
+                let input = egui::RawInput {
+                    focused: true,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    if shown {
+                        let place =
+                            egui::Rect::from_min_size(Default::default(), egui::vec2(50., 20.));
+                        ui.interact(place, intent.opener, egui::Sense::click());
+                    }
+                    if back {
+                        session.return_to = Some(intent);
+                        session.restore_focus(ui.ctx(), &model, Streamer::default(), true);
+                    }
+                });
+                out.textures_delta.clear();
+                ctx.memory(|m| m.focused())
+            };
+            assert_eq!(frame(true, false), None);
+            assert_eq!(frame(shown, true), shown.then_some(intent.opener));
+        }
     }
 
     #[test]

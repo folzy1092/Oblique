@@ -2483,11 +2483,13 @@ impl eframe::App for App {
         if outcome != crate::photo_viewer_egui::Outcome::Hidden {
             crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
             self.model.typing.clear();
-            if outcome == crate::photo_viewer_egui::Outcome::Showing {
-                self.end_frame(&ctx, true);
-            } else {
+            match outcome {
+                crate::photo_viewer_egui::Outcome::Showing => self.end_frame(&ctx, true),
+                // Nobody needs its larger file any more. The chats say in the
+                // next frame what they need.
+                crate::photo_viewer_egui::Outcome::Dismissed => ctx.request_repaint(),
                 // A lock may have closed it, and nothing leaves behind that.
-                self.tell_drawn(&ctx);
+                _ => self.tell_drawn(&ctx),
             }
             return;
         }

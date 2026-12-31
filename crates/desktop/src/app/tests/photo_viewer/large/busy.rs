@@ -306,3 +306,82 @@ fn another_break_in_a_busy_chat_leaves_the_photograph_open() {
         assert_eq!(seen(&mut lab)[0], 213);
     }
 }
+
+/// Copying in a group can have been forbidden during the break. Until Telegram
+/// has described it anew, even a loaded file brings nothing which has not been
+/// on the screen before.
+#[test]
+fn only_a_group_which_is_described_again_shows_more_detail() {
+    const GROUP: PeerId = PeerId(-7);
+    for peer in [PEER, GROUP] {
+        let (_dir, mut lab) = lab(vec![]);
+        lab.viewport = vec2(700., 600.);
+        let mut dialog = lab.app.model.dialog(PEER).unwrap().clone();
+        dialog.peer = peer;
+        dialog.group = (peer == GROUP).then(|| {
+            tg::GroupInfo::Active(tg::GroupDetails {
+                kind: tg::GroupKind::Supergroup,
+                members: None,
+                role: None,
+                protected: false,
+                admin: Box::new([]),
+                personal: None,
+                defaults: None,
+                community: false,
+            })
+            .into()
+        });
+        list(&mut lab, vec![dialog]);
+        lab.app.model.timelines.clear();
+        lab.app.model.open(peer);
+        let mut row = photo(2, 9001, WHOLE);
+        row.peer = peer;
+        let ask = |command| match command {
+            Command::History { request, .. } => Some(request),
+            _ => None,
+        };
+        let request = lab.app.model.commands.drain(..).find_map(ask).unwrap();
+        let page = WireEvent::History {
+            peer,
+            request,
+            head: None,
+            next: None,
+            messages: vec![row],
+        };
+        tell(&mut lab, page);
+        lab.app.model.commands.clear();
+        let at = loaded(&mut lab, 1)[0].center();
+        assert!(opens(&mut lab, at));
+        let needed = shown(&mut lab)[0].0.width() as usize;
+        until(&mut lab, "the view stays blurred", |lab| {
+            (shown(lab)[0].1 >= needed).then_some(())
+        });
+        let (files, before) = (lab.app.model.loads.answered(), shown(&mut lab)[0].1);
+
+        tell(&mut lab, WireEvent::Repairing);
+        // The loaded file is good enough for this.
+        let at = shown(&mut lab)[0].0.center();
+        lab.draw(vec![Event::PointerMoved(at), Event::Zoom(1.3)]);
+        let sharper = |lab: &mut Lab| (shown(lab)[0].1 > before).then_some(());
+        if peer == PEER {
+            until(&mut lab, "the loaded file is not used", sharper);
+            continue;
+        }
+        let same = |lab: &mut Lab| {
+            for _ in 0..40 {
+                assert_eq!(shown(lab)[0].1, before);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(lab.app.photo_viewer.is_open());
+        };
+        same(&mut lab);
+        back(&mut lab);
+        same(&mut lab);
+        let dialogs = lab.app.model.dialogs.clone();
+        list(&mut lab, dialogs);
+        // The stand would answer with other rows.
+        lab.app.model.commands.clear();
+        until(&mut lab, "the loaded file is not used", sharper);
+        assert_eq!(lab.app.model.loads.answered(), files);
+    }
+}

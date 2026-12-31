@@ -218,6 +218,23 @@ fn more_detail_comes_with_the_zoom_and_goes_with_the_view() {
 }
 
 #[test]
+fn the_last_frame_of_the_view_asks_for_nothing() {
+    let (_dir, mut lab) = opened(photo(2, 9001, WHOLE), vec2(700., 600.));
+    let (fit, _) = shown(&mut lab)[0];
+    until(&mut lab, "the view stays blurred", |lab| {
+        (shown(lab)[0].1 >= fit.width() as usize).then_some(())
+    });
+    let files = lab.app.model.loads.answered();
+    // The next frame would ask for the largest file, and it is the last one.
+    lab.draw(vec![Event::PointerMoved(fit.center()), Event::Zoom(2.)]);
+    lab.draw(vec![held(Key::Escape, true, false)]);
+    assert!(!lab.app.photo_viewer.is_open());
+    lab.draw(vec![held(Key::Escape, false, false)]);
+    rest(&mut lab);
+    assert_eq!(lab.app.model.loads.answered(), files);
+}
+
+#[test]
 fn a_break_of_the_connection_leaves_the_photograph_open_and_asks_for_nothing() {
     let (_dir, mut lab) = opened(photo(2, 9001, WHOLE), vec2(700., 600.));
     let needed = shown(&mut lab)[0].0.width() as usize;

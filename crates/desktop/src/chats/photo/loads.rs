@@ -106,6 +106,8 @@ struct Photo {
     open: Vec<(PeerId, MessageId)>,
     /// A row of this frame shows it without a spoiler.
     plain: bool,
+    /// Its texture stays as it is in this frame.
+    still: bool,
 }
 
 /// What a click on a photograph does.
@@ -283,7 +285,7 @@ impl Photo {
     /// Why the large view is not sharp yet, in the words of `state`. There is
     /// nothing to click for: what can come comes by itself.
     fn lack(&self, waits: Option<Waits>, now: Instant) -> Option<&'static str> {
-        if self.sharp() || self.has_bytes() {
+        if self.sharp() || self.has_bytes() && !self.still {
             return None;
         }
         let failure = self.failure().map(|(failure, ..)| failure);
@@ -420,6 +422,7 @@ impl Loads {
             asked: false,
             open: Vec::new(),
             plain: false,
+            still: false,
         });
         if photo.frame + 1 < frame {
             photo.since = now;
@@ -435,6 +438,7 @@ impl Loads {
         let open = photo.open.contains(&(peer, message));
         let covered = picture.spoiler && !open;
         photo.plain = !covered || photo.plain && photo.frame == frame;
+        photo.still = false;
         (photo.frame, photo.drawn) = (frame, now);
         let state = photo.state((covered, open), by_hand, waits, crowded, now);
         let texture = photo.texture.as_ref().filter(|_| !covered);
@@ -468,13 +472,15 @@ impl Loads {
 
     /// The row of the large view, which stands alone on the screen. `area` is
     /// the size of its photograph there. With a word if the texture is not good
-    /// enough for that and a better file is not here.
+    /// enough for that and a better file is not here. With `still` not even the
+    /// loaded file is used.
     pub(crate) fn enlarge(
         &mut self,
         ctx: &Context,
         row: (PeerId, MessageId),
         picture: &Arc<Picture>,
         area: Vec2,
+        still: bool,
     ) -> Option<(&TextureHandle, Option<&'static str>)> {
         let id = key(picture);
         let file = self.photos.get(&id).and_then(|photo| photo.file);
@@ -485,6 +491,7 @@ impl Loads {
             // The person waits for this one only from now on.
             photo.since = photo.since.max(now.checked_sub(LOOK).unwrap_or(now));
         }
+        photo.still = still;
         let word = photo.lack(self.waits, now);
         photo.texture.as_ref().map(|(_, texture)| (texture, word))
     }
@@ -628,7 +635,7 @@ impl Loads {
         for photo in self.photos.values().filter(|p| p.frame == frame) {
             shown += photo.texture_bytes();
             let wrong = !photo.sharp() || photo.oversized();
-            if wrong && photo.plain && photo.has_bytes() {
+            if wrong && photo.plain && !photo.still && photo.has_bytes() {
                 ready.push(photo);
             }
         }
