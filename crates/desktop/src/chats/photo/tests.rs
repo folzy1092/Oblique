@@ -513,6 +513,41 @@ fn a_loaded_picture_takes_the_place_of_its_preview() {
 }
 
 #[test]
+fn a_caption_alone_on_the_screen_loads_no_picture() {
+    for spoiler in [false, true] {
+        let caption = "Строка подписи\n".repeat(120);
+        let mut stand = Stand::new(vec![loadable(1, caption.trim_end(), spoiler)]);
+        let look = |stand: &mut Stand| {
+            for _ in 0..3 {
+                stand.m.loads.ahead += std::time::Duration::from_secs(1);
+                stand.draw(vec![]);
+            }
+            stand.wanted.len()
+        };
+        assert_eq!(look(&mut stand), 0);
+        // Nor does a click on the words open what nobody sees.
+        let middle = pos2(500., 400.);
+        stand.click(middle);
+        assert_eq!(look(&mut stand), 0);
+        for _ in 0..10 {
+            stand.draw(vec![
+                Event::PointerMoved(middle),
+                Event::MouseWheel {
+                    unit: eframe::egui::MouseWheelUnit::Point,
+                    delta: vec2(0., 1000.),
+                    phase: eframe::egui::TouchPhase::Move,
+                    modifiers: Default::default(),
+                    source: eframe::egui::MouseWheelSource::Unknown,
+                },
+            ]);
+        }
+        stand.rest();
+        assert!(stand.text("Спойлер").is_some() == spoiler);
+        assert_eq!(look(&mut stand), usize::from(!spoiler));
+    }
+}
+
+#[test]
 fn a_click_opens_a_spoiler_and_nothing_else() {
     let mut stand = Stand::new(vec![loadable(1, "Закат", true)]);
     stand.load();

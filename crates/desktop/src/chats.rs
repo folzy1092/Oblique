@@ -1333,7 +1333,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if let (Some(rect), Some(picture)) = (place, photo::of(message)) {
                 if veiled {
                     m.loads.hide(picture);
-                } else {
+                } else if rect.intersect(visible).is_positive() {
+                    // Not while only its long caption is on the screen.
                     let row = (peer, message.id);
                     (sharp, state) = m.loads.draw(ui.ctx(), row, picture, rect.size());
                 }
