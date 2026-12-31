@@ -4,12 +4,54 @@
 //! Nothing here sends a command, opens a URL, copies text or remembers a hover.
 use crate::theme::Palette;
 use eframe::egui::{self, FontId, Galley, Id, Pos2, Rect, Sense, Ui, pos2, vec2};
-use oblique_telegram::inline_buttons::{Effect, Keyboard};
+use oblique_telegram::{
+    GroupAction, GroupInfo, GroupKind, Message, PeerId,
+    inline_buttons::{Effect, Keyboard},
+};
 use std::sync::Arc;
 
 const GAP: f32 = 3.;
 const HEIGHT: f32 = 28.;
 const MIN_WIDTH: f32 = 42.;
+
+/// Only proven normal chats. Unknown/protected/withdrawn group rights, topics
+/// and communities are not inferred from the message markup.
+pub(super) fn allowed_chat(peer: PeerId, group: Option<&GroupInfo>) -> bool {
+    match group {
+        None => peer.0 > 0,
+        Some(GroupInfo::Active(g)) => {
+            !g.protected
+                && !g.community
+                && g.role.is_some()
+                && matches!(
+                    g.kind,
+                    GroupKind::Group
+                        | GroupKind::Supergroup
+                        | GroupKind::Broadcast
+                        | GroupKind::Gigagroup
+                )
+                && [&g.personal, &g.defaults]
+                    .into_iter()
+                    .flatten()
+                    .all(|l| !l.actions.contains(&GroupAction::ViewMessages))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn current_keyboard(row: &Message, peer: PeerId, allowed: bool) -> Option<&Keyboard> {
+    (allowed
+        && row.peer == peer
+        && row.id.0 > 0
+        && row.date > 0
+        && !row.extra.protected
+        && row.extra.expires.is_none()
+        && !row.extra.scheduled
+        && !row.extra.marks.has_spoiler()
+        && !row.extra.kind.withheld())
+    .then_some(row.extra.inline.as_deref())
+    .flatten()
+}
 
 fn description(effect: &Effect) -> String {
     match effect {
@@ -45,6 +87,7 @@ pub(super) struct Strip {
     chips: Vec<Chip>,
     pub(super) height: f32,
     partial: bool,
+    width: f32,
 }
 
 impl Strip {
@@ -85,6 +128,7 @@ impl Strip {
             chips,
             height: y + if partial { 18. } else { 0. },
             partial,
+            width,
         })
     }
 
@@ -100,6 +144,7 @@ impl Strip {
         visible: Rect,
         id: Id,
         p: Palette,
+        inspect: bool,
     ) {
         let Some(keyboard) = keyboard else {
             return;
@@ -129,6 +174,9 @@ impl Strip {
             }
             // Focusable without clicks: keyboard users can inspect, but Space,
             // Enter, a mouse click and a hover never execute the button.
+            if !inspect {
+                continue;
+            }
             let response = ui.interact(
                 hit,
                 id.with((chip.row, chip.column)),
@@ -153,7 +201,9 @@ impl Strip {
         }
         if self.partial && keyboard.partial() {
             let top = origin.y + self.height - 18.;
-            painter.text(
+            let label_rect =
+                Rect::from_min_size(pos2(origin.x, top), vec2(self.width, 18.)).intersect(visible);
+            ui.painter_at(label_rect).text(
                 pos2(origin.x, top),
                 egui::Align2::LEFT_TOP,
                 "Часть кнопок не показана",
@@ -211,6 +261,116 @@ mod tests {
 
     #[cfg(feature = "lab")]
     #[test]
+    fn real_history_hover_inspects_without_activating_and_revokes() {
+        use crate::{
+            model::{Model, fixture},
+            profile::Settings,
+        };
+        use eframe::egui::{Context, Event, RawInput, Shape};
+        use oblique_telegram::{AccountId, MessageId, Scope};
+        let ctx = Context::default();
+        let mut m = Model::new(Scope {
+            account: AccountId(1),
+            generation: 1,
+        });
+        fixture::load(&mut m, 3, 6);
+        let peer = PeerId(1);
+        let t = m.timelines.get_mut(&peer).unwrap();
+        let row = t.rows.back_mut().unwrap();
+        let target = row.id;
+        row.extra.inline = Some(Arc::new(Keyboard::lab()));
+        row.byline.end = oblique_telegram::RowEnd::Buttons;
+        t.passive = true;
+        let mut settings = Settings::default();
+        let mut time = 0.;
+        let mut draw =
+            |m: &mut Model, settings: &mut Settings, events: Vec<Event>, focused: bool| {
+                time += 1.;
+                let p = settings.theme.palette(false);
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        focused,
+                        time: Some(time),
+                        events,
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1500., 760.))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        p.apply(ui);
+                        crate::chats::render(ui, m, settings, p, &mut Default::default());
+                    },
+                );
+                assert!(
+                    out.platform_output.commands.is_empty(),
+                    "inspection must not copy/open anything"
+                );
+                let labels: Vec<_> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) => {
+                            Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                out.textures_delta.clear();
+                labels
+            };
+        let mut labels = Vec::new();
+        for _ in 0..3 {
+            labels = draw(&mut m, &mut settings, vec![], true);
+        }
+        let pos = labels
+            .iter()
+            .find(|(t, _)| t == "Открыть")
+            .expect("real history rendered inline label")
+            .1;
+        let _ = draw(&mut m, &mut settings, vec![Event::PointerMoved(pos)], true);
+        let mut tooltip = false;
+        for _ in 0..3 {
+            let got = draw(&mut m, &mut settings, vec![], true);
+            tooltip |= got
+                .iter()
+                .any(|(t, _)| t.contains("https://example.test/help"));
+        }
+        assert!(tooltip, "real hover reveals destination");
+        assert!(
+            m.timelines.get(&peer).unwrap().passive,
+            "hover is not a read action"
+        );
+        let labels = draw(
+            &mut m,
+            &mut settings,
+            vec![Event::WindowFocused(false)],
+            false,
+        );
+        assert!(
+            !labels
+                .iter()
+                .any(|(t, _)| t.contains("https://example.test/help"))
+        );
+        let row = m
+            .timelines
+            .get_mut(&peer)
+            .unwrap()
+            .rows
+            .iter_mut()
+            .find(|r| r.id == target)
+            .unwrap();
+        row.extra.protected = true;
+        assert!(current_keyboard(row, peer, true).is_none());
+        let labels = draw(&mut m, &mut settings, vec![], true);
+        assert!(
+            !labels
+                .iter()
+                .any(|(t, _)| t == "Открыть" || t.contains("https://example.test/help"))
+        );
+        assert_ne!(target, MessageId(0));
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
     fn layout_is_bounded_and_absent_witness_paints_nothing() {
         let ctx = egui::Context::default();
         let k = Keyboard::lab();
@@ -239,6 +399,7 @@ mod tests {
                         Rect::from_min_size(Pos2::ZERO, vec2(width, 100.)),
                         Id::unique("fixture"),
                         p,
+                        false,
                     );
                 },
             );

@@ -263,7 +263,7 @@ fn callback(data: &[u8], password: bool) -> Effect {
             part.is_empty()
                 || opaque(part)
                 || !(WORDS.contains(&part.to_ascii_lowercase().as_str())
-                    || (part.len() <= 4 && part.bytes().all(|b| b.is_ascii_digit())))
+                    || (part.len() <= 3 && part.bytes().all(|b| b.is_ascii_digit())))
         })
     {
         return Effect::HiddenCallback;
@@ -469,6 +469,20 @@ mod tests {
         m.from_scheduled = false;
         m.restriction_reason = Some(vec![]);
         assert!(project(&m).is_none());
+    }
+
+    #[test]
+    fn actual_message_extra_carries_and_accounts_safe_keyboard() {
+        let mut m = message(vec![row(vec![raw(
+            url("https://example.test/help"),
+            "Open",
+        )])]);
+        let (extra, _) = crate::content::extra(&m);
+        assert!(extra.inline.is_some());
+        assert!(extra.heap_bytes() >= extra.inline.as_ref().unwrap().heap_bytes());
+        m.noforwards = true;
+        let (extra, _) = crate::content::extra(&m);
+        assert!(extra.inline.is_none());
     }
 
     #[test]

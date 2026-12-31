@@ -16,6 +16,7 @@ pub(crate) mod global_search;
 #[cfg(test)]
 mod inactive;
 pub(crate) mod indicators;
+mod inline_buttons;
 pub(crate) mod links;
 mod markers;
 pub(crate) mod message_link;
@@ -1189,6 +1190,14 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let hide = p
         .streamer
         .elsewhere(peer, dialog.and_then(|d| d.group.as_deref()));
+    // Inline keyboard inspection is local presentation, never an action.
+    let inline_allowed = m.auth == oblique_telegram::Auth::Authorized
+        && (m.primary == Some(peer) || m.secondary == Some(peer))
+        && !p.streamer.on()
+        && !hide.name
+        && !hide.text
+        && can_copy
+        && dialog.is_some_and(|d| inline_buttons::allowed_chat(peer, d.group.as_deref()));
     // A public link names the chat.
     let link = (!hide.name && !hide.text)
         .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
@@ -1302,6 +1311,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let rows = row::Rows {
         peer,
         reactions: direct,
+        inline_allowed,
         hide_text: hide.text,
         title: &title,
         width,
@@ -1407,6 +1417,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 size,
                 inset,
                 reactions,
+                inline,
                 height,
             } = rows.lay(ui, t, index, upper);
             if let Some(heading) = heading {
@@ -1446,6 +1457,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 };
                 strip.paint(ui, origin, visible, p);
                 if activate_history && strip.pressed(ui, origin, visible) {
+                    activate_history = false;
+                }
+            }
+            if let Some(strip) = &inline {
+                let origin = bubble.left_bottom() + vec2(0., reactions.as_ref().map_or(0., |r| r.height));
+                let keyboard = inline_buttons::current_keyboard(message, peer, inline_allowed && !veiled);
+                let inspect = !global_search::privacy_lost(ui.ctx()) && !menu;
+                strip.paint(ui, keyboard, origin, visible,
+                    ui.scope_id().with(("inline-button", m.scope, peer, t.history_epoch, message.id)), p, inspect);
+                if activate_history && keyboard.is_some() && strip.pressed(ui, origin, visible) {
                     activate_history = false;
                 }
             }
