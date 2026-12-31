@@ -3,7 +3,7 @@
 use super::{Palette, bubbles, content, markers, message_clock, reaction_counts};
 use crate::{heights, model::Timeline};
 use eframe::egui::{FontId, Galley, Ui, Vec2, vec2};
-use oblique_telegram::PeerId;
+use oblique_telegram::{MessageId, PeerId};
 use std::sync::Arc;
 
 /// Everything besides the message itself that decides about its size.
@@ -16,6 +16,14 @@ pub(super) struct Rows<'a> {
     pub bubble_width: f32,
     pub markers: markers::Markers<'a>,
     pub palette: Palette,
+}
+
+/// What of the above can change while nothing moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    unread: Option<MessageId>,
+    hidden: bool,
+    scale: f32,
 }
 
 pub(super) struct Row {
@@ -39,6 +47,14 @@ thread_local! {
 }
 
 impl Rows<'_> {
+    pub fn look(&self, ui: &Ui) -> Look {
+        Look {
+            unread: self.markers.unread,
+            hidden: self.hide_text,
+            scale: ui.pixels_per_point(),
+        }
+    }
+
     pub fn lay(&self, ui: &Ui, t: &Timeline, index: usize, upper: markers::Boundary) -> Row {
         #[cfg(test)]
         LAID.set(LAID.get() + 1);

@@ -18,6 +18,14 @@ pub struct Older {
     row: bool,
     offset: f32,
     dragged: bool,
+    bar: bool,
+}
+
+impl Older {
+    /// The scroll bar was held in the last frame.
+    pub(super) fn bar(&self) -> bool {
+        self.bar
+    }
 }
 
 /// The way for the keyboard and after a failure. True asks for a page.
@@ -59,6 +67,9 @@ pub(super) fn wanted<R>(
     let y = scroll.state.clamped_offset().y;
     let up = y < std::mem::replace(&mut t.older.offset, y);
     let held = [scroll.id.with(1_usize), scroll.id.with("area")];
+    // It takes the pointer before the first points count as a drag.
+    let bar = ui.ctx().read_response(held[0]);
+    t.older.bar = bar.is_some_and(|bar| bar.is_pointer_button_down_on());
     let scrolled = if held.iter().any(|&id| ui.ctx().is_being_dragged(id)) {
         // A page under a held scroll bar would pull the text away from it.
         t.older.dragged |= up;

@@ -23,6 +23,7 @@ mod presence;
 mod reaction_counts;
 pub(crate) mod removal;
 mod row;
+pub(crate) use row::Look;
 pub(crate) mod schedule;
 pub(crate) mod shot;
 pub(crate) mod typing;
@@ -1113,8 +1114,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     if let Some(id) = jump {
         t.passive = true;
         t.reset_search();
-        t.anchor = Some((id, 0.));
-        t.restore = true;
+        t.begin_at(id);
         chat_keys::show_search(ui.ctx(), m.scope, peer, false);
         ui.data_mut(|d| d.insert_temp(highlight, (id.0, now + 2.0)));
         ui.ctx().request_repaint();
@@ -1147,8 +1147,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     // MawGram 005e8da8, ui/chat/chat.style msgMaxWidth. The history
     // renders text, without the wide-post and media layout exceptions.
     let bubble_width = (width * 0.81).clamp(150., 430.);
-    if t.heights.prepare(bubble_width, t.rows.len()) && !t.at_bottom {
-        t.restore = true;
+    t.restore |= t.heights.prepare(bubble_width, t.rows.len());
+    if t.restore && t.at_bottom && !t.restoring_saved && !t.seeking_anchor() {
+        // Whatever has changed, the end stays the end, and a message which has
+        // come in the same moment is seen.
+        t.anchor = None;
     }
     #[cfg(feature = "lab")]
     let zone = if m.offline_fixture {
@@ -1188,21 +1191,28 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         t.restore = false;
         rows.measure_above(ui, t, t.rows.len() - 1, room);
         Some((t.heights.top(t.rows.len()) - room).max(0.))
-    } else if let Some((_, offset)) = t.anchor
+    } else if let Some((message, offset)) = t.anchor
         && let Some(index) = t.anchor_index()
     {
         let before = t.heights.top(index);
-        if t.restore || t.settled != t.anchor {
+        // A held scroll bar means a share of the whole height. Each row which
+        // grows above would move the text against the hand.
+        let settled = Some(((message, offset), rows.look(ui)));
+        if t.restore || t.settled != settled && !t.older.bar() {
             rows.measure_above(ui, t, index, room);
-            t.settled = t.anchor;
+            t.settled = settled;
         }
         let top = t.heights.top(index);
-        if std::mem::take(&mut t.restore) {
+        // The row may have become shorter than it was, and large histories
+        // can round the final point up to the next row.
+        let end = t.heights.top(index + 1);
+        let last = (top + offset.min(end - top - 1.)).min(end.next_down());
+        let restore = std::mem::take(&mut t.restore);
+        if restore {
             area = area.stick_to_bottom(false);
-            // The row may have become shorter than it was, and large
-            // histories can round the final point up to the next row.
-            let end = t.heights.top(index + 1);
-            Some((top + offset.min(end - top - 1.)).min(end.next_down()))
+        }
+        if restore || top + offset >= end {
+            Some(last)
         } else {
             (top != before).then_some(top + offset)
         }

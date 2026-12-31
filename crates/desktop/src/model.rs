@@ -123,8 +123,9 @@ pub struct Timeline {
     pub(crate) shared_revision: u64,
     pub heights: crate::heights::Heights,
     pub anchor: Option<(MessageId, f32)>,
-    /// The anchor for which the rows above the view have been measured.
-    pub(crate) settled: Option<(MessageId, f32)>,
+    /// The place for which the rows above the view have been measured, and
+    /// what besides their messages has decided about their size.
+    pub(crate) settled: Option<((MessageId, f32), crate::chats::Look)>,
     pub at_bottom: bool,
     pub restore: bool,
     // Keep the user's saved target distinct from resize and search anchors
@@ -252,6 +253,7 @@ impl Timeline {
                 // A fresh projection supersedes the whole row. Its optional
                 // aggregates can arrive separately or be omitted altogether.
                 self.reactions.remove(&m.id);
+                self.settled = None;
                 self.text_bytes -= content::row_bytes(&self.rows[index]);
                 let old = std::mem::replace(&mut self.rows[index], m);
                 let row = &mut self.rows[index].byline;
