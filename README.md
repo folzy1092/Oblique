@@ -459,6 +459,36 @@ Telegram, соблюдается полностью, его нельзя сок�
 и при несогласованном переносе настроек. Когда перенос согласован, Oblique
 подключается сам.
 
+## Если связь прервалась
+
+Когда связь пропадает, чаты остаются на экране. Написанные тексты, выбранный
+ответ и место в переписке сохраняются, а Oblique сам восстанавливает соединение
+с такими же паузами, как при запуске. Если связи нет дольше секунды, внизу
+списка чатов видно, что происходит. В узком окне с открытым чатом эта строка
+стоит над полем сообщения. «Подключиться сейчас» сокращает паузу, если её
+не назначил Telegram. «Остановить подключение» закрывает чаты.
+
+Без связи можно читать загруженные сообщения и писать тексты. Отправить,
+изменить, удалить или переслать сообщение нельзя. Если нажать Enter, текст
+останется в поле и сам потом не отправится: нажмите ещё раз, когда связь
+вернётся. Сообщения с таймером исчезают вовремя и без связи, автоблокировка
+тоже работает.
+
+Когда связь вернулась, список и открытые чаты обновляются на месте. Сообщение,
+которое вы читали, не сдвигается. Если вы были в конце чата, а новые сообщения
+не помещаются на экран, вверху окажется первое пропущенное. Если пропущено очень
+много сообщений, на их месте стоит надпись, а остальные загружаются при
+прокрутке или по кнопке. Пока Oblique не узнал о чате заново, в нём нельзя
+ничего сделать, а из группы нельзя копировать. Закрытые чаты загружаются снова,
+когда вы их откроете.
+
+Oblique закрывает чаты и ждёт вас, если Telegram отклонил сеанс или попытки
+закончились. Черновики остаются. Выход из аккаунта, который прервала потеря
+связи, нужно повторить.
+
+На настоящей сети это ещё не проверено. Список проверок есть в [описании
+транспорта][transport], раздел «A lost connection».
+
 ## Автоблокировка
 
 В «Настройках» под «Блокировать автоматически» выберите 1 минуту, 5 минут,
@@ -643,7 +673,8 @@ Enter всегда начинает новую строку.
 похоже на пароль, ключ или токен, перед отправкой нужно подтвердить чат.
 «Вернуть черновик» восстанавливает текст до предупреждения. Изменения, которые
 вызвали предупреждение, остаются только в памяти до отправки и теряются при
-блокировке, смене аккаунта или отключении. В настройках можно отключить запрос
+блокировке, смене аккаунта или отключении от сети. Пока Oblique сам
+восстанавливает связь, они сохраняются. В настройках можно отключить запрос
 подтверждения. Тогда такие изменения по-прежнему не попадут в локальные
 черновики. Проверка может ошибаться. Всегда проверяйте текст и адресата.
 
@@ -914,6 +945,28 @@ unavailable, it tries four more times and then waits for the button.
 Oblique waits for you after **Отключиться от сети** or a stopped attempt
 until you connect or restart it, after a rejected session, while a proxy
 edit is unsaved, and until an import matches the profile.
+
+A lost connection leaves the chats on the screen. Texts, the chosen reply and
+the place in a chat stay while Oblique repairs the connection by itself, with
+the pauses described above. After a second a line at the foot of the chat list
+tells about it. In a narrow window with an open chat it is above the message
+field. **Подключиться сейчас** shortens a pause unless Telegram demands it, and
+**Остановить подключение** closes the chats.
+
+Without a connection you can read what is loaded and write texts. Nothing can
+be sent, edited, deleted or forwarded. A text for which you pressed Enter stays
+in the field and is not sent later by itself. Timers of messages and the
+automatic lock go on.
+
+After the return the list and the open chats are renewed in place, and the
+message you were reading does not move. If you were at the end and the missed
+messages do not fit, the first of them is at the top. A heading marks the place
+of very many missed messages, which load when you scroll or press the button.
+Until Telegram has described a chat again, nothing can be done in it, and
+nothing can be copied from a group. A rejected session or the end of all
+attempts closes the chats and keeps the drafts. A sign-out which was cut off has
+to be repeated. None of this is proved on a real network yet. The section
+"A lost connection" of the [transport notes][transport] lists what to check.
 
 Keep your existing installation and data intact. The [importer][migration]
 accepts a selected version 0.7.0 test folder containing `extera.json` and
