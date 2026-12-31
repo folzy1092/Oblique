@@ -429,3 +429,76 @@ fn a_finger_pulls_older_messages_into_a_short_history() {
     s.rest();
     assert_eq!(s.requests(), 0);
 }
+
+/// A finger in a window above a short history belongs to that window.
+#[test]
+fn a_finger_in_a_window_above_the_history_asks_for_nothing() {
+    let mut s = stand(500);
+    let t = s.m.timelines.get_mut(&PEER).unwrap();
+    let rows: Vec<_> = t.rows.iter().rev().take(3).cloned().collect();
+    *t = Default::default();
+    t.page(PEER, rows);
+    s.rest();
+    let over = |s: &mut Stand, events: Vec<Event>| {
+        s.time += 1. / 60.;
+        let input = egui::RawInput {
+            focused: true,
+            time: Some(s.time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 700.))),
+            events,
+            ..Default::default()
+        };
+        let mut settings = Settings {
+            profile: false,
+            ..Default::default()
+        };
+        let m = &mut s.m;
+        let out = s.ctx.run_ui(input, |ui| {
+            let palette = settings.theme.palette(false);
+            chats::render(ui, m, &mut settings, palette, &mut Default::default());
+            egui::Modal::new(egui::Id::unique("probe")).show(ui.ctx(), |ui| {
+                ui.set_min_size(vec2(300., 300.));
+                ui.label("Окно");
+            });
+        });
+        out.drop_without_applying_deltas();
+    };
+    let from = pos2(650., 300.);
+    for _ in 0..5 {
+        over(&mut s, vec![]);
+    }
+    let before = s.requests();
+    let touch = |pos: Pos2, phase| {
+        let mut events = vec![
+            Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos,
+                force: None,
+            },
+            Event::PointerMoved(pos),
+        ];
+        if phase != egui::TouchPhase::Move {
+            events.push(Event::PointerButton {
+                pos,
+                pressed: phase == egui::TouchPhase::Start,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            });
+        }
+        events
+    };
+    over(&mut s, touch(from, egui::TouchPhase::Start));
+    for step in 1..=4 {
+        over(
+            &mut s,
+            touch(from + vec2(0., 20. * step as f32), egui::TouchPhase::Move),
+        );
+    }
+    over(&mut s, touch(from + vec2(0., 80.), egui::TouchPhase::End));
+    for _ in 0..30 {
+        over(&mut s, vec![]);
+    }
+    assert_eq!(s.requests(), before);
+}

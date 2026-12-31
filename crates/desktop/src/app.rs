@@ -423,8 +423,7 @@ impl App {
         let restored = self.lab_drafts.remove(&slot);
         if let Some(v) = view {
             if let Some(t) = self.model.timelines.get_mut(&peer) {
-                t.anchor = Some((tg::MessageId(v.anchor as i32), 0.));
-                t.restore = true;
+                t.begin_at(tg::MessageId(v.anchor as i32));
                 if restored.is_none() {
                     t.restore_cursor = Some(usize::from(v.cursor));
                 }

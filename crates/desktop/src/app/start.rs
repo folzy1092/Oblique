@@ -190,7 +190,11 @@ impl App {
     /// Whoever was online before the import need not connect again by hand.
     pub(super) fn disconnect_for_import(&mut self, ctx: &egui::Context) {
         let held = self.start.held;
+        let lost = self.model.guard.has_transient();
         self.stop_connection(ctx);
+        if lost {
+            self.model.say(crate::paste_guard::CLOSED);
+        }
         self.start.held = held;
         self.start.opened = !held;
         self.go(Page::Wizard);

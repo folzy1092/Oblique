@@ -18,6 +18,14 @@ pub struct Older {
     row: bool,
     offset: f32,
     dragged: bool,
+    bar: bool,
+}
+
+impl Older {
+    /// The scroll bar was held in the last frame.
+    pub(super) fn bar(&self) -> bool {
+        self.bar
+    }
 }
 
 /// The way for the keyboard and after a failure. True asks for a page.
@@ -64,9 +72,16 @@ pub(super) fn wanted<R>(
     let finger = ui.input(|i| {
         let start = i.pointer.press_origin().filter(|_| i.any_touches())?;
         let down = i.pointer.is_decidedly_dragging() && i.pointer.delta().y > 0.;
-        scroll.inner_rect.contains(start).then_some(down)
+        scroll.inner_rect.contains(start).then_some((start, down))
     });
+    // A window above the history has fingers of its own.
+    let finger = finger
+        .filter(|&(start, _)| ui.ctx().layer_id_at(start) == Some(ui.layer_id()))
+        .map(|(_, down)| down);
     let held = [scroll.id.with(1_usize), scroll.id.with("area")];
+    // It takes the pointer before the first points count as a drag.
+    let bar = ui.ctx().read_response(held[0]);
+    t.older.bar = bar.is_some_and(|bar| bar.is_pointer_button_down_on());
     let scrolled = if finger.is_some() || held.iter().any(|&id| ui.ctx().is_being_dragged(id)) {
         // A page under a held scroll bar would pull the text away from it.
         t.older.dragged |= up || (y <= 0. && finger == Some(true));

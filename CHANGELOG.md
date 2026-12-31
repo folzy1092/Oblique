@@ -59,6 +59,10 @@
   и другие параметры черновиков остаются после любой блокировки.
 * Более ранние сообщения загружаются при прокрутке вверх. Кнопка
   «Предыдущие сообщения» осталась для клавиатуры и повтора после ошибки.
+* При прокрутке вверх текст движется ровно за колесом мыши. Раньше он прыгал
+  вниз, когда сверху появлялось длинное сообщение.
+* Чат сразу открывается на последнем сообщении. Раньше окно несколько кадров
+  подстраивалось под высоту строк.
 * По желанию можно включить переключение мест в сохранённом порядке
   через Cmd+1…9 на Mac или Ctrl+1…9 на Windows.
 * Группировка сообщений учитывает интервалы. В «Ввод и правки» можно убрать
@@ -86,7 +90,7 @@ Enter sends in new profiles and Shift+Enter starts a line. Existing profiles
 keep Ctrl+Enter until the choice is changed under **Ввод и правки**.
 The next message can be sent while the one before is still being prepared.
 A click on a chat puts the cursor into the message field, and Enter unlocks.
-Older messages load while scrolling up.
+Older messages load while scrolling up, and tall rows no longer push the text away.
 The profile can lock itself after 1 minute to 5 hours without input. This is
 off by default, because a locked Oblique is not connected and gets no messages.
 Drafts keep their replies, times and other choices over a lock.

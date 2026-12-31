@@ -22,6 +22,8 @@ pub(crate) mod poll;
 mod presence;
 mod reaction_counts;
 pub(crate) mod removal;
+mod row;
+pub(crate) use row::Look;
 pub(crate) mod schedule;
 pub(crate) mod shot;
 pub(crate) mod typing;
@@ -1112,8 +1114,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     if let Some(id) = jump {
         t.passive = true;
         t.reset_search();
-        t.anchor = Some((id, 0.));
-        t.restore = true;
+        t.begin_at(id);
         chat_keys::show_search(ui.ctx(), m.scope, peer, false);
         ui.data_mut(|d| d.insert_temp(highlight, (id.0, now + 2.0)));
         ui.ctx().request_repaint();
@@ -1146,37 +1147,85 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     // MawGram 005e8da8, ui/chat/chat.style msgMaxWidth. The history
     // renders text, without the wide-post and media layout exceptions.
     let bubble_width = (width * 0.81).clamp(150., 430.);
-    if t.heights.prepare(bubble_width, t.rows.len()) && !t.at_bottom {
-        t.restore = true;
+    t.restore |= t.heights.prepare(bubble_width, t.rows.len());
+    if t.restore && t.at_bottom && !t.restoring_saved && !t.seeking_anchor() {
+        // Whatever has changed, the end stays the end, and a message which has
+        // come in the same moment is seen.
+        t.anchor = None;
     }
+    #[cfg(feature = "lab")]
+    let zone = if m.offline_fixture {
+        jiff::tz::TimeZone::UTC
+    } else {
+        jiff::tz::TimeZone::system()
+    };
+    #[cfg(not(feature = "lab"))]
+    let zone = jiff::tz::TimeZone::system();
+    let rows = row::Rows {
+        peer,
+        reactions: direct,
+        hide_text: hide.text,
+        width,
+        bubble_width,
+        markers: markers::Markers {
+            complete: t.end,
+            unread: read.and_then(|read| markers::first_unread(&t.rows, read, t.end)),
+            zone: &zone,
+            palette: p,
+        },
+        palette: p,
+    };
     let mut area = ScrollArea::vertical()
         .id_salt(("history", m.scope, peer, t.history_epoch))
         .stick_to_bottom(true)
         .auto_shrink([false, false]);
-    let mut restoring = None;
-    // The visible row is already loaded even if the worker has started
-    // another page. Apply the user's input to it immediately.
-    let rebasing_input = !t.restoring_saved && t.visible_while_restoring.is_some();
-    if (!t.loading || rebasing_input)
-        && !t.rows.is_empty()
-        && !t.seeking_anchor()
-        && std::mem::take(&mut t.restore)
-        && let Some((anchor, offset)) = t.anchor
-        && let Ok(index) = t.rows.binary_search_by_key(&anchor.0, |row| row.id.0)
+    // A row which is loaded keeps its place even if the next page is already
+    // under way. One which is not may still come with it.
+    let room = ui.available_height();
+    let shift = if t.seeking_anchor() || t.rows.is_empty() {
+        None
+    } else if t.anchor.is_none() {
+        // The first look at a chat begins at its end, and not only after the
+        // rows there have grown to their size in one frame after another.
+        // Rows which have changed before that leave no place to go back to.
+        t.restore = false;
+        rows.measure_above(ui, t, t.rows.len() - 1, room);
+        Some((t.heights.top(t.rows.len()) - room).max(0.))
+    } else if let Some((message, offset)) = t.anchor
+        && let Some(index) = t.anchor_index()
     {
-        // An old 48-point row may now fit in 40 points. Always measure the
-        // requested row before using an offset beyond its current estimate.
+        let before = t.heights.top(index);
+        // A held scroll bar means a share of the whole height. Each row which
+        // grows above would move the text against the hand.
+        let settled = Some(((message, offset), rows.look(ui)));
+        if t.restore || t.settled != settled && !t.older.bar() {
+            rows.measure_above(ui, t, index, room);
+            t.settled = settled;
+        }
         let top = t.heights.top(index);
+        // The row may have become shorter than it was, and large histories
+        // can round the final point up to the next row.
         let end = t.heights.top(index + 1);
-        let initial = offset.min(end - top - 1.);
-        restoring = Some((index, offset, initial));
-        // The area still remembers the shorter history. It would take the new
-        // offset for a pull past the end and let the text spring back.
+        let last = (top + offset.min(end - top - 1.)).min(end.next_down());
+        let restore = std::mem::take(&mut t.restore);
+        if restore {
+            area = area.stick_to_bottom(false);
+        }
+        if restore || top + offset >= end {
+            Some(last)
+        } else {
+            (top != before).then_some(top + offset)
+        }
+    } else {
+        // The row has gone. Without this the view would keep no other one.
+        t.restore &= t.loading;
+        None
+    };
+    if let Some(offset) = shift {
+        // The area still remembers the shorter history. It would take the
+        // new offset for a pull past the end and let the text spring back.
         ui.spacing_mut().scroll.kinetic.rubber_band = false;
-        area = area
-            .stick_to_bottom(false)
-            // Large histories can round the final point up to the next row.
-            .vertical_scroll_offset((top + initial).min(end.next_down()));
+        area = area.vertical_scroll_offset(offset);
     }
     let wheel = older::wheel_up(ui, ui.available_rect_before_wrap());
     let scroll = area.show_viewport(ui, |ui, viewport| {
@@ -1184,23 +1233,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         let base = ui.max_rect().min;
         let visible = viewport.translate(base.to_vec2()).intersect(ui.clip_rect());
         let start = t.heights.row(viewport.min.y);
-        #[cfg(feature = "lab")]
-        let zone = if m.offline_fixture {
-            jiff::tz::TimeZone::UTC
-        } else {
-            jiff::tz::TimeZone::system()
-        };
-        #[cfg(not(feature = "lab"))]
-        let zone = jiff::tz::TimeZone::system();
-        let markers = markers::Markers {
-            complete: t.end,
-            unread: read.and_then(|read| markers::first_unread(&t.rows, read, t.end)),
-            zone: &zone,
-            palette: p,
-        };
         // Each boundary serves two adjacent corners and the date/unread
         // heading. Classify it once, even when an adjacent row is offscreen.
-        let mut edge = markers.before(
+        let mut edge = rows.markers.before(
             t.rows.get(start),
             start.checked_sub(1).and_then(|i| t.rows.get(i)),
         );
@@ -1215,75 +1250,44 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             } else {
                 p.incoming
             };
-            let suffix = message_clock(message.date, message.edited, p.seconds, &zone);
-            let stamp =
-                ui.painter()
-                    .layout_no_wrap(suffix, FontId::proportional(11.5), colors.stamp);
-            let space = stamp.size().x + 39.;
-            // A service line stands in the middle, without a bubble or a time.
-            let service = content::service(message);
-            let veiled = content::veiled(message, hide.text, &p);
-            let galley = content::layout(ui, message, colors, &p, bubble_width - space);
             let upper = edge;
-            edge = markers.before(t.rows.get(index + 1), Some(message));
-            let name = bubbles::name(ui, message, upper.joined, bubble_width - 26., &p);
-            let name_size = name.as_ref().map_or(Vec2::ZERO, |n| n.size());
-            let size = if service {
-                galley.size() + content::PILL
-            } else {
-                vec2(
-                    (galley.size().x + space)
-                        .max(name_size.x + 26.)
-                        .min(bubble_width),
-                    (name_size.y + galley.size().y + 18.)
-                        .max(heights::BODY)
-                        .ceil(),
-                )
-            };
-            // MawGram 005e8da8, Message::marginTop/marginBottom and chat.style.
-            // The same inset positions the paint, hit rectangle and scroll row.
-            let header = markers.show(ui, base + vec2(0., top), upper.title);
-            let inset = header.ceil() + if upper.joined { 0. } else { heights::TOP };
-            let reactions = if direct && message.peer == peer {
-                reaction_counts::Strip::layout(
-                    ui,
-                    message,
-                    t.reaction_counts(message.id),
-                    bubble_width,
-                    p,
-                )
-            } else {
-                None
-            };
-            let height =
-                inset + size.y + reactions.as_ref().map_or(0., |r| r.height) + heights::BOTTOM;
+            edge = rows.markers.before(t.rows.get(index + 1), Some(message));
+            let joined = upper.joined;
+            let row::Row {
+                service,
+                veiled,
+                heading,
+                name,
+                text: galley,
+                stamp,
+                size,
+                inset,
+                reactions,
+                height,
+            } = rows.lay(ui, t, index, upper);
+            if let Some(heading) = heading {
+                rows.markers.paint(ui, base + vec2(0., top), width, heading);
+            }
             let changed = t.heights.measure(index, height);
             if changed {
                 ui.ctx().request_repaint();
             }
-            // Retry only on a real measurement change. At large coordinates
+            // Removing an unread heading can shrink a live anchor below its
+            // offset. Retry only on a real measurement change. At large coordinates
             // a rounded difference of row tops can differ by a whole point.
-            if changed && index == start && !t.restore {
-                // A cold restore can reveal a much taller row. Removing an
-                // unread heading can also shrink a live anchor below its offset.
-                let offset = viewport.min.y - top;
-                let desired = match restoring {
-                    Some((target, requested, initial)) if target == index => {
-                        let exact = requested.min(height - 1.);
-                        (initial != exact).then_some(exact)
-                    }
-                    None if !t.at_bottom && offset >= height => Some(height - 1.),
-                    _ => None,
-                };
-                if let Some(offset) = desired {
-                    t.anchor = Some((message.id, offset));
-                    t.restore = true;
-                }
+            if changed
+                && index == start
+                && !t.restore
+                && !t.at_bottom
+                && viewport.min.y - top >= height
+            {
+                t.anchor = Some((message.id, height - 1.));
+                t.restore = true;
             }
             let x = if service {
-                base.x + (ui.available_width() - size.x) * 0.5
+                base.x + (width - size.x) * 0.5
             } else if message.outgoing {
-                base.x + ui.available_width() - size.x - 8.
+                base.x + width - size.x - 8.
             } else {
                 base.x + 7.
             };
@@ -1448,7 +1452,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 );
                 continue;
             }
-            bubbles::shape(message, upper.joined, edge.joined, p.bubble_radius, theme).paint(
+            bubbles::shape(message, joined, edge.joined, p.bubble_radius, theme).paint(
                 ui.painter(),
                 bubble,
                 colors,
@@ -1456,10 +1460,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             );
             let painter = ui.painter_at(bubble);
             let origin = bubble.min + vec2(13., 9.);
+            let below = name.as_ref().map_or(0., |n| n.size().y);
             if let Some(name) = name {
                 painter.galley(origin, name, colors.text);
             }
-            let origin = origin + vec2(0., name_size.y);
+            let origin = origin + vec2(0., below);
             if veiled {
                 streamer::lines(&painter, origin, &galley, colors.text);
             } else {

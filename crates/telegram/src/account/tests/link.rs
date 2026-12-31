@@ -329,3 +329,43 @@ async fn an_attempt_shows_from_the_moment_it_is_asked_for() {
         assert_eq!(client.link(), Link::Working);
     }
 }
+
+/// README: "нельзя сократить кнопкой", also after a click by hand.
+#[tokio::test(start_paused = true)]
+async fn the_button_cannot_shorten_a_demanded_wait_on_a_full_disk() {
+    for full in [false, true] {
+        let answers = [Answer::Restore(Failure::FloodWait(3600)); 4];
+        exercise_disk(&answers, full, |mut stand| async move {
+            for _ in 0..3 {
+                stand.submit(Command::Connect).await;
+                assert_eq!(stand.failed().await, Failure::FloodWait(3600));
+            }
+            assert_eq!(stand.opened.get(), 1, "full disk {full}");
+        })
+        .await;
+    }
+}
+
+/// An outage, a connection which breaks soon after it, and its pause.
+#[tokio::test(start_paused = true)]
+async fn the_first_break_after_a_long_outage_is_repaired_at_once() {
+    use Answer::*;
+    let mut answers = vec![Restore(Failure::Offline); 7];
+    answers.push(Then(Failure::Offline));
+    answers.push(Online);
+    exercise(&answers, |mut stand| async move {
+        stand.submit(Command::Resume).await;
+        let mut pauses = vec![];
+        for _ in 0..8 {
+            stand.failed().await;
+            let Link::Waiting { at, .. } = stand.link() else {
+                panic!("{:?}", stand.link());
+            };
+            pauses.push(at.saturating_duration_since(Instant::now()).as_secs());
+        }
+        // Seven attempts of the outage, and the first one after it.
+        assert!(pauses[6] > 30 && pauses[7] <= 1, "{pauses:?}");
+        stand.online().await;
+    })
+    .await;
+}
