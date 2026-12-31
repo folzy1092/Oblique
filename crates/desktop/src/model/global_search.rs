@@ -211,7 +211,7 @@ impl Search {
         let key = (message.peer, message.id);
         let place = self.rows.iter().position(|row| row.key == key);
         if closed(message) {
-            self.rows.retain(|row| row.key != key);
+            self.remove(|row| row == key);
         } else if let Some(place) = place {
             let row = &mut self.rows[place];
             let who = std::mem::replace(&mut row.head, message.head()).who;
@@ -232,6 +232,7 @@ impl Search {
 
     fn remove(&mut self, gone: impl Fn(Key) -> bool) {
         self.rows.retain(|row| !gone(row.key));
+        self.chosen.take_if(|key| gone(*key));
         self.opening.take_if(|key| gone(*key));
     }
 

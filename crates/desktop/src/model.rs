@@ -2130,7 +2130,8 @@ impl Model {
                         t.note_answered(id, Err(answered::Gone::Missing));
                     }
                     self.renew_preview(peer);
-                    if missing.is_some() {
+                    if let Some(id) = missing {
+                        self.global_search.deleted(Some(peer), &[id]);
                         self.say(answered::GONE);
                     }
                 }

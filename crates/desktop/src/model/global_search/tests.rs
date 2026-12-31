@@ -327,6 +327,31 @@ fn a_chat_which_is_lost_takes_its_rows_along() {
     assert_eq!(keys(&m), [(1, 3), (CHANNEL, 3)]);
 }
 
+/// Enter would lead to a message which nobody sees in the list any more.
+#[test]
+fn a_chosen_row_which_goes_is_chosen_no_more() {
+    let key = (PeerId(2), MessageId(7));
+    let mut once = message(2, 7, "");
+    once.extra.kind = Kind::Once {
+        of: Once::Photo,
+        gone: false,
+    };
+    for event in [
+        Event::Message(once),
+        Event::HistoryReset { peer: None },
+        Event::Deleted {
+            peer: None,
+            ids: vec![key.1],
+        },
+    ] {
+        let mut m = results();
+        m.global_search.chosen = Some(key);
+        m.ingest(SCOPE, event);
+        assert!(!keys(&m).contains(&(2, 7)));
+        assert_eq!(m.global_search.chosen, None);
+    }
+}
+
 #[test]
 fn a_gap_takes_only_the_rows_of_its_chat_and_a_new_history_all_of_them() {
     let mut m = results();
@@ -581,6 +606,25 @@ fn a_chat_which_no_page_has_brought_is_read_and_opened_at_the_message() {
     let asks = |c: &Command| matches!(c, Command::SearchContext { around, .. } if around.0 == 35);
     assert!(m.commands.iter().any(asks));
     assert_eq!(m.global_search.awaits(), None);
+}
+
+/// Nobody has told of the deletion before.
+#[test]
+fn a_result_which_turns_out_to_be_deleted_leaves_the_list() {
+    let mut m = results();
+    m.open_found((PeerId(2), MessageId(7)));
+    let request = m.commands.iter().find_map(|command| match command {
+        Command::SearchContext { request, .. } => Some(*request),
+        _ => None,
+    });
+    let around = Event::Search {
+        peer: PeerId(2),
+        request: request.unwrap(),
+        next: None,
+        messages: vec![message(2, 8, "рядом")],
+    };
+    m.ingest(SCOPE, around);
+    assert_eq!(keys(&m), [(1, 3), (CHANNEL, 3)]);
 }
 
 #[test]
