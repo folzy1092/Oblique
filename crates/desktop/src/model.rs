@@ -11,6 +11,7 @@ use zeroize::Zeroize;
 pub(crate) mod contacts;
 mod deleted;
 mod find;
+pub(crate) mod folders;
 pub(crate) use find::Find;
 #[cfg(test)]
 mod dialog_filter_tests;
@@ -561,8 +562,10 @@ impl Model {
     }
     pub fn prefetch_dialogs(&mut self, visible_end: usize) {
         // A sparse local view must not walk the entire account.
-        if !self.folders.custom(self.scope)
-            && self.page() == DialogPage::More
+        if self.folders.custom(self.scope) {
+            return self.prefetch_folder(visible_end);
+        }
+        if self.page() == DialogPage::More
             && self.dialog_filter == DialogFilter::All
             && self.filter.trim().is_empty()
             && !self.filtered.is_empty()
@@ -616,66 +619,6 @@ impl Model {
         }
     }
 
-    pub(crate) fn folder_action(&mut self, action: crate::folder_view::Action) {
-        use crate::folder_view::Action;
-        if self.auth != Auth::Authorized {
-            return;
-        }
-        match action {
-            Action::Refresh(scope) if scope == self.scope => {
-                if let Some(ticket) = self.folders.book.begin(scope) {
-                    self.dialog_anchor = None;
-                    self.commands.push(Command::Folders { ticket });
-                    self.refilter();
-                }
-            }
-            Action::Choose(scope, id) if scope == self.scope => {
-                if self.folders.book.choose(scope, id) {
-                    self.archived = false;
-                    self.dialog_anchor = None;
-                    self.refilter();
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Explicit archive page load; never traverse all pages for a sparse folder.
-    pub(crate) fn request_folder_archive(&mut self) {
-        if self.auth == Auth::Authorized
-            && self.folders.custom(self.scope)
-            && !matches!(self.pages[1], DialogPage::Loading | DialogPage::End)
-        {
-            self.pages[1] = DialogPage::Loading;
-            self.commands.push(Command::Dialogs { archived: true });
-        }
-    }
-
-    pub(crate) fn custom_folder_pinned(&self, peer: PeerId) -> bool {
-        if self.folders.custom(self.scope) {
-            self.folders.book.is_pinned(self.scope, peer)
-        } else {
-            self.dialog(peer).is_some_and(|d| d.pinned)
-        }
-    }
-
-    /// Network events can arrive in a large batch. Only a visible custom
-    /// folder rebuilds once before navigation/rendering; explicit user actions
-    /// still call refilter synchronously.
-    pub(crate) fn prepare_folder_frame(&mut self) {
-        if self.folders.custom(self.scope) && (self.folders.dirty || self.folders.mute_expired()) {
-            self.refilter();
-        }
-    }
-
-    fn refilter_after_event(&mut self) {
-        if self.folders.custom(self.scope) {
-            self.folders.dirty = true;
-        } else {
-            self.refilter();
-        }
-    }
-
     pub fn refilter(&mut self) {
         self.folders.dirty = false;
         self.reset_filter(self.filter.trim().to_lowercase());
@@ -712,9 +655,10 @@ impl Model {
     fn extend_filter(&mut self, start: usize) {
         if self.folders.custom(self.scope) {
             self.filtered.clear();
+            let now = self.folder_time();
             if let Some(visible) =
                 self.folders
-                    .project(self.scope, &self.dialogs, self.notify_defaults)
+                    .project(self.scope, &self.dialogs, self.notify_defaults, now)
             {
                 for peer in visible.peers {
                     if let Some(&i) = self.indices.get(&peer) {
@@ -1345,6 +1289,10 @@ impl Model {
                 } else {
                     self.pages = Default::default();
                     self.folders.clear(self.scope);
+                    if auth != Auth::Offline {
+                        // Perhaps another person signs in.
+                        self.folders.book.forget_choice();
+                    }
                     self.suspend_contacts();
                     self.change = None;
                     self.details = None;
@@ -1445,12 +1393,24 @@ impl Model {
             } if self.auth == Auth::Offline => self.fail_action(crate::errors::network(error)),
             Event::Person { request, result } => self.person_answered(request, result),
             // Without this the account would go offline and never say why.
+            // A request which nobody has asked for can be the one which learns
+            // that the session has ended.
             Event::NotifyDefaultsFailed(
                 error @ (Failure::Revoked
                 | Failure::ConflictingSession
                 | Failure::Credentials
                 | Failure::Vault(_)),
-            ) if self.auth == Auth::Offline => self.network_error(error),
+            )
+            | Event::Folders {
+                result:
+                    Err(
+                        error @ (Failure::Revoked
+                        | Failure::ConflictingSession
+                        | Failure::Credentials
+                        | Failure::Vault(_)),
+                    ),
+                ..
+            } if self.auth == Auth::Offline => self.network_error(error),
             Event::ContactsFailed { request, error } => {
                 // The scoped contact projection still receives its result.
                 // Offline suspension has already revoked old request keys.
@@ -1534,32 +1494,22 @@ impl Model {
                 dialogs,
                 more,
             } => self.append_dialogs(archived, dialogs, more),
-            Event::Owner(peer) => self.notify_defaults.owner = Some(peer),
+            Event::Owner(peer) => {
+                self.notify_defaults.owner = Some(peer);
+                self.folders.dirty |= self.folders.custom(self.scope);
+            }
             Event::Folders {
                 ticket,
                 result,
                 metadata,
-            } => {
-                if self.folders.book.complete(
-                    ticket,
-                    result.map_err(|_| oblique_telegram::folder_projection::Invalid::Malformed),
-                ) {
-                    self.folders.update(metadata);
-                    self.dialog_anchor = None;
-                    self.refilter_after_event();
-                }
-            }
+            } => self.receive_folders(ticket, result, metadata),
             Event::FolderMetadata(metadata) => {
                 self.folders.update(metadata);
                 if self.folders.custom(self.scope) {
                     self.folders.dirty = true;
                 }
             }
-            Event::FoldersInvalidated => {
-                self.folders.book.invalidate(self.scope);
-                self.dialog_anchor = None;
-                self.refilter();
-            }
+            Event::FoldersInvalidated => self.folders_changed_elsewhere(),
             Event::NotifyDefaults(defaults) => {
                 let known = |d: NotifyDefaults| [d.users, d.groups, d.channels];
                 // An update may only say that a value is no longer certain.
@@ -1650,10 +1600,6 @@ impl Model {
             }
             Event::HistoryReset { peer } => {
                 self.folders.history_reset(self.scope, peer);
-                if peer.is_none() {
-                    self.dialog_anchor = None;
-                    self.refilter();
-                }
                 self.recent.reset(peer);
                 self.pairs.revoke(peer, None);
                 for &p in self.replies.keys() {

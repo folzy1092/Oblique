@@ -1362,7 +1362,7 @@ layer	kind	symbol	id	consumer
 233	rpc	messages.getDefaultHistoryTTL	658b7188	binding only
 233	rpc	messages.getDefaultTagReactions	bdf93428	binding only
 233	rpc	messages.getDhConfig	26cf8950	binding only
-233	rpc	messages.getDialogFilters	efd48c89	binding only
+233	rpc	messages.getDialogFilters	efd48c89	folder_projection.rs
 233	rpc	messages.getDialogUnreadMarks	21202222	binding only
 233	rpc	messages.getDialogs	a0f4cb4f	chats.rs
 233	rpc	messages.getDiscussionMessage	446972fd	binding only
@@ -2347,9 +2347,9 @@ layer	kind	symbol	id	consumer
 233	update	updateDeleteQuickReply	53e6f1ec	binding only
 233	update	updateDeleteQuickReplyMessages	566fe7cd	binding only
 233	update	updateDeleteScheduledMessages	f2a71983	binding only
-233	update	updateDialogFilter	26ffde7d	binding only
-233	update	updateDialogFilterOrder	a5d72105	binding only
-233	update	updateDialogFilters	3504914f	binding only
+233	update	updateDialogFilter	26ffde7d	folder_projection.rs
+233	update	updateDialogFilterOrder	a5d72105	folder_projection.rs
+233	update	updateDialogFilters	3504914f	folder_projection.rs
 233	update	updateDialogPinned	6e6fe51c	account.rs
 233	update	updateDialogUnreadMark	b658f23e	binding only
 233	update	updateDraftMessage	edfc111e	binding only

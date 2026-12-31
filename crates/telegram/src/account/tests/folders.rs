@@ -291,15 +291,15 @@ async fn explicit_refresh_reconciles_loaded_mentions_kind_and_activity() {
     c.command(Command::Folders { ticket: refresh })
         .await
         .unwrap();
-    let Event::Folders {
-        ticket,
-        result: Ok(_),
-        metadata,
-    } = events.try_recv().unwrap()
-    else {
+    // The folders do not wait for the uncertain facts.
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::Folders { ticket, result: Ok(_), metadata })
+            if ticket == refresh && metadata[0].has_unread_mention.is_none()
+    ));
+    let Event::FolderMetadata(metadata) = events.try_recv().unwrap() else {
         panic!()
     };
-    assert_eq!(ticket, refresh);
     assert_eq!(metadata.len(), 1);
     let DialogMetadata {
         peer,
@@ -410,4 +410,71 @@ async fn acknowledged_short_send_reports_only_confirmed_loaded_folder_activity()
         };
         assert!(snapshot == vec![DialogMetadata { activity, ..row }]);
     }
+}
+
+/// Nobody has asked for the folders, so their trouble is no reason to connect
+/// again, and a refusal of the second request keeps the folders.
+#[tokio::test]
+async fn trouble_with_the_folders_costs_neither_the_connection_nor_the_folders() {
+    let refused = |failure| Err(RpcFailure::Other(failure));
+    let definitions = f::messages::GetDialogFilters::CONSTRUCTOR_ID;
+    let facts = f::messages::GetPeerDialogs::CONSTRUCTOR_ID;
+    let transient = [
+        Failure::Server,
+        Failure::Timeout,
+        Failure::Offline,
+        Failure::Proxy,
+        Failure::Unsupported,
+    ];
+    let mut page = paging::slice(1..=1);
+    let e::Dialog::Dialog(row) = &mut page.dialogs[0] else {
+        panic!()
+    };
+    // Unknown until it is read again.
+    row.unread_mentions_count = -1;
+    let mut script = vec![(
+        f::messages::GetDialogs::CONSTRUCTOR_ID,
+        Ok(e::messages::Dialogs::Slice(page).to_bytes()),
+    )];
+    script.extend(transient.map(|failure| (definitions, refused(failure))));
+    script.push((definitions, Ok(filters())));
+    for failure in transient.into_iter().chain([Failure::Denied]) {
+        script.push((definitions, Ok(filters())));
+        script.push((facts, refused(failure)));
+    }
+    script.push((definitions, Ok(filters())));
+    script.push((facts, refused(Failure::FloodWait(30))));
+    script.push((definitions, Ok(filters())));
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(script)).await;
+    c.command(Command::Dialogs { archived: false })
+        .await
+        .unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Dialogs { .. })));
+    let scope = Scope {
+        account: AccountId(2),
+        generation: 1,
+    };
+    let mut book = FolderBook::default();
+    book.activate(scope);
+    let mut ask = async || {
+        let ticket = book.begin(scope).unwrap();
+        let result = c.command(Command::Folders { ticket }).await;
+        let Ok(Event::Folders {
+            result: folders, ..
+        }) = events.try_recv()
+        else {
+            panic!("expected the folders or their failure")
+        };
+        assert!(events.try_recv().is_err());
+        (result, folders.map(|set| set.tabs().len()))
+    };
+    for failure in transient {
+        assert_eq!(ask().await, (Ok(()), Err(failure)));
+    }
+    for _ in 0..transient.len() + 2 {
+        assert_eq!(ask().await, (Ok(()), Ok(2)));
+    }
+    // Only a wait goes on to the account, which holds back the next request.
+    assert_eq!(ask().await, (Err(Failure::FloodWait(30)), Ok(2)));
 }

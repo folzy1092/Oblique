@@ -164,6 +164,23 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 Если есть новые сообщения, вместо точки отображается их количество.
 В автономном стенде пример с точкой есть у диалога «Кирилл».
 
+## Папки
+
+Папки Telegram появляются вкладками над списком чатов, в том же порядке, что и
+в Telegram. Загружать их отдельно не нужно. Если папок нет, вкладок тоже нет.
+Когда папку изменили на другом устройстве, вкладки обновятся сами. Закреплённые
+в папке чаты стоят первыми, поиск и фильтр над списком действуют внутри
+открытой папки. Полоса вкладок прокручивается колесом мыши.
+
+Чаты папки берутся из загруженного списка, поэтому при открытой папке Oblique
+догружает его страницами, а архив только тогда, когда он нужен папке. Если
+сведений о чате пока не хватает, под вкладками об этом сказано, и чат появится
+позже. После отказа Telegram рядом есть кнопка «Повторить», сам Oblique
+пробует ещё не больше двух раз.
+
+Создавать и менять папки, переходить между ними с клавиатуры и видеть на вкладке
+число непрочитанных пока нельзя.
+
 ## Контакты
 
 Кнопка с адресной книгой на боковой панели открывает контакты текущего
@@ -401,6 +418,15 @@ The lab disables networking and uses a disposable directory. Use
 and rollback. Use `--lab` for the chat fixture and F1–F4 to change styles.
 Distribution builds reject lab flags. Standard builds run with
 `cargo run --locked -p oblique`.
+
+Telegram folders are tabs above the chat list, in the order Telegram keeps them.
+They load by themselves and follow changes made on another device. Chats pinned
+in a folder come first, and the search and the filter above the list work inside
+the open folder. The ordinary wheel turns the strip. An open folder loads more
+pages of the chat list, and those of the archive only if the folder needs them.
+A line below the tabs says when some chats cannot be sorted yet. Folders cannot
+be created or edited here yet, and there are no unread counters on the tabs and
+no shortcuts between them.
 
 The address book button in the side rail lists this account's Telegram
 contacts, with a search by name. The details of a private chat load this list as

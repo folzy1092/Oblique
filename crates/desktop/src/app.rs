@@ -360,6 +360,8 @@ impl App {
             );
             crate::attachment::fixture::install(&mut self.model, peer);
         }
+        // The fixture is authorized without the event of a real sign-in.
+        self.model.folders.book.activate(self.model.scope);
         let restored = self.lab_drafts.remove(&slot);
         if let Some(v) = view {
             if let Some(t) = self.model.timelines.get_mut(&peer) {
@@ -746,14 +748,18 @@ impl App {
                 } => {
                     crate::attachment::fixture::deliver(&mut self.model, document, ticket);
                 }
-                Command::Folders { ticket } => self.model.ingest(
-                    scope,
-                    tg::Event::Folders {
-                        ticket,
-                        result: Err(tg::Failure::State),
-                        metadata: vec![],
-                    },
-                ),
+                Command::Folders { ticket } => {
+                    let (folders, metadata) = crate::folder_view::fixture(&self.model.dialogs);
+                    let result = Ok(folders);
+                    self.model.ingest(
+                        scope,
+                        tg::Event::Folders {
+                            ticket,
+                            result,
+                            metadata,
+                        },
+                    );
+                }
                 Command::NotifyDefaults => self.model.ingest(
                     scope,
                     tg::Event::NotifyDefaults(tg::NotifyDefaults {
@@ -2224,6 +2230,7 @@ impl eframe::App for App {
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.model.request_notify_defaults();
+        self.model.request_folders();
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);

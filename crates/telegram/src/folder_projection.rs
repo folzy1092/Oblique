@@ -455,6 +455,8 @@ pub struct FolderBook {
     pending: Option<Ticket>,
     snapshot: Option<FolderSet>,
     selected: Option<TabId>,
+    /// The folder which was open when the connection ended.
+    wanted: Option<TabId>,
     status: LoadStatus,
 }
 
@@ -483,7 +485,23 @@ impl FolderBook {
         self.pending = None;
         self.snapshot = None;
         self.selected = None;
+        self.wanted = None;
         self.status = LoadStatus::Inactive;
+    }
+
+    pub fn forget_choice(&mut self) {
+        self.wanted = None;
+    }
+
+    /// The definitions may have changed. A reply on its way may be older than
+    /// that. The last known folders stay until the next answer, as in MawGram.
+    pub fn outdated(&mut self, scope: Scope) {
+        if self.active == Some(scope) && self.status != LoadStatus::Inactive {
+            self.pending = None;
+            if self.snapshot.is_none() {
+                self.status = LoadStatus::Idle;
+            }
+        }
     }
 
     /// A disconnected worker can reauthorize in the same model scope.
@@ -491,6 +509,7 @@ impl FolderBook {
     /// the request counter or accept old tickets.
     pub fn suspend(&mut self, scope: Scope) {
         if self.active == Some(scope) {
+            self.wanted = self.selected.or(self.wanted);
             self.pending = None;
             self.snapshot = None;
             self.selected = None;
@@ -498,27 +517,32 @@ impl FolderBook {
         }
     }
 
-    pub fn invalidate(&mut self, scope: Scope) {
-        if self.active == Some(scope) && self.status != LoadStatus::Inactive {
-            self.pending = None;
-            self.snapshot = None;
-            self.selected = None;
-            self.status = LoadStatus::Idle;
-        }
+    /// The open folder. None for the ordinary list.
+    fn folder(&self, scope: Scope) -> Option<&Folder> {
+        let id = self.selected(scope)?;
+        self.tabs(scope).iter().find_map(|tab| match tab {
+            Tab::Folder(folder) if tab.id() == id => Some(&**folder),
+            _ => None,
+        })
     }
 
     pub fn filters_muted(&self, scope: Scope) -> bool {
-        let Some(TabId::Folder(id)) = self.selected(scope) else {
-            return false;
-        };
-        self.tabs(scope).iter().any(|tab| matches!(tab, Tab::Folder(folder) if folder.id == id && folder.rules.exclude_muted))
+        self.folder(scope).is_some_and(|f| f.rules.exclude_muted)
+    }
+
+    /// Whether archived chats can belong to the open folder.
+    pub fn needs_archive(&self, scope: Scope) -> bool {
+        self.folder(scope)
+            .is_some_and(|f| !f.rules.exclude_archived)
     }
 
     pub fn is_pinned(&self, scope: Scope, peer: PeerId) -> bool {
-        let Some(TabId::Folder(id)) = self.selected(scope) else {
-            return false;
-        };
-        self.tabs(scope).iter().any(|tab| matches!(tab, Tab::Folder(folder) if folder.id == id && folder.pin_rank.contains_key(&peer)))
+        self.folder(scope)
+            .is_some_and(|f| f.pin_rank.contains_key(&peer))
+    }
+
+    pub fn loading(&self, scope: Scope) -> bool {
+        self.active == Some(scope) && self.pending.is_some()
     }
 
     pub fn begin(&mut self, scope: Scope) -> Option<Ticket> {
@@ -532,8 +556,9 @@ impl FolderBook {
         };
         self.request = next;
         self.pending = Some(ticket);
-        self.snapshot = None;
-        self.status = LoadStatus::Loading;
+        if self.snapshot.is_none() {
+            self.status = LoadStatus::Loading;
+        }
         Some(ticket)
     }
 
@@ -544,17 +569,15 @@ impl FolderBook {
         self.pending = None;
         match snapshot {
             Ok(set) => {
-                if !self
-                    .selected
-                    .is_some_and(|id| set.tabs().iter().any(|t| t.id() == id))
-                {
-                    self.selected = Some(TabId::All);
-                }
+                let known = |id: &TabId| set.tabs().iter().any(|t| t.id() == *id);
+                let wanted = self.selected.or(self.wanted.take());
+                self.selected = Some(wanted.filter(known).unwrap_or(TabId::All));
                 self.snapshot = Some(set);
                 self.status = LoadStatus::Ready;
             }
+            // The last known folders are still better than none.
+            Err(_) if self.snapshot.is_some() => {}
             Err(_) => {
-                self.snapshot = None;
                 self.selected = None;
                 self.status = LoadStatus::Failed;
             }
@@ -591,6 +614,7 @@ impl FolderBook {
     /// Leaving a custom folder for the ordinary/archive navigation is an
     /// explicit user choice even while a refresh has no visible snapshot.
     pub fn choose_standard(&mut self, scope: Scope) {
+        self.wanted = None;
         if self.active == Some(scope) && self.status != LoadStatus::Inactive {
             self.selected = Some(TabId::All);
         }
@@ -723,8 +747,14 @@ impl MetadataCache {
         result
     }
 
-    pub(crate) fn refresh(&mut self, requested: &[PeerId], returned: Vec<DialogMetadata>) {
+    /// The facts of these chats after the answer.
+    pub(crate) fn refresh(
+        &mut self,
+        requested: &[PeerId],
+        returned: Vec<DialogMetadata>,
+    ) -> Vec<DialogMetadata> {
         let requested: HashSet<_> = requested.iter().copied().collect();
+        let mut fresh = Vec::with_capacity(returned.len());
         for row in returned {
             if requested.contains(&row.peer)
                 && let Some(previous) = self.rows.get_mut(&row.peer)
@@ -735,8 +765,10 @@ impl MetadataCache {
                 }
                 previous.has_unread_mention = row.has_unread_mention;
                 previous.activity = row.activity;
+                fresh.push(*previous);
             }
         }
+        fresh
     }
 
     /// The UI sees only loaded metadata. Unmentioned new messages cannot
@@ -951,43 +983,34 @@ fn raw_message_fact(message: &e::Message) -> Option<(PeerId, i32, i32, bool)> {
     }
 }
 
-/// Synthetic keyboard/viewport test input, excluded from production builds.
+/// Synthetic folders 2, 3 and so on, excluded from production builds.
 #[cfg(feature = "lab")]
-pub fn lab_ordered_folder(pins: &[PeerId]) -> FolderSet {
-    let pinned = pins.to_vec();
-    let pin_rank = pinned.iter().enumerate().map(|(i, p)| (*p, i)).collect();
+pub fn lab_folders(folders: &[(&str, &[PeerId], Rules)]) -> FolderSet {
+    let folder = |(id, &(title, pins, rules)): (i32, &(&str, &[PeerId], Rules))| {
+        Tab::Folder(Box::new(Folder {
+            id,
+            title: title.into(),
+            pinned: pins.to_vec(),
+            pin_rank: pins.iter().enumerate().map(|(i, p)| (*p, i)).collect(),
+            include: HashSet::new(),
+            exclude: HashSet::new(),
+            rules,
+        }))
+    };
+    let tabs = (2..).zip(folders).map(folder);
     FolderSet {
-        tabs: vec![
-            Tab::All,
-            Tab::Folder(Box::new(Folder {
-                id: 2,
-                title: "Тестовая папка".into(),
-                pinned,
-                pin_rank,
-                include: HashSet::new(),
-                exclude: HashSet::new(),
-                rules: Rules::default(),
-            })),
-        ],
+        tabs: std::iter::once(Tab::All).chain(tabs).collect(),
     }
 }
 
 #[cfg(feature = "lab")]
+pub fn lab_ordered_folder(pins: &[PeerId]) -> FolderSet {
+    lab_folders(&[("Тестовая папка", pins, Rules::default())])
+}
+
+#[cfg(feature = "lab")]
 pub fn lab_rule_folder(rules: Rules) -> FolderSet {
-    FolderSet {
-        tabs: vec![
-            Tab::All,
-            Tab::Folder(Box::new(Folder {
-                id: 2,
-                title: "Тестовая папка".into(),
-                pinned: vec![],
-                pin_rank: HashMap::new(),
-                include: HashSet::new(),
-                exclude: HashSet::new(),
-                rules,
-            })),
-        ],
-    }
+    lab_folders(&[("Тестовая папка", &[], rules)])
 }
 
 #[cfg(test)]

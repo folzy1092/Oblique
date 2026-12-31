@@ -2,14 +2,15 @@
 //! Read-only folder tab surface. The integration owns the account worker,
 //! request correlation, dialog metadata and the existing chat-list rendering.
 
-use eframe::egui::{ScrollArea, Ui};
+use crate::model::folders::Plan;
+use eframe::egui::{Align, Id, ScrollArea, Ui, scroll_area::ScrollBarVisibility};
 use oblique_telegram::dialog_mute::{MuteState, UnixTime};
 use oblique_telegram::folder_projection::{
     DialogFacts, DialogMetadata, FolderBook, Kind, LoadStatus, MAX_DIALOGS, Tab, TabId, Visible,
 };
 use oblique_telegram::{Dialog, GroupInfo, GroupKind, NotifyDefaults, PeerId, Scope};
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -20,21 +21,15 @@ pub enum Action {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Surface {
     Hidden,
-    Refresh,
-    Empty,
-    Loading,
     Failure,
     Tabs,
 }
 
 fn surface(book: &FolderBook, scope: Scope) -> Surface {
     match book.status(scope) {
-        LoadStatus::Inactive => Surface::Hidden,
-        LoadStatus::Idle => Surface::Refresh,
-        LoadStatus::Loading => Surface::Loading,
         LoadStatus::Failed => Surface::Failure,
         LoadStatus::Ready if book.tabs(scope).len() > 1 => Surface::Tabs,
-        LoadStatus::Ready => Surface::Empty,
+        _ => Surface::Hidden,
     }
 }
 
@@ -45,7 +40,10 @@ pub(crate) struct FolderState {
     pub unknown: usize,
     pub limited: bool,
     mute_deadline: Option<i64>,
+    /// The last selection had to do without the time.
+    timeless: bool,
     pub(crate) dirty: bool,
+    pub(crate) plan: Plan,
     #[cfg(test)]
     pub(crate) rebuilds: usize,
 }
@@ -58,6 +56,7 @@ impl FolderState {
         self.limited = false;
         self.mute_deadline = None;
         self.dirty = false;
+        self.plan = Plan::default();
     }
 
     pub fn custom(&self, scope: Scope) -> bool {
@@ -87,42 +86,27 @@ impl FolderState {
                 row.activity = None;
             }
             // A common gap can also hide edits to the folder definitions.
-            // Invalidate pending tickets, keep the explicit refresh affordance.
-            self.book.invalidate(scope);
-            self.unknown = 0;
-            self.limited = false;
-            self.mute_deadline = None;
-            self.dirty = false;
+            self.book.outdated(scope);
+            self.plan.outdated();
+            self.dirty = self.custom(scope);
         }
     }
 
-    pub fn project(
-        &mut self,
-        scope: Scope,
-        dialogs: &[Dialog],
-        defaults: NotifyDefaults,
-    ) -> Option<Visible> {
-        self.project_at(scope, dialogs, defaults, current_time())
+    /// Whether the clock alone changes which chats belong to the folder.
+    pub fn time_changes(&self, now: Option<UnixTime>) -> bool {
+        now.is_some_and(|now| {
+            self.timeless || self.mute_deadline.is_some_and(|at| now.seconds() >= at)
+        })
     }
 
-    fn mute_expired_at(&self, now: Option<UnixTime>) -> bool {
-        self.mute_deadline
-            .zip(now)
-            .is_some_and(|(deadline, now)| now.seconds() >= deadline)
-    }
-
-    pub fn mute_expired(&self) -> bool {
-        self.mute_expired_at(current_time())
-    }
-
-    pub fn schedule_mute_refresh(&self, ctx: &eframe::egui::Context) {
-        if let Some((deadline, now)) = self.mute_deadline.zip(current_time()) {
+    pub fn schedule_mute_refresh(&self, ctx: &eframe::egui::Context, now: Option<UnixTime>) {
+        if let Some((deadline, now)) = self.mute_deadline.zip(now) {
             let delay = u64::try_from(deadline.saturating_sub(now.seconds())).unwrap_or_default();
             ctx.request_repaint_after(Duration::from_secs(delay));
         }
     }
 
-    fn project_at(
+    pub fn project(
         &mut self,
         scope: Scope,
         dialogs: &[Dialog],
@@ -143,6 +127,7 @@ impl FolderState {
         }
         let mut next_expiry = None;
         let track_mute = self.book.filters_muted(scope);
+        self.timeless = false;
         let facts: Vec<_> = dialogs
             .iter()
             .map(|d| {
@@ -156,17 +141,25 @@ impl FolderState {
                     Some(_) => Kind::Unknown,
                     None => metadata.map_or(Kind::Unknown, |m| m.kind),
                 };
-                let state = now.map(|now| {
-                    d.mute
-                        .effective(defaults.of(d.peer, d.group.as_deref()), now)
-                });
+                let category = defaults.of(d.peer, d.group.as_deref());
+                // Without the time only a temporary silence is uncertain.
+                let at = now.or_else(|| UnixTime::new(0).ok());
+                let mut state = at.map(|at| d.mute.effective(category, at));
+                if now.is_none() && matches!(state, Some(MuteState::MutedUntil(_))) {
+                    self.timeless |= track_mute;
+                    state = None;
+                }
                 // Hidden muted rows still have a deadline. An ordinary badge
                 // can only request a repaint for rows already visible.
                 if track_mute && let Some(MuteState::MutedUntil(at)) = state {
                     next_expiry =
                         Some(next_expiry.map_or(at.seconds(), |old: i64| old.min(at.seconds())));
                 }
-                let muted = state.and_then(MuteState::is_muted);
+                let muted = if defaults.without_badge(d.peer) {
+                    Some(false)
+                } else {
+                    state.and_then(MuteState::is_muted)
+                };
                 let read = if d.unread > 0 || d.unread_mark == Some(true) {
                     Some(false)
                 } else if d.unread_mark == Some(false) {
@@ -202,41 +195,11 @@ impl FolderState {
     }
 }
 
-fn current_time() -> Option<UnixTime> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .and_then(|n| UnixTime::new(n).ok())
-}
-
 /// Draw above the existing dialog list. A selection does not open a chat or
-/// change its read state. A refresh is an explicit, read-only request.
-/// Keep the ordinary All list accessible while loading/error; apply folder
-/// visibility only from a ready, current snapshot.
+/// change its read state. As in MawGram, nothing is shown without folders.
 pub fn show(ui: &mut Ui, book: &FolderBook, scope: Scope) -> Option<Action> {
     match surface(book, scope) {
         Surface::Hidden => None,
-        Surface::Refresh => ui
-            .small_button("Папки Telegram")
-            .clicked()
-            .then_some(Action::Refresh(scope)),
-        Surface::Empty => {
-            ui.horizontal(|ui| {
-                ui.label("Нет пользовательских папок");
-                ui.small_button("Обновить")
-                    .clicked()
-                    .then_some(Action::Refresh(scope))
-            })
-            .inner
-        }
-        Surface::Loading => {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Загрузка папок…");
-            });
-            None
-        }
         Surface::Failure => {
             ui.horizontal(|ui| {
                 ui.label("Не удалось загрузить папки");
@@ -247,46 +210,96 @@ pub fn show(ui: &mut Ui, book: &FolderBook, scope: Scope) -> Option<Action> {
             .inner
         }
         Surface::Tabs => {
-            let mut action = None;
-            ScrollArea::horizontal()
-                .id_salt(("telegram-folders", scope.account.0, scope.generation))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for tab in book.tabs(scope) {
-                            let id = tab.id();
-                            let title = match tab {
-                                Tab::All => "Все чаты",
-                                Tab::Folder(f) => f.title(),
-                            };
-                            let chosen = book.selected(scope) == Some(id);
-                            let response = ui
-                                .push_id(id, |ui| ui.selectable_label(chosen, title))
-                                .inner;
-                            if response.clicked() {
-                                action = Some(Action::Choose(scope, id));
+            let salt = ("telegram-folders", scope.account.0, scope.generation);
+            let centred = Id::unique(salt).with("centred");
+            let selected = book.selected(scope);
+            let moved = ui.data(|data| data.get_temp(centred)) != Some(selected);
+            ui.scope(|ui| {
+                // The ordinary wheel turns the strip too, there is no bar.
+                ui.style_mut().always_scroll_the_only_direction = true;
+                let mut action = None;
+                ScrollArea::horizontal()
+                    .id_salt(salt)
+                    .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for tab in book.tabs(scope) {
+                                let id = tab.id();
+                                let title = match tab {
+                                    Tab::All => "Все чаты",
+                                    Tab::Folder(f) => f.title(),
+                                };
+                                let chosen = selected == Some(id);
+                                let response = ui
+                                    .push_id(id, |ui| ui.selectable_label(chosen, title))
+                                    .inner;
+                                if chosen && moved {
+                                    response.scroll_to_me(Some(Align::Center));
+                                    ui.data_mut(|data| data.insert_temp(centred, selected));
+                                }
+                                if response.clicked() {
+                                    action = Some(Action::Choose(scope, id));
+                                }
                             }
-                        }
-                        if ui.small_button("Обновить").clicked() {
-                            action = Some(Action::Refresh(scope));
-                        }
-                    })
-                });
-            action
+                        })
+                    });
+                action
+            })
+            .inner
         }
     }
 }
 
-/// The folder list is only as complete as the locally loaded dialog pages.
-/// A zero-row folder is not an authoritative empty server folder.
-pub fn loaded_hint(ui: &mut Ui, unknown: usize, more_pages: bool, limited: bool) {
+/// Three folders over the synthetic chats of the lab.
+#[cfg(feature = "lab")]
+pub(crate) fn fixture(
+    dialogs: &[Dialog],
+) -> (
+    oblique_telegram::folder_projection::FolderSet,
+    Vec<DialogMetadata>,
+) {
+    use oblique_telegram::folder_projection::{Rules, lab_folders};
+    let rules = Rules {
+        exclude_archived: true,
+        ..Rules::default()
+    };
+    let people = Rules {
+        contacts: true,
+        ..rules
+    };
+    let unread = Rules {
+        contacts: true,
+        groups: true,
+        channels: true,
+        exclude_read: true,
+        ..rules
+    };
+    let groups = Rules {
+        groups: true,
+        channels: true,
+        ..rules
+    };
+    let folders = lab_folders(&[
+        ("Личные", &[PeerId(4)], people),
+        ("Группы и каналы", &[], groups),
+        ("Новые", &[], unread),
+    ]);
+    let facts = |dialog: &Dialog| DialogMetadata {
+        peer: dialog.peer,
+        kind: Kind::Contact,
+        has_unread_mention: Some(false),
+        activity: None,
+    };
+    (folders, dialogs.iter().map(facts).collect())
+}
+
+/// Why the open folder may lack chats.
+pub fn hint(ui: &mut Ui, unknown: usize, limited: bool) {
     if limited {
-        ui.small("Слишком много загруженных чатов для безопасного фильтра");
+        ui.small("Слишком много чатов, папка не показана");
     }
     if unknown > 0 {
-        ui.small("Некоторые чаты не удалось отнести к папке");
-    }
-    if more_pages {
-        ui.small("Показаны только загруженные чаты");
+        ui.small("Некоторые чаты пока не удалось отнести к папке");
     }
 }
 
@@ -320,7 +333,7 @@ mod tests {
     use oblique_telegram::{AccountId, folder_projection::Invalid};
 
     #[test]
-    fn only_active_scope_shows_real_loading_and_failure() {
+    fn only_the_active_scope_shows_folders_and_failures() {
         let a = Scope {
             account: AccountId(1),
             generation: 1,
@@ -332,15 +345,90 @@ mod tests {
         let mut book = FolderBook::default();
         assert!(surface(&book, a) == Surface::Hidden);
         assert!(book.activate(a));
-        assert!(surface(&book, a) == Surface::Refresh);
+        // Nothing jumps while the first answer is on its way.
+        assert!(surface(&book, a) == Surface::Hidden);
         let pending = book.begin(a).unwrap();
-        assert!(surface(&book, a) == Surface::Loading);
+        assert!(surface(&book, a) == Surface::Hidden);
         assert!(book.complete(pending, Err(Invalid::Malformed)));
         assert!(surface(&book, a) == Surface::Failure);
         assert!(book.activate(b));
         assert!(surface(&book, a) == Surface::Hidden);
-        assert!(surface(&book, b) == Surface::Refresh);
+        assert!(surface(&book, b) == Surface::Hidden);
     }
+    #[cfg(feature = "lab")]
+    #[test]
+    fn the_strip_turns_with_the_wheel_and_shows_the_open_folder_whole() {
+        use eframe::egui::{self, Event, Pos2, Rect, Vec2, vec2};
+        use oblique_telegram::folder_projection::{Rules, lab_folders};
+        let scope = Scope {
+            account: AccountId(1),
+            generation: 1,
+        };
+        let mut book = FolderBook::default();
+        book.activate(scope);
+        let ticket = book.begin(scope).unwrap();
+        let titles: Vec<_> = (0..12).map(|i| format!("Папка {i:02}")).collect();
+        let folders: Vec<_> = titles
+            .iter()
+            .map(|title| (title.as_str(), &[][..], Rules::default()))
+            .collect();
+        assert!(book.complete(ticket, Ok(lab_folders(&folders))));
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(300., 200.));
+        // The places of the titles which are inside the strip.
+        let frame = |book: &FolderBook, events: Vec<Event>| {
+            let mut places = Vec::new();
+            for events in [events, vec![], vec![], vec![]] {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    predicted_dt: 1.,
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    show(ui, book, scope);
+                });
+                output.textures_delta.clear();
+                places = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => {
+                            Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
+                        }
+                        _ => None,
+                    })
+                    .filter(|(_, rect)| screen.contains_rect(*rect))
+                    .collect();
+            }
+            places
+        };
+        let whole =
+            |places: &[(String, Rect)], title: &str| places.iter().any(|(text, _)| text == title);
+        let start = frame(&book, vec![]);
+        assert!(whole(&start, "Все чаты") && !whole(&start, "Папка 11"));
+        // It is chosen by a key or comes back after a reconnection.
+        let last = book.tabs(scope).last().unwrap().id();
+        assert!(book.choose(scope, last));
+        let end = frame(&book, vec![]);
+        assert!(whole(&end, "Папка 11") && !whole(&end, "Все чаты"));
+        let wheel = |delta: f32| {
+            vec![
+                Event::PointerMoved(Pos2::new(100., 12.)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0., delta),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        // An ordinary wheel, and the choice does not pull the strip back.
+        let turned = frame(&book, wheel(5000.));
+        assert!(whole(&turned, "Все чаты") && !whole(&turned, "Папка 11"));
+    }
+
     #[cfg(feature = "lab")]
     #[test]
     fn hidden_temporarily_muted_dialog_reappears_at_exact_deadline() {
@@ -380,7 +468,7 @@ mod tests {
         let now = |sec| Some(UnixTime::new(sec).unwrap());
         assert!(
             folders
-                .project_at(
+                .project(
                     scope,
                     std::slice::from_ref(&dialog),
                     NotifyDefaults::default(),
@@ -390,16 +478,16 @@ mod tests {
                 .peers
                 .is_empty()
         );
-        assert!(!folders.mute_expired_at(now(100)));
-        assert!(folders.mute_expired_at(now(101)));
+        assert!(!folders.time_changes(now(100)));
+        assert!(folders.time_changes(now(101)));
         assert_eq!(
             folders
-                .project_at(scope, &[dialog], NotifyDefaults::default(), now(101))
+                .project(scope, &[dialog], NotifyDefaults::default(), now(101))
                 .unwrap()
                 .peers,
             vec![peer]
         );
-        assert!(!folders.mute_expired_at(now(101)));
+        assert!(!folders.time_changes(now(101)));
     }
 
     #[cfg(feature = "lab")]
@@ -535,7 +623,7 @@ mod tests {
         };
         let rows = |folder: &mut FolderState, dialog: &Dialog, defaults, time| {
             folder
-                .project_at(scope, std::slice::from_ref(dialog), defaults, time)
+                .project(scope, std::slice::from_ref(dialog), defaults, time)
                 .unwrap()
         };
         assert_eq!(
@@ -568,7 +656,7 @@ mod tests {
                 .peers
                 .is_empty()
         );
-        assert!(folders.mute_expired_at(now(101)));
+        assert!(folders.time_changes(now(101)));
         assert_eq!(
             rows(&mut folders, &dialog, temporary, now(101)).peers,
             vec![peer]
@@ -756,18 +844,18 @@ mod tests {
         };
         let now = Some(UnixTime::new(100).unwrap());
         let visible = folders
-            .project_at(scope, std::slice::from_ref(&dialog), defaults, now)
+            .project(scope, std::slice::from_ref(&dialog), defaults, now)
             .unwrap();
         assert!(visible.peers.is_empty());
         assert_eq!(visible.unknown, 1);
         dialog.mute = DialogMute::Explicit(MuteSetting::Audible);
-        let visible = folders.project_at(scope, &[dialog], defaults, now).unwrap();
+        let visible = folders.project(scope, &[dialog], defaults, now).unwrap();
         assert_eq!(visible.peers, vec![peer]);
     }
 
     #[cfg(feature = "lab")]
     #[test]
-    fn scoped_history_gap_removes_only_unconfirmed_mentions_and_all_gap_revokes_tabs() {
+    fn a_history_gap_makes_facts_uncertain_and_a_common_one_reads_the_folders_again() {
         use oblique_telegram::{
             Command, Event,
             dialog_mute::{DialogMute, MuteSetting},
@@ -836,20 +924,17 @@ mod tests {
         let pending = model.folders.book.begin(scope).unwrap();
         model.commands.clear();
         model.ingest(scope, Event::HistoryReset { peer: None });
-        assert!(surface(&model.folders.book, scope) == Surface::Refresh);
-        assert!(!model.folders.custom(scope));
+        // The last known folders stay on the screen, but not what they knew.
+        assert!(surface(&model.folders.book, scope) == Surface::Tabs);
+        assert!(model.folders.custom(scope));
+        model.prepare_folder_frame();
+        assert!(model.filtered.is_empty() && model.folders.unknown == 2);
         assert!(
             model
                 .folders
                 .metadata
                 .values()
                 .all(|r| r.activity.is_none() && r.has_unread_mention.is_none())
-        );
-        assert!(
-            !model
-                .commands
-                .iter()
-                .any(|c| matches!(c, Command::Folders { .. }))
         );
         model.ingest(
             scope,
@@ -859,8 +944,10 @@ mod tests {
                 metadata: vec![data(a), data(b)],
             },
         );
-        assert!(surface(&model.folders.book, scope) == Surface::Refresh);
         assert!(model.folders.metadata[&a].activity.is_none());
+        model.commands.clear();
+        model.request_folders();
+        assert!(matches!(&model.commands[..], [Command::Folders { ticket }] if *ticket != pending));
     }
 
     #[cfg(feature = "lab")]

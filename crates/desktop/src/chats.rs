@@ -504,32 +504,22 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
         m.folder_action(action);
     }
     let custom = m.folders.custom(m.scope);
+    // A folder also takes chats from the archive.
+    let page = if custom { m.folder_page() } else { m.page() };
     if custom {
-        m.folders.schedule_mute_refresh(ui.ctx());
-        crate::folder_view::loaded_hint(
-            ui,
-            m.folders.unknown,
-            m.pages.iter().any(|page| *page != DialogPage::End),
-            m.folders.limited,
-        );
-        if m.pages[1] == DialogPage::Loading {
-            ui.small("Загрузка архивных чатов…");
-        } else if m.pages[1] != DialogPage::End
-            && ui.small_button("Загрузить ещё архивные чаты").clicked()
-        {
-            m.request_folder_archive();
-        }
+        m.folders.schedule_mute_refresh(ui.ctx(), m.folder_time());
+        crate::folder_view::hint(ui, m.folders.unknown, m.folders.limited);
     }
     if m.split_pick {
         ui.colored_label(p.primary, "Выберите второй чат");
     }
-    if m.filtered.is_empty() && m.page() != DialogPage::Loading {
-        if custom {
-            ui.label("Среди загруженных чатов нет совпадений в папке");
-        } else if let Some(text) = filters::empty(m) {
+    if m.filtered.is_empty() && page != DialogPage::Loading {
+        if let Some(text) = filters::empty(m) {
             ui.label(text);
-        } else if m.page() == DialogPage::End {
-            ui.label(if m.archived {
+        } else if page == DialogPage::End && !m.folders.limited {
+            ui.label(if custom {
+                "В этой папке нет чатов"
+            } else if m.archived {
                 "В архиве нет чатов"
             } else {
                 "Диалоги не найдены"
@@ -544,7 +534,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let mut mute = None;
     let n = m.filtered.len();
     let mut mutes = dialog_mute::Badges::new(&m.clock);
-    let rows = n + usize::from(m.page() != DialogPage::End);
+    let rows = n + usize::from(page != DialogPage::End);
     let salt = crate::folder_view::ScrollSalt {
         scope: m.scope,
         archived: m.archived,
@@ -581,16 +571,20 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                 m.prefetch_dialogs(range.end);
                 for row in range {
                     if row == n {
-                        if m.page() == DialogPage::Loading {
+                        if page == DialogPage::Loading {
                             ui.spinner();
                         } else {
-                            let label = if m.page() == DialogPage::Retry {
+                            let label = if page == DialogPage::Retry {
                                 "Повторить загрузку"
                             } else {
                                 "Ещё диалоги"
                             };
                             if p.action(ui, label, false).clicked() {
-                                m.request_dialogs();
+                                if custom {
+                                    m.request_folder_page();
+                                } else {
+                                    m.request_dialogs();
+                                }
                             }
                         }
                         continue;

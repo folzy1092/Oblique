@@ -35,6 +35,9 @@ ROUTES = {
     "people_search.rs": "contacts.resolveUsername",
     "contact_edit.rs": "contacts.addContact contacts.deleteContacts",
     "peer_dialog.rs": "messages.getPeerDialogs",
+    "folder_projection.rs": """
+        messages.getDialogFilters updateDialogFilter updateDialogFilterOrder updateDialogFilters
+    """,
     "actions.rs": """
         messages.getMessages channels.getMessages messages.editMessage messages.deleteMessages
         messages.toggleDialogPin folders.editPeerFolders

@@ -453,6 +453,20 @@ async fn wait_until(deadline: Option<Instant>) {
     }
 }
 
+/// The trouble of a request which nobody has asked for. It must not take the
+/// account offline: a later command finds a dead connection.
+fn passing(error: Failure) -> bool {
+    matches!(
+        error,
+        Failure::Server
+            | Failure::Timeout
+            | Failure::Protocol
+            | Failure::Unsupported
+            | Failure::Offline
+            | Failure::Proxy
+    )
+}
+
 impl<'a> Connected<'a> {
     fn new(account: &'a Account, mut wire: Wire, outbox: Outbox) -> Self {
         wire.limits = outbox.limits().clone();
@@ -840,45 +854,54 @@ impl<'a> Connected<'a> {
                     .owner()?
                     .map(PeerId)
                     .ok_or(Failure::Identity)?;
-                // A malformed/unsupported folder definition is a scoped
-                // read failure, not a reason to discard an authorized account.
-                let result = match self
-                    .wire
-                    .checked(&crate::folder_projection::request())
-                    .await
-                {
+                // Nobody asks for this request, so its trouble must not take the
+                // account offline, and the next command must not wait long.
+                let request = crate::folder_projection::request();
+                let reply = tokio::time::timeout(
+                    crate::notify_defaults::PATIENCE,
+                    self.wire.checked(&request),
+                );
+                let result = match reply.await.unwrap_or(Err(Failure::Timeout)) {
                     Ok(response) => crate::folder_projection::FolderSet::from_tl(response, own)
                         .map_err(|_| Failure::Protocol),
-                    Err(error @ (Failure::Protocol | Failure::Unsupported)) => Err(error),
+                    Err(error) if passing(error) => Err(error),
                     Err(error) => return Err(error),
                 };
-                let metadata = if result.is_ok() {
-                    // Only a subsequent explicit refresh can revisit a small
-                    // fair batch of already-loaded unresolved dialog facts.
-                    if self.folders_requested {
-                        let requested = self.folder_metadata.unknown_batch();
-                        if !requested.is_empty() {
-                            match chats::refresh_folder_metadata(&self.wire, &requested).await {
-                                Ok(rows) => self.folder_metadata.refresh(&requested, rows),
-                                Err(
-                                    Failure::Protocol
-                                    | Failure::Unsupported
-                                    | Failure::UnknownPeer
-                                    | Failure::Denied,
-                                ) => {}
-                                Err(error) => return Err(error),
-                            }
-                        }
-                    }
-                    self.folders_requested = true;
+                let known = result.is_ok();
+                let metadata = if known {
                     self.folder_metadata.snapshot()
                 } else {
                     Vec::new()
                 };
-                Event::Folders {
-                    ticket,
-                    result,
-                    metadata,
+                self.account
+                    .emit(Event::Folders {
+                        ticket,
+                        result,
+                        metadata,
+                    })
+                    .await?;
+                // A repeated request also reads a small, fair batch of loaded
+                // chats again whose facts have become uncertain.
+                let again = known && std::mem::replace(&mut self.folders_requested, true);
+                let requested = if again {
+                    self.folder_metadata.unknown_batch()
+                } else {
+                    Vec::new()
+                };
+                if requested.is_empty() {
+                    return Ok(());
+                }
+                let rows = tokio::time::timeout(
+                    crate::notify_defaults::PATIENCE,
+                    chats::refresh_folder_metadata(&self.wire, &requested),
+                );
+                match rows.await.unwrap_or(Err(Failure::Timeout)) {
+                    Ok(rows) => {
+                        Event::FolderMetadata(self.folder_metadata.refresh(&requested, rows))
+                    }
+                    Err(Failure::UnknownPeer | Failure::Denied) => return Ok(()),
+                    Err(error) if passing(error) => return Ok(()),
+                    Err(error) => return Err(error),
                 }
             }
             Command::NotifyDefaults => {
@@ -889,15 +912,7 @@ impl<'a> Connected<'a> {
                 }
                 match self.notify_defaults.load(&self.wire, &self.mutes).await {
                     Ok(event) => event,
-                    // Nobody asked for this request, so its trouble must not take
-                    // the account offline. A later command finds a dead connection.
-                    Err(
-                        error @ (Failure::Server
-                        | Failure::Timeout
-                        | Failure::Protocol
-                        | Failure::Offline
-                        | Failure::Proxy),
-                    ) => Event::NotifyDefaultsFailed(error),
+                    Err(error) if passing(error) => Event::NotifyDefaultsFailed(error),
                     Err(error) => return Err(error),
                 }
             }

@@ -326,9 +326,11 @@ fn scope_switch_refresh_cancel_and_late_results() {
             .peers,
         vec![PeerId(3)]
     );
+    // The last known folders stay until the next answer.
     let refreshing = book.begin(a).unwrap();
-    assert!(book.tabs(a).is_empty());
-    assert!(book.visible(a, &[]).is_none());
+    assert!(book.loading(a) && !book.loading(b));
+    assert_eq!(book.tabs(a).len(), 2);
+    assert_eq!(book.selected(a), Some(TabId::Folder(2)));
     assert!(book.cancel(refreshing));
     assert!(!book.complete(refreshing, Ok(project(Vec::new()))));
     let late = book.begin(a).unwrap();
@@ -362,6 +364,11 @@ fn refresh_preserves_selected_folder_only_if_still_authoritative() {
         refresh,
         Ok(project(vec![e::DialogFilter::Filter(filter(2))]))
     ));
+    assert_eq!(book.selected(scope), Some(TabId::Folder(2)));
+    // A refused refresh changes nothing.
+    let refused = book.begin(scope).unwrap();
+    assert!(book.complete(refused, Err(Invalid::Malformed)));
+    assert_eq!(book.status(scope), LoadStatus::Ready);
     assert_eq!(book.selected(scope), Some(TabId::Folder(2)));
     let removed = book.begin(scope).unwrap();
     assert!(book.complete(removed, Ok(project(Vec::new()))));
@@ -453,9 +460,44 @@ fn same_scope_reauthorization_does_not_reuse_old_request_and_invalidates() {
     assert!(book.complete(new, Ok(project(vec![e::DialogFilter::Filter(filter(2))]))));
     assert!(book.choose(a, TabId::Folder(2)));
     assert!(!book.is_pinned(a, PeerId(3)));
-    book.invalidate(a);
-    assert_eq!(book.status(a), LoadStatus::Idle);
-    assert!(book.tabs(a).is_empty());
+    // An answer from before the change is not the new state.
+    let old = book.begin(a).unwrap();
+    book.outdated(a);
+    assert!(!book.loading(a) && !book.complete(old, Ok(project(Vec::new()))));
+    assert_eq!(book.selected(a), Some(TabId::Folder(2)));
+}
+
+#[test]
+fn the_open_folder_returns_after_a_lost_connection_unless_another_view_was_chosen() {
+    let a = scope(1, 1);
+    let folders = || Ok(project(vec![e::DialogFilter::Filter(filter(2))]));
+    let load = |book: &mut FolderBook| {
+        assert!(book.activate(a));
+        let ticket = book.begin(a).unwrap();
+        assert!(book.complete(ticket, folders()));
+        book.selected(a)
+    };
+    let mut book = FolderBook::default();
+    assert_eq!(load(&mut book), Some(TabId::All));
+    assert!(book.choose(a, TabId::Folder(2)));
+    // Twice: the second attempt to connect has failed as well.
+    book.suspend(a);
+    book.suspend(a);
+    assert_eq!(book.selected(a), None);
+    assert_eq!(load(&mut book), Some(TabId::Folder(2)));
+    book.suspend(a);
+    book.choose_standard(a);
+    assert_eq!(load(&mut book), Some(TabId::All));
+    assert!(book.choose(a, TabId::Folder(2)));
+    book.suspend(a);
+    book.forget_choice();
+    assert_eq!(load(&mut book), Some(TabId::All));
+    assert!(book.choose(a, TabId::Folder(2)));
+    book.suspend(a);
+    assert!(book.activate(scope(1, 2)));
+    let ticket = book.begin(scope(1, 2)).unwrap();
+    assert!(book.complete(ticket, folders()));
+    assert_eq!(book.selected(scope(1, 2)), Some(TabId::All));
 }
 
 #[test]
@@ -524,16 +566,17 @@ fn explicit_standard_navigation_during_refresh_does_not_restore_old_folder() {
     );
     book.choose(a, TabId::Folder(2));
     let refresh = book.begin(a).unwrap();
-    assert!(book.tabs(a).is_empty());
     book.choose_standard(a);
     assert!(book.complete(
         refresh,
         Ok(project(vec![e::DialogFilter::Filter(filter(2))]))
     ));
     assert_eq!(book.selected(a), Some(TabId::All));
-    assert!(!book.filters_muted(a));
+    assert!(!book.filters_muted(a) && !book.needs_archive(a));
     assert!(book.choose(a, TabId::Folder(2)));
     assert!(book.filters_muted(a));
+    // Its rules leave out archived chats.
+    assert!(!book.needs_archive(a));
 }
 
 #[cfg(feature = "lab")]
@@ -620,7 +663,7 @@ fn explicit_refresh_batches_are_bounded_fair_and_only_existing_peers_update() {
     assert!(!first.iter().any(|id| second.contains(id)));
     let last = cache.unknown_batch();
     assert_eq!(last[0], PeerId(65));
-    cache.refresh(
+    let fresh = cache.refresh(
         &[PeerId(65)],
         vec![
             DialogMetadata {
@@ -637,6 +680,7 @@ fn explicit_refresh_batches_are_bounded_fair_and_only_existing_peers_update() {
             },
         ],
     );
+    assert!(fresh.len() == 1 && fresh[0].peer == PeerId(65));
     let rows = cache.snapshot();
     assert_eq!(rows.len(), 65);
     let found = rows.iter().find(|row| row.peer == PeerId(65)).unwrap();
