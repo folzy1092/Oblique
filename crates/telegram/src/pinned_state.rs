@@ -156,6 +156,17 @@ impl Pins {
         if self.pending != Some(ticket) {
             return false;
         }
+        // A well-formed ordinary deletion unrelated to every shown ID is
+        // not an invalidation of this panel. An unknown new pin still is.
+        if delta != Delta::Pin
+            && self.pending.is_none()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| !s.ids.iter().any(|id| unique.contains(id)))
+        {
+            return true;
+        }
         self.pending = None;
         self.needs_refresh = true;
         if let Some(snapshot) = &mut self.snapshot {

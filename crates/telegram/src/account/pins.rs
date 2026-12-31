@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Two explicit weakly-leased pinned bars. Ordered worker data, IDs only.
+//! Two explicit weakly-leased pinned bars. Ordered IDs and bounded previews.
 use super::Connected;
 use crate::pinned_state::actor::{self, Actor};
 use crate::{Event, Failure, GroupAction, GroupInfo, GroupKind, MessageId, PeerId, Scope, chats};
@@ -32,16 +32,20 @@ impl ActivePins {
             .snapshot(self.scope, true)
             .map_or((None, false), |s| {
                 (
-                    Some(s.ids().iter().copied().map(MessageId).collect()),
+                    Some(s.ids().iter().copied().map(MessageId).collect::<Vec<_>>()),
                     s.complete(),
                 )
             });
+        let rows = ids
+            .as_deref()
+            .map_or_else(Vec::new, |ids| self.state.previews(ids));
         Event::Pins {
             scope: self.scope,
             pane: self.pane,
             request: self.request,
             peer: self.peer,
             ids,
+            rows,
             complete,
             needs_refresh: self.state.needs_refresh(),
         }
@@ -63,6 +67,7 @@ impl ActivePins {
             request,
             peer: self.peer,
             ids: None,
+            rows: Vec::new(),
             complete: false,
             needs_refresh: false,
         }
@@ -147,6 +152,7 @@ impl Connected<'_> {
                     request,
                     peer,
                     ids: None,
+                    rows: Vec::new(),
                     complete: false,
                     needs_refresh: true,
                 })
@@ -183,12 +189,7 @@ impl Connected<'_> {
         // other pane, even if its own previously validated snapshot survived.
         if matches!(
             &result,
-            Err(Failure::Denied
-                | Failure::UnknownPeer
-                | Failure::Changed
-                | Failure::Unsupported
-                | Failure::Protocol
-                | Failure::Revoked)
+            Err(Failure::Denied | Failure::UnknownPeer | Failure::Changed | Failure::Revoked)
         ) {
             self.invalidate_pin_search_authority(peer);
             self.pins_reset(Some(peer)).await?;
@@ -231,7 +232,9 @@ impl Connected<'_> {
         }
         match result {
             Ok(()) => Ok(()),
-            Err(error @ (Failure::Busy | Failure::Timeout | Failure::Slow)) => {
+            Err(
+                error @ (Failure::Busy | Failure::Timeout | Failure::Slow | Failure::Unconfirmed),
+            ) => {
                 if positive_lease {
                     self.account
                         .emit(Event::PinsFailed {
@@ -357,24 +360,23 @@ impl Connected<'_> {
         updates: impl Iterator<Item = &'a e::Update>,
     ) -> Result<(), Failure> {
         let mut changed = [false; 2];
-        let mut fault = None;
         for update in updates {
             for (i, slot) in self.pins.iter_mut().enumerate() {
                 if slot.as_ref().is_some_and(|a| a.lease.strong_count() == 0) {
                     *slot = None;
                 }
                 let Some(active) = slot else { continue };
+                let before = active.footprint();
                 match update {
                     e::Update::PinnedMessages(_)
                     | e::Update::PinnedChannelMessages(_)
                     | e::Update::DeleteMessages(_)
                     | e::Update::DeleteChannelMessages(_) => {
                         match active.state.update(active.scope, true, update) {
-                            Ok(was) => changed[i] |= was,
-                            Err(error) => {
+                            Ok(_) => (),
+                            Err(_) => {
                                 active.state.revoke();
                                 changed[i] = true;
-                                fault = Some(error);
                             }
                         }
                     }
@@ -386,7 +388,11 @@ impl Connected<'_> {
                             e::Update::EditChannelMessage(u) => &u.message,
                             _ => continue,
                         };
-                        if !actor::visible(raw, &self.restrictions) {
+                        let edited = matches!(
+                            update,
+                            e::Update::EditMessage(_) | e::Update::EditChannelMessage(_)
+                        );
+                        if edited || !actor::visible(raw, &self.restrictions) {
                             let (peer, id) = chats::row_key(raw);
                             if let Some(peer) = peer {
                                 match chats::peer_id(peer) {
@@ -406,6 +412,7 @@ impl Connected<'_> {
                         }
                     }
                 }
+                changed[i] |= active.footprint() != before;
             }
         }
         for (i, slot) in self.pins.iter_mut().enumerate() {
@@ -415,6 +422,6 @@ impl Connected<'_> {
                 self.account.emit(active.snapshot()).await?;
             }
         }
-        fault.map_or(Ok(()), Err)
+        Ok(())
     }
 }

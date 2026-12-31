@@ -547,6 +547,21 @@ pub enum Auth {
     Authorized,
 }
 
+/// Text-only, bounded presentation for an admitted pinned ID. No sender, media,
+/// entities, actions or peer metadata cross this separate read-only boundary.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PinPreview {
+    pub id: MessageId,
+    pub text: String,
+}
+impl std::fmt::Debug for PinPreview {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("PinPreview")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 pub enum Event {
     /// A delayed common difference is independent of foreground actions.
     SyncDelayed(bool),
@@ -751,7 +766,7 @@ pub enum Event {
         error: Failure,
         retryable: bool,
     },
-    /// Read-only pin IDs, never message bodies. Unknown is distinct from empty.
+    /// Read-only pin IDs with bounded admitted text previews. Unknown differs from empty.
     /// Ordered invalidations carry the last request ID, not a new request.
     Pins {
         scope: Scope,
@@ -759,6 +774,7 @@ pub enum Event {
         request: u64,
         peer: PeerId,
         ids: Option<Vec<MessageId>>,
+        rows: Vec<PinPreview>,
         complete: bool,
         needs_refresh: bool,
     },

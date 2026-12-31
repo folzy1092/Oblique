@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Scoped read-only pin-bar worker adapter. Not registered in the actor yet.
+//! Scoped read-only pin-bar worker adapter.
 //! The caller owns the current authenticated Scope, the ordered update stream,
 //! the known restrictions and the desktop's visibility policy. Never hold a
 //! strong view ticket across an await and never mark history as read.
-//! No message bodies, raw totals, channel/forum threads or mutation RPCs leave
+//! Only bounded admitted text previews, no raw totals, media or mutation RPCs leave
 //! this adapter. A visible panel may explicitly refresh after a delta/failure.
 
 use super::{
@@ -11,8 +11,9 @@ use super::{
     wire::{self, Pages, Step},
 };
 use crate::{
-    Failure, GroupAction, GroupInfo, GroupKind, PeerId, Scope, chats, content::Restriction,
-    wire::Wire,
+    Failure, GroupAction, GroupInfo, GroupKind, MessageId, PeerId, PinPreview, Scope, chats,
+    content::Restriction,
+    wire::{CheckedReadError, Wire},
 };
 use grammers_client::tl::{enums as e, functions as f};
 use grammers_session::types::PeerInfo;
@@ -26,6 +27,7 @@ pub(crate) struct Actor {
     owner: i64,
     ticket: Weak<()>,
     pins: Pins,
+    previews: Vec<PinPreview>,
 }
 
 pub(crate) fn key(scope: Scope, peer: PeerId) -> Option<Key> {
@@ -37,6 +39,54 @@ pub(crate) fn key(scope: Scope, peer: PeerId) -> Option<Key> {
         Kind::Channel
     };
     Key::new(scope.account.0, scope.generation, peer.0, kind)
+}
+
+// An unsupported or unverified payload belongs to this read, not to the
+// connection. Transport/auth failures keep their original classification.
+fn read_error(error: CheckedReadError) -> Failure {
+    match error {
+        CheckedReadError::Transport(error) => error,
+        CheckedReadError::Payload(_) => Failure::Unconfirmed,
+    }
+}
+
+fn semantic(error: Failure) -> Failure {
+    if error == Failure::Protocol {
+        Failure::Unconfirmed
+    } else {
+        error
+    }
+}
+
+fn preview(
+    raw: &e::Message,
+    peer: PeerId,
+    known: &chats::PrivateRestrictions,
+) -> Option<PinPreview> {
+    let e::Message::Message(m) = raw else {
+        return None;
+    };
+    if !visible(raw, known) || chats::peer_id(&m.peer_id).ok()? != peer {
+        return None;
+    }
+    // Never reveal hidden text (including spoiler captions). A media-only
+    // pin receives the normal generic label and remains navigable by its ID.
+    let hidden = m.media.is_some()
+        || m.entities.as_ref().is_some_and(|entities| {
+            entities
+                .iter()
+                .any(|e| matches!(e, e::MessageEntity::Spoiler(_)))
+        });
+    let text = if hidden {
+        String::new()
+    } else {
+        m.message.chars().filter(|c| !c.is_control() && !matches!(*c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            .take(160).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    Some(PinPreview {
+        id: MessageId(m.id),
+        text,
+    })
 }
 
 fn transient(error: &Failure) -> bool {
@@ -82,8 +132,11 @@ fn exact_group(chats: &[e::Chat], peer: PeerId, kind: Kind) -> Result<&e::Chat, 
     let mut matched = chats
         .iter()
         .filter(|c| PeerInfo::from(*c).id().bot_api_dialog_id() == Some(peer.0));
-    let raw = matched.next().ok_or(Failure::Denied)?;
-    if matched.next().is_some() || !readable_group(raw, kind) {
+    let raw = matched.next().ok_or(Failure::Unconfirmed)?;
+    if matched.next().is_some() {
+        return Err(Failure::Unconfirmed);
+    }
+    if !readable_group(raw, kind) {
         return Err(Failure::Denied);
     }
     Ok(raw)
@@ -120,19 +173,25 @@ fn page_rights(response: &e::messages::Messages, peer: PeerId, kind: Kind) -> Re
     }
     if kind == Kind::User {
         let mut matching = users.iter().filter(|u| u.id() == peer.0);
-        if let Some(raw) = matching.next()
-            && (matching.next().is_some() || !allowed_user(raw, peer))
-        {
-            return Err(Failure::Denied);
+        if let Some(raw) = matching.next() {
+            if matching.next().is_some() {
+                return Err(Failure::Unconfirmed);
+            }
+            if !allowed_user(raw, peer) {
+                return Err(Failure::Denied);
+            }
         }
     } else {
         let mut matching = chats
             .iter()
             .filter(|c| PeerInfo::from(*c).id().bot_api_dialog_id() == Some(peer.0));
-        if let Some(raw) = matching.next()
-            && (matching.next().is_some() || !readable_group(raw, kind))
-        {
-            return Err(Failure::Denied);
+        if let Some(raw) = matching.next() {
+            if matching.next().is_some() {
+                return Err(Failure::Unconfirmed);
+            }
+            if !readable_group(raw, kind) {
+                return Err(Failure::Denied);
+            }
         }
     }
     Ok(())
@@ -149,6 +208,7 @@ impl Actor {
             owner,
             ticket,
             pins: Pins::new(key(scope, peer)?),
+            previews: Vec::new(),
         })
     }
 
@@ -179,6 +239,13 @@ impl Actor {
 
     pub(crate) fn revoke(&mut self) {
         self.pins.revoke();
+        self.previews.clear();
+    }
+
+    pub(crate) fn previews(&self, ids: &[MessageId]) -> Vec<PinPreview> {
+        ids.iter()
+            .filter_map(|id| self.previews.iter().find(|r| r.id == *id).cloned())
+            .collect()
     }
 
     pub(crate) fn snapshot(&mut self, current: Scope, admitted: bool) -> Option<&Snapshot> {
@@ -208,12 +275,24 @@ impl Actor {
         {
             return Ok(false);
         }
-        wire::update(
+        let result = wire::update(
             &mut self.pins,
             key(current, self.peer).ok_or(Failure::Stale)?,
             true,
             raw,
-        )
+        );
+        self.prune_previews();
+        result
+    }
+
+    fn prune_previews(&mut self) {
+        let key = self.pins.key;
+        if let Some(snapshot) = self.pins.shown(key, true) {
+            self.previews
+                .retain(|row| snapshot.ids().contains(&row.id.0));
+        } else {
+            self.previews.clear();
+        }
     }
 
     /// The account already processed and validated ordered deletion events.
@@ -241,7 +320,9 @@ impl Actor {
         } else {
             UpdateKind::Ordinary
         };
-        self.pins.apply_delta(key, kind, Delta::Delete, ids)
+        let changed = self.pins.apply_delta(key, kind, Delta::Delete, ids);
+        self.prune_previews();
+        changed
     }
 
     /// A known newly hidden/withdrawn/protected row must disappear immediately.
@@ -260,7 +341,9 @@ impl Actor {
             UpdateKind::Ordinary
         };
         let key = self.pins.key;
-        self.pins.apply_delta(key, kind, Delta::Delete, &[id])
+        let changed = self.pins.apply_delta(key, kind, Delta::Delete, &[id]);
+        self.prune_previews();
+        changed
     }
 
     async fn rights(
@@ -274,12 +357,13 @@ impl Actor {
         self.gate(wire, current, admitted).await?;
         let input: e::InputPeer = target.into();
         // Validate the resolved kind & ID even before fetching full rights.
-        wire::request(self.pins.key, input.clone(), 0)?;
+        wire::request(self.pins.key, input.clone(), 0).map_err(semantic)?;
         match self.pins.key.kind {
             Kind::User => {
                 let e::users::UserFull::Full(full) = wire
-                    .checked(&f::users::GetFullUser { id: target.into() })
-                    .await?;
+                    .checked_read_origin(&f::users::GetFullUser { id: target.into() })
+                    .await
+                    .map_err(read_error)?;
                 self.gate(wire, current, admitted).await?;
                 let e::UserFull::Full(info) = full.full_user;
                 let e::PeerSettings::Settings(settings) = &info.settings;
@@ -298,9 +382,13 @@ impl Actor {
                     wire.sharing.full(&info);
                 }
                 if full.users.len() > 10_000
-                    || !matched.is_some_and(|u| allowed_user(u, self.peer))
                     || !unique
                     || info.id != self.peer.0
+                    || !matches!(matched, Some(e::User::User(u)) if !u.min)
+                {
+                    return Err(Failure::Unconfirmed);
+                }
+                if !matched.is_some_and(|u| allowed_user(u, self.peer))
                     || info.blocked
                     || info.bot_info.is_some()
                     || info.contact_require_premium
@@ -318,10 +406,12 @@ impl Actor {
             }
             Kind::BasicGroup => {
                 let chat_id = self.peer.0.checked_neg().ok_or(Failure::Denied)?;
-                let e::messages::ChatFull::Full(full) =
-                    wire.checked(&f::messages::GetFullChat { chat_id }).await?;
+                let e::messages::ChatFull::Full(full) = wire
+                    .checked_read_origin(&f::messages::GetFullChat { chat_id })
+                    .await
+                    .map_err(read_error)?;
                 self.gate(wire, current, admitted).await?;
-                exact_group(&full.chats, self.peer, Kind::BasicGroup)?;
+                exact_group(&full.chats, self.peer, Kind::BasicGroup).map_err(semantic)?;
                 let e::ChatFull::Full(info) = full.full_chat else {
                     return Err(Failure::Denied);
                 };
@@ -349,10 +439,12 @@ impl Actor {
             Kind::Channel => {
                 let channel = target.into();
                 let e::messages::ChatFull::Full(full) = wire
-                    .checked(&f::channels::GetFullChannel { channel })
-                    .await?;
+                    .checked_read_origin(&f::channels::GetFullChannel { channel })
+                    .await
+                    .map_err(read_error)?;
                 self.gate(wire, current, admitted).await?;
-                let e::Chat::Channel(chat) = exact_group(&full.chats, self.peer, Kind::Channel)?
+                let e::Chat::Channel(chat) =
+                    exact_group(&full.chats, self.peer, Kind::Channel).map_err(semantic)?
                 else {
                     return Err(Failure::Denied);
                 };
@@ -393,6 +485,7 @@ impl Actor {
                     && self.gate(wire, current, admitted).await.is_ok()
                 {
                     self.pins.fail(ticket);
+                    self.prune_previews();
                 } else {
                     self.revoke();
                 }
@@ -418,18 +511,36 @@ impl Actor {
         let key = self.pins.key;
         let mut pages = Pages::start(&mut self.pins, key, true).ok_or(Failure::Stale)?;
         let mut offset = 0;
+        let mut previews = Vec::new();
         loop {
             let result = async {
                 self.gate(wire, current, admitted).await?;
-                let request = wire::request(key, input.clone(), offset)?;
-                let response = wire.checked(&request).await?;
+                let request = wire::request(key, input.clone(), offset).map_err(semantic)?;
+                let response = wire
+                    .checked_read_origin(&request)
+                    .await
+                    .map_err(read_error)?;
                 self.gate(wire, current, admitted).await?;
-                page_rights(&response, self.peer, key.kind)?;
+                page_rights(&response, self.peer, key.kind).map_err(semantic)?;
                 // Accept the validated page before another await, so any
                 // newly hidden row is removed from the previous snapshot now.
-                pages.accept(&mut self.pins, key, true, offset, &response, |raw| {
-                    visible(raw, known)
-                })
+                let step = pages
+                    .accept(&mut self.pins, key, true, offset, &response, |raw| {
+                        visible(raw, known)
+                    })
+                    .map_err(semantic)?;
+                let rows = match &response {
+                    e::messages::Messages::Messages(p) => &p.messages,
+                    e::messages::Messages::Slice(p) => &p.messages,
+                    e::messages::Messages::ChannelMessages(p) => &p.messages,
+                    _ => return Err(Failure::Unconfirmed),
+                };
+                previews.extend(
+                    rows.iter()
+                        .filter_map(|raw| preview(raw, self.peer, known))
+                        .filter(|row| pages.admitted(row.id.0)),
+                );
+                Ok(step)
             }
             .await;
             match result {
@@ -449,6 +560,7 @@ impl Actor {
                                 && self.gate(wire, current, admitted).await.is_ok()
                             {
                                 pages.fail(&mut self.pins, key, true);
+                                self.prune_previews();
                             } else {
                                 self.revoke();
                             }
@@ -457,7 +569,11 @@ impl Actor {
                     }
                     match step {
                         Step::Continue(next) => offset = next,
-                        Step::Finished => return Ok(()),
+                        Step::Finished => {
+                            self.previews = previews;
+                            self.prune_previews();
+                            return Ok(());
+                        }
                     }
                 }
                 Err(error) => {
@@ -465,6 +581,7 @@ impl Actor {
                     // current lease can preserve the last validated snapshot.
                     if transient(&error) && self.gate(wire, current, admitted).await.is_ok() {
                         pages.fail(&mut self.pins, key, true);
+                        self.prune_previews();
                     } else {
                         self.revoke();
                     }

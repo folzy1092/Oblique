@@ -48,6 +48,7 @@ fn snapshot(
         request: got_request,
         peer,
         ids: got,
+        rows,
         complete: full,
         needs_refresh,
     } = event
@@ -63,6 +64,11 @@ fn snapshot(
         ids.map(|ids| ids.iter().copied().map(MessageId).collect())
     );
     assert_eq!((full, needs_refresh), (complete, refresh));
+    assert!(
+        rows.iter()
+            .all(|row| got.as_ref().is_some_and(|ids| ids.contains(&row.id))
+                && row.text.chars().count() <= 160)
+    );
 }
 fn pin(pinned: bool, ids: Vec<i32>) -> e::Update {
     t::UpdatePinnedMessages {
@@ -348,4 +354,78 @@ async fn pinned_revoked_view_and_wrong_scope_do_not_dispatch() {
     }
     assert_eq!(c.execute(cmd).await, Err(Failure::Stale));
     assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn pinned_unloaded_previews_are_admitted_atomically_and_never_leak_hidden_rows() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut visible = text(9);
+    visible.message = "old pinned message".into();
+    let mut protected = text(8);
+    protected.message = "hidden fixture".into();
+    protected.noforwards = true;
+    let mut spoof = text(7);
+    spoof.message = "second visible".into();
+    let raw = shot::batch(vec![visible, protected, spoof]);
+    let script = scripted(vec![
+        (USER, Ok(documents::full(false))),
+        (SEARCH, Ok(raw)),
+        (USER, Ok(documents::full(false))),
+    ]);
+    let mut c = authorized_fixture(&a, script).await;
+    let lease = Arc::new(());
+    c.execute(open(0, 1, &lease)).await.unwrap();
+    let event = loop {
+        let e = events.try_recv().unwrap();
+        if !matches!(&e, Event::Sharing(_)) {
+            break e;
+        }
+    };
+    let Event::Pins {
+        ids: Some(ids),
+        rows,
+        complete,
+        ..
+    } = event
+    else {
+        panic!("expected admitted pin snapshot")
+    };
+    assert_eq!(ids, [MessageId(9), MessageId(7)]);
+    assert!(!complete);
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.id, r.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (MessageId(9), "old pinned message"),
+            (MessageId(7), "second visible")
+        ]
+    );
+    c.deleted(None, vec![123]).await.unwrap();
+    assert!(matches!(events.try_recv().unwrap(), Event::Deleted { .. }));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn pinned_malformed_page_is_scoped_failure_and_account_stays_authorized() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut script = vec![
+        (USER, Ok(documents::full(false))),
+        (SEARCH, Ok(page(&[9, 9]))),
+    ];
+    script.extend(read(&[7]));
+    let mut c = authorized_fixture(&a, scripted(script)).await;
+    let lease = Arc::new(());
+    c.execute(open(0, 1, &lease)).await.unwrap();
+    snapshot(&mut events, 0, 1, None, false, true);
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        Event::PinsFailed {
+            error: Failure::Unconfirmed,
+            ..
+        }
+    ));
+    assert_eq!(c.auth, Auth::Authorized);
+    c.execute(open(0, 2, &lease)).await.unwrap();
+    snapshot(&mut events, 0, 2, Some(&[7]), true, false);
 }

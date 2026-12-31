@@ -130,6 +130,7 @@ struct ProjectedPage {
     rows: Vec<(i32, bool)>,
     total: Option<usize>,
     full: bool,
+    incomplete: bool,
 }
 
 pub(crate) struct Pages {
@@ -155,6 +156,10 @@ impl Pages {
         })
     }
 
+    pub(crate) fn admitted(&self, id: i32) -> bool {
+        self.visible.contains(&id)
+    }
+
     /// The caller must pass the saved offset from this exact RPC and
     /// authoritative row admission (including current streamer policy).
     /// Hidden rows can advance the internal cursor but never become pin IDs.
@@ -174,9 +179,10 @@ impl Pages {
             pins.revoke();
             return Err(Failure::Protocol);
         }
-        let result = self
-            .project(response, eligible)
-            .and_then(|page| self.add(pins, &page.rows, page.total, page.full));
+        let result = self.project(response, eligible).and_then(|page| {
+            self.omitted |= page.incomplete;
+            self.add(pins, &page.rows, page.total, page.full)
+        });
         if result.is_err() && pins.pending == Some(self.ticket) {
             pins.revoke();
         }
@@ -215,9 +221,16 @@ impl Pages {
             return Err(Failure::Protocol);
         }
         let mut rows = Vec::with_capacity(raw.len());
+        let mut incomplete = false;
         for message in raw {
             let (peer, id) = chats::row_key(message);
-            if chats::peer_id(peer.ok_or(Failure::Protocol)?)?.0 != self.key.peer {
+            let Some(peer) = peer else {
+                // A peerless empty row cannot establish identity or a safe
+                // continuation. Stop at this partial page, never grant it.
+                incomplete = true;
+                continue;
+            };
+            if chats::peer_id(peer)?.0 != self.key.peer {
                 return Err(Failure::Protocol);
             }
             let visible = matches!(message, e::Message::Message(_))
@@ -225,7 +238,12 @@ impl Pages {
                 && eligible(message);
             rows.push((id, visible));
         }
-        Ok(ProjectedPage { rows, total, full })
+        Ok(ProjectedPage {
+            rows,
+            total,
+            full: full || incomplete,
+            incomplete,
+        })
     }
 
     fn add(
@@ -256,9 +274,10 @@ impl Pages {
             }
             previous = Some(id);
         }
-        if total.is_some_and(|count| count < self.seen.len() + rows.len()) {
-            return Err(Failure::Protocol);
-        }
+        let shrank = total.is_some_and(|count| count < self.seen.len() + rows.len());
+        // Pins may disappear between pages. Stop with the admitted subset
+        // and never claim that the now smaller total is authoritative.
+        self.omitted |= shrank;
         // A newly hidden row may still exist in the old displayed snapshot.
         // Remove it immediately, including if a later page times out.
         let hidden = rows
@@ -275,7 +294,7 @@ impl Pages {
                 self.visible.push(id);
             }
         }
-        let exact_end = full || total == Some(self.seen.len());
+        let exact_end = full || shrank || total == Some(self.seen.len());
         if exact_end || rows.is_empty() || self.pages == MAX_PAGES || self.visible.len() == MAX_PINS
         {
             let complete = exact_end && !self.omitted;
@@ -405,8 +424,12 @@ mod tests {
         assert_eq!(checked_count(12, true).unwrap(), None);
         let (mut pins, key) = state();
         let mut p = Pages::start(&mut pins, key, true).unwrap();
-        assert!(p.add(&mut pins, &[(8, true)], Some(0), false).is_err());
-        assert!(p.seen.is_empty());
+        assert_eq!(
+            p.add(&mut pins, &[(8, true)], Some(0), false).unwrap(),
+            Step::Finished
+        );
+        assert_eq!(pins.shown(key, true).unwrap().ids(), &[8]);
+        assert!(!pins.shown(key, true).unwrap().complete());
     }
     #[test]
     fn typed_deletion_unpin_and_unknown_new_pin_do_not_flash_bar() {
