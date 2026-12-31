@@ -1,0 +1,24 @@
+[package]
+name = "oblique-files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Files saved from messages: unfinished ones, their names and the mark of the internet"
+
+[dependencies]
+getrandom = "0.4"
+unicode-segmentation = "=1.14.0"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+oblique-windows-shell = { path = "../windows-shell" }
+windows-registry = "=0.101.0"
+
+[dev-dependencies]
+tempfile = "3"

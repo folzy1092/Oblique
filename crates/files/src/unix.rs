@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::stage::place;
+use rustix::{
+    fs::{CWD, RenameFlags, renameat_with, statvfs},
+    io::Errno,
+};
+use std::{
+    fs::{self, File, TryLockError},
+    io::{self, ErrorKind},
+    os::unix::fs::MetadataExt,
+    path::Path,
+};
+
+pub fn free(folder: &Path) -> io::Result<u64> {
+    let disk = statvfs(folder)?;
+    Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+}
+
+pub fn mark(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+pub fn open(path: &Path) -> io::Result<File> {
+    let file = File::options().read(true).write(true).open(path)?;
+    // Some network drives have no locks. That is no reason to refuse them.
+    if let Err(TryLockError::WouldBlock) = file.try_lock() {
+        return Err(Errno::BUSY.into());
+    }
+    Ok(file)
+}
+
+/// Volume and index of a plain file with one name. The entry in the folder has
+/// to be the open file itself, because here everything goes by the path.
+pub fn identity(file: &File, path: &Path) -> io::Result<(u64, u64)> {
+    let (open, entry) = (file.metadata()?, fs::symlink_metadata(path)?);
+    let id = (open.dev(), open.ino());
+    if !entry.is_file() || entry.nlink() != 1 || (entry.dev(), entry.ino()) != id {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(id)
+}
+
+pub fn publish(file: File, from: &Path, name: &str) -> io::Result<Option<String>> {
+    place(name, |name| {
+        identity(&file, from)?;
+        let to = from.with_file_name(name);
+        match renameat_with(CWD, from, CWD, &to, RenameFlags::NOREPLACE) {
+            Err(Errno::INVAL | Errno::NOTSUP | Errno::NOSYS) => rename_if_free(from, &to),
+            done => Ok(done?),
+        }
+    })
+}
+
+/// For a file system which cannot promise to replace nothing. Another program
+/// can still take the name between the two calls.
+fn rename_if_free(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(to) {
+        Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == ErrorKind::NotFound => fs::rename(from, to),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn discard(file: File, path: &Path) -> io::Result<()> {
+    identity(&file, path)?;
+    fs::remove_file(path)
+}
+
+pub fn confirmed(folder: &Path) -> bool {
+    File::open(folder).and_then(|f| f.sync_all()).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neither_way_to_rename_replaces_a_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let [part, taken, free] = ["part", "taken", "free"].map(|name| folder.path().join(name));
+        fs::write(&part, "new").unwrap();
+        fs::write(&taken, "mine").unwrap();
+        let error = rename_if_free(&part, &taken).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&taken).unwrap(), b"mine");
+        rename_if_free(&part, &free).unwrap();
+        assert_eq!(fs::read(&free).unwrap(), b"new");
+        let saved = publish(File::open(&free).unwrap(), &free, "taken").unwrap();
+        assert_eq!(saved.unwrap(), "taken (2)");
+        assert_eq!(fs::read(&taken).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn an_exchanged_file_is_neither_renamed_nor_deleted() {
+        let folder = tempfile::tempdir().unwrap();
+        let part = folder.path().join("part");
+        fs::write(&part, "ours").unwrap();
+        let file = File::open(&part).unwrap();
+        fs::remove_file(&part).unwrap();
+        fs::write(&part, "theirs").unwrap();
+        let error = publish(file.try_clone().unwrap(), &part, "name").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(discard(file, &part).is_err());
+        assert_eq!(fs::read(&part).unwrap(), b"theirs");
+        // Not a plain file.
+        let null = Path::new("/dev/null");
+        assert!(identity(&File::open(null).unwrap(), null).is_err());
+    }
+
+    #[test]
+    fn a_folder_which_cannot_be_asked_leaves_a_doubt() {
+        let folder = tempfile::tempdir().unwrap();
+        assert!(confirmed(folder.path()));
+        assert!(!confirmed(&folder.path().join("gone")));
+    }
+}

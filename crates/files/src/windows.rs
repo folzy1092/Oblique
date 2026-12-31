@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::stage::{held, patiently, place};
+use oblique_windows_shell as shell;
+use std::{
+    ffi::OsStr,
+    fs::{self, File},
+    io::{self, ErrorKind},
+    os::windows::fs::OpenOptionsExt,
+    path::Path,
+};
+use windows_registry::CURRENT_USER;
+
+const POLICY: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Attachments";
+
+pub fn free(folder: &Path) -> io::Result<u64> {
+    // FILE_FLAG_BACKUP_SEMANTICS: a folder opens only with it.
+    let folder = File::options()
+        .read(true)
+        .custom_flags(0x0200_0000)
+        .open(folder)?;
+    shell::available_space(&folder)
+}
+
+/// Tell Windows that the file comes from the internet. SmartScreen and Office
+/// look at this before they open it. The rename takes the mark along.
+pub fn mark(stage: &Path) -> io::Result<()> {
+    if unwanted(POLICY) {
+        return Ok(());
+    }
+    let mut stream = stage.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    match patiently(|| fs::write(&stream, "[ZoneTransfer]\r\nZoneId=3\r\n")) {
+        Err(error) if held(&error) || error.kind() == ErrorKind::StorageFull => Err(error),
+        // FAT and some network drives have no streams.
+        _ => Ok(()),
+    }
+}
+
+/// "Do not preserve zone information in file attachments".
+fn unwanted(policy: &str) -> bool {
+    let key = CURRENT_USER.open(policy);
+    key.and_then(|key| key.get_u32("SaveZoneInformation")) == Ok(1)
+}
+
+pub fn open(path: &Path) -> io::Result<File> {
+    File::options()
+        // GENERIC_READ | GENERIC_WRITE | DELETE: this handle also renames.
+        .access_mode(0xc001_0000)
+        // FILE_SHARE_READ: a scanner may look, nobody else may write.
+        .share_mode(1)
+        // FILE_FLAG_OPEN_REPARSE_POINT: see a link instead of its target.
+        .custom_flags(0x0020_0000)
+        .open(path)
+}
+
+/// Volume and index of a plain file with one name. A file in a cloud folder is
+/// a reparse point too, so only links are refused.
+pub fn identity(file: &File, _: &Path) -> io::Result<(u64, u64)> {
+    if !file.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    shell::file_index(file)
+}
+
+pub fn publish(file: File, from: &Path, name: &str) -> io::Result<Option<String>> {
+    match place(name, |name| shell::publish_new(&file, OsStr::new(name))) {
+        // A network drive may not know this way. The other one needs the file
+        // closed, so it is only the second choice.
+        Err(error) if error.raw_os_error().is_some() && !held(&error) => {
+            drop(file);
+            place(name, |name| {
+                shell::move_new(from, &from.with_file_name(name))
+            })
+        }
+        done => done,
+    }
+}
+
+pub fn discard(file: File, _: &Path) -> io::Result<()> {
+    shell::discard_handle(file)
+}
+
+/// Windows has no way to ask a folder.
+pub fn confirmed(_: &Path) -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Kept, Stage, Trouble};
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    const MARK: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+
+    fn mark_of(file: &Path) -> io::Result<Vec<u8>> {
+        let mut stream = file.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        fs::read(stream)
+    }
+
+    #[test]
+    fn the_mark_is_there_before_the_first_byte_and_after_the_rename() {
+        let folder = tempdir().unwrap();
+        let mut stage = Stage::create(folder.path(), 3).unwrap();
+        let kept = stage.keep().unwrap();
+        let part = folder.path().join(&kept.part);
+        assert_eq!(fs::metadata(&part).unwrap().len(), 0);
+        assert_eq!(mark_of(&part).unwrap(), MARK);
+        stage.append(b"abc").unwrap();
+        drop(stage);
+        let stage = Stage::reopen(folder.path(), &Kept { done: 0, ..kept }, 0).unwrap();
+        assert_eq!(mark_of(&part).unwrap(), MARK);
+        let saved = stage.publish("a.exe").unwrap();
+        assert_eq!(mark_of(&saved.path).unwrap(), MARK);
+    }
+
+    /// The real key of the computer is left alone.
+    #[test]
+    fn only_the_policy_turns_the_mark_off() {
+        let policy = format!(r"Software\Oblique-test-mark-{}", std::process::id());
+        assert!(!unwanted(&policy));
+        let key = CURRENT_USER.create(&policy).unwrap();
+        assert!(!unwanted(&policy));
+        for (value, off) in [(1, true), (2, false), (0, false)] {
+            key.set_u32("SaveZoneInformation", value).unwrap();
+            assert_eq!(unwanted(&policy), off);
+        }
+        CURRENT_USER.remove_tree(&policy).unwrap();
+    }
+
+    #[test]
+    fn a_mark_which_a_scanner_holds_up_is_no_missing_stream() {
+        let folder = tempdir().unwrap();
+        let file = folder.path().join("a");
+        fs::write(&file, "").unwrap();
+        mark(&file).unwrap();
+        let mut stream = file.clone().into_os_string();
+        stream.push(":Zone.Identifier");
+        let mut options = File::options();
+        let _scanner = options.read(true).share_mode(0).open(stream).unwrap();
+        assert!(held(&mark(&file).unwrap_err()));
+    }
+
+    #[test]
+    fn a_folder_open_to_everybody_and_a_long_path_are_fine() {
+        let root = tempdir().unwrap();
+        let everybody = root.path().join("everybody");
+        fs::create_dir(&everybody).unwrap();
+        let mut icacls = Command::new("icacls");
+        icacls
+            .arg(&everybody)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)F"]);
+        assert!(icacls.output().unwrap().status.success());
+        let long = root.path().join("a".repeat(200)).join("b".repeat(200));
+        fs::create_dir_all(&long).unwrap();
+        for folder in [everybody, long] {
+            let mut stage = Stage::create(&folder, 3).unwrap();
+            stage.append(b"abc").unwrap();
+            let saved = stage.publish("a.txt").unwrap();
+            assert_eq!(fs::read(&saved.path).unwrap(), b"abc");
+            assert_eq!(mark_of(&saved.path).unwrap(), MARK);
+        }
+    }
+
+    #[test]
+    fn nobody_else_can_write_delete_or_move_the_unfinished_file() {
+        let folder = tempdir().unwrap();
+        let mut stage = Stage::create(folder.path(), 3).unwrap();
+        let part = folder.path().join(stage.keep().unwrap().part);
+        assert!(File::options().write(true).open(&part).is_err());
+        assert!(fs::remove_file(&part).is_err());
+        assert!(fs::rename(&part, folder.path().join("a")).is_err());
+        assert!(fs::read(&part).is_ok());
+        stage.discard().unwrap();
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn a_scanner_delays_the_file_and_does_not_stop_it() {
+        let folder = tempdir().unwrap();
+        let mut stage = Stage::create(folder.path(), 0).unwrap();
+        let kept = stage.keep().unwrap();
+        drop(stage);
+        let mut options = File::options();
+        let scanner = options.read(true).share_mode(1);
+        let scanner = scanner.open(folder.path().join(&kept.part)).unwrap();
+        let busy = Stage::reopen(folder.path(), &kept, 0);
+        assert_eq!(busy.err(), Some(Trouble::Busy));
+        let end = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(scanner);
+        });
+        assert!(Stage::reopen(folder.path(), &kept, 0).is_ok());
+        end.join().unwrap();
+    }
+}
