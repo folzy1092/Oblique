@@ -190,6 +190,7 @@ fn commands(lab: &mut Lab) -> Vec<Command> {
         },
         Command::Retry(1),
         Command::Abort(1),
+        Command::RetryForward(1),
         Command::Read {
             request,
             peer,

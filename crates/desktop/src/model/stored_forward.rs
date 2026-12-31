@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The lines of forwards which Telegram has not confirmed yet
+//! (OB-FORWARD-01). They stand among the waiting texts of the target chat.
+use super::{Model, Pending};
+use crate::chats::forward::{WAITING, stored};
+use oblique_telegram::{ForwardOutcome, PeerId, SendOptions};
+
+pub struct StoredForward {
+    /// So many messages have no receipt yet.
+    pub left: usize,
+    /// Of the last attempt.
+    pub outcome: ForwardOutcome,
+    /// The worker is busy with it, and only its first answer counts.
+    pub under_way: bool,
+}
+
+impl Model {
+    pub(super) fn forward_pending(
+        &mut self,
+        request: Option<u64>,
+        peer: PeerId,
+        random_id: i64,
+        left: usize,
+        options: SendOptions,
+    ) {
+        if let Some(request) = request {
+            stored(self, request);
+        }
+        // After a repaired connection the line is still here.
+        if let Some(known) = self.pending.iter_mut().find(|p| p.id == random_id) {
+            if let Some(forward) = &mut known.forward {
+                forward.left = left;
+            }
+            return;
+        }
+        let forward = StoredForward {
+            left,
+            outcome: ForwardOutcome::Unknown,
+            under_way: request.is_some(),
+        };
+        self.pending.push(Pending {
+            options,
+            request,
+            peer,
+            id: random_id,
+            text: String::new(),
+            reply_to: None,
+            forward: Some(forward),
+        });
+    }
+
+    pub(super) fn forward_line(
+        &mut self,
+        random_id: i64,
+        left: Option<usize>,
+        outcome: ForwardOutcome,
+    ) {
+        let Some(index) = self.pending.iter().position(|p| p.id == random_id) else {
+            return;
+        };
+        let Some(forward) = &mut self.pending[index].forward else {
+            return;
+        };
+        match left {
+            Some(0) => {
+                self.pending.remove(index);
+                self.forward_settled();
+            }
+            Some(left) => (forward.left, forward.outcome) = (left, outcome),
+            None if std::mem::take(&mut forward.under_way) => forward.outcome = outcome,
+            None => (),
+        }
+    }
+
+    /// The warning points to a line, so it goes with the last one.
+    pub(super) fn forward_settled(&mut self) {
+        if self.pending.iter().all(|p| p.forward.is_none()) {
+            self.drop_advice(WAITING);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::fixture;
+    use oblique_telegram::{AccountId, Auth, Event, Failure, ForwardStop, Scope};
+
+    const FRIEND: PeerId = PeerId(2);
+    const FAILED: ForwardOutcome = ForwardOutcome::NotSent(ForwardStop::Failed(Failure::Offline));
+
+    fn model(lines: &[(Option<u64>, i64)]) -> Model {
+        let mut m = Model::new(Scope {
+            account: AccountId(2),
+            generation: 3,
+        });
+        fixture::load(&mut m, 3, 10);
+        for &(request, id) in lines {
+            pending(&mut m, request, id, 3);
+        }
+        m
+    }
+
+    fn pending(m: &mut Model, request: Option<u64>, random_id: i64, left: usize) {
+        let event = Event::ForwardPending {
+            request,
+            peer: FRIEND,
+            random_id,
+            left,
+            options: Default::default(),
+        };
+        m.ingest(m.scope, event);
+    }
+
+    fn told(m: &mut Model, random_id: i64, left: Option<usize>, outcome: ForwardOutcome) {
+        let event = Event::ForwardLine {
+            random_id,
+            left,
+            outcome,
+        };
+        m.ingest(m.scope, event);
+    }
+
+    fn lines(m: &Model) -> Vec<(i64, usize, ForwardOutcome, bool)> {
+        let line = |p: &Pending| {
+            let f = p.forward.as_ref()?;
+            assert!(p.peer == FRIEND && p.text.is_empty());
+            Some((p.id, f.left, f.outcome, f.under_way))
+        };
+        m.pending.iter().filter_map(line).collect()
+    }
+
+    #[test]
+    fn a_line_shows_what_is_left_and_goes_with_the_last_receipt() {
+        use ForwardOutcome::{Sent, Unknown};
+        let mut m = model(&[(Some(4), 7), (None, 8)]);
+        assert_eq!(lines(&m), [(7, 3, Unknown, true), (8, 3, Unknown, false)]);
+        told(&mut m, 7, Some(2), Unknown);
+        told(&mut m, 7, None, Unknown);
+        // What comes after the answer belongs to the connection.
+        told(&mut m, 7, None, FAILED);
+        assert_eq!(lines(&m), [(7, 2, Unknown, false), (8, 3, Unknown, false)]);
+        // The record of the worker knows better after a repair.
+        pending(&mut m, None, 7, 1);
+        assert_eq!(lines(&m), [(7, 1, Unknown, false), (8, 3, Unknown, false)]);
+        m.warn(WAITING);
+        told(&mut m, 7, Some(0), Sent);
+        assert_eq!(lines(&m), [(8, 3, Unknown, false)]);
+        assert_eq!(m.notice.as_deref(), Some(WAITING));
+        told(&mut m, 8, Some(0), Sent);
+        assert!(m.pending.is_empty() && m.notice.is_none());
+        told(&mut m, 8, Some(0), Sent);
+
+        // The person can take the last one away as well.
+        pending(&mut m, None, 9, 1);
+        m.warn(WAITING);
+        m.ingest(m.scope, Event::Aborted(9));
+        assert!(m.pending.is_empty() && m.notice.is_none());
+    }
+
+    #[test]
+    fn a_receipt_after_a_break_settles_the_line_in_any_state() {
+        for event in [Event::Repairing, Event::Auth(Auth::Offline)] {
+            let mut m = model(&[(Some(4), 7)]);
+            let held = matches!(event, Event::Repairing);
+            m.ingest(m.scope, event);
+            let kept = [(7, 3, ForwardOutcome::Unknown, false)];
+            assert_eq!(lines(&m), kept[..usize::from(held)]);
+            told(&mut m, 7, None, FAILED);
+            assert_eq!(lines(&m), kept[..usize::from(held)]);
+            told(&mut m, 7, Some(0), ForwardOutcome::Sent);
+            assert!(m.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_text_is_no_forward() {
+        let mut m = model(&[]);
+        let text = Event::Pending {
+            options: Default::default(),
+            request: None,
+            peer: FRIEND,
+            random_id: 7,
+            text: "Текст".into(),
+            reply_to: None,
+        };
+        m.ingest(m.scope, text);
+        pending(&mut m, None, 7, 2);
+        told(&mut m, 7, Some(0), ForwardOutcome::Sent);
+        assert!(m.pending.len() == 1 && m.pending[0].forward.is_none());
+    }
+}

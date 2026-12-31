@@ -1,10 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
-    model::{Model, held::OFFLINE, short_line},
+    model::{Model, held::OFFLINE, short_line, stored_forward::StoredForward},
     theme::Palette,
 };
 use eframe::egui::{Button, Frame, Label, Margin, Panel, RichText, ScrollArea, TextStyle, Ui};
 use oblique_telegram::{Command, MessageId, PeerId};
+
+use super::presence::messages;
+
+/// Telegram does not say for how long it remembers a repeated forward.
+const CHECK_FIRST: &str = "Сначала проверьте, не дошла ли пересылка до этого чата.";
+
+/// A stored forward names neither the messages nor their chat.
+fn forwarded(forward: &StoredForward, time: &str, status: &str) -> String {
+    let count = u32::try_from(forward.left).unwrap_or(u32::MAX);
+    let count = messages(count);
+    let status = match super::forward::trouble(forward.outcome) {
+        _ if forward.under_way => "Пересылаем…",
+        Some(ref reason) => return format!("Пересылка · {count} · {time}{reason}"),
+        None => status,
+    };
+    format!("Пересылка · {count} · {time}{status}")
+}
 
 pub(super) fn row_height(ui: &Ui) -> f32 {
     ui.text_style_height(&TextStyle::Body)
@@ -102,6 +119,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                                 (true, true) => "Ожидает · без звука · без превью",
                             };
                             let can_retry = item.options.check_schedule().is_ok();
+                            let busy = item.forward.as_ref().is_some_and(|f| f.under_way);
                             let time = item.options.schedule_date.map_or_else(String::new, |date| {
                                 let date = super::schedule::label(date);
                                 if can_retry {
@@ -110,30 +128,37 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                                     format!("Повтор недоступен · {date} · ")
                                 }
                             });
+                            let line = match &item.forward {
+                                Some(forward) => forwarded(forward, &time, status),
+                                None => format!(
+                                    "{time}{status}  {}{}",
+                                    hide.text(&short_line(&item.text, 36)),
+                                    answer(item.reply_to)
+                                ),
+                            };
                             ui.add(
-                                Label::new(
-                                    RichText::new(format!(
-                                        "{time}{status}  {}{}",
-                                        hide.text(&short_line(&item.text, 36)),
-                                        answer(item.reply_to)
-                                    ))
-                                    .color(p.muted),
-                                )
+                                Label::new(RichText::new(line).color(p.muted))
                                 .truncate()
                                 .selectable(false),
                             );
                             ui.horizontal(|ui| {
                                 let retry = Button::new("Повторить").small();
                                 let mut retry = ui
-                                    .add_enabled(online && !unavailable && can_retry, retry);
+                                    .add_enabled(online && !unavailable && can_retry && !busy, retry);
                                 if !online {
                                     retry = retry.on_disabled_hover_text(OFFLINE);
                                 }
+                                if item.forward.is_some() {
+                                    retry = retry.on_hover_text(CHECK_FIRST);
+                                }
                                 if retry.clicked()
                                 {
-                                    command = Some(Command::Retry(item.id));
+                                    command = Some(match item.forward {
+                                        Some(_) => Command::RetryForward(item.id),
+                                        None => Command::Retry(item.id),
+                                    });
                                 }
-                                if ui.add_enabled(online, Button::new("Отменить повтор").small())
+                                if ui.add_enabled(online && !busy, Button::new("Отменить повтор").small())
                                     .on_disabled_hover_text(OFFLINE)
                                     .on_hover_text("Убрать из локальной очереди. Это не отменяет отправку, уже принятую Telegram.")
                                     .clicked() {
@@ -144,6 +169,12 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                     }
                 });
         });
+    if let Some(Command::RetryForward(id)) = command {
+        let mut items = m.pending.iter_mut().filter(|item| item.id == id);
+        if let Some(forward) = items.next().and_then(|item| item.forward.as_mut()) {
+            forward.under_way = true;
+        }
+    }
     m.commands.extend(command);
 }
 
@@ -601,6 +632,84 @@ mod tests {
             frame.drop_without_applying_deltas();
             assert_eq!(ctx.read_response(id).unwrap().rect, original);
         }
+    }
+
+    #[test]
+    fn a_stored_forward_is_repeated_only_by_a_press_and_once_at_a_time() {
+        use oblique_telegram::{Command, ForwardOutcome, ForwardStop, SendOptions, SourceBar};
+        let ctx = Context::default();
+        let mut m = queue(0);
+        let scope = m.scope;
+        m.ingest(
+            scope,
+            Event::ForwardPending {
+                request: None,
+                peer: CHAT,
+                random_id: 7,
+                left: 3,
+                options: SendOptions {
+                    silent: true,
+                    ..Default::default()
+                },
+            },
+        );
+        let line = |left, outcome| Event::ForwardLine {
+            random_id: 7,
+            left,
+            outcome,
+        };
+        for _ in 0..3 {
+            render(&ctx, &mut m, vec![]).drop_without_applying_deltas();
+        }
+        let press = |m: &mut Model, caption: &str| {
+            let frame = render(&ctx, m, vec![]);
+            let pos = hit(&frame, caption);
+            frame.drop_without_applying_deltas();
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let events = vec![egui::Event::PointerMoved(pos), button];
+                render(&ctx, m, events).drop_without_applying_deltas();
+            }
+        };
+        let shown = |m: &mut Model, text: &str| {
+            let frame = render(&ctx, m, vec![]);
+            hit(&frame, text);
+            frame.drop_without_applying_deltas();
+        };
+        shown(&mut m, "Пересылка · 3 сообщения · Ожидает · без звука");
+        assert!(m.commands.is_empty());
+
+        press(&mut m, "Повторить");
+        assert!(matches!(m.commands[..], [Command::RetryForward(7)]));
+        shown(&mut m, "Пересылка · 3 сообщения · Пересылаем…");
+        // Neither button does anything until the answer.
+        press(&mut m, "Повторить");
+        press(&mut m, "Отменить повтор");
+        assert_eq!(m.commands.len(), 1);
+        let bar = ForwardStop::Message(oblique_telegram::MessageId(5), SourceBar::Changed);
+        m.ingest(scope, line(None, ForwardOutcome::NotSent(bar)));
+        shown(
+            &mut m,
+            "Пересылка · 3 сообщения · Сообщение изменилось или удалено.",
+        );
+        m.ingest(scope, line(Some(1), ForwardOutcome::Unknown));
+        shown(&mut m, "Пересылка · 1 сообщение · Ожидает · без звука");
+
+        // The command has not even reached the worker.
+        press(&mut m, "Повторить");
+        let busy = Command::RetryForward(7).failure_scope();
+        m.ingest(scope, busy.failed(oblique_telegram::Failure::Busy));
+        assert!(!m.pending[0].forward.as_ref().unwrap().under_way);
+        press(&mut m, "Отменить повтор");
+        assert!(matches!(
+            m.commands[..],
+            [_, Command::RetryForward(7), Command::Abort(7)]
+        ));
     }
 
     #[test]

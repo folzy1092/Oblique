@@ -38,27 +38,49 @@ pub enum SourceBar {
     Unknown,
 }
 
+/// How a message was when the person confirmed its forward.
+#[derive(Clone, Copy)]
+pub(crate) enum Known {
+    Mark(u64),
+    /// A mark says nothing after a restart, but the visible date of an edit
+    /// does.
+    Edited(Option<i32>),
+}
+
 /// A fresh message which may be forwarded.
 pub(crate) struct Fresh {
     pub(crate) raw: t::Message,
     pub(crate) extra: Extra,
 }
 
+/// None if nobody sees that the message was edited.
+fn edited(m: &t::Message) -> Option<i32> {
+    m.edit_date.filter(|_| !m.edit_hide)
+}
+
 impl Fresh {
-    pub(crate) fn new(raw: e::Message, seen: Seen) -> Result<Self, SourceBar> {
+    pub(crate) fn new(raw: e::Message, id: MessageId, known: Known) -> Result<Self, SourceBar> {
         let raw = match raw {
             e::Message::Message(raw) => raw,
             e::Message::Service(_) => return Err(SourceBar::Service),
             e::Message::Empty(_) => return Err(SourceBar::Changed),
         };
         let (extra, _) = content::extra(&raw);
+        let same = match known {
+            Known::Mark(mark) => extra.mark == mark,
+            Known::Edited(date) => edited(&raw) == date,
+        };
         if let Some(bar) = barred(&raw, &extra) {
             Err(bar)
-        } else if raw.id != seen.id.0 || extra.mark != seen.mark {
+        } else if raw.id != id.0 || !same {
             Err(SourceBar::Changed)
         } else {
             Ok(Self { raw, extra })
         }
+    }
+
+    pub(crate) fn edited(&self) -> Option<i32> {
+        edited(&self.raw)
     }
 
     /// Whether the copy can leave out whose message it is. MawGram offers it for
@@ -153,8 +175,7 @@ pub(crate) fn mark(m: &t::Message, extra: &Extra) -> u64 {
     };
     let look = m.entities.as_ref().filter(|list| !list.is_empty());
     let look = look.map(|list| list.to_bytes());
-    let edited = m.edit_date.filter(|_| !m.edit_hide);
     let shown = (&m.message, look, kind, extra.more, extra.album);
     KEY.get_or_init(RandomState::new)
-        .hash_one((shown, file, edited))
+        .hash_one((shown, file, edited(m)))
 }

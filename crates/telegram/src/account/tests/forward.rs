@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::sync::Weak;
 
 mod source;
+mod stored;
 mod target;
 
 const ME: PeerId = PeerId(5);
@@ -219,8 +220,10 @@ fn outcome(events: &mut mpsc::Receiver<Event>) -> ForwardOutcome {
                 request: 91,
                 outcome,
             }) => return outcome,
-            // The checks have also learned whether the chat is protected.
-            Ok(Event::Sharing(_)) => (),
+            // The checks have also learned whether the chat is protected. The
+            // line of a stored forward has tests of its own.
+            Ok(Event::Sharing(_) | Event::Aborted(_)) => (),
+            Ok(Event::ForwardPending { .. } | Event::ForwardLine { .. }) => (),
             _ => panic!("no outcome"),
         }
     }
@@ -271,7 +274,8 @@ async fn forward_rechecks_both_peers_and_exact_row_then_requires_its_own_receipt
         assert_eq!(outcome(&mut events), told);
         assert!(sent.get());
         assert!(events.try_recv().is_err());
-        assert!(vault.load(a.id, Record::Outbox).unwrap().is_none());
+        let stored = Outbox::open(vault, a.id).unwrap();
+        assert_eq!(stored.pending().is_empty(), expected.is_ok());
     }
 }
 
@@ -370,9 +374,9 @@ async fn whatever_fails_before_the_write_is_reported_as_not_sent() {
 
 #[tokio::test]
 async fn an_answer_to_the_write_is_a_receipt_a_refusal_or_unknown() {
-    use crate::ForwardRefusal::{Other, Protected, Wait};
+    use crate::ForwardRefusal::{Other, Protected};
     use Failure::*;
-    use ForwardOutcome::{Refused, Sent, Unknown};
+    use ForwardOutcome::{Known, Refused, Sent, Unknown, Waits};
     type Answer = fn(i64) -> Result<Vec<u8>, RpcFailure>;
     let cases: [(Answer, ForwardOutcome, Result<(), Failure>); 15] = [
         (|id| Ok(receipts(&[(id, 33)])), Sent, Ok(())),
@@ -418,7 +422,7 @@ async fn an_answer_to_the_write_is_a_receipt_a_refusal_or_unknown() {
         // Telegram has already seen this random id.
         (
             |_| Err(RpcFailure::Other(Unconfirmed)),
-            Unknown,
+            Known,
             Err(Unconfirmed),
         ),
         (
@@ -433,12 +437,12 @@ async fn an_answer_to_the_write_is_a_receipt_a_refusal_or_unknown() {
         ),
         (
             |_| Err(RpcFailure::Other(FloodWait(30))),
-            Refused(Wait(30)),
+            Waits(30),
             Err(FloodWait(30)),
         ),
         (
             |_| Err(RpcFailure::SlowMode(30)),
-            Refused(Wait(30)),
+            Waits(30),
             Err(FloodWait(30)),
         ),
     ];

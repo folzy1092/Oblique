@@ -389,6 +389,7 @@ fn write_to(m: &mut Model, peer: PeerId) {
         peer,
         id: 1,
         text: "ответ".into(),
+        forward: None,
     });
     m.sending(peer);
 }

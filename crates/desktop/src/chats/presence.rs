@@ -35,6 +35,11 @@ pub(super) fn plural(n: u32, forms: [&'static str; 3]) -> &'static str {
     }
 }
 
+pub(super) fn messages(n: u32) -> String {
+    let forms = ["сообщение", "сообщения", "сообщений"];
+    format!("{n} {}", plural(n, forms))
+}
+
 pub(super) fn members(broadcast: bool, n: u32) -> String {
     let forms = if broadcast {
         ["подписчик", "подписчика", "подписчиков"]

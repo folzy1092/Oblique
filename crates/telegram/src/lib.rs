@@ -496,6 +496,8 @@ pub enum Command {
     Typing(PeerId),
     /// Revokes only this session. Requires explicit user confirmation in UI.
     Logout,
+    /// Another attempt for a stored forward, as `Retry` for a text.
+    RetryForward(i64),
 }
 
 /// What the user agreed to, so that a command can never do the other thing.
@@ -858,6 +860,22 @@ pub enum Event {
     /// An explicit mutation failed. Reconnecting does not retry the action.
     ActionFailed(Failure),
     Failed(Failure),
+    /// A durable forward, as `Pending` for a text. `left` messages have no
+    /// receipt yet.
+    ForwardPending {
+        request: Option<u64>,
+        peer: PeerId,
+        random_id: i64,
+        left: usize,
+        options: SendOptions,
+    },
+    /// What has become of a stored forward, after an attempt or a late receipt.
+    /// With nothing left it is over. None for as many as before.
+    ForwardLine {
+        random_id: i64,
+        left: Option<usize>,
+        outcome: ForwardOutcome,
+    },
 }
 
 /// For immediate rendering on the active login screen only. Contains no
@@ -1376,6 +1394,7 @@ pub enum FailureScope {
     Answered(PeerId, u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
+    ForwardLine(i64),
 }
 
 impl FailureScope {
@@ -1491,6 +1510,11 @@ impl FailureScope {
                 through,
                 error,
             },
+            Self::ForwardLine(random_id) => Event::ForwardLine {
+                random_id,
+                left: None,
+                outcome: ForwardOutcome::NotSent(ForwardStop::Failed(error)),
+            },
         }
     }
 }
@@ -1513,6 +1537,10 @@ impl Event {
             | Self::SendFailed { error, .. }
             | Self::ReadFailed { error, .. }
             | Self::Forwarded {
+                outcome: ForwardOutcome::NotSent(ForwardStop::Failed(error)),
+                ..
+            }
+            | Self::ForwardLine {
                 outcome: ForwardOutcome::NotSent(ForwardStop::Failed(error)),
                 ..
             }
@@ -1617,6 +1645,7 @@ impl Command {
                 request,
                 through,
             } => FailureScope::Read(peer, request, through),
+            Self::RetryForward(line) => FailureScope::ForwardLine(line),
             _ => FailureScope::General,
         }
     }
@@ -1683,7 +1712,12 @@ impl Command {
                 rows,
                 destination,
                 ..
-            } => *request > 0 && source.0 != 0 && destination.0 != 0 && forward::valid(rows),
+            } => {
+                *request > 0
+                    && source.0 != 0
+                    && destination.0 != 0
+                    && forward::valid(rows.iter().map(|r| r.id))
+            }
             Self::CopyMessageLink {
                 request, peer, id, ..
             } => *request > 0 && MessageLink::private(*peer, *id).is_some(),
@@ -1745,7 +1779,7 @@ impl Command {
                 request, before, ..
             } => *request > 0 && before.is_none_or(|id| id.0 > 0),
             Self::Read { through, .. } => through.0 > 0,
-            Self::Retry(id) | Self::Abort(id) => *id != 0,
+            Self::Retry(id) | Self::Abort(id) | Self::RetryForward(id) => *id != 0,
             _ => true,
         };
         if valid { Ok(()) } else { Err(Failure::Input) }

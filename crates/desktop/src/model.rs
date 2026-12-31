@@ -39,6 +39,7 @@ pub(crate) use reconnect::Reconnect as KeptChoices;
 mod retention;
 #[cfg(test)]
 mod scaling;
+pub(crate) mod stored_forward;
 #[cfg(test)]
 mod type_ahead;
 mod unread_recovery;
@@ -116,6 +117,8 @@ pub struct Pending {
     pub id: i64,
     pub text: String,
     pub reply_to: Option<MessageId>,
+    /// Then there is no text.
+    pub forward: Option<stored_forward::StoredForward>,
 }
 
 #[derive(Default)]
@@ -1101,8 +1104,9 @@ impl Model {
             self.drop_advice(text);
         }
     }
-    const DOUBTS: [&str; 18] = [
+    const DOUBTS: [&str; 19] = [
         crate::chats::forward::UNCERTAIN,
+        crate::chats::forward::WAITING,
         crate::chats::removal::LEAVE_UNKNOWN,
         crate::chats::removal::DELETE_UNKNOWN,
         crate::chats::removal::REST_LEFT,
@@ -1547,6 +1551,7 @@ impl Model {
             id: random_id,
             text,
             reply_to,
+            forward: None,
         });
     }
 
@@ -1913,6 +1918,11 @@ impl Model {
             Event::Forwarded { request, outcome } => {
                 crate::chats::forward::finished(self, request, outcome)
             }
+            Event::ForwardLine {
+                random_id,
+                left,
+                outcome,
+            } => self.forward_line(random_id, left, outcome),
             _ if self.auth != Auth::Authorized => (),
             Event::Presence(changes) => return self.profile.told(changes),
             Event::Profile {
@@ -2369,8 +2379,16 @@ impl Model {
                     let peer = self.pending.remove(i).peer;
                     // It had moved its chat up.
                     self.folders.order.outdated.insert(peer);
+                    self.forward_settled();
                 }
             }
+            Event::ForwardPending {
+                request,
+                peer,
+                random_id,
+                left,
+                options,
+            } => self.forward_pending(request, peer, random_id, left, options),
         }
         self.revoke_stale();
     }

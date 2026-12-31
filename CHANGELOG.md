@@ -90,6 +90,10 @@
 * После неудачной пересылки видно, ушло ли сообщение. Если ничего не
   переслано, Oblique называет причину и оставляет окно открытым для новой
   попытки. Раньше он почти всегда просил проверить чат получателя.
+* Если Telegram не подтвердил пересылку, она ждёт строкой над полем ввода
+  в чате получателя, даже после перезапуска. «Повторить» отправляет только то,
+  на что нет подтверждения. Само ничего не повторяется. Пока такая строка есть,
+  старая сборка не откроет очередь сообщений этого аккаунта.
 * Теперь можно переслать ответ на другое сообщение, переслать текст боту
   и в чат с таймером удаления или с запретом копирования. Раньше Oblique
   отказывал уже после подтверждения. Из чата с таймером или с запретом
@@ -134,7 +138,9 @@ An answer shows the name and a line of the message it answers, or the quoted par
 A click there shows the message itself. A forwarded message says from whom it is.
 The line above the message field names the answered message instead of its number.
 A forward which has certainly not left says so with the reason and can be tried again.
-Only a truly unknown result still asks to check the other chat.
+If Telegram has not confirmed a forward, it waits as a line above the message field
+of the other chat, even after a restart. Only you can repeat it. While there is
+such a line, an older build cannot open the queue of messages of this account.
 An answer to another message can be forwarded as well. A text can also go to a bot
 and into a chat with an auto-delete timer or closed for copying, but not out of one.
 The profile can lock itself after 1 minute to 5 hours without input. This is

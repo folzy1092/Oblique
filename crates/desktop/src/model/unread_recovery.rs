@@ -361,6 +361,7 @@ pub(super) mod tests {
             peer: PEER,
             id: 70,
             text: "исходящее".into(),
+            forward: None,
         });
         m.ingest(
             m.scope,

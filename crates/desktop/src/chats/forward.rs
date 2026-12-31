@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A single explicit, attributed forward. Never queue a retry.
+//! A single explicit forward. Its line in the other chat repeats it.
 use super::{active_window, shot};
 use crate::model::{Model, dialog_search};
 use crate::streamer::Streamer;
@@ -28,6 +28,8 @@ pub(crate) struct Forward {
     recipient: Option<Recipient>,
     silent: bool,
     pending: Option<(u64, Arc<()>)>,
+    /// It has a line in the other chat by now, and only the answer ends it.
+    stored: bool,
     /// Why the last press has not worked. Only the person can try again.
     trouble: Option<String>,
 }
@@ -88,6 +90,7 @@ impl Forward {
             Arc::downgrade(&ticket),
         );
         self.pending = Some((id, ticket));
+        self.stored = false;
         self.trouble = None;
     }
 }
@@ -111,12 +114,15 @@ pub(crate) fn begin(m: &mut Model, peer: PeerId, id: MessageId) {
         recipient: None,
         silent: false,
         pending: None,
+        stored: false,
         trouble: None,
     });
 }
 
 pub(crate) const UNCERTAIN: &str =
     "Пересылка не подтверждена. Перед повтором проверьте чат получателя.";
+/// The same with a line which can be repeated.
+pub(crate) const WAITING: &str = "Пересылка не подтверждена и ждёт над полем ввода в чате получателя. Перед повтором проверьте этот чат.";
 
 const NOT_FORWARDED: &str = "Ничего не переслано.";
 const PAID: &str = "Этот чат берёт плату за сообщения. Oblique не платит.";
@@ -125,19 +131,33 @@ const NO_VOICE: &str = "Получатель не принимает голос�
 /// The window closes before the answer. The worker still gives it, unless the
 /// connection ends with it.
 pub(crate) fn cancel(m: &mut Model) {
-    let Some((request, _)) = m.forward.take().and_then(|mut f| f.pending.take()) else {
+    let Some(mut f) = m.forward.take() else {
+        return;
+    };
+    let Some((request, _)) = f.pending.take() else {
         return;
     };
     // The answer must not settle an earlier doubt, which reads the same.
-    let doubt = |shown: &str| shown.contains(UNCERTAIN);
+    let text = if f.stored { WAITING } else { UNCERTAIN };
+    let doubt = |shown: &str| shown.contains(text);
     let earlier = m.notice.as_deref().is_some_and(doubt);
     m.forward_left = (!earlier).then_some(request);
-    m.warn(UNCERTAIN);
+    m.warn(text);
 }
 
+/// Nothing stops a stored forward any more, so its window stays.
 pub(crate) fn revoke(m: &mut Model) {
-    if m.forward.as_ref().is_some_and(|f| !f.current(m)) {
+    let ended = |f: &Forward| !f.stored && !f.current(m);
+    if m.forward.as_ref().is_some_and(ended) {
         cancel(m);
+    }
+}
+
+/// The worker has stored it and is about to write.
+pub(crate) fn stored(m: &mut Model, request: u64) {
+    let own = |p: &(u64, Arc<()>)| p.0 == request;
+    if let Some(f) = &mut m.forward {
+        f.stored = f.pending.as_ref().is_some_and(own);
     }
 }
 
@@ -149,17 +169,24 @@ pub(crate) fn finished(m: &mut Model, request: u64, outcome: ForwardOutcome) {
             return;
         }
         m.drop_advice(UNCERTAIN);
+        m.drop_advice(WAITING);
+    }
+    match outcome {
+        ForwardOutcome::NotSent(_) | ForwardOutcome::Refused(_) => (),
+        _ if waits => m.forward = None,
+        _ => (),
     }
     let reason = match outcome {
         ForwardOutcome::NotSent(stop) => not_sent(stop),
         ForwardOutcome::Refused(reason) => refused(reason),
-        outcome => {
-            if waits {
-                m.forward = None;
-            }
-            if outcome == ForwardOutcome::Unknown {
-                return m.warn(UNCERTAIN);
-            }
+        ForwardOutcome::Unknown | ForwardOutcome::Known => return m.warn(WAITING),
+        ForwardOutcome::Waits(_) => {
+            let text = trouble(outcome).unwrap_or_default();
+            return m.warn(format!(
+                "{text} Пересылка ждёт над полем ввода в чате получателя."
+            ));
+        }
+        ForwardOutcome::Sent => {
             let success = "Сообщение переслано.";
             #[cfg(feature = "lab")]
             let success = if m.offline_fixture {
@@ -174,9 +201,21 @@ pub(crate) fn finished(m: &mut Model, request: u64, outcome: ForwardOutcome) {
     // The window covers the notice. It stays open for another attempt.
     if waits && let Some(f) = &mut m.forward {
         f.trouble = Some(text.clone());
+        f.stored = false;
     }
     m.warn(text);
     revoke(m);
+}
+
+/// Why the last attempt for a line has failed, if anybody knows.
+pub(super) fn trouble(outcome: ForwardOutcome) -> Option<String> {
+    Some(match outcome {
+        ForwardOutcome::Sent | ForwardOutcome::Unknown => return None,
+        ForwardOutcome::NotSent(stop) => not_sent(stop),
+        ForwardOutcome::Refused(reason) => refused(reason),
+        ForwardOutcome::Waits(seconds) => crate::errors::network(Failure::FloodWait(seconds)),
+        ForwardOutcome::Known => "Telegram уже принимал эту пересылку.".into(),
+    })
 }
 
 fn not_sent(stop: ForwardStop) -> String {
@@ -231,19 +270,16 @@ fn target_bar(bar: TargetBar) -> &'static str {
 }
 
 fn refused(reason: ForwardRefusal) -> String {
-    match reason {
+    let text = match reason {
         ForwardRefusal::Protected => "Из этого чата пересылать запрещено.",
         ForwardRefusal::Banned => "Telegram пока не разрешает вам писать в публичные группы.",
         ForwardRefusal::Flood => "Telegram ограничил вам отправку.",
         ForwardRefusal::Paid => PAID,
         ForwardRefusal::TopicClosed => "Тема закрыта.",
         ForwardRefusal::Voice => NO_VOICE,
-        ForwardRefusal::Wait(seconds) => {
-            return crate::errors::network(Failure::FloodWait(seconds));
-        }
         ForwardRefusal::Other => "Telegram отклонил пересылку.",
-    }
-    .into()
+    };
+    text.into()
 }
 
 pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: Streamer) {
@@ -593,7 +629,6 @@ mod tests {
                 NotSent(ForwardStop::Failed(Failure::FloodWait(30))),
                 "подождать 30 с.",
             ),
-            (Refused(Wait(30)), "подождать 30 с."),
             (Refused(Protected), "Из этого чата пересылать запрещено."),
             (Refused(Other), "Telegram отклонил пересылку."),
         ] {
@@ -633,7 +668,7 @@ mod tests {
             let (mut m, request, _) = sent();
             told(&mut m, request, outcome);
             let notice = m.notice.clone().unwrap();
-            assert_eq!(notice == UNCERTAIN, outcome == ForwardOutcome::Unknown);
+            assert_eq!(notice == WAITING, outcome == ForwardOutcome::Unknown);
             m.ingest(
                 m.scope,
                 if held {
@@ -657,7 +692,7 @@ mod tests {
         for case in 0..4 {
             for (outcome, notice) in [
                 (ForwardOutcome::Sent, "Сообщение переслано."),
-                (ForwardOutcome::Unknown, UNCERTAIN),
+                (ForwardOutcome::Unknown, WAITING),
                 (
                     ForwardOutcome::NotSent(ForwardStop::Failed(Failure::Stale)),
                     "Ничего не переслано. Пересылка отменена до отправки.",
@@ -691,6 +726,79 @@ mod tests {
                 assert!(m.commands.is_empty() && m.forward.is_none());
             }
         }
+    }
+
+    /// The worker has stored it and writes it now.
+    fn writes(m: &mut Model, request: u64) {
+        let event = Event::ForwardPending {
+            request: Some(request),
+            peer: PeerId(2),
+            random_id: 77,
+            left: 1,
+            options: Default::default(),
+        };
+        m.ingest(m.scope, event);
+    }
+
+    #[test]
+    fn only_the_answer_ends_a_forward_which_is_on_its_way() {
+        for stored in [false, true] {
+            let (mut m, request, ticket) = sent();
+            writes(&mut m, if stored { request } else { request + 1 });
+            // The message is deleted in the meantime.
+            let gone = Event::Deleted {
+                peer: Some(PeerId(1)),
+                ids: vec![MessageId(6)],
+            };
+            m.ingest(m.scope, gone);
+            assert_eq!(m.forward.is_some(), stored);
+            assert_eq!(ticket.strong_count() == 1, stored);
+            assert_eq!(m.notice.is_none(), stored);
+        }
+    }
+
+    #[test]
+    fn whoever_closes_a_stored_forward_reads_where_it_waits() {
+        use ForwardOutcome::{Known, Refused, Sent, Unknown, Waits};
+        for (outcome, notice) in [
+            (Sent, "Сообщение переслано."),
+            (Unknown, WAITING),
+            (Known, WAITING),
+            (
+                Refused(ForwardRefusal::Other),
+                "Ничего не переслано. Telegram отклонил пересылку.",
+            ),
+        ] {
+            let (mut m, request, _) = sent();
+            writes(&mut m, request);
+            cancel(&mut m);
+            assert!(m.error && m.notice.as_deref() == Some(WAITING));
+            told(&mut m, request, outcome);
+            assert_eq!(m.notice.as_deref(), Some(notice));
+        }
+        // An open window would invite to send it a second time.
+        for outcome in [Unknown, Known, Waits(30)] {
+            let (mut m, request, _) = sent();
+            writes(&mut m, request);
+            told(&mut m, request, outcome);
+            assert!(m.forward.is_none() && m.pending.len() == 1);
+            let shown = m.notice.unwrap();
+            assert!(
+                shown.contains("над полем ввода в чате получателя"),
+                "{shown}"
+            );
+            assert_eq!(shown.contains("30 с"), outcome == Waits(30), "{shown}");
+        }
+        // After a refusal the next press is a new forward.
+        let (mut m, request, _) = sent();
+        writes(&mut m, request);
+        m.ingest(m.scope, Event::Aborted(77));
+        told(&mut m, request, Refused(ForwardRefusal::Other));
+        assert!(m.pending.is_empty() && !m.forward.as_ref().unwrap().stored);
+        // The message is gone, and so is the window now.
+        m.primary = None;
+        revoke(&mut m);
+        assert!(m.forward.is_none());
     }
 
     #[test]

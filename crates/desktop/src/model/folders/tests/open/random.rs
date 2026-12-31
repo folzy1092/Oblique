@@ -222,6 +222,7 @@ impl World {
             peer,
             id: random_id,
             text: words,
+            forward: None,
         });
         m.sending(peer);
         self.maybe_frame(m);

@@ -5,7 +5,7 @@ use super::super::profile::{about_channel, about_group, channel_reply, group_rep
 use super::*;
 use crate::GroupAction::{self, *};
 use crate::TargetBar::{self, *};
-use crate::forward::source::Fresh;
+use crate::forward::source::{Fresh, Known};
 use crate::forward::target::{Target, room};
 use e::{DocumentAttribute as A, MessageMedia as M};
 
@@ -384,7 +384,7 @@ fn each_kind_of_message_needs_its_own_right() {
 
 fn fresh(raw: t::Message) -> Fresh {
     let seen = seen(&raw);
-    Fresh::new(raw.into(), seen).unwrap()
+    Fresh::new(raw.into(), seen.id, Known::Mark(seen.mark)).unwrap()
 }
 
 #[tokio::test]

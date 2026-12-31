@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Forward up to a hundred messages of one chat with one request
 //! (OB-FORWARD-01). Everything which allows it is read again right before.
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Weak;
 
@@ -10,59 +11,211 @@ use grammers_session::types::{PeerKind, PeerRef};
 use super::chat_removal::{confirmed, only_chat};
 use super::message_delete::{Look, is_channel};
 use super::*;
-use crate::forward::source::{self, Fresh};
+use crate::forward::source::{self, Fresh, Known};
 use crate::forward::target::{self, Target};
-use crate::forward::{Ended, ForwardStop, Order, TargetBar, request, send};
+use crate::forward::{
+    Ended, ForwardStop, Order, TargetBar, after_sending, hides, news, receipts, request,
+};
 use crate::message_delete::person;
 use crate::mute_change::read;
-use crate::{ForwardOutcome, Seen};
+use crate::outbox::Copied;
+use crate::{ForwardOutcome, SendOptions};
 
 /// For all reads together. The write has its own limit.
 const PATIENCE: Duration = Duration::from_secs(12);
 
+/// What the checks have found.
+struct Ready {
+    from: e::InputPeer,
+    to: e::InputPeer,
+    rows: Vec<Fresh>,
+}
+
+type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
 impl Connected<'_> {
     /// Boxed here to keep the stack small which every other command needs.
     pub(super) fn forward<'b>(
-        &'b self,
-        order: Order<'b>,
+        &'b mut self,
+        request: u64,
+        order: Order,
+        silent: bool,
         ticket: &'b Weak<()>,
-    ) -> Pin<Box<dyn Future<Output = Ended> + 'b>> {
+    ) -> Boxed<'b, Result<(), Failure>> {
         Box::pin(async move {
-            match self.prepare_forward(order, ticket).await {
-                Ok(request) => send(&self.wire, &request).await,
+            let stored = self.store_forward(request, order, silent, ticket).await;
+            let (outcome, result) = match stored {
+                Ok((line, request)) => self.write_forward(line, &request, true).await?,
                 Err(stop) => (ForwardOutcome::NotSent(stop), Err(stop.into())),
-            }
+            };
+            // Before the error, which can end the connection.
+            let event = Event::Forwarded { request, outcome };
+            self.account.emit(event).await?;
+            result
         })
     }
 
-    /// Everything before the single irreversible write.
-    async fn prepare_forward(
-        &self,
-        order: Order<'_>,
+    /// Another attempt for what is left of a stored forward, with the same
+    /// random ids. Everything is checked again, because this can be days later.
+    pub(super) fn retry_forward(&mut self, line: i64) -> Boxed<'_, Result<(), Failure>> {
+        Box::pin(async move {
+            let (stop, result) = match self.repeat_forward(line).await {
+                Ok(request) => return self.write_forward(line, &request, false).await?.1,
+                Err(stop) => (stop, Err(stop.into())),
+            };
+            let outcome = ForwardOutcome::NotSent(stop);
+            self.tell_line(line, None, outcome).await?;
+            result
+        })
+    }
+
+    async fn repeat_forward(&self, line: i64) -> Result<f::messages::ForwardMessages, ForwardStop> {
+        let item = self.outbox.lookup(line).ok_or(Failure::State)?;
+        let stored = item.forward.as_ref().ok_or(Failure::State)?;
+        let options = item.options;
+        options.check_schedule()?;
+        let known = |row: &Copied| (row.id, Known::Edited(row.edited));
+        let order = Order {
+            source: stored.source,
+            rows: stored.rows.iter().map(known).collect(),
+            destination: item.peer,
+            hide: stored.hide,
+        };
+        let Ready { from, to, .. } = self.check_forward(&order).await?;
+        Ok(request(from, to, options, stored))
+    }
+
+    /// Everything before the first write. The forward is stored by then, and
+    /// the window knows its line.
+    async fn store_forward(
+        &mut self,
+        number: u64,
+        order: Order,
+        silent: bool,
         ticket: &Weak<()>,
-    ) -> Result<f::messages::ForwardMessages, ForwardStop> {
+    ) -> Result<(i64, f::messages::ForwardMessages), ForwardStop> {
+        self.outbox.check_room()?;
+        confirmed(ticket).await?;
+        let Ready { from, to, rows } = self.check_forward(&order).await?;
+        confirmed(ticket).await?;
+        // A retry after a crash has to address both chats.
+        for peer in [order.source, order.destination] {
+            let session = &self.wire.session;
+            let ready = session.prepare_recipient(peer, self.account.vault.as_ref());
+            ready.map_err(Failure::from)?;
+        }
+        let options = SendOptions {
+            silent,
+            ..Default::default()
+        };
+        let rows = rows.iter().map(|row| (MessageId(row.raw.id), row.edited()));
+        let (source, hide) = (order.source, order.hide);
+        let line = self
+            .outbox
+            .stage_forward(order.destination, options, source, hide, rows)?;
+        self.protect_pending()?;
+        let item = self.outbox.lookup(line).ok_or(Failure::State)?;
+        let stored = item.forward.as_ref().ok_or(Failure::State)?;
+        let request = request(from, to, options, stored);
+        self.account.emit(item.pending(Some(number))).await?;
+        // The last moment to take it back.
+        if let Err(stale) = confirmed(ticket).await {
+            self.drop_line(line).await?;
+            return Err(stale.into());
+        }
+        Ok((line, request))
+    }
+
+    /// The single irreversible write, and what its answer means for the line.
+    async fn write_forward(
+        &mut self,
+        line: i64,
+        request: &f::messages::ForwardMessages,
+        first: bool,
+    ) -> Result<Ended, Failure> {
+        // The receipts are the random ids. A new flag elsewhere in the answer
+        // says nothing against them.
+        let (outcome, result) = match self.wire.invoke(request).await {
+            Ok(answer) => match self.received(receipts(news(&answer).iter())).await {
+                Ok(()) if self.outbox.lookup(line).is_none() => {
+                    return Ok((ForwardOutcome::Sent, Ok(())));
+                }
+                Ok(()) => (ForwardOutcome::Unknown, Err(Failure::Unconfirmed)),
+                Err(error) => (ForwardOutcome::Unknown, Err(error)),
+            },
+            Err(error) => (after_sending(&error), Err(error.into())),
+        };
+        // A refusal of a later attempt says nothing about the first one.
+        if first && matches!(outcome, ForwardOutcome::Refused(_)) {
+            self.drop_line(line).await?;
+        } else {
+            self.tell_line(line, None, outcome).await?;
+        }
+        Ok((outcome, result))
+    }
+
+    /// Receipts from an answer or from the updates, which can also come long
+    /// after the forward. The copies themselves come as ordinary messages.
+    pub(super) async fn received(&mut self, receipts: HashSet<i64>) -> Result<(), Failure> {
+        let settled = self.outbox.receive(&receipts)?;
+        if !settled.is_empty() {
+            self.protect_pending()?;
+        }
+        for (line, left) in settled {
+            let outcome = match left {
+                0 => ForwardOutcome::Sent,
+                _ => ForwardOutcome::Unknown,
+            };
+            self.tell_line(line, Some(left), outcome).await?;
+        }
+        Ok(())
+    }
+
+    async fn drop_line(&mut self, line: i64) -> Result<(), Failure> {
+        self.outbox.finish(line)?;
+        self.protect_pending()?;
+        self.account.emit(Event::Aborted(line)).await
+    }
+
+    async fn tell_line(
+        &self,
+        random_id: i64,
+        left: Option<usize>,
+        outcome: ForwardOutcome,
+    ) -> Result<(), Failure> {
+        let event = Event::ForwardLine {
+            random_id,
+            left,
+            outcome,
+        };
+        self.account.emit(event).await
+    }
+
+    async fn check_forward(&self, order: &Order) -> Result<Ready, ForwardStop> {
         let owner = self.wire.session.owner().map_err(Failure::from)?;
         let owner = owner.ok_or(Failure::Identity)?;
-        confirmed(ticket).await?;
         let reads = async {
             let from = chats::resolve(&self.wire, order.source).await?;
             let to = chats::resolve(&self.wire, order.destination).await?;
             let target = self.target(order.destination, to, owner).await?;
             // The last read is the messages themselves.
-            let rows = self.fresh(order.source, from, owner, order.rows).await?;
+            let rows = self.fresh(order.source, from, owner, &order.rows).await?;
             target.takes(&rows).map_err(ForwardStop::Target)?;
             Ok::<_, ForwardStop>((from, to, rows))
         };
         let (from, to, rows) = self.wire.within(PATIENCE, reads).await?;
+        if !hides(&rows, order.hide) {
+            return Err(Failure::Input.into());
+        }
         let input = |peer: PeerId, known: PeerRef| match peer.0 {
             id if id == owner => e::InputPeer::PeerSelf,
             _ => known.into(),
         };
-        let (from, to) = (input(order.source, from), input(order.destination, to));
-        let ids = self.outbox.fresh_ids(rows.len())?;
-        let request = request(from, to, &rows, ids, order.options)?;
-        confirmed(ticket).await?;
-        Ok(request)
+        Ok(Ready {
+            from: input(order.source, from),
+            to: input(order.destination, to),
+            rows,
+        })
     }
 
     async fn target(&self, peer: PeerId, to: PeerRef, owner: i64) -> Result<Target, ForwardStop> {
@@ -97,7 +250,7 @@ impl Connected<'_> {
         peer: PeerId,
         from: PeerRef,
         owner: i64,
-        rows: &[Seen],
+        rows: &[(MessageId, Known)],
     ) -> Result<Vec<Fresh>, ForwardStop> {
         let bar = ForwardStop::Source;
         let private = from.id.kind() == PeerKind::User;
@@ -105,7 +258,7 @@ impl Connected<'_> {
             let (info, user) = self.person_now(peer, from).await?;
             source::private(&info, &user).map_err(bar)?;
         }
-        let ids: Vec<_> = rows.iter().map(|row| row.id.0).collect();
+        let ids: Vec<_> = rows.iter().map(|(id, _)| id.0).collect();
         let id = Look::numbers(&ids);
         let answer = if is_channel(from) {
             let channel = from.into();
@@ -121,9 +274,13 @@ impl Connected<'_> {
         // A stricter copy can still wait for an earlier update.
         chats::impose_known(&mut look.messages, &self.restrictions);
         look.messages.sort_by_key(|raw| chats::row_key(raw).1);
-        let fresh = look.messages.into_iter().zip(rows).map(|(raw, seen)| {
-            Fresh::new(raw, *seen).map_err(|bar| ForwardStop::Message(seen.id, bar))
-        });
+        let fresh = look
+            .messages
+            .into_iter()
+            .zip(rows)
+            .map(|(raw, (id, known))| {
+                Fresh::new(raw, *id, *known).map_err(|bar| ForwardStop::Message(*id, bar))
+            });
         fresh.collect()
     }
 
