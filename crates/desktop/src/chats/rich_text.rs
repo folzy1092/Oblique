@@ -264,24 +264,33 @@ impl Text {
     }
 
     /// `at` is measured from the corner of the text. A cover lies above the
-    /// links below it.
+    /// links below it, and nobody has seen the whole of such a link.
     pub fn spot(&self, at: Vec2) -> Option<Spot> {
         let hit = |index| {
             let places = self.places(index);
             places.iter().any(|place| place.contains(at.to_pos2()))
         };
+        let covers = |mark: &Mark| mark.style == Style::Spoiler && !self.open;
         let mut link = None;
         for (index, mark) in self.marks.iter().enumerate() {
-            let covers = mark.style == Style::Spoiler && !self.open;
-            if (covers || is_link(&mark.style)) && hit(index) {
-                if covers {
+            if (covers(mark) || is_link(&mark.style)) && hit(index) {
+                if covers(mark) {
                     return Some(Spot::Spoiler);
                 }
                 // The later one is the shorter one.
-                link = Some(Spot::Link(index));
+                link = Some((index, mark.range()));
             }
         }
-        link
+        let (index, range) = link?;
+        let covered = self.marks.iter().filter(|mark| covers(mark)).any(|mark| {
+            let cover = mark.range();
+            cover.start < range.end && range.start < cover.end
+        });
+        Some(if covered {
+            Spot::Spoiler
+        } else {
+            Spot::Link(index)
+        })
     }
 
     pub fn paint(&self, painter: &Painter, origin: Pos2, colors: Bubble, spot: Option<Spot>) {

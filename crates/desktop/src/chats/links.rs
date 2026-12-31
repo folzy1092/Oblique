@@ -61,6 +61,24 @@ pub(super) struct Link {
     pub unclear: bool,
 }
 
+/// Whether nothing beside a link looks like a part of its address. The author
+/// can put the mark on a part of a longer one, or a space between the parts
+/// which nobody can see.
+fn stands_alone(before: &str, after: &str) -> bool {
+    let gap = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{a0}');
+    let opens = |c: char| "([{<«„“‘\"':=–—".contains(c);
+    let closes = |c: char| ")]}>»“”’\"'.,:;!?…".contains(c);
+    let word = before.rsplit(gap).next().unwrap_or_default();
+    let clear = word.is_empty() || word.ends_with(opens);
+    clear
+        && word.chars().all(|c| c.is_alphanumeric() || opens(c))
+        && after
+            .trim_start_matches(closes)
+            .chars()
+            .next()
+            .is_none_or(gap)
+}
+
 impl Link {
     pub fn of(row: &Message, mark: &Mark) -> Option<Self> {
         let words = row.text.get(mark.range())?;
@@ -71,14 +89,11 @@ impl Link {
             _ => return None,
         };
         let seen = !matches!(mark.style, Style::Hidden(_));
-        // The author can put the mark on a part of a longer address.
         let std::ops::Range { start, end } = mark.range();
-        let ends = |c: Option<char>| c.is_none_or(char::is_whitespace);
-        let whole =
-            ends(row.text[..start].chars().next_back()) && ends(row.text[end..].chars().next());
+        let alone = stands_alone(&row.text[..start], &row.text[end..]);
         let clear = page
             .as_ref()
-            .is_some_and(|page| !page.doubtful && (seen || whole && page.is(words)));
+            .is_some_and(|page| !page.doubtful && alone && (seen || page.is(words)));
         Some(Self {
             address: address.trim().to_owned(),
             unclear: !clear,

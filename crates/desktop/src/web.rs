@@ -21,22 +21,45 @@ fn foreign(label: &str) -> bool {
     label.starts_with("xn--")
 }
 
+/// The alphabet of a letter. None for a sign which can look like the end of
+/// a name, also if it counts as a letter.
+fn alphabet(c: char) -> Option<u8> {
+    Some(match c {
+        // These three look like a slash.
+        'ノ' | '〳' | '丿' | '\u{a700}'..='\u{a7ff}' => return None,
+        c if !c.is_alphanumeric() => return None,
+        ..='\u{24f}' | '\u{1e00}'..='\u{1eff}' => 0,
+        '\u{370}'..='\u{3ff}' | '\u{1f00}'..='\u{1fff}' => 1,
+        '\u{400}'..='\u{52f}' => 2,
+        _ => 3,
+    })
+}
+
+/// Whether a part of a name has only letters of one alphabet.
+fn plain(label: &str) -> bool {
+    let label = idna::domain_to_unicode(label).0;
+    let neutral = |c: &char| c.is_ascii_digit() || matches!(c, '-' | '_');
+    let mut letters = label.chars().filter(|c| !neutral(c)).map(alphabet);
+    match letters.next() {
+        Some(first) => first.is_some() && letters.all(|next| next == first),
+        None => true,
+    }
+}
+
 /// Whether a host in the encoded form can be taken for another one.
 fn imitates(host: &str) -> bool {
-    let mixed = |label: &str| {
-        let label = idna::domain_to_unicode(label).0;
-        let latin = label.contains(|c: char| c.is_ascii_alphabetic());
-        latin && !label.is_ascii()
-    };
-    let mut labels = host.trim_end_matches('.').rsplit('.');
-    let country = labels.next().unwrap_or_default();
+    let labels = || host.trim_end_matches('.').rsplit('.');
+    if !labels().all(plain) {
+        return true;
+    }
+    let country = labels().next().unwrap_or_default();
     if !foreign(country) {
-        return labels.any(foreign);
+        return labels().any(foreign);
     }
     // A country with its own letters has names in these letters. In other
     // places they can imitate a known name.
     let shown = idna::domain_to_unicode(country).0;
-    shown.chars().all(|c| LIKE_LATIN.contains(c)) || mixed(country) || labels.any(mixed)
+    shown.chars().all(|c| LIKE_LATIN.contains(c))
 }
 
 impl Address {
@@ -65,9 +88,14 @@ impl Address {
             .host_str()
             .filter(|host| !host.is_empty() && (whole || host.contains('.')))?;
         // A computer can be written as one number, which tells nobody anything.
-        let number = matches!(url.host(), Some(Host::Ipv4(ip)) if !text.contains(&ip.to_string()));
-        let doubtful =
-            number || imitates(host) || !url.username().is_empty() || url.password().is_some();
+        let named = text.split_once("://").map_or(text, |(_, rest)| rest);
+        let named = named.split(['/', '?', '#', '\\']).next()?;
+        let unclear = match url.host()? {
+            Host::Ipv4(ip) => !named.contains(&ip.to_string()),
+            Host::Ipv6(_) => false,
+            Host::Domain(_) => imitates(host),
+        };
+        let doubtful = unclear || !url.username().is_empty() || url.password().is_some();
         Self::short(url, doubtful)
     }
 
@@ -281,14 +309,31 @@ mod tests {
             "https://google.со/",
             "https://gооgle.рф/",
             "http://2130706433/",
+            "http://2130706433/?127.0.0.1",
             "http://0x7f.1/",
+            // Letters of two alphabets.
+            "https://сбербαнк.рф/",
+            "https://bank.example=login.example.org/",
         ] {
             assert!(page(text).unwrap().1, "{text}");
+        }
+        // Whatever looks like a slash here does not end the name of the site.
+        for sign in
+            "\u{2215}\u{2044}\u{29f8}\u{2571}\u{27cb}\u{3033}ノ丿\u{a7f7}\u{338}\u{337}".chars()
+        {
+            for (name, site) in [("банк.рф", "пример.рф"), ("банк.онлайн", "пример.онлайн")]
+            {
+                let text = format!("https://{name}{sign}вход.{site}/");
+                assert!(page(&text).is_none_or(|(_, doubtful)| doubtful), "{text}");
+            }
         }
         for text in [
             "https://xn--80aesfpebagmfblc0a.xn--p1ai/",
             "https://www.пример.укр/",
             "https://пример.онлайн/",
+            "https://банк-24.рф/",
+            "https://my_site.example.org/",
+            "http://[::1]/",
         ] {
             assert!(!page(text).unwrap().1, "{text}");
         }
