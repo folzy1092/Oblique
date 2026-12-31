@@ -1066,6 +1066,25 @@ impl<'a> Connected<'a> {
         Ok(())
     }
 
+    fn shared_history_current(
+        &self,
+        key: crate::shared_history::Key,
+        owner: i64,
+        ticket: &std::sync::Weak<()>,
+    ) -> Result<bool, Failure> {
+        let peer = PeerId(key.peer);
+        Ok(key.slot == self.account.id.0
+            && peer.0 > 0
+            && owner > 0
+            && ticket.strong_count() != 0
+            && self.auth == Auth::Authorized
+            && self.wire.session.owner()? == Some(owner)
+            && self.wire.waiting() == 0
+            && !self.search_sync_uncertain()
+            && self.typing.allows(peer.0)
+            && self.account.sharing.search_allowed(peer))
+    }
+
     async fn execute(&mut self, mut command: Command) -> Result<(), Failure> {
         let event = match command {
             Command::LoginQr if matches!(self.auth, Auth::Login | Auth::Qr) => {
@@ -1548,8 +1567,9 @@ impl<'a> Connected<'a> {
                 if self.search_sync_uncertain() {
                     return Err(Failure::Busy);
                 }
+                let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
                 use crate::shared_history_wire::ReadError;
-                let result = match Box::pin(crate::shared_history_wire::fetch(
+                let mut result = match Box::pin(crate::shared_history_wire::fetch(
                     &self.wire,
                     self.account.id,
                     request,
@@ -1561,7 +1581,23 @@ impl<'a> Connected<'a> {
                     Err(ReadError::Scoped(error)) => Err(error),
                     Err(ReadError::Account(error)) => return Err(error),
                 };
-                Event::SharedHistory { id, result }
+                self.sharing().await?;
+                let permit = self
+                    .account
+                    .events
+                    .reserve()
+                    .await
+                    .map_err(|_| Failure::Stopped)?;
+                tokio::task::yield_now().await;
+                if ticket.strong_count() == 0 {
+                    return Ok(());
+                }
+                if result.is_ok() && !self.shared_history_current(request.key(), owner, ticket)? {
+                    result = Err(Failure::Stale);
+                }
+                permit.send(Event::SharedHistory { id, result });
+                self.account.notify();
+                return Ok(());
             }
             Command::SharedHistoryOpen {
                 id,
@@ -1571,8 +1607,9 @@ impl<'a> Connected<'a> {
                 if self.search_sync_uncertain() {
                     return Err(Failure::Busy);
                 }
+                let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
                 use crate::shared_history_wire::ReadError;
-                let result = match Box::pin(crate::shared_history_wire::open(
+                let mut result = match Box::pin(crate::shared_history_wire::open(
                     &self.wire,
                     self.account.id,
                     jump,
@@ -1584,7 +1621,23 @@ impl<'a> Connected<'a> {
                     Err(ReadError::Scoped(error)) => Err(error),
                     Err(ReadError::Account(error)) => return Err(error),
                 };
-                Event::SharedHistoryContext { id, result }
+                self.sharing().await?;
+                let permit = self
+                    .account
+                    .events
+                    .reserve()
+                    .await
+                    .map_err(|_| Failure::Stopped)?;
+                tokio::task::yield_now().await;
+                if ticket.strong_count() == 0 {
+                    return Ok(());
+                }
+                if result.is_ok() && !self.shared_history_current(jump.key(), owner, ticket)? {
+                    result = Err(Failure::Stale);
+                }
+                permit.send(Event::SharedHistoryContext { id, result });
+                self.account.notify();
+                return Ok(());
             }
             Command::Download {
                 ref document,

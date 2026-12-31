@@ -114,6 +114,55 @@ impl From<CheckedReadError> for ReadError {
     }
 }
 
+async fn check_direct(
+    wire: &Wire,
+    peer: PeerId,
+    owner: i64,
+    ticket: &Weak<()>,
+) -> Result<(), ReadError> {
+    if peer.0 <= 0 || owner <= 0 || wire.session.owner()? != Some(owner) {
+        return Err(Failure::Denied.into());
+    }
+    active(wire, ticket).await?;
+    let input = chats::resolve(wire, peer).await?;
+    active(wire, ticket).await?;
+    let e::users::UserFull::Full(full) = wire
+        .checked_read_origin(&f::users::GetFullUser { id: input.into() })
+        .await?;
+    active(wire, ticket).await?;
+    let e::UserFull::Full(info) = full.full_user;
+    let e::PeerSettings::Settings(settings) = &info.settings;
+    let mut users = full.users.iter().filter_map(|u| match u {
+        e::User::User(u) if u.id == peer.0 => Some(u),
+        _ => None,
+    });
+    let user = users.next().ok_or(ReadError::Scoped(Failure::Protocol))?;
+    if info.id != peer.0 || users.next().is_some() {
+        return Err(ReadError::Scoped(Failure::Protocol));
+    }
+    if !user.min && (info.noforwards_my_enabled || info.noforwards_peer_enabled) {
+        wire.sharing.full(&info);
+    }
+    if user.min
+        || user.bot
+        || user.deleted
+        || user.restricted
+        || user.restriction_reason.is_some()
+        || user.is_self != (peer.0 == owner)
+        || info.blocked
+        || info.noforwards_my_enabled
+        || info.noforwards_peer_enabled
+        || info.ttl_period.is_some()
+        || info.send_paid_messages_stars.is_some()
+        || user.send_paid_messages_stars.is_some()
+        || settings.charge_paid_message_stars.is_some()
+    {
+        return Err(Failure::Denied.into());
+    }
+    wire.sharing.full(&info);
+    Ok(())
+}
+
 pub(crate) async fn fetch(
     wire: &Wire,
     account: AccountId,
@@ -123,7 +172,7 @@ pub(crate) async fn fetch(
     let (peer, owner) = scoped(wire, account, request.key(), None)?;
     active(wire, ticket).await?;
     // Same exact current direct-account protection check as explicit documents.
-    documents::check_direct(wire, peer, owner).await?;
+    check_direct(wire, peer, owner, ticket).await?;
     active(wire, ticket).await?;
     let input = chats::resolve(wire, peer).await?;
     // Resolving a cached peer still awaits. Never dispatch against a
@@ -175,7 +224,7 @@ pub(crate) async fn fetch(
         project_rows(wire, peer, owner, request.kind(), messages).map_err(ReadError::Scoped)?;
     // Check peer restrictions again before any labels leave the worker. The
     // consuming page must still verify scope/revision/ticket at render/jump.
-    documents::check_direct(wire, peer, owner).await?;
+    check_direct(wire, peer, owner, ticket).await?;
     active(wire, ticket).await?;
     scoped(wire, account, request.key(), Some(owner))?;
     Ok(RawPage { rows, extent })
@@ -232,7 +281,7 @@ pub(crate) async fn open(
     }
     let (peer, owner) = scoped(wire, account, jump.key(), None)?;
     active(wire, ticket).await?;
-    documents::check_direct(wire, peer, owner).await?;
+    check_direct(wire, peer, owner, ticket).await?;
     active(wire, ticket).await?;
     let input = chats::resolve(wire, peer).await?;
     active(wire, ticket).await?;
@@ -275,7 +324,7 @@ pub(crate) async fn open(
                 ReadError::Scoped(error)
             }
         })?;
-    documents::check_direct(wire, peer, owner).await?;
+    check_direct(wire, peer, owner, ticket).await?;
     active(wire, ticket).await?;
     scoped(wire, account, jump.key(), Some(owner))?;
     Ok(context)

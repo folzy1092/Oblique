@@ -215,6 +215,9 @@ async fn shared_wrong_slot_and_postcheck_denial_release_nothing() {
         .await,
         Err(Failure::Denied)
     );
+    assert!(
+        matches!(events.try_recv().unwrap(), Event::Sharing(rows) if rows == vec![(PeerId(6), true)])
+    );
     assert!(events.try_recv().is_err());
 }
 
@@ -382,5 +385,80 @@ async fn shared_malformed_payload_is_scoped_but_raw_transport_is_not() {
         .await,
         Err(Failure::Protocol)
     );
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn shared_malformed_rights_payload_is_scoped() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let consent = Arc::new(());
+    let mut c = authorized_fixture(&a, scripted(vec![(USER, Ok(vec![1, 2, 3]))])).await;
+    let request = Pager::new(current(), Kind::Link)
+        .unwrap()
+        .request(current())
+        .unwrap()
+        .unwrap();
+    c.command(Command::SharedHistory {
+        id: 1,
+        request,
+        ticket: Arc::downgrade(&consent),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        Event::SharedHistory {
+            id: 1,
+            result: Err(Failure::Protocol)
+        }
+    ));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn shared_ticket_revoked_while_ui_queue_is_full_never_emits_positive_page() {
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let (tx, mut events) = mpsc::channel(1);
+    let a = Account { events: tx, ..a };
+    a.events.try_send(Event::Auth(Auth::Authorized)).unwrap();
+    let seen = Rc::new(RefCell::new(0));
+    let observed = Rc::clone(&seen);
+    let script = scripted(vec![
+        (USER, Ok(documents::full(false))),
+        (SEARCH, Ok(page(vec![link(10, "example.test")]))),
+        (USER, Ok(documents::full(false))),
+    ]);
+    let rpc: Script = Box::new(move |raw| {
+        *observed.borrow_mut() += 1;
+        script(raw)
+    });
+    let mut c = authorized_fixture(&a, rpc).await;
+    let consent = Arc::new(());
+    let ticket = Arc::downgrade(&consent);
+    let request = Pager::new(current(), Kind::Link)
+        .unwrap()
+        .request(current())
+        .unwrap()
+        .unwrap();
+    let (result, ()) = tokio::join!(
+        c.command(Command::SharedHistory {
+            id: 1,
+            request,
+            ticket
+        }),
+        async {
+            while *seen.borrow() < 3 {
+                tokio::task::yield_now().await;
+            }
+            // Let the preflight complete and the worker block reserving output.
+            tokio::task::yield_now().await;
+            drop(consent);
+            assert!(matches!(
+                events.recv().await.unwrap(),
+                Event::Auth(Auth::Authorized)
+            ));
+        }
+    );
+    assert!(matches!(result, Ok(()) | Err(Failure::Stale)));
     assert!(events.try_recv().is_err());
 }

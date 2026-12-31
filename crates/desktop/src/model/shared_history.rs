@@ -40,6 +40,8 @@ fn admitted(m: &Model, peer: PeerId) -> bool {
     peer.0 > 0
         && m.auth == Auth::Authorized
         && m.held.is_none()
+        && !m.sync_delayed
+        && m.waits(peer).is_none()
         && crate::chats::may_copy(m, peer)
         && m.dialog(peer).is_some_and(|d| d.group.is_none())
         && m.timelines.contains_key(&peer)
@@ -264,13 +266,18 @@ impl Model {
         }
     }
     pub(crate) fn shared_history_open(&mut self, peer: PeerId, row: i32) {
-        if !self.shared_history.as_ref().is_some_and(|s| {
-            s.peer == peer
-                && s.visible
-                && s.current(self)
-                && s.pending.is_none()
-                && s.context.is_none()
-        }) {
+        if self
+            .timelines
+            .get(&peer)
+            .is_none_or(|t| t.waits_for(self.waits(peer), MessageId(row)).is_some())
+            || !self.shared_history.as_ref().is_some_and(|s| {
+                s.peer == peer
+                    && s.visible
+                    && s.current(self)
+                    && s.pending.is_none()
+                    && s.context.is_none()
+            })
+        {
             return;
         }
         let Some(id) = self.next_request.checked_add(1) else {
@@ -318,6 +325,8 @@ impl Model {
                 // label. If not loaded, expose only the passive server context.
                 let local = self.timelines.get(&s.peer).is_some_and(|t| {
                     !t.loading
+                        && t.waits_for(self.waits(s.peer), MessageId(jump.id()))
+                            .is_none()
                         && t.rows
                             .binary_search_by_key(&jump.id(), |row| row.id.0)
                             .is_ok_and(|i| {
@@ -381,7 +390,11 @@ impl Model {
         {
             return None;
         }
-        self.shared_history.as_mut()?.ready_jump.take()
+        let row = self.shared_history.as_mut()?.ready_jump.take()?;
+        self.timelines
+            .get(&peer)
+            .filter(|t| t.waits_for(self.waits(peer), row).is_none())
+            .map(|_| row)
     }
     pub(crate) fn shared_history_display(&mut self, peer: PeerId) -> Option<SharedDisplay> {
         self.shared_history_visible(peer, admitted(self, peer));
@@ -452,6 +465,27 @@ mod tests {
             panic!("missing explicit context")
         };
         (id, jump.clone(), ticket.clone())
+    }
+
+    #[test]
+    fn delayed_sync_denies_new_panel_and_revokes_pending_page() {
+        let mut m = model();
+        m.sync_delayed = true;
+        m.shared_history_start(PEER, sh::Kind::Link);
+        assert!(m.commands.is_empty());
+        m.sync_delayed = false;
+        m.shared_history_start(PEER, sh::Kind::Link);
+        let (id, req, ticket) = request(&mut m);
+        m.ingest(m.scope, Event::SyncDelayed(true));
+        assert_eq!(ticket.strong_count(), 0);
+        m.ingest(
+            m.scope,
+            Event::SharedHistory {
+                id,
+                result: Ok(sh::RawPage::lab(&req)),
+            },
+        );
+        assert!(m.shared_history_display(PEER).is_none());
     }
     #[test]
     fn pending_page_revokes_only_for_relevant_everywhere_mask() {
