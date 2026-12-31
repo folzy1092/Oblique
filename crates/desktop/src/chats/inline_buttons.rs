@@ -761,7 +761,8 @@ mod tests {
         let mut settings = Settings::default();
         let mut time = 0.;
         let mut draw = |m: &mut Model, settings: &mut Settings, events: Vec<Event>| {
-            time += 1.;
+            // A real click must release within egui's 0.8 s threshold.
+            time += 0.05;
             let p = settings.theme.palette(false);
             let mut out = ctx.run_ui(
                 RawInput {
@@ -816,6 +817,11 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         let _ = draw(&mut m, &mut settings, vec![Event::PointerMoved(pos)]);
+        for _ in 0..14 {
+            let frame = draw(&mut m, &mut settings, vec![]);
+            assert!(frame.0.iter().all(|(t, _)| !t.contains("confirm:123")));
+            assert!(frame.1.is_empty());
+        }
         let frame = draw(&mut m, &mut settings, vec![]);
         assert!(frame.0.iter().all(|(t, _)| !t.contains("confirm:123")));
         assert!(frame.1.is_empty());

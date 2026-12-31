@@ -180,10 +180,32 @@ fn inline_copy_menu_and_press_are_revoked_without_paint() {
             3 => raw.events = vec![Event::WindowFocused(false), Event::WindowFocused(true)],
             _ => unreachable!(),
         }
-        logic_only(&mut lab, raw);
+        if case == 3 {
+            // egui 0.38 run_logic only imports window state, not queued
+            // input events. Exercise the next real UI pass, with loss and
+            // recovery delivered together before any menu can process input.
+            raw.events.extend([
+                Event::PointerMoved(menu),
+                Event::PointerButton {
+                    pos: menu,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: menu,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            no_copy(&lab.draw_input(raw));
+        } else {
+            logic_only(&mut lab, raw);
+        }
         assert!(
             !crate::chats::inline_copy_pending(&lab.ctx),
-            "menu lease survived logic-only boundary {case}"
+            "menu lease survived focus or privacy boundary {case}"
         );
         lab.app.desk.hidden = false;
         lab.app.desk.screen_locked = false;
