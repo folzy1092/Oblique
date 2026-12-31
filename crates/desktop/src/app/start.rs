@@ -151,6 +151,8 @@ impl App {
             return;
         };
         self.start.hold();
+        // As after a lost worker: the next one tells only news.
+        self.model.closed_sharing.clear();
         self.model
             .ingest(self.model.scope, tg::Event::Auth(Auth::Offline));
         self.overview.refresh();
