@@ -1031,6 +1031,7 @@ mod pictures;
 mod pins;
 mod polls;
 mod preflight;
+mod probe_pins;
 mod profile;
 mod qr_time;
 mod reaction_counts;

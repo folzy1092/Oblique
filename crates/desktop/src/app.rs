@@ -165,6 +165,12 @@ pub struct App {
     lab_drafts: std::collections::HashMap<u64, (profile::Drafts, crate::view::View)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static PROBE_PINS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static PROBE_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 impl App {
     /// The tray, notifications and the taskbar, if the system has them.
     pub fn with_shell(mut self, shell: Option<Box<dyn crate::desktop_shell::Shell>>) -> Self {
@@ -862,6 +868,15 @@ impl App {
         });
     }
     fn submit(&mut self, command: Command) {
+        // Review probe only: the number which the worker would get.
+        #[cfg(test)]
+        if let Command::ReadPins { request, .. } = &command {
+            PROBE_PINS.set(Some(*request));
+        }
+        #[cfg(test)]
+        if matches!(&command, Command::Read { .. }) {
+            PROBE_READS.set(PROBE_READS.get() + 1);
+        }
         #[cfg(feature = "lab")]
         if self.startup.lab {
             let scope = self.model.scope;
@@ -2817,6 +2832,7 @@ mod tests {
     mod notify_defaults;
     mod photo_viewer;
     mod pinned_bar;
+    mod probe_pinned_bar;
     mod start;
     mod streamer;
     mod unlock;
