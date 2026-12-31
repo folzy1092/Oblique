@@ -123,6 +123,12 @@ fn redact(err: InvocationError, proxy: bool, method: Option<u32>) -> RpcFailure 
         Rpc(e) if e.is("PASSWORD_HASH_INVALID") => Failure::InvalidPassword,
         Rpc(e) if e.is("PHONE_NUMBER_INVALID") => Failure::Input,
         Rpc(e) if e.is("API_ID_INVALID") || e.is("API_ID_PUBLISHED_FLOOD") => Failure::Credentials,
+        Rpc(e)
+            if method == Some(messages::SearchGlobal::CONSTRUCTOR_ID)
+                && e.is("SEARCH_QUERY_EMPTY") =>
+        {
+            Failure::Input
+        }
         Rpc(e) if e.is("USERNAME_NOT_OCCUPIED") || e.is("USERNAME_INVALID") => Failure::UnknownPeer,
         Rpc(e) if e.is("RANDOM_ID_DUPLICATE") => Failure::Unconfirmed,
         Rpc(e) if e.is("AUTH_KEY_DUPLICATED") => Failure::ConflictingSession,
@@ -876,6 +882,14 @@ mod tests {
         }
         let invite = refused(messages::AddChatUser::CONSTRUCTOR_ID, 400, "USER_KICKED");
         assert_eq!(invite, RpcFailure::Invite(crate::InviteRefusal::Removed));
+        // Its own search says so in other words.
+        for (search, reason) in [
+            (messages::SearchGlobal::CONSTRUCTOR_ID, Failure::Input),
+            (messages::Search::CONSTRUCTOR_ID, Failure::Denied),
+        ] {
+            let expected = RpcFailure::Other(reason);
+            assert_eq!(refused(search, 400, "SEARCH_QUERY_EMPTY"), expected);
+        }
     }
 
     #[test]

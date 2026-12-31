@@ -83,6 +83,11 @@ pub(crate) async fn page(
             (m.messages, m.users, m.chats, m.next_rate, count)
         }
         Ok(_) => return Err(Failure::Unsupported),
+        // Telegram sees no words in the query. MawGram shows nothing found too.
+        Err(Failure::Input) => {
+            let end = GlobalSearchEnd::Complete;
+            return Ok(Page { end, ..Page::cut() });
+        }
         // The words were good for the page before, so this is about its end.
         Err(Failure::Denied) if after.is_some() => return Ok(Page::cut()),
         Err(error) => return Err(error),

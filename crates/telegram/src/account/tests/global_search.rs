@@ -375,6 +375,8 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
         // Somebody else as the owner of this account.
         Ok(owned_by(9)),
         Err(Failure::Denied),
+        // There are no words in the query.
+        Err(Failure::Input),
         Ok(own(110, None)),
     ];
     let (tx, commands) = mpsc::channel(8);
@@ -443,6 +445,7 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
             assert_eq!(answer(Some(next)).await, second);
         }
         assert_eq!(answer(None).await, Err(Failure::Denied));
+        assert_eq!(answer(None).await, Ok((vec![], End::Complete)));
         assert_eq!(answer(None).await, Ok((vec![110], End::Complete)));
     };
     tokio::select! {
