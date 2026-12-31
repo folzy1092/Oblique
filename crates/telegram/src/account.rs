@@ -89,6 +89,7 @@ struct Connected<'a> {
     boxes: MessageBoxes,
     inboxes: channel_updates::Inboxes,
     cursors: [Cursor; 2],
+    contacts: crate::contacts::References,
     groups: crate::groups::Loaded,
     mutes: crate::mute::Loaded,
     notify_defaults: crate::notify_defaults::Loaded,
@@ -443,6 +444,7 @@ impl<'a> Connected<'a> {
             boxes: MessageBoxes::new(),
             inboxes: Default::default(),
             cursors: Default::default(),
+            contacts: Default::default(),
             groups: Default::default(),
             mutes: Default::default(),
             notify_defaults: Default::default(),
@@ -529,6 +531,7 @@ impl<'a> Connected<'a> {
             self.reads = ReadBarrier::default();
             self.targets = Targets::default();
             self.cursors = Default::default();
+            self.contacts = Default::default();
             self.groups = Default::default();
             self.mutes = Default::default();
             self.notify_defaults = Default::default();
@@ -626,6 +629,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Edit(..)
                     | crate::FailureScope::History(..)
                     | crate::FailureScope::Contacts(..)
+                    | crate::FailureScope::PeerDialog(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }
@@ -867,10 +871,22 @@ impl<'a> Connected<'a> {
                     messages,
                 }
             }
-            Command::Contacts { request } => Event::Contacts {
-                request,
-                contacts: crate::contacts::load(&self.wire).await?,
-            },
+            Command::Contacts { request } => {
+                let (contacts, references) = crate::contacts::load(&self.wire).await?;
+                self.contacts = references;
+                Event::Contacts { request, contacts }
+            }
+            Command::PeerDialog { request, peer } => {
+                let mut dialog = crate::peer_dialog::load(&self.wire, &self.contacts, peer).await?;
+                let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
+                // The row brings its person into the session, as a page does.
+                self.dirty = true;
+                self.flush().await?;
+                let row = std::slice::from_mut(&mut dialog);
+                self.mutes.watch(row, stamp);
+                self.unread_marks.watch(row, stamp);
+                Event::PeerDialog { request, dialog }
+            }
             Command::Forward {
                 request,
                 ref source,

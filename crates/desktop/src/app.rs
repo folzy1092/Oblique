@@ -244,6 +244,7 @@ impl App {
             self.setup = None;
         }
         self.overview = Default::default();
+        self.model.contacts.leave();
         self.page = page;
     }
     fn back(&mut self) {
@@ -743,8 +744,18 @@ impl App {
                     self.model
                         .ingest(scope, tg::Event::Contacts { request, contacts });
                 }
+                Command::PeerDialog { request, peer } => {
+                    let dialog = crate::model::fixture::contact_dialog(peer);
+                    self.model
+                        .ingest(scope, tg::Event::PeerDialog { request, dialog });
+                }
                 Command::History { peer, .. } => {
-                    crate::model::fixture::populate(&mut self.model, peer, 35)
+                    let empty = self
+                        .model
+                        .dialog(peer)
+                        .is_some_and(|d| d.top_message.0 == 0);
+                    let rows = if empty { 0 } else { 35 };
+                    crate::model::fixture::populate(&mut self.model, peer, rows)
                 }
                 Command::Read {
                     peer,

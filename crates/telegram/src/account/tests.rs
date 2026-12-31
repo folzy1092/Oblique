@@ -1016,6 +1016,7 @@ mod mute;
 mod notify_defaults;
 mod paging;
 mod peer_cache;
+mod peer_dialog;
 mod polls;
 mod preflight;
 mod qr_time;

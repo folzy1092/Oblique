@@ -318,6 +318,8 @@ impl DialogFilter {
     }
 }
 
+const MAX_DIALOGS: usize = 100_000;
+
 // Keep the first visible peer in the active model, separate from egui's
 // persisted pixel offset and the saved conversation view.
 struct DialogAnchor {
@@ -627,18 +629,18 @@ impl Model {
         }
     }
     fn append_dialogs(&mut self, archived: bool, dialogs: Vec<Dialog>, more: bool) {
-        const MAX_DIALOGS: usize = 100_000;
+        let mut found = self.lift_found(archived, &dialogs);
         let start = self.dialogs.len();
-        let mut pinned = false;
+        let mut pinned = !found.is_empty();
         for dialog in dialogs {
-            if self.dialogs.len() == MAX_DIALOGS {
+            if self.dialogs.len() + found.len() == MAX_DIALOGS {
                 break;
             }
             // Overlapping pages must not undo a later live pin, move or edit.
             if dialog.archived != archived || self.indices.contains_key(&dialog.peer) {
                 continue;
             }
-            let mut dialog = dialog;
+            let mut dialog = self.contacts.place(&mut found, dialog);
             if matches!(
                 dialog.group.as_deref(),
                 Some(oblique_telegram::GroupInfo::Unavailable)
@@ -651,13 +653,15 @@ impl Model {
             self.indices.insert(dialog.peer, self.dialogs.len());
             self.dialogs.push(dialog);
         }
-        self.pages[usize::from(archived)] = if !more || self.dialogs.len() == MAX_DIALOGS {
+        let full = self.dialogs.len() + found.len() == MAX_DIALOGS;
+        self.pages[usize::from(archived)] = if !more || full {
             DialogPage::End
         } else if self.dialogs.len() == start {
             DialogPage::Manual
         } else {
             DialogPage::More
         };
+        self.dialogs.extend(found);
         if pinned {
             self.reorder();
         } else if archived == self.archived {
@@ -1177,6 +1181,7 @@ impl Model {
             | Event::ReadFailed { error, .. }
             | Event::HistoryFailed { error, .. }
             | Event::ContactsFailed { error, .. }
+            | Event::PeerDialogFailed { error, .. }
                 if self.auth == Auth::Offline =>
             {
                 self.network_error(error)
@@ -1189,6 +1194,8 @@ impl Model {
                 | Failure::Vault(_)),
             ) if self.auth == Auth::Offline => self.network_error(error),
             Event::ContactsFailed { request, error } => self.contacts.failed(request, error),
+            Event::PeerDialog { request, dialog } => self.found_dialog(request, dialog),
+            Event::PeerDialogFailed { request, error } => self.lookup_failed(request, error),
             _ if self.auth != Auth::Authorized => (),
             Event::EditChecked { peer, id, request } => {
                 crate::actions::edit_checked(self, peer, id, request)
@@ -1589,6 +1596,34 @@ pub mod fixture {
             ])
             .map(|(peer, name)| oblique_telegram::Contact { peer, name })
             .collect()
+    }
+    /// The chats of the two people above. The nameless one has no messages.
+    #[cfg(any(test, feature = "lab"))]
+    pub fn contact_dialog(peer: PeerId) -> Dialog {
+        let written = peer == PeerId(900_001);
+        Dialog {
+            unread_mark: Some(false),
+            mute: oblique_telegram::dialog_mute::DialogMute::Inherit,
+            group: None,
+            peer,
+            title: if written {
+                "Анна Синтетическая"
+            } else {
+                ""
+            }
+            .into(),
+            preview: if written {
+                "Договорились, до встречи."
+            } else {
+                ""
+            }
+            .into(),
+            top_message: MessageId(if written { 35 } else { 0 }),
+            read_inbox_max_id: MessageId(if written { 35 } else { 0 }),
+            unread: 0,
+            pinned: false,
+            archived: false,
+        }
     }
     pub fn load_at(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId) {
         load_rows(model, dialogs, messages, peer, false);

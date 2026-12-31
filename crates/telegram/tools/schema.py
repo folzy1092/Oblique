@@ -31,6 +31,7 @@ ROUTES = {
     "mute.rs": "updateNotifySettings",
     "notify_defaults.rs": "account.getNotifySettings",
     "contacts.rs": "contacts.getContacts",
+    "peer_dialog.rs": "messages.getPeerDialogs",
     "actions.rs": """
         messages.getMessages channels.getMessages messages.editMessage messages.deleteMessages
         messages.toggleDialogPin folders.editPeerFolders
