@@ -173,7 +173,7 @@ fn project(
         e::messages::Messages::Messages(page) => (&page.messages, None, false, None),
         e::messages::Messages::Slice(page) if page.count >= 0 => (
             &page.messages,
-            page.next_rate,
+            page.next_rate.filter(|_| page.search_flood.is_none()),
             page.inexact || page.search_flood.is_some(),
             Some(page.count as usize),
         ),
@@ -301,5 +301,59 @@ mod tests {
             s.cancel();
             assert!(s.status() == Status::Cancelled);
         }
+    }
+    #[test]
+    fn exact_hidden_cursor_retains_rate_peer_and_id() {
+        let mut s = WireSearch::new(scope(1), "query").unwrap();
+        let (ticket, _) = s.request(scope(1), |_| None).unwrap().unwrap();
+        s.accept(
+            scope(1),
+            ticket,
+            &slice(vec![empty(Some(7), 12)], Some(-42), 4),
+            |_, _| false,
+        )
+        .unwrap();
+        let (_, req) = s
+            .request(scope(1), |peer| {
+                assert!(peer == PeerId(7));
+                Some(PeerRef {
+                    id: grammers_session::types::PeerId::user(7).unwrap(),
+                    auth: grammers_session::types::PeerAuth::from_hash(17),
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!((req.offset_rate, req.offset_id), (-42, 12));
+        assert!(
+            matches!(req.offset_peer, e::InputPeer::User(u) if u.user_id == 7 && u.access_hash == 17)
+        );
+    }
+
+    #[test]
+    fn flood_hint_ends_paging_without_attempting_payment_or_retry() {
+        let mut s = WireSearch::new(scope(1), "query").unwrap();
+        let (ticket, _) = s.request(scope(1), |_| None).unwrap().unwrap();
+        let e::messages::Messages::Slice(mut page) = slice(vec![empty(Some(7), 12)], Some(2), 3)
+        else {
+            panic!()
+        };
+        page.search_flood = Some(
+            t::SearchPostsFlood {
+                query_is_free: false,
+                total_daily: 1,
+                remains: 0,
+                wait_till: Some(50),
+                stars_amount: 1,
+            }
+            .into(),
+        );
+        let reply = e::messages::Messages::Slice(page);
+        s.accept(scope(1), ticket, &reply, |_, _| false).unwrap();
+        assert!(s.status() == Status::Partial);
+        assert!(
+            s.request(scope(1), |_| panic!("no retry on flood"))
+                .unwrap()
+                .is_none()
+        );
     }
 }
