@@ -2,7 +2,7 @@
 //! a second check against Telegram before attempting the write.
 use crate::{
     chats::indicators,
-    model::{Model, held::OFFLINE},
+    model::{Model, held::OFFLINE, renewal::UNTOLD},
     theme::Palette,
 };
 use eframe::egui::{self, Button, TextEdit};
@@ -121,8 +121,12 @@ impl Change {
         }
     }
 
-    fn command(&mut self, model: &mut Model) -> Option<Command> {
-        if self.pending().is_some() || !model.online() || !self.current(model) {
+    pub(crate) fn command(&mut self, model: &mut Model) -> Option<Command> {
+        if self.pending().is_some()
+            || !model.online()
+            || !model.confirmed(self.peer, self.id)
+            || !self.current(model)
+        {
             return None;
         }
         let (peer, id, expected) = (self.peer, self.id, self.expected.clone());
@@ -392,13 +396,18 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
             } else {
                 "Удалить у меня"
             };
-            let online = m.online();
-            let button = ui.add_enabled(online && (rejected || valid), Button::new(action));
-            ok = if online {
-                button.clicked()
-            } else {
-                button.on_disabled_hover_text(OFFLINE);
+            let why = match (m.online(), m.confirmed(change.peer, change.id)) {
+                (false, _) => Some(OFFLINE),
+                (true, false) => Some(UNTOLD),
+                (true, true) => None,
+            };
+            let ready = why.is_none() && (rejected || valid);
+            let button = ui.add_enabled(ready, Button::new(action));
+            ok = if let Some(why) = why {
+                button.on_disabled_hover_text(why);
                 false
+            } else {
+                button.clicked()
             };
         });
     });

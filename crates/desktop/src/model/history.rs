@@ -30,6 +30,16 @@ impl Timeline {
         self.at_bottom = false;
     }
 
+    /// The saved row can have been deleted. Then the view begins at the next.
+    pub(super) fn land(&mut self) {
+        if let Some((id, _)) = self.anchor
+            && let Err(i) = self.rows.binary_search_by_key(&id.0, |row| row.id.0)
+        {
+            let row = self.rows.get(i).or_else(|| self.rows.back());
+            self.anchor = row.map(|row| (row.id, 0.));
+        }
+    }
+
     pub(crate) fn seeking_anchor(&self) -> bool {
         self.passive
             && self.restore
@@ -86,6 +96,13 @@ impl Model {
         if self.untold.contains(&peer) {
             return self.describe_again(peer);
         }
+        if self
+            .timelines
+            .get(&peer)
+            .is_some_and(|t| t.renewal.is_some())
+        {
+            return self.renew_more(peer);
+        }
         if self.auth == Auth::Authorized
             && !self.group_unavailable(peer)
             && let Some(t) = self.timelines.get_mut(&peer)
@@ -100,6 +117,15 @@ impl Model {
 
     pub(super) fn history_failed(&mut self, peer: PeerId, request: u64, error: Failure) {
         if let Some(t) = self.timelines.get_mut(&peer)
+            && t.renews(request).is_some()
+        {
+            // The old rows stay, but nothing can be done with them.
+            t.older.failed = true;
+            self.warn(format!(
+                "История не обновилась. {} Для повтора нажмите «Обновить сообщения».",
+                crate::errors::network(error)
+            ));
+        } else if let Some(t) = self.timelines.get_mut(&peer)
             && t.finish_request(request)
         {
             t.older.failed = true;
@@ -125,12 +151,14 @@ impl Model {
         let Some(t) = self.timelines.get_mut(&peer) else {
             return;
         };
-        if !t.finish_request(request) {
+        let renews = t.renews(request);
+        if renews.is_none() && !t.finish_request(request) {
             return;
         }
         t.older.failed = false;
         let seeking = t.seeking_anchor();
-        let refreshing = t.before.is_none() && self.live_heads.contains_key(&peer);
+        let refreshing =
+            renews.unwrap_or(t.before.is_none()) && self.live_heads.contains_key(&peer);
         t.refreshing_head = false;
         // A filtered-out head must not borrow a visible older row, or even
         // a live row at that ID that the snapshot no longer projects.
@@ -138,6 +166,12 @@ impl Model {
             let visible = id.0 > 0 && messages.iter().any(|m| m.peer == peer && m.id == id);
             (id, visible)
         });
+        if renews.is_some() {
+            self.renew_page(peer, next, messages);
+            self.show_head(peer, snapshot);
+            self.settle_renewal(peer);
+            return;
+        }
         if refreshing {
             t.preserve_live_edits(peer, &mut messages);
         }
@@ -152,23 +186,20 @@ impl Model {
         // A page may contain text while the saved row is still older. Stop
         // once the raw cursor passes it, including deleted or hidden rows.
         let continue_paging = if seeking { t.seeking_anchor() } else { empty };
-        if seeking
-            && !continue_paging
-            && let Some((id, _)) = t.anchor
-            && let Err(i) = t.rows.binary_search_by_key(&id.0, |row| row.id.0)
-        {
-            t.anchor = t
-                .rows
-                .get(i)
-                .or_else(|| t.rows.back())
-                .map(|row| (row.id, 0.));
+        if seeking && !continue_paging {
+            t.land();
         }
         if continue_paging && !t.end && active && t.history_followups > 0 {
             t.history_followups -= 1;
             self.commands
                 .push(t.begin_history(peer, &mut self.next_history_request));
         }
-        match snapshot {
+        self.show_head(peer, snapshot);
+    }
+
+    /// The newest message by the first page, if a gap has made it unknown.
+    fn show_head(&mut self, peer: PeerId, head: Option<(MessageId, bool)>) {
+        match head {
             Some((head, visible)) => self.refresh_preview(peer, head, visible),
             None => self.renew_preview(peer),
         }

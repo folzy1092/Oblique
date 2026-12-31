@@ -762,7 +762,7 @@ impl App {
         &mut self,
         ctx: &egui::Context,
     ) -> ([Option<tg::PeerId>; 2], Vec<tg::WantedPicture>) {
-        let pictures = if self.unseen(ctx) {
+        let mut pictures = if self.unseen(ctx) {
             Vec::new()
         } else {
             self.model.loads.wanted(ctx)
@@ -771,7 +771,11 @@ impl App {
         if self.model.held.is_some() {
             return Default::default();
         }
-        (self.model.drawn, pictures)
+        // An old address of a file may be refused, so its message comes first.
+        let model = &self.model;
+        pictures.retain(|picture| model.confirmed(picture.peer, picture.message));
+        let told = |peer: &tg::PeerId| !model.untold.contains(peer);
+        (model.drawn.map(|peer| peer.filter(told)), pictures)
     }
     /// Only visits of people on the screen may wake the window.
     /// The photographs on the screen are loaded, and no others.

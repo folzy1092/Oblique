@@ -174,7 +174,7 @@ impl Model {
                     if self
                         .timelines
                         .get(&peer)
-                        .is_some_and(|t| t.rows.binary_search_by_key(&id.0, |row| row.id.0).is_ok())
+                        .is_some_and(|t| t.has(*id) && t.confirmed(*id))
                     {
                         return true;
                     }

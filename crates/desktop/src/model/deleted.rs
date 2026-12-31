@@ -8,7 +8,7 @@ use super::{
 mod tests;
 
 impl Timeline {
-    fn remove_rows(
+    pub(super) fn remove_rows(
         &mut self,
         mut ids: &[MessageId],
         dialog: Option<&mut Dialog>,

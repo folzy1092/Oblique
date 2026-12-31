@@ -32,6 +32,13 @@ impl Timeline {
         self.finding = false;
         self.search = Search::default();
     }
+    /// The answer will not come. The person can ask again.
+    pub(super) fn interrupt_search(&mut self) {
+        self.finding = false;
+        if let Some((_, intent)) = self.search.pending.take() {
+            self.search.retry = Some(intent);
+        }
+    }
     pub(crate) fn leave_context(&mut self) {
         self.search.context = None;
         self.search.neighbors = Vec::new();

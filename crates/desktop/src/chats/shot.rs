@@ -222,7 +222,12 @@ pub(super) fn sendable(row: &Message) -> bool {
 }
 
 pub(super) fn loaded(m: &Model, peer: PeerId, id: MessageId) -> Option<(usize, &Message)> {
-    let rows = &m.timelines.get(&peer)?.rows;
+    // An old copy could have been changed or deleted during a break.
+    let rows = &m
+        .timelines
+        .get(&peer)
+        .filter(|_| m.confirmed(peer, id))?
+        .rows;
     let index = rows.binary_search_by_key(&id.0, |row| row.id.0).ok()?;
     Some((index, &rows[index]))
 }

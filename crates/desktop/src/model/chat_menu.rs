@@ -76,6 +76,8 @@ impl Model {
             && self.auth == Auth::Authorized
             && !t.passive
             && !t.loading
+            && t.renewal.is_none()
+            && !self.untold.contains(&peer)
             && !t.refreshing_head
             && whole
             && !t.rows.range(start..).any(Message::counts)

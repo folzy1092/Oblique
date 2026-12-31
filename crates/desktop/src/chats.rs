@@ -35,6 +35,7 @@ mod unread_mark;
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
 use crate::heights;
+use crate::model::renewal::{self, UNTOLD};
 use crate::model::{DialogPage, Model, held::OFFLINE, text_prefix};
 use crate::profile::Settings;
 use crate::streamer;
@@ -1068,6 +1069,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let dialog = m.dialog(peer);
     let can_copy = may_copy(m, peer);
     let online = m.online();
+    let untold = m.untold.contains(&peer);
     let direct = can_copy && peer.0 > 0 && dialog.is_some_and(|d| d.group.is_none());
     let hide = p
         .streamer
@@ -1077,9 +1079,14 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
     let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
+    let waits = match (online, untold) {
+        (false, _) => older::Waits::Connection,
+        (true, true) => older::Waits::Chat,
+        (true, false) => older::Waits::No,
+    };
     if m.timelines
         .get_mut(&peer)
-        .is_some_and(|t| older::row(ui, t, p))
+        .is_some_and(|t| older::row(ui, t, p, waits))
     {
         m.request_history(peer);
     }
@@ -1136,12 +1143,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             id
         });
     if t.rows.is_empty() && !t.loading {
-        let empty = if t.end {
-            "Здесь пока нет сообщений"
-        } else {
-            "В загруженной части истории нет сообщений"
+        let empty = match waits {
+            _ if t.end => "Здесь пока нет сообщений",
+            older::Waits::Connection => "Сообщения загрузятся, когда вернётся соединение.",
+            older::Waits::Chat if !t.older.failed => "",
+            _ => "В загруженной части истории нет сообщений",
         };
-        ui.label(RichText::new(empty).color(p.muted));
+        if !empty.is_empty() {
+            ui.label(RichText::new(empty).color(p.muted));
+        }
     }
     let mut last = None;
     let mut reply = None;
@@ -1162,7 +1172,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     // renders text, without the wide-post and media layout exceptions.
     let bubble_width = (width * 0.81).clamp(150., 430.);
     t.restore |= t.heights.prepare(bubble_width, t.rows.len());
-    if t.restore && t.at_bottom && !t.restoring_saved && !t.seeking_anchor() {
+    // While the chat is renewed, a new page must not carry the view over what
+    // was missed.
+    let renews = t.renewal.is_some();
+    if t.restore && t.at_bottom && !renews && !t.restoring_saved && !t.seeking_anchor() {
         // Whatever has changed, the end stays the end, and a message which has
         // come in the same moment is seen.
         t.anchor = None;
@@ -1175,6 +1188,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     };
     #[cfg(not(feature = "lab"))]
     let zone = jiff::tz::TimeZone::system();
+    let missed = t.missed(std::time::Instant::now());
+    if renews && missed.is_none() {
+        ui.ctx().request_repaint_after(renewal::SOON);
+    }
     let rows = row::Rows {
         peer,
         reactions: direct,
@@ -1184,6 +1201,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         markers: markers::Markers {
             complete: t.end,
             unread: read.and_then(|read| markers::first_unread(&t.rows, read, t.end)),
+            missed,
             zone: &zone,
             palette: p,
         },
@@ -1192,7 +1210,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     };
     let mut area = ScrollArea::vertical()
         .id_salt(("history", m.scope, peer, t.history_epoch))
-        .stick_to_bottom(true)
+        .stick_to_bottom(!renews)
         .auto_shrink([false, false]);
     // A row which is loaded keeps its place even if the next page is already
     // under way. One which is not may still come with it.
@@ -1483,30 +1501,40 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     link_press = Some((message.id, Some(index)));
                 }
                 const VEILED: &str = "Сообщения этого чата скрыты режимом стримера.";
+                // It can have been changed or deleted during a break.
+                let known = !untold && t.confirmed(message.id);
+                let ready = online && known;
+                let why = if online { UNTOLD } else { OFFLINE };
                 if let Some(file) = &message.document
                     && ui
                         .add_enabled(
-                            online && !hide.text,
+                            ready && !hide.text,
                             Button::new(if file.kind() == oblique_telegram::DocumentKind::Text {
                                 "Сохранить текстовый файл…"
                             } else {
                                 "Посмотреть изображение"
                             }),
                         )
-                        .on_disabled_hover_text(if hide.text { VEILED } else { OFFLINE })
+                        .on_disabled_hover_text(if hide.text { VEILED } else { why })
                         .clicked()
                 {
                     save = Some(file.clone());
                     ui.close();
                 }
-                if ui.button("Ответить").clicked() {
+                // A reply can also be chosen while there is no connection. It is
+                // checked before the text goes out.
+                if ui
+                    .add_enabled(known || !online, Button::new("Ответить"))
+                    .on_disabled_hover_text(UNTOLD)
+                    .clicked()
+                {
                     reply = Some(message.id);
                     ui.close();
                 }
                 // Telegram has to do these, so they wait for the connection.
                 let act = |ui: &mut Ui, label: &str| {
-                    ui.add_enabled(online, Button::new(label))
-                        .on_disabled_hover_text(OFFLINE)
+                    ui.add_enabled(ready, Button::new(label))
+                        .on_disabled_hover_text(why)
                         .clicked()
                 };
                 if Change::eligible(message, Operation::Edit) && act(ui, "Изменить…") {
@@ -1530,8 +1558,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 if can_copy
                     && shot::candidate(message)
                     && ui
-                        .add_enabled(online && !hide.text, Button::new("Снимок сообщения…"))
-                        .on_disabled_hover_text(if hide.text { VEILED } else { OFFLINE })
+                        .add_enabled(ready && !hide.text, Button::new("Снимок сообщения…"))
+                        .on_disabled_hover_text(if hide.text { VEILED } else { why })
                         .clicked()
                 {
                     snapshot = Some(message.id);
@@ -1692,6 +1720,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     if let Some(id) = link_id {
         message_link::begin(ui.ctx(), m, peer, id);
+    }
+    // After the receipts: what this renewal has covered counts as seen only
+    // when it has been drawn.
+    if m.settle_renewal(peer) {
+        ui.ctx().request_repaint();
     }
 }
 

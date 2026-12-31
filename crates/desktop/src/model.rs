@@ -33,6 +33,7 @@ mod paired_drafts;
 pub(crate) mod profile;
 mod reaction_counts;
 mod reconnect;
+pub(crate) mod renewal;
 pub(crate) use reconnect::Reconnect as KeptChoices;
 mod retention;
 #[cfg(test)]
@@ -145,6 +146,7 @@ pub struct Timeline {
     history_request: u64,
     history_followups: u8,
     pub(crate) older: crate::chats::older::Older,
+    pub(crate) renewal: Option<renewal::Renewal>,
     pub end: bool,
     pub passive: bool,
     pub restore_cursor: Option<usize>,
@@ -205,11 +207,9 @@ impl Timeline {
         }
     }
 
-    pub fn page(&mut self, peer: PeerId, mut incoming: Vec<Message>) {
+    /// Puts a page in order before it goes into the history.
+    fn arrange(&mut self, peer: PeerId, incoming: &mut Vec<Message>) {
         incoming.retain(|row| row.peer == peer);
-        if incoming.is_empty() {
-            return;
-        }
         if !incoming.windows(2).all(|w| w[0].id.0 < w[1].id.0) {
             incoming.sort_by_key(|m| m.id.0);
             incoming.dedup_by_key(|m| m.id);
@@ -224,6 +224,12 @@ impl Timeline {
                     row.text != hit.text || row.extra != hit.extra
                 })
         });
+    }
+    pub fn page(&mut self, peer: PeerId, mut incoming: Vec<Message>) {
+        self.arrange(peer, &mut incoming);
+        if incoming.is_empty() {
+            return;
+        }
         self.confirm_before(incoming[0].id);
         incoming.iter().for_each(|row| self.watch(row));
         if self.rows.is_empty() {
@@ -1312,7 +1318,12 @@ impl Model {
     pub fn request_read(&mut self, peer: PeerId, through: MessageId, retry: bool) {
         if self.auth != Auth::Authorized
             || (self.primary != Some(peer) && self.secondary != Some(peer))
-            || self.timelines.get(&peer).is_none_or(|t| t.passive)
+            // It would also cover the messages of a hole.
+            || self.untold.contains(&peer)
+            || self
+                .timelines
+                .get(&peer)
+                .is_none_or(|t| t.passive || t.renewal.is_some())
             || self.dialog(peer).is_none_or(|d| {
                 // A stale cursor and changes to a manual mark cannot on
                 // their own establish that any message needs a receipt.

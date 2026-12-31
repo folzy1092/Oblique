@@ -3,7 +3,7 @@
 //! (OB-RECONNECT-VIEW-01). `auth` is `Offline` all that time, so everything
 //! which asks for `Authorized` stays closed. Only what the person reads or
 //! writes for themselves asks for `shows_chats` instead.
-use super::{Auth, Model, PeerId, Timeline};
+use super::{Auth, Model, PeerId};
 use std::time::Instant;
 
 /// Shown over what waits for the connection.
@@ -40,7 +40,7 @@ impl Model {
         self.untold = self.dialogs.iter().map(|dialog| dialog.peer).collect();
         self.unpaged = self.untold.clone();
         self.contacts.paged_anew();
-        self.reload_panes();
+        self.renew_panes();
         for &peer in self.replies.keys() {
             self.reconnect.require_reply(peer);
         }
@@ -56,26 +56,21 @@ impl Model {
         self.request_dialogs();
     }
 
-    /// Closed chats load again when somebody opens them, the open ones after
-    /// this connection has described them.
-    fn reload_panes(&mut self) {
-        let open = [self.primary, self.secondary].into_iter().flatten();
+    /// Closed chats load again when somebody opens them. The open ones keep
+    /// their rows until new pages have covered them.
+    fn renew_panes(&mut self) {
         for peer in self.timeline_order.clone() {
             self.remember_unread(peer);
         }
-        let mut old = std::mem::take(&mut self.timelines);
-        self.timeline_order.clear();
-        for peer in open {
-            self.next_history_epoch += 1;
-            let old = old.remove(&peer).unwrap_or_default();
-            let mut pane = Timeline {
-                history_epoch: self.next_history_epoch,
-                restore_cursor: self.resume.view.cursor(peer),
-                ..Default::default()
-            };
-            pane.restore_anchor(old.anchor);
-            self.timelines.insert(peer, pane);
-            self.timeline_order.push_back(peer);
+        let open = [self.primary, self.secondary];
+        self.timelines.retain(|peer, _| open.contains(&Some(*peer)));
+        self.timeline_order
+            .retain(|peer| open.contains(&Some(*peer)));
+        for t in self.timelines.values_mut() {
+            t.interrupt();
+            if !t.refreshing_head {
+                t.begin_renewal();
+            }
         }
     }
 
@@ -96,6 +91,10 @@ impl Model {
         assert!(self.online());
         self.auth = Auth::Offline;
         self.held = Some(Instant::now());
+        self.commands.clear();
+        for t in self.timelines.values_mut() {
+            t.interrupt();
+        }
     }
 }
 
