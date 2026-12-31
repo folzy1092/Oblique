@@ -12,13 +12,15 @@ impl Model {
         if let Some(t) = self.timelines.get_mut(&channel) {
             t.hide_authors(author);
         }
+        self.folders.plan.unsigned(channel, author);
     }
 }
 
 impl Timeline {
     fn hide_authors(&mut self, channel: &Author) {
         let mut changed = false;
-        for row in self.rows.iter_mut().chain(&mut self.results) {
+        let copies = self.results.iter_mut().chain(&mut self.search.neighbors);
+        for row in self.rows.iter_mut().chain(copies) {
             changed |= hide_author(row, channel);
         }
         self.hide_answered(channel);
@@ -31,7 +33,7 @@ impl Timeline {
 }
 
 /// What the worker says about a post of a channel without profiles.
-fn hide_author(row: &mut Message, channel: &Author) -> bool {
+pub(super) fn hide_author(row: &mut Message, channel: &Author) -> bool {
     let old = &row.byline;
     // A line of the service names people itself.
     if old.speaker.is_none() {
