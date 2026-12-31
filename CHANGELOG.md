@@ -87,6 +87,13 @@
   только его номер.
 * Своё сообщение со ссылкой теперь можно изменить, а сообщение с оформлением
   переслать и удалить.
+* Переслать можно сообщение любого вида, а не только текст из личного чата:
+  фотографию, видео, файл, голосовое сообщение, стикер, опрос или целый альбом.
+  Получателем может быть человек, бот, группа, канал или «Избранное», которое
+  стоит в списке первым. Чат, куда такое не отправить, показан серым с причиной.
+* При пересылке можно скрыть имя отправителя и подпись. Получателя можно выбрать
+  стрелками и Enter, а Ctrl+Enter (на Mac Command+Enter) пересылает.
+* Только что отправленный текст можно сразу переслать.
 * После неудачной пересылки видно, ушло ли сообщение. Если ничего не
   переслано, Oblique называет причину и оставляет окно открытым для новой
   попытки. Раньше он почти всегда просил проверить чат получателя.
@@ -137,6 +144,10 @@ Older messages load while scrolling up, and tall rows no longer push the text aw
 An answer shows the name and a line of the message it answers, or the quoted part.
 A click there shows the message itself. A forwarded message says from whom it is.
 The line above the message field names the answered message instead of its number.
+A message of any kind can be forwarded, an album as a whole, to people, bots, groups,
+channels and Saved Messages, which stand first. Chats which cannot take it are grey.
+A forward can leave out the name of the sender and the caption. The arrows and Enter
+choose the chat, and Ctrl+Enter or Command+Enter forwards.
 A forward which has certainly not left says so with the reason and can be tried again.
 If Telegram has not confirmed a forward, it waits as a line above the message field
 of the other chat, even after a restart. Only you can repeat it. While there is

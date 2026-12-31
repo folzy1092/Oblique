@@ -102,6 +102,35 @@ fn search_binding(key: Key, mods: Modifiers) -> Option<SearchKey> {
     }
 }
 
+/// Mod+Enter in a question which sends something: whether without a sound.
+/// Nothing else hears of the key, because it would also press the button which
+/// has the focus. One which is held since the last window does not count.
+pub fn sends(ctx: &Context) -> Option<bool> {
+    ctx.input_mut(|input| {
+        let sends = |event: &Event| match *event {
+            Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                repeat,
+                ..
+            } => match compose_binding(key, modifiers)? {
+                Compose::Submit => Some((false, repeat)),
+                Compose::Silent => Some((true, repeat)),
+                Compose::TogglePreview => None,
+            },
+            _ => None,
+        };
+        let (at, (silent, repeat)) = input
+            .events
+            .iter()
+            .enumerate()
+            .find_map(|(at, event)| Some((at, sends(event)?)))?;
+        input.events.remove(at);
+        (!repeat).then_some(silent)
+    })
+}
+
 fn compose_binding(key: Key, mods: Modifiers) -> Option<Compose> {
     let command = command_modifier(mods);
     match key {
@@ -190,6 +219,7 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
         return Some(Action::Compose(peer, Compose::Submit));
     }
     let mac = ctx.os().is_mac();
+    let asks = m.forward.as_ref().is_some_and(|f| f.asks());
     let pressed = ctx.input_mut(|input| {
         let mut blocked = overlay || !crate::chats::active_window(input) || owner.is_some();
         let mut pressed = None;
@@ -242,7 +272,8 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
         if blocked {
             // egui treats Enter, including modified Enter, as a click on
             // the focused button. Never turn a rejected chord into a click.
-            if pressed.is_some() {
+            // The question before a forward takes its own one with `sends`.
+            if pressed.is_some() && !asks {
                 input.events.retain(|event| {
                     !matches!(event,
                     Event::Key { key, modifiers, pressed: true, .. }

@@ -2,14 +2,16 @@
 //! Exercise the real chat, context menu and modal at the minimum window size.
 use super::*;
 use crate::{chats, model::fixture, profile::Settings};
-use egui::{Context, Event, PointerButton, Pos2, Rect, Shape, vec2};
-use oblique_telegram::{AccountId, Command};
+use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape};
+use oblique_telegram::{AccountId, Command, GroupDetails, GroupInfo, GroupKind, Kind, Limits};
 
 struct Chat {
     ctx: Context,
     model: Model,
     settings: Settings,
 }
+
+const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(420., 480.));
 
 impl Chat {
     fn open_picker() -> Self {
@@ -34,7 +36,7 @@ impl Chat {
 
     fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 480.))),
+            screen_rect: Some(SCREEN),
             focused: true,
             events,
             ..Default::default()
@@ -156,18 +158,311 @@ fn a_refusal_stands_in_the_window_which_still_fits_the_screen() {
         chat.draw(vec![]).drop_without_applying_deltas();
     }
     let frame = chat.draw(vec![]);
-    let screen = Rect::from_min_size(Pos2::ZERO, vec2(420., 480.));
     for wanted in [reason.as_str(), "Отмена", "Переслать"] {
-        let visible = frame.shapes.iter().any(|s| match &s.shape {
-            Shape::Text(t) if t.galley.text() == wanted => {
-                let bounds = t.visual_bounding_rect();
-                screen.contains_rect(bounds) && s.clip_rect.contains_rect(bounds)
-            }
-            _ => false,
-        });
-        assert!(visible, "{wanted}");
+        assert!(visible(&frame, wanted), "{wanted}");
     }
     frame.drop_without_applying_deltas();
     chat.click("Переслать");
     assert_eq!(chat.model.commands.len(), 1);
+}
+
+fn visible(frame: &egui::FullOutput, wanted: &str) -> bool {
+    frame.shapes.iter().any(|s| match &s.shape {
+        Shape::Text(t) if t.galley.text() == wanted => {
+            let bounds = t.visual_bounding_rect();
+            SCREEN.contains_rect(bounds) && s.clip_rect.contains_rect(bounds)
+        }
+        _ => false,
+    })
+}
+
+fn group(kind: GroupKind, barred: &[GroupAction]) -> GroupInfo {
+    GroupInfo::Active(GroupDetails {
+        kind,
+        members: None,
+        role: None,
+        protected: false,
+        admin: Box::new([]),
+        personal: None,
+        defaults: Some(Limits {
+            actions: barred.into(),
+            until_date: 0,
+        }),
+        community: false,
+    })
+}
+
+impl Chat {
+    /// Every caption of the last frame, from the top.
+    fn texts(&mut self) -> Vec<String> {
+        for _ in 0..3 {
+            self.draw(vec![]).drop_without_applying_deltas();
+        }
+        let frame = self.draw(vec![]);
+        let text = |s: &egui::epaint::ClippedShape| match &s.shape {
+            Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        };
+        let texts = frame.shapes.iter().filter_map(text).collect();
+        frame.drop_without_applying_deltas();
+        texts
+    }
+
+    /// The rows of the list, below its search.
+    fn list(&mut self) -> Vec<String> {
+        let texts = self.texts();
+        let from = texts.iter().position(|t| t == "Все загруженные чаты");
+        let rows = texts[from.expect("the list")..].iter();
+        let row = |t: &&String| t.contains(" · ") || *t == targets::SAVED;
+        rows.filter(row).cloned().collect()
+    }
+
+    fn key(&mut self, key: Key, modifiers: Modifiers, repeat: bool) {
+        let event = |pressed, repeat| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers,
+        };
+        // egui itself calls a second press without a release a repeated one.
+        let mut events = vec![Event::PointerGone, event(true, repeat)];
+        if repeat {
+            self.ctx.input_mut(|i| i.keys_down.insert(key));
+        } else {
+            events.push(event(false, false));
+        }
+        self.draw(events).drop_without_applying_deltas();
+        self.draw(vec![]).drop_without_applying_deltas();
+    }
+
+    fn recipient(&self) -> Option<PeerId> {
+        let f = self.model.forward.as_ref()?;
+        f.recipient.as_ref().map(|r| r.peer)
+    }
+}
+
+#[test]
+fn the_list_begins_with_saved_messages_and_does_not_move() {
+    let mut chat = Chat::open_picker();
+    let m = &mut chat.model;
+    m.forward = None;
+    // The person themself, Replies and an archived chat among the others.
+    m.notify_defaults.owner = Some(PeerId(3));
+    let mut more = m.dialogs[1].clone();
+    (more.peer, more.title) = (PeerId(1271266957), "Replies".into());
+    let mut old = m.dialogs[1].clone();
+    (old.peer, old.title, old.archived) = (PeerId(-9), "Архивный".into(), true);
+    old.group = Some(GroupInfo::Partial.into());
+    m.dialogs.insert(0, old);
+    m.dialogs.insert(1, more);
+    m.indices = m
+        .dialogs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.peer, i))
+        .collect();
+    begin(m, PeerId(1), MessageId(1));
+    let expected = ["Избранное", "1 · Студия", "2 · Елена", "-9 · Архивный"];
+    assert_eq!(chat.list(), expected);
+
+    let m = &mut chat.model;
+    let mut new = m.dialogs[3].clone();
+    (new.peer, new.title) = (PeerId(8), "Новый".into());
+    m.dialogs.reverse();
+    m.dialogs.insert(0, new);
+    m.indices = m
+        .dialogs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.peer, i))
+        .collect();
+    let expected = [&expected[..], &["8 · Новый"]].concat();
+    assert_eq!(chat.list(), expected);
+
+    // The own chat stays even without a place in the list of chats.
+    let m = &mut chat.model;
+    m.dialogs.retain(|d| d.peer != PeerId(3));
+    m.indices = m
+        .dialogs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.peer, i))
+        .collect();
+    assert_eq!(chat.list(), expected);
+    // A message would bring a chat back which is being deleted.
+    #[cfg(feature = "lab")]
+    {
+        chats::removal::confirmed(&mut chat.model, PeerId(8));
+        assert_eq!(chat.list(), expected[..4]);
+    }
+    chat.click("Избранное");
+    assert_eq!(chat.recipient(), Some(PeerId(3)));
+    let texts = chat.texts();
+    assert!(texts.iter().any(|t| t == "Избранное"));
+    assert!(!texts.iter().any(|t| t.starts_with("ID ")));
+}
+
+#[test]
+fn a_chat_which_cannot_take_it_is_grey_for_the_pointer_and_the_keys() {
+    let mut chat = Chat::open_picker();
+    let m = &mut chat.model;
+    m.forward = None;
+    let photo = &mut m.timelines.get_mut(&PeerId(1)).unwrap().rows[0];
+    photo.extra.kind = Kind::Photo;
+    let mute = [GroupAction::SendPhotos];
+    m.dialogs[1].group = Some(group(GroupKind::Supergroup, &mute).into());
+    m.dialogs[2].group = Some(group(GroupKind::Supergroup, &[GroupAction::SendPolls]).into());
+    begin(m, PeerId(1), MessageId(1));
+    let rows = [m.forward.as_ref().unwrap().rows[0].clone()];
+    let grey = targets::Row::of(m, PeerId(2), &rows).unwrap();
+    assert_eq!(
+        grey.as_deref(),
+        Some("В этом чате вам нельзя отправлять фотографии.")
+    );
+    chat.click("2 · Елена");
+    assert_eq!(chat.recipient(), None);
+    // The keys step over it, and the first row does not come after the last.
+    chat.key(Key::ArrowDown, Modifiers::NONE, false);
+    chat.key(Key::ArrowDown, Modifiers::NONE, true);
+    chat.key(Key::Enter, Modifiers::NONE, false);
+    assert_eq!(chat.recipient(), Some(PeerId(3)));
+    // It is closed for pictures while the question is open.
+    let closed = group(GroupKind::Supergroup, &mute);
+    chat.model.dialogs[2].group = Some(closed.into());
+    chat.draw(vec![]).drop_without_applying_deltas();
+    assert!(chat.model.forward.is_none() && chat.model.commands.is_empty());
+}
+
+#[test]
+fn the_keys_search_choose_and_send_once() {
+    let mut chat = Chat::open_picker();
+    for _ in 0..3 {
+        chat.draw(vec![]).drop_without_applying_deltas();
+    }
+    // Held since the menu which has opened the window.
+    chat.key(Key::Enter, Modifiers::NONE, true);
+    assert_eq!(chat.recipient(), None);
+    chat.ctx.input_mut(|i| i.keys_down.clear());
+    // Nobody can have seen what the letter of the same frame finds.
+    let enter = Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    chat.draw(vec![Event::Text("п".into()), enter])
+        .drop_without_applying_deltas();
+    chat.ctx.input_mut(|i| i.keys_down.clear());
+    chat.draw(vec![Event::Text("оход".into())])
+        .drop_without_applying_deltas();
+    assert_eq!(chat.recipient(), None);
+    assert_eq!(chat.list(), ["3 · Поход выходного дня"]);
+    // An input method takes its keys first.
+    let preedit = |text: &str| {
+        Event::Ime(egui::ImeEvent::Preedit {
+            text: text.into(),
+            active_range_chars: None,
+        })
+    };
+    chat.draw(vec![preedit("й")]).drop_without_applying_deltas();
+    chat.key(Key::Enter, Modifiers::NONE, false);
+    chat.key(Key::Escape, Modifiers::NONE, false);
+    assert!(chat.recipient().is_none() && chat.model.forward.is_some());
+    chat.draw(vec![preedit("")]).drop_without_applying_deltas();
+    chat.key(Key::Enter, Modifiers::NONE, false);
+    assert_eq!(chat.recipient(), Some(PeerId(3)));
+    // The search has the cursor again after a step back.
+    chat.click("Назад");
+    chat.draw(vec![]).drop_without_applying_deltas();
+    let end = Event::Text(" выходного".into());
+    chat.draw(vec![end]).drop_without_applying_deltas();
+    assert_eq!(chat.list(), ["3 · Поход выходного дня"]);
+    chat.key(Key::Enter, Modifiers::NONE, false);
+    assert_eq!(chat.recipient(), Some(PeerId(3)));
+    // Neither the same key nor a held one confirms.
+    chat.key(Key::Enter, Modifiers::NONE, true);
+    chat.key(Key::Enter, Modifiers::COMMAND, true);
+    chat.ctx.input_mut(|i| i.keys_down.clear());
+    chat.key(Key::Enter, Modifiers::NONE, false);
+    assert!(chat.model.commands.is_empty());
+    let mods = Modifiers::COMMAND | Modifiers::CTRL;
+    chat.key(Key::Enter, mods, false);
+    chat.key(Key::Enter, mods, false);
+    let silent = |c: &Chat| match c.model.commands[..] {
+        [Command::Forward { options, .. }] => options.silent,
+        _ => panic!("expected one forward"),
+    };
+    assert!(!silent(&chat));
+
+    let mut chat = Chat::open_picker();
+    chat.click("2 · Елена");
+    // The focused button hears nothing of it.
+    chat.key(Key::Tab, Modifiers::NONE, false);
+    chat.key(Key::Enter, mods | Modifiers::SHIFT, false);
+    assert!(silent(&chat) && chat.model.forward.as_ref().unwrap().silent);
+
+    let mut chat = Chat::open_picker();
+    chat.key(Key::Escape, Modifiers::NONE, false);
+    assert!(chat.model.forward.is_none() && chat.model.commands.is_empty());
+}
+
+#[test]
+fn a_copy_without_its_caption_never_names_the_sender() {
+    let mut chat = Chat::open_picker();
+    let m = &mut chat.model;
+    m.forward = None;
+    let row = &mut m.timelines.get_mut(&PeerId(1)).unwrap().rows[0];
+    row.extra.kind = Kind::Photo;
+    row.extra.more = true;
+    begin(m, PeerId(1), MessageId(1));
+    chat.click("2 · Елена");
+    let (names, captions) = ("Показать имя отправителя", "Показать подпись");
+    let hide = |chat: &Chat| chat.model.forward.as_ref().unwrap().hide;
+    for (press, expected) in [
+        (names, Hide::Names),
+        (names, Hide::Nothing),
+        (captions, Hide::Captions),
+        (captions, Hide::Names),
+        (captions, Hide::Captions),
+        // The name comes only with the words.
+        (names, Hide::Nothing),
+        (captions, Hide::Captions),
+    ] {
+        chat.click(press);
+        assert_eq!(hide(&chat), expected);
+    }
+    // Even with everything below each other it fits the smallest window.
+    let long = "Очень длинная подпись. ".repeat(80);
+    let m = &mut chat.model;
+    let row = &mut m.timelines.get_mut(&PeerId(1)).unwrap().rows[0];
+    row.text = long.clone();
+    let f = m.forward.as_mut().unwrap();
+    f.rows[0].text = long;
+    let trouble = not_sent(ForwardStop::Failed(Failure::ConflictingSession));
+    f.trouble = Some(trouble.clone());
+    chat.texts();
+    let frame = chat.draw(vec![]);
+    for wanted in [
+        "Елена",
+        "ID 2",
+        "1 фотография",
+        "В сообщении есть кнопки или ссылка на страницу, которые Oblique не показывает.",
+        names,
+        captions,
+        "Без звука",
+        &trouble,
+        "Назад",
+        "Отмена",
+        "Переслать",
+    ] {
+        assert!(visible(&frame, wanted), "{wanted}");
+    }
+    frame.drop_without_applying_deltas();
+    chat.click("Переслать");
+    let [Command::Forward { options, .. }] = &chat.model.commands[..] else {
+        panic!()
+    };
+    assert_eq!(options.hide, Hide::Captions);
 }

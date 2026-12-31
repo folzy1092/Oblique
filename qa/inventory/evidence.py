@@ -71,7 +71,7 @@ def progress(features, project):
            "crates/desktop/src/appearance/list.rs",
            "avatar radius, title accent and exact unread count, synthetic frames, restore and undo")
     record("CFG.double_click_incoming CFG.double_click_outgoing", "crates/desktop/src/chats/double_click.rs",
-           "direct text forwarding requires confirmation, reactions unavailable")
+           "forwarding of any kind requires confirmation, reactions unavailable")
     record("CFG.maw_glass_unified_bg", "crates/desktop/src/chats.rs",
            "mode and unified-background gating of Studio wallpaper, paired GPU measurements pending")
     record("MOD.exd_md3 MOD.maw_glass PAGE.Appearance", "crates/desktop/src/theme.rs",
@@ -148,8 +148,8 @@ def progress(features, project):
            "contacts added to a group after a confirmation, no invitation links, scripted replies, no live acceptance")
     record("RPC.api.messages.forwardMessages", "crates/telegram/src/forward.rs",
            "up to 100 messages of one chat after a fresh check of the messages and both chats, "
-           "stored until Telegram confirms each one, the window offers one plain text "
-           "between two people, scripted replies only")
+           "stored until Telegram confirms each one, the window offers one message of any kind "
+           "or one album for every loaded chat, scripted replies only")
     record("RPC.api.channels.exportMessageLink", "crates/telegram/src/message_link.rs",
            "one request for one press, checked before the clipboard, no threads or comments, scripted replies only")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",

@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A single explicit forward. Its line in the other chat repeats it.
-use super::{active_window, shot};
-use crate::model::{Model, dialog_search};
-use crate::streamer::Streamer;
+use super::{active_window, content, shot};
+use crate::model::Model;
+use crate::theme::Palette;
 use eframe::egui;
 use oblique_telegram::{
-    Dialog, Failure, ForwardOptions, ForwardOutcome, ForwardRefusal, ForwardStop, Hide, Message,
-    MessageId, PeerId, Scope, SourceBar, TargetBar,
+    Failure, ForwardOptions, ForwardOutcome, ForwardRefusal, ForwardStop, GroupAction, Hide,
+    Message, MessageId, PeerId, Scope, SourceBar, TargetBar,
 };
-use std::collections::HashSet;
 use std::sync::Arc;
+use targets::Targets;
 use zeroize::{Zeroize, Zeroizing};
+
+mod options;
+mod targets;
 
 struct Recipient {
     peer: PeerId,
@@ -19,14 +22,12 @@ struct Recipient {
 
 pub(crate) struct Forward {
     scope: Scope,
-    source: Message,
-    query: Zeroizing<String>,
-    /// The chats as they stood when the window opened. Messages change the
-    /// order of the list, but nobody may move under the pointer here.
-    order: Vec<PeerId>,
-    known: HashSet<PeerId>,
+    /// One message or a whole album, as the person has seen it.
+    rows: Vec<Message>,
+    targets: Targets,
     recipient: Option<Recipient>,
     silent: bool,
+    hide: Hide,
     pending: Option<(u64, Arc<()>)>,
     /// It has a line in the other chat by now, and only the answer ends it.
     stored: bool,
@@ -36,40 +37,47 @@ pub(crate) struct Forward {
 
 impl Drop for Forward {
     fn drop(&mut self) {
-        self.source.text.zeroize();
+        for row in &mut self.rows {
+            row.text.zeroize();
+        }
     }
 }
 
-fn eligible(m: &Model, d: &Dialog, source: PeerId) -> bool {
-    d.peer.0 > 0
-        && d.peer != source
-        && d.group.is_none()
-        && !d.title.trim().is_empty()
-        // The message would open the chat again right after its deletion.
-        && !m.removing(d.peer)
+/// The worker asks Telegram again. What it would refuse for certain is not
+/// offered.
+pub(super) fn goes(row: &Message) -> bool {
+    row.id.0 > 0 && row.extra.bar().is_none()
+}
+
+/// An own text has no mark until Telegram has shown it for the first time.
+fn same(seen: &Message, now: &Message) -> bool {
+    let described = seen.extra.mark == 0 && !now.edited && seen.text == now.text;
+    seen.seen() == now.seen() || described
 }
 
 impl Forward {
-    /// As in MawGram, a chat which comes later goes below the others.
-    fn complete_order(&mut self, m: &Model) {
-        for d in &m.dialogs {
-            if self.known.insert(d.peer) {
-                self.order.push(d.peer);
-            }
-        }
+    /// The next press sends.
+    pub(crate) fn asks(&self) -> bool {
+        self.recipient.is_some() && self.pending.is_none()
+    }
+
+    fn source(&self) -> PeerId {
+        self.rows[0].peer
     }
 
     fn current(&self, m: &Model) -> bool {
+        let source = self.source();
         self.scope == m.scope
             && m.shot.is_none()
-            && shot::available(m, self.source.peer)
-            && shot::loaded(m, self.source.peer, self.source.id)
-                .is_some_and(|(_, row)| row.seen() == self.source.seen() && shot::sendable(row))
-            && self.recipient.as_ref().is_none_or(|r| {
-                m.dialog(r.peer).is_some_and(|d| {
-                    d.peer == r.peer && eligible(m, d, self.source.peer) && d.title == *r.title
-                })
+            && shot::ready(m, source)
+            && self.rows.iter().all(|seen| {
+                shot::loaded(m, source, seen.id)
+                    .is_some_and(|(_, now)| same(seen, now) && goes(now))
             })
+            && self
+                .recipient
+                .as_ref()
+                .is_none_or(|r| targets::current(m, r, &self.rows))
     }
 
     fn confirm(&mut self, m: &mut Model) {
@@ -80,11 +88,11 @@ impl Forward {
         let ticket = Arc::new(());
         let options = ForwardOptions {
             silent: self.silent,
-            hide: Hide::Nothing,
+            hide: self.hide,
         };
         let id = m.enqueue_forward(
-            self.source.peer,
-            vec![self.source.seen()],
+            self.source(),
+            self.rows.iter().map(Message::seen).collect(),
             r.peer,
             options,
             Arc::downgrade(&ticket),
@@ -96,23 +104,34 @@ impl Forward {
 }
 
 pub(crate) fn begin(m: &mut Model, peer: PeerId, id: MessageId) {
-    if m.forward.is_some() || m.shot.is_some() || !shot::available(m, peer) {
+    if m.forward.is_some() || m.shot.is_some() || !shot::ready(m, peer) {
         return;
     }
     let Some((_, row)) = shot::loaded(m, peer, id) else {
         return;
     };
-    if row.peer != peer || !shot::sendable(row) {
+    // As in MawGram, an album goes as a whole.
+    let rows = match row.extra.album {
+        None => vec![row.clone()],
+        album => {
+            let rows = m.timelines.get(&peer).map(|t| &t.rows);
+            let own = rows.into_iter().flatten();
+            own.filter(|row| row.extra.album == album)
+                .cloned()
+                .collect()
+        }
+    };
+    let free = |row: &Message| row.peer == peer && m.confirmed(peer, row.id) && goes(row);
+    if !rows.iter().all(free) {
         return;
     }
     m.forward = Some(Forward {
         scope: m.scope,
-        source: row.clone(),
-        query: Default::default(),
-        order: vec![],
-        known: HashSet::new(),
+        rows,
+        targets: Default::default(),
         recipient: None,
         silent: false,
+        hide: Hide::Nothing,
         pending: None,
         stored: false,
         trouble: None,
@@ -171,13 +190,20 @@ pub(crate) fn finished(m: &mut Model, request: u64, outcome: ForwardOutcome) {
         m.drop_advice(UNCERTAIN);
         m.drop_advice(WAITING);
     }
-    match outcome {
-        ForwardOutcome::NotSent(_) | ForwardOutcome::Refused(_) => (),
-        _ if waits => m.forward = None,
-        _ => (),
-    }
+    let ended = match outcome {
+        ForwardOutcome::NotSent(_) | ForwardOutcome::Refused(_) => None,
+        _ if waits => m.forward.take(),
+        _ => None,
+    };
     let reason = match outcome {
-        ForwardOutcome::NotSent(stop) => not_sent(stop),
+        ForwardOutcome::NotSent(stop) => {
+            let which = match (stop, &m.forward) {
+                (ForwardStop::Message(id, _), Some(f)) if waits => options::which(&f.rows, id),
+                _ => None,
+            };
+            let which = which.map_or_else(String::new, |which| which + " ");
+            which + &not_sent(stop)
+        }
         ForwardOutcome::Refused(reason) => refused(reason),
         ForwardOutcome::Unknown | ForwardOutcome::Known => return m.warn(WAITING),
         ForwardOutcome::Waits(_) => {
@@ -187,7 +213,13 @@ pub(crate) fn finished(m: &mut Model, request: u64, outcome: ForwardOutcome) {
             ));
         }
         ForwardOutcome::Sent => {
-            let success = "Сообщение переслано.";
+            let recipient = ended.as_ref().and_then(|f| f.recipient.as_ref());
+            let own = |r: &Recipient| m.saved_messages(r.peer) == Some(true);
+            let success = if recipient.is_some_and(own) {
+                "Переслано в «Избранное»."
+            } else {
+                "Переслано."
+            };
             #[cfg(feature = "lab")]
             let success = if m.offline_fixture {
                 "Стенд · пересылка проверена без отправки."
@@ -230,12 +262,8 @@ fn not_sent(stop: ForwardStop) -> String {
             "Telegram отвечает слишком медленно.".into()
         }
         ForwardStop::Failed(error) => crate::errors::network(error),
-        // Only one message can be chosen yet, so nobody asks which one it is.
         ForwardStop::Message(_, bar) | ForwardStop::Source(bar) => source_bar(bar).into(),
-        ForwardStop::Target(TargetBar::Wait(seconds)) => {
-            format!("Медленный режим. Следующее сообщение через {seconds} с.")
-        }
-        ForwardStop::Target(bar) => target_bar(bar).into(),
+        ForwardStop::Target(bar) => target_bar(bar),
     }
 }
 
@@ -252,20 +280,44 @@ fn source_bar(bar: SourceBar) -> &'static str {
     }
 }
 
-fn target_bar(bar: TargetBar) -> &'static str {
-    match bar {
+fn target_bar(bar: TargetBar) -> String {
+    let text = match bar {
         TargetBar::Closed => "В этот чат писать нельзя.",
         TargetBar::Blocked => "Вы заблокировали получателя.",
         TargetBar::Premium => "Получателю могут писать только подписчики Telegram Premium.",
         TargetBar::Paid => PAID,
-        TargetBar::Right(_) => "В этом чате вам нельзя отправлять такие сообщения.",
+        TargetBar::Right(GroupAction::PostMessages) => "Нет права писать в этот канал.",
+        TargetBar::Right(action) => {
+            return format!("В этом чате вам нельзя отправлять {}.", withheld(action));
+        }
         TargetBar::Voice => NO_VOICE,
         TargetBar::Channel => "Канал не принимает списки задач и опросы с открытыми голосами.",
-        TargetBar::OneByOne | TargetBar::Wait(_) => {
-            "В группе медленный режим: можно отправить одно сообщение."
+        TargetBar::OneByOne => "В группе медленный режим: можно отправить одно сообщение.",
+        TargetBar::Wait(seconds) => {
+            let pause = crate::errors::pause(seconds.into());
+            return format!("Медленный режим. Следующее сообщение через {pause}.");
         }
         TargetBar::Topics => "Группы с темами пока не поддерживаются.",
         TargetBar::Unknown => "Не удалось проверить чат получателя.",
+    };
+    text.into()
+}
+
+fn withheld(action: GroupAction) -> &'static str {
+    match action {
+        GroupAction::SendPhotos => "фотографии",
+        GroupAction::SendVideos => "видео",
+        GroupAction::SendGifs => "GIF",
+        GroupAction::SendVoices => "голосовые сообщения",
+        GroupAction::SendRoundVideos => "видеосообщения",
+        GroupAction::SendAudios => "аудиофайлы",
+        GroupAction::SendStickers => "стикеры",
+        GroupAction::SendDocs => "файлы",
+        GroupAction::SendPolls => "опросы",
+        GroupAction::SendGames => "игры",
+        GroupAction::SendInline => "сообщения через ботов",
+        GroupAction::SendPlain => "текст",
+        _ => "такие сообщения",
     }
 }
 
@@ -282,137 +334,57 @@ fn refused(reason: ForwardRefusal) -> String {
     text.into()
 }
 
-pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: Streamer) {
+pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, p: Palette) {
     revoke(m);
-    let Some(f) = m.forward.as_ref() else { return };
+    let Some(f) = m.forward.as_mut() else { return };
+    // Escape belongs to an input method as long as it composes.
+    let composes = f.targets.composes(ctx);
+    let source = f.source();
     if !ctx.input(active_window)
-        || (!split && m.secondary == Some(f.source.peer))
-        || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        || (!split && m.secondary == Some(source))
+        || !composes && ctx.input(|i| i.key_pressed(egui::Key::Escape))
     {
         cancel(m);
         return;
     }
     let mut f = m.forward.take().unwrap();
-    let group = m.dialog(f.source.peer).and_then(|d| d.group.as_deref());
-    let source = streamer.elsewhere(f.source.peer, group);
     // A hidden recipient cannot be checked, so it can be neither picked nor
     // confirmed. The number of a chat would give it away as well.
-    let hidden = |peer| streamer.elsewhere(peer, None).name;
+    let hidden = |peer| targets::hidden(m, peer, p.streamer);
     if f.pending.is_none() && f.recipient.as_ref().is_some_and(|r| hidden(r.peer)) {
         f.recipient = None;
+        f.targets.left();
     }
-    f.complete_order(m);
     let mut close = false;
     let mut confirm = false;
-    // Room for the reason above the buttons.
-    let taken = if f.trouble.is_some() { 355. } else { 295. };
+    if let Some(silent) = crate::chat_keys::sends(ctx).filter(|_| f.asks()) {
+        f.silent |= silent;
+        confirm = true;
+    }
     let dialog = egui::Modal::new(egui::Id::unique((
         "forward",
         f.scope,
-        f.source.peer,
-        f.source.id.0,
+        source,
+        f.rows[0].id.0,
     )))
     .show(ctx, |ui| {
         ui.set_width((ctx.content_rect().width() - 70.).clamp(240., 460.));
-        let height = (ctx.content_rect().height() - taken).clamp(65., 350.);
-        if let Some(r) = &f.recipient {
-            ui.heading("Переслать сообщение?");
-            let hide = streamer.elsewhere(r.peer, None);
-            ui.add(
-                egui::Label::new(egui::RichText::new(hide.name(&r.title)).strong())
-                    .truncate()
-                    .selectable(false),
-            );
-            if !hide.name {
-                ui.monospace(format!("ID {}", r.peer.0));
-            }
-            ui.weak("Telegram может показать имя автора и ссылку на его профиль.");
-            egui::ScrollArea::vertical()
-                .max_height(height)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(source.text(&f.source.uncovered()))
-                            .wrap()
-                            .selectable(false),
-                    );
-                });
-            ui.separator();
-            if f.pending.is_some() {
-                ui.label("Проверяем права и пересылаем…");
-                ui.weak("Закрытие окна не отзовёт уже отправленное сообщение.");
-                close = ui.button("Закрыть").clicked();
-            } else {
-                if let Some(text) = &f.trouble {
-                    ui.colored_label(ui.visuals().error_fg_color, text);
-                }
-                ui.checkbox(&mut f.silent, "Без звука");
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Назад").clicked() {
-                        f.recipient = None;
-                        f.trouble = None;
-                    }
-                    close = ui.button("Отмена").clicked();
-                    confirm = ui.button("Переслать").clicked();
-                });
-            }
-        } else {
-            ui.heading("Кому переслать?");
-            ui.weak("Личные чаты из загруженного списка");
-            ui.add(
-                egui::TextEdit::singleline(&mut *f.query)
-                    .hint_text("Поиск по имени")
-                    .char_limit(80)
-                    .desired_width(f32::INFINITY),
-            );
-            let query = Zeroizing::new(f.query.trim().to_lowercase());
-            egui::ScrollArea::vertical()
-                .max_height(height)
-                .show(ui, |ui| {
-                    let mut empty = true;
-                    for (count, d) in f
-                        .order
-                        .iter()
-                        .filter_map(|peer| m.dialog(*peer))
-                        .filter(|d| {
-                            eligible(m, d, f.source.peer)
-                                && !hidden(d.peer)
-                                && (query.is_empty() || dialog_search::contains(&d.title, &query))
-                        })
-                        .take(51)
-                        .enumerate()
-                    {
-                        if count == 50 {
-                            ui.weak("Уточните имя для поиска остальных чатов.");
-                            break;
-                        }
-                        empty = false;
-                        let text = format!("{} · {}", d.peer.0, d.title);
-                        let button = egui::Button::new(text).truncate();
-                        let size = [ui.available_width(), 30.];
-                        // Neither the focus nor a press goes over to another chat.
-                        // `push_id` would count the rows above into the ID.
-                        let id = egui::Id::unique(("forward-to", f.scope, d.peer));
-                        let own = egui::UiBuilder::new().scope_id(id);
-                        let button = ui.scope_builder(own, |ui| ui.add_sized(size, button));
-                        if button.inner.clicked() {
-                            f.recipient = Some(Recipient {
-                                peer: d.peer,
-                                title: Zeroizing::new(d.title.clone()),
-                            });
-                        }
-                    }
-                    if m.dialogs.iter().any(|d| eligible(m, d, f.source.peer) && hidden(d.peer)) {
-                        ui.label(
-                            "Имена скрыты режимом стримера. Выключите его, чтобы выбрать получателя.",
-                        );
-                    } else if empty {
-                        ui.weak("Подходящих чатов нет.");
-                    }
-                });
-            close = ui.button("Отмена").clicked();
+        let height = ctx.content_rect().height();
+        if f.recipient.is_some() {
+            question(ui, m, &mut f, height, &p, &mut close, &mut confirm);
+            return;
         }
+        ui.heading("Кому переслать?");
+        ui.weak("Все загруженные чаты");
+        let height = (height - 295.).clamp(65., 350.);
+        let picked = f.targets.show(ui, m, &f.rows, height, p.streamer, composes);
+        if picked.is_some() {
+            f.recipient = picked;
+            ui.ctx().request_repaint();
+        }
+        close = ui.button("Отмена").clicked();
     });
-    if close || dialog.should_close() {
+    if close || dialog.should_close() && !composes {
         m.forward = Some(f);
         cancel(m);
         return;
@@ -422,6 +394,82 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
         ctx.request_repaint();
     }
     m.forward = Some(f);
+}
+
+/// Everything which goes, where to, and the last choices.
+fn question(
+    ui: &mut egui::Ui,
+    m: &Model,
+    f: &mut Forward,
+    height: f32,
+    p: &Palette,
+    close: &mut bool,
+    confirm: &mut bool,
+) {
+    let Some(r) = &f.recipient else { return };
+    ui.heading("Переслать?");
+    let saved = m.saved_messages(r.peer) == Some(true);
+    let hide = !saved && targets::hidden(m, r.peer, p.streamer);
+    let title = if hide {
+        crate::streamer::HIDDEN
+    } else {
+        &r.title
+    };
+    ui.add(
+        egui::Label::new(egui::RichText::new(title).strong())
+            .truncate()
+            .selectable(false),
+    );
+    if !hide && !saved {
+        ui.monospace(format!("ID {}", r.peer.0));
+    }
+    ui.label(options::what(&f.rows));
+    let group = m.dialog(f.source()).and_then(|d| d.group.as_deref());
+    let source = p.streamer.elsewhere(f.source(), group);
+    let more = f.rows.iter().any(|row| row.extra.more);
+    // Room for what stands below.
+    let taken = 270. + if f.trouble.is_some() { 60. } else { 0. } + if more { 40. } else { 0. };
+    egui::ScrollArea::vertical()
+        .max_height((height - taken).clamp(40., 350.))
+        .show(ui, |ui| {
+            for row in &f.rows {
+                let text = if content::veiled(row, source.text, p) {
+                    crate::streamer::HIDDEN.to_owned()
+                } else {
+                    content::found(row)
+                };
+                ui.add(egui::Label::new(text).wrap().selectable(false));
+            }
+        });
+    if more {
+        ui.weak("В сообщении есть кнопки или ссылка на страницу, которые Oblique не показывает.");
+    }
+    ui.separator();
+    if f.pending.is_some() {
+        ui.label("Проверяем права и пересылаем…");
+        ui.weak("Закрытие окна не отзовёт уже отправленное.");
+        *close = ui.button("Закрыть").clicked();
+        return;
+    }
+    options::show(ui, &f.rows, &mut f.hide);
+    ui.weak(if f.hide == Hide::Nothing {
+        "Telegram может показать имя автора и ссылку на его профиль."
+    } else {
+        "Имена отправителей будут скрыты."
+    });
+    ui.checkbox(&mut f.silent, "Без звука");
+    if let Some(text) = &f.trouble {
+        ui.colored_label(ui.visuals().error_fg_color, text);
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Назад").clicked() {
+            f.recipient = None;
+            f.trouble = None;
+            f.targets.left();
+        }
+        *close = ui.button("Отмена").clicked();
+        *confirm |= ui.button("Переслать").clicked();
+    });
 }
 
 #[cfg(test)]
@@ -465,6 +513,7 @@ mod tests {
         let mut f = m.forward.take().unwrap();
         f.confirm(&mut m);
         assert!(m.commands.is_empty());
+        assert!(f.source() == PeerId(1) && f.rows.len() == 1);
         let d = m.dialog(PeerId(2)).unwrap();
         f.recipient = Some(Recipient {
             peer: d.peer,
@@ -491,7 +540,7 @@ mod tests {
         else {
             panic!()
         };
-        assert!(source == PeerId(1) && *rows == [f.source.seen()]);
+        assert!(source == PeerId(1) && *rows == [f.rows[0].seen()]);
         assert!(destination == PeerId(2) && options.silent && options.hide == Hide::Nothing);
         m.forward = Some(f);
         let wrong = Scope {
@@ -539,11 +588,138 @@ mod tests {
     }
 
     #[test]
+    fn an_own_text_can_go_before_telegram_has_described_it() {
+        use oblique_telegram::TextKind;
+        type Change = fn(&mut Message);
+        let cases: [(Change, bool); 4] = [
+            (|_| (), true),
+            // Its first description.
+            (
+                |row| (row.extra.mark, row.text_kind, row.date) = (17, TextKind::Plain, 5),
+                true,
+            ),
+            (|row| (row.extra.mark, row.edited) = (17, true), false),
+            (
+                |row| (row.extra.mark, row.text) = (17, "Иное".into()),
+                false,
+            ),
+        ];
+        for (change, stays) in cases {
+            let (mut m, _) = picked();
+            let row = |m: &mut Model, change: Change| {
+                change(&mut m.timelines.get_mut(&PeerId(1)).unwrap().rows[5]);
+            };
+            row(&mut m, |row| {
+                (row.extra.mark, row.text_kind, row.date) = (0, TextKind::Acknowledged, 0);
+                (row.outgoing, row.edited) = (true, false);
+            });
+            begin(&mut m, PeerId(1), MessageId(6));
+            assert!(m.forward.is_some());
+            row(&mut m, change);
+            revoke(&mut m);
+            assert_eq!(m.forward.is_some(), stays);
+        }
+    }
+
+    /// The rows 5 to 7 of the fixture belong together.
+    fn album(m: &mut Model, change: impl Fn(&mut Message)) {
+        use oblique_telegram::Kind;
+        let rows = &mut m.timelines.get_mut(&PeerId(1)).unwrap().rows;
+        for (row, kind) in
+            rows.iter_mut()
+                .skip(4)
+                .zip([Kind::Photo, Kind::Video { seconds: 9 }, Kind::Photo])
+        {
+            (row.extra.kind, row.extra.album) = (kind, Some(44));
+            row.text.clear();
+            change(row);
+        }
+        rows[7].extra.album = Some(45);
+    }
+
+    #[test]
+    fn an_album_goes_as_a_whole_or_not_at_all() {
+        let (mut m, mut f) = picked();
+        album(&mut m, |_| ());
+        begin(&mut m, PeerId(1), MessageId(6));
+        let whole = m.forward.take().unwrap();
+        f.rows = whole.rows.clone();
+        f.confirm(&mut m);
+        let Some(Command::Forward {
+            ref rows, request, ..
+        }) = m.commands.pop()
+        else {
+            panic!()
+        };
+        assert_eq!(rows.iter().map(|r| r.id.0).collect::<Vec<_>>(), [5, 6, 7]);
+        // The window says which one it is, and nobody else can know.
+        m.forward = Some(f);
+        let stop = ForwardStop::Message(MessageId(6), SourceBar::Timer);
+        told(&mut m, request, ForwardOutcome::NotSent(stop));
+        let text = "Ничего не переслано. Мешает видео, 2 из 3. Сообщения с таймером удаления не пересылаются.";
+        assert_eq!(m.notice.as_deref(), Some(text));
+        assert_eq!(m.forward.take().unwrap().trouble.as_deref(), Some(text));
+
+        for change in [
+            (|row| row.extra.protected = row.id.0 == 7) as fn(&mut Message),
+            |row| row.extra.expires = (row.id.0 == 5).then_some(9),
+        ] {
+            album(&mut m, change);
+            begin(&mut m, PeerId(1), MessageId(6));
+            assert!(m.forward.is_none());
+        }
+        // One of them disappears below the question.
+        album(&mut m, |row| {
+            (row.extra.protected, row.extra.expires) = (false, None)
+        });
+        begin(&mut m, PeerId(1), MessageId(6));
+        assert!(m.forward.is_some());
+        let gone = Event::Deleted {
+            peer: Some(PeerId(1)),
+            ids: vec![MessageId(7)],
+        };
+        m.ingest(m.scope, gone);
+        assert!(m.forward.is_none() && m.commands.is_empty());
+    }
+
+    #[test]
+    fn saved_messages_are_named_when_the_forward_has_arrived() {
+        let (mut m, mut f) = picked();
+        #[cfg(feature = "lab")]
+        {
+            m.offline_fixture = false;
+        }
+        m.notify_defaults.owner = Some(PeerId(77));
+        // The own chat has no name of its own to check, and is not loaded.
+        assert!(m.dialog(PeerId(77)).is_none());
+        let saved = |title: &str| Recipient {
+            peer: PeerId(77),
+            title: Zeroizing::new(title.into()),
+        };
+        f.recipient = Some(saved("Елена"));
+        f.confirm(&mut m);
+        assert!(m.commands.is_empty());
+        f.recipient = Some(saved(targets::SAVED));
+        f.confirm(&mut m);
+        let Some(Command::Forward {
+            request,
+            destination: PeerId(77),
+            ..
+        }) = m.commands.pop()
+        else {
+            panic!()
+        };
+        m.forward = Some(f);
+        told(&mut m, request, ForwardOutcome::Sent);
+        assert_eq!(m.notice.as_deref(), Some("Переслано в «Избранное»."));
+    }
+
+    #[test]
     fn news_beside_the_message_leave_the_window_open() {
         let (mut m, mut f) = picked();
         let row = &mut m.timelines.get_mut(&PeerId(1)).unwrap().rows[5];
         row.byline.group += 1;
-        assert!(*row != f.source);
+        assert!(*row != f.rows[0]);
         f.confirm(&mut m);
         m.forward = Some(f);
         revoke(&mut m);
@@ -691,7 +867,7 @@ mod tests {
     fn a_late_answer_to_a_closed_window_ends_the_doubt_and_never_retries() {
         for case in 0..4 {
             for (outcome, notice) in [
-                (ForwardOutcome::Sent, "Сообщение переслано."),
+                (ForwardOutcome::Sent, "Переслано."),
                 (ForwardOutcome::Unknown, WAITING),
                 (
                     ForwardOutcome::NotSent(ForwardStop::Failed(Failure::Stale)),
@@ -761,7 +937,7 @@ mod tests {
     fn whoever_closes_a_stored_forward_reads_where_it_waits() {
         use ForwardOutcome::{Known, Refused, Sent, Unknown, Waits};
         for (outcome, notice) in [
-            (Sent, "Сообщение переслано."),
+            (Sent, "Переслано."),
             (Unknown, WAITING),
             (Known, WAITING),
             (

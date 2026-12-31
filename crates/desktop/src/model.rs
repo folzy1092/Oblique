@@ -427,7 +427,7 @@ pub struct Model {
     first_page: bool,
     pub qr: Option<QrImage>,
     /// What chats inherit, as far as this connection knows.
-    notify_defaults: NotifyDefaults,
+    pub(crate) notify_defaults: NotifyDefaults,
     notify_asked: bool,
     /// After a refusal: when to ask again, and how often it was refused.
     notify_retry: (Option<Instant>, u8),

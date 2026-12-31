@@ -219,7 +219,7 @@ impl Screen {
 type Setup = fn(&mut Screen);
 
 /// The name, what to open, and a text which proves that it is open.
-const PLACES: [(&str, Setup); 12] = [
+const PLACES: [(&str, Setup); 14] = [
     ("chat", |_| ()),
     ("list without names in the quick row", |x| {
         x.s.theme.quick_names = false;
@@ -253,6 +253,27 @@ const PLACES: [(&str, Setup); 12] = [
     ("forward", |x| {
         chats::forward::begin(&mut x.m, PEER, MessageId(1));
         assert!(x.m.forward.is_some());
+    }),
+    ("question before a forward", |x| {
+        x.m.notify_defaults.owner = Some(PeerId(6));
+        x.m.drafts.remove(&GROUP.0);
+        x.m.primary = Some(GROUP);
+        chats::forward::begin(&mut x.m, GROUP, MessageId(1));
+        x.settle();
+        x.click("Избранное");
+        assert!(x.m.forward.as_ref().is_some_and(|f| f.asks()));
+    }),
+    ("forward which waits", |x| {
+        x.m.ingest(
+            x.m.scope,
+            Telegram::ForwardPending {
+                request: None,
+                peer: PEER,
+                random_id: 1,
+                left: 3,
+                options: Default::default(),
+            },
+        );
     }),
     ("pending", |x| {
         x.m.ingest(
@@ -416,6 +437,59 @@ fn nothing_is_forwarded_to_a_chat_whose_name_is_hidden() {
     assert!(explained(&x) && !numbered(&x), "{:?}", x.text);
     assert!(!x.spots.iter().any(|(text, _)| text == "Переслать"));
     assert!(x.secrets().is_empty(), "{:?}", x.secrets());
+}
+
+#[test]
+fn each_kind_of_chat_is_hidden_from_the_recipients_by_itself() {
+    let listed = |x: &Screen| {
+        let number = |peer: i64| x.text.iter().any(|t| t.starts_with(&format!("{peer} · ")));
+        let saved = x.text.iter().any(|t| t == "Избранное");
+        [number(2), number(GROUP.0), number(CHANNEL.0), saved]
+    };
+    let own = |x: &mut Screen| x.m.notify_defaults.owner = Some(PeerId(6));
+    for (names, shown) in [
+        (0, [true; 4]),
+        (GROUPS, [true, false, true, true]),
+        (CHANNELS, [true, true, false, true]),
+        (PRIVATE, [false, true, true, true]),
+        (FULL, [false, false, false, true]),
+    ] {
+        let part = if names == FULL { FULL } else { names & NAMES };
+        let mut x = Screen::new(0);
+        own(&mut x);
+        // The channel takes messages from its author.
+        let GroupInfo::Active(mut details) = GroupInfo::clone(&group(GroupKind::Broadcast)) else {
+            unreachable!()
+        };
+        details.role = Some(oblique_telegram::GroupRole::Owner);
+        let channel = x.m.dialogs.iter_mut().find(|d| d.peer == CHANNEL);
+        channel.unwrap().group = Some(GroupInfo::Active(details).into());
+        let streamer = &mut x.s.theme.streamer;
+        streamer.set(MODE | EVERYWHERE, true);
+        streamer.set(FULL | PRIVATE | BOTS | GROUPS | CHANNELS, false);
+        streamer.set(part, true);
+        chats::forward::begin(&mut x.m, PEER, MessageId(1));
+        x.settle();
+        assert_eq!(listed(&x), shown, "{part:x}");
+    }
+    // Saved Messages say nothing about anybody, so their question stays.
+    let mut x = Screen::new(0);
+    own(&mut x);
+    chats::forward::begin(&mut x.m, PEER, MessageId(1));
+    x.settle();
+    x.click("Избранное");
+    x.s.theme.streamer.set(MODE | FULL, true);
+    x.settle();
+    assert!(x.m.forward.as_ref().is_some_and(|f| f.asks()));
+    assert!(x.secrets().is_empty(), "{:?}", x.secrets());
+    x.click("Переслать");
+    assert!(x.m.commands.iter().any(|c| matches!(
+        c,
+        oblique_telegram::Command::Forward {
+            destination: PeerId(6),
+            ..
+        }
+    )));
 }
 
 #[test]

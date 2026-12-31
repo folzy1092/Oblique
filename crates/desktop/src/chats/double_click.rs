@@ -49,23 +49,27 @@ pub(super) fn handle(m: &mut Model, peer: PeerId, index: usize, response: &Respo
     };
     // While chats are held a reply can be chosen. It is checked before sending.
     let known = m.held.is_some() || m.confirmed(peer, row.id);
-    if row.peer != peer
-        || !known
-        || row.id.0 <= 0
-        || !row.text_kind.ordinary()
-        || row.document.is_some()
-        || row.text.is_empty()
-        || !super::content::free(row)
-    {
+    let action = theme.double_click(row.outgoing);
+    // The other actions need a text which this account may take out.
+    let ordinary = row.text_kind.ordinary() && !row.text.is_empty() && super::content::free(row);
+    let suits = ordinary || action == DoubleClick::Forward && super::forward::goes(row);
+    // A click on a file opens it.
+    if row.peer != peer || !known || row.id.0 <= 0 || row.document.is_some() || !suits {
         return;
     }
-    let action = theme.double_click(row.outgoing);
     if !action.available(row.outgoing) || action == DoubleClick::Disabled {
         return;
     }
     let now = ctx.input(|i| i.time);
-    let revision =
-        |hasher: &RandomState| hasher.hash_one((&row.text, row.outgoing, row.date, row.edited));
+    let revision = |hasher: &RandomState| {
+        hasher.hash_one((
+            &row.text,
+            row.outgoing,
+            row.date,
+            row.edited,
+            row.extra.mark,
+        ))
+    };
     if !response.double_clicked_by(PointerButton::Primary) {
         let hasher = RandomState::new();
         let first = FirstClick {
@@ -187,7 +191,13 @@ mod tests {
         fn position(&mut self, peer: PeerId, index: usize) -> Pos2 {
             self.draw(vec![]);
             let frame = self.draw(vec![]);
-            let label = &self.model.timelines[&peer].rows[index].text;
+            let row = &self.model.timelines[&peer].rows[index];
+            let line = row.extra.kind.line();
+            let label = if row.text.is_empty() {
+                &*line
+            } else {
+                &row.text
+            };
             frame
                 .shapes
                 .iter()
@@ -261,6 +271,31 @@ mod tests {
             assert!(chat.click(pos).is_empty());
             assert!(chat.click(pos).is_empty());
             assert_eq!(chat.model.replies.get(&PEER).copied(), id.map(MessageId));
+        }
+    }
+
+    #[test]
+    fn a_forward_takes_what_the_other_actions_cannot() {
+        use oblique_telegram::Kind;
+        for (kind, action, opens) in [
+            (Kind::Text, DoubleClick::Forward, true),
+            (Kind::Location, DoubleClick::Forward, true),
+            (Kind::Location, DoubleClick::Copy, false),
+            (Kind::Location, DoubleClick::Reply, false),
+            (Kind::Story, DoubleClick::Forward, false),
+        ] {
+            let mut chat = Chat::new(action, DoubleClick::Disabled);
+            let row = &mut chat.model.timelines.get_mut(&PEER).unwrap().rows[0];
+            if kind != Kind::Text {
+                row.text_kind = TextKind::Other;
+                row.text.clear();
+            }
+            row.extra.kind = kind.clone();
+            let pos = chat.position(PEER, 0);
+            assert!(chat.click(pos).is_empty() && chat.model.forward.is_none());
+            assert!(chat.click(pos).is_empty());
+            assert_eq!(chat.model.forward.is_some(), opens, "{}", kind.line());
+            assert!(chat.model.replies.is_empty());
         }
     }
 

@@ -1719,7 +1719,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     m.change = Change::new(m.scope, message, op);
                     ui.close();
                 }
-                if can_copy && shot::sendable(message) && act(ui, "Переслать…") {
+                if can_copy && forward::goes(message) && act(ui, "Переслать…") {
                     forward_id = Some(message.id);
                     ui.close();
                 }
@@ -2551,7 +2551,7 @@ pub fn render(
     m.take_focus = None;
     details::modal(ui.ctx(), m, p, split, panel);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
-    forward::show(ui.ctx(), m, split, p.streamer);
+    forward::show(ui.ctx(), m, split, p);
     poll::show(ui.ctx(), m, split, p.streamer);
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
