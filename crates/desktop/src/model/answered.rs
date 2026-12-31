@@ -85,6 +85,11 @@ impl Timeline {
         }
     }
 
+    /// Somebody has deleted it, whatever an older answer still says.
+    pub(super) fn removed(&self, id: MessageId) -> bool {
+        matches!(self.answers.known.get(&id), Some(Err(Gone::Removed)))
+    }
+
     pub(super) fn note_answered(&mut self, id: MessageId, answered: Result<Answered, Gone>) {
         let expires = answered.as_ref().ok().and_then(|answered| answered.expires);
         self.next_expiry = content::sooner(self.next_expiry, expires);
@@ -105,6 +110,7 @@ impl Timeline {
         let named = self.rows.iter().filter_map(|row| row.extra.answers());
         let lost: Vec<_> = named
             .chain(self.answers.known.keys().copied())
+            .chain(self.search.target())
             .filter(gone)
             .collect();
         for id in lost {
