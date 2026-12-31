@@ -188,6 +188,19 @@ impl Drop for Live {
     }
 }
 
+/// The same for every connection, so that each of them uses the proxy. The
+/// defaults ask the system for its name and can start programs for that.
+fn params(network: Network) -> ConnectionParams {
+    ConnectionParams {
+        device_model: format!("Oblique ({})", std::env::consts::OS),
+        app_version: format!("Oblique {}", env!("CARGO_PKG_VERSION")),
+        use_ipv6: network.ipv6,
+        proxy_url: network.socks5.map(|addr| format!("socks5://{addr}")),
+        retry_policy: Box::new(NoRetries),
+        ..Default::default()
+    }
+}
+
 type Answer = Result<Vec<u8>, RpcFailure>;
 pub(crate) type Reply = Pin<Box<dyn Future<Output = Answer> + Send>>;
 /// The method, the seconds to wait and when the server said so.
@@ -388,15 +401,7 @@ pub(crate) struct Wire {
 
 impl Wire {
     pub(crate) fn open(session: Arc<AccountSession>, api_id: i32, network: Network) -> Self {
-        let params = ConnectionParams {
-            device_model: format!("Oblique ({})", std::env::consts::OS),
-            app_version: format!("Oblique {}", env!("CARGO_PKG_VERSION")),
-            use_ipv6: network.ipv6,
-            proxy_url: network.socks5.map(|addr| format!("socks5://{addr}")),
-            retry_policy: Box::new(NoRetries),
-            ..Default::default()
-        };
-        let pool = SenderPool::with_configuration(session.clone(), api_id, params);
+        let pool = SenderPool::with_configuration(session.clone(), api_id, params(network));
         let live = Live {
             handle: pool.handle.thin.clone(),
             client: Client::new(pool.handle),

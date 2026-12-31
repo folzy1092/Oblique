@@ -204,10 +204,10 @@ impl Lane {
 
     /// Before each round of the account. None without a signed-in connection:
     /// whatever has been begun on the last one is forgotten.
-    pub(crate) fn attach(&mut self, courier: Option<impl FnOnce() -> Courier>) {
+    pub(crate) fn attach(&mut self, courier: Option<Courier>) {
         match courier {
             Some(courier) if self.courier.is_none() => {
-                self.courier = Some(courier());
+                self.courier = Some(courier);
                 self.pace = Rc::new(Cell::new(FIRST));
             }
             Some(_) => (),
@@ -245,23 +245,10 @@ impl Lane {
             }
             return;
         }
-        // The server has demanded a wait for files.
-        let paused = self.courier.as_ref().and_then(|c| c.ready_at(FILE));
-        self.start(paused.is_some());
-        let next = self.next();
-        if let Some(until) = paused
-            && let rest = until - Instant::now()
-            && rest > LONG
-            && let Some(want) = next
-        {
-            let rest = rest.as_secs().saturating_add(1);
-            let wait = PictureFailure::Wait(rest.try_into().unwrap_or(u32::MAX));
-            self.tell(want.key(), Err(wait));
+        self.tidy();
+        let Some(blocked) = self.start() else {
             return;
-        }
-        let open = next.is_some();
-        // Something could be loaded if the window took what is ready.
-        let short = open && self.running.len() < LOADING;
+        };
         let room = self.room.clone();
         let lost = self.running.iter().filter_map(|one| one.left).min();
         let lost = lost.filter(|_| self.lost.len() < LOADING);
@@ -272,23 +259,16 @@ impl Lane {
                 pending().await
             },
             (index, result) = finished(&mut self.running) => self.finish(index, result),
-            _ = until(paused), if open && paused.is_some() => (),
+            _ = until(blocked.paused) => (),
             _ = until(lost.map(|left| left + LOST)) => (),
             _ = until(gone) => (),
             _ = answered(&mut self.lost) => (),
-            _ = room.acquire(), if short && paused.is_none() => (),
+            _ = room.acquire(), if blocked.short => (),
         }
     }
 
-    fn next(&self) -> Option<WantedPicture> {
-        self.courier.as_ref()?;
-        let busy = |key: Key| self.told.contains(&key) || self.running.iter().any(|r| r.key == key);
-        let wanted = self.wanted.borrow();
-        let next = wanted.iter().take(LIST).find(|w| !busy(w.key()));
-        next.cloned()
-    }
-
-    fn start(&mut self, paused: bool) {
+    /// Whatever has left the list stops and loses its place in time.
+    fn tidy(&mut self) {
         {
             let wanted = self.wanted.borrow_and_update();
             let listed = |key: &Key| wanted.iter().take(LIST).any(|w| w.key() == *key);
@@ -309,27 +289,65 @@ impl Lane {
             let work = self.running.swap_remove(index).work;
             self.lost.push((Instant::now(), work));
         }
-        while !paused
-            && self.running.len() < LOADING
-            && let Some(want) = self.next()
-            && let Some(courier) = self.courier.clone()
-            && let Ok(room) = self.room.clone().try_acquire_owned()
-        {
-            let stop = Rc::new(Cell::new(false));
-            let order = Order {
-                courier,
-                want,
-                stop: stop.clone(),
-                pace: self.pace.clone(),
+    }
+
+    /// Begin whatever can be loaded now, in the order of the list. None if the
+    /// window has to be told something first.
+    fn start(&mut self) -> Option<Blocked> {
+        let mut blocked = Blocked::default();
+        let Some(courier) = self.courier.clone() else {
+            return Some(blocked);
+        };
+        for index in 0..LIST {
+            let Some(want) = self.wanted.borrow().get(index).cloned() else {
+                break;
             };
-            self.running.push(Running {
-                key: order.want.key(),
-                room,
-                work: Box::pin(order.load()),
-                stop,
-                left: None,
-            });
+            let key = want.key();
+            if self.told.contains(&key) || self.running.iter().any(|one| one.key == key) {
+                continue;
+            }
+            if let Err(failure) = place(&courier, &want) {
+                self.tell(key, Err(failure));
+                return None;
+            }
+            // The server has demanded a wait for files.
+            if let Some(until) = courier.ready_at(FILE) {
+                let rest = until - Instant::now();
+                if rest > LONG {
+                    let rest = rest.as_secs().saturating_add(1);
+                    let wait = PictureFailure::Wait(rest.try_into().unwrap_or(u32::MAX));
+                    self.tell(key, Err(wait));
+                    return None;
+                }
+                blocked.paused = Some(until);
+                continue;
+            }
+            if self.running.len() >= LOADING {
+                continue;
+            }
+            match self.room.clone().try_acquire_owned() {
+                Ok(room) => self.begin(courier.clone(), want, room),
+                Err(_) => blocked.short = true,
+            }
         }
+        Some(blocked)
+    }
+
+    fn begin(&mut self, courier: Courier, want: WantedPicture, room: OwnedSemaphorePermit) {
+        let stop = Rc::new(Cell::new(false));
+        let order = Order {
+            courier,
+            want,
+            stop: stop.clone(),
+            pace: self.pace.clone(),
+        };
+        self.running.push(Running {
+            key: order.want.key(),
+            room,
+            work: Box::pin(order.load()),
+            stop,
+            left: None,
+        });
     }
 
     fn finish(&mut self, index: usize, result: Result<Zeroizing<Vec<u8>>, Trouble>) {
@@ -355,6 +373,25 @@ impl Lane {
             file,
             result,
         });
+    }
+}
+
+/// What has to happen before the next picture of the list can begin.
+#[derive(Default)]
+struct Blocked {
+    /// A short wait ends.
+    paused: Option<Instant>,
+    /// The window takes one of those which are ready.
+    short: bool,
+}
+
+/// Whether the picture can be asked for.
+fn place(courier: &Courier, want: &WantedPicture) -> Result<(), PictureFailure> {
+    let source = want.picture.source.as_ref().ok_or(PictureFailure::Gone)?;
+    let home = courier.session.home_dc_id();
+    match home.map_err(|_| PictureFailure::Later)? == source.dc {
+        true => Ok(()),
+        false => Err(PictureFailure::Elsewhere),
     }
 }
 
@@ -413,10 +450,6 @@ impl Order {
     async fn fetch(&self) -> Result<Zeroizing<Vec<u8>>, Trouble> {
         let Self { courier, want, .. } = self;
         let source = want.picture.source.as_ref().ok_or(PictureFailure::Gone)?;
-        let home = courier.session.home_dc_id();
-        if home.map_err(|_| PictureFailure::Later)? != source.dc {
-            return Err(PictureFailure::Elsewhere.into());
-        }
         let peer = match source.face {
             Some(owner) => Some(self.owner(owner).await?),
             None => None,

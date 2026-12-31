@@ -284,7 +284,7 @@ impl Account {
             });
             let was_authorized = live.as_ref().is_some_and(|c| c.auth == Auth::Authorized);
             let online = live.as_ref().filter(|_| was_authorized);
-            lane.attach(online.map(|c| || c.wire.courier()));
+            lane.attach(online.map(|c| c.wire.courier()));
             if let Some(c) = online {
                 c.wire.share_waits(&crate::picture::lane::METHODS);
             }
@@ -396,6 +396,8 @@ impl Account {
                     {
                         Err(Failure::Pending)
                     } else if let Some(connection) = live.as_mut() {
+                        // If home demands a wait, the next round goes on.
+                        lane.attach(None);
                         let result = connection.logout().await;
                         if !matches!(result, Err(Failure::FloodWait(_))) {
                             live = None;
@@ -1866,12 +1868,17 @@ impl<'a> Connected<'a> {
                 other?;
             }
         }
-        self.account.vault.erase(self.account.id, Record::Session)?;
-        self.account.vault.erase(self.account.id, Record::Outbox)?;
-        match self.account.faces.sign_out() {
-            Some(event) => self.account.emit(event).await,
-            None => Ok(()),
+        // Telegram has signed out, so nothing here may keep the rest from it.
+        self.outbox.close();
+        let erased = [Record::Session, Record::Outbox]
+            .map(|record| self.account.vault.erase(self.account.id, record));
+        if let Some(event) = self.account.faces.sign_out() {
+            self.account.emit(event).await?;
         }
+        for result in erased {
+            result?;
+        }
+        Ok(())
     }
 
     /// The peers of new rows enter the session, and the rows are kept current.

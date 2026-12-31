@@ -72,6 +72,7 @@ struct Journal {
 pub(crate) struct Outbox {
     vault: Arc<dyn Vault>,
     data: Journal,
+    closed: bool,
 }
 
 impl Outbox {
@@ -110,7 +111,11 @@ impl Outbox {
             }
         };
         let rebased = data.limits.restore(std::mem::take(&mut data.retry_until))?;
-        let outbox = Self { vault, data };
+        let outbox = Self {
+            vault,
+            data,
+            closed: false,
+        };
         if rebased {
             outbox.persist()?;
         }
@@ -125,7 +130,16 @@ impl Outbox {
         Ok(data)
     }
 
+    /// After a sign-out. A wait which comes later must not bring the record
+    /// back.
+    pub(crate) fn close(&mut self) {
+        self.closed = true;
+    }
+
     fn persist(&self) -> Result<(), Failure> {
+        if self.closed {
+            return Ok(());
+        }
         self.vault
             .commit(self.data.account, Record::Outbox, &self.encoded()?)?;
         Ok(())
