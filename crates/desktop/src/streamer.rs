@@ -297,7 +297,16 @@ impl Streamer {
     /// and an anonymous administrator writes as the group itself, so one hidden
     /// type hides them all.
     pub fn authors(self) -> bool {
-        self.on() && (self.switch(FULL) || self.switch(EVERYWHERE) && self.switch(NAMES))
+        self.inside(NAMES)
+    }
+
+    /// The same for their photographs.
+    pub fn portraits(self) -> bool {
+        self.inside(AVATARS)
+    }
+
+    fn inside(self, part: u32) -> bool {
+        self.on() && (self.switch(FULL) || self.switch(EVERYWHERE) && self.switch(part))
     }
 
     /// Ask the system to leave the window out of screenshots and recordings.

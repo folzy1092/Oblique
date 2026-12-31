@@ -382,7 +382,7 @@ pub enum Command {
     /// while checks run, but cannot retract an RPC already sent to Telegram.
     Forward {
         request: u64,
-        source: Message,
+        source: Box<Message>,
         destination: PeerId,
         silent: bool,
         ticket: std::sync::Weak<()>,
@@ -903,6 +903,17 @@ pub struct Author {
     pub color: u8,
 }
 
+/// Whose photograph stands beside a row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Portrait {
+    /// The row is an own one, or the chat itself says who writes.
+    #[default]
+    None,
+    Of(PeerId),
+    /// The speaker hides the account.
+    Hidden,
+}
+
 /// What ends a bubble. Only text leaves room for its tail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RowEnd {
@@ -924,6 +935,8 @@ pub struct Byline {
     /// The same author for the header of an answer, which names everybody.
     /// None if Telegram has not described the message.
     pub speaker: Option<Author>,
+    /// The speaker's too.
+    pub portrait: Portrait,
     pub brief: Brief,
     pub end: RowEnd,
 }

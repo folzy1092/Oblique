@@ -24,6 +24,7 @@ pub(crate) mod older;
 mod pending;
 pub(crate) mod photo;
 pub(crate) mod poll;
+mod portraits;
 mod presence;
 mod reaction_counts;
 pub(crate) mod removal;
@@ -1371,6 +1372,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             t.rows.get(start),
             start.checked_sub(1).and_then(|i| t.rows.get(i)),
         );
+        let mut beside = portraits::Portraits::default();
         for index in start..n {
             let top = t.heights.top(index);
             if top > viewport.max.y + heights::BODY + heights::BOTTOM {
@@ -1423,11 +1425,14 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             let x = if service {
                 base.x + (width - size.x) * 0.5
             } else if message.outgoing {
-                base.x + width - size.x - 8.
+                base.x + width - size.x - portraits::RIGHT
             } else {
-                base.x + 7.
+                base.x + portraits::left(message)
             };
             let bubble = Rect::from_min_size(pos2(x, base.y + top + inset), size);
+            let places = (bubble, visible, base.y + top + height);
+            let mut album = Album::new(&m.faces, &mut m.loads, &mut m.previews, p);
+            beside.row(ui, message, places, edge.joined, &mut album);
             // A strip can remain visible after the text scrolls away. It
             // never extends the message hit target or its read boundary.
             if let Some(strip) = &reactions {

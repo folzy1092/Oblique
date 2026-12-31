@@ -1059,7 +1059,7 @@ impl Model {
         let request = self.next_request;
         self.commands.push(Command::Forward {
             request,
-            source,
+            source: Box::new(source),
             destination,
             silent,
             ticket,
@@ -2414,8 +2414,11 @@ pub mod fixture {
     pub fn demo(model: &mut Model, dialogs: usize, messages: usize) {
         content::stand::start(&model.clock);
         load_rows(model, dialogs, messages, PeerId(1), true);
-        let face = |d: &Dialog| (d.peer, content::stand::face(d.peer));
-        let faces = model.dialogs.iter().map(face).collect();
+        // The authors in the groups come after the chats.
+        let authors = (1000..1010).map(PeerId);
+        let peers = model.dialogs.iter().map(|d| d.peer).chain(authors);
+        let faces = peers.map(|peer| (peer, content::stand::face(peer)));
+        let faces = faces.collect();
         model.ingest(model.scope, Event::Faces(faces));
     }
 

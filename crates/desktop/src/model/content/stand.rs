@@ -200,6 +200,8 @@ fn named(row: &mut Message, name: &str, color: u8) {
         author: author(name, color),
         speaker: author(name, color),
         group: 10 + u64::from(color),
+        // Some of them have a photograph.
+        portrait: oblique_telegram::Portrait::Of(PeerId(1000 + i64::from(color))),
         ..Default::default()
     };
 }

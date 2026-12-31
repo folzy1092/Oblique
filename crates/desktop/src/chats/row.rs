@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What a message takes in the history, before anything of it is painted.
 use super::{
-    Palette, above, bubbles, content, links, markers, message_clock, photo, reaction_counts,
-    rich_text,
+    Palette, above, bubbles, content, links, markers, message_clock, photo, portraits,
+    reaction_counts, rich_text,
 };
 use crate::{heights, model::Timeline};
 use eframe::egui::{FontId, Galley, Rect, Ui, Vec2, vec2};
@@ -83,17 +83,19 @@ impl Rows<'_> {
             .painter()
             .layout_no_wrap(suffix, FontId::proportional(11.5), colors.stamp);
         let space = stamp.size().x + 39.;
+        let room = self.width - portraits::left(message) - portraits::RIGHT;
+        let bubble_width = self.bubble_width.min(room.max(150.));
         let service = content::service(message);
         let limit = if service {
             self.width
         } else {
-            self.bubble_width - space
+            bubble_width - space
         };
         let open = self.links.uncovered(message);
         let text = content::layout(ui, message, colors, &p, limit, open);
         let text_size = text.galley.size();
         let named = |width| bubbles::name(ui, message, upper.joined, width - 26., &p);
-        let mut name = named(self.bubble_width);
+        let mut name = named(bubble_width);
         let name_size = name.as_ref().map_or(Vec2::ZERO, |n| n.size());
         let view = above::View {
             title: self.title,
@@ -115,11 +117,11 @@ impl Rows<'_> {
             let (caption, wide) = match (message.text.is_empty(), text.galley.rows.len()) {
                 (true, _) => (0., 0.),
                 (false, 1) => (text_size.y, text_size.x + space),
-                (false, _) => (text_size.y, self.bubble_width),
+                (false, _) => (text_size.y, bubble_width),
             };
             let headed = name.is_some() || message.extra.above.is_some();
             let bubble = (caption > 0. || headed).then_some(wide);
-            let area = photo::area(shown.size(), self.bubble_width, stamp.size().x, bubble);
+            let area = photo::area(shown.size(), bubble_width, stamp.size().x, bubble);
             header = above(area.x);
             let place = photo::place(message, area, below(&header), caption);
             (text_top, picture) = (place.text, Some(place.picture));
@@ -128,14 +130,14 @@ impl Rows<'_> {
             }
             place.size
         } else {
-            header = above(self.bubble_width);
+            header = above(bubble_width);
             let top = below(&header);
             text_top += top;
             let wide = header.as_ref().map_or(0., |above| above.size.x);
             vec2(
                 (text_size.x + space)
                     .max(name_size.x.max(wide) + 26.)
-                    .min(self.bubble_width),
+                    .min(bubble_width),
                 (top + text_size.y + 18.).max(heights::BODY).ceil(),
             )
         };
@@ -147,7 +149,7 @@ impl Rows<'_> {
         let reactions = (self.reactions && message.peer == self.peer)
             .then(|| {
                 let counts = t.reaction_counts(message.id);
-                reaction_counts::Strip::layout(ui, message, counts, self.bubble_width, p)
+                reaction_counts::Strip::layout(ui, message, counts, bubble_width, p)
             })
             .flatten();
         let height = inset + size.y + reactions.as_ref().map_or(0., |r| r.height) + heights::BOTTOM;
