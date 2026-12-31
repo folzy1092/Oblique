@@ -289,3 +289,76 @@ fn actual_egui_frame_is_passive_and_current_scoped() {
     stale_frame.textures_delta.clear();
     assert!(panel.texts(stale, &local).is_none());
 }
+
+#[test]
+fn recreated_panel_ignores_retired_initial_and_recheck_receipts() {
+    let now = current();
+    let local = body("local");
+    let (old_first, old_second) = {
+        let mut old = Panel::default();
+        let first = ready(&mut old, now, &local, "cloud");
+        let second = old.use_cloud(now, &local).unwrap();
+        (first, second)
+    };
+    assert_eq!(old_first.lease.strong_count(), 0);
+    assert_eq!(old_second.lease.strong_count(), 0);
+
+    let mut active = Panel::default();
+    let first = active.open(now, &local).unwrap();
+    active.observed(
+        old_first.request,
+        now,
+        &local,
+        remote("cloud", 1),
+        |_, _, _| panic!("initial observation applied local content"),
+    );
+    active.failure(old_first.request, now);
+    assert_eq!(active.status(now, &local), Status::Reading);
+    active.observed(first.request, now, &local, remote("cloud", 1), |_, _, _| {
+        panic!("initial observation applied local content")
+    });
+    let second = active.use_cloud(now, &local).unwrap();
+    active.observed(
+        old_second.request,
+        now,
+        &local,
+        remote("cloud", 1),
+        |_, _, _| panic!("a retired check authorized local replacement"),
+    );
+    active.failure(old_second.request, now);
+    assert_eq!(active.status(now, &local), Status::Rechecking);
+    active.observed(
+        second.request,
+        now,
+        &local,
+        remote("changed", 2),
+        |_, _, _| panic!("a changed cloud draft authorized local replacement"),
+    );
+    assert_eq!(active.status(now, &local), Status::Changed);
+}
+
+#[test]
+fn recreated_panel_does_not_consume_a_retired_upload_receipt() {
+    let now = current();
+    let local = body("local");
+    let old_write = {
+        let mut old = Panel::default();
+        ready(&mut old, now, &local, "");
+        old.keep_local(now, &local).unwrap()
+    };
+    assert_eq!(old_write.lease.strong_count(), 0);
+
+    let mut active = Panel::default();
+    ready(&mut active, now, &local, "");
+    let write = active.keep_local(now, &local).unwrap();
+    active.uploaded(
+        old_write.request,
+        now,
+        &local,
+        Outcome::AcceptedNeedsReadback,
+    );
+    assert_eq!(active.status(now, &local), Status::Saving);
+    active.uploaded(write.request, now, &local, Outcome::Unconfirmed);
+    assert_eq!(active.status(now, &local), Status::Unconfirmed);
+    assert!(active.keep_local(now, &local).is_err());
+}

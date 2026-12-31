@@ -5,14 +5,20 @@
 use oblique_telegram::cloud_drafts::{
     Body, Current, Difference, Error, Inspection, Key, Outcome, Remote, Upload,
 };
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicU64, Ordering},
+};
 
 pub(crate) mod view;
 
-/// Echo both fields, not merely a per-window counter, on every worker reply.
+// Replies can outlive a panel or window; never reuse an issue ID in this process.
+static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+/// Echo the issued request unchanged on every worker reply.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Request {
-    pub(crate) serial: u64,
+    serial: u64,
     pub(crate) current: Current,
 }
 
@@ -51,7 +57,6 @@ enum Phase {
 }
 
 pub(crate) struct Panel {
-    serial: u64,
     active: Option<(Request, Arc<()>)>,
     phase: Phase,
 }
@@ -59,7 +64,6 @@ pub(crate) struct Panel {
 impl Default for Panel {
     fn default() -> Self {
         Self {
-            serial: 0,
             active: None,
             phase: Phase::Closed,
         }
@@ -75,8 +79,9 @@ impl Panel {
         if !admissible(current) {
             return Err(Error::Invalid);
         }
-        let serial = self.serial.checked_add(1).ok_or(Error::Invalid)?;
-        self.serial = serial;
+        let serial = NEXT_REQUEST
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Invalid)?;
         let request = Request { serial, current };
         let lease = Arc::new(());
         let weak = Arc::downgrade(&lease);
