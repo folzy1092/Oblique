@@ -13,6 +13,8 @@ use eframe::egui::{
 use oblique_telegram::{AccountId, Auth, Dialog, Event, GroupDetails, NotifyDefaults};
 use std::sync::Weak;
 
+mod long_frame;
+
 const PERSON: PeerId = PeerId(2);
 const GROUP: PeerId = PeerId(-34);
 const SUPERGROUP: PeerId = PeerId(-1_000_000_000_098);

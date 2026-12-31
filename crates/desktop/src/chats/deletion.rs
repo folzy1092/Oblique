@@ -2,7 +2,7 @@
 //! The question before one message is deleted (OB-DELETE-BOTH-01). MawGram
 //! 005e8da8, boxes/delete_messages_box.cpp. Telegram first says who can lose
 //! it. One answer belongs to one message of one connection and is used once.
-use super::question::{Pause, Sent, dialog, name, pressed, waiting};
+use super::question::{Pause, Reply, Sent, buttons, dialog, name, tick, waiting};
 use super::{active_window, content};
 use crate::{
     errors::network,
@@ -10,7 +10,7 @@ use crate::{
     streamer::Hide,
     theme::Palette,
 };
-use eframe::egui::{Button, Context, Id, Key, RichText};
+use eframe::egui::{Context, Id, Key};
 #[cfg(feature = "lab")]
 use oblique_telegram::Event;
 use oblique_telegram::{
@@ -415,7 +415,7 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
         first = pause.first(ctx);
         ready = pause.ready;
     }
-    let (mut cancelled, mut accepted) = (false, false);
+    let mut reply = Reply::Waits;
     let id = Id::unique(("message-deletion", d.scope, d.peer, d.id));
     let dialog = dialog(ctx, id, p, |ui| {
         ui.heading(if d.busy() {
@@ -425,16 +425,19 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
         });
         name(ui, d.scope, title, hide);
         if d.busy() {
-            cancelled = waiting(ui);
+            if waiting(ui) {
+                reply = Reply::Cancels;
+            }
             return;
         }
         ui.label(hide.text(&shown.unwrap_or_default()));
         ui.separator();
         // Nobody could tell which message it would be.
         let hidden = hide.name || hide.text;
+        let mut unclear = false;
         let asking = if let State::Asking { offer, others, .. } = &mut d.state {
             if let Some(label) = choice(d.peer, *offer) {
-                ui.checkbox(others, label);
+                unclear = tick(ui, others, label);
             }
             ui.label(consequences(d.peer, *offer, *others, broadcast));
             if offer.album {
@@ -452,31 +455,25 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
             });
             false
         };
-        ui.horizontal_wrapped(|ui| {
-            let cancel = ui.button("Отмена");
-            if first {
-                cancel.request_focus();
-            }
-            cancelled = pressed(ctx, &cancel);
-            if !asking || hidden {
-                return;
-            }
-            let label = RichText::new("Удалить").color(p.danger);
-            let accept = ui.add_enabled(ready, Button::new(label));
-            // The clicks before this one were meant for something else.
-            let repeated = accept.double_clicked() || accept.triple_clicked();
-            accepted = pressed(ctx, &accept) && !repeated;
-        });
+        let accept = (asking && !hidden).then_some(("Удалить", ready));
+        reply = buttons(ui, p, first, accept);
+        if unclear {
+            reply = Reply::Unclear;
+        }
     });
     let escape = ctx.input(|i| i.key_pressed(Key::Escape));
-    if let State::Sent(sent) = &mut d.state {
-        sent.hidden = cancelled || dialog.should_close();
-    } else if cancelled || dialog.should_close() && (ready || escape) {
+    match &mut d.state {
+        State::Sent(sent) => sent.hidden = reply == Reply::Cancels || dialog.should_close(),
         // The same early click may land outside of the question.
-        return;
+        _ if reply == Reply::Cancels || dialog.should_close() && (ready || escape) => return,
+        State::Checking { pause, .. } | State::Asking { pause, .. } => {
+            if reply == Reply::Unclear {
+                pause.again();
+            }
+        }
     }
     m.deletion = Some(d);
-    if accepted {
+    if reply == Reply::Accepts {
         accept(m);
         ctx.request_repaint();
     }
