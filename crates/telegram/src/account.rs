@@ -85,7 +85,7 @@ impl ReadBarrier {
     }
 
     fn stale(&self, d: &Dispatch) -> bool {
-        matches!(&d.command, Command::Read { peer, .. }
+        matches!(&d.command, Command::Read { peer, .. } | Command::SendQuote { peer, .. }
             if d.history_seen < self.channels.get(peer).copied().unwrap_or(self.all)
                 || d.history_seen > self.issued)
     }
@@ -1006,7 +1006,7 @@ impl<'a> Connected<'a> {
         // Reject locally before staging a new draft or resolving a forward.
         let send = f::messages::SendMessage::CONSTRUCTOR_ID;
         let outbound = match &command {
-            Command::Send { peer, .. } => Some((send, *peer)),
+            Command::Send { peer, .. } | Command::SendQuote { peer, .. } => Some((send, *peer)),
             Command::Retry(id) => self.outbox.lookup(*id).map(|item| (send, item.peer)),
             Command::VotePoll { view, .. } => {
                 Some((f::messages::SendVote::CONSTRUCTOR_ID, view.peer()))
@@ -1543,6 +1543,57 @@ impl<'a> Connected<'a> {
                     .download(&self.wire, document, ticket)
                     .await?
             }
+            Command::SendQuote {
+                scope,
+                request,
+                peer,
+                ref mut text,
+                ref quote,
+                options,
+                ref mut draft,
+                ref ticket,
+            } => {
+                if scope.account != self.account.id || !quote.valid_for(scope, peer) {
+                    return Err(Failure::Stale);
+                }
+                let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+                let target = quote.message_id();
+                self.quote_gate(owner, peer, target, Some(ticket))?;
+                let live = crate::quote_reply_state::submit::Live {
+                    context: quote.context(),
+                    owner,
+                    ticket,
+                    ordered: true,
+                };
+                let prepared = Box::pin(crate::quote_reply_state::submit::prepare_initial(
+                    &self.wire, quote, live,
+                ))
+                .await?;
+                self.quote_gate(owner, peer, target, Some(ticket))?;
+                self.wire
+                    .session
+                    .prepare_recipient(peer, self.account.vault.as_ref())?;
+                let id = self.outbox.stage_quote(
+                    peer,
+                    std::mem::take(text),
+                    target,
+                    prepared.guard(),
+                    options,
+                    draft.take().map(|draft| (request, draft)),
+                )?;
+                self.protect_pending()?;
+                let pending = self
+                    .outbox
+                    .lookup(id)
+                    .ok_or(Failure::State)?
+                    .pending(Some(request));
+                self.account.emit(pending).await?;
+                // Another packet may have arrived while the receipt waited.
+                // Keep the durable own message pending; never dispatch under
+                // stale rights or replay it automatically.
+                self.quote_gate(owner, peer, target, Some(ticket))?;
+                return Box::pin(self.send_prepared(id, Some(prepared))).await;
+            }
             Command::Send {
                 request,
                 peer,
@@ -1699,10 +1750,68 @@ impl<'a> Connected<'a> {
         Ok(())
     }
 
+    fn quote_gate(
+        &self,
+        owner: i64,
+        peer: PeerId,
+        id: MessageId,
+        ticket: Option<&std::sync::Weak<()>>,
+    ) -> Result<(), Failure> {
+        if self.auth != Auth::Authorized
+            || self.wire.session.owner()? != Some(owner)
+            || self.search_sync_uncertain()
+            || self.wire.waiting() != 0
+            || ticket.is_some_and(|ticket| ticket.strong_count() == 0)
+        {
+            return Err(Failure::Stale);
+        }
+        // Earlier closed authority may deny; it never grants permission.
+        // The fresh direct full reads still have to prove current rights.
+        if peer.0 <= 0
+            || peer.0 == owner
+            || !self.typing.allows(peer.0)
+            || !self
+                .account
+                .sharing
+                .earlier
+                .lock()
+                .is_ok_and(|closed| !closed.contains(&peer))
+            || self
+                .restrictions
+                .get(&(peer.0, id.0))
+                .is_some_and(|(_, r)| r.any())
+        {
+            return Err(Failure::Denied);
+        }
+        Ok(())
+    }
+
     async fn send(&mut self, random_id: i64) -> Result<(), Failure> {
         let item = self.outbox.lookup(random_id).ok_or(Failure::State)?;
+        let prepared = if let Some(guard) = item.quote_guard {
+            let (peer, id) = (item.peer, item.reply_to.ok_or(Failure::Changed)?);
+            let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+            self.quote_gate(owner, peer, id, None)?;
+            let prepared = Box::pin(crate::quote_reply_state::submit::prepare_retry(
+                &self.wire, peer, id, owner, guard,
+            ))
+            .await?;
+            self.quote_gate(owner, peer, id, None)?;
+            Some(prepared)
+        } else {
+            None
+        };
+        Box::pin(self.send_prepared(random_id, prepared)).await
+    }
+
+    async fn send_prepared(
+        &mut self,
+        random_id: i64,
+        prepared: Option<crate::quote_reply_state::submit::Prepared>,
+    ) -> Result<(), Failure> {
+        let item = self.outbox.lookup(random_id).ok_or(Failure::State)?;
         let (peer, scheduled) = (item.peer, item.options.schedule_date.is_some());
-        let (id, sent) = chats::send(&self.wire, item, &mut self.targets.names).await?;
+        let (id, sent) = chats::send(&self.wire, item, &mut self.targets.names, prepared).await?;
         self.ack(random_id, id).await?;
         // A scheduled message has another ID space and no row yet.
         if let Some(sent) = sent

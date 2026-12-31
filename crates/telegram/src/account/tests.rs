@@ -1032,6 +1032,7 @@ mod polls;
 mod preflight;
 mod profile;
 mod qr_time;
+mod quote_reply;
 mod reaction_counts;
 mod receipts;
 mod recovery_backoff;
