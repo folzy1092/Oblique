@@ -485,6 +485,59 @@ fn dialog_labels_preserve_character_limits_and_newlines() {
     assert!(matches!(preview_line(&plain, false), Cow::Borrowed(_)));
 }
 
+/// The response pointer position may be replaced by a later PointerMoved
+/// in this batch. Accept only the actual single release for the intended button.
+fn unique_release_position(events: &[egui::Event], button: egui::PointerButton) -> Option<Pos2> {
+    let mut releases = events.iter().filter_map(|event| match event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed: false,
+            ..
+        } => Some((*button, *pos)),
+        _ => None,
+    });
+    let (actual, pos) = releases.next()?;
+    (actual == button && releases.next().is_none()).then_some(pos)
+}
+
+fn pointer_in_current_rect(response: &egui::Response, pos: Pos2) -> bool {
+    let pos = response
+        .ctx
+        .layer_transform_from_global(response.layer_id)
+        .map_or(pos, |transform| transform * pos);
+    response.interact_rect.contains(pos)
+}
+
+fn pointer_released_here(response: &egui::Response, button: egui::PointerButton) -> bool {
+    response
+        .ctx
+        .input(|input| unique_release_position(&input.raw.events, button))
+        .is_some_and(|pos| pointer_in_current_rect(response, pos))
+}
+
+fn secondary_released_here(response: &egui::Response) -> bool {
+    if response.long_touched() {
+        // Genuine touch-hold is a distinct egui action with no release yet.
+        // Its press origin and current position must both remain in this row.
+        let (origin, current, released) = response.ctx.input(|input| {
+            (
+                input.pointer.press_origin(),
+                input.pointer.interact_pos(),
+                input.raw.events.iter().any(|event| {
+                    matches!(event, egui::Event::PointerButton { pressed: false, .. })
+                }),
+            )
+        });
+        !released
+            && origin.is_some_and(|pos| pointer_in_current_rect(response, pos))
+            && current.is_some_and(|pos| pointer_in_current_rect(response, pos))
+    } else {
+        response.clicked_by(egui::PointerButton::Secondary)
+            && pointer_released_here(response, egui::PointerButton::Secondary)
+    }
+}
+
 fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usize>) {
     ui.add_space(4.);
     Frame::new()
@@ -608,53 +661,71 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                             },
                         )
                     });
-                    if response.clicked() {
-                        picked = Some((d.peer, response.clicked_by(egui::PointerButton::Primary)));
+                    // egui resolves pointer clicks using the preceding frame's
+                    // rectangles. A promotion/filter/archive update may move this
+                    // peer before the current release is rendered. Keep keyboard
+                    // and accessibility activation separate from pointer hit tests.
+                    let pointer = response.clicked_by(egui::PointerButton::Primary);
+                    if response.clicked()
+                        && (!pointer
+                            || pointer_released_here(&response, egui::PointerButton::Primary))
+                    {
+                        picked = Some((d.peer, pointer));
                     }
                     let now = mutes.now();
                     let notifies = m.mute_state(d, now);
                     let muting = m.muting.contains_key(&d.peer);
-                    response.context_menu(|ui| {
-                        if ui
-                            .button(match (custom, d.pinned) {
-                                (true, true) => "Открепить в общем списке",
-                                (true, false) => "Закрепить в общем списке",
-                                (false, true) => "Открепить",
-                                (false, false) => "Закрепить",
-                            })
-                            .clicked()
-                        {
-                            m.commands.push(Command::PinDialog {
-                                peer: d.peer,
-                                pinned: !d.pinned,
-                            });
-                            ui.close();
-                        }
-                        if ui
-                            .button(if d.archived {
-                                "Вернуть из архива"
-                            } else {
-                                "В архив"
-                            })
-                            .clicked()
-                        {
-                            m.commands.push(Command::Archive {
-                                peer: d.peer,
-                                archived: !d.archived,
-                            });
-                            ui.close();
-                        }
-                        if let Some(change) = mute_menu::show(ui, notifies, muting, now) {
-                            mute = Some((d.peer, change));
-                        }
-                        let alongside = ui.button("Открыть рядом");
-                        if alongside.clicked() {
-                            m.split_pick = true;
-                            picked =
-                                Some((d.peer, alongside.clicked_by(egui::PointerButton::Primary)));
-                            ui.close();
-                        }
-                    });
+                    if response.secondary_clicked() && !secondary_released_here(&response) {
+                        // Do not open or retain a menu for the old row rectangle.
+                        egui::Popup::close_id(
+                            ui.ctx(),
+                            egui::Popup::default_response_id(&response),
+                        );
+                    } else {
+                        response.context_menu(|ui| {
+                            if ui
+                                .button(match (custom, d.pinned) {
+                                    (true, true) => "Открепить в общем списке",
+                                    (true, false) => "Закрепить в общем списке",
+                                    (false, true) => "Открепить",
+                                    (false, false) => "Закрепить",
+                                })
+                                .clicked()
+                            {
+                                m.commands.push(Command::PinDialog {
+                                    peer: d.peer,
+                                    pinned: !d.pinned,
+                                });
+                                ui.close();
+                            }
+                            if ui
+                                .button(if d.archived {
+                                    "Вернуть из архива"
+                                } else {
+                                    "В архив"
+                                })
+                                .clicked()
+                            {
+                                m.commands.push(Command::Archive {
+                                    peer: d.peer,
+                                    archived: !d.archived,
+                                });
+                                ui.close();
+                            }
+                            if let Some(change) = mute_menu::show(ui, notifies, muting, now) {
+                                mute = Some((d.peer, change));
+                            }
+                            let alongside = ui.button("Открыть рядом");
+                            if alongside.clicked() {
+                                m.split_pick = true;
+                                picked = Some((
+                                    d.peer,
+                                    alongside.clicked_by(egui::PointerButton::Primary),
+                                ));
+                                ui.close();
+                            }
+                        });
+                    }
                     if selected || response.hovered() || response.has_focus() {
                         ui.painter().rect_filled(
                             r,
@@ -1848,10 +1919,12 @@ pub fn render(
                             // reorder can also happen on the release frame.
                             if response.clicked() {
                                 let pointer = response.clicked_by(egui::PointerButton::Primary);
-                                let released_here = response
-                                    .interact_pointer_pos()
-                                    .is_some_and(|pos| response.interact_rect.contains(pos));
-                                if !pointer || released_here {
+                                if !pointer
+                                    || pointer_released_here(
+                                        &response,
+                                        egui::PointerButton::Primary,
+                                    )
+                                {
                                     pick = Some((d.peer, pointer));
                                 }
                             }
