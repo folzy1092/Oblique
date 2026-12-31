@@ -44,7 +44,7 @@ mod message_delete;
 mod message_link;
 pub use headers::{Answered, Headers, Reply, Target};
 pub use link::Link;
-pub use message_delete::{DeletionOffer, Reach};
+pub use message_delete::{Deletion, DeletionOffer, Reach};
 pub use message_link::MessageLink;
 pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
@@ -448,6 +448,16 @@ pub enum Command {
         ids: Box<[MessageId]>,
         ticket: std::sync::Weak<()>,
     },
+    /// Delete exactly the messages of the last `DeletionOffer`, which has to be
+    /// the answer to this `request`. `others` only for a `Reach::Choice` with
+    /// messages which can go at the other side. A dropped ticket stops it until
+    /// it is sent. One offer is good for one attempt.
+    DeleteMessages {
+        request: u64,
+        peer: PeerId,
+        others: bool,
+        ticket: std::sync::Weak<()>,
+    },
     PinDialog {
         peer: PeerId,
         pinned: bool,
@@ -647,6 +657,15 @@ pub enum Event {
         request: u64,
         peer: PeerId,
         result: Result<DeletionOffer, Failure>,
+    },
+    /// The answer to one `Command::DeleteMessages`. What is gone has already
+    /// come with `Deleted`. After `Stale`, `Changed`, `Input`, `Unsupported`,
+    /// `UnknownPeer`, `Denied` and `FloodWait` nothing was deleted. Every other
+    /// error can also come after the request was sent and leaves the outcome open.
+    MessagesDeleted {
+        request: u64,
+        peer: PeerId,
+        result: Result<Deletion, Failure>,
     },
     DialogPinned {
         peer: PeerId,
@@ -1311,6 +1330,7 @@ pub enum FailureScope {
     UnreadMark(u64, PeerId),
     Removal(u64, PeerId),
     DeletionOffer(u64, PeerId),
+    Deletion(u64, PeerId),
     Contacts(u64),
     Profile(PeerId, u64),
     PeerDialog(u64),
@@ -1400,6 +1420,11 @@ impl FailureScope {
                 peer,
                 result: Err(error),
             },
+            Self::Deletion(request, peer) => Event::MessagesDeleted {
+                request,
+                peer,
+                result: Err(error),
+            },
             Self::Contacts(request) => Event::ContactsFailed { request, error },
             Self::Profile(peer, request) => Event::Profile {
                 request,
@@ -1485,6 +1510,9 @@ impl Event {
             | Self::DeletionOffer {
                 result: Err(error), ..
             }
+            | Self::MessagesDeleted {
+                result: Err(error), ..
+            }
             | Self::Profile {
                 result: Err(error), ..
             }
@@ -1521,6 +1549,7 @@ impl Command {
             Self::MarkUnread { request, peer, .. } => FailureScope::UnreadMark(request, peer),
             Self::RemoveChat { request, peer, .. } => FailureScope::Removal(request, peer),
             Self::CheckDeletion { request, peer, .. } => FailureScope::DeletionOffer(request, peer),
+            Self::DeleteMessages { request, peer, .. } => FailureScope::Deletion(request, peer),
             Self::Contacts { request } => FailureScope::Contacts(request),
             Self::Profile { peer, request, .. } => FailureScope::Profile(peer, request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
@@ -1676,6 +1705,7 @@ impl Command {
                 ..
             } => *request > 0 && id.0 > 0 && valid_text(expected),
             Self::DeleteForMe { id, expected, .. } => id.0 > 0 && valid_text(expected),
+            Self::DeleteMessages { request, peer, .. } => *request > 0 && peer.0 != 0,
             Self::CheckDeletion {
                 request, peer, ids, ..
             } => {

@@ -832,6 +832,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::UnreadMark(..)
                     | crate::FailureScope::Removal(..)
                     | crate::FailureScope::DeletionOffer(..)
+                    | crate::FailureScope::Deletion(..)
                     | crate::FailureScope::PeerDialog(..)
                     | crate::FailureScope::GroupCreation(..)
                     | crate::FailureScope::ChannelCreation(..)
@@ -1519,7 +1520,17 @@ impl<'a> Connected<'a> {
             } => Event::DeletionOffer {
                 request,
                 peer,
-                result: Ok(self.check_deletion(peer, ids, ticket).await?),
+                result: Ok(self.check_deletion(request, peer, ids, ticket).await?),
+            },
+            Command::DeleteMessages {
+                request,
+                peer,
+                others,
+                ref ticket,
+            } => Event::MessagesDeleted {
+                request,
+                peer,
+                result: Ok(self.delete_messages(request, peer, others, ticket).await?),
             },
             Command::PinDialog { peer, pinned } => actions::pin(&self.wire, peer, pinned).await?,
             Command::Mute {

@@ -7,6 +7,8 @@ use crate::folder_projection::{DialogMetadata, Kind};
 use crate::{DeletionOffer, GroupInfo, Reach};
 use std::sync::Weak;
 
+mod confirmed;
+
 const PERSON: PeerId = PeerId(6);
 const REQUEST: u64 = 7;
 /// Telegram's clock, far from the clock of any computer.

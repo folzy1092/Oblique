@@ -18,6 +18,15 @@ pub struct DeletionOffer {
     pub reach: Reach,
 }
 
+/// What a confirmed deletion has done, as far as Telegram tells. It never tells
+/// whether the other side has really lost its copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deletion {
+    pub gone: u16,
+    /// Telegram has not deleted these.
+    pub left: u16,
+}
+
 /// Who loses the messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
@@ -133,6 +142,19 @@ pub(crate) fn offer(
         album: matches!(rows, [e::Message::Message(m)] if m.grouped_id.is_some()),
         reach,
     }
+}
+
+/// From this second of Telegram on, fewer of them than offered would go at the
+/// other side. None if there is nothing to go there.
+pub(crate) fn until(
+    rows: &[e::Message],
+    place: Place,
+    limits: Revocation,
+    now: i32,
+) -> Option<i64> {
+    rows.iter()
+        .filter_map(|row| revocable(row, place, limits, now))
+        .min()
 }
 
 fn may_delete(row: &e::Message, place: Place) -> bool {

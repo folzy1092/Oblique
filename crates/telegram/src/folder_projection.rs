@@ -780,8 +780,10 @@ impl MetadataCache {
     /// The own deletion comes back without its numbers.
     pub(crate) fn deleted(&mut self, peer: PeerId, ids: &[i32]) -> Option<DialogMetadata> {
         let row = self.rows.get_mut(&peer)?;
-        row.activity.take_if(|(last, _)| ids.contains(last))?;
-        Some(*row)
+        let last = row.activity.take_if(|(last, _)| ids.contains(last));
+        // Any of them may have been the one which mentions this account.
+        let mention = row.has_unread_mention.take_if(|unread| *unread);
+        (last.is_some() || mention.is_some()).then_some(*row)
     }
 
     /// The UI sees only loaded metadata. Unmentioned new messages cannot

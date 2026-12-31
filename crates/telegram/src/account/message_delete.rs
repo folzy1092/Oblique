@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Look at messages before they are deleted (OB-DELETE-BOTH-01). In private
-//! chats and ordinary groups a request names only numbers and no chat, so every
-//! message is read first and has to belong to the chat of the question.
+//! Delete messages, also for the other side (OB-DELETE-BOTH-01). In private
+//! chats and ordinary groups the request names only numbers and no chat, so every
+//! message is read before and has to belong to the chat of the question.
 use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Weak;
@@ -12,14 +12,25 @@ use zeroize::Zeroize;
 
 use super::chat_removal::{confirmed, only};
 use super::*;
-use crate::message_delete::{Place, Revocation, offer};
+use crate::message_delete::{Place, Revocation, offer, until};
 use crate::notify_defaults::PATIENCE;
-use crate::{DeletionOffer, GroupInfo};
+use crate::{Deletion, DeletionOffer, GroupInfo, Reach};
 
 #[derive(Default)]
 pub(super) struct Deletions {
     /// Asked once for each connection.
     limits: Option<Revocation>,
+    /// Only the last one can be confirmed, and only once.
+    offer: Option<Kept>,
+}
+
+struct Kept {
+    request: u64,
+    peer: PeerId,
+    ids: Vec<i32>,
+    /// The end of the choice for the other side, by Telegram's clock. None if
+    /// there was no such choice.
+    until: Option<i64>,
 }
 
 /// The messages as they are now, with the people and chats around them.
@@ -51,19 +62,32 @@ impl Connected<'_> {
     /// Boxed here to keep the stack small which every other command needs.
     pub(super) fn check_deletion<'b>(
         &'b mut self,
+        request: u64,
         peer: PeerId,
         ids: &'b [MessageId],
         ticket: &'b Weak<()>,
     ) -> Pin<Box<dyn Future<Output = Result<DeletionOffer, Failure>> + 'b>> {
-        Box::pin(self.check(peer, ids, ticket))
+        Box::pin(self.check(request, peer, ids, ticket))
+    }
+
+    pub(super) fn delete_messages<'b>(
+        &'b mut self,
+        request: u64,
+        peer: PeerId,
+        others: bool,
+        ticket: &'b Weak<()>,
+    ) -> Pin<Box<dyn Future<Output = Result<Deletion, Failure>> + 'b>> {
+        Box::pin(self.delete(request, peer, others, ticket))
     }
 
     async fn check(
         &mut self,
+        request: u64,
         peer: PeerId,
         ids: &[MessageId],
         ticket: &Weak<()>,
     ) -> Result<DeletionOffer, Failure> {
+        self.deletions.offer = None;
         if self.groups.unavailable(peer) {
             return Err(Failure::UnknownPeer);
         }
@@ -77,18 +101,118 @@ impl Connected<'_> {
         self.wire.limits.check(write, None)?;
         confirmed(ticket).await?;
         let limits = self.revocation().await?;
-        let ids: Vec<_> = ids.iter().map(|id| id.0).collect();
+        let mut ids: Vec<_> = ids.iter().map(|id| id.0).collect();
         let mut look = self.look(peer, target, &ids).await?;
         let gone = look.take_gone();
-        if !gone.is_empty() {
-            self.gone(peer, gone).await?;
-        }
-        if look.messages.is_empty() {
+        ids.retain(|id| !gone.contains(id));
+        self.gone(peer, gone).await?;
+        if ids.is_empty() {
             return Err(Failure::Changed);
         }
         let place = self.place(peer, target, &look).await?;
         let now = self.mutes.server(Instant::now()).ok_or(Failure::Server)?;
-        Ok(offer(&look.messages, place, limits, now))
+        let offer = offer(&look.messages, place, limits, now);
+        if !matches!(offer.reach, Reach::Unpaid | Reach::Refused) {
+            self.deletions.offer = Some(Kept {
+                request,
+                peer,
+                ids,
+                until: until(&look.messages, place, limits, now),
+            });
+        }
+        Ok(offer)
+    }
+
+    async fn delete(
+        &mut self,
+        request: u64,
+        peer: PeerId,
+        others: bool,
+        ticket: &Weak<()>,
+    ) -> Result<Deletion, Failure> {
+        // Taken out first, so nothing can send the same deletion twice.
+        let kept = self.deletions.offer.take();
+        let kept = kept.filter(|kept| kept.request == request && kept.peer == peer);
+        let Kept { ids, until, .. } = kept.ok_or(Failure::Changed)?;
+        if others {
+            let until = until.ok_or(Failure::Input)?;
+            // The question may have been open for a long time.
+            let now = self.mutes.server(Instant::now());
+            if now.is_none_or(|now| i64::from(now) >= until) {
+                return Err(Failure::Changed);
+            }
+        }
+        let target = chats::resolve(&self.wire, peer).await?;
+        confirmed(ticket).await?;
+        let id = ids.clone();
+        let answer = if is_channel(target) {
+            let channel = target.into();
+            let request = f::channels::DeleteMessages { channel, id };
+            self.wire.invoke(&request).await
+        } else {
+            let revoke = others;
+            let request = f::messages::DeleteMessages { revoke, id };
+            self.wire.invoke(&request).await
+        };
+        let answer = match answer.map_err(Failure::from) {
+            Ok(e::messages::AffectedMessages::Messages(ack)) => Some(ack),
+            // It says nothing about what the server had done before.
+            Err(Failure::Server) => None,
+            Err(error) => return Err(error),
+        };
+        let answered = answer.is_some();
+        let count = answer
+            .filter(|ack| ack.pts > 0)
+            .and_then(|ack| usize::try_from(ack.pts_count).ok())
+            .filter(|&count| count <= ids.len());
+        let total = ids.len();
+        if count == Some(total) {
+            self.gone(peer, ids).await?;
+            return Ok(Deletion {
+                gone: total as u16,
+                left: 0,
+            });
+        }
+        if let Some(gone) = self.look_after(peer, target, &ids).await? {
+            let left = total - gone;
+            // Without a count the rest can still be on its way.
+            if count.map_or(left == 0, |count| count <= gone) {
+                return Ok(Deletion {
+                    gone: gone as u16,
+                    left: left as u16,
+                });
+            }
+        }
+        if answered {
+            // The copy of the answer on the socket has moved the position and
+            // names no messages, so no later update will name them either.
+            self.reset_history(Some(peer)).await?;
+        }
+        Err(Failure::Unconfirmed)
+    }
+
+    /// Tell which of them are gone, and return how many. None if nobody knows.
+    async fn look_after(
+        &mut self,
+        peer: PeerId,
+        target: PeerRef,
+        ids: &[i32],
+    ) -> Result<Option<usize>, Failure> {
+        match self.look(peer, target, ids).await {
+            Ok(mut look) => {
+                let gone = look.take_gone();
+                let count = gone.len();
+                self.gone(peer, gone).await?;
+                Ok(Some(count))
+            }
+            Err(error) => {
+                // The person hears about the deletion, not about this wait.
+                if let Failure::FloodWait(seconds) = error {
+                    self.scoped_wait(seconds, None)?;
+                }
+                Ok(None)
+            }
+        }
     }
 
     /// The limits of Telegram, and its time in `mutes`.
@@ -171,6 +295,9 @@ impl Connected<'_> {
 
     /// These messages do not exist any more, whoever has deleted them.
     async fn gone(&mut self, peer: PeerId, ids: Vec<i32>) -> Result<(), Failure> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         if let Some(row) = self.folder_metadata.deleted(peer, &ids)
             && self.folders_requested
         {
