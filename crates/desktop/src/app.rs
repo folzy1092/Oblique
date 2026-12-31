@@ -18,6 +18,7 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 mod account_keys;
+mod desktop;
 mod login;
 mod network;
 
@@ -139,6 +140,7 @@ pub struct App {
     confirm_exit: bool,
     read_error: bool,
     joining: bool,
+    desk: desktop::Desk,
     logo: egui::TextureHandle,
     #[cfg(feature = "lab")]
     lab_drafts: std::collections::HashMap<u64, (profile::Drafts, crate::view::View)>,
@@ -212,6 +214,7 @@ impl App {
             confirm_exit: false,
             read_error: false,
             joining: false,
+            desk: Default::default(),
             logo,
             #[cfg(feature = "lab")]
             lab_drafts: Default::default(),
@@ -1110,23 +1113,6 @@ impl App {
             .and_then(|c| c.submit(self.model.scope, command));
         if let Err(e) = result {
             self.model.ingest(self.model.scope, scope.failed(e));
-        }
-    }
-
-    /// A hidden window is not drawn. The people who have been confirmed must be
-    /// added now, not whenever it is opened again.
-    fn submit_invites(&mut self) {
-        if self.pending.is_some()
-            || self.protection.is_some()
-            || self.shield.is_some()
-            || self.joining
-        {
-            return;
-        }
-        let invite = |command: &mut Command| matches!(command, Command::InviteToGroup { .. });
-        let next: Vec<_> = self.model.commands.extract_if(.., invite).collect();
-        for command in next {
-            self.submit(command);
         }
     }
 
@@ -2123,7 +2109,7 @@ impl eframe::App for App {
         if let Some(account) = account {
             account.apply(self, ctx);
         }
-        self.submit_invites();
+        self.work_unseen(ctx);
         // An unlocked or imported profile may have brought its own choice.
         self.settings.theme.streamer.protect(ctx);
     }
@@ -2143,6 +2129,9 @@ impl eframe::App for App {
         if let Some(action) = self.shield {
             self.tell_drawn();
             self.shield_ui(ui, action);
+            return;
+        }
+        if self.skip_picture(&ctx) {
             return;
         }
         #[cfg(feature = "lab")]
@@ -2439,6 +2428,7 @@ mod tests {
     mod chat_details;
     mod chat_removal;
     mod contacts;
+    mod desktop;
     mod invite;
     mod login;
     mod migration_layout;
