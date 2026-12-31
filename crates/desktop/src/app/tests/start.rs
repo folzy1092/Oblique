@@ -205,14 +205,19 @@ fn an_attempt_is_visible_and_can_be_stopped() {
         &[(STOP, 1), (RETRY, 0), (CONNECT, 0)],
     );
     let at = Instant::now() + Duration::from_secs(600);
-    lab.app.start.link = Some(Link::Waiting { at, left: Some(3) });
+    let waiting = |left, demanded| Link::Waiting { at, left, demanded };
+    lab.app.start.link = Some(waiting(Some(3), false));
     let out = lab.draw(vec![]);
     assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
-        if t.galley.text().starts_with("Нет соединения. Следующая попытка через "))));
+        if t.galley.text() == "Нет соединения. Следующая попытка через 10 мин.")));
     let left = "Осталось попыток: 3. Потом Oblique ждёт вас.";
     lab.wait_for_labels("Подключиться сейчас", &[(STOP, 1), (RETRY, 0), (left, 1)]);
-    lab.app.start.link = Some(Link::Waiting { at, left: None });
+    lab.app.start.link = Some(waiting(None, false));
     lab.wait_for_labels("Подключиться сейчас", &[(STOP, 1), (left, 0)]);
+    // Nobody can shorten this one, and it does not mean a broken network.
+    lab.app.start.link = Some(waiting(None, true));
+    let demand = "Telegram просит подождать 10 мин. Потом Oblique подключится сам.";
+    lab.wait_for_labels(demand, &[(STOP, 1), ("Подключиться сейчас", 0), (RETRY, 0)]);
     lab.click(STOP);
     wait_for_slot(&mut lab);
     settle(&mut lab);
@@ -338,6 +343,32 @@ fn the_way_to_the_import_closes_the_connection_and_brings_it_back() {
     }
     assert!(count(&dials) == 2 && lab.app.client.is_none());
     finish(lab);
+}
+
+#[test]
+fn a_repaired_connection_takes_its_failure_off_the_screen() {
+    use tg::{Failure, VaultError};
+    for failure in [
+        Failure::Offline,
+        Failure::Protocol,
+        Failure::Vault(VaultError::Unavailable),
+    ] {
+        let scope = tg::Scope {
+            account: tg::AccountId(1),
+            generation: 1,
+        };
+        let mut m = crate::model::Model::new(scope);
+        m.ingest(scope, tg::Event::Auth(Auth::Authorized));
+        m.ingest(scope, tg::Event::Auth(Auth::Offline));
+        m.ingest(scope, tg::Event::Failed(failure));
+        assert_eq!(m.notice, Some(crate::errors::network(failure)));
+        m.ingest(scope, tg::Event::Auth(Auth::Authorized));
+        assert!(m.notice.is_none() && !m.error, "{failure:?}");
+        // Without a new connection behind it, a failure stays.
+        m.ingest(scope, tg::Event::Failed(failure));
+        m.ingest(scope, tg::Event::Auth(Auth::Authorized));
+        assert!(m.notice.is_some(), "{failure:?}");
+    }
 }
 
 #[test]

@@ -1392,7 +1392,14 @@ impl Model {
     }
 
     fn late_page_failure(&mut self, error: oblique_telegram::Failure) {
-        if !self.has_action_warning() {
+        use oblique_telegram::Failure;
+        if self.has_action_warning() {
+            return;
+        }
+        // A page which cannot be read says nothing about the connection.
+        if matches!(error, Failure::Protocol | Failure::Vault(_)) {
+            self.fail_action(crate::errors::network(error));
+        } else {
             self.worker_failure(error);
         }
     }
@@ -1408,6 +1415,9 @@ impl Model {
                     | Failure::Server
                     | Failure::Timeout
                     | Failure::Stopped
+                    // The worker tries again after these two as well.
+                    | Failure::Protocol
+                    | Failure::Vault(oblique_telegram::VaultError::Unavailable)
             )
         {
             // A retry can fail after a local write error or an uncertain

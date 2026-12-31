@@ -2,7 +2,7 @@
 //! Connecting without a click. Whoever has gone offline stays offline, and
 //! nobody asks Telegram again what it has already refused.
 use super::{App, Page};
-use crate::{roster::OfflineStatus, theme::Palette};
+use crate::{errors, roster::OfflineStatus, theme::Palette};
 use eframe::egui::{self, Ui};
 use oblique_store::{LocalStatus, Store};
 use oblique_telegram::{self as tg, Auth, Command, Link, Network, Scope, Telegram};
@@ -87,7 +87,7 @@ impl App {
         self.run(ctx, move || {
             dial(scope, store, network, wake, command)
                 .map(super::Completion::Connected)
-                .map_err(crate::errors::network)
+                .map_err(errors::network)
         });
     }
 
@@ -155,7 +155,7 @@ impl App {
             .ingest(self.model.scope, tg::Event::Auth(Auth::Offline));
         self.overview.refresh();
         self.run(ctx, move || {
-            client.shutdown().map_err(crate::errors::network)?;
+            client.shutdown().map_err(errors::network)?;
             Ok(super::Completion::Stopped)
         });
     }
@@ -207,9 +207,18 @@ impl App {
                     ui.label("Подключаемся к Telegram…");
                 });
             }
-            Some(Link::Waiting { at, left }) => {
-                let wait = at.saturating_duration_since(Instant::now()).as_secs() + 1;
-                ui.label(format!("Нет соединения. Следующая попытка через {wait} с."));
+            Some(Link::Waiting { at, demanded, .. }) if demanded => {
+                let wait =
+                    errors::pause(at.saturating_duration_since(Instant::now()).as_secs() + 1);
+                ui.label(format!(
+                    "Telegram просит подождать {wait}. Потом Oblique подключится сам."
+                ));
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            }
+            Some(Link::Waiting { at, left, .. }) => {
+                let wait =
+                    errors::pause(at.saturating_duration_since(Instant::now()).as_secs() + 1);
+                ui.label(format!("Нет соединения. Следующая попытка через {wait}."));
                 if let Some(left) = left {
                     ui.label(format!("Осталось попыток: {left}. Потом Oblique ждёт вас."));
                 }
