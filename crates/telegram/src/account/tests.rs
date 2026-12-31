@@ -1024,6 +1024,7 @@ mod paging;
 mod peer_cache;
 mod peer_dialog;
 mod people;
+mod pictures;
 mod polls;
 mod preflight;
 mod profile;

@@ -48,6 +48,7 @@ struct Stand {
     /// Painted with a texture.
     pictures: Vec<Rect>,
     names: Vec<(String, Rect)>,
+    wanted: Vec<oblique_telegram::WantedPicture>,
     /// Lines in the main colour, around a row which has been found.
     frames: Vec<Rect>,
 }
@@ -73,6 +74,7 @@ impl Stand {
             texts: vec![],
             pictures: vec![],
             names: vec![],
+            wanted: vec![],
             frames: vec![],
         };
         stand.rest();
@@ -92,7 +94,9 @@ impl Stand {
         let p = self.s.theme.palette(false);
         let mut out = self.ctx.run_ui(input, |ui| {
             p.apply(ui);
+            self.m.loads.begin(ui.ctx());
             chats::render(ui, &mut self.m, &mut self.s, p, &mut Default::default());
+            self.wanted = self.m.loads.wanted(ui.ctx());
         });
         out.textures_delta.clear();
         (self.texts, self.pictures) = (vec![], vec![]);
@@ -435,4 +439,111 @@ fn a_found_photograph_gets_the_same_frame_as_a_text() {
         let bubble = stand.named(label).unwrap();
         assert!(stand.frames.contains(&bubble), "{target}");
     }
+}
+
+fn loadable(id: i32, text: &str, spoiler: bool) -> Message {
+    let mut row = photo(id, text);
+    let file = oblique_telegram::PictureFile::lab(b'x', 800, 600, 1000);
+    let picture = Picture::lab_with_files(id.into(), (800, 600), &STRIPPED, spoiler, &[file]);
+    row.extra.picture = Some(picture);
+    row
+}
+
+impl Stand {
+    /// Answers whatever is asked for until the pictures are sharp.
+    fn load(&mut self) {
+        let image = image::RgbImage::from_pixel(800, 600, image::Rgb([90, 120, 60]));
+        let mut bytes = Cursor::new(Vec::new());
+        image
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+        self.m.loads.ahead += std::time::Duration::from_secs(1);
+        self.draw(vec![]);
+        for want in std::mem::take(&mut self.wanted) {
+            let loaded = oblique_telegram::LoadedPicture::lab(bytes.get_ref().clone());
+            let event = oblique_telegram::Event::Picture {
+                photo: want.picture.id(),
+                file: want.file,
+                result: Ok(loaded),
+            };
+            self.m.ingest(self.m.scope, event);
+        }
+        for _ in 0..200 {
+            self.draw(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn click(&mut self, at: Pos2) {
+        self.draw(vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            self.draw(vec![Event::PointerButton {
+                pos: at,
+                button: eframe::egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+        }
+    }
+
+    fn sharp(&self) -> usize {
+        // The previews are dropped while the pictures themselves are shown.
+        self.pictures.len() - self.m.previews.0.len()
+    }
+}
+
+#[test]
+fn a_loaded_picture_takes_the_place_of_its_preview() {
+    let mut stand = Stand::new(vec![loadable(1, "", false), loadable(2, "Закат", false)]);
+    let (places, heights) = (stand.pictures.clone(), stand.heights());
+    assert_eq!((places.len(), stand.sharp()), (2, 0));
+    stand.load();
+    assert_eq!((stand.sharp(), stand.m.previews.0.len()), (2, 0));
+    assert!(stand.pictures == places && stand.heights() == heights);
+    assert!(stand.wanted.is_empty());
+}
+
+#[test]
+fn a_click_opens_a_spoiler_and_nothing_else() {
+    let mut stand = Stand::new(vec![loadable(1, "Закат", true)]);
+    stand.load();
+    assert_eq!(stand.sharp(), 0);
+    let caption = stand.text("Закат").unwrap().center();
+    stand.click(caption);
+    assert!(stand.text("Спойлер").is_some());
+    stand.click(stand.pictures[0].center());
+    stand.rest();
+    assert!(stand.text("Спойлер").is_none());
+    stand.load();
+    assert_eq!(stand.sharp(), 1);
+    assert!(stand.m.replies.is_empty() && stand.m.change.is_none());
+}
+
+#[test]
+fn without_automatic_loading_a_click_loads_one_picture() {
+    let mut stand = Stand::new(vec![loadable(1, "", false), loadable(2, "", false)]);
+    stand.s.photos_by_hand = true;
+    stand.load();
+    assert_eq!(stand.sharp(), 0);
+    let first = stand.pictures[0];
+    assert!(first.contains_rect(stand.text("Загрузить").unwrap()));
+    stand.click(first.center());
+    stand.load();
+    assert_eq!(stand.sharp(), 1);
+}
+
+#[test]
+fn the_mode_for_streamers_asks_for_no_picture_and_drops_the_loaded_ones() {
+    let mut stand = Stand::new(vec![loadable(1, "", false), loadable(2, "", false)]);
+    stand.load();
+    assert_eq!(stand.sharp(), 2);
+    stand.s.theme.streamer = Streamer::from(MODE | EVERYWHERE | TEXTS);
+    stand.rest();
+    assert!(stand.pictures.is_empty());
+    stand.load();
+    assert!(stand.pictures.is_empty() && stand.wanted.is_empty());
+    // Nothing was kept behind the cover.
+    stand.s.theme.streamer = Streamer::default();
+    stand.rest();
+    assert_eq!((stand.pictures.len(), stand.sharp()), (2, 0));
 }

@@ -115,7 +115,9 @@ fn the_preview_becomes_a_whole_file_with_its_size() {
     // Height and width stand in the frame header.
     let frame = file.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
     assert_eq!(file[frame + 5..frame + 9], [0, 30, 0, 40]);
-    assert_eq!(photo.heap_bytes(), size_of::<Picture>() + 58);
+    // The reference has one byte.
+    let file = size_of::<PictureFile>();
+    assert_eq!(photo.heap_bytes(), size_of::<Picture>() + 58 + file + 1);
     assert!(!photo.spoiler);
 }
 
@@ -128,6 +130,115 @@ fn a_strange_preview_is_left_out_without_losing_the_shape() {
         let photo = of(&media(vec![size("x", 800, 600), stripped(bytes)]), false).unwrap();
         assert_eq!(photo.size(), (800, 600));
         assert!(photo.preview().is_none(), "{}", bytes.len());
-        assert_eq!(photo.heap_bytes(), size_of::<Picture>());
+        let file = size_of::<PictureFile>();
+        assert_eq!(photo.heap_bytes(), size_of::<Picture>() + file + 1);
     }
+}
+
+fn letters(sizes: Vec<e::PhotoSize>) -> String {
+    let photo = of(&media(sizes), false).unwrap();
+    let files = photo.source.as_ref().map(|s| &*s.files).unwrap_or_default();
+    files.iter().map(|f| char::from(f.letter)).collect()
+}
+
+fn with_bytes(letter: &str, w: i32, h: i32, size: i32) -> e::PhotoSize {
+    let r#type = letter.into();
+    t::PhotoSize { r#type, w, h, size }.into()
+}
+
+#[test]
+fn only_usable_files_of_the_whole_photograph_are_offered() {
+    let all = vec![
+        stripped(&STRIPPED),
+        size("w", 2560, 1920),
+        progressive("y", 1280, 960),
+        size("m", 320, 240),
+        size("x", 800, 600),
+        // Cut to a square, and the same as `m`, but larger.
+        size("c", 640, 640),
+        with_bytes("s", 100, 75, 900),
+    ];
+    assert_eq!(letters(all), "smxy");
+    // The length of a progressive file is its largest number.
+    let photo = of(&media(vec![progressive("y", 1280, 960)]), false).unwrap();
+    assert_eq!(photo.file((9, 9)).unwrap().size(), 1000);
+    let whole = size("y", 1280, 960);
+    for bad in [
+        with_bytes("x", 800, 600, 0),
+        with_bytes("x", 800, 600, -5),
+        with_bytes("x", 800, 600, 512 * 1024 + 1),
+        size("xx", 800, 600),
+        size("", 800, 600),
+        size("ы", 800, 600),
+        size("x", 0, 600),
+        size("x", 800, 660),
+        size("x", 1281, 961),
+        progressive("x", 1281, 961),
+    ] {
+        let sizes = vec![with_bytes("y", 1280, 960, 512 * 1024), bad];
+        assert!(!letters(sizes).contains('x'));
+    }
+    // Rounding of a small file is no other proportion.
+    let narrow = vec![size("y", 1280, 57), size("s", 90, 4), size("m", 320, 14)];
+    assert_eq!(letters(narrow), "smy");
+    let mut many = vec![whole.clone(); 20];
+    assert_eq!(letters(many.clone()).len(), 20);
+    many.push(whole);
+    assert_eq!(letters(many), "");
+}
+
+#[test]
+fn a_photograph_without_an_address_only_keeps_its_preview() {
+    let change = |change: fn(&mut t::Photo)| {
+        let mut media = media(vec![stripped(&STRIPPED), size("x", 800, 600)]);
+        let Some(e::Photo::Photo(photo)) = &mut media.photo else {
+            unreachable!()
+        };
+        change(photo);
+        let photo = of(&media, false).unwrap();
+        assert!(photo.preview().is_some() && photo.size() == (800, 600));
+        photo.file((400, 300)).is_some()
+    };
+    assert!(change(|_| ()));
+    assert!(!change(|photo| photo.id = 0));
+    assert!(!change(|photo| photo.dc_id = 0));
+    assert!(!change(|photo| photo.file_reference.clear()));
+    assert!(change(|photo| photo.file_reference = vec![0; 1024]));
+    assert!(!change(|photo| photo.file_reference = vec![0; 1025]));
+}
+
+#[test]
+fn the_smallest_file_which_looks_sharp_is_chosen() {
+    let sizes = vec![
+        size("y", 1280, 960),
+        size("m", 320, 240),
+        size("x", 800, 600),
+    ];
+    let photo = of(&media(sizes), false).unwrap();
+    for (pixels, letter) in [
+        ((1, 1), b'm'),
+        ((400, 300), b'm'),
+        ((401, 300), b'x'),
+        ((400, 301), b'x'),
+        ((1000, 750), b'x'),
+        ((1001, 750), b'y'),
+        ((9000, 9000), b'y'),
+    ] {
+        assert_eq!(photo.file(pixels).unwrap().letter, letter, "{pixels:?}");
+    }
+}
+
+#[test]
+fn another_page_with_a_new_reference_shows_the_same_picture() {
+    let page = |id, reference| {
+        let mut media = media(vec![stripped(&STRIPPED), size("x", 800, 600)]);
+        let Some(e::Photo::Photo(photo)) = &mut media.photo else {
+            unreachable!()
+        };
+        (photo.id, photo.file_reference) = (id, vec![reference]);
+        of(&media, false).unwrap()
+    };
+    assert!(page(1, 1) == page(1, 2));
+    // Two photographs can look the same without their files.
+    assert!(page(1, 1) != page(2, 1));
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A photograph in the history: its place, and the blurred preview which comes
-//! with the message. Nothing is loaded. MawGram 005e8da8,
+//! A photograph in the history: its place, the blurred preview which comes with
+//! the message, and the picture itself when it has been loaded. MawGram 005e8da8,
 //! history/view/media/history_view_photo.cpp and history_view_media_common.cpp.
 use super::{bubbles, indicators};
 use crate::theme::{Bubble, Palette};
@@ -26,8 +26,9 @@ const EDGE: f32 = 4.;
 const PAD: Vec2 = vec2(8., 2.);
 const PILL: Color32 = Color32::from_black_alpha(0x54);
 
-pub(super) const HINT: &str =
-    "Виден только предпросмотр. Загружать фотографии Oblique пока не умеет.";
+mod loads;
+pub(crate) use loads::Loads;
+pub(super) use loads::State;
 
 pub(super) fn of(row: &Message) -> Option<&Arc<Picture>> {
     row.extra.picture.as_ref()
@@ -136,6 +137,9 @@ pub(super) struct Framed<'a> {
     pub colors: Bubble,
     pub highlight: Option<Color32>,
     pub veiled: bool,
+    /// The whole picture, if it is there.
+    pub sharp: Option<&'a TextureHandle>,
+    pub word: Option<&'static str>,
 }
 
 impl Framed<'_> {
@@ -143,9 +147,11 @@ impl Framed<'_> {
         let (rect, bubble) = (self.rect, self.bubble);
         let (top, bottom) = (rect.top() <= bubble.top(), rect.bottom() >= bubble.bottom());
         let corners = self.shape.picture(top, bottom);
-        let texture = (!self.veiled)
-            .then(|| previews.get(painter.ctx(), self.picture))
-            .flatten();
+        let texture = match self.sharp {
+            _ if self.veiled => None,
+            Some(sharp) => Some(sharp),
+            None => previews.get(painter.ctx(), self.picture),
+        };
         // Its colour would shine through the round corners of a bare picture.
         if texture.is_none() || !(top && bottom) {
             self.shape.paint(painter, bubble, self.colors, None);
@@ -154,23 +160,24 @@ impl Framed<'_> {
             let uv = cover(rect.size(), texture.resolution_vec2());
             let shape = RectShape::filled(rect, corners, Color32::WHITE);
             painter.add(shape.with_texture(texture.id(), uv));
-            if self.picture.spoiler {
-                self.spoiler(painter);
+            if let Some(word) = self.word {
+                self.word(painter, word);
             }
         } else if self.veiled {
             painter.rect_filled(rect, corners, p.muted.gamma_multiply(0.35));
         } else {
             let (center, font) = (Align2::CENTER_CENTER, FontId::proportional(15.));
-            painter.text(rect.center(), center, "Фотография", font, self.colors.stamp);
+            let word = self.word.unwrap_or("Фотография");
+            painter.text(rect.center(), center, word, font, self.colors.stamp);
         }
         if let Some(color) = self.highlight {
             self.shape.outline(painter, bubble, color);
         }
     }
 
-    fn spoiler(&self, painter: &Painter) {
+    fn word(&self, painter: &Painter, word: &str) {
         let font = FontId::proportional(13.);
-        let word = painter.layout_no_wrap("Спойлер".into(), font, Color32::WHITE);
+        let word = painter.layout_no_wrap(word.into(), font, Color32::WHITE);
         let place = Rect::from_center_size(self.rect.center(), word.size() + 2. * PAD);
         painter.rect_filled(place, place.height() * 0.5, PILL);
         painter.galley(place.min + PAD, word, Color32::WHITE);

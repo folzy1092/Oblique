@@ -50,6 +50,9 @@ pub struct Settings {
     /// Missing in the profiles which used to send only with Ctrl+Enter.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enter_sends: bool,
+    /// Load a photograph only after a click on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub photos_by_hand: bool,
     /// Seconds without input before the lock. Zero, or no field, is never.
     #[serde(default, skip_serializing_if = "never")]
     pub auto_lock: u32,
@@ -74,6 +77,7 @@ impl Default for Settings {
             quick: true,
             account_keys: false,
             enter_sends: true,
+            photos_by_hand: false,
             auto_lock: crate::app::idle_lock::DEFAULT,
             paste_guard: crate::paste_guard::default_enabled(),
             profile: true,

@@ -208,11 +208,20 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 работают как прежде.
 
 Фотография занимает в чате своё место с верными пропорциями и показывает
-размытый предпросмотр, который приходит вместе с сообщением. Сама фотография
-пока не загружается, поэтому открыть её нельзя. Время снимка без подписи
-видно, если навести на него указатель. Фотография, которую автор или Telegram
-пометили как скрытую, закрыта словом **Спойлер**. Режим стримера вместе
-с текстами чата скрывает и фотографии.
+размытый предпросмотр, который приходит вместе с сообщением. Затем
+загружается сама фотография, но только та, что видна на экране. Если снять
+«Загружать фотографии автоматически» в настройках, она загрузится после
+щелчка. Фотография, которую автор или Telegram пометили как скрытую, закрыта
+словом **Спойлер**: она откроется и загрузится тоже после щелчка. Время снимка
+без подписи видно, если навести на него указатель. Режим стримера вместе
+с текстами чата скрывает фотографии и ничего для них не запрашивает.
+
+Oblique хранит загруженные фотографии только в памяти: до 8 МиБ файлов
+и до 24 МиБ картинок. На диск они не попадают, поэтому после запуска
+загружаются снова. Пока это умеет не каждая фотография: Telegram хранит их
+в разных центрах данных, а Oblique загружает только из того, где находится
+ваш аккаунт. Для остальных виден размытый предпросмотр и подсказка с причиной.
+Открыть фотографию на весь экран, сохранить её или скопировать пока нельзя.
 
 События чата, например новый участник, другое название или закреплённое
 сообщение, стоят короткой строкой посередине. Звонок показан сообщением
@@ -686,10 +695,16 @@ out or change the account, which has to wait for a running request.
 Every message has a row in the chat, a line in the chat list and, if it is
 incoming, a place in the unread count. A video, voice message, sticker, file,
 location, contact, link or poll shows the name of its kind, its length or name,
-and its caption. A photo takes its place in the right proportions and shows the
-blurred preview that comes inside the message. Nothing is downloaded or opened
-yet, except for the ordinary polls and small files that already worked. Streamer
-mode hides photos together with the texts of a chat. Service events stand in the
+and its caption. None of these is downloaded or opened yet, except for the
+ordinary polls and small files that already worked. A photo takes its place in
+the right proportions and shows the blurred preview that comes inside the
+message. Then the photo itself is loaded, but only while it is on the screen.
+Without **Загружать фотографии автоматически** in the settings, or under a
+spoiler, it is loaded after a click. Loaded photos stay in memory only, up to
+8 MiB of files and 24 MiB of pictures. Oblique loads them only from the data
+centre of your account, the others keep their preview and say why. There is no
+larger view, saving or copying yet. Streamer mode hides photos together with the
+texts of a chat and requests nothing for them. Service events stand in the
 middle as one short line, and rare ones are only called **Служебное сообщение**.
 One-time media, paid media, stories and restricted messages stay a neutral line.
 A protected message can be read, but not copied, forwarded or put into a

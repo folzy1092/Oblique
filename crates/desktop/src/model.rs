@@ -384,6 +384,7 @@ pub struct Model {
     /// Passes of egui after which it keeps no text that has just expired.
     pub(crate) stale_passes: u8,
     pub(crate) previews: crate::chats::photo::Previews,
+    pub(crate) loads: crate::chats::photo::Loads,
     /// Private chats whose messages may only be read, by `Event::Sharing`.
     pub(crate) closed_sharing: HashSet<PeerId>,
     pub typing: crate::chats::typing::Indicators,
@@ -467,6 +468,7 @@ impl Model {
             next_expiry: None,
             stale_passes: 0,
             previews: Default::default(),
+            loads: Default::default(),
             closed_sharing: HashSet::new(),
             typing: Default::default(),
             incoming_call: None,
@@ -1972,6 +1974,11 @@ impl Model {
                 ticket,
                 bytes,
             } => crate::attachment::received(self, document, ticket, bytes),
+            Event::Picture {
+                photo,
+                file,
+                result,
+            } => self.loads.told(photo, file, result),
             Event::DownloadFailed { request, error } => {
                 crate::attachment::failed(self, request, error)
             }

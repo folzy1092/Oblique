@@ -16,6 +16,7 @@ use crate::chats::{self, Cursor};
 use crate::folder_projection::{self, FolderSet};
 use crate::link::{self, Link, Repairs};
 use crate::outbox::Outbox;
+use crate::picture::lane::Lane;
 use crate::session::{AccountSession, channel_id};
 use crate::wire::{RpcFailure, Wire};
 use crate::{
@@ -40,6 +41,7 @@ pub(crate) struct Account {
     common_retry: std::cell::Cell<Option<CommonRetry>>,
     pub(crate) login: LoginControl,
     pub(crate) shown: Arc<watch::Sender<crate::profile::Shown>>,
+    pub(crate) wanted: Arc<watch::Sender<Vec<crate::WantedPicture>>>,
     pub(crate) link: Arc<watch::Sender<Link>>,
     pub(crate) clock: crate::ServerClock,
     sharing: crate::sharing::Loaded,
@@ -155,6 +157,7 @@ impl Account {
             common_retry: Default::default(),
             login: LoginControl::new(),
             shown: Default::default(),
+            wanted: Default::default(),
             link: Default::default(),
             clock: Default::default(),
             sharing: Default::default(),
@@ -255,6 +258,7 @@ impl Account {
         let mut restore_wait: Option<Instant> = None;
         let mut attempts = 0u32;
         let mut issued = 0u64;
+        let mut lane = Lane::new(&self.wanted, self.events.clone(), self.wake.clone());
         self.emit(Event::Auth(Auth::Offline)).await?;
         loop {
             // Let the outer biased shutdown branch preempt queued commands.
@@ -264,6 +268,12 @@ impl Account {
                 None => Link::offline(reconnect, left, refused),
             });
             let was_authorized = live.as_ref().is_some_and(|c| c.auth == Auth::Authorized);
+            let online = live.as_ref().filter(|_| was_authorized);
+            lane.attach(online.map(|c| || c.wire.courier()));
+            if let Some(c) = online {
+                let files = f::upload::GetFile::CONSTRUCTOR_ID;
+                lane.wait_until(c.wire.limits.ready_at(files));
+            }
             let mut due = false;
             let input = match live.as_mut() {
                 Some(c) if c.auth != Auth::Authorized => {
@@ -271,7 +281,7 @@ impl Account {
                         .interruptible(c.next(&mut commands, issued))
                         .await
                 }
-                Some(connection) => connection.next(&mut commands, issued).await,
+                Some(connection) => lane.beside(connection.next(&mut commands, issued)).await,
                 None => tokio::select! {
                     // A queued disconnect takes precedence over a due timer.
                     biased;
@@ -394,7 +404,7 @@ impl Account {
                         ) || c.auth == Auth::Qr;
                         self.login.interruptible(c.process(input)).await
                     }
-                    Some(c) => c.process(input).await,
+                    Some(c) => lane.beside(c.process(input)).await,
                     None => {
                         // This was rejected locally, without a connection
                         // attempt. Keep the existing retry deadline.
