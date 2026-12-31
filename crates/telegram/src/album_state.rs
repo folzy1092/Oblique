@@ -9,6 +9,8 @@
 //! expiry; call revoke for every deletion/rights-loss event. Page revisions
 //! are assigned at request issuance, not response arrival. A new account,
 //! peer, timeline reset, or streamer toggle requires a new generation.
+//! Only a complete, unfiltered authoritative history page can prove adjacency.
+//! Numeric message-ID gaps alone neither prove nor disprove continuity.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -61,7 +63,22 @@ pub enum Row {
     /// An existing standalone timeline row, not permission to load its media.
     Single(i32),
     /// Message IDs only. The caller must revalidate each before rendering.
-    Album { key: AlbumKey, ids: Vec<i32> },
+    /// Use (key, first_id) as row identity: a key may recur after a gap.
+    Album {
+        key: AlbumKey,
+        first_id: i32,
+        ids: Vec<i32>,
+    },
+}
+
+/// Explicit evidence supplied by the history adapter, not inferred from IDs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Continuity {
+    /// Search/filtered/incomplete page, or coverage is otherwise unknown.
+    Unknown,
+    /// All intervening timeline rows are present in this page, including
+    /// non-photos, and belong to this exact account/peer/generation.
+    CompletePage,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,6 +103,8 @@ pub struct AlbumState {
     scope: Scope,
     hidden: bool,
     entries: BTreeMap<i32, Entry>,
+    /// Certified adjacent pairs; at most MAX_ROWS - 1 current pairs.
+    adjacent: BTreeSet<(i32, i32)>,
 }
 
 impl AlbumState {
@@ -97,6 +116,7 @@ impl AlbumState {
             scope,
             hidden: streamer,
             entries: BTreeMap::new(),
+            adjacent: BTreeSet::new(),
         })
     }
 
@@ -105,6 +125,7 @@ impl AlbumState {
     pub fn hide(&mut self) {
         self.hidden = true;
         self.entries.clear();
+        self.adjacent.clear();
     }
 
     fn check(&self, scope: Scope) -> Result<(), Error> {
@@ -119,7 +140,13 @@ impl AlbumState {
 
     /// A bounded page update is atomic. No silent eviction: the caller must
     /// rotate the window/generation if capacity is reached.
-    pub fn page(&mut self, scope: Scope, revision: u64, page: &[Input]) -> Result<(), Error> {
+    pub fn page(
+        &mut self,
+        scope: Scope,
+        revision: u64,
+        continuity: Continuity,
+        page: &[Input],
+    ) -> Result<(), Error> {
         self.check(scope)?;
         if revision == 0 || page.len() > MAX_PAGE {
             return Err(Error::InvalidPage);
@@ -164,7 +191,30 @@ impl AlbumState {
             }
             next.insert(row.id, entry);
         }
+        // Keep only certificates for pairs that remain neighbours in the
+        // current ordered projection. An interposed row invalidates the old
+        // pair permanently, until a fresh complete page proves new adjacency.
+        let current: Vec<_> = next.keys().copied().collect();
+        let neighbours: BTreeSet<_> = current.windows(2).map(|p| (p[0], p[1])).collect();
+        let mut adjacent: BTreeSet<_> = self.adjacent.intersection(&neighbours).copied().collect();
+        if continuity == Continuity::CompletePage {
+            let ids: Vec<_> = seen.into_iter().collect();
+            for pair in ids.windows(2) {
+                let edge = (pair[0], pair[1]);
+                // A stale page may fill missing rows, but never establish a
+                // new bridge touching a newer or revoked endpoint.
+                if neighbours.contains(&edge)
+                    && [edge.0, edge.1].iter().all(|id| {
+                        next.get(id)
+                            .is_some_and(|e| !e.revoked && e.revision <= revision)
+                    })
+                {
+                    adjacent.insert(edge);
+                }
+            }
+        }
         self.entries = next;
+        self.adjacent = adjacent;
         Ok(())
     }
 
@@ -191,8 +241,8 @@ impl AlbumState {
         Ok(())
     }
 
-    /// Stable ascending server message IDs, with contiguous groups only.
-    /// Unknown authors, restricted and non-photo rows are barriers. Expired
+    /// Stable ascending server message IDs, with certified contiguous groups.
+    /// Unproven gaps, unknown authors, restricted and non-photo rows are barriers. Expired
     /// and revoked rows are omitted but still break a run. Oversized groups
     /// fall back to singles (never truncated albums).
     pub fn rows(&self, scope: Scope, server_now: i64) -> Result<Vec<Row>, Error> {
@@ -202,7 +252,11 @@ impl AlbumState {
         let flush = |run: &mut Option<(AlbumKey, Vec<i32>)>, rows: &mut Vec<Row>| {
             if let Some((key, ids)) = run.take() {
                 if (2..=MAX_ALBUM).contains(&ids.len()) {
-                    rows.push(Row::Album { key, ids });
+                    rows.push(Row::Album {
+                        key,
+                        first_id: ids[0],
+                        ids,
+                    });
                 } else {
                     rows.extend(ids.into_iter().map(Row::Single));
                 }
@@ -222,7 +276,12 @@ impl AlbumState {
             }
             match entry.key.filter(|k| counts[k] <= MAX_ALBUM) {
                 Some(key) => {
-                    if run.as_ref().is_some_and(|(active, _)| *active != key) {
+                    if run.as_ref().is_some_and(|(active, ids)| {
+                        *active != key
+                            || ids
+                                .last()
+                                .is_none_or(|last| !self.adjacent.contains(&(*last, id)))
+                    }) {
                         flush(&mut run, &mut rows);
                     }
                     run.get_or_insert_with(|| (key, Vec::new())).1.push(id);
@@ -262,6 +321,7 @@ mod tests {
                 sender: Sender::User(3),
                 grouped_id: 777,
             },
+            first_id: ids[0],
             ids: ids.to_vec(),
         }
     }
@@ -269,12 +329,28 @@ mod tests {
     #[test]
     fn late_pages_add_missing_members_without_reordering_or_overwriting() {
         let mut state = AlbumState::new(S, false).unwrap();
-        state.page(S, 2, &[photo(4), photo(3)]).unwrap();
+        state
+            .page(S, 2, Continuity::CompletePage, &[photo(4), photo(3)])
+            .unwrap();
         let mut old = photo(4);
         old.sender = Some(Sender::User(77));
-        state.page(S, 1, &[photo(2), old]).unwrap();
-        assert_eq!(state.rows(S, 10).unwrap(), vec![album(&[2, 3, 4])]);
-        state.page(S, 2, &[photo(4)]).unwrap();
+        state
+            .page(S, 1, Continuity::CompletePage, &[photo(2), old])
+            .unwrap();
+        assert_eq!(
+            state.rows(S, 10).unwrap(),
+            vec![Row::Single(2), album(&[3, 4])]
+        );
+        state
+            .page(S, 2, Continuity::CompletePage, &[photo(4)])
+            .unwrap();
+        assert_eq!(
+            state.rows(S, 10).unwrap(),
+            vec![Row::Single(2), album(&[3, 4])]
+        );
+        state
+            .page(S, 3, Continuity::CompletePage, &[photo(2), photo(3)])
+            .unwrap();
         assert_eq!(state.rows(S, 10).unwrap(), vec![album(&[2, 3, 4])]);
     }
 
@@ -286,7 +362,12 @@ mod tests {
         let mut c = photo(4);
         c.sender = None;
         state
-            .page(S, 1, &[photo(1), photo(2), b, c, photo(5)])
+            .page(
+                S,
+                1,
+                Continuity::CompletePage,
+                &[photo(1), photo(2), b, c, photo(5)],
+            )
             .unwrap();
         assert_eq!(
             state.rows(S, 0).unwrap(),
@@ -307,7 +388,12 @@ mod tests {
         let mut expires = photo(4);
         expires.expires = Some(10);
         state
-            .page(S, 1, &[photo(1), photo(2), restricted, expires, photo(5)])
+            .page(
+                S,
+                1,
+                Continuity::CompletePage,
+                &[photo(1), photo(2), restricted, expires, photo(5)],
+            )
             .unwrap();
         assert_eq!(
             state.rows(S, 9).unwrap(),
@@ -319,13 +405,18 @@ mod tests {
             ]
         );
         state.revoke(S, 2).unwrap();
-        state.page(S, 2, &[photo(2)]).unwrap();
+        state
+            .page(S, 2, Continuity::CompletePage, &[photo(2)])
+            .unwrap();
         assert_eq!(
             state.rows(S, 10).unwrap(),
             vec![Row::Single(1), Row::Single(3), Row::Single(5)]
         );
         state.hide();
-        assert_eq!(state.page(S, 3, &[photo(1)]), Err(Error::Hidden));
+        assert_eq!(
+            state.page(S, 3, Continuity::CompletePage, &[photo(1)]),
+            Err(Error::Hidden)
+        );
         assert_eq!(state.rows(S, 10), Err(Error::Hidden));
     }
 
@@ -337,13 +428,18 @@ mod tests {
             Scope { generation: 2, ..S },
             Scope { peer: 7, ..S },
         ] {
-            assert_eq!(state.page(other, 1, &[photo(1)]), Err(Error::Stale));
+            assert_eq!(
+                state.page(other, 1, Continuity::CompletePage, &[photo(1)]),
+                Err(Error::Stale)
+            );
         }
-        state.page(S, 1, &[photo(1)]).unwrap();
+        state
+            .page(S, 1, Continuity::CompletePage, &[photo(1)])
+            .unwrap();
         let mut conflict = photo(1);
         conflict.grouped_id = Some(999);
         assert_eq!(
-            state.page(S, 1, &[photo(2), conflict]),
+            state.page(S, 1, Continuity::CompletePage, &[photo(2), conflict]),
             Err(Error::Conflict)
         );
         assert_eq!(state.rows(S, 0).unwrap(), vec![Row::Single(1)]);
@@ -353,30 +449,113 @@ mod tests {
     fn oversized_album_and_page_are_not_silently_truncated() {
         let mut state = AlbumState::new(S, false).unwrap();
         let page: Vec<_> = (1..=11).map(photo).collect();
-        state.page(S, 1, &page).unwrap();
+        state.page(S, 1, Continuity::CompletePage, &page).unwrap();
         assert_eq!(
             state.rows(S, 0).unwrap(),
             (1..=11).map(Row::Single).collect::<Vec<_>>()
         );
         let oversized: Vec<_> = (1..=129).map(photo).collect();
-        assert_eq!(state.page(S, 2, &oversized), Err(Error::InvalidPage));
+        assert_eq!(
+            state.page(S, 2, Continuity::CompletePage, &oversized),
+            Err(Error::InvalidPage)
+        );
         assert_eq!(state.rows(S, 0).unwrap().len(), 11);
+    }
+
+    #[test]
+    fn disjoint_windows_need_explicit_fresh_bridge_and_distinct_row_ids() {
+        let mut state = AlbumState::new(S, false).unwrap();
+        // Non-consecutive Telegram IDs may still be adjacent in a complete page.
+        state
+            .page(S, 2, Continuity::CompletePage, &[photo(1), photo(9)])
+            .unwrap();
+        state
+            .page(S, 3, Continuity::CompletePage, &[photo(100), photo(103)])
+            .unwrap();
+        let separate = vec![album(&[1, 9]), album(&[100, 103])];
+        assert_eq!(state.rows(S, 0).unwrap(), separate);
+        // Unknown/filtered coverage cannot certify the interval.
+        state
+            .page(S, 4, Continuity::Unknown, &[photo(9), photo(100)])
+            .unwrap();
+        assert_eq!(state.rows(S, 0).unwrap(), separate);
+        // A stale bridge and a different generation must not join the groups.
+        state
+            .page(S, 1, Continuity::CompletePage, &[photo(9), photo(100)])
+            .unwrap();
+        assert_eq!(
+            state.page(
+                Scope { generation: 2, ..S },
+                5,
+                Continuity::CompletePage,
+                &[photo(9), photo(100)]
+            ),
+            Err(Error::Stale)
+        );
+        assert_eq!(state.rows(S, 0).unwrap(), separate);
+        state
+            .page(S, 5, Continuity::CompletePage, &[photo(9), photo(100)])
+            .unwrap();
+        assert_eq!(state.rows(S, 0).unwrap(), vec![album(&[1, 9, 100, 103])]);
+    }
+
+    #[test]
+    fn unknown_page_and_interposed_row_cannot_join_across_unproven_gaps() {
+        let mut state = AlbumState::new(S, false).unwrap();
+        state
+            .page(S, 1, Continuity::Unknown, &[photo(1), photo(9)])
+            .unwrap();
+        assert_eq!(
+            state.rows(S, 0).unwrap(),
+            vec![Row::Single(1), Row::Single(9)]
+        );
+        state
+            .page(S, 2, Continuity::CompletePage, &[photo(1), photo(9)])
+            .unwrap();
+        assert_eq!(state.rows(S, 0).unwrap(), vec![album(&[1, 9])]);
+        state.page(S, 3, Continuity::Unknown, &[photo(5)]).unwrap();
+        assert_eq!(
+            state.rows(S, 0).unwrap(),
+            vec![Row::Single(1), Row::Single(5), Row::Single(9)]
+        );
+        state
+            .page(
+                S,
+                4,
+                Continuity::CompletePage,
+                &[photo(1), photo(5), photo(9)],
+            )
+            .unwrap();
+        assert_eq!(state.rows(S, 0).unwrap(), vec![album(&[1, 5, 9])]);
     }
 
     #[test]
     fn capacity_and_duplicate_validation_preserve_prior_state() {
         let mut state = AlbumState::new(S, false).unwrap();
         state
-            .page(S, 1, &(1..=128).map(photo).collect::<Vec<_>>())
+            .page(
+                S,
+                1,
+                Continuity::CompletePage,
+                &(1..=128).map(photo).collect::<Vec<_>>(),
+            )
             .unwrap();
         state
-            .page(S, 1, &(129..=256).map(photo).collect::<Vec<_>>())
+            .page(
+                S,
+                1,
+                Continuity::CompletePage,
+                &(129..=256).map(photo).collect::<Vec<_>>(),
+            )
             .unwrap();
         assert_eq!(
-            state.page(S, 2, &[photo(1), photo(1)]),
+            state.page(S, 2, Continuity::CompletePage, &[photo(1), photo(1)]),
             Err(Error::InvalidPage)
         );
-        assert_eq!(state.page(S, 2, &[photo(257)]), Err(Error::Capacity));
+        assert_eq!(
+            state.page(S, 2, Continuity::CompletePage, &[photo(257)]),
+            Err(Error::Capacity)
+        );
         assert_eq!(state.rows(S, 0).unwrap().len(), 256);
         assert_eq!(state.revoke(S, 999), Err(Error::Capacity));
         assert_eq!(state.rows(S, 0), Err(Error::Hidden));
