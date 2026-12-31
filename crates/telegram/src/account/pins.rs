@@ -33,7 +33,7 @@ impl PinIntent {
     fn matching(&self, scope: Scope, peer: PeerId, ticket: &Weak<()>) -> bool {
         self.scope == scope && self.peer == peer && Weak::ptr_eq(&self.lease, ticket)
     }
-    fn unknown(&self, refresh: bool) -> Event {
+    fn unknown(&self, refresh: bool, deferred: bool) -> Event {
         Event::Pins {
             scope: self.scope,
             pane: self.pane,
@@ -43,6 +43,7 @@ impl PinIntent {
             rows: Vec::new(),
             complete: false,
             needs_refresh: refresh,
+            deferred,
         }
     }
 }
@@ -80,6 +81,7 @@ impl ActivePins {
             rows,
             complete,
             needs_refresh: self.state.needs_refresh(),
+            deferred: false,
         }
     }
 
@@ -102,6 +104,7 @@ impl ActivePins {
             rows: Vec::new(),
             complete: false,
             needs_refresh: false,
+            deferred: false,
         }
     }
 }
@@ -152,9 +155,8 @@ impl Connected<'_> {
             if let Some(mut active) = self.pins[i].take() {
                 active.state.revoke();
                 if active.lease.strong_count() != 0 {
-                    self.account.emit(active.snapshot()).await?;
                     if active.recoverable && self.pins_pending[i].is_none() {
-                        self.pins_pending[i] = Some(PinIntent {
+                        let intent = PinIntent {
                             scope: active.scope,
                             pane: active.pane,
                             request: active.request,
@@ -162,7 +164,12 @@ impl Connected<'_> {
                             lease: active.lease.clone(),
                             deadline: Instant::now() + Duration::from_secs(12),
                             retried: true,
-                        });
+                        };
+                        let event = intent.unknown(true, true);
+                        self.pins_pending[i] = Some(intent);
+                        self.account.emit(event).await?;
+                    } else {
+                        self.account.emit(active.snapshot()).await?;
                     }
                 }
             }
@@ -188,7 +195,6 @@ impl Connected<'_> {
     }
 
     pub(super) async fn resume_pins(&mut self) -> Result<(), Failure> {
-        let now = Instant::now();
         for index in 0..self.pins_pending.len() {
             let Some(intent) = self.pins_pending[index].take() else {
                 continue;
@@ -199,9 +205,9 @@ impl Connected<'_> {
             if self.pins_serial[index] != Some((intent.scope, intent.request)) {
                 continue;
             }
-            if now >= intent.deadline {
+            if Instant::now() >= intent.deadline {
                 self.pins[index] = None;
-                self.account.emit(intent.unknown(true)).await?;
+                self.account.emit(intent.unknown(true, false)).await?;
                 self.account
                     .emit(Event::PinsFailed {
                         scope: intent.scope,
@@ -289,7 +295,10 @@ impl Connected<'_> {
             retried: false,
         };
         if self.wire.waiting() != 0 || self.search_sync_uncertain() {
+            self.pins[index] = None;
+            let event = intent.unknown(true, true);
             self.pins_pending[index] = Some(intent);
+            self.account.emit(event).await?;
             return Ok(());
         }
         Box::pin(self.run_pins(intent)).await
@@ -327,6 +336,7 @@ impl Connected<'_> {
                     rows: Vec::new(),
                     complete: false,
                     needs_refresh: true,
+                    deferred: false,
                 })
                 .await?;
             return Err(Failure::Denied);
@@ -354,6 +364,7 @@ impl Connected<'_> {
             scope,
             true,
             &self.restrictions,
+            deadline.saturating_duration_since(Instant::now()),
         ))
         .await;
         // Full direct rights reads contribute sharing evidence. Its normal
@@ -393,8 +404,7 @@ impl Connected<'_> {
             // Ordered updates must run before a fresh proof. A single
             // deferred rerun is allowed; do not publish provisional content.
             active.state.revoke();
-            drop(permit);
-            self.pins_pending[index] = Some(PinIntent {
+            let intent = PinIntent {
                 scope,
                 pane,
                 request,
@@ -402,7 +412,10 @@ impl Connected<'_> {
                 lease: active.lease.clone(),
                 deadline,
                 retried: true,
-            });
+            };
+            permit.send(intent.unknown(true, true));
+            self.account.notify();
+            self.pins_pending[index] = Some(intent);
             return Ok(());
         }
         let current = same && !pending_updates && self.pins_peer_allowed(owner, peer, true);
@@ -481,6 +494,7 @@ impl Connected<'_> {
                     rows: Vec::new(),
                     complete: false,
                     needs_refresh: false,
+                    deferred: false,
                 })
                 .await;
         }
@@ -504,7 +518,7 @@ impl Connected<'_> {
                 if let Some(intent) = slot.take()
                     && intent.lease.strong_count() != 0
                 {
-                    self.account.emit(intent.unknown(true)).await?;
+                    self.account.emit(intent.unknown(true, false)).await?;
                 }
             }
         }

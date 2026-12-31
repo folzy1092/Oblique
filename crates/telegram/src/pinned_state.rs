@@ -152,6 +152,7 @@ impl Pins {
     /// The matching request failed transiently (e.g. timeout/flood wait).
     /// Caller confirms current rights and protection policy before using this.
     /// A malformed/contradictory response instead requires revoke().
+    #[cfg(test)]
     pub fn fail(&mut self, ticket: Ticket) -> bool {
         if self.pending != Some(ticket) {
             return false;

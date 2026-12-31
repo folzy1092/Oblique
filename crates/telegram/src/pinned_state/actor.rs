@@ -88,13 +88,6 @@ fn preview(
     })
 }
 
-fn transient(error: &Failure) -> bool {
-    matches!(
-        error,
-        Failure::Timeout | Failure::Slow | Failure::FloodWait(_)
-    )
-}
-
 fn allowed_user(raw: &e::User, peer: PeerId) -> bool {
     matches!(raw, e::User::User(u)
         if u.id == peer.0 && !u.is_self && !u.bot && !u.min && !u.deleted
@@ -470,33 +463,26 @@ impl Actor {
 
     /// At most three 50-row typed read-only pages; no retry or read receipt.
     /// The real worker supplies current policy and keeps the weak ticket revocable.
-    /// On a transient page failure retain only already admitted IDs, never
-    /// expose a new candidate until the final rights check succeeds.
+    /// Any failed refresh clears positive content; only an ordered known delta
+    /// or fresh final rights proof can publish a positive snapshot.
     pub(crate) async fn refresh(
         &mut self,
         wire: &Wire,
         current: Scope,
         admitted: bool,
         known: &chats::PrivateRestrictions,
+        budget: Duration,
     ) -> Result<(), Failure> {
         match tokio::time::timeout(
-            READ_BUDGET,
+            READ_BUDGET.min(budget),
             self.refresh_inner(wire, current, admitted, known),
         )
         .await
         {
             Ok(result) => result,
             Err(_) => {
-                // A provisional final projection has no pending ticket. Do
-                // not expose it if the final rights read exhausted the budget.
-                if let Some(ticket) = self.pins.pending
-                    && self.gate(wire, current, admitted).await.is_ok()
-                {
-                    self.pins.fail(ticket);
-                    self.prune_previews();
-                } else {
-                    self.revoke();
-                }
+                // An exhausted budget cannot certify any positive result.
+                self.revoke();
                 Err(Failure::Timeout)
             }
         }
@@ -567,15 +553,7 @@ impl Actor {
                             return Err(Failure::Changed);
                         }
                         Err(error) => {
-                            if step != Step::Finished
-                                && transient(&error)
-                                && self.gate(wire, current, admitted).await.is_ok()
-                            {
-                                pages.fail(&mut self.pins, key, true);
-                                self.prune_previews();
-                            } else {
-                                self.revoke();
-                            }
+                            self.revoke();
                             return Err(error);
                         }
                     }
@@ -589,14 +567,8 @@ impl Actor {
                     }
                 }
                 Err(error) => {
-                    // Only a certified transient read failure under the still
-                    // current lease can preserve the last validated snapshot.
-                    if transient(&error) && self.gate(wire, current, admitted).await.is_ok() {
-                        pages.fail(&mut self.pins, key, true);
-                        self.prune_previews();
-                    } else {
-                        self.revoke();
-                    }
+                    // A failed refresh has no fresh final rights proof.
+                    self.revoke();
                     return Err(error);
                 }
             }
