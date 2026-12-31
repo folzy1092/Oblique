@@ -15,6 +15,7 @@ use super::chat_removal::{confirmed, only};
 use super::*;
 use crate::message_delete::{Place, Revocation, offer, until};
 use crate::notify_defaults::PATIENCE;
+use crate::reaction_counts::{self, Changes};
 use crate::{Deletion, DeletionOffer, GroupInfo, Reach};
 
 /// Far more than can go while an old edit still waits on the socket.
@@ -134,6 +135,7 @@ impl Connected<'_> {
         if ids.is_empty() {
             return Err(Failure::Changed);
         }
+        self.tell_edited(&look).await?;
         let place = self.place(peer, target, &look).await?;
         let now = self.mutes.server(Instant::now()).ok_or(Failure::Server)?;
         let offer = offer(&look.messages, place, limits, now);
@@ -297,6 +299,35 @@ impl Connected<'_> {
         } else {
             Err(Failure::Changed)
         }
+    }
+
+    /// The question names the words which the window shows, and the update about
+    /// an edit can still be on its way. Nobody here knows what the window was
+    /// told, so it hears again of every message which was ever edited, and a
+    /// question about other words closes. The date is there even if Telegram
+    /// does not want the edit to be marked.
+    async fn tell_edited(&mut self, look: &Look) -> Result<(), Failure> {
+        let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+        self.targets.names.learn(&look.users, &look.chats);
+        let date = Some(reaction_counts::now());
+        let mut counts = Changes::default();
+        for raw in &look.messages {
+            if !matches!(raw, e::Message::Message(m) if m.edit_date.is_some()) {
+                continue;
+            }
+            let snapshot = reaction_counts::snapshot(raw, owner);
+            let known = &self.restrictions;
+            let row = chats::single(raw.clone(), &self.wire, &mut self.targets, known, owner);
+            // Without its row the question would be about something unknown.
+            let row = row.ok().flatten().ok_or(Failure::Server)?;
+            // The window drops them with the old row.
+            self.reactions.message(&row, snapshot, date, &mut counts);
+            self.account.emit(Event::Message(row)).await?;
+        }
+        for event in counts.events(false) {
+            self.account.emit(event).await?;
+        }
+        Ok(())
     }
 
     async fn place(&self, peer: PeerId, target: PeerRef, look: &Look) -> Result<Place, Failure> {

@@ -9,6 +9,7 @@ use std::sync::Weak;
 
 mod confirmed;
 mod late_edit;
+mod reread;
 
 const PERSON: PeerId = PeerId(6);
 const REQUEST: u64 = 7;

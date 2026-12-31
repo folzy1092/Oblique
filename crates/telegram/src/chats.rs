@@ -148,6 +148,22 @@ pub(crate) fn impose_limits(updates: &mut [(e::Update, State)], known: &PrivateR
     }
 }
 
+/// A message which was read by its number, as the window shows it.
+pub(crate) fn single(
+    mut raw: e::Message,
+    wire: &Wire,
+    targets: &mut Targets,
+    known: &PrivateRestrictions,
+    owner: i64,
+) -> Result<Option<Message>, Failure> {
+    let mut limits = Limits::default();
+    limits.note(&raw, known);
+    limits.impose(&mut raw);
+    targets.observe(&raw, owner)?;
+    let document = targets.documents.get(&raw, wire.session.home_dc_id()?);
+    content::row(raw, document, &targets.names, owner)
+}
+
 fn message_of(update: &mut e::Update) -> Option<&mut e::Message> {
     match update {
         e::Update::NewMessage(u) => Some(&mut u.message),
