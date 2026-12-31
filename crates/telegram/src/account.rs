@@ -417,13 +417,16 @@ impl Account {
             if self.login.cancelled()
                 && let Some(connection) = live.take()
             {
-                self.cancel_login(connection, &mut commands, in_flight, result.err())
+                let response = result.err();
+                let wait = self
+                    .cancel_login(connection, &mut commands, in_flight, response)
                     .await?;
+                restore_wait = wait.and_then(wait_over).or(restore_wait);
                 attempts = 0;
                 reconnect = None;
                 continue;
             }
-            if let Err(mut failure) = result {
+            if let Err(failure) = result {
                 if failure == Failure::Stopped {
                     return Err(failure);
                 }
@@ -435,9 +438,9 @@ impl Account {
                     if let Failure::FloodWait(seconds) = failure
                         && !authorized
                     {
-                        if let Err(err) = connection.outbox.defer(seconds) {
-                            failure = err;
-                        }
+                        // As after a refused start: the disk may not keep it.
+                        let _ = connection.outbox.defer(seconds);
+                        restore_wait = wait_over(seconds);
                     } else if failure == Failure::Expired && !unconfirmed {
                         connection.transition(Auth::Login).await?;
                     }
@@ -492,8 +495,7 @@ impl Account {
                 if live.is_none()
                     && let Failure::FloodWait(seconds) = failure
                 {
-                    let delay = Duration::from_secs(u64::from(seconds.max(1)));
-                    let due = Instant::now().checked_add(delay).ok_or(Failure::Protocol)?;
+                    let due = wait_over(seconds).ok_or(Failure::Protocol)?;
                     restore_wait = Some(due);
                     if restoring {
                         reconnect = Some(due);
@@ -526,6 +528,11 @@ impl Account {
             }
         }
     }
+}
+
+/// When a wait which Telegram has demanded ends.
+fn wait_over(seconds: u32) -> Option<Instant> {
+    Instant::now().checked_add(Duration::from_secs(u64::from(seconds.max(1))))
 }
 
 // Keep recovery alive through long outages. Cap the interval, not the

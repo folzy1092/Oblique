@@ -27,6 +27,7 @@ const TEXTS: usize = 5;
 pub struct Arrival {
     pub peer: PeerId,
     pub id: MessageId,
+    pub date: i32,
     pub content: Content,
     pub call: Call,
     /// The second by Telegram's clock after which nothing of it may be left.
@@ -51,6 +52,9 @@ pub struct Notice {
     pub sound: bool,
     /// Seconds after which the system has to remove it, even without us.
     pub expires: Option<u32>,
+    /// When its message was sent. The system would take the time of the last
+    /// correction.
+    pub date: Option<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +122,7 @@ struct Entry {
 }
 
 struct Row {
+    date: i32,
     content: Option<Content>,
     call: Call,
     expires: Option<i32>,
@@ -205,6 +210,7 @@ impl Entry {
             popup: manner.popup,
             sound: manner.sound,
             expires: expires.and_then(|left| left.try_into().ok()),
+            date: last.map(|row| row.date),
         })
     }
 
@@ -272,6 +278,7 @@ impl Notices {
             Ripe::Round(self.round)
         };
         let row = Row {
+            date: arrival.date,
             content: Some(arrival.content),
             call: arrival.call,
             expires: arrival.expires,
@@ -496,6 +503,11 @@ impl Notices {
                 }
             }
         }
+        // The newest has to be the last, also when all of them are corrected.
+        acts.sort_by_key(|act| match act {
+            Act::Show(notice) => notice.date,
+            _ => None,
+        });
         self.tell_summary(&mut frame, call, &mut acts);
         self.tell_lost(&mut frame, lost && !off, &mut acts);
         self.numbers = numbers;
@@ -535,8 +547,9 @@ impl Notices {
                     entry.rows.clear();
                 }
                 entry.rows.retain(|&id, _| id > chat.read.0);
-                entry.stale |= entry.protected != chat.protected;
-                entry.protected = chat.protected;
+                // Another worker does not know at once that a chat is closed.
+                entry.stale |= !entry.protected && chat.protected;
+                entry.protected |= chat.protected;
                 if entry.title.as_deref() != Some(chat.title) {
                     entry.stale |= entry.title.is_none();
                     entry.title = Some(chat.title.into());
@@ -590,6 +603,7 @@ impl Notices {
             popup: call.popup,
             sound: call.sound,
             expires: None,
+            date: None,
         }));
     }
 
@@ -619,6 +633,7 @@ impl Notices {
             popup: true,
             sound: frame.now.choices.sound,
             expires: None,
+            date: None,
         }));
     }
 

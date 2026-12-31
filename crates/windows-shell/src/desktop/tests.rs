@@ -87,6 +87,7 @@ fn every_order_is_accepted_without_a_shell() {
             popup,
             sound: false,
             expires: popup.then_some(60),
+            sent: Some("2026-12-31T10:00:00Z".into()),
         });
         desktop.look(Look {
             tip: "Oblique".into(),
@@ -132,4 +133,26 @@ fn a_window_which_nobody_can_see_is_not_in_front() {
     assert!(!order::in_front(window(&name).unwrap()));
     assert!(!order::in_front(HWND::default()));
     drop(desktop);
+}
+
+#[test]
+fn the_lock_of_windows_is_told() {
+    let name = format!("Oblique-lock-{}", std::process::id());
+    let (woken, wakes) = mpsc::channel();
+    let wake = move || {
+        let _ = woken.send(());
+    };
+    let desktop = Desktop::start(&name, None, logo(), wake).unwrap();
+    let hidden = window(&name).unwrap();
+    for (code, on) in [
+        (wm::WTS_SESSION_LOCK, true),
+        (wm::WTS_SESSION_UNLOCK, false),
+    ] {
+        let code = WPARAM(code as usize);
+        // SAFETY: a message without pointers to our own window.
+        unsafe { wm::PostMessageW(Some(hidden), wm::WM_WTSSESSION_CHANGE, code, LPARAM(0)) }
+            .unwrap();
+        wakes.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(desktop.events().collect::<Vec<_>>(), [Event::Locked(on)]);
+    }
 }

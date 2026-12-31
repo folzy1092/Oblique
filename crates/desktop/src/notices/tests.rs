@@ -67,6 +67,7 @@ fn message(peer: PeerId, id: i32, text: &str) -> Arrival {
     Arrival {
         peer,
         id: MessageId(id),
+        date: START as i32 + id,
         content: say(text),
         call: Call::default(),
         expires: None,
