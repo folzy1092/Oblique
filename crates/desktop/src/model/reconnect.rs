@@ -93,7 +93,7 @@ impl Model {
     pub(super) fn suspend_choices(&mut self, next: Auth) {
         // Repeated offline notifications must not replace the first snapshot
         // with the empty login screen. Consumed drafts were settled first.
-        if self.auth == Auth::Authorized {
+        if self.shows_chats() {
             self.reconnect.restored_under_edit.clear();
             for peer in self.reconnect.covered.drain() {
                 self.reconnect.review.insert(peer, Review::Options);

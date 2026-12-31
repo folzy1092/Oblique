@@ -55,7 +55,7 @@ impl Model {
     }
 
     pub(crate) fn draft_pair(&self, peer: PeerId) -> Option<(&str, &str)> {
-        if self.auth != Auth::Authorized
+        if !self.shows_chats()
             || self.send_requested.contains_key(&peer)
             || self.guard.transient(peer)
         {

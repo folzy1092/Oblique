@@ -90,7 +90,7 @@ pub(super) fn handle(m: &mut Model, peer: PeerId, index: usize, response: &Respo
             ctx.memory_mut(|mem| mem.request_focus(chat_keys::composer_id(m.scope, peer)));
             ctx.request_repaint();
         }
-        DoubleClick::Edit if row.outgoing => {
+        DoubleClick::Edit if row.outgoing && m.online() => {
             m.change = Change::new(m.scope, row, Operation::Edit);
         }
         DoubleClick::Forward => super::forward::begin(m, peer, row.id),

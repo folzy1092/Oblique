@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use egui::{Context, Event as Input};
-use oblique_telegram::{AccountId, Event, GroupInfo};
+use oblique_telegram::{AccountId, Auth, Event, GroupInfo};
 
 const A: PeerId = PeerId(1);
 const SAVE: &str = "Сохранить изменения";

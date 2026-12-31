@@ -22,6 +22,8 @@ pub(super) struct Items {
     /// Whether the chat could be marked as read, and as unread.
     can: [bool; 2],
     marking: bool,
+    /// Without a connection the menu is only there to be read.
+    online: bool,
     removal: Option<Offer>,
     /// Set while an answer about some chat is on its way. True for this chat.
     removing: Option<bool>,
@@ -51,6 +53,7 @@ impl Items {
             mark: markable(!unread).then_some(mark),
             can: [markable(false) && m.can_read(d), markable(true)],
             marking: m.marking(d.peer),
+            online: m.online(),
             removal: removal::offer(m, d),
             removing: m.removal.as_ref().map(|r| r.pending(d.peer)),
         }
@@ -62,7 +65,7 @@ impl Items {
 
     /// Pins, mutes and marks would reach the chat after its end.
     pub(super) fn free(self) -> bool {
-        self.removing != Some(true)
+        self.online && self.removing != Some(true)
     }
 
     pub(super) fn mark(self, ui: &mut Ui, now: Self) -> Option<Choice> {
@@ -96,7 +99,7 @@ impl Items {
             Some(true) => RichText::new(kind.working()),
             _ => RichText::new(kind.item()).color(p.danger),
         };
-        let allowed = now.removal == Some(offer) && now.removing.is_none();
+        let allowed = now.online && now.removal == Some(offer) && now.removing.is_none();
         let button = ui.add_enabled(allowed, Button::new(label));
         button.clicked().then(|| {
             ui.close();

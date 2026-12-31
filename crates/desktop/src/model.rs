@@ -15,6 +15,7 @@ mod deleted;
 pub(crate) mod dialog_order;
 mod find;
 pub(crate) mod folders;
+pub(crate) mod held;
 pub(crate) use find::Find;
 #[cfg(test)]
 mod dialog_filter_tests;
@@ -375,6 +376,9 @@ pub struct Model {
     pub(crate) removal: Option<crate::chats::removal::Removal>,
     pub(crate) removal_doubts: Vec<(Option<PeerId>, &'static str)>,
     pub auth: Auth,
+    /// The chats are on the screen while the worker repairs the connection,
+    /// since this moment. Only with `Auth::Offline`.
+    pub(crate) held: Option<Instant>,
     pub qr: Option<QrImage>,
     /// What chats inherit, as far as this connection knows.
     notify_defaults: NotifyDefaults,
@@ -476,6 +480,7 @@ impl Model {
             removal: None,
             removal_doubts: vec![],
             auth: Auth::Offline,
+            held: None,
             qr: None,
             notify_defaults: Default::default(),
             notify_asked: false,
@@ -575,7 +580,7 @@ impl Model {
     /// assumed until the server has named them.
     pub(crate) fn dialog_muted_until(&self, peer: PeerId, now: i64) -> Option<i64> {
         use oblique_telegram::dialog_mute::{MuteState, UnixTime};
-        if self.auth != Auth::Authorized
+        if !self.shows_chats()
             || self.group_unavailable(peer)
             || self.notify_defaults.without_badge(peer)
         {
@@ -1518,7 +1523,7 @@ impl Model {
                     self.connection_failure = None;
                     self.restore_choices();
                 }
-                self.auth = auth;
+                self.set_auth(auth);
                 self.qr = None;
                 if auth == Auth::Authorized {
                     self.folders.book.activate(self.scope);
@@ -1570,12 +1575,15 @@ impl Model {
                 }
             }
             Event::Qr(image) => {
+                if self.held.is_some() {
+                    self.ingest(scope, Event::Auth(Auth::Login));
+                }
                 self.folders.clear(self.scope);
                 crate::chats::forward::cancel(self);
                 self.shot = None;
                 self.incoming_call = None;
                 self.typing.clear();
-                self.auth = Auth::Qr;
+                self.set_auth(Auth::Qr);
                 self.qr = Some(image);
             }
             Event::Typing {
@@ -1642,15 +1650,24 @@ impl Model {
             | Event::EditFailed { error, .. }
             | Event::PeerDialogFailed { error, .. }
             | Event::DownloadFailed { error, .. }
-            | Event::Muted {
-                result: Err(error), ..
-            }
-            | Event::UnreadMarked {
-                result: Err(error), ..
-            }
             | Event::ChatRemoved {
                 result: Err(error), ..
             } if self.auth == Auth::Offline => self.network_error(error),
+            Event::Muted {
+                peer,
+                result: Err(error),
+                ..
+            }
+            | Event::UnreadMarked {
+                peer,
+                result: Err(error),
+                ..
+            } if self.auth == Auth::Offline => {
+                // Nothing about it is on its way any more.
+                self.muting.remove(&peer);
+                self.marking.remove(&peer);
+                self.network_error(error);
+            }
             Event::MessageLink {
                 result: Err(error), ..
             } if self.auth == Auth::Offline => crate::chats::message_link::failed(self, error),

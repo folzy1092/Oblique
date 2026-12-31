@@ -12,7 +12,7 @@ use crate::model::Model;
 use crate::theme::Palette;
 use eframe::egui::{self, Align, Frame, Layout, RichText, ScrollArea, Sense, Ui, Vec2, vec2};
 use oblique_telegram::{
-    Auth, GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits, PeerId,
+    GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits, PeerId,
 };
 use std::time::Duration;
 
@@ -296,7 +296,7 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool,
         }
         return;
     };
-    if m.auth != Auth::Authorized
+    if !m.shows_chats()
         || m.change.is_some()
         || m.guard.pending.is_some()
         || !(m.primary == Some(peer) || (split && m.secondary == Some(peer)))

@@ -35,7 +35,7 @@ mod unread_mark;
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
 use crate::heights;
-use crate::model::{DialogPage, Model, text_prefix};
+use crate::model::{DialogPage, Model, held::OFFLINE, text_prefix};
 use crate::profile::Settings;
 use crate::streamer;
 use crate::theme::{Hover, Palette};
@@ -718,7 +718,9 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                             } else {
                                 "Ещё диалоги"
                             };
-                            if p.action(ui, label, false).clicked() {
+                            let button =
+                                ui.add_enabled_ui(m.online(), |ui| p.action(ui, label, false));
+                            if button.inner.on_disabled_hover_text(OFFLINE).clicked() {
                                 if custom {
                                     m.request_folder_page();
                                 } else {
@@ -1047,7 +1049,7 @@ fn local_message_clock_tracks_offset_edit_marker_and_seconds() {
 }
 
 pub(crate) fn may_copy(m: &Model, peer: PeerId) -> bool {
-    m.auth == oblique_telegram::Auth::Authorized
+    m.shows_chats()
         && (m.primary == Some(peer) || m.secondary == Some(peer))
         && m.dialog(peer)
             .is_some_and(|d| d.peer == peer && markers::may_copy(peer, d.group.as_deref()))
@@ -1063,6 +1065,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     let dialog = m.dialog(peer);
     let can_copy = may_copy(m, peer);
+    let online = m.online();
     let direct = can_copy && peer.0 > 0 && dialog.is_some_and(|d| d.group.is_none());
     let hide = p
         .streamer
@@ -1481,14 +1484,14 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 if let Some(file) = &message.document
                     && ui
                         .add_enabled(
-                            !hide.text,
+                            online && !hide.text,
                             Button::new(if file.kind() == oblique_telegram::DocumentKind::Text {
                                 "Сохранить текстовый файл…"
                             } else {
                                 "Посмотреть изображение"
                             }),
                         )
-                        .on_disabled_hover_text(VEILED)
+                        .on_disabled_hover_text(if hide.text { VEILED } else { OFFLINE })
                         .clicked()
                 {
                     save = Some(file.clone());
@@ -1498,8 +1501,13 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     reply = Some(message.id);
                     ui.close();
                 }
-                if Change::eligible(message, Operation::Edit) && ui.button("Изменить…").clicked()
-                {
+                // Telegram has to do these, so they wait for the connection.
+                let act = |ui: &mut Ui, label: &str| {
+                    ui.add_enabled(online, Button::new(label))
+                        .on_disabled_hover_text(OFFLINE)
+                        .clicked()
+                };
+                if Change::eligible(message, Operation::Edit) && act(ui, "Изменить…") {
                     let op = if can_copy {
                         Operation::Edit
                     } else {
@@ -1508,22 +1516,20 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     m.change = Change::new(m.scope, message, op);
                     ui.close();
                 }
-                if Change::eligible(message, Operation::Delete)
-                    && ui.button("Удалить у меня…").clicked()
+                if Change::eligible(message, Operation::Delete) && act(ui, "Удалить у меня…")
                 {
                     m.change = Change::new(m.scope, message, Operation::Delete);
                     ui.close();
                 }
-                if can_copy && shot::sendable(message) && ui.button("Переслать…").clicked()
-                {
+                if can_copy && shot::sendable(message) && act(ui, "Переслать…") {
                     forward_id = Some(message.id);
                     ui.close();
                 }
                 if can_copy
                     && shot::candidate(message)
                     && ui
-                        .add_enabled(!hide.text, Button::new("Снимок сообщения…"))
-                        .on_disabled_hover_text(VEILED)
+                        .add_enabled(online && !hide.text, Button::new("Снимок сообщения…"))
+                        .on_disabled_hover_text(if hide.text { VEILED } else { OFFLINE })
                         .clicked()
                 {
                     snapshot = Some(message.id);
@@ -1531,7 +1537,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 }
                 if let Some(label) = link
                     && MessageLink::private(peer, message.id).is_some()
-                    && ui.button(label).clicked()
+                    && act(ui, label)
                 {
                     link_id = Some(message.id);
                     ui.close();
@@ -1691,7 +1697,7 @@ fn send_options(ui: &mut Ui, m: &mut Model, peer: PeerId) -> bool {
     let editor = chat_keys::composer_id(m.scope, peer);
     let mut return_focus = false;
     let allowed = ui.input(active_window)
-        && m.auth == oblique_telegram::Auth::Authorized
+        && m.shows_chats()
         && m.change.is_none()
         && m.guard.pending.is_none()
         && m.details.is_none()
@@ -1994,7 +2000,7 @@ fn pane(
                                     .map(|range| range.primary.index.0);
                                 m.draft_changed |= m.resume.view.set_cursor(peer, index);
                             }
-                            if response.changed() && ui.input(active_window) {
+                            if response.changed() && m.online() && ui.input(active_window) {
                                 let id = ui.scope_id().with(("typing", m.scope, peer));
                                 let now = ui.input(|i| i.time);
                                 if ui.data(|d| d.get_temp::<f64>(id).is_none_or(|t| now - t > 4.)) {
@@ -2215,7 +2221,7 @@ pub fn render(
         return route;
     };
     let split = ui.available_width() >= 720.;
-    if active && m.auth == oblique_telegram::Auth::Authorized {
+    if active && m.online() {
         let direct = |peer: &PeerId| m.dialog(*peer).is_some_and(|d| d.group.is_none());
         let visible = m.primary.filter(direct);
         let side = m.secondary.filter(|peer| split && direct(peer));

@@ -228,7 +228,8 @@ pub(super) fn loaded(m: &Model, peer: PeerId, id: MessageId) -> Option<(usize, &
 }
 
 pub(super) fn available(m: &Model, peer: PeerId) -> bool {
-    may_copy(m, peer)
+    m.online()
+        && may_copy(m, peer)
         && m.dialog(peer).is_some_and(|d| d.group.is_none())
         && m.change.is_none()
         && m.guard.pending.is_none()

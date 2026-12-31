@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
-    model::{Model, short_line},
+    model::{Model, held::OFFLINE, short_line},
     theme::Palette,
 };
 use eframe::egui::{Button, Frame, Label, Margin, Panel, RichText, ScrollArea, TextStyle, Ui};
@@ -17,6 +17,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
     let count = items().count();
     let preparing = m.send_requested.get(&peer);
     let follows = m.sends_next(peer);
+    let online = m.online();
     if count == 0 && preparing.is_none() {
         return;
     }
@@ -112,13 +113,18 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                                 .selectable(false),
                             );
                             ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(!unavailable && can_retry, Button::new("Повторить").small())
-                                    .clicked()
+                                let retry = Button::new("Повторить").small();
+                                let mut retry = ui
+                                    .add_enabled(online && !unavailable && can_retry, retry);
+                                if !online {
+                                    retry = retry.on_disabled_hover_text(OFFLINE);
+                                }
+                                if retry.clicked()
                                 {
                                     m.commands.push(Command::Retry(item.id));
                                 }
-                                if ui.small_button("Отменить повтор")
+                                if ui.add_enabled(online, Button::new("Отменить повтор").small())
+                                    .on_disabled_hover_text(OFFLINE)
                                     .on_hover_text("Убрать из локальной очереди. Это не отменяет отправку, уже принятую Telegram.")
                                     .clicked() {
                                     m.commands.push(Command::Abort(item.id));

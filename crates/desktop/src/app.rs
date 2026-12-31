@@ -306,7 +306,7 @@ impl App {
         {
             return;
         }
-        let page = if self.model.auth == Auth::Authorized {
+        let page = if self.model.shows_chats() {
             Page::Chats
         } else if self.local.is_some() {
             Page::Login
@@ -757,21 +757,33 @@ impl App {
         }
         ctx.request_repaint();
     }
-    /// Only visits of people on the screen may wake the window.
-    /// The photographs on the screen are loaded, and no others.
-    fn tell_drawn(&mut self, ctx: &egui::Context) {
+    /// What the worker may ask Telegram about because it is on the screen.
+    fn on_screen(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> ([Option<tg::PeerId>; 2], Vec<tg::WantedPicture>) {
         let pictures = if self.unseen(ctx) {
             Vec::new()
         } else {
             self.model.loads.wanted(ctx)
         };
+        // Without a connection nothing, and the next one is asked anew.
+        if self.model.held.is_some() {
+            return Default::default();
+        }
+        (self.model.drawn, pictures)
+    }
+    /// Only visits of people on the screen may wake the window.
+    /// The photographs on the screen are loaded, and no others.
+    fn tell_drawn(&mut self, ctx: &egui::Context) {
+        let (drawn, pictures) = self.on_screen(ctx);
         #[cfg(feature = "lab")]
         if self.startup.lab && !pictures.is_empty() {
             self.model.stand_loads(&pictures);
             ctx.request_repaint();
         }
         if let Some(client) = &self.client {
-            client.show(self.model.scope, self.model.drawn);
+            client.show(self.model.scope, drawn);
             client.want(self.model.scope, pictures);
         }
     }
@@ -826,6 +838,22 @@ impl App {
         });
     }
     fn submit(&mut self, command: Command) {
+        // Every command of the chats comes through here. While they are only
+        // held on the screen none may wait anywhere for the next connection.
+        if self.model.held.is_some()
+            && !matches!(
+                command,
+                Command::Connect | Command::Disconnect | Command::CancelLogin
+            )
+        {
+            let refused = command.failure_scope().failed(tg::Failure::Offline);
+            self.desk.deliver(&mut self.model, refused);
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.start.let_through += 1;
+        }
         #[cfg(feature = "lab")]
         if self.startup.lab {
             let scope = self.model.scope;
@@ -1359,7 +1387,7 @@ impl App {
                 if let tg::Event::Auth(auth) = &event {
                     // Refresh slot status without discarding a reorder in progress.
                     self.overview.refresh();
-                    if self.model.auth == Auth::Authorized && *auth != Auth::Authorized {
+                    if self.model.shows_chats() && *auth != Auth::Authorized {
                         self.player = Default::default();
                         forget_inputs(ctx);
                     }
@@ -2462,7 +2490,7 @@ impl eframe::App for App {
                     }
                 });
         }
-        if self.page == Page::Chats && self.model.auth == Auth::Authorized {
+        if self.page == Page::Chats && self.model.shows_chats() {
             let action = chats::render(
                 ui,
                 &mut self.model,
@@ -2483,6 +2511,8 @@ impl eframe::App for App {
             match action {
                 Some(chats::Route::Player) => self.go(Page::Player),
                 Some(chats::Route::Accounts) => self.go(Page::Accounts),
+                // They are asked for, so without a connection the page is bare.
+                Some(chats::Route::Contacts) if self.model.held.is_some() => (),
                 Some(chats::Route::Contacts) => self.go(Page::Contacts),
                 Some(chats::Route::Settings) => self.go(Page::Settings),
                 Some(chats::Route::Save) => self.dirty(&ctx),
@@ -2581,6 +2611,7 @@ mod tests {
     mod dialog_order;
     mod enter;
     mod expiry;
+    mod held;
     mod idle_lock;
     mod invite;
     mod login;

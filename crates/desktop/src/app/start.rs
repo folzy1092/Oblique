@@ -26,6 +26,9 @@ pub(super) struct Start {
     pub(super) dial: Arc<Dial>,
     #[cfg(test)]
     pub(super) link: Option<Link>,
+    /// Commands which have come as far as the worker, or its stand.
+    #[cfg(test)]
+    pub(super) let_through: usize,
 }
 
 impl Default for Start {
@@ -43,6 +46,8 @@ impl Default for Start {
             dial,
             #[cfg(test)]
             link: None,
+            #[cfg(test)]
+            let_through: 0,
         }
     }
 }

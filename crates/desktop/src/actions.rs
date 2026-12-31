@@ -1,8 +1,12 @@
 //! A message mutation targets one visible revision. The connection performs
 //! a second check against Telegram before attempting the write.
-use crate::{chats::indicators, model::Model, theme::Palette};
+use crate::{
+    chats::indicators,
+    model::{Model, held::OFFLINE},
+    theme::Palette,
+};
 use eframe::egui::{self, Button, TextEdit};
-use oblique_telegram::{Auth, Command, Failure, Message, MessageId, PeerId, Scope, TextKind};
+use oblique_telegram::{Command, Failure, Message, MessageId, PeerId, Scope, TextKind};
 use std::sync::Arc;
 use zeroize::Zeroize;
 
@@ -90,7 +94,7 @@ impl Change {
 
     fn current(&self, model: &Model) -> bool {
         if self.scope != model.scope
-            || model.auth != Auth::Authorized
+            || !model.shows_chats()
             || !(model.primary == Some(self.peer) || model.secondary == Some(self.peer))
             || model.dialog(self.peer).is_none()
             || model.group_unavailable(self.peer)
@@ -118,7 +122,7 @@ impl Change {
     }
 
     fn command(&mut self, model: &mut Model) -> Option<Command> {
-        if self.pending().is_some() || !self.current(model) {
+        if self.pending().is_some() || !model.online() || !self.current(model) {
             return None;
         }
         let (peer, id, expected) = (self.peer, self.id, self.expected.clone());
@@ -388,7 +392,14 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
             } else {
                 "Удалить у меня"
             };
-            ok = ui.add_enabled(rejected || valid, Button::new(action)).clicked();
+            let online = m.online();
+            let button = ui.add_enabled(online && (rejected || valid), Button::new(action));
+            ok = if online {
+                button.clicked()
+            } else {
+                button.on_disabled_hover_text(OFFLINE);
+                false
+            };
         });
     });
     if ok || cancel || (change.pending().is_none() && result.should_close()) {

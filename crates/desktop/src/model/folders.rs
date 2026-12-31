@@ -703,7 +703,7 @@ impl Model {
     }
 
     pub(crate) fn folder_action(&mut self, action: Action) {
-        if self.auth != Auth::Authorized {
+        if !self.shows_chats() {
             return;
         }
         match action {
@@ -781,6 +781,7 @@ impl Model {
             _ => false,
         };
         if next
+            && self.online()
             && self.dialog_filter == DialogFilter::All
             && self.filter.trim().is_empty()
             && visible_end >= self.filtered.len().saturating_sub(5)
