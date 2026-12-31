@@ -51,6 +51,11 @@ pub(crate) enum Target {
     Channel,
 }
 
+/// Somebody who takes money from others can let this account write for nothing.
+fn priced(stars: Option<i64>) -> bool {
+    stars.is_some_and(|stars| stars != 0)
+}
+
 pub(crate) fn person(
     info: &t::UserFull,
     user: &t::User,
@@ -62,7 +67,7 @@ pub(crate) fn person(
         Err(TargetBar::Blocked)
     } else if info.contact_require_premium && !premium {
         Err(TargetBar::Premium)
-    } else if info.send_paid_messages_stars.is_some() {
+    } else if priced(info.send_paid_messages_stars) {
         Err(TargetBar::Paid)
     } else if user.bot_forum_view {
         Err(TargetBar::Topics)
@@ -151,7 +156,9 @@ pub(crate) fn room(
     }
     let mut slow = false;
     if let Some((chat, full)) = channel {
-        if chat.send_paid_messages_stars.is_some() || full.send_paid_messages_stars.is_some() {
+        // The full record names the price for this account, if there is one.
+        let price = full.send_paid_messages_stars;
+        if priced(price.or(chat.send_paid_messages_stars)) {
             return Err(TargetBar::Paid);
         }
         slow = chat.slowmode_enabled;

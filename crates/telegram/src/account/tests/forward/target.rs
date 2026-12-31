@@ -63,7 +63,7 @@ async fn a_person_takes_a_message_unless_telegram_would_refuse_or_ask_for_money(
     let clip = || only(document(vec![video(4., false)]).into());
     let deaf = |full: &mut t::UserFull, _: &mut t::User| full.voice_messages_forbidden = true;
     let nothing = |_: &mut t::UserFull, _: &mut t::User| ();
-    let cases: [(About, Vec<t::Message>, Result<(), ForwardStop>); 16] = [
+    let cases: [(About, Vec<t::Message>, Result<(), ForwardStop>); 17] = [
         (nothing, words(), Ok(())),
         (nothing, voice(), Ok(())),
         (|full, _| full.blocked = true, words(), refused(Blocked)),
@@ -76,6 +76,12 @@ async fn a_person_takes_a_message_unless_telegram_would_refuse_or_ask_for_money(
             |full, _| full.send_paid_messages_stars = Some(2),
             words(),
             refused(Paid),
+        ),
+        // Others pay, this account does not.
+        (
+            |full, _| full.send_paid_messages_stars = Some(0),
+            words(),
+            Ok(()),
         ),
         (|_, user| user.deleted = true, words(), refused(Closed)),
         (
@@ -249,6 +255,15 @@ async fn a_group_or_channel_takes_a_message_only_from_somebody_who_may_write() {
             CHANNEL,
             supergroup(|_| {}, |full| full.send_paid_messages_stars = Some(3)),
             refused(Paid),
+        ),
+        // The full record is about this account.
+        (
+            CHANNEL,
+            supergroup(
+                |c| c.send_paid_messages_stars = Some(3),
+                |full| full.send_paid_messages_stars = Some(0),
+            ),
+            Ok(()),
         ),
         (
             CHANNEL,
