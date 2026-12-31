@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What a message takes in the history, before anything of it is painted.
 use super::{
-    Palette, above, bubbles, content, links, markers, message_clock, photo, portraits,
-    reaction_counts, rich_text, ticks,
+    Palette, above, bubbles, content, inline_buttons, links, markers, message_clock, photo,
+    portraits, reaction_counts, rich_text, ticks,
 };
 use crate::{heights, model::Timeline};
 use eframe::egui::{FontId, Galley, Rect, Ui, Vec2, vec2};
@@ -14,6 +14,8 @@ pub(super) struct Rows<'a> {
     pub peer: PeerId,
     /// Reaction counts are shown in this chat.
     pub reactions: bool,
+    /// Current authorized chat may present passive inline markup.
+    pub inline_allowed: bool,
     pub hide_text: bool,
     /// The other person of a direct chat, or empty.
     pub title: &'a str,
@@ -31,6 +33,7 @@ pub(super) struct Rows<'a> {
 pub struct Look {
     unread: Option<MessageId>,
     hidden: bool,
+    inline_allowed: bool,
     scale: f32,
 }
 
@@ -56,6 +59,7 @@ pub(super) struct Row {
     pub size: Vec2,
     pub inset: f32,
     pub reactions: Option<reaction_counts::Strip>,
+    pub inline: Option<inline_buttons::Strip>,
     pub height: f32,
 }
 
@@ -69,6 +73,7 @@ impl Rows<'_> {
         Look {
             unread: self.markers.unread,
             hidden: self.hide_text,
+            inline_allowed: self.inline_allowed,
             scale: ui.pixels_per_point(),
         }
     }
@@ -158,7 +163,17 @@ impl Rows<'_> {
                 reaction_counts::Strip::layout(ui, message, counts, bubble_width, p)
             })
             .flatten();
-        let height = inset + size.y + reactions.as_ref().map_or(0., |r| r.height) + heights::BOTTOM;
+        let inline = inline_buttons::current_keyboard(
+            message,
+            self.peer,
+            self.inline_allowed && !self.hide_text && t.waits_for(None, message.id).is_none(),
+        )
+        .and_then(|keyboard| inline_buttons::Strip::layout(ui, keyboard, size.x, p));
+        let height = inset
+            + size.y
+            + reactions.as_ref().map_or(0., |r| r.height)
+            + inline.as_ref().map_or(0., |r| r.height)
+            + heights::BOTTOM;
         Row {
             service,
             veiled: content::veiled(message, self.hide_text, &p),
@@ -174,6 +189,7 @@ impl Rows<'_> {
             size,
             inset,
             reactions,
+            inline,
             height,
         }
     }
