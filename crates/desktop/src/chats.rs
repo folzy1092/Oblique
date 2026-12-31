@@ -2014,7 +2014,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             t.anchor = visible;
             let renews = t.renewal.is_some() && visible.is_some();
             let text = renews.then(|| rows.text_top(ui, t, first));
-            t.drew(text, resized && old_end);
+            t.drew(text, old_end, resized);
         }
     }
     let view = corner::View {
