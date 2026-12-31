@@ -1984,7 +1984,7 @@ impl Model {
                 if let Some(t) = self.timelines.get_mut(&peer) {
                     let missing = t.search_page(peer, request, next, messages);
                     if let Some(id) = missing {
-                        t.note_answered(id, None);
+                        t.note_answered(id, Err(answered::Gone::Missing));
                     }
                     self.renew_preview(peer);
                     if missing.is_some() {

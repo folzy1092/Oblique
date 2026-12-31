@@ -101,6 +101,7 @@ impl Screen {
                     reply: Some(Reply {
                         to: Target::Here(MessageId(1)),
                         quote,
+                        spare: false,
                     }),
                     forward: Some(Author {
                         name: "Источник-секрет".into(),

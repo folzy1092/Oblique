@@ -1140,7 +1140,7 @@ fn show_answered(
     if t.has(id) {
         t.leave_answer(answer, id, room);
         show_row(ctx, t, m.scope, peer, id);
-    } else if matches!(t.original(id), Original::Gone) {
+    } else if matches!(t.original(id), Original::Gone(_)) {
         m.say(crate::model::answered::GONE);
     } else {
         m.find(peer, crate::model::Find::Answered(id));

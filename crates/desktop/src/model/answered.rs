@@ -17,8 +17,7 @@ const LONGEST_WAIT: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 pub(super) struct Answers {
-    /// None for a message which is deleted or out of reach.
-    known: HashMap<MessageId, Option<Answered>>,
+    known: HashMap<MessageId, Result<Answered, Gone>>,
     /// The oldest first.
     order: VecDeque<MessageId>,
     request: Option<u64>,
@@ -31,12 +30,21 @@ pub(super) struct Answers {
 pub(crate) enum Original {
     /// Not loaded and not asked for yet, or on its way.
     Unknown,
-    Gone,
+    Gone(Gone),
     Found(Answered),
 }
 
+/// Why nobody can show it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gone {
+    /// It has been deleted or has expired since, so nothing repeats its words.
+    Removed,
+    /// Telegram has not found it.
+    Missing,
+}
+
 impl Answers {
-    fn put(&mut self, id: MessageId, answered: Option<Answered>) {
+    fn put(&mut self, id: MessageId, answered: Result<Answered, Gone>) {
         if self.known.insert(id, answered).is_some() {
             return;
         }
@@ -50,8 +58,11 @@ impl Answers {
 
     /// The dates on which some of them have to be gone.
     pub(super) fn expiries(&self) -> impl Iterator<Item = (MessageId, Option<i32>)> {
-        let found = |(id, answered): (&MessageId, &Option<Answered>)| {
-            answered.as_ref().map(|answered| (*id, answered.expires))
+        let found = |(id, answered): (&MessageId, &Result<Answered, Gone>)| {
+            answered
+                .as_ref()
+                .ok()
+                .map(|answered| (*id, answered.expires))
         };
         self.known.iter().filter_map(found)
     }
@@ -64,13 +75,13 @@ impl Timeline {
         }
         match self.answers.known.get(&id) {
             None => Original::Unknown,
-            Some(None) => Original::Gone,
-            Some(Some(answered)) => Original::Found(answered.clone()),
+            Some(Err(gone)) => Original::Gone(*gone),
+            Some(Ok(answered)) => Original::Found(answered.clone()),
         }
     }
 
-    pub(super) fn note_answered(&mut self, id: MessageId, answered: Option<Answered>) {
-        let expires = answered.as_ref().and_then(|answered| answered.expires);
+    pub(super) fn note_answered(&mut self, id: MessageId, answered: Result<Answered, Gone>) {
+        let expires = answered.as_ref().ok().and_then(|answered| answered.expires);
         self.next_expiry = content::sooner(self.next_expiry, expires);
         self.answers.put(id, answered);
     }
@@ -78,7 +89,7 @@ impl Timeline {
     /// Another copy of a message which some header can show.
     pub(super) fn renew_answered(&mut self, row: &Message) {
         if self.answers.known.contains_key(&row.id) {
-            self.note_answered(row.id, Some(row.answered()));
+            self.note_answered(row.id, Ok(row.answered()));
         }
     }
 
@@ -92,7 +103,7 @@ impl Timeline {
             .filter(gone)
             .collect();
         for id in lost {
-            self.note_answered(id, None);
+            self.note_answered(id, Err(Gone::Removed));
         }
     }
 }
@@ -153,7 +164,7 @@ impl Model {
                 t.answers.later = None;
                 t.answers.failures = 0;
                 for (id, answered) in found.into_iter().take(ANSWERED) {
-                    t.note_answered(id, answered);
+                    t.note_answered(id, answered.ok_or(Gone::Missing));
                 }
             }
             Err(error) => {

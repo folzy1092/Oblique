@@ -84,7 +84,7 @@ impl Model {
     fn line(&self, id: i32) -> Option<String> {
         match self.timelines[&CHAT].original(MessageId(id)) {
             Original::Unknown => None,
-            Original::Gone => Some("-".into()),
+            Original::Gone(_) => Some("-".into()),
             Original::Found(answered) => Some(answered.line.into()),
         }
     }
@@ -402,7 +402,11 @@ fn a_message_of_another_chat_is_never_asked_for() {
         expires: None,
     });
     row.extra.above = Some(Arc::new(Headers {
-        reply: Some(Reply { to, quote: None }),
+        reply: Some(Reply {
+            to,
+            quote: None,
+            spare: false,
+        }),
         ..Default::default()
     }));
     assert!(row.extra.answers().is_none());
