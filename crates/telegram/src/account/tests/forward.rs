@@ -107,6 +107,18 @@ async fn connected(a: &Account, script: Script) -> Connected<'_> {
     c
 }
 
+fn dice(peer: PeerId, id: i32) -> t::Message {
+    let mut raw = own(peer, id);
+    raw.message.clear();
+    let dice = t::MessageMediaDice {
+        value: 4,
+        emoticon: "🎲".into(),
+        game_outcome: None,
+    };
+    raw.media = Some(dice.into());
+    raw
+}
+
 /// These answers to the checks, and to the write whatever `answer` makes of
 /// its random ids.
 fn replying(
@@ -520,17 +532,6 @@ async fn one_request_names_every_message_and_only_what_was_chosen() {
         assert!(written.to_bytes() == expected.to_bytes());
     }
     // There is no name to hide, and MawGram does not offer it for a rich page.
-    let dice = |id| {
-        let mut raw = own(GROUP, id);
-        raw.message.clear();
-        let dice = t::MessageMediaDice {
-            value: 4,
-            emoticon: "🎲".into(),
-            game_outcome: None,
-        };
-        raw.media = Some(dice.into());
-        raw
-    };
     let mut rich = own(GROUP, 21);
     let page = t::RichMessage {
         rtl: false,
@@ -542,8 +543,8 @@ async fn one_request_names_every_message_and_only_what_was_chosen() {
     rich.rich_message = Some(page.into());
     let refused = Err(Failure::Input.into());
     for (rows, hidden) in [
-        (vec![dice(20), dice(21)], refused),
-        (vec![dice(20), own(GROUP, 21)], Ok(())),
+        (vec![dice(GROUP, 20), dice(GROUP, 21)], refused),
+        (vec![dice(GROUP, 20), own(GROUP, 21)], Ok(())),
         (vec![own(GROUP, 20), rich], refused),
     ] {
         for (hide, expected) in [

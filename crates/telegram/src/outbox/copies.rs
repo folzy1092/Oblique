@@ -7,6 +7,7 @@ use grammers_session::types::PeerId as Id;
 use serde::{Deserialize, Serialize};
 
 use super::{Intent, Outbox};
+use crate::forward::source::Fresh;
 use crate::{Failure, Hide, MessageId, PeerId, SendOptions, forward};
 
 /// One message whose copy Telegram has not confirmed yet.
@@ -15,9 +16,8 @@ use crate::{Failure, Hide, MessageId, PeerId, SendOptions, forward};
 pub(crate) struct Copied {
     pub(crate) id: MessageId,
     pub(crate) random_id: i64,
-    /// A retry after a restart notices by it that the message has changed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) edited: Option<i32>,
+    /// A digest, by which a retry notices that the message has changed.
+    pub(crate) mark: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -68,7 +68,7 @@ impl Outbox {
         options: SendOptions,
         source: PeerId,
         hide: Hide,
-        rows: impl ExactSizeIterator<Item = (MessageId, Option<i32>)>,
+        rows: &[Fresh],
     ) -> Result<i64, Failure> {
         self.data.owner.ok_or(Failure::State)?;
         self.check_room()?;
@@ -76,11 +76,12 @@ impl Outbox {
         let mut fresh = self.fresh_ids(rows.len() + 1)?;
         let line = fresh.pop().ok_or(Failure::State)?;
         let rows = rows
+            .iter()
             .zip(fresh)
-            .map(|((id, edited), random_id)| Copied {
-                id,
+            .map(|(row, random_id)| Copied {
+                id: MessageId(row.raw.id),
                 random_id,
-                edited,
+                mark: row.stored(line),
             })
             .collect();
         self.data.pending.push(Intent {

@@ -2,7 +2,10 @@
 //! A forward is stored before it leaves, and nobody repeats it but the person.
 use serde_json::{Value, json};
 
+use super::super::every_message::photo;
 use super::*;
+use crate::content;
+use crate::forward::source::{Fresh, Known as Shown};
 use crate::{ForwardRefusal, SourceBar};
 use ForwardOutcome::{Known, NotSent, Refused, Sent, Unknown, Waits};
 
@@ -97,7 +100,19 @@ fn keep(vault: &TestVault, pending: Value) -> Result<Outbox, Failure> {
     Outbox::open(Arc::new(copy), AccountId(2))
 }
 
-fn stored(line: i64, rows: Value) -> Value {
+/// What the record keeps of a message.
+fn digest(line: i64, raw: &t::Message) -> u64 {
+    let known = Shown::Mark(content::extra(raw).0.mark);
+    let fresh = Fresh::new(raw.clone().into(), MessageId(raw.id), known);
+    fresh.unwrap().stored(line)
+}
+
+/// A line with messages which have not changed since.
+fn stored(line: i64, mut rows: Value) -> Value {
+    for row in rows.as_array_mut().unwrap() {
+        let id = row["id"].as_i64().unwrap() as i32;
+        row["mark"] = digest(line, &own(CHANNEL, id)).into();
+    }
     json!({
         "peer": 7, "random_id": line, "text": "", "reply_to": null,
         "forward": {"source": -1_000_000_000_099_i64, "hide": "Nothing", "rows": rows}
@@ -138,8 +153,8 @@ async fn the_record_names_the_messages_and_holds_nothing_of_them() {
             "forward": {
                 "source": CHANNEL.0, "hide": "Captions",
                 "rows": [
-                    {"id": 20, "random_id": first},
-                    {"id": 21, "random_id": second, "edited": 77}
+                    {"id": 20, "random_id": first, "mark": digest(line, &shown[0])},
+                    {"id": 21, "random_id": second, "mark": digest(line, &shown[1])}
                 ]
             }
         }])
@@ -401,11 +416,22 @@ async fn a_retry_after_a_restart_asks_for_the_rest_with_the_same_random_ids() {
 async fn a_retry_checks_everything_again() {
     type Change = fn(&mut t::Message);
     let changed = SourceBar::Changed;
-    let cases: [(Change, Option<SourceBar>); 5] = [
+    let cases: [(Change, Option<SourceBar>); 8] = [
         (|_| (), None),
-        // Nobody sees such an edit.
+        // Somebody has reacted to it.
         (|m| (m.edit_date, m.edit_hide) = (Some(5), true), None),
+        (|m| (m.views, m.forwards) = (Some(700), Some(1)), None),
         (|m| m.edit_date = Some(5), Some(changed)),
+        // Nobody sees that it was edited, but the person has confirmed other
+        // words, or no picture.
+        (
+            |m| (m.edit_date, m.edit_hide, m.message) = (Some(5), true, "other".into()),
+            Some(changed),
+        ),
+        (
+            |m| (m.edit_date, m.edit_hide, m.media) = (Some(5), true, Some(photo(None))),
+            Some(changed),
+        ),
         (|m| m.noforwards = true, Some(SourceBar::Protected)),
         (|m| m.ttl_period = Some(60), Some(SourceBar::Timer)),
     ];
@@ -434,6 +460,85 @@ async fn a_retry_checks_everything_again() {
         assert_eq!(news(&mut events), [Told::Line(9, None, NotSent(stop))]);
         assert_eq!(record(&vault)["pending"], kept, "{case}");
     }
+}
+
+#[tokio::test]
+async fn a_hidden_edit_after_an_unknown_answer_is_noticed_without_a_restart() {
+    let vault = Arc::new(TestVault::default());
+    let (a, mut events) = account(vault.clone());
+    let shown = rows([20]);
+    let mut now = shown.clone();
+    now[0].message = "quite another text".into();
+    (now[0].edit_date, now[0].edit_hide) = (Some(5), true);
+    let answers = scripted(
+        [reads(shown.clone()), reads(now)]
+            .into_iter()
+            .flatten()
+            .collect(),
+    );
+    let sent = Cell::new(false);
+    let script: Script = Box::new(move |bytes| {
+        if u32::from_le_bytes(bytes[..4].try_into().unwrap()) != FORWARD {
+            return answers(bytes);
+        }
+        assert!(!sent.replace(true));
+        Err(RpcFailure::Other(Failure::Server))
+    });
+    let mut c = connected(&a, script).await;
+    let ticket = Arc::new(());
+    let unknown = c.command(of_channel(&shown, &ticket)).await;
+    assert_eq!(unknown, Err(Failure::Server));
+    let Told::Pending(_, line, 1) = news(&mut events)[0] else {
+        panic!()
+    };
+    let result = c.command(Command::RetryForward(line)).await;
+    assert_eq!(result, Err(Failure::Changed));
+    let stop = ForwardStop::Message(MessageId(20), SourceBar::Changed);
+    assert_eq!(news(&mut events), [Told::Line(line, None, NotSent(stop))]);
+}
+
+/// The program can start again between the two, so nothing in the digest may
+/// come from this run. If a new compiler or a new kind of message changes the
+/// number, forwards which wait over that update are refused as changed.
+#[test]
+fn the_digest_on_the_disk_is_the_same_at_every_start() {
+    let raw = own(CHANNEL, 20);
+    assert_eq!(digest(9, &raw), 4_854_962_500_711_081_780);
+    assert_ne!(digest(9, &raw), digest(10, &raw));
+}
+
+#[tokio::test]
+async fn a_rest_of_dice_goes_with_the_choice_for_the_whole() {
+    let vault = Arc::new(TestVault::default());
+    let (a, mut events) = account(vault.clone());
+    let shown = [own(CHANNEL, 20), dice(CHANNEL, 21)];
+    let left = vec![shown[1].clone()];
+    let answers = scripted(
+        [reads(shown.to_vec()), reads(left)]
+            .into_iter()
+            .flatten()
+            .collect(),
+    );
+    let writes = Rc::new(Cell::new(0));
+    let trace = writes.clone();
+    let script: Script = Box::new(move |bytes| {
+        let Ok(f) = f::messages::ForwardMessages::from_boxed_bytes(&bytes) else {
+            return answers(bytes);
+        };
+        trace.set(trace.get() + 1);
+        assert!(f.drop_author);
+        Ok(receipts(&[(f.random_id[0], 33)]))
+    });
+    let mut c = connected(&a, script).await;
+    let ticket = Arc::new(());
+    let part = c.command(of_channel(&shown, &ticket)).await;
+    assert_eq!(part, Err(Failure::Unconfirmed));
+    let Told::Pending(_, line, 2) = news(&mut events)[0] else {
+        panic!()
+    };
+    c.command(Command::RetryForward(line)).await.unwrap();
+    assert_eq!(news(&mut events), [Told::Line(line, Some(0), Sent)]);
+    assert_eq!(writes.get(), 2);
 }
 
 #[tokio::test]
@@ -533,7 +638,8 @@ async fn late_receipts_settle_a_line_with_one_commit() {
     assert_eq!(commits(), before + 1);
     assert_eq!(news(&mut events), [Told::Line(900, Some(40), Unknown)]);
     let left = &record(&vault)["pending"][1]["forward"]["rows"];
-    assert_eq!((left.as_array().unwrap().len(), &left[0]), (40, &row(61)));
+    assert_eq!(left.as_array().unwrap().len(), 40);
+    assert_eq!(left[0], kept[1]["forward"]["rows"][60]);
     // Once more they mean nothing.
     c.process(packet(sixty())).await.unwrap();
     assert_eq!((commits(), news(&mut events)), (before + 1, vec![]));

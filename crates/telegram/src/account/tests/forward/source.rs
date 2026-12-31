@@ -436,24 +436,50 @@ async fn an_own_text_goes_as_soon_as_telegram_has_confirmed_it() {
         mark: 0,
     };
     type Change = fn(&mut t::Message);
-    let cases: [(Change, Option<SourceBar>); 5] = [
-        (|_| (), None),
+    // The second answer is for a text of which nobody here knows the words.
+    let cases: [(Change, [Option<SourceBar>; 2]); 6] = [
+        (|_| (), [None; 2]),
         // The link in it has got its page.
         (
             |m| m.media = Some(linked(page("https://example.org", None), false)),
-            None,
+            [None; 2],
         ),
-        (|m| (m.edit_date, m.edit_hide) = (Some(5), true), None),
+        // Somebody has reacted to it.
+        (
+            |m| (m.edit_date, m.edit_hide) = (Some(5), true),
+            [None, Some(Changed)],
+        ),
+        (
+            |m| (m.edit_date, m.edit_hide, m.message) = (Some(5), true, "other".into()),
+            [Some(Changed); 2],
+        ),
         // Another device has edited it, and nobody has seen that here.
-        (|m| m.edit_date = Some(5), Some(Changed)),
-        (|m| m.noforwards = true, Some(Protected)),
+        (|m| m.edit_date = Some(5), [Some(Changed); 2]),
+        (|m| m.noforwards = true, [Some(Protected); 2]),
     ];
-    for (case, (change, bar)) in cases.into_iter().enumerate() {
-        let mut now = own(GROUP, 20);
-        change(&mut now);
-        let reads = vec![found(GROUP, vec![now.into()])];
-        let asked = asked(order(GROUP, vec![row], ME), reads, usize::MAX).await;
-        let expected = bar.map_or(Ok(()), |bar| Err(ForwardStop::Message(row.id, bar)));
-        assert_eq!(asked.passed(), expected, "{case}");
+    for (case, (change, bars)) in cases.into_iter().enumerate() {
+        for (known, bar) in [true, false].into_iter().zip(bars) {
+            let mut now = own(GROUP, 20);
+            let sent = now.message.clone();
+            change(&mut now);
+            let (a, _events) = account(Arc::new(TestVault::default()));
+            let script = answering(vec![found(GROUP, vec![now.into()])]);
+            let mut c = connected(&a, script).await;
+            if known {
+                c.targets.remember((GROUP, row.id), &sent);
+            }
+            let ticket = Arc::new(());
+            let options = ForwardOptions::default();
+            let command = Command::Forward {
+                request: 91,
+                source: GROUP,
+                rows: vec![row],
+                destination: ME,
+                options,
+                ticket: Arc::downgrade(&ticket),
+            };
+            let expected = bar.map_or(Ok(()), |bar| Err(ForwardStop::Message(row.id, bar).into()));
+            assert_eq!(c.command(command).await, expected, "{case} {known}");
+        }
     }
 }

@@ -3,7 +3,7 @@
 //! `HistoryItem::allowsForward` in history/history_item.cpp and
 //! `Media::allowsForward` in data/data_media_types.cpp. Stricter than there for
 //! messages with a timer, paid ones and stories. Only rules, no requests.
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::sync::OnceLock;
 
 use grammers_client::tl::{Serializable, enums as e, types as t};
@@ -41,10 +41,12 @@ pub enum SourceBar {
 /// How a message was when the person confirmed its forward.
 #[derive(Clone, Copy)]
 pub(crate) enum Known {
+    /// Zero for an own text which Telegram has confirmed but not shown yet.
     Mark(u64),
-    /// A mark says nothing after a restart, but the visible date of an edit
-    /// does.
-    Edited(Option<i32>),
+    /// The same, and the text is still what this account has sent.
+    Sent,
+    /// What the outbox holds of it, and the number of its line.
+    Stored(i64, u64),
 }
 
 /// A fresh message which may be forwarded.
@@ -67,11 +69,10 @@ impl Fresh {
         };
         let (extra, _) = content::extra(&raw);
         let same = match known {
-            // Telegram has only confirmed this own text and not shown it yet.
-            // Until somebody edits it, it is what this account has sent.
-            Known::Mark(0) => edited(&raw).is_none(),
+            Known::Mark(0) => raw.edit_date.is_none(),
+            Known::Sent => edited(&raw).is_none(),
             Known::Mark(mark) => extra.mark == mark,
-            Known::Edited(date) => edited(&raw) == date,
+            Known::Stored(line, kept) => stored(line, &raw, &extra) == kept,
         };
         if let Some(bar) = barred(&raw, &extra) {
             Err(bar)
@@ -82,8 +83,9 @@ impl Fresh {
         }
     }
 
-    pub(crate) fn edited(&self) -> Option<i32> {
-        edited(&self.raw)
+    /// What the outbox keeps of it, see `stored`.
+    pub(crate) fn stored(&self, line: i64) -> u64 {
+        stored(line, &self.raw, &self.extra)
     }
 
     /// Whether the copy can leave out whose message it is. MawGram offers it for
@@ -174,14 +176,28 @@ pub(crate) fn group(info: &GroupInfo) -> Result<(), SourceBar> {
     }
 }
 
-/// One number for what a row shows of its message, and for the picture or file
-/// behind it. A changed message has another number. Views, reactions, votes and
-/// a page which has finished loading do not count.
+/// One key for as long as the program runs. After a new connection the rows on
+/// the screen still have their numbers, and outside nobody can look for two
+/// messages with the same one.
 pub(crate) fn mark(m: &t::Message, extra: &Extra) -> u64 {
-    // One key for as long as the program runs. After a new connection the rows
-    // on the screen still have their numbers, and outside nobody can look for
-    // two messages with the same one.
     static KEY: OnceLock<RandomState> = OnceLock::new();
+    digest(KEY.get_or_init(RandomState::new).build_hasher(), m, extra)
+}
+
+/// The same for the disk. The key is the random number of the line, which never
+/// leaves the encrypted outbox. Nothing promises that a later version of Rust
+/// or of `Kind` counts alike. Then a waiting forward is refused as changed.
+fn stored(line: i64, m: &t::Message, extra: &Extra) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    line.hash(&mut hasher);
+    digest(hasher, m, extra)
+}
+
+/// One number for what a row shows of its message, and for the picture or file
+/// behind it. A changed message has another number, even if nobody sees that it
+/// was edited. Views, reactions, votes and a page which has finished loading do
+/// not count.
+fn digest(mut hasher: impl Hasher, m: &t::Message, extra: &Extra) -> u64 {
     let file = match &m.media {
         Some(e::MessageMedia::Photo(media)) => media.photo.as_ref().map(e::Photo::id),
         Some(e::MessageMedia::Document(media)) => media.document.as_ref().map(e::Document::id),
@@ -194,6 +210,6 @@ pub(crate) fn mark(m: &t::Message, extra: &Extra) -> u64 {
     let look = m.entities.as_ref().filter(|list| !list.is_empty());
     let look = look.map(|list| list.to_bytes());
     let shown = (&m.message, look, kind, extra.more, extra.album);
-    KEY.get_or_init(RandomState::new)
-        .hash_one((shown, file, edited(m)))
+    (shown, file, edited(m)).hash(&mut hasher);
+    hasher.finish()
 }

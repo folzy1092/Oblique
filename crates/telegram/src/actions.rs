@@ -218,6 +218,16 @@ impl Targets {
         self.current.insert(key, self.revision(text));
     }
 
+    fn known(&self, key: &Key) -> Option<u64> {
+        let hash = self.current.get(key).or_else(|| self.previous.get(key));
+        hash.copied()
+    }
+
+    /// Whether this is an own text as it was last sent or shown.
+    pub(crate) fn holds(&self, key: &Key, text: &str) -> bool {
+        self.known(key) == Some(self.revision(text))
+    }
+
     pub(crate) fn observe(&mut self, raw: &e::Message, owner: i64) -> Result<(), Failure> {
         self.documents.observe(raw, owner);
         match raw {
@@ -259,10 +269,7 @@ impl Targets {
             return Err(Failure::Unsupported);
         }
         let revision = self
-            .current
-            .get(&key)
-            .or_else(|| self.previous.get(&key))
-            .copied()
+            .known(&key)
             .or_else(|| {
                 self.consumed_edit
                     .filter(|(candidate, _)| intent == Intent::CheckEdit && *candidate == key)

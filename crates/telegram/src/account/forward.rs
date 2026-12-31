@@ -74,7 +74,7 @@ impl Connected<'_> {
         let stored = item.forward.as_ref().ok_or(Failure::State)?;
         let options = item.options;
         options.check_schedule()?;
-        let known = |row: &Copied| (row.id, Known::Edited(row.edited));
+        let known = |row: &Copied| (row.id, Known::Stored(line, row.mark));
         let order = Order {
             source: stored.source,
             rows: stored.rows.iter().map(known).collect(),
@@ -97,6 +97,10 @@ impl Connected<'_> {
         self.outbox.check_room()?;
         confirmed(ticket).await?;
         let Ready { from, to, rows } = self.check_forward(&order).await?;
+        // Only here, because dice alone can be the rest of a stored forward.
+        if !hides(&rows, order.hide) {
+            return Err(Failure::Input.into());
+        }
         confirmed(ticket).await?;
         // A retry after a crash has to address both chats.
         for peer in [order.source, order.destination] {
@@ -108,11 +112,10 @@ impl Connected<'_> {
             silent,
             ..Default::default()
         };
-        let rows = rows.iter().map(|row| (MessageId(row.raw.id), row.edited()));
         let (source, hide) = (order.source, order.hide);
         let line = self
             .outbox
-            .stage_forward(order.destination, options, source, hide, rows)?;
+            .stage_forward(order.destination, options, source, hide, &rows)?;
         self.protect_pending()?;
         let item = self.outbox.lookup(line).ok_or(Failure::State)?;
         let stored = item.forward.as_ref().ok_or(Failure::State)?;
@@ -204,9 +207,6 @@ impl Connected<'_> {
             Ok::<_, ForwardStop>((from, to, rows))
         };
         let (from, to, rows) = self.wire.within(PATIENCE, reads).await?;
-        if !hides(&rows, order.hide) {
-            return Err(Failure::Input.into());
-        }
         let input = |peer: PeerId, known: PeerRef| match peer.0 {
             id if id == owner => e::InputPeer::PeerSelf,
             _ => known.into(),
@@ -278,8 +278,17 @@ impl Connected<'_> {
             .messages
             .into_iter()
             .zip(rows)
-            .map(|(raw, (id, known))| {
-                Fresh::new(raw, *id, *known).map_err(|bar| ForwardStop::Message(*id, bar))
+            .map(|(raw, &(id, known))| {
+                let known = match (&raw, known) {
+                    // A reaction gives it a date of an edit too.
+                    (e::Message::Message(m), Known::Mark(0))
+                        if self.targets.holds(&(peer, id), &m.message) =>
+                    {
+                        Known::Sent
+                    }
+                    _ => known,
+                };
+                Fresh::new(raw, id, known).map_err(|bar| ForwardStop::Message(id, bar))
             });
         fresh.collect()
     }
