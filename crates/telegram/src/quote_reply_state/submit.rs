@@ -306,6 +306,7 @@ struct ReadSet {
 fn read_error(error: CheckedReadError) -> Failure {
     match error {
         CheckedReadError::Transport(error) => error,
+        CheckedReadError::Payload(Failure::Unsupported) => Failure::Unsupported,
         CheckedReadError::Payload(_) => Failure::Unconfirmed,
     }
 }
@@ -381,18 +382,18 @@ pub(crate) async fn prepare_initial(
     request: &Request,
     live: Live<'_>,
 ) -> Result<Prepared, Failure> {
-    let check = Preflight::new(&request.selection, &request.expected, live)?;
+    let check = Preflight::new(request.selection(), request.expected(), live)?;
     let peer = live.context.peer;
     let id = request.message_id();
     let data = reads(wire, peer, id, live.owner, Some(live.ticket)).await?;
     active(wire, live.owner, Some(live.ticket))?;
-    let reply = check.verify(live, &data.before, &data.rows, &data.after)?;
     let row = raw_direct(&data.rows, peer, id, live.owner)?;
     let quote = request
-        .selection
-        .revalidate(live.context, &request.expected)
+        .selection()
+        .revalidate(live.context, request.expected())
         .map_err(local_error)?;
     let guard = Guard::new(peer, row, quote.offset_utf16(), quote.length_utf16())?;
+    let reply = check.verify(live, &data.before, &data.rows, &data.after)?;
     Ok(Prepared {
         peer,
         id,
@@ -481,6 +482,22 @@ mod tests {
     }
     fn expected(raw: &t::Message) -> Message {
         chats::project(raw.clone().into(), None).unwrap().unwrap()
+    }
+
+    #[test]
+    fn read_origin_preserves_transport_and_scopes_unverified_payload() {
+        assert_eq!(
+            read_error(CheckedReadError::Transport(Failure::Protocol)),
+            Failure::Protocol
+        );
+        assert_eq!(
+            read_error(CheckedReadError::Payload(Failure::Protocol)),
+            Failure::Unconfirmed
+        );
+        assert_eq!(
+            read_error(CheckedReadError::Payload(Failure::Unsupported)),
+            Failure::Unsupported
+        );
     }
 
     #[test]

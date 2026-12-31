@@ -191,8 +191,12 @@ impl Selection {
 /// Explicit transient composer command witness. It owns only the current
 /// ordinary text/marks necessary for fresh raw comparison, never persists.
 pub struct Request {
-    pub(crate) selection: Selection,
-    pub(crate) expected: Message,
+    inner: Box<RequestWitness>,
+}
+
+struct RequestWitness {
+    selection: Selection,
+    expected: Message,
 }
 
 impl Request {
@@ -204,22 +208,33 @@ impl Request {
         expected.extra.picture = None;
         expected.extra.delivery = Default::default();
         Ok(Self {
-            selection,
-            expected,
+            inner: Box::new(RequestWitness {
+                selection,
+                expected,
+            }),
         })
     }
     pub fn valid_for(&self, scope: Scope, peer: PeerId) -> bool {
-        let context = self.selection.context;
+        let context = self.context();
         context.scope == scope
             && context.peer == peer
             && peer.0 > 0
-            && self.selection.revalidate(context, &self.expected).is_ok()
+            && self
+                .selection()
+                .revalidate(context, self.expected())
+                .is_ok()
     }
     pub fn context(&self) -> Context {
-        self.selection.context
+        self.selection().context
     }
     pub fn message_id(&self) -> MessageId {
-        self.expected.id
+        self.expected().id
+    }
+    pub(crate) fn selection(&self) -> &Selection {
+        &self.inner.selection
+    }
+    pub(crate) fn expected(&self) -> &Message {
+        &self.inner.expected
     }
 }
 
@@ -229,7 +244,7 @@ impl fmt::Debug for Request {
     }
 }
 
-impl Drop for Request {
+impl Drop for RequestWitness {
     fn drop(&mut self) {
         self.expected.text.zeroize();
     }
