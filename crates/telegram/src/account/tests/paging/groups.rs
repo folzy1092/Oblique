@@ -167,6 +167,82 @@ async fn protected_pages_revoke_copy_and_conflicting_rows_before_history_or_sear
     }
 }
 
+/// The answer to a repeated page is newer than the row which is shown.
+#[test]
+fn a_later_page_takes_the_mute_away_and_never_gives_it_back() {
+    let peer = PeerId(-1_000_000_000_073);
+    let supergroup = channel(73);
+    let mut forum = supergroup.clone();
+    forum.forum = true;
+    let mut left = supergroup.clone();
+    left.left = true;
+    let row = |c: &t::Channel| crate::Dialog {
+        peer,
+        group: Some(GroupInfo::project(&c.clone().into()).into()),
+        title: String::new(),
+        preview: String::new(),
+        read_inbox_max_id: MessageId(0),
+        top_message: MessageId(1),
+        unread: 0,
+        unread_mark: None,
+        mute: crate::dialog_mute::DialogMute::Unknown,
+        pinned: false,
+        archived: false,
+    };
+    for protected in [false, true] {
+        for (next, kind) in [(&forum, Some(GroupKind::Forum)), (&left, None)] {
+            let mut first = supergroup.clone();
+            first.noforwards = protected;
+            let mut loaded = crate::groups::Loaded::default();
+            assert!(loaded.watch(&[row(&first)]).is_none());
+            assert!(loaded.can_mute(peer));
+            let Some(Event::Groups(changes)) = loaded.watch(&[row(next)]) else {
+                panic!("the change was not told");
+            };
+            let [(p, info)] = changes.as_slice() else {
+                panic!("expected one group");
+            };
+            assert!(*p == peer && !info.can_mute() && !loaded.can_mute(peer));
+            match (info.as_ref(), kind) {
+                // What the page does not take away stays.
+                (GroupInfo::Active(group), Some(kind)) => {
+                    assert!(group.kind == kind && group.protected == protected);
+                }
+                (GroupInfo::Left, None) => (),
+                _ => panic!("wrong state"),
+            }
+            // An overlapping page cannot say that this is over.
+            assert!(loaded.watch(&[row(&first)]).is_none());
+            let page = [first.clone().into()];
+            assert!(loaded.restrict_page(peer, &page).is_none());
+            assert!(!loaded.can_mute(peer));
+        }
+        // An incomplete object of a protected group is not such a statement.
+        if protected {
+            let mut loaded = crate::groups::Loaded::default();
+            let mut first = supergroup.clone();
+            first.noforwards = true;
+            loaded.watch(&[row(&first)]);
+            first.min = true;
+            assert!(matches!(
+                GroupInfo::project(&first.clone().into()),
+                GroupInfo::Partial
+            ));
+            assert!(loaded.watch(&[row(&first)]).is_none());
+            assert!(loaded.restrict_page(peer, &[first.into()]).is_none());
+            assert!(loaded.can_mute(peer));
+        }
+        // The objects of a history page say the same.
+        let mut loaded = crate::groups::Loaded::default();
+        let mut first = supergroup.clone();
+        first.noforwards = protected;
+        loaded.watch(&[row(&first)]);
+        let page = [forum.clone().into()];
+        assert!(loaded.restrict_page(peer, &page).is_some());
+        assert!(!loaded.can_mute(peer));
+    }
+}
+
 #[tokio::test]
 async fn same_bare_id_keeps_user_group_and_forum_rights_separate() {
     let id = user_id(1);

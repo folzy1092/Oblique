@@ -65,7 +65,7 @@ async fn only_listed_users_become_contacts_and_names_fall_back_to_usernames() {
     let e::User::User(mut nameless) = user(12, false) else {
         unreachable!()
     };
-    nameless.first_name = Some(" \u{200f}\u{202e}".into());
+    nameless.first_name = Some(" \u{200f}\u{202e}\u{3164}\u{2800}".into());
     nameless.username = Some("synthetic".into());
     let (result, mut rx) = ask(list(
         &[10, 11, 12, 13],
@@ -142,6 +142,13 @@ async fn an_oversized_list_is_refused_whole() {
     let (result, mut rx) = ask(list(&ids, vec![])).await;
     assert_eq!(result, Err(Failure::Unsupported));
     assert!(rx.try_recv().is_err());
+
+    // People who are not contacts do not belong in the reply either.
+    for (extra, expected) in [(1, Ok(())), (2, Err(Failure::Unsupported))] {
+        let person = |id| e::User::Empty(t::UserEmpty { id });
+        let users = (1_000..1_000 + most + extra).map(person).collect();
+        assert_eq!(ask(list(&[1_000], users)).await.0, expected);
+    }
 }
 
 #[tokio::test]

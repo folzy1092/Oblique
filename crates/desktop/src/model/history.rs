@@ -46,8 +46,7 @@ impl Model {
             && t.finish_request(request)
         {
             if t.refreshing_head {
-                self.error = true;
-                self.notice = Some(format!(
+                self.warn(format!(
                     "История не обновилась. {} Для повтора нажмите «Предыдущие сообщения».",
                     crate::errors::network(error)
                 ));

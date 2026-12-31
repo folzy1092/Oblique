@@ -223,7 +223,13 @@ fn hidden_names_previews_and_messages_reach_neither_the_paint_nor_the_accessibil
         assert!(!has(&text, "секрет"), "{text:?}");
         assert!(has(&text, HIDDEN) && has(&text, "Скрытое сообщение"));
     }
-    assert!(m.commands.is_empty());
+    assert!(!asked(&m));
+}
+
+/// The details ask for the list of contacts by themselves, and nothing else.
+fn asked(m: &Model) -> bool {
+    let contacts = |command: &_| matches!(command, oblique_telegram::Command::Contacts { .. });
+    !m.commands.iter().all(contacts)
 }
 
 #[test]

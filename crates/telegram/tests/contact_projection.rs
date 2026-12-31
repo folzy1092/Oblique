@@ -233,3 +233,59 @@ fn rejects_invalid_scope_and_preserves_a_valid_active_scope() {
     assert!(model.begin(scope(2, 2)).is_none());
     assert_eq!(model.apply(key, &[], false), PageResult::Complete);
 }
+
+#[test]
+fn one_confirmed_change_keeps_the_order_the_limits_and_the_scope() {
+    let a = scope(1, 1);
+    let other = scope(1, 2);
+    let mut model = ContactProjection::default();
+    // There is nothing to change before a complete list.
+    assert!(!model.put(a, input(1, "Анна", true)));
+    let key = start(&mut model, a);
+    assert!(!model.put(a, input(1, "Анна", true)));
+    assert!(!model.remove(a, PeerId(1)));
+    let rows = [
+        input(1, "Анна", true),
+        input(3, "Вера", true),
+        input(4, "", true),
+    ];
+    assert_eq!(model.apply(key, &rows, false), PageResult::Complete);
+
+    assert!(model.put(a, input(2, " борис\n", true)));
+    assert_eq!(ids(&model, a), [1, 2, 3, 4]);
+    assert_eq!(model.rows(a)[1].name(), Some("борис"));
+    // A new name moves the same row. An unknown one goes to the end.
+    assert!(model.put(a, input(1, "Яна", true)));
+    assert_eq!(ids(&model, a), [2, 3, 1, 4]);
+    assert!(model.put(a, input(2, "\u{202e}", true)));
+    assert_eq!(ids(&model, a), [3, 1, 2, 4]);
+
+    for refused in [
+        input(9, "Не контакт", false),
+        input(-9, "Группа", true),
+        input(0, "Никто", true),
+    ] {
+        assert!(!model.put(a, refused));
+    }
+    assert!(!model.put(other, input(9, "Чужой", true)));
+    assert!(!model.remove(other, PeerId(1)));
+    assert!(!model.remove(a, PeerId(9)));
+    assert_eq!(ids(&model, a), [3, 1, 2, 4]);
+    assert!(model.remove(a, PeerId(1)));
+    assert!(!model.remove(a, PeerId(1)));
+    assert_eq!(ids(&model, a), [3, 2, 4]);
+    assert_eq!(model.status(a), Status::Ready);
+}
+
+#[test]
+fn a_full_list_accepts_a_new_name_but_not_one_more_person() {
+    let a = scope(1, 1);
+    let mut model = ContactProjection::new(2);
+    let key = start(&mut model, a);
+    let rows = [input(1, "Анна", true), input(2, "Вера", true)];
+    assert_eq!(model.apply(key, &rows, false), PageResult::Complete);
+    assert!(!model.put(a, input(3, "Борис", true)));
+    assert_eq!(ids(&model, a), [1, 2]);
+    assert!(model.put(a, input(1, "Яна", true)));
+    assert_eq!(ids(&model, a), [2, 1]);
+}

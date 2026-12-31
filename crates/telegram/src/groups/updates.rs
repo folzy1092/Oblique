@@ -45,13 +45,21 @@ fn snapshot(chat: &e::Chat) -> Option<GroupInfo> {
 
 impl Loaded {
     // A page can carry fresher restrictions than the original dialog. It
-    // cannot grant a role, restore access or turn protection off.
+    // cannot grant a role, restore access or turn protection off. Nor can it
+    // bring `can_mute` back, only take it away. An incomplete object says
+    // nothing about the kind of the group.
     fn tighten(current: &mut Arc<GroupInfo>, next: &GroupInfo) -> bool {
+        let hidden = !current.hide_preview() && next.hide_preview();
+        let fixed = current.can_mute() && !next.can_mute() && !matches!(next, GroupInfo::Partial);
         if matches!(next, GroupInfo::Unavailable) && **current != *next {
             *current = Arc::new(GroupInfo::Unavailable);
-        } else if !current.hide_preview() && next.hide_preview() {
-            if let (GroupInfo::Active(old), GroupInfo::Active(_)) = (Arc::make_mut(current), next) {
-                old.protected = true;
+        } else if hidden || fixed {
+            if let (GroupInfo::Active(old), GroupInfo::Active(new)) = (Arc::make_mut(current), next)
+            {
+                old.protected |= new.protected;
+                if fixed {
+                    old.kind = new.kind;
+                }
             } else {
                 *current = Arc::new(next.clone());
             }
@@ -95,6 +103,11 @@ impl Loaded {
             self.0.get(&peer).map(Arc::as_ref),
             Some(GroupInfo::Unavailable)
         )
+    }
+
+    /// Private chats are not listed here and have no such limits.
+    pub(crate) fn can_mute(&self, peer: PeerId) -> bool {
+        peer.0 > 0 || self.0.get(&peer).is_some_and(|group| group.can_mute())
     }
 
     pub(crate) fn changes(&mut self, batch: &UpdateAndPeers, owner: i64) -> Option<Event> {

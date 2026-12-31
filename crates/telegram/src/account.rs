@@ -35,6 +35,7 @@ pub(crate) struct Account {
     // Restoring a socket for the same session preserves its unresolved gap.
     common_retry: std::cell::Cell<Option<CommonRetry>>,
     pub(crate) login: LoginControl,
+    pub(crate) clock: crate::ServerClock,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -89,6 +90,7 @@ struct Connected<'a> {
     boxes: MessageBoxes,
     inboxes: channel_updates::Inboxes,
     cursors: [Cursor; 2],
+    contacts: crate::contacts::References,
     groups: crate::groups::Loaded,
     mutes: crate::mute::Loaded,
     notify_defaults: crate::notify_defaults::Loaded,
@@ -129,6 +131,7 @@ impl Account {
             events,
             common_retry: Default::default(),
             login: LoginControl::new(),
+            clock: Default::default(),
             wake: None,
         }
     }
@@ -443,8 +446,9 @@ impl<'a> Connected<'a> {
             boxes: MessageBoxes::new(),
             inboxes: Default::default(),
             cursors: Default::default(),
+            contacts: Default::default(),
             groups: Default::default(),
-            mutes: Default::default(),
+            mutes: crate::mute::Loaded::new(account.clock.clone()),
             notify_defaults: Default::default(),
             unread_marks: Default::default(),
             typing: Default::default(),
@@ -529,8 +533,9 @@ impl<'a> Connected<'a> {
             self.reads = ReadBarrier::default();
             self.targets = Targets::default();
             self.cursors = Default::default();
+            self.contacts = Default::default();
             self.groups = Default::default();
-            self.mutes = Default::default();
+            self.mutes = crate::mute::Loaded::new(self.account.clock.clone());
             self.notify_defaults = Default::default();
             self.unread_marks = Default::default();
             self.typing = Default::default();
@@ -626,6 +631,9 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Edit(..)
                     | crate::FailureScope::History(..)
                     | crate::FailureScope::Contacts(..)
+                    | crate::FailureScope::Mute(..)
+                    | crate::FailureScope::PeerDialog(..)
+                    | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }
@@ -788,6 +796,11 @@ impl<'a> Connected<'a> {
                 }
             }
             Command::NotifyDefaults => {
+                // The menu of a private chat waits for this alone, whatever
+                // becomes of the settings.
+                if let Some(owner) = self.wire.session.owner()? {
+                    self.account.emit(Event::Owner(PeerId(owner))).await?;
+                }
                 match self.notify_defaults.load(&self.wire, &self.mutes).await {
                     Ok(event) => event,
                     // Nobody asked for this request, so its trouble must not take
@@ -867,10 +880,40 @@ impl<'a> Connected<'a> {
                     messages,
                 }
             }
-            Command::Contacts { request } => Event::Contacts {
-                request,
-                contacts: crate::contacts::load(&self.wire).await?,
+            Command::Contacts { request } => match crate::contacts::load(&self.wire).await {
+                Ok((contacts, references)) => {
+                    self.contacts.refresh(references);
+                    Event::Contacts { request, contacts }
+                }
+                // The details of a person ask for the list by themselves. Its
+                // trouble must not take the account offline each time.
+                Err(
+                    error @ (Failure::Server
+                    | Failure::Timeout
+                    | Failure::Protocol
+                    | Failure::Offline
+                    | Failure::Proxy),
+                ) => Event::ContactsFailed { request, error },
+                Err(error) => return Err(error),
             },
+            Command::Person { request, ref ask } => {
+                let answer = crate::people_search::answer(&self.wire, &mut self.contacts, ask);
+                Event::Person {
+                    request,
+                    result: Ok(answer.await?),
+                }
+            }
+            Command::PeerDialog { request, peer } => {
+                let mut dialog = crate::peer_dialog::load(&self.wire, &self.contacts, peer).await?;
+                let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
+                // The row brings its person into the session, as a page does.
+                self.dirty = true;
+                self.flush().await?;
+                let row = std::slice::from_mut(&mut dialog);
+                self.mutes.watch(row, stamp);
+                self.unread_marks.watch(row, stamp);
+                Event::PeerDialog { request, dialog }
+            }
             Command::Forward {
                 request,
                 ref source,
@@ -983,6 +1026,21 @@ impl<'a> Connected<'a> {
                 }
             }
             Command::PinDialog { peer, pinned } => actions::pin(&self.wire, peer, pinned).await?,
+            Command::Mute {
+                request,
+                peer,
+                change,
+            } => {
+                if !self.groups.can_mute(peer) {
+                    return Err(Failure::Unsupported);
+                }
+                let mute = crate::mute_change::set(&self.wire, &mut self.mutes, peer, change);
+                Event::Muted {
+                    request,
+                    peer,
+                    result: Ok(mute.await?),
+                }
+            }
             Command::Archive { peer, archived } => {
                 actions::archive(&self.wire, peer, archived).await?
             }

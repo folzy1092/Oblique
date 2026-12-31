@@ -87,8 +87,7 @@ pub(crate) const UNCERTAIN: &str =
 
 pub(crate) fn cancel(m: &mut Model) {
     if m.forward.take().is_some_and(|f| f.pending.is_some()) {
-        m.error = true;
-        m.notice = Some(UNCERTAIN.into());
+        m.warn(UNCERTAIN);
     }
 }
 
@@ -109,7 +108,6 @@ pub(crate) fn finished(m: &mut Model, request: u64, result: Result<(), Failure>)
         return;
     }
     m.forward = None;
-    m.error = result.is_err();
     let success = "Сообщение переслано.";
     #[cfg(feature = "lab")]
     let success = if m.offline_fixture {
@@ -117,16 +115,13 @@ pub(crate) fn finished(m: &mut Model, request: u64, result: Result<(), Failure>)
     } else {
         success
     };
-    m.notice = Some(
-        match result {
-            Ok(()) => success,
-            Err(Failure::Denied | Failure::Stale) => {
-                "Не удалось подтвердить права или исходное сообщение."
-            }
-            Err(_) => UNCERTAIN,
+    match result {
+        Ok(()) => m.say(success),
+        Err(Failure::Denied | Failure::Stale) => {
+            m.warn("Не удалось подтвердить права или исходное сообщение.")
         }
-        .into(),
-    );
+        Err(_) => m.warn(UNCERTAIN),
+    }
 }
 
 pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: Streamer) {

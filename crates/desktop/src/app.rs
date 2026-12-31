@@ -244,6 +244,7 @@ impl App {
             self.setup = None;
         }
         self.overview = Default::default();
+        self.model.contacts.leave();
         self.page = page;
     }
     fn back(&mut self) {
@@ -389,6 +390,7 @@ impl App {
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
+            self.model.revoke_contact_change();
             crate::chats::poll::cancel(&mut self.model);
         }
         // Do not snapshot the still-editable composer while the worker may
@@ -575,6 +577,7 @@ impl App {
         self.model.typing.clear();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
+        self.model.revoke_contact_change();
         crate::chats::poll::cancel(&mut self.model);
         self.player = Default::default();
         forget_inputs(ctx);
@@ -739,12 +742,27 @@ impl App {
                     }),
                 ),
                 Command::Contacts { request } => {
-                    let contacts = crate::model::fixture::contacts(&self.model);
+                    let contacts = crate::contacts::lab::contacts(&self.model);
                     self.model
                         .ingest(scope, tg::Event::Contacts { request, contacts });
                 }
+                Command::Person { request, ref ask } => {
+                    let result = Ok(crate::contacts::lab::answer(&mut self.model, ask));
+                    self.model
+                        .ingest(scope, tg::Event::Person { request, result });
+                }
+                Command::PeerDialog { request, peer } => {
+                    let dialog = crate::contacts::lab::dialog(&self.model, peer);
+                    self.model
+                        .ingest(scope, tg::Event::PeerDialog { request, dialog });
+                }
                 Command::History { peer, .. } => {
-                    crate::model::fixture::populate(&mut self.model, peer, 35)
+                    let empty = self
+                        .model
+                        .dialog(peer)
+                        .is_some_and(|d| d.top_message.0 == 0);
+                    let rows = if empty { 0 } else { 35 };
+                    crate::model::fixture::populate(&mut self.model, peer, rows)
                 }
                 Command::Read {
                     peer,
@@ -888,6 +906,29 @@ impl App {
                 Command::PinDialog { peer, pinned } => self
                     .model
                     .ingest(scope, tg::Event::DialogPinned { peer, pinned }),
+                Command::Mute {
+                    request,
+                    peer,
+                    change,
+                } => {
+                    use tg::dialog_mute::{DialogMute, MuteSetting, UnixTime};
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    let mute = match change {
+                        tg::MuteChange::Off => Ok(MuteSetting::Audible),
+                        tg::MuteChange::Forever => Ok(MuteSetting::Forever),
+                        tg::MuteChange::For(seconds) => UnixTime::new(now)
+                            .and_then(|now| MuteSetting::for_duration(now, i64::from(seconds))),
+                    };
+                    let mute = mute.map_or(DialogMute::Unknown, DialogMute::Explicit);
+                    let answer = tg::Event::Muted {
+                        request,
+                        peer,
+                        result: Ok(mute),
+                    };
+                    self.model.ingest(scope, answer);
+                }
                 Command::Search {
                     peer,
                     request,
@@ -1045,6 +1086,7 @@ impl App {
             return;
         }
         if let Some(client) = &mut self.client {
+            self.model.clock = client.clock();
             if self.model.auth == Auth::Qr {
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
@@ -2160,6 +2202,7 @@ impl eframe::App for App {
                         });
                 });
         }
+        crate::contacts::window::show(&ctx, &mut self.model, p);
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.model.request_notify_defaults();
