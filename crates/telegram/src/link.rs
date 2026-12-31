@@ -15,14 +15,28 @@ pub enum Link {
     /// An attempt is under way or has succeeded.
     Working,
     /// The next attempt starts at `at`. A failure which a new connection
-    /// need not cure leaves only so many of them, counting this one.
-    Waiting { at: Instant, left: Option<u32> },
+    /// need not cure leaves only so many of them, counting this one. Nobody
+    /// can shorten a wait which Telegram has demanded.
+    Waiting {
+        at: Instant,
+        left: Option<u32>,
+        demanded: bool,
+    },
 }
 
 impl Link {
-    pub(crate) fn offline(next: Option<Instant>, left: Option<u32>, refused: bool) -> Self {
+    pub(crate) fn offline(
+        next: Option<Instant>,
+        demanded: Option<Instant>,
+        left: Option<u32>,
+        refused: bool,
+    ) -> Self {
         match next {
-            Some(at) => Self::Waiting { at, left },
+            Some(at) => Self::Waiting {
+                at,
+                left,
+                demanded: demanded == next,
+            },
             None if refused => Self::Refused,
             None => Self::Idle,
         }
@@ -41,6 +55,9 @@ pub(crate) fn repairable(failure: Failure) -> bool {
 const PAUSES: [u64; 4] = [5, 20, 60, 180];
 /// A connection which held for so long has outlived the failure before it.
 const PROVEN: Duration = Duration::from_secs(600);
+/// A shorter one is still a part of the same bad time, and the next pause is
+/// longer. The break of a longer one is followed at once.
+pub(crate) const HELD: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 
 /// The attempts after such a failure. Reaching Telegram again proves nothing,
 /// because the update which broke the last connection may come first.
@@ -55,13 +72,14 @@ impl Repairs {
         self.online = Some(now);
     }
 
-    /// The connection is over, whatever the reason.
-    pub(crate) fn offline(&mut self, now: Instant) {
-        if let Some(since) = self.online.take()
-            && now.saturating_duration_since(since) >= PROVEN
-        {
+    /// The connection is over, whatever the reason. Returns how long it held.
+    pub(crate) fn offline(&mut self, now: Instant) -> Duration {
+        let since = self.online.take().unwrap_or(now);
+        let held = now.saturating_duration_since(since);
+        if held >= PROVEN {
             self.used = 0;
         }
+        held
     }
 
     /// The pause before the next attempt and how many are left with it.

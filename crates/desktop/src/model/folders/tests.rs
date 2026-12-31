@@ -143,7 +143,7 @@ mod open {
     use crate::folder_view::ScrollSalt;
     use oblique_telegram::dialog_mute::{DialogMute, MuteSetting};
     use oblique_telegram::folder_projection::{
-        MAX_DIALOGS, Rules, lab_folders, lab_ordered_folder,
+        MAX_DIALOGS, Rules, lab_folders, lab_moved_to_front, lab_ordered_folder,
     };
     use oblique_telegram::{GroupDetails, GroupInfo, GroupKind, NotifyDefaults};
 

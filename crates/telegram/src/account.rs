@@ -261,7 +261,7 @@ impl Account {
             tokio::task::yield_now().await;
             self.tell(match &live {
                 Some(_) => Link::Working,
-                None => Link::offline(reconnect, left, refused),
+                None => Link::offline(reconnect, restore_wait, left, refused),
             });
             let was_authorized = live.as_ref().is_some_and(|c| c.auth == Auth::Authorized);
             let mut due = false;
@@ -318,7 +318,6 @@ impl Account {
                     match self.connect(&mut start).await {
                         Ok(connection) => {
                             live = Some(connection);
-                            attempts = 0;
                             Ok(())
                         }
                         Err(Failure::Revoked) => {
@@ -473,7 +472,11 @@ impl Account {
                 let lost = fatal && self.login.finish().is_ok() && live.take().is_some();
                 refused |= live.is_none() && link::hopeless(failure);
                 if live.is_none() {
-                    repairs.offline(Instant::now());
+                    // An answer alone proves little. A connection which breaks
+                    // right after it must not be repeated at full speed.
+                    if repairs.offline(Instant::now()) >= link::HELD {
+                        attempts = 0;
+                    }
                     left = None;
                 }
                 // Only a previously authorized session can have a pending
@@ -499,7 +502,7 @@ impl Account {
                 }
                 if live.is_none() {
                     // The window learns what follows together with the failure.
-                    self.tell(Link::offline(reconnect, left, refused));
+                    self.tell(Link::offline(reconnect, restore_wait, left, refused));
                 }
                 if lost {
                     self.emit(Event::Auth(Auth::Offline)).await?;
@@ -708,7 +711,9 @@ impl<'a> Connected<'a> {
     async fn restore(&mut self) -> Result<(), Failure> {
         let result = self.authorize(Proof::Restore).await;
         if let Err(Failure::FloodWait(seconds)) = result {
-            self.outbox.defer(seconds)?;
+            // The worker keeps this wait even if the disk cannot. A failure
+            // of the storage would be tried again after a few seconds.
+            let _ = self.outbox.defer(seconds);
         }
         result
     }
