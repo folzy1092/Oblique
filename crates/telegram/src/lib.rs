@@ -23,6 +23,7 @@ pub use calls::IncomingCall;
 pub use contacts::Contact;
 pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
+mod message_link;
 pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
 mod outbox;
@@ -285,6 +286,12 @@ pub enum Command {
         silent: bool,
         ticket: std::sync::Weak<()>,
     },
+    /// Export one public message link only for the current explicit copy action.
+    CopyMessageLink {
+        request: u64,
+        source: Message,
+        ticket: std::sync::Weak<()>,
+    },
     /// Validate the complete, explicitly requested plain-text selection.
     CheckShot {
         request: u64,
@@ -518,6 +525,10 @@ pub enum Event {
     Forwarded {
         request: u64,
         result: Result<(), Failure>,
+    },
+    MessageLink {
+        request: u64,
+        result: Result<Zeroizing<String>, Failure>,
     },
     ShotChecked {
         request: u64,
@@ -987,6 +998,7 @@ pub enum FailureScope {
     General,
     Action,
     Forward(u64),
+    MessageLink(u64),
     Shot(u64),
     Download(u64),
     Poll(u64),
@@ -1013,6 +1025,10 @@ impl FailureScope {
                 result: Err(error),
             },
             Self::Poll(request) => Event::PollViewed {
+                request,
+                result: Err(error),
+            },
+            Self::MessageLink(request) => Event::MessageLink {
                 request,
                 result: Err(error),
             },
@@ -1087,6 +1103,7 @@ impl Command {
                 peer, id, request, ..
             } => FailureScope::Edit(peer, id, request),
             Self::Forward { request, .. } => FailureScope::Forward(request),
+            Self::CopyMessageLink { request, .. } => FailureScope::MessageLink(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
             Self::Download { request, .. } => FailureScope::Download(request),
             Self::OpenPoll { request, .. } | Self::VotePoll { request, .. } => {
@@ -1131,6 +1148,9 @@ impl Command {
                     && *destination != source.peer
                     && shot::valid(std::slice::from_ref(source))
             }
+            Self::CopyMessageLink {
+                request, source, ..
+            } => *request > 0 && message_link::valid(source),
             Self::CheckShot { rows, request, .. } => *request > 0 && shot::valid(rows),
             Self::OpenPoll {
                 request, peer, id, ..
@@ -1185,7 +1205,9 @@ impl Command {
 impl Drop for Command {
     fn drop(&mut self) {
         match self {
-            Self::Forward { source, .. } => source.text.zeroize(),
+            Self::Forward { source, .. } | Self::CopyMessageLink { source, .. } => {
+                source.text.zeroize();
+            }
             Self::CheckShot { rows, .. } => {
                 for row in rows {
                     row.text.zeroize();

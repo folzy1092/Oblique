@@ -12,6 +12,7 @@ pub(crate) mod forward;
 mod inactive;
 pub(crate) mod indicators;
 mod markers;
+pub(crate) mod message_link;
 mod mute_menu;
 mod pending;
 pub(crate) mod poll;
@@ -897,6 +898,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let hide = p
         .streamer
         .elsewhere(peer, dialog.and_then(|d| d.group.as_deref()));
+    let link_allowed = !hide.name
+        && !hide.text
+        && m.message_link.is_none()
+        && message_link::panel_allowed(m, peer);
     let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
     if m.timelines.get(&peer).is_some_and(|t| !t.loading && !t.end)
@@ -974,6 +979,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut open_poll = None;
     let mut save = None;
     let mut forward_id = None;
+    let mut link_id = None;
     let mut snapshot = None;
     let width = ui.available_width();
     // MawGram 005e8da8, ui/chat/chat.style msgMaxWidth. The history
@@ -1256,6 +1262,13 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     snapshot = Some(message.id);
                     ui.close();
                 }
+                if link_allowed
+                    && message_link::row_candidate(message, peer)
+                    && ui.button("Проверить и скопировать ссылку").clicked()
+                {
+                    link_id = Some(message.id);
+                    ui.close();
+                }
                 if can_copy && !message.text.is_empty() && ui.button("Копировать").clicked()
                 {
                     ui.ctx().copy_text(message.text.clone());
@@ -1316,6 +1329,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     if let Some(id) = open_poll {
         poll::begin(m, peer, id);
+        if m.poll.is_some() {
+            message_link::cancel(m);
+        }
     }
     if let Some((index, response)) = clicked {
         double_click::handle(m, peer, index, &response, theme);
@@ -1333,6 +1349,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     if let Some(id) = snapshot {
         shot::begin(m, peer, id);
+    }
+    if let Some(id) = link_id {
+        message_link::begin(ui.ctx(), m, peer, id, p.streamer);
     }
 }
 
@@ -1767,12 +1786,16 @@ pub fn render(
     if !active || m.primary.is_none() {
         m.typing.clear();
         forward::cancel(m);
+        message_link::cancel(m);
         m.shot = None;
     }
+    message_link::revoke_hidden(m, s.theme.streamer);
     calls::notice(ui, m, p);
     crate::attachment::status(ui, m);
     let w = ui.available_width();
     let compact = w < 790.;
+    // Capture before keyboard routing can consume Escape.
+    let link_frame_allowed = ui.ctx().input(message_link::input_allowed);
     let keys = chat_keys::handle(ui.ctx(), m, compact);
     let mut route = None;
     if s.quick && !compact {
@@ -1908,6 +1931,14 @@ pub fn render(
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split, p.streamer);
     poll::show(ui.ctx(), m, split, p.streamer);
+    message_link::show(
+        ui.ctx(),
+        m,
+        split,
+        link_frame_allowed,
+        route.as_ref(),
+        s.theme.streamer,
+    );
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
     }

@@ -340,6 +340,7 @@ pub struct Model {
     pub details: Option<(PeerId, eframe::egui::Id)>,
     pub save_document: Option<crate::attachment::Save>,
     pub forward: Option<crate::chats::forward::Forward>,
+    pub message_link: Option<crate::chats::message_link::PendingLink>,
     pub shot: Option<crate::chats::shot::Shot>,
     pub poll: Option<crate::chats::poll::Panel>,
     pub auth: Auth,
@@ -406,6 +407,7 @@ impl Model {
             details: None,
             save_document: None,
             forward: None,
+            message_link: None,
             shot: None,
             poll: None,
             auth: Auth::Offline,
@@ -715,6 +717,7 @@ impl Model {
         if !self.indices.contains_key(&peer) {
             return;
         }
+        crate::chats::message_link::cancel(self);
         self.resume.cancel();
         if self.split_pick && self.primary.is_some() && self.primary != Some(peer) {
             self.secondary = Some(peer);
@@ -757,6 +760,7 @@ impl Model {
     fn fail_action(&mut self, message: impl Into<String>) {
         self.connection_failure = None;
         crate::chats::forward::cancel(self);
+        crate::chats::message_link::cancel(self);
         self.shot = None;
         let mut message = message.into();
         if let Some(left) = crate::attachment::abandon(self) {
@@ -837,6 +841,20 @@ impl Model {
             ticket,
         });
         request
+    }
+    pub(crate) fn enqueue_message_link(
+        &mut self,
+        source: Message,
+        ticket: std::sync::Weak<()>,
+    ) -> Option<u64> {
+        let request = self.next_request.checked_add(1)?;
+        self.next_request = request;
+        self.commands.push(Command::CopyMessageLink {
+            request,
+            source,
+            ticket,
+        });
+        Some(request)
     }
     pub(crate) fn check_shot(&mut self, rows: Vec<Message>, ticket: std::sync::Weak<()>) -> u64 {
         self.next_request += 1;
@@ -1221,6 +1239,7 @@ impl Model {
                     self.muting.clear();
                     crate::chats::forward::cancel(self);
                     crate::chats::poll::cancel(self);
+                    crate::chats::message_link::cancel(self);
                     self.shot = None;
                     if let Some(left) = crate::attachment::abandon(self)
                         && auth == Auth::Offline
@@ -1284,6 +1303,7 @@ impl Model {
             }
             Event::Qr(image) => {
                 crate::chats::forward::cancel(self);
+                crate::chats::message_link::cancel(self);
                 self.shot = None;
                 self.incoming_call = None;
                 self.typing.clear();
@@ -1535,6 +1555,7 @@ impl Model {
                     }
                 }
                 crate::chats::poll::history_reset(self, peer);
+                crate::chats::message_link::history_reset(self, peer);
                 self.reset_history(peer);
             }
             Event::History { peer, .. } | Event::Search { peer, .. }
@@ -1632,6 +1653,9 @@ impl Model {
             }
             Event::Forwarded { request, result } => {
                 crate::chats::forward::finished(self, request, result)
+            }
+            Event::MessageLink { request, result } => {
+                crate::chats::message_link::finished(self, request, result)
             }
             Event::ShotChecked { request, result } => {
                 crate::chats::shot::checked(self, request, result)
@@ -1772,6 +1796,7 @@ impl Model {
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
         crate::chats::poll::revoke(self);
+        crate::chats::message_link::revoke(self);
     }
 }
 

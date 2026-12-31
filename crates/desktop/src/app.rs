@@ -248,6 +248,7 @@ impl App {
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
+            crate::chats::message_link::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
         }
@@ -406,6 +407,7 @@ impl App {
             crate::chats::forward::cancel(&mut self.model);
             self.model.revoke_contact_change();
             crate::chats::poll::cancel(&mut self.model);
+            crate::chats::message_link::cancel(&mut self.model);
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
@@ -593,6 +595,7 @@ impl App {
         crate::chats::forward::cancel(&mut self.model);
         self.model.revoke_contact_change();
         crate::chats::poll::cancel(&mut self.model);
+        crate::chats::message_link::cancel(&mut self.model);
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -714,6 +717,17 @@ impl App {
         });
     }
     fn submit(&mut self, command: Command) {
+        if let Command::CopyMessageLink { source, ticket, .. } = &command
+            && (ticket.strong_count() == 0
+                || !chats::message_link::privacy_allowed(
+                    &self.model,
+                    source.peer,
+                    self.settings.theme.streamer,
+                ))
+        {
+            chats::message_link::revoke_hidden(&mut self.model, self.settings.theme.streamer);
+            return;
+        }
         #[cfg(feature = "lab")]
         if self.startup.lab {
             let scope = self.model.scope;
@@ -728,6 +742,16 @@ impl App {
                         tg::Event::Forwarded {
                             request,
                             result: Ok(()),
+                        },
+                    );
+                }
+                Command::CopyMessageLink { request, .. } => {
+                    // The lab never obtains or copies a real public link.
+                    self.model.ingest(
+                        scope,
+                        tg::Event::MessageLink {
+                            request,
+                            result: Err(tg::Failure::Unsupported),
                         },
                     );
                 }
@@ -987,6 +1011,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        chats::message_link::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         if let Some(rx) = &self.job {
             let res = match rx.try_recv() {
                 Ok(res) => Some(res),
@@ -1101,6 +1126,8 @@ impl App {
         if self.pending.is_some() {
             return;
         }
+        // Unlock/switch completion may have replaced the active policy.
+        chats::message_link::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         if let Some(client) = &mut self.client {
             self.model.clock = client.clock();
             if self.model.auth == Auth::Qr {
@@ -1128,6 +1155,10 @@ impl App {
                     self.page = self.page.after_auth(*auth);
                 }
                 self.model.ingest(self.model.scope, event);
+                // A Groups event can change which streamer category applies.
+                // Revoke between events so a later permitted projection in
+                // this batch cannot restore the old consent or ready link.
+                chats::message_link::revoke_hidden(&mut self.model, self.settings.theme.streamer);
                 if event_number == 63 {
                     ctx.request_repaint();
                 }
@@ -1197,6 +1228,7 @@ impl App {
                 ctx.request_repaint_after(deadline - now);
             }
         }
+        chats::message_link::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         self.advance_protection(ctx);
     }
     fn about(&mut self, ui: &mut Ui, p: Palette) {
@@ -1934,6 +1966,16 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.diagnostics.begin_frame();
+        if self.page != Page::Chats
+            || self.model.auth != Auth::Authorized
+            || self.pending.is_some()
+            || self.protection.is_some()
+            || self.shield.is_some()
+            || self.joining
+            || !ctx.input(crate::chats::message_link::input_allowed)
+        {
+            crate::chats::message_link::cancel(&mut self.model);
+        }
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
         if ctx.input(|i| i.viewport().close_requested())
@@ -2217,6 +2259,7 @@ impl eframe::App for App {
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.model.request_notify_defaults();
+        chats::message_link::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);

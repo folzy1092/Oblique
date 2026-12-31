@@ -1011,6 +1011,7 @@ mod empty_channel;
 mod encrypted;
 mod forward;
 mod history_cursor;
+mod message_link;
 mod mutations;
 mod mute;
 mod mute_change;
