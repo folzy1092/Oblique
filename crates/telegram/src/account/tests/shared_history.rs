@@ -440,25 +440,64 @@ async fn shared_ticket_revoked_while_ui_queue_is_full_never_emits_positive_page(
         .request(current())
         .unwrap()
         .unwrap();
-    let (result, ()) = tokio::join!(
-        c.command(Command::SharedHistory {
-            id: 1,
-            request,
-            ticket
-        }),
-        async {
-            while *seen.borrow() < 3 {
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(
+            c.command(Command::SharedHistory {
+                id: 1,
+                request,
+                ticket
+            }),
+            async {
+                while *seen.borrow() < 3 {
+                    tokio::task::yield_now().await;
+                }
+                // Let the preflight complete and the worker block reserving output.
                 tokio::task::yield_now().await;
+                drop(consent);
+                assert!(matches!(
+                    events.recv().await.unwrap(),
+                    Event::Auth(Auth::Authorized)
+                ));
             }
-            // Let the preflight complete and the worker block reserving output.
-            tokio::task::yield_now().await;
-            drop(consent);
-            assert!(matches!(
-                events.recv().await.unwrap(),
-                Event::Auth(Auth::Authorized)
-            ));
-        }
-    );
+        )
+    })
+    .await
+    .expect("three rights/search calls and output revocation must finish");
+    assert_eq!(*seen.borrow(), 3);
     assert!(matches!(result, Ok(()) | Err(Failure::Stale)));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn shared_contradictory_same_id_user_empty_is_scoped() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let consent = Arc::new(());
+    let e::users::UserFull::Full(mut full) =
+        e::users::UserFull::from_boxed_bytes(&documents::full(false)).unwrap();
+    full.users.push(t::UserEmpty { id: 6 }.into());
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![(USER, Ok(e::users::UserFull::Full(full).to_bytes()))]),
+    )
+    .await;
+    let request = Pager::new(current(), Kind::Link)
+        .unwrap()
+        .request(current())
+        .unwrap()
+        .unwrap();
+    c.command(Command::SharedHistory {
+        id: 1,
+        request,
+        ticket: Arc::downgrade(&consent),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        Event::SharedHistory {
+            id: 1,
+            result: Err(Failure::Protocol)
+        }
+    ));
     assert!(events.try_recv().is_err());
 }

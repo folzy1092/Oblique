@@ -132,12 +132,11 @@ async fn check_direct(
     active(wire, ticket).await?;
     let e::UserFull::Full(info) = full.full_user;
     let e::PeerSettings::Settings(settings) = &info.settings;
-    let mut users = full.users.iter().filter_map(|u| match u {
-        e::User::User(u) if u.id == peer.0 => Some(u),
-        _ => None,
-    });
-    let user = users.next().ok_or(ReadError::Scoped(Failure::Protocol))?;
-    if info.id != peer.0 || users.next().is_some() {
+    let mut users = full.users.iter().filter(|u| u.id() == peer.0);
+    let Some(e::User::User(user)) = users.next() else {
+        return Err(ReadError::Scoped(Failure::Protocol));
+    };
+    if full.users.len() > 10_000 || info.id != peer.0 || users.next().is_some() {
         return Err(ReadError::Scoped(Failure::Protocol));
     }
     if !user.min && (info.noforwards_my_enabled || info.noforwards_peer_enabled) {
@@ -150,6 +149,8 @@ async fn check_direct(
         || user.restriction_reason.is_some()
         || user.is_self != (peer.0 == owner)
         || info.blocked
+        || info.bot_info.is_some()
+        || info.contact_require_premium
         || info.noforwards_my_enabled
         || info.noforwards_peer_enabled
         || info.ttl_period.is_some()
