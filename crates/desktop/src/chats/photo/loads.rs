@@ -77,6 +77,7 @@ struct Photo {
     fits: (u32, u32),
     /// `WantedPicture::answers`.
     answers: u32,
+    /// With the number of failures before it.
     failed: Option<(PictureFailure, usize, Instant)>,
     /// The file has come and is no picture.
     unreadable: bool,
@@ -145,6 +146,9 @@ impl Photo {
     fn retry(&self) -> Option<Instant> {
         match self.failed? {
             (PictureFailure::Later, tries, at) => at.checked_add(*RETRIES.get(tries)?),
+            (PictureFailure::Wait(rest), _, at) => {
+                at.checked_add(Duration::from_secs(u64::from(rest.max(1))))
+            }
             _ => None,
         }
     }
@@ -196,6 +200,11 @@ impl Photo {
             Some((PictureFailure::Gone, ..)) => {
                 only("Виден только предпросмотр: Telegram не отдал эту фотографию.")
             }
+            Some((PictureFailure::Wait(_), ..)) => State {
+                word: Some("Позже"),
+                hint: Some("Telegram просит подождать. Потом фотография загрузится сама."),
+                ..Default::default()
+            },
             Some((PictureFailure::Later, ..)) => of(
                 Action::Again,
                 "Повторить",
@@ -221,6 +230,12 @@ impl Loads {
         return Instant::now() + self.ahead;
         #[cfg(not(test))]
         Instant::now()
+    }
+
+    /// How many answers have come.
+    #[cfg(all(test, feature = "lab"))]
+    pub fn answered(&self) -> u32 {
+        self.photos.values().map(|photo| photo.answers).sum()
     }
 
     /// Once before anything is drawn.
@@ -439,7 +454,12 @@ impl Loads {
                 photo.bytes = Some((file, Arc::new(loaded.take())));
             }
             Err(failure) => {
-                let tries = photo.failed.map_or(0, |(_, tries, _)| tries + 1);
+                // A demanded wait is no failure of this picture.
+                let tries = match photo.failed {
+                    Some((PictureFailure::Wait(_), tries, _)) => tries,
+                    Some((_, tries, _)) => tries + 1,
+                    None => 0,
+                };
                 photo.failed = Some((failure, tries, now));
             }
         }

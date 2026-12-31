@@ -249,7 +249,8 @@ async fn a_wait_for_messages_stops_only_the_renewal() {
             }
             for _ in 0..3 {
                 w.want(&[want(1, 1000)]);
-                assert_eq!(w.picture().await.1.err(), Some(PictureFailure::Later));
+                let told = w.picture().await.1.err();
+                assert!(matches!(told, Some(PictureFailure::Wait(590..=600))));
                 w.want(&[]);
                 w.rest(1).await;
             }
@@ -296,6 +297,89 @@ async fn a_lost_answer_gives_its_place_back() {
         assert!(start.elapsed() < Duration::from_secs(11));
     };
     run(answer, ui).await;
+}
+
+/// And two more which never come do not end the loading for good.
+#[tokio::test(start_paused = true)]
+async fn many_lost_answers_do_not_end_the_loading() {
+    let answer = |call: &[u8]| match asked_photo(call) {
+        1..=4 => (10_000_000, Err(later())),
+        _ => (100, good(call, 1000)),
+    };
+    let ui = async |w: &mut Window| {
+        for pair in [[1, 2], [3, 4]] {
+            w.want(&pair.map(|id| want(id, 1000)));
+            w.rest(12).await;
+        }
+        w.want(&[want(5, 1000)]);
+        let start = Now::now();
+        assert!(w.picture().await.1.is_ok());
+        assert!(start.elapsed() < Duration::from_secs(100));
+    };
+    run(answer, ui).await;
+}
+
+/// The person scrolls while a good connection becomes a bad one.
+#[tokio::test(start_paused = true)]
+async fn a_command_is_answered_when_a_fast_connection_becomes_slow() {
+    for (rate, seconds) in [
+        (32_000, 40),
+        (12_500, 20),
+        (12_500, 40),
+        (12_500, 60),
+        (8_000, 40),
+    ] {
+        let (fast, slow) = (Pipe::new(1_250_000), Pipe::new(rate));
+        let slowed = Rc::new(Cell::new(false));
+        let now = slowed.clone();
+        let answer = move |call: &[u8]| {
+            let pipe = if now.get() { &slow } else { &fast };
+            pipe.answer(match method(call) {
+                FILE => good(call, 200_000).unwrap(),
+                HISTORY => found(PeerId(6), text(3)),
+                _ => panic!("unexpected RPC"),
+            })
+        };
+        let ui = async move |w: &mut Window| {
+            w.want(&[want(900, 200_000)]);
+            assert!(w.picture().await.1.is_ok());
+            w.want(&[]);
+            w.rest(1).await;
+            slowed.set(true);
+            scroll(w, seconds, 200_000).await;
+            w.submit(open_history());
+            loop {
+                match w.events.recv().await.unwrap() {
+                    Event::History { .. } => break,
+                    Event::Auth(Auth::Offline) => panic!("offline at {rate}, {seconds} s"),
+                    _ => (),
+                }
+            }
+        };
+        run(answer, ui).await;
+    }
+}
+
+/// The answer which demands the wait comes when its picture has no place any
+/// more.
+#[tokio::test(start_paused = true)]
+async fn a_wait_in_a_late_answer_is_noticed() {
+    for delay in [1_500, 9_000, 11_000, 25_000] {
+        let told = Rc::new(Cell::new(None::<Now>));
+        let late = Rc::new(Cell::new(0));
+        let count = late.clone();
+        let answer = move |_: &[u8]| {
+            let now = Now::now();
+            if told.get().is_some_and(|told| told < now) {
+                count.set(count.get() + 1);
+            }
+            let answer = now + Duration::from_millis(delay);
+            told.set(Some(told.get().unwrap_or(answer)));
+            (delay, Err(RpcFailure::Other(Failure::FloodWait(600))))
+        };
+        run(answer, async |w: &mut Window| scroll(w, 120, 1000).await).await;
+        assert_eq!(late.get(), 0, "answers after {delay} ms");
+    }
 }
 
 /// In a quiet account nothing else would ask Telegram for a long time.

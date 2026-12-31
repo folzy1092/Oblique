@@ -306,6 +306,34 @@ fn trouble_is_retried_three_times_and_then_only_by_a_click() {
     assert_eq!(s.draw(&[&a], 200.).len(), 1);
 }
 
+/// The worker answers every wish during a wait which Telegram demands.
+#[test]
+fn a_picture_comes_by_itself_after_a_demanded_wait() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.);
+    s.fail(&wanted[0], PictureFailure::Later);
+    s.wait(5_100);
+    let mut asked = vec![];
+    for second in 0..601 {
+        for want in s.draw(&[&a], 200.) {
+            asked.push(second);
+            if second < 600 {
+                s.fail(&want, PictureFailure::Wait(600 - second));
+                s.draw(&[&a], 200.);
+                assert!(s.states[0].word == Some("Позже") && s.states[0].action.is_none());
+            } else {
+                s.fail(&want, PictureFailure::Later);
+            }
+        }
+        s.wait(1000);
+    }
+    assert_eq!(asked, [0, 600]);
+    // The wait has not counted as one of the three tries.
+    s.wait(30_000);
+    assert_eq!(s.draw(&[&a], 200.).len(), 1);
+}
+
 #[test]
 fn what_telegram_does_not_give_is_not_asked_for_again() {
     for failure in [PictureFailure::Gone, PictureFailure::Elsewhere] {
