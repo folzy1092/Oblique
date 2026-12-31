@@ -29,15 +29,16 @@ pub fn open(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Volume and index of a plain file with one name. The entry in the folder has
-/// to be the open file itself, because here everything goes by the path.
+/// Index of a plain file with one name. The entry in the folder has to be the
+/// open file itself, because here everything goes by the path. The number of
+/// the volume is good only for that: the next mount gives it another one.
 pub fn identity(file: &File, path: &Path) -> io::Result<(u64, u64)> {
     let (open, entry) = (file.metadata()?, fs::symlink_metadata(path)?);
     let id = (open.dev(), open.ino());
     if !entry.is_file() || entry.nlink() != 1 || (entry.dev(), entry.ino()) != id {
         return Err(ErrorKind::InvalidData.into());
     }
-    Ok(id)
+    Ok((0, open.ino()))
 }
 
 pub fn publish(file: File, from: &Path, name: &str) -> io::Result<Option<String>> {

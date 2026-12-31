@@ -20,7 +20,7 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept {
     pub part: String,
-    /// Volume and index.
+    /// Volume and index. The volume counts only on Windows and is 0 elsewhere.
     pub file: (u64, u64),
     pub done: u64,
 }

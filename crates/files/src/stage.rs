@@ -91,6 +91,9 @@ impl Stage {
     /// Tell only what survives a power cut.
     pub fn keep(&mut self) -> Result<Kept, Trouble> {
         self.sync(File::sync_data)?;
+        // Some disks give a file its number only with its first byte.
+        let file = system::identity(&self.file, &self.folder.join(&self.now.part));
+        self.now.file = file.map_err(|error| self.trouble(&error))?;
         Ok(self.now.clone())
     }
 
@@ -149,10 +152,11 @@ fn open(folder: &Path, kept: &Kept) -> Result<File, Trouble> {
     let path = folder.join(&kept.part);
     let fail = |error| trouble(&error, folder, 0);
     let file = patiently(|| system::open(&path)).map_err(fail)?;
-    match system::identity(&file, &path).map_err(fail)? {
-        id if id == kept.file => Ok(file),
-        _ => Err(Trouble::Changed),
+    let (volume, index) = system::identity(&file, &path).map_err(fail)?;
+    if index != kept.file.1 || cfg!(windows) && volume != kept.file.0 {
+        return Err(Trouble::Changed);
     }
+    Ok(file)
 }
 
 fn room(folder: &Path, rest: u64) -> Result<(), Trouble> {

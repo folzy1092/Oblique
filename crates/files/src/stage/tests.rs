@@ -159,6 +159,29 @@ fn a_file_which_is_no_longer_the_same_is_left_alone() {
 }
 
 #[test]
+fn a_disk_can_come_back_with_another_number() {
+    let folder = tempdir().unwrap();
+    let mut kept = whole(&folder).keep().unwrap();
+    assert!(cfg!(windows) || kept.file.0 == 0);
+    kept.file.0 ^= 1;
+    // On Windows the number belongs to the volume and stays.
+    let expected = cfg!(windows).then_some(Trouble::Changed);
+    let stage = Stage::reopen(folder.path(), &kept, 10);
+    assert_eq!(stage.err(), expected);
+    assert_eq!(kept.discard(folder.path()).err(), expected);
+}
+
+#[test]
+fn a_file_can_get_its_number_with_its_first_byte() {
+    let folder = tempdir().unwrap();
+    let mut stage = whole(&folder);
+    stage.now.file.1 ^= 1;
+    let kept = stage.keep().unwrap();
+    drop(stage);
+    assert!(Stage::reopen(folder.path(), &kept, 10).is_ok());
+}
+
+#[test]
 fn two_writers_never_share_a_file() {
     let folder = tempdir().unwrap();
     let mut stage = whole(&folder);
