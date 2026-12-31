@@ -11,6 +11,7 @@ use tokio::time::{Instant as Now, sleep};
 mod days;
 mod ends;
 mod lines;
+mod shares;
 mod slow;
 mod trouble;
 
@@ -41,6 +42,8 @@ struct Town {
     /// When, where and what.
     log: Mutex<Vec<(u64, i32, Did)>>,
     asked: Mutex<Vec<Vec<u8>>>,
+    /// When the answers to the parts on their way come, and whether from here.
+    parts: Mutex<Vec<(Now, bool)>>,
     /// The line of the person, if it is a slow one.
     street: Option<Street>,
     size: usize,
@@ -79,6 +82,7 @@ impl Town {
             begun: Now::now(),
             log: Default::default(),
             asked: Default::default(),
+            parts: Default::default(),
             street,
             size,
             signed: Default::default(),
@@ -129,6 +133,16 @@ impl Town {
             (Some(street), (_, Ok(body))) => street.answer(body),
             (_, answer) => answer,
         }
+    }
+
+    /// A command has to wait for all of them.
+    fn part(&self, far: bool, delay: u64) {
+        let now = Now::now();
+        let mut parts = self.parts.lock().unwrap();
+        parts.retain(|(until, _)| *until > now);
+        parts.push((now + Duration::from_millis(delay.min(30_000)), far));
+        let there = parts.iter().filter(|(_, far)| *far).count();
+        assert!(there <= 2 && parts.len() <= 4, "{there} of {}", parts.len());
     }
 
     /// Home, which gives out authorizations.
@@ -206,7 +220,11 @@ impl Centres for Town {
                     signed.remove(&key);
                     Ok(sign_out::left())
                 }
-                _ if signed.contains(&key) => good(&call, self.size),
+                _ if signed.contains(&key) => {
+                    let part = GetFile::from_boxed_bytes(&call).unwrap().limit;
+                    assert_eq!(part, FIRST as i32);
+                    good(&call, self.size)
+                }
                 _ => Err(RpcFailure::Other(Failure::Revoked)),
             };
             self.travel((10, answer))
@@ -215,6 +233,9 @@ impl Centres for Town {
         let more = self.slow.lock().unwrap().filter(|(what, _)| *what == did);
         let (delay, answer) = answer;
         let delay = delay + more.map_or(0, |(_, more)| more);
+        if did == File {
+            self.part(true, delay);
+        }
         Box::pin(async move {
             sleep(Duration::from_millis(delay)).await;
             answer
@@ -272,13 +293,17 @@ async fn visit_with(
         if method(call) == EXPORT {
             return streets.export(call);
         }
-        home(call).unwrap_or_else(|| {
+        let answer = home(call).unwrap_or_else(|| {
             streets.travel(match method(call) {
                 FILE => (10, good(call, streets.size)),
                 HISTORY => (10, Ok(found(PeerId(6), text(3)))),
                 _ => panic!("an unexpected request to home"),
             })
-        })
+        });
+        if method(call) == FILE {
+            streets.part(false, answer.0);
+        }
+        answer
     };
     start_in(vault, town.clone(), answer, ui).await;
     // Whatever was open has been closed, and never two at one place.
@@ -418,16 +443,17 @@ async fn an_old_reference_is_renewed_at_home() {
     assert_eq!(place.file_reference, [2]);
 }
 
-/// One order for each data centre, one part from all of them together.
+/// Two are silent, and however much is wanted from there, the others go on.
 #[tokio::test(start_paused = true)]
 async fn data_centres_do_not_wait_for_each_other() {
     let town = Town::new(|dc, did, _| match (dc, did) {
-        (4, _) => never(),
+        (4 | 5, _) => never(),
         _ => None,
     });
     let ui = async |w: &mut Window| {
         let begun = Now::now();
-        w.want(&[far(1, 4), far(2, 4), far(3, 1), want(4, 1000), far(5, 5)]);
+        let silent = [(11, 4), (12, 4), (13, 5), (14, 5)].map(|(id, dc)| far(id, dc));
+        w.want(&[&silent[..], &[far(3, 1), want(4, 1000), far(5, 3)]].concat());
         let mut came = Vec::new();
         for _ in 0..3 {
             let (want, result) = w.picture().await;
@@ -441,4 +467,5 @@ async fn data_centres_do_not_wait_for_each_other() {
     };
     visit(&town, ui).await;
     assert_eq!(town.did(4), [Open, Closed]);
+    assert_eq!(town.did(5), [Open, Closed]);
 }

@@ -223,3 +223,19 @@ async fn a_long_list_for_a_dead_data_centre_is_told_and_forgotten() {
     visit(&town, ui).await;
     assert_eq!(town.count(4, Open), 1);
 }
+
+/// Covered photographs and the mode for streamers leave the list empty.
+#[tokio::test(start_paused = true)]
+async fn without_a_picture_from_elsewhere_there_is_no_connection() {
+    let town = Town::new(|_, _, _| None);
+    let ui = async |w: &mut Window| {
+        w.rest(60).await;
+        w.want(&[want(1, 1000)]);
+        assert!(w.picture().await.1.is_ok());
+        w.want(&[]);
+        w.rest(60).await;
+        assert_eq!(w.count(EXPORT), 0);
+    };
+    visit(&town, ui).await;
+    assert!(town.log.lock().unwrap().is_empty());
+}

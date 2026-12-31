@@ -47,14 +47,14 @@ const FIRST: usize = 32 * 1024;
 /// A whole part within this time lets the parts grow.
 const QUICK: Duration = Duration::from_secs(1);
 /// A part which takes longer makes them small again.
-const SLOW: Duration = Duration::from_secs(5);
+pub(super) const SLOW: Duration = Duration::from_secs(5);
 /// During a longer wait the window hears that it goes on later.
 const LONG: Duration = Duration::from_secs(5);
 /// The seconds after which the window asks again at the latest.
 const RARELY: u32 = 900;
 /// After this time without an answer a picture which nobody sees loses its
 /// place. Its answer can still come, so only `LOADING` places are given away.
-const LOST: Duration = Duration::from_secs(10);
+pub(super) const LOST: Duration = Duration::from_secs(10);
 /// After this time no answer is expected any more.
 const GONE: Duration = Duration::from_secs(60);
 const FILE: u32 = f::upload::GetFile::CONSTRUCTOR_ID;
@@ -235,6 +235,7 @@ impl Lane {
             Some(courier) if self.courier.is_none() => {
                 self.courier = Some(courier);
                 self.pace = Rc::new(Cell::new(FIRST));
+                self.shares = Default::default();
             }
             Some(_) => (),
             None => {
@@ -295,6 +296,7 @@ impl Lane {
             // and again.
             _ = far_room.acquire(), if blocked.far_short => (),
             _ = self.shares.changed.notified() => (),
+            _ = until(self.shares.silent_at()) => (),
             _ = until(self.guests.idle_at()) => self.guests.sweep(),
         }
     }
@@ -302,7 +304,8 @@ impl Lane {
     /// Whatever has left the list stops and loses its place in time.
     fn tidy(&mut self) {
         let wanted = self.wanted.borrow_and_update();
-        let listed = |key: &Key| wanted.iter().take(LIST).any(|w| w.key() == *key);
+        let index = |key: &Key| wanted.iter().take(LIST).position(|w| w.key() == *key);
+        let listed = |key: &Key| index(key).is_some();
         self.told.retain(listed);
         for one in &mut self.running {
             let stop = !listed(&one.key);
@@ -322,7 +325,7 @@ impl Lane {
             let work = self.running.swap_remove(index).work;
             self.lost.push((Instant::now(), work));
         }
-        self.shares.give(self.lost.len(), listed);
+        self.shares.give(self.lost.len(), index);
     }
 
     /// Begin whatever can be loaded now, in the order of the list. None if the
@@ -533,6 +536,9 @@ impl Order {
                 e::upload::File::File(file) => file.bytes.len() == request.limit as usize,
                 _ => false,
             };
+            if answer.is_ok() {
+                self.shares.heard(start);
+            }
             if time > SLOW {
                 self.pace.set(FIRST);
             } else if time < QUICK && answer.as_ref().is_ok_and(full) {
@@ -543,10 +549,15 @@ impl Order {
         // Once more after a new authorization.
         for _ in 0..2 {
             self.guests.enter(dc, &self.stop).await?;
-            let _share = self.share().await?;
+            let share = self.share().await?;
             match self.guests.ask(dc, request).await {
                 Err(Refusal::SignedOut) => (),
-                answer => return Ok(answer?),
+                answer => {
+                    if let Ok(e::upload::File::File(file)) = &answer {
+                        share.answered(file.bytes.len());
+                    }
+                    return Ok(answer?);
+                }
             }
         }
         Err(Trouble::Stopped)
