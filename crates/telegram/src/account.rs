@@ -1556,24 +1556,6 @@ impl<'a> Connected<'a> {
                     .edit(&self.wire, peer, id, expected, text)
                     .await?,
             ),
-            Command::DeleteForMe {
-                peer,
-                id,
-                ref expected,
-            } => {
-                self.targets
-                    .delete_for_me(&self.wire, peer, id, expected)
-                    .await?;
-                if let Some(row) = self.folder_metadata.deleted(peer, &[id.0])
-                    && self.folders_requested
-                {
-                    self.account.emit(Event::FolderMetadata(vec![row])).await?;
-                }
-                Event::Deleted {
-                    peer: Some(peer),
-                    ids: vec![id],
-                }
-            }
             Command::CheckDeletion {
                 request,
                 peer,
@@ -1718,8 +1700,7 @@ impl<'a> Connected<'a> {
                     })
                     .await;
             }
-            let kind = crate::TextKind::Plain;
-            self.targets.remember((peer, id), &intent.text, kind);
+            self.targets.remember((peer, id), &intent.text);
             drop(intent);
             self.account
                 .emit(Event::Sent {

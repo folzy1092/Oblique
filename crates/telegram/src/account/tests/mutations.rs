@@ -33,11 +33,12 @@ fn check_edit(peer: PeerId, handle: &Arc<()>) -> Command {
     }
 }
 
-pub(super) fn delete(peer: PeerId, expected: &str) -> Command {
-    Command::DeleteForMe {
-        peer,
-        id: ID,
-        expected: expected.into(),
+fn delete(handle: &Arc<()>) -> Command {
+    Command::DeleteMessages {
+        request: 19,
+        peer: PEER,
+        others: false,
+        ticket: Arc::downgrade(handle),
     }
 }
 
@@ -66,7 +67,7 @@ pub(super) fn edited(m: t::Message) -> Vec<u8> {
     )
 }
 
-pub(super) fn affected(pts_count: i32) -> Vec<u8> {
+fn affected(pts_count: i32) -> Vec<u8> {
     e::messages::AffectedMessages::Messages(t::messages::AffectedMessages { pts: 12, pts_count })
         .to_bytes()
 }
@@ -195,7 +196,7 @@ async fn edit_deadline_reports_only_that_request_and_never_replays_the_write() {
 }
 
 #[tokio::test]
-async fn one_edit_and_one_private_delete_use_the_selected_revision_only_once() {
+async fn one_edit_uses_the_selected_revision_only_once() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut changed = own();
     changed.message = "changed".into();
@@ -211,13 +212,8 @@ async fn one_edit_and_one_private_delete_use_the_selected_revision_only_once() {
         ),
         (
             f::messages::EditMessage::CONSTRUCTOR_ID,
-            Ok(edited(changed.clone())),
+            Ok(edited(changed)),
         ),
-        (
-            f::messages::GetMessages::CONSTRUCTOR_ID,
-            Ok(rows(vec![changed])),
-        ),
-        (f::messages::DeleteMessages::CONSTRUCTOR_ID, Ok(affected(1))),
     ]);
     let mut c = authorized_fixture(&a, rpc).await;
     c.command(Command::History {
@@ -235,37 +231,24 @@ async fn one_edit_and_one_private_delete_use_the_selected_revision_only_once() {
     assert!(matches!(events.try_recv(), Ok(Event::Message(m))
         if m.id == ID && m.peer == PEER && m.outgoing && m.edited && m.text == "changed"));
     assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
-    assert_eq!(c.command(delete(PEER, "test")).await, Err(Failure::Changed));
-    c.command(delete(PEER, "changed")).await.unwrap();
-    assert!(
-        matches!(events.try_recv(), Ok(Event::Deleted { peer: Some(PEER), ids }) if ids == [ID])
-    );
-    assert_eq!(
-        c.command(delete(PEER, "changed")).await,
-        Err(Failure::Changed)
-    );
     assert!(events.try_recv().is_err());
     let log = calls.borrow();
-    assert_eq!(log.len(), 5);
-    for index in [1, 3] {
-        let get = f::messages::GetMessages::from_boxed_bytes(&log[index]).unwrap();
-        assert!(matches!(get.id.as_slice(), [e::InputMessage::Id(i)] if i.id == ID.0));
-    }
+    assert_eq!(log.len(), 3);
+    let get = f::messages::GetMessages::from_boxed_bytes(&log[1]).unwrap();
+    assert!(matches!(get.id.as_slice(), [e::InputMessage::Id(i)] if i.id == ID.0));
     let edit = f::messages::EditMessage::from_boxed_bytes(&log[2]).unwrap();
     assert!(matches!(edit.peer, e::InputPeer::User(user) if user.user_id == PEER.0));
     assert_eq!(edit.id, ID.0);
     assert_eq!(edit.message.as_deref(), Some("changed"));
     assert!(!edit.no_webpage && edit.schedule_date.is_none() && edit.media.is_none());
-    let delete = f::messages::DeleteMessages::from_boxed_bytes(&log[4]).unwrap();
-    assert_eq!(delete.id, [ID.0]);
-    assert!(!delete.revoke);
 }
 
 #[tokio::test]
 async fn unsupported_or_unobserved_messages_fail_before_any_rpc() {
     let (a, _events) = account(Arc::new(TestVault::default()));
     let mut c = authorized_fixture(&a, scripted(vec![])).await;
-    for command in [edit(PEER), delete(PEER, "test")] {
+    let handle = Arc::new(());
+    for command in [edit(PEER), delete(&handle)] {
         assert_eq!(c.command(command).await, Err(Failure::Changed));
     }
     for variant in 0..11 {
@@ -306,26 +289,11 @@ async fn unsupported_or_unobserved_messages_fail_before_any_rpc() {
         assert_eq!(projected.text.is_empty(), variant == 9);
         c.targets.observe(&m.into(), 5).unwrap();
         assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
-        if expected != crate::TextKind::Formatted {
-            assert_eq!(c.command(delete(PEER, "test")).await, Err(Failure::Changed));
-        }
     }
     c.targets.observe(&own().into(), 5).unwrap();
-    assert_eq!(
-        c.command(delete(PeerId(5), "test")).await,
-        Err(Failure::Unsupported)
-    );
     channel(&c, ChannelKind::Broadcast).await;
     assert_eq!(c.command(edit(CHANNEL)).await, Err(Failure::Unsupported));
-    assert_eq!(
-        c.command(delete(CHANNEL, "test")).await,
-        Err(Failure::Unsupported)
-    );
     assert_eq!(c.command(edit(PeerId(7))).await, Err(Failure::UnknownPeer));
-    assert_eq!(
-        c.command(delete(PeerId(7), "test")).await,
-        Err(Failure::UnknownPeer)
-    );
     for invalid in [
         Command::Edit {
             request: 0,
@@ -348,19 +316,13 @@ async fn unsupported_or_unobserved_messages_fail_before_any_rpc() {
             expected: "test".into(),
             text: "🙂".repeat(2049),
         },
-        Command::DeleteForMe {
-            peer: PEER,
-            id: MessageId(0),
-            expected: "test".into(),
-        },
-        delete(PEER, "   "),
     ] {
         assert_eq!(c.command(invalid).await, Err(Failure::Input));
     }
     c.transition(Auth::Login).await.unwrap();
     for command in [
         edit(PEER),
-        delete(PEER, "test"),
+        delete(&handle),
         Command::PinDialog {
             peer: PEER,
             pinned: true,
@@ -405,7 +367,6 @@ async fn rejected_edit_requires_a_read_only_refresh_then_an_independent_prefligh
         c.targets.observe(&own().into(), 5).unwrap();
         assert_eq!(c.command(edit(PEER)).await, Err(reason));
         assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
-        assert_eq!(c.command(delete(PEER, "test")).await, Err(Failure::Changed));
         assert_eq!(calls.borrow().len(), 2);
         c.command(check_edit(PEER, &handle)).await.unwrap();
         assert!(matches!(
@@ -554,7 +515,7 @@ async fn authoritative_recheck_rejects_cross_peer_stale_and_ambiguous_rows() {
             _ => vec![m],
         });
         let handle = Arc::new(());
-        for command in [edit(PEER), delete(PEER, "test"), check_edit(PEER, &handle)] {
+        for command in [edit(PEER), check_edit(PEER, &handle)] {
             let rpc = scripted(vec![(
                 f::messages::GetMessages::CONSTRUCTOR_ID,
                 Ok(reply.clone()),
@@ -575,58 +536,54 @@ async fn authoritative_recheck_rejects_cross_peer_stale_and_ambiguous_rows() {
 #[tokio::test]
 async fn an_acknowledged_send_still_needs_an_authoritative_plain_text_check() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    for command in [edit(PEER), delete(PEER, "test")] {
-        let mut caption = own();
-        caption.media = Some(e::MessageMedia::Empty);
-        let (rpc, calls) = trace(vec![(
-            f::messages::GetMessages::CONSTRUCTOR_ID,
-            Ok(rows(vec![caption])),
-        )]);
-        let mut c = authorized_fixture(&a, rpc).await;
-        let random_id = c
-            .outbox
-            .stage(PEER, "test".into(), None, SendOptions::default(), None)
-            .unwrap();
-        c.ack(random_id, ID).await.unwrap();
-        assert!(matches!(
-            events.try_recv(),
-            Ok(Event::Sent {
-                peer: PEER,
-                id: ID,
-                ..
-            })
-        ));
-        assert_eq!(c.command(command).await, Err(Failure::Changed));
-        assert_eq!(calls.borrow().len(), 1);
-        assert!(events.try_recv().is_err());
-    }
+    let mut caption = own();
+    caption.media = Some(e::MessageMedia::Empty);
+    let (rpc, calls) = trace(vec![(
+        f::messages::GetMessages::CONSTRUCTOR_ID,
+        Ok(rows(vec![caption])),
+    )]);
+    let mut c = authorized_fixture(&a, rpc).await;
+    let random_id = c
+        .outbox
+        .stage(PEER, "test".into(), None, SendOptions::default(), None)
+        .unwrap();
+    c.ack(random_id, ID).await.unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::Sent {
+            peer: PEER,
+            id: ID,
+            ..
+        })
+    ));
+    assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
+    assert_eq!(calls.borrow().len(), 1);
+    assert!(events.try_recv().is_err());
 }
 
 #[tokio::test]
 async fn cancellation_after_lookup_has_no_write_or_echo() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    for command in [edit(PEER), delete(PEER, "test")] {
-        let (rpc, calls) = trace(vec![(
-            f::messages::GetMessages::CONSTRUCTOR_ID,
-            Ok(rows(vec![own()])),
-        )]);
-        let mut c = authorized_fixture(&a, rpc).await;
-        c.targets.observe(&own().into(), 5).unwrap();
-        tokio::select! {
-            biased;
-            _ = c.command(command) => panic!("must yield before writing"),
-            _ = std::future::ready(()) => (),
-        }
-        assert_eq!(calls.borrow().len(), 1);
-        assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
+    let (rpc, calls) = trace(vec![(
+        f::messages::GetMessages::CONSTRUCTOR_ID,
+        Ok(rows(vec![own()])),
+    )]);
+    let mut c = authorized_fixture(&a, rpc).await;
+    c.targets.observe(&own().into(), 5).unwrap();
+    tokio::select! {
+        biased;
+        _ = c.command(edit(PEER)) => panic!("must yield before writing"),
+        _ = std::future::ready(()) => (),
     }
+    assert_eq!(calls.borrow().len(), 1);
+    assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
     assert!(events.try_recv().is_err());
 }
 
 #[tokio::test]
-async fn wrong_edit_ack_or_ambiguous_deletion_does_not_change_the_view_or_replay() {
+async fn a_wrong_edit_ack_does_not_change_the_view_or_replay() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    for variant in 0..8 {
+    for variant in 0..5 {
         let mut changed = own();
         changed.message = "changed".into();
         match variant {
@@ -634,47 +591,29 @@ async fn wrong_edit_ack_or_ambiguous_deletion_does_not_change_the_view_or_replay
             1 => changed.id += 1,
             2 => changed.message.push('!'),
             3 => changed.from_id = Some(peer()),
-            4 => changed.noforwards = true,
-            _ => (),
+            _ => changed.noforwards = true,
         }
-        let (command, constructor, reply, expected) = match variant {
-            5 | 6 => (
-                delete(PEER, "test"),
-                f::messages::DeleteMessages::CONSTRUCTOR_ID,
-                Ok(affected(if variant == 5 { 0 } else { 2 })),
-                Failure::Unconfirmed,
-            ),
-            7 => (
-                delete(PEER, "test"),
-                f::messages::DeleteMessages::CONSTRUCTOR_ID,
-                Err(RpcFailure::Other(Failure::Timeout)),
-                Failure::Timeout,
-            ),
-            _ => (
-                edit(PEER),
-                f::messages::EditMessage::CONSTRUCTOR_ID,
-                Ok(edited(changed)),
-                Failure::Unconfirmed,
-            ),
-        };
         let rpc = scripted(vec![
             (
                 f::messages::GetMessages::CONSTRUCTOR_ID,
                 Ok(rows(vec![own()])),
             ),
-            (constructor, reply),
+            (
+                f::messages::EditMessage::CONSTRUCTOR_ID,
+                Ok(edited(changed)),
+            ),
         ]);
         let mut c = authorized_fixture(&a, rpc).await;
         c.targets.observe(&own().into(), 5).unwrap();
-        assert_eq!(c.command(command).await, Err(expected));
-        assert_eq!(c.command(delete(PEER, "test")).await, Err(Failure::Changed));
+        assert_eq!(c.command(edit(PEER)).await, Err(Failure::Unconfirmed));
+        assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
         assert!(c.outbox.pending().is_empty());
     }
     assert!(events.try_recv().is_err());
 }
 
 #[tokio::test]
-async fn megagroup_uses_channel_lookup_and_private_deletion_never_aliases_its_id() {
+async fn megagroup_uses_channel_lookup_and_a_private_deletion_never_aliases_its_id() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut m = own();
     m.peer_id = t::PeerChannel { channel_id: 99 }.into();
@@ -710,10 +649,6 @@ async fn megagroup_uses_channel_lookup_and_private_deletion_never_aliases_its_id
         Ok(Event::Deleted { peer: None, .. })
     ));
     assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
-    assert_eq!(
-        c.command(delete(CHANNEL, "test")).await,
-        Err(Failure::Unsupported)
-    );
     let handle = Arc::new(());
     c.command(check_edit(CHANNEL, &handle)).await.unwrap();
     assert!(matches!(
@@ -975,9 +910,10 @@ async fn only_durably_acknowledged_sends_can_be_selected_and_flood_wait_blocks_w
         })
     ));
     c.outbox.defer(60).unwrap();
+    let handle = Arc::new(());
     for command in [
         edit(PEER),
-        delete(PEER, "test"),
+        delete(&handle),
         Command::PinDialog {
             peer: PEER,
             pinned: true,
@@ -1001,6 +937,7 @@ fn stale_generations_cannot_submit_mutations_or_consume_the_previous_event() {
         generation: 9,
     };
     let mut worker = Telegram::new(scope, Arc::new(TestVault::default()), credentials()).unwrap();
+    let handle = Arc::new(());
     for other in [
         Scope {
             account: AccountId(3),
@@ -1013,7 +950,7 @@ fn stale_generations_cannot_submit_mutations_or_consume_the_previous_event() {
     ] {
         for command in [
             edit(PEER),
-            delete(PEER, "test"),
+            delete(&handle),
             Command::PinDialog {
                 peer: PEER,
                 pinned: true,
