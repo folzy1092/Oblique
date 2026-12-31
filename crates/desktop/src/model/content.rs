@@ -34,6 +34,9 @@ pub(super) fn tighten(row: &mut Message, other: &Message) {
     }
     row.extra.protected |= protected | other.extra.protected;
     row.extra.expires = sooner(expires, other.extra.expires);
+    if row.extra.protected || row.extra.expires.is_some() || row.extra.kind.withheld() {
+        row.extra.inline = None;
+    }
 }
 
 impl Timeline {

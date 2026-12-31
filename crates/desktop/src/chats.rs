@@ -18,6 +18,12 @@ pub(crate) mod global_search;
 #[cfg(test)]
 mod inactive;
 pub(crate) mod indicators;
+mod inline_buttons;
+#[cfg(all(test, feature = "lab"))]
+pub(crate) use inline_buttons::inline_copy_pending;
+pub(crate) use inline_buttons::{
+    inline_copy_before_event, inline_copy_modal_free, reconcile_inline_copy, revoke_inline_copy,
+};
 pub(crate) mod links;
 mod markers;
 pub(crate) mod message_link;
@@ -1214,6 +1220,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let hide = p
         .streamer
         .elsewhere(peer, dialog.and_then(|d| d.group.as_deref()));
+    // Inline keyboard inspection is local presentation, never an action.
+    let inline_inspect = inline_copy_modal_free(m);
+    let inline_secondary = m.primary != Some(peer) && m.secondary == Some(peer);
+    let inline_allowed = waits.is_none()
+        && (m.primary == Some(peer) || m.secondary == Some(peer))
+        && !p.streamer.on()
+        && !hide.name
+        && !hide.text
+        && can_copy
+        && dialog.is_some_and(|d| inline_buttons::allowed_chat(peer, d.group.as_deref()));
     // A public link names the chat.
     let link = (!hide.name && !hide.text)
         .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
@@ -1343,6 +1359,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let rows = row::Rows {
         peer,
         reactions: direct,
+        inline_allowed,
         hide_text: hide.text,
         title: &title,
         width,
@@ -1461,6 +1478,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 size,
                 inset,
                 reactions,
+                inline,
                 height,
             } = rows.lay(ui, t, index, upper);
             if let Some(heading) = heading {
@@ -1503,6 +1521,21 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 };
                 strip.paint(ui, origin, visible, p);
                 if activate_history && strip.pressed(ui, origin, visible) {
+                    activate_history = false;
+                }
+            }
+            if let Some(strip) = &inline {
+                let origin = bubble.left_bottom() + vec2(0., reactions.as_ref().map_or(0., |r| r.height));
+                let keyboard = inline_buttons::current_keyboard(message, peer,
+                    inline_allowed && !veiled && t.waits_for(waits, message.id).is_none());
+                let inspect = !global_search::privacy_lost(ui.ctx()) && inline_inspect;
+                strip.paint(ui, keyboard, inline_buttons::Placement {
+                    origin,
+                    visible,
+                    id: ui.scope_id().with(("inline-button", m.scope, peer, t.history_epoch, message.id)),
+                    identity: inline_buttons::Identity {scope:m.scope,peer,secondary:inline_secondary,epoch:t.history_epoch,message:message.id},
+                }, p, inspect);
+                if activate_history && keyboard.is_some() && strip.pressed(ui, origin, visible) {
                     activate_history = false;
                 }
             }
@@ -2439,6 +2472,16 @@ pub fn render(
     p: Palette,
     wallpaper: &mut oblique_wallpaper::Wallpaper,
 ) -> Option<Route> {
+    // App resets drawn panes before this pass; the actual current pane is
+    // measured below. App logic separately requires the prior drawn pane.
+    reconcile_inline_copy(ui.ctx(), m, false);
+    let _inline_copy_frame = inline_buttons::CopyFrame::begin(
+        ui.ctx(),
+        m.auth == oblique_telegram::Auth::Authorized
+            && !p.streamer.on()
+            && !global_search::privacy_lost(ui.ctx())
+            && inline_copy_modal_free(m),
+    );
     // The editor can keep its widget focus after the window loses focus.
     // Discard late clipboard deliveries before shortcut handling and either
     // split pane. Space and Enter can also activate a focused button.
