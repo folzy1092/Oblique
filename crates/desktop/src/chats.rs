@@ -1511,11 +1511,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         double_click::handle(m, peer, index, &response, theme);
     }
     if let Some(id) = last
+        && !m.away
         && ui.ctx().input(active_window)
     {
         m.request_read(peer, id, retry);
     }
-    if ui.ctx().input(active_window) {
+    if !m.away && ui.ctx().input(active_window) {
         m.read_missing(peer, retry);
     }
     if let Some(file) = save {

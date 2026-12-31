@@ -84,6 +84,13 @@ fn sent(bodies: &[Vec<u8>]) -> t::InputPeerNotifySettings {
     settings
 }
 
+/// The sound of the chat is news of its own, see `every_message::delivery`.
+fn quiet(events: &mut mpsc::Receiver<Event>) {
+    let next = events.try_recv();
+    assert!(matches!(next, Err(_) | Ok(Event::Sounds(_))));
+    assert!(events.try_recv().is_err());
+}
+
 /// The answer to the own change.
 fn answer(events: &mut mpsc::Receiver<Event>) -> DialogMute {
     let Ok(Event::Muted {
@@ -94,7 +101,7 @@ fn answer(events: &mut mpsc::Receiver<Event>) -> DialogMute {
     else {
         panic!("expected an answer")
     };
-    assert!(events.try_recv().is_err());
+    quiet(events);
     mute
 }
 
@@ -103,7 +110,7 @@ fn event(events: &mut mpsc::Receiver<Event>) -> DialogMute {
     let Ok(Event::DialogMute { peer: PEER, mute }) = events.try_recv() else {
         panic!("expected the new setting")
     };
-    assert!(events.try_recv().is_err());
+    quiet(events);
     mute
 }
 
@@ -357,7 +364,7 @@ async fn a_later_change_replaces_the_own_one_and_an_older_one_never_does() {
     answer(&mut events);
     // Repeats what is known, whenever it was sent.
     c.process(change(SERVER + 3, i32::MAX)).await.unwrap();
-    assert!(events.try_recv().is_err());
+    quiet(&mut events);
     // Made before the own change and delivered after it: only doubt remains.
     c.process(change(SERVER + 4, 0)).await.unwrap();
     assert_eq!(event(&mut events), DialogMute::Unknown);

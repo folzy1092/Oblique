@@ -3596,6 +3596,9 @@ dependencies = [
 name = "oblique-windows-shell"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "raw-window-handle",
+ "windows",
+ "windows-registry",
  "windows-sys 0.61.2",
 ]
 

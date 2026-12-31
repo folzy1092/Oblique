@@ -102,13 +102,14 @@ impl LoginControl {
 }
 
 impl Account {
+    /// Returns the seconds of a wait which Telegram has demanded meanwhile.
     pub(super) async fn cancel_login(
         &self,
         mut connection: Connected<'_>,
         commands: &mut mpsc::Receiver<Dispatch>,
         in_flight: bool,
         response: Option<Failure>,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<u32>, Failure> {
         // No queued request from the old login may start another connection,
         // send another code, or reuse the phone number, password or QR state.
         while let Ok(command) = commands.try_recv() {
@@ -135,10 +136,11 @@ impl Account {
             .unwrap_or(Err(Failure::Timeout))
             .err();
         }
-        if let Some(Failure::FloodWait(seconds)) = notice
-            && let Err(err) = connection.outbox.defer(seconds)
-        {
-            notice = Some(err);
+        let mut wait = None;
+        if let Some(Failure::FloodWait(seconds)) = notice {
+            // The disk may not keep it, the caller does.
+            let _ = connection.outbox.defer(seconds);
+            wait = Some(seconds);
         }
         // A dropped RPC future cannot recall a request already on the wire.
         // Discard the temporary sender pool and its in-memory session too.
@@ -147,10 +149,11 @@ impl Account {
         self.emit(Event::Auth(Auth::Offline)).await?;
         match (notice, uncertain) {
             // Keep the wait and the Devices warning in the same notice.
-            (Some(error), true) => self.emit(Event::LoginFailed(error)).await,
-            (Some(error), false) => self.emit(Event::Failed(error)).await,
-            (None, true) => self.emit(Event::Failed(Failure::LoginUnconfirmed)).await,
-            (None, false) => Ok(()),
+            (Some(error), true) => self.emit(Event::LoginFailed(error)).await?,
+            (Some(error), false) => self.emit(Event::Failed(error)).await?,
+            (None, true) => self.emit(Event::Failed(Failure::LoginUnconfirmed)).await?,
+            (None, false) => (),
         }
+        Ok(wait)
     }
 }

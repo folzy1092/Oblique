@@ -10,10 +10,10 @@ const STOP: &str = "Остановить подключение";
 const OWNER: i64 = 7001;
 
 /// The account, its proxy, and whether nobody had asked for the connection.
-type Dials = Arc<Mutex<Vec<(u64, Option<std::net::SocketAddr>, bool)>>>;
+pub(super) type Dials = Arc<Mutex<Vec<(u64, Option<std::net::SocketAddr>, bool)>>>;
 
 /// The second place has a stored session, the others have none.
-fn stand(root: &std::path::Path) -> (Lab, Dials) {
+pub(super) fn stand(root: &std::path::Path) -> (Lab, Dials) {
     let mut lab = slot_lab(root, true);
     lab.viewport.y = 2400.;
     let store = lab.app.local.as_ref().unwrap().store.clone();
@@ -51,7 +51,7 @@ fn settle(lab: &mut Lab) {
     }
 }
 
-fn open(lab: &mut Lab, slot: u64) {
+pub(super) fn open(lab: &mut Lab, slot: u64) {
     lab.app.switch(&lab.ctx, slot);
     wait_for_slot(lab);
     assert_eq!(lab.app.settings.active, slot);

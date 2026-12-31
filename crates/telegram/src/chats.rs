@@ -540,6 +540,8 @@ pub(crate) fn project_dialogs(
             anchors.push((peer, dialog.top_message, date));
         }
         let mute = crate::mute::project(&dialog.notify_settings);
+        let whose = crate::sounds::Whose::Chat(peer);
+        wire.sounds.learn(whose, &dialog.notify_settings);
         let mention =
             (dialog.unread_mentions_count >= 0).then_some(dialog.unread_mentions_count > 0);
         let Some(Identity { title, group, kind }) = titles.remove(&peer) else {

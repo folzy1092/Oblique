@@ -43,6 +43,7 @@ pub(crate) struct Account {
     pub(crate) link: Arc<watch::Sender<Link>>,
     pub(crate) clock: crate::ServerClock,
     sharing: crate::sharing::Loaded,
+    sounds: crate::sounds::Loaded,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -158,6 +159,7 @@ impl Account {
             link: Default::default(),
             clock: Default::default(),
             sharing: Default::default(),
+            sounds: Default::default(),
             wake: None,
         }
     }
@@ -415,13 +417,16 @@ impl Account {
             if self.login.cancelled()
                 && let Some(connection) = live.take()
             {
-                self.cancel_login(connection, &mut commands, in_flight, result.err())
+                let response = result.err();
+                let wait = self
+                    .cancel_login(connection, &mut commands, in_flight, response)
                     .await?;
+                restore_wait = wait.and_then(wait_over).or(restore_wait);
                 attempts = 0;
                 reconnect = None;
                 continue;
             }
-            if let Err(mut failure) = result {
+            if let Err(failure) = result {
                 if failure == Failure::Stopped {
                     return Err(failure);
                 }
@@ -433,9 +438,9 @@ impl Account {
                     if let Failure::FloodWait(seconds) = failure
                         && !authorized
                     {
-                        if let Err(err) = connection.outbox.defer(seconds) {
-                            failure = err;
-                        }
+                        // As after a refused start: the disk may not keep it.
+                        let _ = connection.outbox.defer(seconds);
+                        restore_wait = wait_over(seconds);
                     } else if failure == Failure::Expired && !unconfirmed {
                         connection.transition(Auth::Login).await?;
                     }
@@ -490,8 +495,7 @@ impl Account {
                 if live.is_none()
                     && let Failure::FloodWait(seconds) = failure
                 {
-                    let delay = Duration::from_secs(u64::from(seconds.max(1)));
-                    let due = Instant::now().checked_add(delay).ok_or(Failure::Protocol)?;
+                    let due = wait_over(seconds).ok_or(Failure::Protocol)?;
                     restore_wait = Some(due);
                     if restoring {
                         reconnect = Some(due);
@@ -524,6 +528,11 @@ impl Account {
             }
         }
     }
+}
+
+/// When a wait which Telegram has demanded ends.
+fn wait_over(seconds: u32) -> Option<Instant> {
+    Instant::now().checked_add(Duration::from_secs(u64::from(seconds.max(1))))
 }
 
 // Keep recovery alive through long outages. Cap the interval, not the
@@ -706,6 +715,7 @@ impl<'a> Connected<'a> {
         if state == Auth::Login {
             // Another person can sign in now.
             self.account.sharing.clear();
+            self.account.sounds.clear();
         }
         if state != Auth::Code {
             self.challenge = None;
@@ -1138,7 +1148,12 @@ impl<'a> Connected<'a> {
                     self.account.emit(Event::Owner(PeerId(owner))).await?;
                 }
                 match self.notify_defaults.load(&self.wire, &self.mutes).await {
-                    Ok(event) => event,
+                    Ok(event) => {
+                        // A message which waits for the settings must not
+                        // sound before the window knows about the sound.
+                        self.sharing().await?;
+                        event
+                    }
                     Err(error) if passing(error) => Event::NotifyDefaultsFailed(error),
                     Err(error) => return Err(error),
                 }
@@ -1649,10 +1664,12 @@ impl<'a> Connected<'a> {
     }
 
     async fn sharing(&mut self) -> Result<(), Failure> {
-        match self.account.sharing.answer(&self.wire.sharing) {
-            Some(event) => self.account.emit(event).await,
-            None => Ok(()),
+        let sharing = self.account.sharing.answer(&self.wire.sharing);
+        let sounds = self.account.sounds.answer(&self.wire.sounds);
+        for event in sharing.into_iter().chain(sounds) {
+            self.account.emit(event).await?;
         }
+        Ok(())
     }
 
     async fn logout(&mut self) -> Result<(), Failure> {
@@ -1744,8 +1761,14 @@ impl<'a> Connected<'a> {
             self.account.emit(event).await?;
         }
         let lines = batch.0.iter().map(|(update, _)| update);
-        if let Some(event) = self.account.sharing.changes(lines) {
+        if let Some(event) = self.account.sharing.changes(lines.clone()) {
             self.account.emit(event).await?;
+        }
+        if let Some(event) = self.account.sounds.changes(lines.clone()) {
+            self.account.emit(event).await?;
+        }
+        if let Some(date) = crate::delivery::elsewhere(lines, owner) {
+            self.account.emit(Event::Elsewhere(date)).await?;
         }
         chats::impose_limits(&mut batch.0, &self.restrictions);
         let mut counts = crate::reaction_counts::Changes::default();
@@ -1893,8 +1916,20 @@ impl<'a> Connected<'a> {
                 continue;
             }
             let snapshot = crate::reaction_counts::snapshot(&raw, owner);
+            let news = crate::delivery::news(&raw);
             let row = crate::content::row(raw, document, &self.targets.names, owner)?;
-            if let Some(message) = row {
+            if let Some(mut message) = row {
+                // An edit in the same difference may have replaced the new row.
+                let new = incoming.delivered(&message).unwrap_or(!editing);
+                if new
+                    && let Some(news) = news
+                    && crate::delivery::calls(&message, owner)
+                {
+                    message.extra.delivery = crate::Delivery::new(crate::News {
+                        missed: incoming.missed,
+                        ..news
+                    });
+                }
                 self.reactions
                     .message(&message, snapshot, date, &mut counts);
                 self.account

@@ -98,6 +98,15 @@ impl App {
         link
     }
 
+    /// Whether the worker goes on trying without the person.
+    pub(super) fn repairs(&self) -> bool {
+        let link = self.link();
+        // The stand has no worker.
+        #[cfg(test)]
+        let link = link.or(self.start.link);
+        matches!(link, Some(Link::Working | Link::Waiting { .. }))
+    }
+
     /// Runs before every frame, also in a minimised window.
     pub(super) fn connect_by_itself(&mut self, ctx: &egui::Context) {
         let slot = self.settings.active;
@@ -152,9 +161,10 @@ impl App {
         };
         self.start.hold();
         // As after a lost worker: the next one tells only news.
-        self.model.closed_sharing.clear();
-        self.model
-            .ingest(self.model.scope, tg::Event::Auth(Auth::Offline));
+        self.model.forget_facts();
+        self.desk.submitted(&Command::Disconnect);
+        self.desk
+            .deliver(&mut self.model, tg::Event::Auth(Auth::Offline));
         self.overview.refresh();
         self.run(ctx, move || {
             client.shutdown().map_err(errors::network)?;

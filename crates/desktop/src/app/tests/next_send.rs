@@ -74,12 +74,13 @@ fn nothing_new_leaves_while_the_profile_is_being_closed() {
         let temp = tempfile::tempdir().unwrap();
         let (mut lab, request) = stand(&crate::lab_dir(&temp).unwrap().join("closing"));
         close(&mut lab.app);
-        lab.app.submit_unseen();
+        let ctx = lab.ctx.clone();
+        lab.app.work_unseen(&ctx);
         staged(&mut lab, request);
         let app = &mut lab.app;
         (app.protection, app.pending, app.shield) = (None, None, None);
         (app.joining, app.save_error) = (false, false);
-        app.submit_unseen();
+        app.work_unseen(&ctx);
         let m = &app.model;
         assert!(m.send_requested.is_empty() && m.notice.is_none(), "{what}");
         assert_eq!(m.composer(CHAT), "два", "{what}");

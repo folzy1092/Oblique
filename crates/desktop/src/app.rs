@@ -18,9 +18,11 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 mod account_keys;
+mod desktop;
 pub(crate) mod idle_lock;
 mod login;
 mod network;
+mod notice_settings;
 mod start;
 
 #[cfg(feature = "lab")]
@@ -155,12 +157,18 @@ pub struct App {
     confirm_exit: bool,
     read_error: bool,
     joining: bool,
+    desk: desktop::Desk,
     logo: egui::TextureHandle,
     #[cfg(feature = "lab")]
     lab_drafts: std::collections::HashMap<u64, (profile::Drafts, crate::view::View)>,
 }
 
 impl App {
+    /// The tray, notifications and the taskbar, if the system has them.
+    pub fn with_shell(mut self, shell: Option<Box<dyn crate::desktop_shell::Shell>>) -> Self {
+        self.desk.shell = shell;
+        self
+    }
     pub fn new(startup: Startup, ctx: &egui::Context) -> Self {
         let pass_exists = startup.root.join("profile.redb").exists();
         let mut model = Model::new(Scope {
@@ -231,6 +239,7 @@ impl App {
             confirm_exit: false,
             read_error: false,
             joining: false,
+            desk: Default::default(),
             logo,
             #[cfg(feature = "lab")]
             lab_drafts: Default::default(),
@@ -407,7 +416,7 @@ impl App {
         } else {
             crate::model::fixture::demo(&mut self.model, 10_000, 100_000);
         }
-        crate::model::profile::stand::load(&mut self.model, jiff::Timestamp::now().as_second());
+        crate::model::profile::stand::load(&mut self.model);
         if view.is_none() {
             self.model.ingest(
                 self.model.scope,
@@ -606,8 +615,10 @@ impl App {
         let store = local.store.clone();
         let add = !self.settings.slots.contains(&prepared.settings.active);
         // Even a panic while joining must leave no authorized screen behind.
-        self.model
-            .ingest(self.model.scope, tg::Event::Auth(Auth::Offline));
+        self.model.forget_facts();
+        self.desk.submitted(&Command::Disconnect);
+        self.desk
+            .deliver(&mut self.model, tg::Event::Auth(Auth::Offline));
         self.go(Page::Login);
         let ticket = Arc::new(());
         let consent = Arc::downgrade(&ticket);
@@ -805,6 +816,8 @@ impl App {
         #[cfg(feature = "lab")]
         if self.startup.lab {
             let scope = self.model.scope;
+            // Its answers do not come as events.
+            self.desk.count.changed = true;
             match command {
                 Command::Forward {
                     request,
@@ -856,8 +869,19 @@ impl App {
                         },
                     );
                 }
-                Command::FolderChats { ticket, .. } => {
-                    let result = Ok(Default::default());
+                Command::FolderPage { archived } => self.model.ingest(
+                    scope,
+                    tg::Event::Dialogs {
+                        archived,
+                        dialogs: vec![],
+                        more: false,
+                    },
+                ),
+                Command::FolderChats { ticket, ref peers } => {
+                    // The only one behind the list which has messages.
+                    let anna = Some(tg::PeerId(900_001)).filter(|peer| peers.contains(peer));
+                    let found = anna.map(crate::model::fixture::contact_dialog);
+                    let result = Ok((found.into_iter().collect(), vec![]));
                     self.model
                         .ingest(scope, tg::Event::FolderChats { ticket, result });
                 }
@@ -1154,6 +1178,7 @@ impl App {
             }
             return;
         }
+        self.desk.submitted(&command);
         let scope = command.failure_scope();
         let result = self
             .client
@@ -1161,35 +1186,7 @@ impl App {
             .ok_or(tg::Failure::Offline)
             .and_then(|c| c.submit(self.model.scope, command));
         if let Err(e) = result {
-            self.model.ingest(self.model.scope, scope.failed(e));
-        }
-    }
-
-    /// A hidden window is not drawn. The people who have been confirmed must be
-    /// added now, not whenever it is opened again. The same goes for a message
-    /// whose key was pressed while the one before it was still being prepared.
-    fn submit_unseen(&mut self) {
-        if self.pending.is_some()
-            || self.protection.is_some()
-            || self.shield.is_some()
-            || self.joining
-        {
-            self.model.forget_next_sends();
-            return;
-        }
-        if self.save_error {
-            self.model.forget_next_sends();
-        }
-        self.model.send_next();
-        let unseen = |command: &mut Command| {
-            matches!(
-                command,
-                Command::InviteToGroup { .. } | Command::Send { .. }
-            )
-        };
-        let next: Vec<_> = self.model.commands.extract_if(.., unseen).collect();
-        for command in next {
-            self.submit(command);
+            self.desk.deliver(&mut self.model, scope.failed(e));
         }
     }
 
@@ -1198,17 +1195,16 @@ impl App {
         // exposing reconnect so cached rows, requests and consent are revoked.
         self.client = None;
         // The next worker starts without these facts and tells only news.
-        self.model.closed_sharing.clear();
+        self.model.forget_facts();
         self.player = Default::default();
         self.login_form = Default::default();
         self.entry.zeroize();
         forget_inputs(ctx);
-        self.model
-            .ingest(self.model.scope, tg::Event::Auth(Auth::Offline));
+        let offline = tg::Event::Auth(Auth::Offline);
+        self.desk.deliver(&mut self.model, offline);
         self.overview.refresh();
         self.page = self.page.after_auth(Auth::Offline);
-        self.model
-            .ingest(self.model.scope, tg::Event::Failed(error));
+        self.desk.deliver(&mut self.model, tg::Event::Failed(error));
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -1355,7 +1351,7 @@ impl App {
                     self.entry.zeroize();
                     self.page = self.page.after_auth(*auth);
                 }
-                self.model.ingest(self.model.scope, event);
+                self.desk.deliver(&mut self.model, event);
                 if event_number == 63 {
                     ctx.request_repaint();
                 }
@@ -1672,6 +1668,7 @@ impl App {
                 .changed();
             dirty |= self.settings.theme.motion_controls(ui);
         });
+        dirty |= self.notice_settings(ui);
         dirty |= idle_lock::controls(ui, &mut self.settings.auto_lock);
         ui.strong("Безопасность сообщений");
         dirty |= self.settings.theme.streamer.controls(ui);
@@ -2191,9 +2188,13 @@ impl eframe::App for App {
             chats::message_link::interrupt(&mut self.model);
         }
         self.lock_when_idle(ctx);
+        self.follow_signals(ctx);
+        self.model.away = self.desk.screen_locked || !self.idle.attended();
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
-        if ctx.input(|i| i.viewport().close_requested())
+        if self.close_to_tray(ctx) {
+            // The program goes on without its window.
+        } else if ctx.input(|i| i.viewport().close_requested())
             && !self.joining
             && (self.job.is_some()
                 || self.wizard.busy()
@@ -2224,8 +2225,11 @@ impl eframe::App for App {
         if let Some(account) = account {
             account.apply(self, ctx);
         }
+        #[cfg(feature = "lab")]
+        self.stand_calls(ctx);
         self.connect_by_itself(ctx);
-        self.submit_unseen();
+        self.notify(ctx);
+        self.work_unseen(ctx);
         crate::contacts::tidy(ctx, &mut self.model);
         // An unlocked or imported profile may have brought its own choice.
         self.settings.theme.streamer.protect(ctx);
@@ -2246,6 +2250,9 @@ impl eframe::App for App {
         if let Some(action) = self.shield {
             self.tell_drawn();
             self.shield_ui(ui, action);
+            return;
+        }
+        if self.skip_picture(&ctx) {
             return;
         }
         #[cfg(feature = "lab")]
@@ -2500,11 +2507,7 @@ impl eframe::App for App {
         crate::contacts::window::show(&ctx, &mut self.model, p);
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
-        self.model.request_notify_defaults();
-        self.model.request_folders();
-        if let Some(wait) = self.model.folders_due() {
-            ctx.request_repaint_after(wait);
-        }
+        self.ask_about_chats(&ctx);
         self.tell_drawn();
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
@@ -2547,6 +2550,7 @@ mod tests {
     mod chat_details;
     mod chat_removal;
     mod contacts;
+    mod desktop;
     mod dialog_order;
     mod enter;
     mod expiry;
