@@ -117,7 +117,9 @@ impl Connected<'_> {
         };
         active.request = request;
 
-        let mut result = active.state.refresh(&self.wire, scope, true, &self.restrictions).await;
+        // Allocate the nested TL read sequence only for this command instead
+        // of reserving its maximum future in every Connected::execute frame.
+        let mut result = Box::pin(active.state.refresh(&self.wire, scope, true, &self.restrictions)).await;
         // Full direct rights reads contribute sharing evidence. Its normal
         // account event path consumes it before the pinned IDs can be emitted.
         self.sharing().await?;
