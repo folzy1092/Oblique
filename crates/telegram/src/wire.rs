@@ -31,8 +31,18 @@ pub(crate) enum RpcFailure {
     Invite(crate::InviteRefusal),
     /// Why there is no new channel. Only for the request which creates one.
     Channel(crate::ChannelRefusal),
+    /// Only for the request which reads files.
+    File(FileRefusal),
     NotModified,
     Other(Failure),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileRefusal {
+    /// The message has to be read again for a new reference.
+    Expired,
+    /// The file is in another data centre.
+    Elsewhere,
 }
 
 impl From<RpcFailure> for Failure {
@@ -41,7 +51,8 @@ impl From<RpcFailure> for Failure {
             RpcFailure::Migrate(_) | RpcFailure::Password => Self::Protocol,
             RpcFailure::SlowMode(seconds) => Self::FloodWait(seconds),
             RpcFailure::Invite(_) | RpcFailure::Channel(_) => Self::Denied,
-            RpcFailure::NotModified => Self::Denied,
+            RpcFailure::NotModified | RpcFailure::File(FileRefusal::Expired) => Self::Denied,
+            RpcFailure::File(FileRefusal::Elsewhere) => Self::Server,
             RpcFailure::Other(err) => err,
         }
     }
@@ -53,8 +64,26 @@ fn failure(err: InvocationError, proxy: bool, method: u32) -> RpcFailure {
         RpcFailure::Invite(reason)
     } else if let Some(reason) = crate::channel_create::refusal(method, &err) {
         RpcFailure::Channel(reason)
+    } else if let Some(reason) = file_refusal(method, &err) {
+        RpcFailure::File(reason)
     } else {
         redact(err, proxy, Some(method))
+    }
+}
+
+fn file_refusal(method: u32, err: &InvocationError) -> Option<FileRefusal> {
+    use tl::Identifiable;
+    let InvocationError::Rpc(e) = err else {
+        return None;
+    };
+    if method != tl::functions::upload::GetFile::CONSTRUCTOR_ID {
+        None
+    } else if e.code == 303 && e.is("FILE_MIGRATE") {
+        Some(FileRefusal::Elsewhere)
+    } else if e.code == 400 && e.name.starts_with("FILE_REFERENCE_") {
+        Some(FileRefusal::Expired)
+    } else {
+        None
     }
 }
 
@@ -205,9 +234,68 @@ pub(crate) type Script = Box<dyn Fn(Vec<u8>) -> Answer>;
 enum Endpoint {
     Live(Live),
     #[cfg(test)]
-    Fixture(Script),
+    Fixture(std::rc::Rc<dyn Fn(Vec<u8>) -> Answer>),
     #[cfg(test)]
-    Slow(Box<dyn Fn(Vec<u8>) -> Reply>),
+    Slow(std::rc::Rc<dyn Fn(Vec<u8>) -> Reply>),
+}
+
+/// Requests beside those of the account, on the same connection. They wait for
+/// nothing but their own answers and outlive no connection.
+#[derive(Clone)]
+pub(crate) struct Courier {
+    pub(crate) session: Arc<AccountSession>,
+    late: mpsc::UnboundedSender<Wait>,
+    way: Way,
+}
+
+#[derive(Clone)]
+enum Way {
+    Live(SenderPoolHandle, bool),
+    #[cfg(test)]
+    Fixture(std::rc::Rc<dyn Fn(Vec<u8>) -> Answer>),
+    #[cfg(test)]
+    Slow(std::rc::Rc<dyn Fn(Vec<u8>) -> Reply>),
+}
+
+impl Courier {
+    fn send<R: tl::RemoteCall + tl::Identifiable>(&self, request: &R) -> Result<Call, RpcFailure> {
+        let request = request.to_bytes();
+        let reply: Reply = match &self.way {
+            Way::Live(handle, proxy) => {
+                let dc = self.session.home_dc_id();
+                let dc = dc.map_err(|e| RpcFailure::Other(e.into()))?;
+                let (handle, proxy) = (handle.clone(), *proxy);
+                Box::pin(async move {
+                    timeout(RPC_TIMEOUT, handle.raw_invoke_in_dc(dc, request))
+                        .await
+                        .map_err(|_| RpcFailure::Other(Failure::Timeout))?
+                        .map_err(|err| failure(err, proxy, R::CONSTRUCTOR_ID))
+                })
+            }
+            #[cfg(test)]
+            Way::Fixture(script) => Box::pin(std::future::ready(script(request))),
+            #[cfg(test)]
+            Way::Slow(script) => script(request),
+        };
+        Ok(Call {
+            method: R::CONSTRUCTOR_ID,
+            reply: Some(reply),
+            late: self.late.clone(),
+        })
+    }
+
+    /// A wait which the server demands is remembered for the whole account.
+    pub(crate) async fn ask<R: tl::RemoteCall + tl::Identifiable>(
+        &self,
+        request: &R,
+    ) -> Result<R::Return, RpcFailure> {
+        let body = self.send(request)?.await;
+        if let Err(RpcFailure::Other(Failure::FloodWait(seconds))) = body {
+            let wait = (R::CONSTRUCTOR_ID, seconds, Instant::now());
+            let _ = self.late.send(wait);
+        }
+        decode(&Zeroizing::new(body?)).map_err(RpcFailure::Other)
+    }
 }
 
 pub(crate) struct Wire {
@@ -294,7 +382,7 @@ impl Wire {
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),
             answered: Cell::new(None),
-            endpoint: Endpoint::Fixture(script),
+            endpoint: Endpoint::Fixture(script.into()),
             updates,
             _keep_alive: None,
             delay: Duration::ZERO,
@@ -332,10 +420,24 @@ impl Wire {
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),
             answered: Cell::new(None),
-            endpoint: Endpoint::Slow(script),
+            endpoint: Endpoint::Slow(script.into()),
             updates,
             _keep_alive: Some(tx),
             delay: Duration::ZERO,
+        }
+    }
+
+    pub(crate) fn courier(&self) -> Courier {
+        Courier {
+            session: self.session.clone(),
+            late: self.late.0.clone(),
+            way: match &self.endpoint {
+                Endpoint::Live(live) => Way::Live(live.handle.clone(), live.proxy),
+                #[cfg(test)]
+                Endpoint::Fixture(script) => Way::Fixture(script.clone()),
+                #[cfg(test)]
+                Endpoint::Slow(script) => Way::Slow(script.clone()),
+            },
         }
     }
 
@@ -402,37 +504,11 @@ impl Wire {
         self.limits
             .check(R::CONSTRUCTOR_ID, None)
             .map_err(RpcFailure::Other)?;
-        let reply: Reply = match &self.endpoint {
-            Endpoint::Live(live) => {
-                let dc = self
-                    .session
-                    .home_dc_id()
-                    .map_err(|e| RpcFailure::Other(e.into()))?;
-                let (handle, proxy) = (live.handle.clone(), live.proxy);
-                let request = request.to_bytes();
-                Box::pin(async move {
-                    timeout(RPC_TIMEOUT, handle.raw_invoke_in_dc(dc, request))
-                        .await
-                        .map_err(|_| RpcFailure::Other(Failure::Timeout))?
-                        .map_err(|err| failure(err, proxy, R::CONSTRUCTOR_ID))
-                })
-            }
-            #[cfg(test)]
-            Endpoint::Fixture(script) => {
-                if !self.delay.is_zero() {
-                    tokio::time::sleep(self.delay).await;
-                }
-                Box::pin(std::future::ready(script(request.to_bytes())))
-            }
-            #[cfg(test)]
-            Endpoint::Slow(script) => script(request.to_bytes()),
-        };
-        let body = Call {
-            method: R::CONSTRUCTOR_ID,
-            reply: Some(reply),
-            late: self.late.0.clone(),
+        #[cfg(test)]
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
         }
-        .await;
+        let body = self.courier().send(request)?.await;
         if let Err(error @ (RpcFailure::Other(Failure::FloodWait(_)) | RpcFailure::SlowMode(_))) =
             &body
         {

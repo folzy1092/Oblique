@@ -76,6 +76,16 @@ impl Timeline {
     }
 }
 
+#[cfg(feature = "lab")]
+impl Model {
+    pub(crate) fn stand_loads(&mut self, wanted: &[oblique_telegram::WantedPicture]) {
+        for one in wanted {
+            let result = stand::load(one).ok_or(oblique_telegram::PictureFailure::Gone);
+            self.loads.told(one.picture.id(), one.file, result);
+        }
+    }
+}
+
 impl Model {
     pub(super) fn watch_preview(&mut self, expires: Option<i32>) {
         self.next_expiry = sooner(self.next_expiry, expires);

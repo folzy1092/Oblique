@@ -19,6 +19,7 @@ pub(super) fn handle(
         history_seen: 0,
         login: actor.login.clone(),
         shown: actor.shown.clone(),
+        wanted: Default::default(),
         link: actor.link.clone(),
         clock: Default::default(),
         cancelling: std::sync::atomic::AtomicUsize::new(0),

@@ -2,7 +2,7 @@
 //! The rows of one group of the offline stand, one for most kinds.
 use oblique_telegram::{
     Kind::{self, *},
-    Message, Picture, ServerClock, TextKind,
+    LoadedPicture, Message, Picture, PictureFile, ServerClock, TextKind, WantedPicture,
 };
 use std::time::Instant;
 
@@ -27,6 +27,30 @@ const HIGH: &[u8] = &[
 pub(in crate::model) fn start(clock: &ServerClock) {
     let now = jiff::Timestamp::now().as_second();
     clock.set(now.try_into().unwrap_or(i32::MAX), Instant::now());
+}
+
+/// There is no network here, so the stand draws the pictures itself: the same
+/// hills as in the previews.
+pub(in crate::model) fn load(wanted: &WantedPicture) -> Option<LoadedPicture> {
+    let (w, h) = (wanted.file.width, wanted.file.height);
+    let image = image::RgbImage::from_fn(w.into(), h.into(), |x, y| {
+        let (x, y) = (x as f32 / f32::from(w), y as f32 / f32::from(h));
+        let ground = 0.72 + 0.06 * (x * 9.).sin();
+        let hills = 0.55 + 0.1 * (x * 5. + 1.).sin();
+        let sun = ((x - 0.7).powi(2) + ((y - 0.38) * f32::from(h) / f32::from(w)).powi(2)).sqrt();
+        image::Rgb(if y > ground {
+            [26, 56, 56]
+        } else if y > hills {
+            [52, 70, 88]
+        } else if sun < 0.05 {
+            [255, 228, 176]
+        } else {
+            [250, (170. - 40. * y) as u8, (80. + 120. * y) as u8]
+        })
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut bytes, image::ImageFormat::Jpeg).ok()?;
+    Some(LoadedPicture::lab(bytes.into_inner()))
 }
 
 /// Replaces the last rows. One of them stays only for a minute.
@@ -62,10 +86,14 @@ pub(in crate::model) fn mix(rows: &mut [Message], clock: &ServerClock) {
             name: "Хор – Лето".into(),
         },
     ];
+    let picture = |id, (w, h): (u16, u16), preview, spoiler| {
+        let file = PictureFile::lab(b'x', w, h, 1);
+        Picture::lab_with_files(id, (w, h), preview, spoiler, &[file])
+    };
     let mut pictures = [
-        Picture::lab(1280, 960, WIDE, false),
-        Picture::lab(720, 1200, HIGH, false),
-        Picture::lab(300, 225, WIDE, true),
+        picture(1, (1280, 960), WIDE, false),
+        picture(2, (720, 1200), HIGH, false),
+        picture(3, (300, 225), WIDE, true),
     ]
     .into_iter();
     let start = rows.len() - kinds.len();

@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+use eframe::egui::RawInput;
+use image::{Rgb, RgbImage};
+
+const SMALL: (u16, u16) = (320, 240);
+const LARGE: (u16, u16) = (800, 600);
+
+fn file(letter: u8, (w, h): (u16, u16)) -> PictureFile {
+    PictureFile::lab(letter, w, h, 1000)
+}
+
+fn picture(id: i64, spoiler: bool) -> Arc<Picture> {
+    let files = [file(b'm', SMALL), file(b'x', LARGE)];
+    Picture::lab_with_files(id, LARGE, &[], spoiler, &files)
+}
+
+fn jpeg((w, h): (u16, u16)) -> Vec<u8> {
+    let mut bytes = Cursor::new(Vec::new());
+    let image = RgbImage::from_fn(w.into(), h.into(), |x, _| Rgb([(x % 251) as u8, 90, 60]));
+    image
+        .write_to(&mut bytes, image::ImageFormat::Jpeg)
+        .unwrap();
+    bytes.into_inner()
+}
+
+struct Screen {
+    ctx: Context,
+    loads: Loads,
+    states: Vec<State>,
+    sizes: Vec<Option<[usize; 2]>>,
+}
+
+impl Screen {
+    fn new() -> Self {
+        Self {
+            ctx: Context::default(),
+            loads: Loads::default(),
+            states: vec![],
+            sizes: vec![],
+        }
+    }
+
+    /// Draws the pictures from top to bottom at this width.
+    fn draw(&mut self, pictures: &[&Arc<Picture>], width: f32) -> Vec<WantedPicture> {
+        let (ctx, mut wanted) = (self.ctx.clone(), vec![]);
+        (self.states, self.sizes) = (vec![], vec![]);
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            self.loads.begin(ui.ctx());
+            for (id, picture) in (1..).zip(pictures) {
+                let row = (PeerId(7), MessageId(id));
+                let area = vec2(width, width * 0.75);
+                let (texture, state) = self.loads.draw(ui.ctx(), row, picture, area);
+                self.sizes.push(texture.map(|t| t.resolution()));
+                self.states.push(state);
+            }
+            wanted = self.loads.wanted(ui.ctx());
+        });
+        out.textures_delta.clear();
+        wanted
+    }
+
+    fn wait(&mut self, millis: u64) {
+        self.loads.ahead += Duration::from_millis(millis);
+    }
+
+    /// Long enough on the screen to be asked for.
+    fn look(&mut self, pictures: &[&Arc<Picture>], width: f32) -> Vec<WantedPicture> {
+        self.draw(pictures, width);
+        self.wait(200);
+        self.draw(pictures, width)
+    }
+
+    fn answer(&mut self, wanted: &WantedPicture) {
+        let bytes = jpeg((wanted.file.width, wanted.file.height));
+        let loaded = Ok(LoadedPicture::lab(bytes));
+        self.loads.told(wanted.picture.id(), wanted.file, loaded);
+    }
+
+    fn fail(&mut self, wanted: &WantedPicture, failure: PictureFailure) {
+        self.loads
+            .told(wanted.picture.id(), wanted.file, Err(failure));
+    }
+
+    /// Frames until nothing is being decoded.
+    fn settle(&mut self, pictures: &[&Arc<Picture>], width: f32) -> Vec<WantedPicture> {
+        for _ in 0..2000 {
+            let wanted = self.draw(pictures, width);
+            if self.loads.decoding.is_none() {
+                return wanted;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("decoding does not end")
+    }
+
+    fn held(&self) -> (usize, usize) {
+        let photos = self.loads.photos.values();
+        let files = photos.clone().map(Photo::file_bytes).sum();
+        (files, photos.map(Photo::texture_bytes).sum())
+    }
+}
+
+fn ids(wanted: &[WantedPicture]) -> Vec<i32> {
+    wanted.iter().map(|w| w.message.0).collect()
+}
+
+#[test]
+fn a_look_loads_the_newest_first_and_scrolling_past_loads_nothing() {
+    let (a, b, c) = (picture(1, false), picture(2, false), picture(3, false));
+    let mut s = Screen::new();
+    assert!(s.draw(&[&a, &b], 400.).is_empty());
+    s.wait(140);
+    assert!(s.draw(&[&a, &b, &c], 400.).is_empty());
+    s.wait(20);
+    assert_eq!(ids(&s.draw(&[&a, &b, &c], 400.)), [2, 1]);
+    s.wait(200);
+    let wanted = s.draw(&[&a, &b, &c], 400.);
+    assert_eq!(ids(&wanted), [3, 2, 1]);
+    assert!(
+        wanted
+            .iter()
+            .all(|w| w.peer == PeerId(7) && w.file == file(b'm', SMALL))
+    );
+    // Back after it has left: the look begins again.
+    s.draw(&[&a], 400.);
+    s.draw(&[&a], 400.);
+    assert_eq!(ids(&s.draw(&[&a, &b], 400.)), [1]);
+}
+
+#[test]
+fn a_loaded_picture_is_shown_in_the_size_of_its_place() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.);
+    s.answer(&wanted[0]);
+    assert!(s.settle(&[&a], 200.).is_empty());
+    s.draw(&[&a], 200.);
+    assert_eq!(s.sizes, [Some([200, 150])]);
+    assert!(s.states[0].word.is_none() && s.states[0].hint.is_none());
+    // A little wider: the same texture. Much wider: another file, and the old
+    // texture until it comes.
+    assert!(s.settle(&[&a], 240.).is_empty());
+    assert_eq!(s.sizes, [Some([200, 150])]);
+    assert!(s.settle(&[&a], 300.).is_empty());
+    s.draw(&[&a], 300.);
+    assert_eq!(s.sizes, [Some([300, 225])]);
+    let wanted = s.draw(&[&a], 700.);
+    assert!(wanted[0].file == file(b'x', LARGE) && s.sizes[0].is_some());
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 700.);
+    s.draw(&[&a], 700.);
+    assert_eq!(s.sizes, [Some([700, 525])]);
+    // The file has hardly more than that.
+    assert!(s.settle(&[&a], 2000.).is_empty());
+    assert_eq!(s.sizes, [Some([700, 525])]);
+}
+
+#[test]
+fn the_same_picture_twice_is_loaded_once_for_the_larger_place() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    for _ in 0..2 {
+        let ctx = s.ctx.clone();
+        let mut wanted = vec![];
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            s.loads.begin(ui.ctx());
+            for (id, width) in [(1, 200.), (2, 700.), (3, 100.)] {
+                let row = (PeerId(7), MessageId(id));
+                s.loads.draw(ui.ctx(), row, &a, vec2(width, width * 0.75));
+            }
+            wanted = s.loads.wanted(ui.ctx());
+        });
+        out.textures_delta.clear();
+        s.wait(200);
+        if let [one] = wanted.as_slice() {
+            assert!(one.message == MessageId(2) && one.file == file(b'x', LARGE));
+        } else {
+            assert!(wanted.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_texture_goes_after_a_while_and_comes_back_without_the_network() {
+    let (a, b) = (picture(1, false), picture(2, false));
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.);
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 200.);
+    s.wait(29_000);
+    s.draw(&[&b], 200.);
+    assert!(s.held().1 > 0);
+    s.wait(1_100);
+    s.loads.tidy(&s.ctx.clone());
+    assert_eq!(s.held().1, 0);
+    assert!(s.held().0 > 0);
+    assert!(s.settle(&[&a], 200.).is_empty());
+    s.draw(&[&a], 200.);
+    assert!(s.sizes[0].is_some());
+}
+
+#[test]
+fn a_picture_goes_with_its_last_message() {
+    let (a, b) = (picture(1, false), picture(2, false));
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a, &b], 200.);
+    s.answer(&wanted[0]);
+    s.answer(&wanted[1]);
+    s.settle(&[&a, &b], 200.);
+    s.settle(&[&a, &b], 200.);
+    drop(wanted);
+    // A new page brings the same photograph in another row.
+    drop(a);
+    let again = picture(1, false);
+    assert!(s.draw(&[&again, &b], 200.).is_empty());
+    assert!(s.sizes.iter().all(|size| size.is_some()));
+    drop(b);
+    s.draw(&[&again], 200.);
+    assert_eq!(s.loads.photos.len(), 1);
+    // Not on the screen, and in a window which is not drawn at all.
+    s.draw(&[], 200.);
+    s.draw(&[], 200.);
+    drop(again);
+    s.loads.tidy(&s.ctx.clone());
+    assert!(s.loads.photos.is_empty());
+}
+
+#[test]
+fn a_late_answer_for_a_deleted_message_is_dropped() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.).remove(0);
+    let (id, file) = (wanted.picture.id(), wanted.file);
+    drop((wanted, a));
+    s.loads.told(id, file, Ok(LoadedPicture::lab(jpeg(SMALL))));
+    assert_eq!(s.held(), (0, 0));
+}
+
+#[test]
+fn memory_is_limited_and_the_screen_goes_first() {
+    let all: Vec<_> = (1..=24).map(|id| picture(id, false)).collect();
+    let mut s = Screen::new();
+    for (index, one) in all.iter().enumerate() {
+        let wanted = s.look(&[one], 800.);
+        let mut bytes = jpeg(LARGE);
+        bytes.resize(400 * 1024, 0);
+        let loaded = Ok(LoadedPicture::lab(bytes));
+        s.loads.told(one.id(), wanted[0].file, loaded);
+        s.settle(&[one], 800.);
+        s.draw(&[one], 800.);
+        assert!(s.sizes[0].is_some(), "{index}");
+        let (files, textures) = s.held();
+        // One more until the next frame.
+        assert!(files <= FILES + 400 * 1024 && textures <= TEXTURES + 1_920_000);
+    }
+    s.draw(&[], 800.);
+    let (files, textures) = s.held();
+    assert!((FILES - 400 * 1024..=FILES).contains(&files));
+    assert!((TEXTURES - 1_920_000..=TEXTURES).contains(&textures));
+    // All of them at once: the lower ones are sharp, the others stay blurred.
+    let shown: Vec<_> = all[..15].iter().collect();
+    for _ in 0..30 {
+        let wanted = s.look(&shown, 800.);
+        if let Some(want) = wanted.first() {
+            s.answer(want);
+        }
+        s.settle(&shown, 800.);
+    }
+    s.draw(&shown, 800.);
+    let sharp: Vec<_> = s.sizes.iter().map(Option::is_some).collect();
+    assert_eq!(sharp, [[false; 2].as_slice(), &[true; 13]].concat());
+    assert!(s.held().1 <= TEXTURES);
+}
+
+#[test]
+fn trouble_is_retried_three_times_and_then_only_by_a_click() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let mut wanted = s.look(&[&a], 200.);
+    for seconds in [5, 30, 120] {
+        s.fail(&wanted[0], PictureFailure::Later);
+        assert!(s.draw(&[&a], 200.).is_empty());
+        assert_eq!(s.states[0].action, Some(Action::Again));
+        s.wait(seconds * 1000 - 100);
+        assert!(s.draw(&[&a], 200.).is_empty());
+        s.wait(200);
+        wanted = s.draw(&[&a], 200.);
+        assert_eq!(wanted.len(), 1);
+    }
+    s.fail(&wanted[0], PictureFailure::Later);
+    s.wait(3_600_000);
+    assert!(s.look(&[&a], 200.).is_empty());
+    s.loads.click(a.id(), Action::Again);
+    let wanted = s.draw(&[&a], 200.);
+    assert_eq!(wanted.len(), 1);
+    // The click begins a new series.
+    s.fail(&wanted[0], PictureFailure::Later);
+    s.wait(5_100);
+    assert_eq!(s.draw(&[&a], 200.).len(), 1);
+}
+
+#[test]
+fn what_telegram_does_not_give_is_not_asked_for_again() {
+    for failure in [PictureFailure::Gone, PictureFailure::Elsewhere] {
+        let a = picture(1, false);
+        let mut s = Screen::new();
+        let wanted = s.look(&[&a], 200.);
+        s.fail(&wanted[0], failure);
+        s.wait(3_600_000);
+        assert!(s.look(&[&a], 200.).is_empty());
+        s.draw(&[], 200.);
+        s.wait(3_600_000);
+        assert!(s.look(&[&a], 200.).is_empty());
+        assert!(s.states[0].action.is_none() && s.states[0].word.is_none());
+        assert!(
+            s.states[0]
+                .hint
+                .unwrap()
+                .starts_with("Виден только предпросмотр")
+        );
+    }
+}
+
+#[test]
+fn a_file_which_is_no_picture_ends_there() {
+    let a = picture(1, false);
+    let mut cut = jpeg(SMALL);
+    cut.truncate(20);
+    for bytes in [vec![0xff, 0xd8, 0xff], cut, vec![7; 5000]] {
+        let mut s = Screen::new();
+        let wanted = s.look(&[&a], 200.);
+        let loaded = Ok(LoadedPicture::lab(bytes));
+        s.loads.told(a.id(), wanted[0].file, loaded);
+        s.settle(&[&a], 200.);
+        assert!(s.look(&[&a], 200.).is_empty());
+        assert_eq!(s.held(), (0, 0));
+        assert!(s.states[0].hint.unwrap().contains("не отдал"));
+    }
+}
+
+#[test]
+fn a_spoiler_waits_for_a_click() {
+    let a = picture(1, true);
+    let mut s = Screen::new();
+    assert!(s.look(&[&a], 200.).is_empty());
+    assert_eq!(s.states[0].action, Some(Action::Open));
+    s.loads.click(a.id(), Action::Open);
+    let wanted = s.draw(&[&a], 200.);
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 200.);
+    s.draw(&[&a], 200.);
+    assert!(s.sizes[0].is_some() && s.states[0].action.is_none());
+    // It stays open while its message is there.
+    s.draw(&[], 200.);
+    s.wait(3_600_000);
+    s.settle(&[&a], 200.);
+    s.draw(&[&a], 200.);
+    assert!(s.sizes[0].is_some());
+}
+
+#[test]
+fn a_loaded_spoiler_is_not_shown_through_another_message() {
+    // The same photograph without and with a spoiler.
+    let (open, closed) = (picture(1, false), picture(1, true));
+    let mut s = Screen::new();
+    let wanted = s.look(&[&open], 200.);
+    s.answer(&wanted[0]);
+    s.settle(&[&open], 200.);
+    drop(open);
+    s.settle(&[&closed], 200.);
+    s.draw(&[&closed], 200.);
+    assert_eq!(s.sizes, [None]);
+    assert_eq!(s.states[0].action, Some(Action::Open));
+}
+
+#[test]
+fn by_hand_nothing_is_loaded_before_a_click() {
+    let (a, b) = (picture(1, false), picture(2, false));
+    let mut s = Screen::new();
+    s.loads.by_hand = true;
+    assert!(s.look(&[&a, &b], 200.).is_empty());
+    assert_eq!(s.states[0].action, Some(Action::Load));
+    assert_eq!(s.states[0].word, Some("Загрузить"));
+    s.loads.click(a.id(), Action::Load);
+    assert_eq!(ids(&s.draw(&[&a, &b], 200.)), [1]);
+    assert!(s.states[0].word.is_none());
+    s.wait(1_100);
+    s.draw(&[&a, &b], 200.);
+    assert_eq!(s.states[0].word, Some("Загрузка…"));
+    assert!(s.states[0].action.is_none());
+}
+
+#[test]
+fn nothing_is_left_of_a_hidden_picture() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.);
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 200.);
+    s.loads.hide(&a);
+    assert_eq!(s.held(), (0, 0));
+    assert!(s.loads.wanted(&s.ctx.clone()).is_empty());
+}
+
+#[test]
+fn a_picture_without_a_usable_file_says_so() {
+    let a = Picture::lab(800, 600, &[], false);
+    let mut s = Screen::new();
+    assert!(s.look(&[&a], 200.).is_empty());
+    assert!(s.states[0].hint.unwrap().contains("слишком большая"));
+}
+
+#[test]
+fn a_decoder_takes_no_giant_and_keeps_proportions() {
+    assert_eq!(
+        decode(&jpeg((800, 600)), (430, 323)).unwrap().resolution(),
+        [431, 323]
+    );
+    assert_eq!(
+        decode(&jpeg((800, 600)), (790, 590)).unwrap().resolution(),
+        [800, 600]
+    );
+    assert_eq!(
+        decode(&jpeg((900, 9)), (90, 1)).unwrap().resolution(),
+        [100, 1]
+    );
+    assert!(decode(&jpeg((1280, 1280)), (10, 10)).is_some());
+    assert!(decode(&jpeg((1281, 10)), (10, 10)).is_none());
+    assert!(decode(&jpeg((10, 1281)), (10, 10)).is_none());
+}

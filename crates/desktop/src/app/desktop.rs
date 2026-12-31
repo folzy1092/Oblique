@@ -538,7 +538,7 @@ impl App {
         if unseen {
             // Nobody is on the screen, so no visit has to wake the window.
             if std::mem::take(&mut self.model.drawn) != [None; 2] {
-                self.tell_drawn();
+                self.tell_drawn(ctx);
             }
             self.ask_about_chats(ctx);
             self.model
@@ -565,7 +565,7 @@ impl App {
         if !self.desk.hidden {
             return false;
         }
-        self.tell_drawn();
+        self.tell_drawn(ctx);
         if self.job.is_some() || self.wizard.busy() {
             // A panicking worker may not get to issue a repaint.
             ctx.request_repaint_after(Duration::from_millis(150));

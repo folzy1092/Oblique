@@ -1139,6 +1139,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut last = None;
     let mut reply = None;
     let mut clicked = None;
+    let mut press = None;
     let mut open_poll = None;
     let mut save = None;
     let mut forward_id = None;
@@ -1318,6 +1319,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if message.counts() && !t.restore {
                 last = Some(message.id);
             }
+            let place = picture.map(|rect| rect.translate(bubble.min.to_vec2()));
+            let (mut sharp, mut state) = (None, photo::State::default());
+            if let (Some(rect), Some(picture)) = (place, photo::of(message)) {
+                if veiled {
+                    m.loads.hide(picture);
+                } else {
+                    let row = (peer, message.id);
+                    (sharp, state) = m.loads.draw(ui.ctx(), row, picture, rect.size());
+                }
+            }
             let response = ui.interact(
                 bubble,
                 ui.scope_id().with(("message", m.scope, peer, message.id)),
@@ -1337,7 +1348,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     None => text,
                 };
                 egui::WidgetInfo::labeled(
-                    if message.document.is_some()
+                    if state.action.is_some()
+                        || message.document.is_some()
                         || message.text_kind == oblique_telegram::TextKind::Poll
                     {
                         egui::Role::Button
@@ -1349,10 +1361,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 )
             });
             let hovered = response.hovered();
-            let response = if picture.is_some() && !veiled {
-                response.on_hover_text(photo::HINT)
-            } else {
-                response
+            let response = match state.hint {
+                Some(hint) => response.on_hover_text(hint),
+                None => response,
             };
             if let Some(strip) = &reactions {
                 ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -1445,7 +1456,17 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     ui.close();
                 }
             });
-            if response.clicked_by(egui::PointerButton::Primary)
+            let pressed = response.interact_pointer_pos();
+            let on_picture = place
+                .zip(pressed)
+                .is_none_or(|(rect, at)| rect.contains(at));
+            if let Some(action) = state.action
+                && response.clicked()
+                && on_picture
+                && let Some(picture) = photo::of(message)
+            {
+                press = Some((picture.id(), action));
+            } else if response.clicked_by(egui::PointerButton::Primary)
                 && message.text_kind != oblique_telegram::TextKind::Poll
             {
                 clicked = Some((index, response));
@@ -1464,8 +1485,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             let highlight = (highlighted == Some(message.id.0)).then_some(p.primary);
             let shape = bubbles::shape(message, joined, edge.joined, p.bubble_radius, theme);
             let painter = ui.painter_at(bubble);
-            if let (Some(rect), Some(picture)) = (picture, photo::of(message)) {
-                let rect = rect.translate(bubble.min.to_vec2());
+            if let (Some(rect), Some(picture)) = (place, photo::of(message)) {
                 let framed = photo::Framed {
                     picture,
                     rect,
@@ -1474,6 +1494,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     colors,
                     highlight,
                     veiled,
+                    sharp,
+                    word: state.word,
                 };
                 framed.paint(ui.painter(), &mut m.previews, &p);
                 // The time covers the picture only when somebody looks for it.
@@ -1532,6 +1554,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     if let Some(id) = open_poll {
         poll::begin(m, peer, id);
+    }
+    if let Some((photo, action)) = press {
+        m.loads.click(photo, action);
+        ui.ctx().request_repaint();
     }
     if let Some((index, response)) = clicked {
         double_click::handle(m, peer, index, &response, theme);
@@ -1965,6 +1991,7 @@ pub fn render(
     m.previews.begin();
     m.guard.enabled = s.paste_guard;
     m.enter_sends = s.enter_sends;
+    m.loads.by_hand = s.photos_by_hand;
     if let Some(wait) = m.settle_profile(s.profile, ui.input(|i| i.time)) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(wait));
