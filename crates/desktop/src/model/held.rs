@@ -158,7 +158,7 @@ impl Model {
         self.clock.now().max(slept)
     }
 
-    pub(super) fn is_open(&self, peer: PeerId) -> bool {
+    pub(crate) fn is_open(&self, peer: PeerId) -> bool {
         self.primary == Some(peer) || self.secondary == Some(peer)
     }
 

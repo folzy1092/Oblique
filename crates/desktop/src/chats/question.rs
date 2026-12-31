@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the questions before something is deleted have in common: they wait for
 //! a deliberate answer, and the same events of the program end them.
-use super::removal;
+use super::{deletion, removal};
 use crate::{
     model::{Model, short_line},
     streamer::Hide,
@@ -104,31 +104,40 @@ pub(super) fn pressed(ctx: &Context, response: &Response) -> bool {
 /// Another page is shown. A question is withdrawn, but a request goes on.
 pub(crate) fn close(m: &mut Model) {
     removal::close(m);
+    deletion::close(m);
 }
 
 /// The screen is being locked or the account changed. This also stops a request
 /// which has not been sent yet, and the worker says whether it was in time.
 pub(crate) fn withdraw(m: &mut Model) {
     removal::withdraw(m);
+    deletion::withdraw(m);
 }
 
 /// The connection or the model is gone, and with it the answer.
 pub(crate) fn cancel(m: &mut Model) {
     removal::cancel(m);
+    deletion::cancel(m);
 }
 
 /// Why another account or the import has to wait for an answer.
 pub(crate) fn busy(m: &Model) -> Option<&'static str> {
-    let removal = m.removal.as_ref().is_some_and(|r| r.busy());
-    removal.then_some(removal::WAIT)
+    if m.removal.as_ref().is_some_and(|r| r.busy()) {
+        Some(removal::WAIT)
+    } else {
+        let deletion = m.deletion.as_ref().is_some_and(|d| d.busy());
+        deletion.then_some(deletion::WAIT)
+    }
 }
 
 /// What a question names has changed.
 pub(crate) fn revoke(m: &mut Model) {
     removal::revoke(m);
+    deletion::revoke(m);
 }
 
 /// The notice of an account comes back after a lock or a change of the account.
 pub(crate) fn recalled(m: &mut Model) {
     removal::recalled(m);
+    deletion::recalled(m);
 }

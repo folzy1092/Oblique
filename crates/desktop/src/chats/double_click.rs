@@ -35,6 +35,7 @@ pub(super) fn handle(m: &mut Model, peer: PeerId, index: usize, response: &Respo
         || m.guard.pending.is_some()
         || m.details.is_some()
         || m.split_pick
+        || m.deletion.as_ref().is_some_and(|d| d.visible())
         || !ctx.input(super::active_window)
         || ctx.memory(|mem| mem.top_modal_layer().is_some())
         || egui::Popup::is_any_open(ctx)
@@ -363,7 +364,7 @@ mod tests {
             };
             assert!(visible("Ответить"));
             assert_eq!(visible("Изменить…"), kind != TextKind::Other);
-            assert_eq!(visible("Удалить у меня…"), kind != TextKind::Other);
+            assert!(visible("Удалить…"));
             assert!(chat.model.replies.is_empty() && chat.model.change.is_none());
         }
     }

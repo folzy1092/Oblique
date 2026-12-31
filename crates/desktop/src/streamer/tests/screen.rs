@@ -152,6 +152,7 @@ impl Screen {
             let route = chats::render(ui, m, s, p, &mut Default::default());
             saved |= matches!(route, Some(chats::Route::Save));
             crate::actions::confirm(&ctx, m, p);
+            chats::deletion::show(&ctx, m, p);
         });
         self.saved |= saved;
         self.text.clear();
@@ -266,7 +267,10 @@ const PLACES: [(&str, Setup); 12] = [
             },
         );
     }),
-    ("delete", |x| change(x, Operation::Delete)),
+    ("delete", |x| {
+        chats::deletion::ask(&mut x.m, PEER, MessageId(4));
+        assert!(x.m.deletion.is_some());
+    }),
     ("replace", |x| change(x, Operation::Replace)),
 ];
 

@@ -1099,10 +1099,7 @@ impl App {
                                 row.peer == peer
                                     && row.id == id
                                     && row.text == *expected
-                                    && crate::actions::Change::eligible(
-                                        row,
-                                        crate::actions::Operation::Edit,
-                                    )
+                                    && crate::actions::Change::eligible(row)
                             })
                         });
                     let result = if valid {
@@ -1135,24 +1132,8 @@ impl App {
                         self.model.ingest(scope, tg::Event::Message(row));
                     }
                 }
-                Command::DeleteForMe {
-                    peer,
-                    id,
-                    ref expected,
-                } => {
-                    if self.model.timelines.get(&peer).is_some_and(|t| {
-                        t.rows
-                            .iter()
-                            .any(|v| v.id == id && v.outgoing && v.text == *expected)
-                    }) {
-                        self.model.ingest(
-                            scope,
-                            tg::Event::Deleted {
-                                peer: Some(peer),
-                                ids: vec![id],
-                            },
-                        );
-                    }
+                Command::CheckDeletion { .. } | Command::DeleteMessages { .. } => {
+                    crate::chats::deletion::stand(&mut self.model, &command);
                 }
                 Command::Archive { peer, archived } => self
                     .model
@@ -2568,6 +2549,7 @@ impl eframe::App for App {
             self.connection_line(&ctx, p);
             crate::actions::confirm(&ctx, &mut self.model, p);
             crate::chats::removal::show(&ctx, &mut self.model, p);
+            crate::chats::deletion::show(&ctx, &mut self.model, p);
             crate::chats::links::show(&ctx, &mut self.model, p);
             crate::chats::links::open_chosen(&ctx, &mut self.model, self.startup.lab);
             crate::contacts::new_group::report(&ctx, &mut self.model, p);
@@ -2675,6 +2657,7 @@ mod tests {
     mod chat_details;
     mod chat_removal;
     mod contacts;
+    mod deletion;
     mod desktop;
     mod dialog_order;
     mod enter;

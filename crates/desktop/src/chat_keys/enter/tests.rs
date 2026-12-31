@@ -492,7 +492,7 @@ fn a_waiting_press_dies_with_everything_it_was_meant_for() {
             let row = s.m.timelines[&PEER]
                 .rows
                 .iter()
-                .find(|row| crate::actions::Change::eligible(row, crate::actions::Operation::Edit));
+                .find(|row| crate::actions::Change::eligible(row));
             let row = row.unwrap().clone();
             s.m.change =
                 crate::actions::Change::new(s.m.scope, &row, crate::actions::Operation::Edit);

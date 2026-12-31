@@ -186,10 +186,10 @@ impl Chat {
         let items = [
             "Ответить",
             "Изменить…",
-            "Удалить у меня…",
             "Переслать…",
             "Снимок сообщения…",
             "Копировать",
+            "Удалить…",
         ];
         let found = |item: &&str| self.names.iter().any(|(name, ..)| name == item);
         let found = items.into_iter().filter(found).map(str::to_owned).collect();
@@ -311,11 +311,14 @@ fn the_menu_of_a_protected_row_offers_no_way_out() {
         row(4, Kind::Gif, "Можно взять"),
         row(5, Kind::Gif, ""),
     ]);
-    assert_eq!(chat.menu("Свободно").len(), 6);
-    assert_eq!(chat.menu("Закрыто"), ["Ответить"]);
-    assert_eq!(chat.menu("Фотография\nПодпись"), ["Ответить"]);
-    assert_eq!(chat.menu("GIF\nМожно взять"), ["Ответить", "Копировать"]);
-    assert_eq!(chat.menu("GIF"), ["Ответить"]);
+    // The first line of a chat cannot be deleted.
+    assert_eq!(chat.menu("Свободно").len(), 5);
+    let (reply, delete) = ("Ответить", "Удалить…");
+    assert_eq!(chat.menu("Закрыто"), [reply, delete]);
+    assert_eq!(chat.menu("Фотография\nПодпись"), [reply, delete]);
+    let copy = [reply, "Копировать", delete];
+    assert_eq!(chat.menu("GIF\nМожно взять"), copy);
+    assert_eq!(chat.menu("GIF"), [reply, delete]);
 }
 
 #[test]
@@ -356,7 +359,7 @@ fn no_panel_accepts_a_protected_row() {
         chats::shot::begin(m, PEER, id);
         assert_eq!(m.shot.take().is_some(), allowed);
         let row = &m.timelines[&PEER].rows[id.0 as usize - 1];
-        for operation in [Operation::Edit, Operation::Replace, Operation::Delete] {
+        for operation in [Operation::Edit, Operation::Replace] {
             assert_eq!(Change::new(m.scope, row, operation).is_some(), allowed);
         }
     }
