@@ -34,7 +34,26 @@ fn or_plain(strict: io::Result<()>, plain: impl FnOnce() -> io::Result<()>) -> i
     }
 }
 
-pub fn mark(_: &Path) -> io::Result<()> {
+/// Tell macOS that the file comes from the internet. Gatekeeper then checks a
+/// program in it. The rename takes the mark along.
+#[cfg(target_os = "macos")]
+pub fn mark(file: &File, _: &Path) -> io::Result<()> {
+    use rustix::fs::{XattrFlags, fsetxattr};
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    // Flags, time and program, as browsers write it.
+    let mark = format!("0081;{:08x};Oblique;", now.as_secs());
+    match fsetxattr(file, QUARANTINE, mark.as_bytes(), XattrFlags::empty()) {
+        // Some network drives have no attributes.
+        Err(Errno::NOTSUP) => Ok(()),
+        done => Ok(done?),
+    }
+}
+
+#[cfg(target_os = "macos")]
+const QUARANTINE: &str = "com.apple.quarantine";
+
+#[cfg(not(target_os = "macos"))]
+pub fn mark(_: &File, _: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -124,6 +143,27 @@ mod tests {
         // Not a plain file.
         let null = Path::new("/dev/null");
         assert!(identity(&File::open(null).unwrap(), null).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gatekeeper_finds_its_mark_before_the_first_byte_and_after_the_rename() {
+        let mark_of = |path: &Path| {
+            let mut mark = [0; 128];
+            let long = rustix::fs::getxattr(path, QUARANTINE, &mut mark).unwrap();
+            String::from_utf8(mark[..long].to_vec()).unwrap()
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let mut stage = crate::Stage::create(folder.path(), 3).unwrap();
+        let part = folder.path().join(stage.keep().unwrap().part);
+        assert_eq!(fs::metadata(&part).unwrap().len(), 0);
+        let mark = mark_of(&part);
+        assert!(
+            mark.starts_with("0081;") && mark.contains(";Oblique;"),
+            "{mark}"
+        );
+        stage.append(b"abc").unwrap();
+        assert_eq!(mark_of(&stage.publish("a.dmg").unwrap().path), mark);
     }
 
     #[test]

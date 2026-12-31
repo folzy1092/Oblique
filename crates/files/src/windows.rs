@@ -27,7 +27,7 @@ pub fn sync(file: &File) -> io::Result<()> {
 
 /// Tell Windows that the file comes from the internet. SmartScreen and Office
 /// look at this before they open it. The rename takes the mark along.
-pub fn mark(stage: &Path) -> io::Result<()> {
+pub fn mark(_: &File, stage: &Path) -> io::Result<()> {
     if unwanted(POLICY) {
         return Ok(());
     }
@@ -138,13 +138,13 @@ mod tests {
     fn a_mark_which_a_scanner_holds_up_is_no_missing_stream() {
         let folder = tempdir().unwrap();
         let file = folder.path().join("a");
-        fs::write(&file, "").unwrap();
-        mark(&file).unwrap();
+        let open = File::create(&file).unwrap();
+        mark(&open, &file).unwrap();
         let mut stream = file.clone().into_os_string();
         stream.push(":Zone.Identifier");
         let mut options = File::options();
         let _scanner = options.read(true).share_mode(0).open(stream).unwrap();
-        assert!(held(&mark(&file).unwrap_err()));
+        assert!(held(&mark(&open, &file).unwrap_err()));
     }
 
     #[test]

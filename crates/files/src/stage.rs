@@ -46,7 +46,7 @@ impl Stage {
         let mut options = File::options();
         let file = options.write(true).create_new(true).open(&path);
         let file = file.map_err(fail)?;
-        let made = system::mark(&path).and_then(|()| system::identity(&file, &path));
+        let made = system::mark(&file, &path).and_then(|()| system::identity(&file, &path));
         drop(file);
         let stage = made.map_err(fail).and_then(|file| {
             let done = 0;
