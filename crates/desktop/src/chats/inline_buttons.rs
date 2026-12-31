@@ -148,6 +148,7 @@ fn still_current(model: &crate::model::Model, l: &CopyLease, require_drawn: bool
     if model.scope != k.scope
         || pane != Some(k.peer)
         || (require_drawn && model.drawn[usize::from(k.secondary)] != Some(k.peer))
+        || model.waits_for(k.peer, k.message).is_some()
         || !super::may_copy(model, k.peer)
         || !model
             .dialog(k.peer)
@@ -177,7 +178,7 @@ pub(crate) fn reconcile_inline_copy(
     model: &crate::model::Model,
     require_drawn: bool,
 ) {
-    if !inline_copy_modal_free(model) {
+    if !model.online() || !inline_copy_modal_free(model) {
         revoke_inline_copy(ctx);
         return;
     }
@@ -196,6 +197,8 @@ pub(crate) fn reconcile_inline_copy(
 /// sharing/group facts in one event. Later reopening cannot resurrect a lease.
 pub(crate) fn inline_copy_before_event(ctx: &egui::Context, event: &oblique_telegram::Event) {
     let denies = |l: CopyLease| match event {
+        oblique_telegram::Event::Repairing => true,
+        oblique_telegram::Event::Auth(auth) => *auth != oblique_telegram::Auth::Authorized,
         oblique_telegram::Event::Sharing(rows) => rows
             .iter()
             .any(|(peer, closed)| *peer == l.identity.peer && *closed),

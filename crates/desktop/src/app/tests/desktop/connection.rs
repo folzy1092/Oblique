@@ -41,6 +41,13 @@ fn lost(told: &Told) -> bool {
 
 #[test]
 fn a_break_which_the_worker_repairs_is_only_seen_at_the_icon() {
+    // Whether the chats stay on the screen makes no difference here.
+    for event in [Update::Auth(Auth::Offline), Update::Repairing] {
+        repaired(event);
+    }
+}
+
+fn repaired(event: Update) {
     let temp = tempfile::tempdir().unwrap();
     let (mut lab, stand) = away(&temp);
     let waiting = |demanded| tg::Link::Waiting {
@@ -49,7 +56,7 @@ fn a_break_which_the_worker_repairs_is_only_seen_at_the_icon() {
         demanded,
     };
     worker(&mut lab, waiting(false));
-    deliver(&mut lab, Update::Auth(Auth::Offline));
+    deliver(&mut lab, event);
     for (error, link) in [
         (Failure::Timeout, waiting(false)),
         (Failure::Offline, tg::Link::Working),
@@ -194,6 +201,40 @@ fn a_refused_sign_out_is_no_sign_out() {
 }
 
 #[test]
+fn a_disconnect_which_meets_the_break_is_idle_without_an_alarm() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, stand) = away(&temp);
+    lab.app.desk.submitted(&Command::Disconnect);
+    // The worker has already given up its attempts when this is read.
+    worker(&mut lab, tg::Link::Idle);
+    deliver(&mut lab, Update::Repairing);
+    unseen(&mut lab, Unseen::Hidden);
+    assert_eq!((stand.look().link, stand.take()), (Link::Broken, vec![]));
+    deliver(&mut lab, Update::Auth(Auth::Offline));
+    unseen(&mut lab, Unseen::Hidden);
+    let look = stand.look();
+    assert_eq!((look.link, look.unread), (Link::Idle, 0));
+    assert_eq!(stand.take(), []);
+}
+
+#[test]
+fn a_sign_out_cut_off_by_the_break_leaves_the_notifications() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, stand) = away(&temp);
+    lab.app.desk.submitted(&Command::Logout);
+    assert!(lab.app.desk.signs_out());
+    deliver(&mut lab, Update::Repairing);
+    assert!(!lab.app.desk.signs_out());
+    // Later the worker gives up. The messages are still unread.
+    worker(&mut lab, tg::Link::Idle);
+    deliver(&mut lab, Update::Auth(Auth::Offline));
+    unseen(&mut lab, Unseen::Hidden);
+    assert_eq!(stand.look().link, Link::Lost);
+    let told = stand.take();
+    assert!(told.len() == 1 && lost(&told[0]), "{told:?}");
+}
+
+#[test]
 fn the_number_does_not_depend_on_the_loaded_pages() {
     let temp = tempfile::tempdir().unwrap();
     let (mut lab, stand) = away(&temp);
@@ -260,8 +301,11 @@ fn a_hidden_window_reads_the_whole_list() {
         assert!(wait <= Duration::from_secs(2), "{wait:?}");
         thread::sleep(wait);
     }
-    // Then there is nothing left which would have to wake it up.
+    // Then there is nothing left which would have to wake it up, once it has
+    // given back the photographs of the list.
     thread::sleep(Duration::from_millis(1100));
+    assert!(delay(&mut lab) > Duration::from_secs(20));
+    lab.app.model.loads.ahead += Duration::from_secs(60);
     delay(&mut lab);
     assert_eq!(delay(&mut lab), Duration::MAX);
 }

@@ -131,10 +131,10 @@ fn inline_copy_does_not_resurrect_after_closed_then_reopened_events() {
                 tg::Event::Sharing(vec![(PEER, false)]),
             ]
         };
-        // Same production account delivery function as the 64-event poll loop;
+        // Same production receive function as the 64-event poll loop;
         // no UI pass between restriction and subsequent reopening.
         for event in events {
-            App::deliver_account_event(&mut lab.app.desk, &mut lab.app.model, &lab.ctx, event);
+            lab.app.receive(&lab.ctx, event);
             assert!(
                 !crate::chats::inline_copy_pending(&lab.ctx),
                 "lease survived authority boundary"
@@ -159,6 +159,32 @@ fn inline_copy_does_not_resurrect_after_closed_then_reopened_events() {
             tg::Command::Send { .. } | tg::Command::CopyMessageLink { .. }
         )));
     }
+}
+
+#[test]
+fn inline_copy_repairing_revokes_menu_until_chat_and_row_confirmed() {
+    let (_dir, mut lab) = fixture();
+    let at = label(&mut lab, "Далее");
+    click(&mut lab, at, PointerButton::Secondary);
+    let menu = label(&mut lab, "Скопировать callback");
+    assert!(crate::chats::inline_copy_pending(&lab.ctx));
+    let target = lab.app.model.timelines[&PEER].rows.back().unwrap().id;
+    lab.app.receive(&lab.ctx, tg::Event::Repairing);
+    assert!(!crate::chats::inline_copy_pending(&lab.ctx));
+    assert!(lab.app.model.shows_chats());
+    assert!(lab.app.model.waits_for(PEER, target).is_some());
+    lab.app
+        .receive(&lab.ctx, tg::Event::Auth(tg::Auth::Authorized));
+    assert!(!crate::chats::inline_copy_pending(&lab.ctx));
+    assert!(lab.app.model.waits_for(PEER, target).is_some());
+    // The old cached row remains, but cannot supply a new callback witness
+    // before this connection has confirmed its chat and message.
+    let out = lab.draw(vec![]);
+    no_copy(&out);
+    assert!(out.shapes.iter().all(|s| !matches!(&s.shape, Shape::Text(t)
+        if t.galley.text() == "Далее" || t.galley.text() == "Скопировать callback")));
+    click(&mut lab, menu, PointerButton::Primary);
+    assert!(!crate::chats::inline_copy_pending(&lab.ctx));
 }
 
 #[test]

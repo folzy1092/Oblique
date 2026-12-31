@@ -22,7 +22,7 @@ const PRIVATE: u32 = 0b111 << 3;
 const BOTS: u32 = 0b111 << 6;
 const GROUPS: u32 = 0b111 << 9;
 const CHANNELS: u32 = 0b111 << 12;
-const AVATARS: u32 = 0b001_001_001_001 << 3;
+pub(crate) const AVATARS: u32 = 0b001_001_001_001 << 3;
 pub(crate) const NAMES: u32 = AVATARS << 1;
 pub(crate) const TEXTS: u32 = AVATARS << 2;
 const CAPTURE: u32 = 0b11 << 15;
@@ -297,7 +297,16 @@ impl Streamer {
     /// and an anonymous administrator writes as the group itself, so one hidden
     /// type hides them all.
     pub fn authors(self) -> bool {
-        self.on() && (self.switch(FULL) || self.switch(EVERYWHERE) && self.switch(NAMES))
+        self.inside(NAMES)
+    }
+
+    /// The same for their photographs.
+    pub fn portraits(self) -> bool {
+        self.inside(AVATARS)
+    }
+
+    fn inside(self, part: u32) -> bool {
+        self.on() && (self.switch(FULL) || self.switch(EVERYWHERE) && self.switch(part))
     }
 
     /// Ask the system to leave the window out of screenshots and recordings.

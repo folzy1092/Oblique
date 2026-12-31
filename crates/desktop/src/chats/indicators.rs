@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Non-interactive decorations for the active composer and visible history.
+use super::ticks;
 use crate::{message_shot, theme::Palette};
 use eframe::egui::{
     self, Align2, Color32, FontId, Galley, Margin, Painter, Pos2, Rect, Stroke, Ui, pos2, vec2,
@@ -70,12 +71,15 @@ pub(super) fn paint_count(ui: &Ui, frame: Rect, editor: egui::Id, draft: &str, p
     );
 }
 
-pub(super) fn paint_stamp(ui: &Ui, bubble: Rect, stamp: Arc<Galley>, p: Palette) {
+pub(super) fn paint_stamp(ui: &Ui, bubble: Rect, stamp: Stamp, p: Palette) {
     // Always measure the original text stamp for wrapping and row heights.
     // Switching to a pencil only affects the final paint of an edited row.
     let right = pos2(bubble.right() - 11., bubble.bottom() - 23.);
     self::stamp(&ui.painter_at(bubble), right, stamp, p.edited_icon, p.muted);
 }
+
+/// The time of a message, and whether others have read it.
+pub(super) type Stamp = (Arc<Galley>, Option<bool>);
 
 /// The pencil and the gap after it.
 const PENCIL: f32 = 14.;
@@ -90,7 +94,13 @@ pub(super) fn narrower(painter: &Painter, stamp: &Galley, icon: bool) -> f32 {
     (stamp.size().x - clock.size().x - PENCIL).max(0.)
 }
 
-pub(super) fn stamp(painter: &Painter, right: Pos2, stamp: Arc<Galley>, icon: bool, ink: Color32) {
+pub(super) fn stamp(painter: &Painter, right: Pos2, stamp: Stamp, icon: bool, ink: Color32) {
+    let (stamp, ticks) = stamp;
+    let mut right = right;
+    if let Some(read) = ticks {
+        ticks::paint(painter, right + vec2(0., stamp.size().y / 2.), read, ink);
+        right.x -= ticks::ROOM;
+    }
     if icon && let Some(clock) = stamp.text().strip_prefix(EDITED) {
         let bounds = painter.text(
             right,

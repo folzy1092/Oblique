@@ -4,7 +4,7 @@ mod profile;
 use super::*;
 use crate::{chats, profile::Settings, theme::Mode};
 use egui::{Context, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, Rect, Shape};
-use oblique_telegram::{AccountId, Dialog, Event as Network, MessageId, Scope};
+use oblique_telegram::{AccountId, Auth, Dialog, Event as Network, MessageId, Scope};
 
 const FIRST: PeerId = PeerId(-1_000_000_000_007);
 const SECOND: PeerId = PeerId(-1_000_000_000_008);

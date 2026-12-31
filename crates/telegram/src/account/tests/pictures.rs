@@ -15,6 +15,7 @@ const CHANNEL: PeerId = PeerId(-1_000_000_000_074);
 type Answer = (u64, Result<Vec<u8>, RpcFailure>);
 type Events = mpsc::Receiver<Event>;
 
+mod faces;
 mod slow;
 
 struct Window {
@@ -43,7 +44,9 @@ impl Window {
                         .filter(|w| w.picture.id() == photo && w.file == file);
                     return (same.next().expect("nobody asked").clone(), result);
                 }
-                Event::Auth(Auth::Offline) => panic!("a picture has ended the connection"),
+                Event::Repairing | Event::Auth(Auth::Offline) => {
+                    panic!("a picture has ended the connection")
+                }
                 _ => (),
             }
         }

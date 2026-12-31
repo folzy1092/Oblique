@@ -46,7 +46,9 @@ pub(crate) struct Account {
     pub(crate) link: Arc<watch::Sender<Link>>,
     pub(crate) clock: crate::ServerClock,
     pub(crate) sharing: crate::sharing::Loaded,
+    faces: crate::faces::Loaded,
     sounds: crate::sounds::Loaded,
+    signed: crate::signed::Loaded,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -167,7 +169,9 @@ impl Account {
             link: Default::default(),
             clock: Default::default(),
             sharing: Default::default(),
+            faces: Default::default(),
             sounds: Default::default(),
+            signed: Default::default(),
             wake: None,
         }
     }
@@ -267,6 +271,8 @@ impl Account {
         // Connections in a row which have broken soon.
         let mut broken = 0u32;
         let mut issued = 0u64;
+        // The window was told that the connection comes back by itself.
+        let mut repairing = false;
         let mut lane = Lane::new(&self.wanted, self.events.clone(), self.wake.clone());
         self.emit(Event::Auth(Auth::Offline)).await?;
         loop {
@@ -340,6 +346,7 @@ impl Account {
                         }
                         Err(Failure::Revoked) => {
                             rejected = true;
+                            repairing = false;
                             self.emit(Event::Auth(Auth::RestoreRejected)).await?;
                             Err(Failure::Revoked)
                         }
@@ -349,6 +356,7 @@ impl Account {
                 Ok(Input::Command(Command::Reauthorize)) if live.is_none() && rejected => {
                     rejected = false;
                     refused = false;
+                    repairing = false;
                     attempts = 0;
                     repairs = Repairs::default();
                     reconnect = None;
@@ -366,6 +374,7 @@ impl Account {
                 Ok(Input::Command(Command::Disconnect)) if self.login.finish().is_ok() => {
                     rejected = false;
                     refused = false;
+                    repairing = false;
                     reconnect = None;
                     attempts = 0;
                     repairs = Repairs::default();
@@ -398,6 +407,8 @@ impl Account {
                         Err(Failure::State)
                     }
                 }
+                // Whatever a request holds is boxed. Unoptimised code copies the
+                // future of this loop from frame to frame.
                 Ok(input) => match live.as_mut() {
                     Some(c) if c.auth != Auth::Authorized => {
                         in_flight = matches!(
@@ -409,9 +420,9 @@ impl Account {
                                     | Command::SubmitPassword(_)
                             )
                         ) || c.auth == Auth::Qr;
-                        self.login.interruptible(c.process(input)).await
+                        self.login.interruptible(Box::pin(c.process(input))).await
                     }
-                    Some(c) => lane.beside(c.process(input)).await,
+                    Some(c) => lane.beside(Box::pin(c.process(input))).await,
                     None => {
                         // This was rejected locally, without a connection
                         // attempt. Keep the existing retry deadline.
@@ -426,6 +437,7 @@ impl Account {
             // one Authorized before processing the next queued command.
             if !was_authorized && live.as_ref().is_some_and(|c| c.auth == Auth::Authorized) {
                 issued = issued.checked_add(1).ok_or(Failure::Stopped)?;
+                repairing = false;
                 repairs.online(Instant::now());
             }
             if self.login.cancelled()
@@ -438,6 +450,7 @@ impl Account {
                 restore_wait = wait.and_then(wait_over).or(restore_wait);
                 attempts = 0;
                 reconnect = None;
+                repairing = false;
                 continue;
             }
             if let Err(failure) = result {
@@ -531,7 +544,12 @@ impl Account {
                     // The window learns what follows together with the failure.
                     self.tell(Link::offline(reconnect, restore_wait, left, refused));
                 }
-                if lost {
+                if lost && authorized && reconnect.is_some() {
+                    repairing = true;
+                    self.emit(Event::Repairing).await?;
+                } else if lost || repairing && live.is_none() && reconnect.is_none() {
+                    // Nothing more happens by itself.
+                    repairing = false;
                     self.emit(Event::Auth(Auth::Offline)).await?;
                 }
                 if unconfirmed {
@@ -743,7 +761,9 @@ impl<'a> Connected<'a> {
         if state == Auth::Login {
             // Another person can sign in now.
             self.account.sharing.clear();
+            self.account.faces.clear();
             self.account.sounds.clear();
+            self.account.signed.clear();
         }
         if state != Auth::Code {
             self.challenge = None;
@@ -1819,11 +1839,16 @@ impl<'a> Connected<'a> {
         let sharing = self.account.sharing.answer(&self.wire.sharing);
         self.global_search_sync_barrier().await?;
         let sounds = self.account.sounds.answer(&self.wire.sounds);
+        let faces = self.account.faces.answer(&self.wire.faces);
+        let seen = self.wire.seen.answer();
+        let unsigned = self.account.signed.answer(&self.wire.signed);
         if self.global_search.is_some() {
             let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
             self.global_search_recheck(owner).await?;
         }
-        for event in sharing.into_iter().chain(sounds) {
+        // Before the photographs of the same answer, as in `batch`.
+        let news = sharing.into_iter().chain(sounds).chain(unsigned);
+        for event in news.chain(faces).chain(seen) {
             self.global_search_peer_event(&event).await?;
             self.account.emit(event).await?;
         }
@@ -1843,13 +1868,17 @@ impl<'a> Connected<'a> {
         }
         self.account.vault.erase(self.account.id, Record::Session)?;
         self.account.vault.erase(self.account.id, Record::Outbox)?;
-        Ok(())
+        match self.account.faces.sign_out() {
+            Some(event) => self.account.emit(event).await,
+            None => Ok(()),
+        }
     }
 
     /// The peers of new rows enter the session, and the rows are kept current.
     async fn listed(&mut self, dialogs: &mut [crate::Dialog]) -> Result<(), Failure> {
         let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
         self.presence.watch(dialogs, self.wire.session.owner()?);
+        self.wire.faces.list(dialogs.iter().map(|d| d.peer));
         self.visits().await?;
         self.flush().await?;
         self.mutes.watch(dialogs, stamp);
@@ -1887,6 +1916,11 @@ impl<'a> Connected<'a> {
         self.typing.inspect(users, observed.map(|(date, _)| date));
         chats::cache(&self.wire, users, chats).await?;
         self.targets.names.learn(users, chats);
+        let faces = self.account.faces.answer(&self.wire.faces);
+        let unsigned = self.account.signed.answer(&self.wire.signed);
+        for event in unsigned.into_iter().chain(faces) {
+            self.account.emit(event).await?;
+        }
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
         let (metadata, changed_folders) = self
             .folder_metadata
@@ -2004,6 +2038,16 @@ impl<'a> Connected<'a> {
                     self.channel_inbox(u).await?;
                     continue;
                 }
+                ReadHistoryOutbox(u) => {
+                    self.wire.seen.learn(chats::peer_id(&u.peer)?, u.max_id)?;
+                    continue;
+                }
+                ReadChannelOutbox(u) => {
+                    self.wire
+                        .seen
+                        .learn(channel_peer(u.channel_id)?, u.max_id)?;
+                    continue;
+                }
                 DialogPinned(u) => {
                     if let e::DialogPeer::Peer(dialog) = u.peer {
                         self.account
@@ -2116,6 +2160,9 @@ impl<'a> Connected<'a> {
         for event in counts.events(false) {
             self.account.emit(event).await?;
         }
+        if let Some(event) = self.wire.seen.answer() {
+            self.account.emit(event).await?;
+        }
         self.name_unlisted().await?;
         // After the messages, because this already knows which of them are
         // deleted again. Their chats must not move up.
@@ -2130,11 +2177,8 @@ impl<'a> Connected<'a> {
         &self,
         read: grammers_client::tl::types::UpdateReadChannelInbox,
     ) -> Result<(), Failure> {
-        let peer = channel_id(read.channel_id)
-            .and_then(Id::bot_api_dialog_id)
-            .ok_or(Failure::Protocol)?;
-        self.inbox(PeerId(peer), read.max_id, read.still_unread_count)
-            .await
+        let peer = channel_peer(read.channel_id)?;
+        self.inbox(peer, read.max_id, read.still_unread_count).await
     }
 
     async fn inbox(&self, peer: PeerId, max_id: i32, unread: i32) -> Result<(), Failure> {
@@ -2358,6 +2402,7 @@ impl<'a> Connected<'a> {
                             self.next_difference = Instant::now() + Duration::from_millis(250);
                             return Ok(());
                         }
+                        self.wire.seen.learn(peer, dialog.read_outbox_max_id)?;
                         self.reset_history(Some(peer)).await?;
                         self.inboxes.reset(channel, pts);
                         self.inbox(peer, dialog.read_inbox_max_id, dialog.unread_count)
@@ -2409,6 +2454,11 @@ impl<'a> Connected<'a> {
         )
         .await
     }
+}
+
+fn channel_peer(id: i64) -> Result<PeerId, Failure> {
+    let id = channel_id(id).and_then(Id::bot_api_dialog_id);
+    id.map(PeerId).ok_or(Failure::Protocol)
 }
 
 #[cfg(test)]

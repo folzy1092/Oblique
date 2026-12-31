@@ -193,3 +193,118 @@ async fn a_recovered_edit_keeps_the_author_in_a_group() {
     assert!(first.byline.author.is_some());
     assert_eq!(first.byline.group, second.byline.group);
 }
+
+/// What the window has heard, as the bare numbers of the channels.
+fn hidden(events: &mut mpsc::Receiver<Event>) -> Vec<(i64, Arc<str>)> {
+    let mut channels = vec![];
+    while let Ok(event) = events.try_recv() {
+        if let Event::Unsigned(news) = event {
+            let bare = |id: PeerId| Id::channel(12).unwrap().bot_api_dialog_id() == Some(id.0);
+            assert!(news.iter().all(|(id, _)| bare(*id)));
+            channels.extend(news.into_iter().map(|(_, author)| (12, author.name)));
+        }
+    }
+    channels
+}
+
+fn described(updates: Vec<e::Update>, profiles: bool) -> Vec<u8> {
+    let channel = crate::authors::tests::channel(12, "Канал", profiles);
+    let updates = t::Updates {
+        updates,
+        users: vec![],
+        chats: vec![channel.into()],
+        date: 21,
+        seq: 0,
+    };
+    e::Updates::Updates(updates).to_bytes()
+}
+
+fn described_alone(profiles: bool) -> Input {
+    let bytes = described(vec![], profiles);
+    Input::Update(Box::new(UpdatesLike::from_bytes(&bytes).unwrap()))
+}
+
+/// A channel which stops showing who writes is told with the very packet that
+/// says it, also by a later connection of the same account.
+#[tokio::test]
+async fn the_window_learns_when_a_channel_hides_its_authors() {
+    let expected = [(12, "Канал".into())];
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    c.process(described_alone(true)).await.unwrap();
+    assert_eq!(hidden(&mut events), []);
+    c.process(described_alone(false)).await.unwrap();
+    assert_eq!(hidden(&mut events), expected);
+    c.process(described_alone(false)).await.unwrap();
+    c.process(described_alone(true)).await.unwrap();
+    assert_eq!(hidden(&mut events), []);
+    drop(c);
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    c.process(described_alone(false)).await.unwrap();
+    assert_eq!(hidden(&mut events), expected);
+    // Another person can sign in after this.
+    c.process(described_alone(true)).await.unwrap();
+    c.transition(Auth::Login).await.unwrap();
+    c.auth = Auth::Authorized;
+    c.process(described_alone(false)).await.unwrap();
+    assert_eq!(hidden(&mut events), []);
+}
+
+/// The answer to an own message and the list of the chats of a folder describe
+/// channels as well, and neither of them is a page or an update.
+#[tokio::test]
+async fn every_answer_can_tell_that_a_channel_hides_its_authors() {
+    let mut page = paging::slice(1..=1);
+    let shows = crate::authors::tests::channel(12, "Канал", true);
+    page.chats.push(shows.into());
+    let chats = t::messages::PeerDialogs {
+        dialogs: page.dialogs,
+        messages: page.messages,
+        users: page.users,
+        chats: page.chats,
+        state: state().into(),
+    };
+    let chats = e::messages::PeerDialogs::from(chats).to_bytes();
+    let answer = Box::new(move |bytes: Vec<u8>| {
+        let Ok(send) = f::messages::SendMessage::from_boxed_bytes(&bytes) else {
+            f::messages::GetPeerDialogs::from_boxed_bytes(&bytes).unwrap();
+            return Ok(chats.clone());
+        };
+        let confirmed = t::UpdateMessageId {
+            random_id: send.random_id,
+            id: 72,
+        };
+        Ok(described(vec![confirmed.into()], false))
+    });
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, answer).await;
+    let mut book = crate::folder_projection::FolderBook::default();
+    let scope = Scope {
+        account: AccountId(2),
+        generation: 1,
+    };
+    assert!(book.activate(scope));
+    let ticket = book.begin(scope).unwrap();
+    let person = PeerId(100_001);
+    chats::cache(&c.wire, &[user(100_001, false)], &[])
+        .await
+        .unwrap();
+    c.command(Command::FolderChats {
+        ticket,
+        peers: vec![person],
+    })
+    .await
+    .unwrap();
+    assert_eq!(hidden(&mut events), []);
+    c.command(Command::Send {
+        request: 1,
+        peer: person,
+        text: "synthetic".into(),
+        reply_to: None,
+        options: SendOptions::default(),
+        draft: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(hidden(&mut events), [(12, "Канал".into())]);
+}

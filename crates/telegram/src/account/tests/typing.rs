@@ -430,6 +430,8 @@ async fn incidental_min_must_not_make_a_known_bot_eligible() {
     c.command(Command::Dialogs { archived: false })
         .await
         .unwrap();
+    // A bot never says what it has read.
+    assert!(matches!(events.try_recv(), Ok(Event::Seen(_))));
     assert!(
         matches!(events.try_recv(),Ok(Event::Dialogs{dialogs,..}) if dialogs[0].peer==PeerId(id))
     );

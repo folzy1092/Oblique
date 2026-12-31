@@ -59,6 +59,7 @@ impl Save {
     fn current(&self, m: &Model) -> bool {
         let (peer, id) = self.document.message();
         m.scope == self.scope
+            && m.waits_for(peer, id).is_none()
             && crate::chats::may_copy(m, peer)
             && m.timelines.get(&peer).is_some_and(|t| {
                 t.rows

@@ -5,7 +5,7 @@
 //! messages, `crate::desktop_shell` shows the result.
 use crate::model::{short_line, text_prefix};
 use oblique_telegram::dialog_mute::{DialogMute, MuteSetting, UnixTime};
-use oblique_telegram::{Kind, Message, MessageId, PeerId};
+use oblique_telegram::{Author, Kind, Message, MessageId, PeerId};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::time::Duration;
@@ -225,14 +225,18 @@ pub fn content(message: &Message) -> Content {
         let open = !message.extra.protected;
         (bare.unwrap_or(MESSAGE.into()), open.then_some(text))
     };
-    let author = message.byline.author.as_ref().map(|a| name(&a.name));
     // A service line names the person itself.
-    let author = author.filter(|_| !matches!(kind, Kind::Service(_)));
+    let named = !matches!(kind, Kind::Service(_));
+    let author = message.byline.author.as_ref().filter(|_| named);
     Content {
         kind: kind_line,
         text: text.and_then(|text| line(&text)),
-        author: author.filter(|name| !name.is_empty()),
+        author: author.and_then(author_name),
     }
+}
+
+pub fn author_name(author: &Author) -> Option<String> {
+    Some(name(&author.name)).filter(|name| !name.is_empty())
 }
 
 /// Marks which reverse the direction could dress up a name or a text as

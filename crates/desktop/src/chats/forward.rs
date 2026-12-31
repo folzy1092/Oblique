@@ -324,7 +324,7 @@ mod tests {
         else {
             panic!()
         };
-        assert!(*source == f.source && destination == PeerId(2) && silent);
+        assert!(**source == f.source && destination == PeerId(2) && silent);
         m.forward = Some(f);
         let wrong = Scope {
             generation: 4,

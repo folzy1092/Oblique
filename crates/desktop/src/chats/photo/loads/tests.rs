@@ -35,7 +35,10 @@ impl Screen {
     fn new() -> Self {
         Self {
             ctx: Context::default(),
-            loads: Loads::default(),
+            loads: Loads {
+                still: Some(Instant::now()),
+                ..Default::default()
+            },
             states: vec![],
             sizes: vec![],
         }
@@ -516,7 +519,7 @@ fn a_file_smaller_than_announced_is_decoded_once() {
     let loaded = Ok(LoadedPicture::lab(jpeg((160, 120))));
     s.loads.told(a.id(), wanted[0].file, loaded);
     s.settle(&[&a], 300.);
-    assert_eq!(s.loads.photos[&a.id()].fits, (300, 225));
+    assert_eq!(s.loads.photos[&key(&a)].fits, (300, 225));
     for _ in 0..3 {
         assert!(s.draw(&[&a], 300.).is_empty());
         assert!(s.loads.decoding.is_none());

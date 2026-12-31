@@ -115,6 +115,7 @@ pub(crate) async fn load_batch(
                 .unread_count
                 .min(row.top_message)
                 .min(row.read_inbox_max_id)
+                .min(row.read_outbox_max_id)
                 >= 0;
             possible && chats::peer_id(&row.peer).is_ok_and(|p| requested.contains(&p))
         }

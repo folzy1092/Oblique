@@ -429,6 +429,7 @@ async fn load(wire: &Wire, peer: PeerId, ticket: &Weak<()>) -> Result<Profile, F
                 return Err(Failure::Unsupported);
             }
             wire.keep_statuses(std::slice::from_ref(&user));
+            wire.faces.learn(std::slice::from_ref(&user), &[]);
             wire.sharing.full(&info);
             match user {
                 e::User::User(user) if !user.min => person(peer, owner, info, user),
@@ -460,6 +461,8 @@ async fn room(
     // The answer may also describe other chats, even with impossible numbers.
     let same = |chat: &e::Chat| checked_id(&PeerInfo::from(chat)) == Some(target.id);
     let chat = only(full.chats.into_iter().filter(same))?;
+    wire.faces.learn(&[], std::slice::from_ref(&chat));
+    wire.signed.learn(std::slice::from_ref(&chat));
     if matches!(GroupInfo::project(&chat), GroupInfo::Unavailable) {
         return Err(Failure::Denied);
     }

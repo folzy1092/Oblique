@@ -951,7 +951,7 @@ fn dispatch(observed: u64, command: Command) -> Dispatch {
 async fn next(events: &mut mpsc::Receiver<Event>) -> Event {
     loop {
         match events.recv().await.unwrap() {
-            Event::Dialogs { .. } => (),
+            Event::Dialogs { .. } | Event::Seen(_) => (),
             event => return event,
         }
     }
@@ -967,10 +967,7 @@ async fn a_lost_answer_reconnects_without_a_repeat() {
             let command = invite(ORDINARY, &[NEAR], &ticket);
             commands.send(dispatch(1, command)).await.unwrap();
         }
-        assert!(matches!(
-            next(&mut events).await,
-            Event::Auth(Auth::Offline)
-        ));
+        assert!(matches!(next(&mut events).await, Event::Repairing));
         assert!(matches!(
             next(&mut events).await,
             Event::GroupInvitation {

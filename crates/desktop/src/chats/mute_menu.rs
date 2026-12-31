@@ -68,10 +68,10 @@ pub(super) fn show(
     ui: &mut Ui,
     state: Option<MuteState>,
     pending: bool,
-    free: bool,
+    items: super::chat_menu::Items,
     now: Option<i64>,
 ) -> Option<MuteChange> {
-    let allowed = free && state.is_some();
+    let allowed = items.free() && state.is_some();
     let state = opened(ui, "mute-state", state)?;
     if pending {
         ui.add_enabled(false, Button::new("Меняем уведомления…"));
@@ -86,7 +86,7 @@ pub(super) fn show(
         // items in their places, or another one would slide under the pointer.
         for (shown, title) in [(on, ON), (off, OFF)] {
             if shown {
-                ui.add_enabled(false, Button::new(title));
+                items.item(ui, false, title);
             }
         }
         return None;

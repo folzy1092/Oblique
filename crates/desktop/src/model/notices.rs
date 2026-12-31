@@ -15,7 +15,9 @@ pub(crate) struct Seen<'a> {
 
 impl Chats for Seen<'_> {
     fn place(&self, peer: PeerId) -> Place<'_> {
-        if let Some(dialog) = self.model.dialog(peer) {
+        // It may have been muted while there was no connection.
+        let told = !self.model.untold.contains(&peer);
+        if let Some(dialog) = self.model.dialog(peer).filter(|_| told) {
             Place::Listed(
                 self.model
                     .notice_chat(dialog, self.front.contains(&Some(peer))),
@@ -29,6 +31,9 @@ impl Chats for Seen<'_> {
 
     fn muted(&self, person: PeerId, now: UnixTime) -> Option<bool> {
         let model = self.model;
+        if model.untold.contains(&person) {
+            return None;
+        }
         if let Some(dialog) = model.dialog(person) {
             let mute = dialog.mute.effective(model.mute_default(dialog), now);
             return mute.is_muted();
@@ -81,10 +86,18 @@ impl Model {
         own.or_else(|| self.sounds.get(&category)) == Some(&false)
     }
 
-    /// Whether a chat which no answer describes is muted by default. The number
-    /// of a large group does not differ from that of a channel.
+    /// Whether a chat which no answer describes is muted: as the person has set
+    /// it before the break, or else by default. The number of a large group does
+    /// not differ from that of a channel.
     fn lost_muted(&self, peer: PeerId) -> Option<bool> {
         let now = self.folder_time()?;
+        let known = self.dialog(peer).and_then(|dialog| {
+            let mute = dialog.mute.effective(self.mute_default(dialog), now);
+            mute.is_muted()
+        });
+        if known.is_some() {
+            return known;
+        }
         let defaults = &self.notify_defaults;
         let groups = muted(defaults.groups, now);
         if peer.0 > 0 {
@@ -156,6 +169,7 @@ impl Model {
     /// The first page is there, so a chat outside it has to be asked for.
     pub(crate) fn chats_listed(&self) -> bool {
         self.auth == Auth::Authorized
+            && self.first_page
             && (!self.dialogs.is_empty() || self.pages[0] == DialogPage::End)
     }
 
