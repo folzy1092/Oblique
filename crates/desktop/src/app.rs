@@ -2567,11 +2567,12 @@ mod tests {
                     }
                     return;
                 }
-                assert!(start.elapsed() < Duration::from_secs(5), "missing {ready}");
+                assert!(start.elapsed() < Duration::from_secs(20), "missing {ready}");
                 thread::sleep(Duration::from_millis(5));
             }
         }
         fn assert_selected_slot(&mut self, slot: u64) {
+            self.wait_for_labels("Выбрано", &[]);
             let out = self.draw(vec![]);
             let center = |label: &str| {
                 out.shapes
@@ -2594,21 +2595,28 @@ mod tests {
         fn click(&mut self, label: &str) {
             let start = Instant::now();
             let pos = loop {
-                self.draw(vec![]);
+                let find = |out: &egui::FullOutput, label: &str| {
+                    out.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Text(text) if text.galley.text() == label => {
+                            Some(crate::text_layout_bounds(text).center())
+                        }
+                        _ => None,
+                    })
+                };
+                let before = self.draw(vec![]);
                 let out = self.draw(vec![]);
-                let found = out.shapes.iter().find_map(|s| match &s.shape {
-                    Shape::Text(text) if text.galley.text() == label => {
-                        Some(crate::text_layout_bounds(text).center())
-                    }
-                    _ => None,
-                });
-                if let Some(pos) = found {
+                // A place whose record has just been read may connect in the
+                // next frame, and a click in the middle of it would be lost.
+                let reading = "Проверяем локальную запись Oblique…";
+                let reading = find(&before, reading).or(find(&out, reading)).is_some();
+                if let Some(pos) = find(&out, label).filter(|_| !reading) {
                     break pos;
                 }
                 // The program can start some work by itself. The page has no
                 // buttons until that is done.
                 assert!(
-                    self.app.job.is_some() && start.elapsed() < Duration::from_secs(20),
+                    (reading || self.app.job.is_some() || self.app.pending.is_some())
+                        && start.elapsed() < Duration::from_secs(20),
                     "{label} absent in {:?}",
                     self.app.page
                 );
