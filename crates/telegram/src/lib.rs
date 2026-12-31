@@ -376,6 +376,9 @@ pub enum Event {
         archived: bool,
         error: Failure,
     },
+    /// The person who signed in, whose own chat is Saved Messages. Sent before
+    /// the answer to `Command::NotifyDefaults`, even when that one fails.
+    Owner(PeerId),
     /// Presentation only, like `DialogMute`. Replaces all three categories.
     NotifyDefaults(NotifyDefaults),
     /// The user did not ask for them. Only the end of a session needs a message.

@@ -795,6 +795,11 @@ impl<'a> Connected<'a> {
                 }
             }
             Command::NotifyDefaults => {
+                // The menu of a private chat waits for this alone, whatever
+                // becomes of the settings.
+                if let Some(owner) = self.wire.session.owner()? {
+                    self.account.emit(Event::Owner(PeerId(owner))).await?;
+                }
                 match self.notify_defaults.load(&self.wire, &self.mutes).await {
                     Ok(event) => event,
                     // Nobody asked for this request, so its trouble must not take

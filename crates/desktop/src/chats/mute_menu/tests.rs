@@ -454,6 +454,25 @@ fn an_unknown_state_offers_both_and_chats_without_the_setting_offer_none() {
     }
 }
 
+/// The settings of the account are a separate matter: the change itself reads
+/// the chat's own ones.
+#[test]
+fn a_private_chat_can_be_muted_when_the_common_settings_were_refused() {
+    let mut x = Screen::new(explicit(MuteSetting::Audible));
+    own(&mut x.m, None);
+    x.m.ingest(x.m.scope, Event::NotifyDefaultsFailed(Failure::Server));
+    x.open();
+    assert_eq!(x.offers(), [false; 2]);
+    for (owner, expected) in [(PeerId(900), [false, true]), (PEER, [false; 2])] {
+        let mut x = Screen::new(explicit(MuteSetting::Audible));
+        own(&mut x.m, None);
+        x.m.ingest(x.m.scope, Event::Owner(owner));
+        x.m.ingest(x.m.scope, Event::NotifyDefaultsFailed(Failure::Server));
+        x.open();
+        assert_eq!(x.offers(), expected);
+    }
+}
+
 #[test]
 fn the_time_left_is_shown_beside_a_temporary_mute() {
     let now = std::time::SystemTime::now()
