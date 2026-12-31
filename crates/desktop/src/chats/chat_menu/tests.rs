@@ -8,8 +8,8 @@ use crate::{
     profile::Settings,
 };
 use eframe::egui::{
-    Context, Event as Input, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, accesskit,
-    vec2,
+    Context, Event as Input, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2,
+    accesskit, vec2,
 };
 use oblique_telegram::{
     AccountId, Auth, ChatRemoval, Command, Dialog, Event, Failure, GroupDetails, GroupInfo,

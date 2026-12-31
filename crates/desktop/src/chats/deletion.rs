@@ -2,7 +2,7 @@
 //! The question before one message is deleted (OB-DELETE-BOTH-01). MawGram
 //! 005e8da8, boxes/delete_messages_box.cpp. Telegram first says who can lose
 //! it. One answer belongs to one message of one connection and is used once.
-use super::question::{Pause, Reply, Sent, buttons, dialog, name, tick, waiting};
+use super::question::{Click, Pause, Reply, Sent, buttons, dialog, name, tick, waiting};
 use super::{active_window, content};
 use crate::{
     errors::network,
@@ -461,10 +461,10 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
         ui.separator();
         // Nobody could tell which message it would be.
         let hidden = hide.name || hide.text;
-        let mut unclear = false;
+        let mut ticked = Click::No;
         let asking = if let State::Asking { offer, others, .. } = &mut d.state {
             if let Some(label) = choice(d.peer, *offer) {
-                unclear = tick(ui, others, label);
+                ticked = tick(ui, others, label);
             }
             ui.label(consequences(d.peer, *offer, *others, broadcast, own));
             if offer.album {
@@ -483,9 +483,16 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
             false
         };
         let accept = (asking && !hidden).then_some(("Удалить", ready));
-        reply = buttons(ui, p, first, accept);
-        if unclear {
-            reply = Reply::Unclear;
+        reply = buttons(ui, id, p, first, accept);
+        match (ticked, reply) {
+            (_, Reply::Cancels) | (Click::No, _) | (Click::Own, Reply::Waits) => (),
+            // Nobody can say which of the two came first.
+            _ => {
+                if let State::Asking { others, .. } = &mut d.state {
+                    *others = false;
+                }
+                reply = Reply::Unclear;
+            }
         }
     });
     let escape = ctx.input(|i| i.key_pressed(Key::Escape));

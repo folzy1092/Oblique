@@ -8,7 +8,8 @@ use crate::{
     theme::Palette,
 };
 use eframe::egui::{
-    self, Button, Context, Event, Id, Key, ModalResponse, PointerButton, Response, RichText, Ui,
+    self, Button, Context, Event, Id, Key, ModalResponse, PointerButton, Rect, Response, RichText,
+    Ui, UiBuilder, accesskit::Action,
 };
 use oblique_telegram::{Scope, contact_projection::blank};
 use std::{sync::Arc, time::Duration};
@@ -108,27 +109,52 @@ pub(super) fn waiting(ui: &mut Ui) -> bool {
 
 /// What the input of one frame means for one control of a question.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Click {
+pub(super) enum Click {
     No,
     Own,
     /// Nobody can say what was meant.
     Unclear,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    /// Nothing can be lost here, so whoever wants out gets out.
+    Cancel,
+    Accept,
+    /// Every click changes it, but egui tells only one of a frame.
+    Tick,
+}
+
 /// egui gives every click of a frame to whatever is below the pointer at its
 /// end, and every key to whatever has the focus then. When the window is busy
-/// for a moment, one frame can hold a click and the way to another button.
-fn click(response: &Response) -> Click {
-    let (mut here, mut elsewhere) = ([false; 2], false);
-    let (mut fresh, mut repeated, mut other) = (false, false, false);
+/// for a moment, one frame can hold a click and the way to another button, or
+/// the end of a click which egui then finds too long.
+fn click(response: &Response, control: Control) -> Click {
+    // The person has seen the last frame, and this one can lie elsewhere.
+    let seen = response.ctx.viewport(|v| {
+        let seen = v.prev_pass.widgets.get(response.id);
+        seen.map_or(Rect::NOTHING, |seen| seen.interact_rect)
+    });
+    // How often the main button was let go here, and what else it has done.
+    let (mut here, mut beside, mut pointer) = (0, false, false);
+    let (mut fresh, mut repeated, mut moved) = (0, false, false);
+    // What a screen reader asks for says itself which control it is about.
+    let (mut asked, mut focused) = (0, false);
     response.ctx.input(|i| {
         for event in &i.events {
-            match *event {
-                Event::PointerButton { pos, pressed, .. } => {
-                    if response.interact_rect.contains(pos) {
-                        here[usize::from(pressed)] = true;
-                    } else {
-                        elsewhere = true;
+            match event {
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } => {
+                    pointer = true;
+                    if !seen.contains(*pos) {
+                        // It can have moved away since it was pressed.
+                        beside |= *pressed || control != Control::Cancel;
+                    } else if *button == PointerButton::Primary && !pressed {
+                        here += 1;
                     }
                 }
                 Event::Key {
@@ -137,24 +163,40 @@ fn click(response: &Response) -> Click {
                     repeat,
                     ..
                 } => match key {
-                    Key::Enter | Key::Space if repeat => repeated = true,
-                    Key::Enter | Key::Space => fresh = true,
-                    _ => other = true,
+                    Key::Enter | Key::Space if *repeat => repeated = true,
+                    Key::Enter | Key::Space => fresh += 1,
+                    Key::Tab | Key::Escape => moved = true,
+                    Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {
+                        moved = true;
+                    }
+                    // The rest has no say here, as a letter which is held.
+                    _ => (),
+                },
+                Event::AccessKitActionRequest(request) => match request.action {
+                    Action::Focus => focused = true,
+                    Action::Click if request.target_node == response.id.accesskit_id() => {
+                        asked += 1;
+                    }
+                    _ => (),
                 },
                 _ => (),
             }
         }
     });
-    // It was pressed and let go here, but the click can be somebody else's.
-    let lost = here == [true; 2] && !response.clicked();
+    if control == Control::Cancel && here > 0 {
+        return Click::Own;
+    }
+    let clicked = response.clicked();
+    let lost = here > 0 && !clicked && response.enabled();
     // Two of them can be meant for two buttons.
-    let mixed = fresh && (other || elsewhere || here.contains(&true));
-    if lost || mixed || response.clicked() && (elsewhere || other) {
+    let mixed = fresh > 0 && (pointer || moved || focused);
+    let twice = control == Control::Tick && here + fresh + asked > 1;
+    if lost || mixed || clicked && (beside || moved || twice) {
         return Click::Unclear;
     }
     // A held key repeats, and a repeated press is not an answer.
-    let held = repeated && !fresh && !response.clicked_by(PointerButton::Primary);
-    if response.clicked() && !held {
+    let held = repeated && fresh == 0 && !response.clicked_by(PointerButton::Primary);
+    if clicked && !held {
         Click::Own
     } else {
         Click::No
@@ -172,45 +214,54 @@ pub(super) enum Reply {
 }
 
 /// The buttons below a question. The second one has this word, if there is one
-/// at all, and can be pressed when it is ready.
-pub(super) fn buttons(ui: &mut Ui, p: Palette, first: bool, accept: Option<(&str, bool)>) -> Reply {
-    let row = ui.horizontal_wrapped(|ui| {
+/// at all, and can be pressed when it is ready. They are the same ones for this
+/// ID, whatever else the question says by now.
+pub(super) fn buttons(
+    ui: &mut Ui,
+    id: Id,
+    p: Palette,
+    first: bool,
+    accept: Option<(&str, bool)>,
+) -> Reply {
+    let add = |ui: &mut Ui| {
         let cancel = ui.button("Отмена");
         if first {
             cancel.request_focus();
         }
-        let mut reply = match click(&cancel) {
-            Click::No => Reply::Waits,
-            Click::Own => Reply::Cancels,
-            Click::Unclear => Reply::Unclear,
-        };
+        let mut accepts = Click::No;
         if let Some((word, ready)) = accept {
             let label = RichText::new(word).color(p.danger);
             let accept = ui.add_enabled(ready, Button::new(label));
             // The clicks before this one were meant for something else.
             let repeated = accept.double_clicked() || accept.triple_clicked();
-            match click(&accept) {
-                Click::Unclear => reply = Reply::Unclear,
-                Click::Own if reply == Reply::Waits && !repeated => reply = Reply::Accepts,
-                _ => (),
-            }
+            accepts = match click(&accept, Control::Accept) {
+                Click::Own if repeated => Click::No,
+                click => click,
+            };
         }
-        reply
-    });
+        match (click(&cancel, Control::Cancel), accepts) {
+            (Click::Own, _) => Reply::Cancels,
+            (Click::Unclear, _) | (_, Click::Unclear) => Reply::Unclear,
+            (_, Click::Own) => Reply::Accepts,
+            _ => Reply::Waits,
+        }
+    };
+    let row = UiBuilder::new().scope_id(id.with("buttons"));
+    let row = ui.scope_builder(row, |ui| ui.horizontal_wrapped(add).inner);
     row.inner
 }
 
-/// A box which lets more be deleted when it is on. Whether it is unclear what
-/// was meant. Then it is off, so that the next click cannot delete too much.
-pub(super) fn tick(ui: &mut Ui, on: &mut bool, label: &str) -> bool {
+/// A box which lets more be deleted when it is on. If it is unclear what was
+/// meant, it is off, so that the next click cannot delete too much.
+pub(super) fn tick(ui: &mut Ui, on: &mut bool, label: &str) -> Click {
     let mut now = *on;
-    let click = click(&ui.checkbox(&mut now, label));
+    let click = click(&ui.checkbox(&mut now, label), Control::Tick);
     match click {
         Click::No => (),
         Click::Own => *on = now,
         Click::Unclear => *on = false,
     }
-    click == Click::Unclear
+    click
 }
 
 /// Another page is shown. A question is withdrawn, but a request goes on.

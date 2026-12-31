@@ -409,7 +409,7 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
             ui.label(HIDDEN);
         }
         let accept = (!hide.name).then_some((r.kind.accept(), ready));
-        reply = buttons(ui, p, first, accept);
+        reply = buttons(ui, id, p, first, accept);
     });
     match &mut r.state {
         State::Asking(pause) => {

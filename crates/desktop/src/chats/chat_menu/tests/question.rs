@@ -187,13 +187,27 @@ fn an_answer_which_was_meant_for_another_button_counts_for_none() {
     };
     let x = asked();
     let (cancel, danger) = (x.area(CANCEL).center(), x.area(ERASE).center());
+    let outside = Pos2::new(5., 690.);
     let click = |pos| [Input::PointerMoved(pos), part(pos, true), part(pos, false)];
     let keys = [Key::Enter, Key::Tab].map(|k| [key(k, true), key(k, false)]);
+    // A screen reader moves the focus without a key.
+    let goes = |target: Id| {
+        Input::AccessKitActionRequest(accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: target.accesskit_id(),
+            data: None,
+        })
+    };
+    let mut x = asked();
+    x.tap(Key::Tab);
+    assert_eq!(x.focus(), Some(x.area(ERASE)));
+    let erase = x.ctx.memory(|m| m.focused()).unwrap();
     for events in [
-        [&click(cancel)[..], &[Input::PointerMoved(danger)]].concat(),
+        [&click(outside)[..], &[Input::PointerMoved(danger)]].concat(),
         [&click(danger)[..], &[Input::PointerMoved(cancel)]].concat(),
-        [click(cancel), click(danger)].concat(),
         keys.concat(),
+        [&keys[0][..], &[goes(erase)]].concat(),
     ] {
         let mut x = asked();
         x.draw(events);
@@ -206,6 +220,16 @@ fn an_answer_which_was_meant_for_another_button_counts_for_none() {
         x.wait();
         x.choose(ERASE);
         assert_eq!(x.sent().peer, PERSON);
+    }
+    // Whoever wants out gets out.
+    for events in [
+        [&click(cancel)[..], &[Input::PointerMoved(danger)]].concat(),
+        [click(cancel), click(danger)].concat(),
+    ] {
+        let mut x = asked();
+        x.draw(events);
+        x.settle();
+        assert!(!x.asking() && x.m.removal.is_none() && x.m.commands.is_empty());
     }
 }
 
