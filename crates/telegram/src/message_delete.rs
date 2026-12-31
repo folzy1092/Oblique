@@ -25,13 +25,17 @@ pub struct Deletion {
     pub gone: u16,
     /// Telegram has not deleted these.
     pub left: u16,
+    /// The other side was chosen too, but Telegram has not counted all of them.
+    /// Some may have been gone here before, and then it still has its copy.
+    pub others_unknown: bool,
 }
 
 /// Who loses the messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
-    /// A private chat or an ordinary group. So many of them can also go at the
-    /// other side. With zero they only leave the own history.
+    /// A private chat or an ordinary group. `others` is the total if every one
+    /// of them can also go at the other side. If only one cannot, it is zero,
+    /// and all of them only leave the own history.
     Choice {
         others: u16,
         /// It has read them already, and has no copy which could go.
@@ -121,10 +125,7 @@ pub(crate) fn offer(
     limits: Revocation,
     now: i32,
 ) -> DeletionOffer {
-    let ends = rows
-        .iter()
-        .filter_map(|row| revocable(row, place, limits, now));
-    let others = ends.count() as u16;
+    let others = until(rows, place, limits, now).map_or(0, |_| rows.len() as u16);
     let reach = if !rows.iter().all(|row| may_delete(row, place)) {
         Reach::Refused
     } else if rows.iter().any(|row| unpaid(row, now)) {
@@ -144,17 +145,17 @@ pub(crate) fn offer(
     }
 }
 
-/// From this second of Telegram on, fewer of them than offered would go at the
-/// other side. None if there is nothing to go there.
+/// From this second of Telegram on they cannot all go at the other side. None if
+/// they cannot now: one request has one choice for all its messages, and for a
+/// message which was not offered only the server would decide.
 pub(crate) fn until(
     rows: &[e::Message],
     place: Place,
     limits: Revocation,
     now: i32,
 ) -> Option<i64> {
-    rows.iter()
-        .filter_map(|row| revocable(row, place, limits, now))
-        .min()
+    let ends = rows.iter().map(|row| revocable(row, place, limits, now));
+    ends.collect::<Option<Vec<_>>>()?.into_iter().min()
 }
 
 fn may_delete(row: &e::Message, place: Place) -> bool {

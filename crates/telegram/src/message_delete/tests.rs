@@ -242,13 +242,12 @@ fn a_paid_post_cannot_go_before_it_is_a_day_old() {
 #[test]
 fn several_messages_are_counted_and_refused_together() {
     let group = Place::Group { moderator: false };
-    let old = || own(|m| m.date = NOW - 25 * HOUR);
-    let rows = [own(|_| {}), message(|_| {}), old(), own(|_| {})];
+    let rows = [own(|_| {}), own(|_| {}), own(|_| {})];
     let expected = DeletionOffer {
-        total: 4,
+        total: 3,
         album: false,
         reach: Reach::Choice {
-            others: 2,
+            others: 3,
             bot: false,
         },
     };
@@ -258,6 +257,31 @@ fn several_messages_are_counted_and_refused_together() {
     let paid = message(|m| m.paid_suggested_post_ton = true);
     let rows = [own(|_| {}), paid];
     assert_eq!(offer(&rows, ADMIN, LIMITS, NOW).reach, Reach::Unpaid);
+}
+
+/// The request has one choice for all of them, so one which has to stay at the
+/// other side keeps the others there as well.
+#[test]
+fn the_other_side_is_offered_for_all_messages_or_for_none() {
+    let group = Place::Group { moderator: false };
+    let aged = |hours| own(move |m| m.date = NOW - hours * HOUR);
+    let end = |hours: i32, limit: i32| Some(i64::from(NOW - hours * HOUR + limit));
+    for (place, rows, expected) in [
+        // The oldest one decides how long the choice holds.
+        (group, [aged(1), aged(3)], end(3, LIMITS.group)),
+        (PERSON, [aged(30), aged(1)], end(30, LIMITS.private)),
+        (group, [aged(1), message(|_| {})], None),
+        (group, [message(|_| {}), aged(1)], None),
+        (group, [aged(1), aged(25)], None),
+        (PERSON, [aged(1), aged(49)], None),
+        (PERSON, [aged(1), dice(true, 23 * HOUR)], None),
+        (group, [message(|_| {}), message(|_| {})], None),
+    ] {
+        assert_eq!(until(&rows, place, LIMITS, NOW), expected);
+        let others = if expected.is_some() { 2 } else { 0 };
+        let expected = Reach::Choice { others, bot: false };
+        assert_eq!(offer(&rows, place, LIMITS, NOW).reach, expected);
+    }
 }
 
 #[test]

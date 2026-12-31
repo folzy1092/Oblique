@@ -449,9 +449,9 @@ pub enum Command {
         ticket: std::sync::Weak<()>,
     },
     /// Delete exactly the messages of the last `DeletionOffer`, which has to be
-    /// the answer to this `request`. `others` only for a `Reach::Choice` with
-    /// messages which can go at the other side. A dropped ticket stops it until
-    /// it is sent. One offer is good for one attempt.
+    /// the answer to this `request`. `others` only for a `Reach::Choice` whose
+    /// `others` is not zero. A dropped ticket stops it until it is sent. One
+    /// offer is good for one write.
     DeleteMessages {
         request: u64,
         peer: PeerId,

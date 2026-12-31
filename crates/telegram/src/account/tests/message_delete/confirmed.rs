@@ -17,13 +17,13 @@ fn write(peer: PeerId) -> u32 {
     }
 }
 
-fn affected(peer: PeerId, pts: i32, pts_count: i32) -> Answer {
+pub(super) fn affected(peer: PeerId, pts: i32, pts_count: i32) -> Answer {
     let ack = t::messages::AffectedMessages { pts, pts_count };
     let ack = e::messages::AffectedMessages::Messages(ack);
     (write(peer), Ok(ack.to_bytes()))
 }
 
-fn delete(peer: PeerId, others: bool, ticket: &Weak<()>) -> Command {
+pub(super) fn delete(peer: PeerId, others: bool, ticket: &Weak<()>) -> Command {
     Command::DeleteMessages {
         request: REQUEST,
         peer,
@@ -33,7 +33,7 @@ fn delete(peer: PeerId, others: bool, ticket: &Weak<()>) -> Command {
 }
 
 /// All numbers which the window has been told as deleted.
-fn gone(told: &[Event], peer: PeerId) -> Vec<i32> {
+pub(super) fn gone(told: &[Event], peer: PeerId) -> Vec<i32> {
     let gone = told.iter().filter_map(deleted);
     gone.flat_map(|(of, ids)| {
         assert_eq!(of, peer);
@@ -77,7 +77,16 @@ async fn confirm(peer: PeerId, ids: &[i32], others: bool, answers: Vec<Answer>) 
     }
 }
 
-fn finished(told: &mut Vec<Event>, peer: PeerId) -> Deletion {
+/// Telegram has counted all of them, or nobody has asked for the other side.
+pub(super) fn deletion(gone: u16, left: u16) -> Deletion {
+    Deletion {
+        gone,
+        left,
+        others_unknown: false,
+    }
+}
+
+pub(super) fn finished(told: &mut Vec<Event>, peer: PeerId) -> Deletion {
     let Some(Event::MessagesDeleted {
         request: REQUEST,
         peer: of,
@@ -101,7 +110,7 @@ async fn one_write_names_the_messages_of_the_offer_and_the_choice() {
         (CHANNEL, false),
     ] {
         let done = confirm(peer, &[43, 44], others, vec![affected(peer, 12, 2)]).await;
-        assert_eq!(done.result, Ok(Deletion { gone: 2, left: 0 }));
+        assert_eq!(done.result, Ok(deletion(2, 0)));
         assert_eq!(gone(&done.told, peer), [43, 44]);
         assert_eq!(done.told.len(), 1);
         let [body] = &done.requests[..] else {
@@ -137,7 +146,7 @@ async fn only_offered_messages_are_deleted() {
         .unwrap();
     c.command(delete(PERSON, true, &ticket)).await.unwrap();
     let mut told = drain(&mut events);
-    assert_eq!(finished(&mut told, PERSON), Deletion { gone: 2, left: 0 });
+    assert_eq!(finished(&mut told, PERSON), deletion(2, 0));
     let sent = &bodies.lock().unwrap()[2];
     let sent = f::messages::DeleteMessages::from_boxed_bytes(sent).unwrap();
     assert_eq!(sent.id, [43, 45]);
@@ -185,8 +194,8 @@ async fn a_choice_which_was_not_offered_is_never_sent() {
         // The own copy can go, and a bot is not told about it.
         c.command(check(peer, &[43], &ticket)).await.unwrap();
         c.command(delete(peer, false, &ticket)).await.unwrap();
-        let deletion = finished(&mut drain(&mut events), peer);
-        assert_eq!(deletion, Deletion { gone: 1, left: 0 });
+        let done = finished(&mut drain(&mut events), peer);
+        assert_eq!(done, deletion(1, 0));
         if peer != CHANNEL {
             let sent = &bodies.lock().unwrap()[3];
             let sent = f::messages::DeleteMessages::from_boxed_bytes(sent).unwrap();
@@ -211,6 +220,67 @@ async fn a_choice_which_was_not_offered_is_never_sent() {
         assert_eq!(offered(&mut drain(&mut events), peer).reach, reach);
         let result = c.command(delete(peer, false, &ticket)).await;
         assert_eq!(result, Err(Failure::Changed));
+    }
+}
+
+/// One request has one choice for all its messages. What the server would do
+/// with a message which has to stay at the other side is not known.
+#[tokio::test]
+async fn a_mixed_question_never_reaches_the_other_side() {
+    let foreign = |peer| {
+        let mut message = own(peer, 44);
+        message.out = false;
+        message
+    };
+    let dice = || {
+        let mut message = own(PERSON, 44);
+        let dice = t::MessageMediaDice {
+            value: 1,
+            emoticon: String::new(),
+            game_outcome: None,
+        };
+        message.media = Some(dice.into());
+        message
+    };
+    // MawGram lets the creator take foreign messages away from everybody, also
+    // in a group which the account has left.
+    let former = |change: fn(&mut t::Chat)| {
+        group(|c| {
+            c.creator = true;
+            change(c);
+        })
+    };
+    for (peer, second, chat) in [
+        (GROUP, foreign(GROUP), group(|_| {})),
+        (GROUP, foreign(GROUP), former(|c| c.left = true)),
+        (GROUP, foreign(GROUP), former(|c| c.deactivated = true)),
+        (
+            GROUP,
+            foreign(GROUP),
+            former(|c| c.migrated_to = Some(e::InputChannel::Empty)),
+        ),
+        (PERSON, dice(), group(|_| {})),
+    ] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let question = || {
+            let messages = vec![own(peer, 43).into(), second.clone().into()];
+            described(peer, messages, vec![user(6, false)], vec![chat.clone()])
+        };
+        let script = vec![config(), question(), question(), affected(peer, 12, 2)];
+        let (script, bodies, ticket) = recorded(script, usize::MAX);
+        let mut c = connected(&a, script).await;
+        c.command(check(peer, &[43, 44], &ticket)).await.unwrap();
+        let offer = offered(&mut drain(&mut events), peer);
+        assert_eq!((offer.total, offer.reach), (2, choice(0)));
+        let result = c.command(delete(peer, true, &ticket)).await;
+        assert_eq!(result, Err(Failure::Input));
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        // All of them can still leave the own history.
+        c.command(check(peer, &[43, 44], &ticket)).await.unwrap();
+        c.command(delete(peer, false, &ticket)).await.unwrap();
+        let sent = &bodies.lock().unwrap()[3];
+        let sent = f::messages::DeleteMessages::from_boxed_bytes(sent).unwrap();
+        assert_eq!((sent.revoke, sent.id), (false, vec![43, 44]));
     }
 }
 
@@ -353,9 +423,15 @@ async fn a_count_which_does_not_fit_is_checked_by_one_read() {
         };
         found(peer, [43, 44].map(row).to_vec())
     };
-    let done = |gone, left| Ok(Deletion { gone, left });
+    let done = |gone, left| Ok(deletion(gone, left));
     let unknown = Err(Failure::Unconfirmed);
-    for peer in [PERSON, GROUP, CHANNEL] {
+    for (peer, others) in [
+        (PERSON, false),
+        (PERSON, true),
+        (GROUP, false),
+        (GROUP, true),
+        (CHANNEL, false),
+    ] {
         for (pts, count, left, expected) in [
             // Fewer than asked for, and the read tells which.
             (12, 1, &[43][..], done(1, 1)),
@@ -373,8 +449,14 @@ async fn a_count_which_does_not_fit_is_checked_by_one_read() {
             (-1, 2, &[], done(2, 0)),
         ] {
             let answers = vec![affected(peer, pts, count), there(peer, left)];
-            let done = confirm(peer, &[43, 44], false, answers).await;
-            assert_eq!(done.result, expected, "{pts} {count} {left:?}");
+            let done = confirm(peer, &[43, 44], others, answers).await;
+            // The own copy is gone, but not by this request, so the other side
+            // may still have its own.
+            let expected = expected.map(|deletion| Deletion {
+                others_unknown: others,
+                ..deletion
+            });
+            assert_eq!(done.result, expected, "{others} {pts} {count} {left:?}");
             let mut lost = vec![43, 44];
             lost.retain(|id| !left.contains(id));
             assert_eq!(gone(&done.told, peer), lost);
@@ -390,10 +472,18 @@ async fn a_count_which_does_not_fit_is_checked_by_one_read() {
 /// An error of the server says nothing about what it had done before.
 #[tokio::test]
 async fn an_error_of_the_server_is_followed_by_one_read_and_no_write() {
-    for (left, expected) in [
-        (vec![], Ok(Deletion { gone: 2, left: 0 })),
-        (vec![43], Err(Failure::Unconfirmed)),
-        (vec![43, 44], Err(Failure::Unconfirmed)),
+    let gone_here = |others_unknown| {
+        Ok(Deletion {
+            others_unknown,
+            ..deletion(2, 0)
+        })
+    };
+    for (others, left, expected) in [
+        (false, vec![], gone_here(false)),
+        // Nobody has said that the other side has lost them too.
+        (true, vec![], gone_here(true)),
+        (true, vec![43], Err(Failure::Unconfirmed)),
+        (true, vec![43, 44], Err(Failure::Unconfirmed)),
     ] {
         let row = |id| {
             if left.contains(&id) {
@@ -406,7 +496,7 @@ async fn an_error_of_the_server_is_followed_by_one_read_and_no_write() {
             fails(write(PERSON), Failure::Server),
             found(PERSON, [43, 44].map(row).to_vec()),
         ];
-        let done = confirm(PERSON, &[43, 44], true, answers).await;
+        let done = confirm(PERSON, &[43, 44], others, answers).await;
         assert_eq!(done.result, expected);
         assert_eq!(gone(&done.told, PERSON).len(), 2 - left.len());
         assert_eq!(resets(&done.told, PERSON), 0);

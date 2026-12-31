@@ -2,12 +2,13 @@
 //! Delete messages, also for the other side (OB-DELETE-BOTH-01). In private
 //! chats and ordinary groups the request names only numbers and no chat, so every
 //! message is read before and has to belong to the chat of the question.
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Weak;
 
 use grammers_client::tl::{RemoteCall, types as t};
 use grammers_session::types::{PeerKind, PeerRef};
+use grammers_session::updates::State;
 use zeroize::Zeroize;
 
 use super::chat_removal::{confirmed, only};
@@ -16,12 +17,17 @@ use crate::message_delete::{Place, Revocation, offer, until};
 use crate::notify_defaults::PATIENCE;
 use crate::{Deletion, DeletionOffer, GroupInfo, Reach};
 
+/// Far more than can go while an old edit still waits on the socket.
+const REMEMBERED: usize = 1000;
+
 #[derive(Default)]
 pub(super) struct Deletions {
     /// Asked once for each connection.
     limits: Option<Revocation>,
     /// Only the last one can be confirmed, and only once.
     offer: Option<Kept>,
+    /// The last messages which were told as gone, the oldest first.
+    gone: VecDeque<(PeerId, i32)>,
 }
 
 struct Kept {
@@ -31,6 +37,25 @@ struct Kept {
     /// The end of the choice for the other side, by Telegram's clock. None if
     /// there was no such choice.
     until: Option<i64>,
+}
+
+impl Deletions {
+    /// An edit from before a deletion can wait on the socket behind the answer
+    /// to it. It would bring the message back, and the copy of the answer names
+    /// nothing which would take it away again. A number is never used twice, so
+    /// every edit of a message which is gone is an old one.
+    pub(super) fn drop_late_edits(&self, updates: &mut Vec<(e::Update, State)>) {
+        updates.retain(|(update, _)| {
+            let raw = match update {
+                e::Update::EditMessage(u) => &u.message,
+                e::Update::EditChannelMessage(u) => &u.message,
+                _ => return true,
+            };
+            let (peer, id) = chats::row_key(raw);
+            let peer = peer.and_then(|peer| chats::peer_id(peer).ok());
+            peer.is_none_or(|peer| !self.gone.contains(&(peer, id)))
+        });
+    }
 }
 
 /// The messages as they are now, with the people and chats around them.
@@ -171,6 +196,7 @@ impl Connected<'_> {
             return Ok(Deletion {
                 gone: total as u16,
                 left: 0,
+                others_unknown: false,
             });
         }
         if let Some(gone) = self.look_after(peer, target, &ids).await? {
@@ -180,6 +206,8 @@ impl Connected<'_> {
                 return Ok(Deletion {
                     gone: gone as u16,
                     left: left as u16,
+                    // This request has not deleted all of them.
+                    others_unknown: others,
                 });
             }
         }
@@ -303,6 +331,9 @@ impl Connected<'_> {
         {
             self.account.emit(Event::FolderMetadata(vec![row])).await?;
         }
+        let gone = &mut self.deletions.gone;
+        gone.extend(ids.iter().map(|&id| (peer, id)));
+        gone.drain(..gone.len().saturating_sub(REMEMBERED));
         self.deleted(Some(peer), ids).await
     }
 }

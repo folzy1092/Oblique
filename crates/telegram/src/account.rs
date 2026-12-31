@@ -1801,6 +1801,7 @@ impl<'a> Connected<'a> {
         recovered: Option<i64>,
         incoming: common_updates::NewIncoming,
     ) -> Result<(), Failure> {
+        self.deletions.drop_late_edits(&mut batch.0);
         let (updates, users, chats) = &batch;
         if updates.len() > 10_000 || users.len() > 10_000 {
             return Err(Failure::Protocol);

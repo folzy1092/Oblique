@@ -8,6 +8,7 @@ use crate::{DeletionOffer, GroupInfo, Reach};
 use std::sync::Weak;
 
 mod confirmed;
+mod late_edit;
 
 const PERSON: PeerId = PeerId(6);
 const REQUEST: u64 = 7;
