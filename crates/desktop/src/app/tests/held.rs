@@ -228,23 +228,28 @@ fn no_photograph_and_no_visit_is_wanted_while_chats_are_held() {
     let file = tg::PictureFile::lab(b'x', 800, 600, 10_000);
     let picture = tg::Picture::lab_with_files(5, (800, 600), &[], false, &[file]);
     row.extra.picture = Some(picture);
-    // Otherwise the stand answers at once.
+    // Otherwise the stand answers at once, as it has done for the faces.
     lab.app.startup.lab = false;
+    lab.app.model.loads = Default::default();
     let ctx = lab.ctx.clone();
     // Only what somebody looks at for a moment is loaded.
-    let mut wanted = |held: bool| {
-        if held {
-            lab.app.model.hold();
+    let mut wanted = |change: Option<tg::Event>| {
+        if let Some(event) = change {
+            lab.app.model.ingest(lab.app.model.scope, event);
         }
         for _ in 0..20 {
             seen(&mut lab, vec![]);
             thread::sleep(Duration::from_millis(20));
         }
         let (drawn, pictures) = lab.app.on_screen(&ctx);
-        (drawn, pictures.len())
+        let faces = pictures.iter().filter(|p| p.file.is_face()).count();
+        (drawn, pictures.len() - faces, faces > 0)
     };
-    assert_eq!(wanted(false), ([Some(CHAT), None], 1));
-    assert_eq!(wanted(true), ([None; 2], 0));
+    assert_eq!(wanted(None), ([Some(CHAT), None], 1, true));
+    assert_eq!(wanted(Some(tg::Event::Repairing)), ([None; 2], 0, false));
+    // The address of a photograph may be too old, that of a face never is.
+    let back = tg::Event::Auth(tg::Auth::Authorized);
+    assert_eq!(wanted(Some(back)), ([None; 2], 0, true));
     // It is on the screen all the same.
     assert_eq!(lab.app.model.drawn, [Some(CHAT), None]);
 }
