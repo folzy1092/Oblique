@@ -222,13 +222,13 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 }
             });
             ui.add_space(16.);
+            if let Some(label) = m.invite_label(peer) {
+                invite = p.action(ui, label, false).clicked();
+                ui.add_space(8.);
+            }
             again = profile::show(ui, m, p, peer, hide);
             if group.is_none() && peer.0 > 0 {
                 contact = crate::contacts::window::chat_button(ui, m, p, peer);
-                ui.add_space(8.);
-            }
-            if let Some(label) = m.invite_label(peer) {
-                invite = p.action(ui, label, false).clicked();
                 ui.add_space(8.);
             }
             // File names and links come from the hidden messages.
