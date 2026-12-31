@@ -85,7 +85,7 @@ fn redact(err: InvocationError, proxy: bool, method: Option<u32>) -> RpcFailure 
                         "CHAT_NOT_MODIFIED" | "CHAT_TITLE_NOT_MODIFIED"
                     ) | (
                         Some(messages::EditChatAbout::CONSTRUCTOR_ID),
-                        "CHAT_ABOUT_NOT_MODIFIED"
+                        "CHAT_ABOUT_NOT_MODIFIED" | "CHAT_NOT_MODIFIED"
                     ) | (
                         Some(messages::EditChatDefaultBannedRights::CONSTRUCTOR_ID),
                         "CHAT_NOT_MODIFIED"
@@ -453,6 +453,7 @@ mod tests {
                 messages::EditChatAbout::CONSTRUCTOR_ID,
                 "CHAT_ABOUT_NOT_MODIFIED",
             ),
+            (messages::EditChatAbout::CONSTRUCTOR_ID, "CHAT_NOT_MODIFIED"),
             (
                 messages::EditChatDefaultBannedRights::CONSTRUCTOR_ID,
                 "CHAT_NOT_MODIFIED",
