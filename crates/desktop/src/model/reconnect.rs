@@ -5,7 +5,7 @@ use super::{Auth, HashMap, MessageId, Model, PeerId, SendOptions};
 use std::collections::HashSet;
 
 #[derive(Default)]
-pub(super) struct Reconnect {
+pub(crate) struct Reconnect {
     suspended: HashMap<PeerId, (SendOptions, Option<MessageId>)>,
     review: HashMap<PeerId, Review>,
     // A temporary composition can use the current choices, but it cannot
@@ -135,6 +135,19 @@ impl Model {
                 self.reconnect.review.insert(peer, Review::Options);
             }
         }
+    }
+
+    /// The model is about to be replaced, and its account opens again later.
+    /// The drafts are saved, their choices are only in memory.
+    pub(crate) fn keep_choices(&mut self) -> Option<Reconnect> {
+        self.suspend_choices(Auth::Offline);
+        let kept = std::mem::take(&mut self.reconnect);
+        (!kept.suspended.is_empty() || !kept.review.is_empty()).then_some(kept)
+    }
+
+    /// They come back as after a lost connection, with the same reviews.
+    pub(crate) fn recall_choices(&mut self, choices: Reconnect) {
+        self.reconnect = choices;
     }
 
     pub(super) fn restore_choices(&mut self) {

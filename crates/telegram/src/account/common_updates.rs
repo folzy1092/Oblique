@@ -148,11 +148,12 @@ struct Versions {
 impl Versions {
     fn winner(&self) -> Option<usize> {
         match (self.edit, self.snapshot) {
-            (Some((emptied, _, date, edit)), Some((at, _, snapshot))) => {
+            (Some((_, _, date, edit)), Some((at, _, snapshot))) => {
                 // A snapshot can already contain a later revision. With no
-                // proof of that, keep the explicit edit, even at zero pts. The
-                // limits of the other copy are not lost with it.
-                if !emptied && date > 0 && at > date {
+                // proof of that, keep the explicit edit, even at zero pts. An
+                // edit that empties the message has no date. The limits of the
+                // other copy are not lost with it.
+                if date > 0 && at > date {
                     Some(snapshot)
                 } else {
                     Some(edit)

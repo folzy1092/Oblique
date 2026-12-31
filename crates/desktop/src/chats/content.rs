@@ -83,8 +83,8 @@ pub(super) fn layout(
     width: f32,
 ) -> Arc<Galley> {
     if service(row) {
-        let width = (ui.available_width() - 34.).max(80.);
         let font = FontId::proportional(12.);
+        let width = (width - 34.).max(80.);
         return ui.painter().layout(label(row), font, p.text, width);
     }
     // The ink of the time keeps these words apart from the same words written

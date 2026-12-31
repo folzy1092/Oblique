@@ -40,6 +40,19 @@ pub(crate) fn install(m: &mut Model, peer: PeerId) {
     }
 }
 
+/// A file which stays on its way until the answer is dropped.
+#[cfg(test)]
+pub(crate) fn write(m: &mut Model, peer: PeerId) -> impl Sized + use<> {
+    let row = m.timelines[&peer]
+        .rows
+        .iter()
+        .find(|r| r.document.is_some());
+    let document = row.and_then(|r| r.document.clone()).unwrap();
+    let (answer, rx) = std::sync::mpsc::sync_channel(1);
+    m.save_document = Some(super::Save::new(m, document, super::Stage::Saving(rx)));
+    answer
+}
+
 pub(crate) fn deliver(m: &mut Model, document: &Document, ticket: &Weak<()>) {
     if m.offline_fixture && ticket.strong_count() > 0 {
         m.ingest(

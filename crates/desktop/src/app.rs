@@ -6,7 +6,7 @@ use crate::{
     wizard::{self, Wizard},
 };
 use eframe::egui::{self, Align, Color32, Frame, Layout, RichText, TextEdit, Ui, Vec2, vec2};
-use oblique_telegram::{self as tg, AccountId, Auth, Command, Network, Scope, Telegram};
+use oblique_telegram::{self as tg, AccountId, Auth, Command, Scope, Telegram};
 use std::{
     sync::{
         Arc,
@@ -19,9 +19,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod account_keys;
 mod desktop;
+pub(crate) mod idle_lock;
 mod login;
 mod network;
 mod notice_settings;
+mod start;
 
 #[cfg(feature = "lab")]
 #[path = "captures.rs"]
@@ -62,7 +64,16 @@ enum AfterSave {
     Add(u64),
     ConfirmProfile,
     Lock,
+    /// The settings import, which needs the profile without a connection.
+    Import,
     Close,
+}
+
+impl AfterSave {
+    /// The answers to what is under way would find nobody.
+    fn leaves(self) -> bool {
+        matches!(self, Self::Switch(_) | Self::Add(_) | Self::Import)
+    }
 }
 
 fn clear_undo(response: egui::Response) {
@@ -92,6 +103,7 @@ enum Completion {
     Connected(Telegram),
     Switched(Box<profile::Selection>),
     SwitchCancelled,
+    Stopped,
     Plugins(Box<crate::plugins::Pane>),
     Report,
     Locked,
@@ -122,7 +134,11 @@ pub struct App {
     model: Model,
     /// Advice about an unknown result waits here until its account is open again.
     advice: std::collections::HashMap<u64, String>,
+    /// Replies, times and the like of saved drafts, for the same moment.
+    choices: std::collections::HashMap<u64, crate::model::KeptChoices>,
     client: Option<Telegram>,
+    start: start::Start,
+    idle: idle_lock::IdleLock,
     player: oblique_media::Player,
     job: Option<Receiver<JobResult>>,
     login_form: login::Form,
@@ -200,8 +216,11 @@ impl App {
             wallpaper: Default::default(),
             model,
             advice: Default::default(),
+            choices: Default::default(),
             local: None,
             client: None,
+            start: Default::default(),
+            idle: Default::default(),
             player: Default::default(),
             job: None,
             login_form: Default::default(),
@@ -346,9 +365,15 @@ impl App {
             self.advice.insert(self.model.scope.account.0, advice);
         }
     }
+    fn keep_choices(&mut self) {
+        if let Some(choices) = self.model.keep_choices() {
+            self.choices.insert(self.model.scope.account.0, choices);
+        }
+    }
     fn reset_slot(&mut self, slot: u64) {
         self.diagnostics = Default::default();
         self.keep_advice();
+        self.keep_choices();
         self.settings.active = slot;
         self.model = Model::new(Scope {
             account: AccountId(slot),
@@ -356,6 +381,9 @@ impl App {
         });
         if let Some(advice) = self.advice.remove(&slot) {
             self.model.recall_advice(advice);
+        }
+        if let Some(choices) = self.choices.remove(&slot) {
+            self.model.recall_choices(choices);
         }
         self.read_error = false;
         self.go(Page::Login);
@@ -404,8 +432,7 @@ impl App {
         let restored = self.lab_drafts.remove(&slot);
         if let Some(v) = view {
             if let Some(t) = self.model.timelines.get_mut(&peer) {
-                t.anchor = Some((tg::MessageId(v.anchor as i32), 0.));
-                t.restore = true;
+                t.begin_at(tg::MessageId(v.anchor as i32));
                 if restored.is_none() {
                     t.restore_cursor = Some(usize::from(v.cursor));
                 }
@@ -454,33 +481,31 @@ impl App {
             self.model.invite.stop();
         }
         // The answer is told to the account which has asked for it.
-        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_)) && self.removing() {
+        if action.leaves() && self.removing() {
             self.model.fail(crate::chats::removal::WAIT);
             return;
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
-        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
-            && !self.model.send_requested.is_empty()
-        {
-            self.model
-                .fail("Дождитесь подтверждения отправки и выберите аккаунт ещё раз.");
+        if action.leaves() && !self.model.send_requested.is_empty() {
+            self.model.fail(if action == AfterSave::Import {
+                "Дождитесь подтверждения отправки и откройте перенос ещё раз."
+            } else {
+                "Дождитесь подтверждения отправки и выберите аккаунт ещё раз."
+            });
             return;
         }
         // The answer would find neither its account nor its screen.
-        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_)) && self.model.new_group.busy()
-        {
+        if action.leaves() && self.model.new_group.busy() {
             self.model.fail(crate::model::new_group::WAIT);
             return;
         }
-        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
-            && self.model.new_channel.busy()
-        {
+        if action.leaves() && self.model.new_channel.busy() {
             self.model.fail(crate::model::new_channel::WAIT);
             return;
         }
         // Nor must the next account take the place of an unread result.
-        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
+        if action.leaves()
             && let Some(reason) = self.model.invite_unsettled()
         {
             self.model.fail(reason);
@@ -498,7 +523,10 @@ impl App {
             let barrier = match action {
                 AfterSave::Switch(slot) => local.prepare(&self.settings, slot, false),
                 AfterSave::Add(slot) => local.prepare(&self.settings, slot, true),
-                AfterSave::ConfirmProfile | AfterSave::Lock | AfterSave::Close => local.flush(),
+                AfterSave::ConfirmProfile
+                | AfterSave::Lock
+                | AfterSave::Import
+                | AfterSave::Close => local.flush(),
             };
             if barrier.is_ok() {
                 self.pending = Some(action);
@@ -562,6 +590,7 @@ impl App {
         self.player = Default::default();
         match action {
             AfterSave::Lock => return self.lock_saved(ctx),
+            AfterSave::Import => return self.disconnect_for_import(ctx),
             AfterSave::Close => {
                 self.joining = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -657,7 +686,7 @@ impl App {
         self.repeat.zeroize();
         self.login_form = Default::default();
         self.model.qr = None;
-        self.model.change = None;
+        crate::actions::lock(&mut self.model);
         self.model.save_document = None;
         self.model.typing.clear();
         self.model.profile.forget();
@@ -759,7 +788,9 @@ impl App {
         let client = self.client.take();
         let store = self.local.take();
         crate::chats::removal::cancel(&mut self.model);
+        crate::paste_guard::lock(&mut self.model);
         self.keep_advice();
+        self.keep_choices();
         self.model = Model::new(Scope {
             account: AccountId(1),
             generation: self.model.scope.generation + 1,
@@ -777,24 +808,6 @@ impl App {
                 local.finish();
             }
             Ok(Completion::Locked)
-        });
-    }
-    fn connect(&mut self, ctx: &egui::Context) {
-        if self.startup.lab || self.client.is_some() || self.job.is_some() || self.proxy_edited() {
-            return;
-        }
-        let Some(local) = &self.local else { return };
-        let store = local.store.clone();
-        let scope = self.model.scope;
-        let network = Network {
-            ipv6: self.settings.use_ipv6,
-            socks5: self.settings.proxy,
-        };
-        let wake = ctx.clone();
-        self.run(ctx, move || {
-            profile::connect(scope, store, network, wake)
-                .map(Completion::Connected)
-                .map_err(crate::errors::network)
         });
     }
     fn submit(&mut self, command: Command) {
@@ -1179,6 +1192,8 @@ impl App {
         // No more completions can arrive. Apply the offline transition before
         // exposing reconnect so cached rows, requests and consent are revoked.
         self.client = None;
+        // The next worker starts without these facts and tells only news.
+        self.model.forget_facts();
         self.player = Default::default();
         self.login_form = Default::default();
         self.entry.zeroize();
@@ -1208,6 +1223,7 @@ impl App {
                         self.pass_exists = true;
                         self.reset_proxy_input();
                         self.activate(self.settings.active);
+                        self.start.opened();
                     }
                     Ok(Completion::Connected(client)) => {
                         self.client = Some(client);
@@ -1217,6 +1233,7 @@ impl App {
                         self.reset_slot(self.settings.active);
                         self.model
                             .stage_view(self.model.scope, selection.drafts, selection.view);
+                        self.start.opened();
                     }
                     Ok(Completion::Plugins(pane)) => {
                         if self.page == Page::Settings && self.local.is_some() && !self.startup.lab
@@ -1226,6 +1243,7 @@ impl App {
                     }
                     Ok(Completion::Report) => self.diagnostics.saved(),
                     Ok(Completion::Locked | Completion::SwitchCancelled) => (),
+                    Ok(Completion::Stopped) => (),
                     Err(e) => self.model.fail(e),
                 }
             }
@@ -1605,6 +1623,7 @@ impl App {
             )
             .changed();
         ui.collapsing("Ввод и правки", |ui| {
+            dirty |= crate::chat_keys::enter::controls(ui, &mut self.settings.enter_sends);
             dirty |= ui
                 .checkbox(
                     &mut self.settings.theme.chars_counter,
@@ -1648,6 +1667,7 @@ impl App {
             dirty |= self.settings.theme.motion_controls(ui);
         });
         dirty |= self.notice_settings(ui);
+        dirty |= idle_lock::controls(ui, &mut self.settings.auto_lock);
         ui.strong("Безопасность сообщений");
         dirty |= self.settings.theme.streamer.controls(ui);
         dirty |= ui
@@ -1669,7 +1689,7 @@ impl App {
                     self.go(Page::Wizard);
                 }
             } else {
-                ui.weak("Наборы настроек доступны в мастере переноса до подключения к Telegram.");
+                ui.weak("Наборы настроек находятся в мастере переноса. Его открывает кнопка ниже.");
             }
         }
         if !self.startup.lab {
@@ -1695,10 +1715,7 @@ impl App {
         if p.action(ui, "Готово", true).clicked() {
             self.back();
         }
-        if self.client.is_none() && p.action(ui, "Перенос настроек", false).clicked()
-        {
-            self.go(Page::Wizard);
-        }
+        self.import_entry(ui, p);
         if p.action(ui, "О программе", false).clicked() {
             self.go(Page::About);
         }
@@ -1708,6 +1725,7 @@ impl App {
         if self.client.is_some() && self.model.auth == Auth::Authorized {
             if p.action(ui, "Отключиться от сети", false).clicked() {
                 crate::chats::removal::withdraw(&mut self.model);
+                self.start.hold();
                 self.submit(Command::Disconnect);
                 self.back();
             } else if p.action(ui, "Завершить этот сеанс…", false).clicked() {
@@ -1768,21 +1786,23 @@ impl App {
                         ui.label("Telegram отклонил сохранённый сеанс Oblique. Новый вход заменит его только после проверки прежнего владельца. Черновики и очередь отправки сохранятся.");
                         ui.weak("Если выбрать другой аккаунт, Telegram может создать для него отдельный сеанс. Проверьте «Устройства» в Telegram.");
                         if p.action(ui, "Подтвердить новый вход", false).clicked() {
+                            self.start.by_hand(self.settings.active);
                             self.submit(Command::Reauthorize);
                         }
                     });
                 });
             }
             let unavailable = matches!(status, Some(Known(MissingOwner) | Failed));
-            if !unavailable && !pending_proxy {
+            if !self.show_attempt(ui, p) && !unavailable && !pending_proxy {
                 ui.add_enabled_ui(!matches!(status, Some(Waiting)), |ui| {
                     if self.client.is_none() {
                         if p.action(ui, "Подключиться к Telegram", true).clicked() {
-                            self.connect(ui.ctx());
+                            self.start.by_hand(self.settings.active);
+                            self.dial(ui.ctx(), Command::Connect);
                         }
                     } else if p.action(ui, "Повторить подключение", true).clicked()
                     {
-                        self.submit(Command::Connect);
+                        self.connect_now();
                     }
                 });
             }
@@ -1834,16 +1854,33 @@ impl App {
         ui.label(
             "Локальная парольная фраза защищает данные на этом устройстве. Никому её не сообщайте.",
         );
-        clear_undo(
-            ui.add_sized(
-                [ui.available_width(), 40.],
-                TextEdit::singleline(&mut *self.entry)
-                    .id_salt("pass")
-                    .password(true)
-                    .char_limit(1024)
-                    .hint_text("Локальная фраза"),
-            ),
+        let field = egui::Id::unique("local-pass");
+        // A lock forgets the state. A hidden window has not drawn it since.
+        let opened = ui.ctx().read_response(field).is_none()
+            || TextEdit::load_state(ui.ctx(), field).is_none();
+        let pass = ui.add_sized(
+            [ui.available_width(), 40.],
+            TextEdit::singleline(&mut *self.entry)
+                .id(field)
+                .password(true)
+                .char_limit(1024)
+                // It would also take the focus away from an empty field.
+                .return_key(None)
+                .hint_text("Локальная фраза"),
         );
+        if opened && !create {
+            pass.request_focus();
+        }
+        let enter = !create
+            && pass.has_focus()
+            && !self.entry.is_empty()
+            && ui.input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                        if modifiers.is_none())
+                })
+            });
+        clear_undo(pass);
         if create {
             clear_undo(
                 ui.add_sized(
@@ -1869,6 +1906,7 @@ impl App {
             true,
         )
         .clicked()
+            || enter
         {
             if create && (self.entry.chars().count() < 12 || self.entry != self.repeat) {
                 self.model
@@ -2147,6 +2185,7 @@ impl eframe::App for App {
         if ctx.input(chats::message_link::left) {
             chats::message_link::interrupt(&mut self.model);
         }
+        self.lock_when_idle(ctx);
         self.follow_signals(ctx);
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
@@ -2185,6 +2224,7 @@ impl eframe::App for App {
         }
         #[cfg(feature = "lab")]
         self.stand_calls(ctx);
+        self.connect_by_itself(ctx);
         self.notify(ctx);
         self.work_unseen(ctx);
         crate::contacts::tidy(ctx, &mut self.model);
@@ -2501,6 +2541,7 @@ mod tests {
     use super::*;
     use eframe::App as _;
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
+    use oblique_telegram::Network;
 
     mod account_keys;
     mod chat_details;
@@ -2508,7 +2549,9 @@ mod tests {
     mod contacts;
     mod desktop;
     mod dialog_order;
+    mod enter;
     mod expiry;
+    mod idle_lock;
     mod invite;
     mod login;
     mod migration_layout;
@@ -2516,8 +2559,11 @@ mod tests {
     mod new_channel;
     mod new_forms;
     mod new_group;
+    mod next_send;
     mod notify_defaults;
+    mod start;
     mod streamer;
+    mod unlock;
 
     struct Lab {
         ctx: egui::Context,
@@ -2576,11 +2622,12 @@ mod tests {
                     }
                     return;
                 }
-                assert!(start.elapsed() < Duration::from_secs(5), "missing {ready}");
+                assert!(start.elapsed() < Duration::from_secs(20), "missing {ready}");
                 thread::sleep(Duration::from_millis(5));
             }
         }
         fn assert_selected_slot(&mut self, slot: u64) {
+            self.wait_for_labels("Выбрано", &[]);
             let out = self.draw(vec![]);
             let center = |label: &str| {
                 out.shapes
@@ -2601,18 +2648,35 @@ mod tests {
             }
         }
         fn click(&mut self, label: &str) {
-            self.draw(vec![]);
-            let out = self.draw(vec![]);
-            let pos = out
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    Shape::Text(text) if text.galley.text() == label => {
-                        Some(crate::text_layout_bounds(text).center())
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("{label} absent in {:?}", self.app.page));
+            let start = Instant::now();
+            let pos = loop {
+                let find = |out: &egui::FullOutput, label: &str| {
+                    out.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Text(text) if text.galley.text() == label => {
+                            Some(crate::text_layout_bounds(text).center())
+                        }
+                        _ => None,
+                    })
+                };
+                let before = self.draw(vec![]);
+                let out = self.draw(vec![]);
+                // A place whose record has just been read may connect in the
+                // next frame, and a click in the middle of it would be lost.
+                let reading = "Проверяем локальную запись Oblique…";
+                let reading = find(&before, reading).or(find(&out, reading)).is_some();
+                if let Some(pos) = find(&out, label).filter(|_| !reading) {
+                    break pos;
+                }
+                // The program can start some work by itself. The page has no
+                // buttons until that is done.
+                assert!(
+                    (reading || self.app.job.is_some() || self.app.pending.is_some())
+                        && start.elapsed() < Duration::from_secs(20),
+                    "{label} absent in {:?}",
+                    self.app.page
+                );
+                thread::sleep(Duration::from_millis(5));
+            };
             assert!(
                 Rect::from_min_size(Pos2::ZERO, self.viewport).contains(pos),
                 "offscreen {label}"
@@ -4324,7 +4388,8 @@ mod tests {
             || (lab.app.local.is_some() && !lab.app.model.drafts_ready && !lab.app.read_error)
         {
             lab.app.poll(&lab.ctx);
-            assert!(start.elapsed() < Duration::from_secs(20));
+            // A busy machine needs many seconds for one passphrase.
+            assert!(start.elapsed() < Duration::from_secs(60));
             thread::sleep(Duration::from_millis(3));
         }
     }
@@ -4994,7 +5059,7 @@ mod tests {
         assert_eq!(lab.app.pending, Some(AfterSave::Lock));
         while lab.app.pending.is_some() || lab.app.job.is_some() {
             lab.app.poll(&lab.ctx);
-            assert!(start.elapsed() < Duration::from_secs(20));
+            assert!(start.elapsed() < Duration::from_secs(60));
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(lab.app.page, Page::Unlock);

@@ -14,11 +14,11 @@ pub fn network(error: Failure) -> String {
         Credentials => "Проверьте параметры API Oblique в системном хранилище. Если видите «Повторить подключение», после исправления заблокируйте и разблокируйте профиль.",
         Input => "Проверьте введённые данные.",
         State => "Сейчас это действие недоступно.",
-        Offline => "Проверьте сеть и подключитесь заново.",
+        Offline => "Нет связи с Telegram. Проверьте сеть.",
         Proxy => "Не удалось подключиться к прокси.",
         Timeout => "Время ожидания истекло. Проверьте результат перед повторной попыткой.",
         Slow => "Telegram отвечает слишком медленно. Повторите попытку.",
-        FloodWait(seconds) => return format!("Telegram просит подождать {seconds} с. Повторите попытку позже."),
+        FloodWait(seconds) => return format!("Telegram просит подождать {}. Повторите попытку позже.", pause(seconds.into())),
         InvalidCode => "Неверный код входа.",
         Expired => "Срок действия кода истёк. Запросите новый код.",
         InvalidPassword => "Неверный облачный пароль Telegram.",
@@ -36,6 +36,19 @@ pub fn network(error: Failure) -> String {
         Pending => "Перед выходом проверьте сообщения, ожидающие отправки.",
         Server => "Telegram не смог выполнить запрос.",
     }.into()
+}
+
+/// Seconds as long as they can be counted along, then rounded up.
+pub fn pause(seconds: u64) -> String {
+    if seconds < 120 {
+        return format!("{seconds} с");
+    }
+    let minutes = seconds.div_ceil(60);
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes} мин"),
+        (hours, 0) => format!("{hours} ч"),
+        (hours, minutes) => format!("{hours} ч {minutes} мин"),
+    }
 }
 
 pub fn storage(error: oblique_store::Error) -> String {
@@ -82,9 +95,25 @@ pub fn migration(error: oblique_migration::Error) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn long_pauses_are_told_in_hours_and_minutes() {
+        for (seconds, text) in [
+            (1, "1 с"),
+            (119, "119 с"),
+            (120, "2 мин"),
+            (121, "3 мин"),
+            (3600, "1 ч"),
+            (3601, "1 ч 1 мин"),
+            (43_200, "12 ч"),
+        ] {
+            assert_eq!(pause(seconds), text);
+        }
+        assert!(network(Failure::FloodWait(43_200)).contains(" 12 ч. "));
+    }
+
+    #[test]
     fn uncertain_results_require_verification_before_retry() {
         assert!(network(Failure::Timeout).contains("Проверьте результат"));
-        assert!(network(Failure::FloodWait(317)).contains("317 с"));
+        assert!(network(Failure::FloodWait(317)).contains("6 мин"));
         assert!(migration(oblique_migration::Error::CheckAfterRestart).contains("Перезапустите"));
         assert!(storage(oblique_store::Error::Locked).contains("локальная"));
     }

@@ -276,6 +276,8 @@ impl Stand {
     fn attach_empty(lab: &mut Lab) -> Self {
         let stand = Self::default();
         lab.app.desk.shell = Some(Box::new(Line(stand.clone())));
+        // The worker repairs a break by itself, if a test says nothing else.
+        lab.app.start.link = Some(tg::Link::Working);
         stand
     }
     fn attach(lab: &mut Lab) -> Self {

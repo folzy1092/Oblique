@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Day boundaries and confirmed read positions on the visible slice.
 use crate::theme::Palette;
-use eframe::egui::{FontId, Pos2, Rect, Ui, pos2, vec2};
+use eframe::egui::{FontId, Galley, Pos2, Rect, Ui, pos2, vec2};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use oblique_telegram::{GroupInfo, Message, MessageId, PeerId};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 pub fn may_copy(peer: PeerId, group: Option<&GroupInfo>) -> bool {
     // Whether the chat allows it. A single message can forbid it by itself,
@@ -107,25 +108,25 @@ impl Markers<'_> {
         Boundary { title, joined }
     }
 
-    pub(super) fn show(&self, ui: &Ui, top: Pos2, title: Option<String>) -> f32 {
-        let Some(title) = title else {
-            return 0.;
-        };
-        let width = ui.available_width();
-        let galley = ui.painter().layout(
-            title,
-            FontId::proportional(12.),
-            self.palette.text,
-            (width - 34.).max(80.),
-        );
-        let size = galley.size() + vec2(18., 8.);
+    pub(super) fn heading(&self, ui: &Ui, width: f32, title: String) -> Arc<Galley> {
+        let font = FontId::proportional(12.);
+        ui.painter()
+            .layout(title, font, self.palette.text, (width - 34.).max(80.))
+    }
+
+    pub(super) fn paint(&self, ui: &Ui, top: Pos2, width: f32, heading: Arc<Galley>) {
+        let size = heading.size() + vec2(18., 8.);
         let rect =
             Rect::from_center_size(pos2(top.x + width * 0.5, top.y + size.y * 0.5 + 4.), size);
         ui.painter().rect_filled(rect, 12., self.palette.panel);
         ui.painter()
-            .galley(rect.min + vec2(9., 4.), galley, self.palette.text);
-        size.y + 8.
+            .galley(rect.min + vec2(9., 4.), heading, self.palette.text);
     }
+}
+
+/// The room which a heading takes above its row.
+pub(super) fn height(heading: &Galley) -> f32 {
+    heading.size().y + 16.
 }
 
 #[cfg(test)]

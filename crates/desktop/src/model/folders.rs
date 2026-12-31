@@ -707,11 +707,7 @@ impl Model {
             return;
         }
         match action {
-            Action::Refresh(scope) if scope == self.scope => {
-                self.folders.plan.outdated();
-                self.folders.plan.settled = HashSet::new();
-                self.folders.plan.complete = false;
-            }
+            Action::Refresh(scope) if scope == self.scope => self.folders.plan.outdated(),
             Action::Choose(scope, id) if scope == self.scope => {
                 if self.folders.book.selected(scope) != Some(id) {
                     self.folders.release(&[]);

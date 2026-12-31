@@ -30,8 +30,6 @@ pub(super) struct Desk {
     /// Everything up to `here` belongs to this account and connection.
     scope: Option<tg::Scope>,
     pub(super) link: Link,
-    /// The link has just broken, and the next event tells why.
-    broken: bool,
     parting: Option<Parting>,
     /// The connection has ended for good, and nobody was looking.
     alarm: bool,
@@ -72,25 +70,13 @@ enum Parting {
     SignOut,
 }
 
-/// Whether nobody but the person can repair a connection which has ended with
-/// this error. `first` tells that it has ended it, and is not from an attempt
-/// of the worker to connect again.
-fn for_good(error: tg::Failure, first: bool) -> bool {
-    use tg::Failure::*;
-    match error {
-        Offline | Timeout | Slow | Proxy | Server => false,
-        // Or the answer to a button of the window.
-        FloodWait(_) | Busy | Stale | State | Pending | Input => first,
-        _ => true,
-    }
-}
-
-/// The session itself is over or belongs to somebody else now.
+/// The session itself is over or belongs to somebody else now. A full disk is
+/// no such end.
 fn ends_session(error: tg::Failure) -> bool {
-    use tg::Failure::*;
+    use tg::{Failure::*, VaultError::*};
     matches!(
         error,
-        Revoked | ConflictingSession | Identity | Credentials | Vault(_)
+        Revoked | ConflictingSession | Identity | Credentials | Vault(Corrupt | Locked)
     )
 }
 
@@ -111,7 +97,7 @@ impl Desk {
                 tg::Auth::Authorized => Link::Up,
                 _ => Link::Idle,
             };
-            (self.broken, self.alarm, self.parting) = (false, false, None);
+            (self.alarm, self.parting) = (false, None);
             (self.elsewhere, self.here) = (None, None);
             self.count = Default::default();
         }
@@ -132,21 +118,26 @@ impl Desk {
         self.alarm = true;
     }
 
-    /// What becomes of the connection. A break which the worker repairs by
-    /// itself is no reason to disturb anybody.
+    /// The worker itself knows best whether a break is over without the
+    /// person. Such a one is no reason to disturb anybody.
+    fn repaired(&mut self, by_itself: bool) {
+        match (self.link, by_itself) {
+            (Link::Broken, false) => self.lose(),
+            (Link::Lost, true) => self.link = Link::Broken,
+            _ => (),
+        }
+    }
+
+    /// What becomes of the connection.
     fn follow(&mut self, event: &tg::Event) {
         use tg::Auth::*;
-        let first = std::mem::take(&mut self.broken);
         if let tg::Event::Auth(auth) = event {
             let parting = self.parting.take();
             match (auth, self.link) {
                 (Authorized, _) => self.link = Link::Up,
                 (RestoreRejected, _) => self.lose(),
                 (Offline, _) if parting.is_some() => self.link = Link::Idle,
-                (Offline, Link::Up) => {
-                    self.link = Link::Broken;
-                    self.broken = true;
-                }
+                (Offline, Link::Up) => self.link = Link::Broken,
                 (Offline, _) => (),
                 _ => self.link = Link::Idle,
             }
@@ -159,9 +150,6 @@ impl Desk {
         } else if let Some(error) = event.failure() {
             use tg::Failure::{Busy, FloodWait, Pending};
             let general = matches!(event, tg::Event::Failed(_));
-            if self.link == Link::Broken && (first || general) && for_good(error, first) {
-                self.lose();
-            }
             if self.link != Link::Up && ends_session(error) {
                 self.notices.clear();
             } else if general && matches!(error, Busy | FloodWait(_) | Pending) {
@@ -437,6 +425,10 @@ impl App {
             return;
         }
         self.desk.enter(&self.model);
+        if self.model.auth == tg::Auth::Offline {
+            let by_itself = self.repairs();
+            self.desk.repaired(by_itself);
+        }
         self.open_wanted(ctx);
         let now = Now {
             choices: self.settings.notices,
@@ -530,12 +522,18 @@ impl App {
     }
 
     /// A drawn frame sends its commands at the end. Without a picture the
-    /// account must go on as well: lists after a reconnect, drafts, and people
-    /// who were confirmed for a group are not left until the window returns.
+    /// account must go on as well: lists after a reconnect and drafts. People
+    /// who were confirmed for a group do not wait for any window, nor does a
+    /// message whose key was pressed while the one before it was prepared.
     pub(super) fn work_unseen(&mut self, ctx: &egui::Context) {
         if self.covered() {
+            self.model.forget_next_sends();
             return;
         }
+        if self.save_error {
+            self.model.forget_next_sends();
+        }
+        self.model.send_next();
         let unseen = self.unseen(ctx);
         if unseen {
             // Nobody is on the screen, so no visit has to wake the window.
@@ -548,7 +546,7 @@ impl App {
                 .retain(|command| !matches!(command, Command::Typing(_)));
         }
         let ready = |command: &mut Command| match command {
-            Command::InviteToGroup { .. } => true,
+            Command::InviteToGroup { .. } | Command::Send { .. } => true,
             // A receipt says that the person has seen the chat.
             Command::Read { .. } | Command::Typing(_) => false,
             _ => unseen,

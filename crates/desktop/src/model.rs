@@ -25,12 +25,14 @@ mod history_reset;
 pub(crate) mod invite;
 pub(crate) mod new_channel;
 pub(crate) mod new_group;
+mod next_send;
 mod notices;
 pub(crate) use notices::Seen;
 mod paired_drafts;
 pub(crate) mod profile;
 mod reaction_counts;
 mod reconnect;
+pub(crate) use reconnect::Reconnect as KeptChoices;
 mod retention;
 #[cfg(test)]
 mod scaling;
@@ -126,6 +128,9 @@ pub struct Timeline {
     pub(crate) shared_revision: u64,
     pub heights: crate::heights::Heights,
     pub anchor: Option<(MessageId, f32)>,
+    /// The place for which the rows above the view have been measured, and
+    /// what besides their messages has decided about their size.
+    pub(crate) settled: Option<((MessageId, f32), crate::chats::Look)>,
     pub at_bottom: bool,
     pub restore: bool,
     // Keep the user's saved target distinct from resize and search anchors
@@ -138,6 +143,7 @@ pub struct Timeline {
     refreshing_head: bool,
     history_request: u64,
     history_followups: u8,
+    pub(crate) older: crate::chats::older::Older,
     pub end: bool,
     pub passive: bool,
     pub restore_cursor: Option<usize>,
@@ -157,7 +163,7 @@ impl Timeline {
         }
     }
 
-    fn anchor_index(&self) -> Option<usize> {
+    pub(crate) fn anchor_index(&self) -> Option<usize> {
         let (id, _) = self.anchor?;
         self.rows.binary_search_by_key(&id.0, |row| row.id.0).ok()
     }
@@ -252,6 +258,7 @@ impl Timeline {
                 // A fresh projection supersedes the whole row. Its optional
                 // aggregates can arrive separately or be omitted altogether.
                 self.reactions.remove(&m.id);
+                self.settled = None;
                 self.text_bytes -= content::row_bytes(&self.rows[index]);
                 let old = std::mem::replace(&mut self.rows[index], m);
                 let row = &mut self.rows[index].byline;
@@ -415,6 +422,8 @@ pub struct Model {
     pub split_pick: bool,
     pub drafts: Drafts,
     pub guard: crate::paste_guard::Guard,
+    /// The person sends with Enter alone. The settings decide in every frame.
+    pub enter_sends: bool,
     pub resume: crate::view::Resume,
     pub drafts_ready: bool,
     pub draft_changed: bool,
@@ -428,6 +437,11 @@ pub struct Model {
     pub commands: Vec<Command>,
     send_options: HashMap<PeerId, SendOptions>,
     reconnect: reconnect::Reconnect,
+    next_sends: next_send::NextSends,
+    /// The pointer has just opened this chat, and its composer comes next.
+    pub(crate) take_focus: Option<PeerId>,
+    /// It has got the focus from there, and nobody has written in it yet.
+    pub(crate) lent_focus: Option<PeerId>,
     pairs: paired_drafts::Pairs,
     pub send_requested: HashMap<PeerId, Sending>,
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
@@ -493,6 +507,7 @@ impl Model {
             secondary: None,
             split_pick: false,
             drafts: Drafts::default(),
+            enter_sends: false,
             guard: Default::default(),
             resume: Default::default(),
             drafts_ready: false,
@@ -507,6 +522,9 @@ impl Model {
             commands: vec![],
             send_options: HashMap::new(),
             reconnect: Default::default(),
+            next_sends: Default::default(),
+            take_focus: None,
+            lent_focus: None,
             pairs: Default::default(),
             send_requested: HashMap::new(),
             draft_versions: HashMap::new(),
@@ -968,6 +986,9 @@ impl Model {
             invite::PARTIAL,
             invite::ADDED,
             invite::UNREAD,
+            crate::actions::LOST,
+            crate::actions::UNKNOWN,
+            crate::paste_guard::LOST,
         ];
         for advice in Self::DOUBTS.into_iter().chain(settled) {
             if shown.contains(advice) && !message.contains(advice) {
@@ -1084,13 +1105,15 @@ impl Model {
             || !self.drafts_ready
             || self.change.is_some()
             || self.guard.pending.is_some()
-            || self.send_requested.contains_key(&peer)
             || (self.primary != Some(peer) && self.secondary != Some(peer))
             || self.composer(peer).trim().is_empty()
         {
             return;
         }
-        if !self.pair_allows_send(peer) || !self.check_restored_send(peer) {
+        if self.send_later(peer, force_silent)
+            || !self.pair_allows_send(peer)
+            || !self.check_restored_send(peer)
+        {
             return;
         }
         if self.needs_warning(peer) {
@@ -1125,6 +1148,7 @@ impl Model {
             ..selected
         };
         let text = self.composer(peer).to_owned();
+        self.next_sends.forget(peer);
         self.next_request += 1;
         let request = self.next_request;
         let reply_to = self.replies.get(&peer).copied();
@@ -1349,6 +1373,7 @@ impl Model {
                 }
             }
             self.send_requested.remove(&peer);
+            self.next_sends.staged(peer, request);
             if options.schedule_date.is_none() {
                 self.sending(peer);
             }
@@ -1379,7 +1404,14 @@ impl Model {
     }
 
     fn late_page_failure(&mut self, error: oblique_telegram::Failure) {
-        if !self.has_action_warning() {
+        use oblique_telegram::Failure;
+        if self.has_action_warning() {
+            return;
+        }
+        // A page which cannot be read says nothing about the connection.
+        if matches!(error, Failure::Protocol | Failure::Vault(_)) {
+            self.fail_action(crate::errors::network(error));
+        } else {
             self.worker_failure(error);
         }
     }
@@ -1395,6 +1427,9 @@ impl Model {
                     | Failure::Server
                     | Failure::Timeout
                     | Failure::Stopped
+                    // The worker tries again after these two as well.
+                    | Failure::Protocol
+                    | Failure::Vault(oblique_telegram::VaultError::Unavailable)
             )
         {
             // A retry can fail after a local write error or an uncertain
@@ -1407,6 +1442,12 @@ impl Model {
         } else {
             self.fail_action(crate::errors::network(error));
         }
+    }
+
+    /// What a worker tells only when it changes. Another worker begins anew.
+    pub(crate) fn forget_facts(&mut self) {
+        self.closed_sharing.clear();
+        self.sounds.clear();
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1425,8 +1466,7 @@ impl Model {
             Event::Auth(auth) => {
                 if auth == Auth::Login {
                     // The worker forgets them too. They outlive a connection.
-                    self.closed_sharing.clear();
-                    self.sounds.clear();
+                    self.forget_facts();
                 }
                 if auth != Auth::Authorized {
                     self.sync_delayed = false;
@@ -1628,8 +1668,7 @@ impl Model {
             }
             Event::PeerDialog { request, dialog } => self.found_dialog(request, dialog),
             Event::PeerDialogFailed { request, error } => self.lookup_failed(request, error),
-            _ if self.auth != Auth::Authorized => (),
-            Event::Presence(changes) => return self.profile.told(changes),
+            // These are said once, so they must not be lost in any state.
             Event::Sharing(chats) => {
                 for (peer, closed) in chats {
                     if closed {
@@ -1649,6 +1688,8 @@ impl Model {
             }
             // Only for the notifications.
             Event::Elsewhere(_) => (),
+            _ if self.auth != Auth::Authorized => (),
+            Event::Presence(changes) => return self.profile.told(changes),
             Event::Profile {
                 request,
                 peer,

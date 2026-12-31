@@ -29,6 +29,11 @@ fn away(temp: &tempfile::TempDir) -> (Lab, Stand) {
     (lab, stand)
 }
 
+/// What the worker does after a break.
+fn worker(lab: &mut Lab, link: tg::Link) {
+    lab.app.start.link = Some(link);
+}
+
 fn lost(told: &Told) -> bool {
     let words = crate::notification_policy::lost();
     matches!(told, Told::Show(notice) if notice.words == words && notice.popup)
@@ -38,15 +43,27 @@ fn lost(told: &Told) -> bool {
 fn a_break_which_the_worker_repairs_is_only_seen_at_the_icon() {
     let temp = tempfile::tempdir().unwrap();
     let (mut lab, stand) = away(&temp);
+    let waiting = |demanded| tg::Link::Waiting {
+        at: Instant::now() + Duration::from_secs(30),
+        left: None,
+        demanded,
+    };
+    worker(&mut lab, waiting(false));
     deliver(&mut lab, Update::Auth(Auth::Offline));
-    for error in [
-        Failure::Timeout,
-        Failure::Offline,
-        Failure::Server,
-        Failure::Proxy,
-        // The server asks the worker to wait before it tries again.
-        Failure::FloodWait(30),
+    for (error, link) in [
+        (Failure::Timeout, waiting(false)),
+        (Failure::Offline, tg::Link::Working),
+        (Failure::Proxy, waiting(false)),
+        // The worker tries again after a broken answer and a full disk too.
+        (Failure::Protocol, waiting(false)),
+        (
+            Failure::Vault(tg::VaultError::Unavailable),
+            tg::Link::Working,
+        ),
+        // The server asks the worker to wait before it does.
+        (Failure::FloodWait(30), waiting(true)),
     ] {
+        worker(&mut lab, link);
         deliver(&mut lab, Update::Failed(error));
         // The number from before is nearer to the truth than none.
         assert_eq!(number(&mut lab, &stand), 8);
@@ -75,8 +92,18 @@ fn the_end_of_the_connection_is_told_once_and_only_to_an_unseen_window() {
             }
             let ctx = lab.ctx.clone();
             match error {
-                Failure::Stopped => lab.app.worker_lost(&ctx, error),
+                Failure::Stopped => {
+                    lab.app.start.link = None;
+                    lab.app.worker_lost(&ctx, error);
+                }
                 _ => {
+                    worker(
+                        &mut lab,
+                        match ends {
+                            true => tg::Link::Refused,
+                            false => tg::Link::Idle,
+                        },
+                    );
                     deliver(&mut lab, Update::Auth(Auth::Offline));
                     deliver(&mut lab, Update::Failed(error));
                 }
@@ -101,6 +128,9 @@ fn the_end_of_the_connection_is_told_once_and_only_to_an_unseen_window() {
             assert_eq!(stand.take(), []);
             if !watched && error == Failure::Protocol {
                 // It is right only as long as nobody has connected again.
+                worker(&mut lab, tg::Link::Working);
+                unseen(&mut lab, Unseen::Hidden);
+                assert_eq!(stand.look().link, Link::Broken);
                 deliver(&mut lab, Update::Auth(Auth::Authorized));
                 unseen(&mut lab, Unseen::Hidden);
                 assert!(matches!(stand.take()[..], [Told::Remove(_)]));
@@ -344,4 +374,43 @@ fn the_open_chat_is_back_after_a_break_in_the_tray() {
     lab.draw(vec![]);
     seen(&mut lab);
     assert_eq!(lab.app.model.primary, Some(PEER));
+}
+
+#[test]
+fn stopping_the_connection_by_hand_is_no_news_either() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::lab_dir(&temp).unwrap().join("stop");
+    let (mut lab, _) = super::super::start::stand(&root);
+    super::super::start::open(&mut lab, 4);
+    let stand = Stand::attach_empty(&mut lab);
+    deliver(&mut lab, Update::Auth(Auth::Authorized));
+    unseen(&mut lab, Unseen::Hidden);
+    assert_eq!(stand.look().link, Link::Up);
+    let ctx = lab.ctx.clone();
+    lab.app.stop_connection(&ctx);
+    wait_for_slot(&mut lab);
+    unseen(&mut lab, Unseen::Hidden);
+    assert!(lab.app.client.is_none());
+    assert_eq!((stand.look().link, stand.take()), (Link::Idle, vec![]));
+    lab.app.local.take().unwrap().finish();
+}
+
+/// Nobody touches a window in the tray, so its profile locks as any other.
+#[test]
+fn a_profile_in_the_tray_locks_by_itself() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, stand) = profile(&temp);
+    lab.app.settings.auto_lock = 60;
+    write(&mut lab, PeerId(2));
+    ripen();
+    unseen(&mut lab, Unseen::Hidden);
+    assert_eq!(stand.take().len(), 1);
+    lab.app.idle.passed = [Duration::from_secs(60); 2];
+    unseen(&mut lab, Unseen::Hidden);
+    wait_for_slot(&mut lab);
+    unseen(&mut lab, Unseen::Hidden);
+    assert!(lab.app.local.is_none() && lab.app.desk.hidden);
+    let told = stand.take();
+    assert!(!told.is_empty() && told.iter().all(|told| *told == Told::Clear));
+    assert!(!stand.look().unlocked);
 }

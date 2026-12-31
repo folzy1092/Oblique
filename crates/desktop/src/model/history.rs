@@ -12,9 +12,17 @@ impl Timeline {
         self.restore = anchor.is_some();
         self.restoring_saved = self.restore;
         self.visible_while_restoring = None;
+        self.at_bottom = false;
         if self.loading && self.seeking_anchor() {
             self.history_followups = 7;
         }
+    }
+
+    /// The next frame begins at this message, also if the view follows the end.
+    pub(crate) fn begin_at(&mut self, id: MessageId) {
+        self.anchor = Some((id, 0.));
+        self.restore = true;
+        self.at_bottom = false;
     }
 
     pub(crate) fn seeking_anchor(&self) -> bool {
@@ -65,8 +73,8 @@ impl Timeline {
 }
 
 impl Model {
-    /// Only opening the pane or pressing the paging button starts a new
-    /// budget. Send one command at a time so navigation or failure can stop it.
+    /// Only opening the pane, pressing the paging button or scrolling up
+    /// starts a new budget. Send one command at a time so navigation or failure can stop it.
     pub(crate) fn request_history(&mut self, peer: PeerId) {
         if self.auth == Auth::Authorized
             && !self.group_unavailable(peer)
@@ -84,6 +92,7 @@ impl Model {
         if let Some(t) = self.timelines.get_mut(&peer)
             && t.finish_request(request)
         {
+            t.older.failed = true;
             if t.refreshing_head {
                 self.warn(format!(
                     "История не обновилась. {} Для повтора нажмите «Предыдущие сообщения».",
@@ -109,6 +118,7 @@ impl Model {
         if !t.finish_request(request) {
             return;
         }
+        t.older.failed = false;
         let seeking = t.seeking_anchor();
         let refreshing = t.before.is_none() && self.live_heads.contains_key(&peer);
         t.refreshing_head = false;
