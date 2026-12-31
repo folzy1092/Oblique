@@ -70,6 +70,7 @@ mod server_clock;
 mod session;
 mod sharing;
 mod shot;
+mod signed;
 mod sounds;
 pub use sounds::Whose;
 mod transfer_plan;
