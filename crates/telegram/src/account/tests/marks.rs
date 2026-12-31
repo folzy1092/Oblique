@@ -22,19 +22,24 @@ fn link(offset: i32, length: i32) -> e::MessageEntity {
 }
 
 fn page() -> e::MessageMedia {
-    t::MessageMediaWebPage {
+    card("https://example.org/", |_| {})
+}
+
+fn card(url: &str, change: impl FnOnce(&mut t::MessageMediaWebPage)) -> e::MessageMedia {
+    let mut card = t::MessageMediaWebPage {
         force_large_media: false,
         force_small_media: false,
         manual: false,
         safe: false,
         webpage: t::WebPagePending {
             id: 1,
-            url: Some("https://example.org/".into()),
+            url: Some(url.into()),
             date: 1,
         }
         .into(),
-    }
-    .into()
+    };
+    change(&mut card);
+    card.into()
 }
 
 fn row(m: t::Message) -> Message {
@@ -48,11 +53,20 @@ fn styles(marks: &Marks, text: &str) -> Vec<(String, Style)> {
 
 #[tokio::test]
 async fn an_own_message_with_a_link_can_be_edited_and_keeps_its_page() {
-    for with_page in [true, false] {
+    let empty = |card: &mut t::MessageMediaWebPage| {
+        card.webpage = t::WebPageEmpty { id: 1, url: None }.into();
+    };
+    // Without a link and a card, one can appear for a link of the new text.
+    for (linked, media, without) in [
+        (true, Some(page()), false),
+        (true, Some(card("", empty)), true),
+        (true, None, true),
+        (false, None, false),
+    ] {
         let mut old = mutations::own();
-        old.entities = Some(vec![link(0, 4)]);
-        old.invert_media = with_page;
-        old.media = with_page.then(page);
+        old.entities = linked.then(|| vec![link(0, 4)]);
+        old.invert_media = linked;
+        old.media = media;
         assert!(row(old.clone()).text_kind == TextKind::Plain);
         let mut new = old.clone();
         new.message = "changed".into();
@@ -68,12 +82,48 @@ async fn an_own_message_with_a_link_can_be_edited_and_keeps_its_page() {
         c.command(mutations::edit(PEER)).await.unwrap();
         assert!(matches!(events.try_recv(), Ok(Event::Message(m)) if m.text == "changed"));
         let sent = f::messages::EditMessage::from_boxed_bytes(&calls.borrow()[1]).unwrap();
-        assert_eq!(
-            (sent.no_webpage, sent.invert_media),
-            (!with_page, with_page)
-        );
+        assert_eq!((sent.no_webpage, sent.invert_media), (without, linked));
         assert!(sent.media.is_none() && sent.entities.is_none());
     }
+}
+
+/// The window does not show the card, and an edit cannot repeat its choice.
+#[test]
+fn a_card_which_the_author_has_chosen_limits_what_can_be_done() {
+    let kind = |entities: Vec<e::MessageEntity>, media: e::MessageMedia| {
+        let mut m = text(11);
+        m.message = "см. Example.org/a и слово".into();
+        m.entities = Some(entities);
+        m.media = Some(media);
+        row(m).text_kind
+    };
+    let manual = |card: &mut t::MessageMediaWebPage| card.manual = true;
+    let large = |card: &mut t::MessageMediaWebPage| card.force_large_media = true;
+    let small = |card: &mut t::MessageMediaWebPage| card.force_small_media = true;
+    let known = "https://www.example.org/b?c";
+    let named = || vec![link(4, 13)];
+    assert!(kind(named(), card(known, |_| {})) == TextKind::Plain);
+    assert!(kind(named(), card(known, manual)) == TextKind::Formatted);
+    assert!(kind(named(), card(known, large)) == TextKind::Formatted);
+    assert!(kind(named(), card(known, small)) == TextKind::Formatted);
+    // Nobody has seen this site here, so nothing may carry it on.
+    for other in ["https://example.org.evil.test/", "https://org/", ""] {
+        assert!(kind(named(), card(other, manual)) == TextKind::Other);
+    }
+    assert!(kind(vec![], card(known, manual)) == TextKind::Other);
+    let hidden = |url: &str| {
+        let (offset, length, url) = (20, 5, url.to_owned());
+        vec![
+            t::MessageEntityTextUrl {
+                offset,
+                length,
+                url,
+            }
+            .into(),
+        ]
+    };
+    assert!(kind(hidden(known), card(known, manual)) == TextKind::Formatted);
+    assert!(kind(hidden("https://a.test/"), card(known, manual)) == TextKind::Other);
 }
 
 #[tokio::test]
@@ -184,7 +234,8 @@ async fn a_sent_link_is_a_link_at_once() {
         let reply = e::Updates::UpdateShortSentMessage(short).to_bytes();
         let send = f::messages::SendMessage::CONSTRUCTOR_ID;
         let (a, mut events) = account(Arc::new(TestVault::default()));
-        let mut c = authorized_fixture(&a, scripted(vec![(send, Ok(reply))])).await;
+        let (rpc, calls) = mutations::trace(vec![(send, Ok(reply))]);
+        let mut c = authorized_fixture(&a, rpc).await;
         let text = if padded {
             format!("  {words}")
         } else {
@@ -205,7 +256,10 @@ async fn a_sent_link_is_a_link_at_once() {
             _ => None,
         });
         let marks = marks.expect("the reply has a date");
-        // The reply counts from the first letter which Telegram has kept.
+        // The transport repeats the text of the request with the places which
+        // the reply counts from the first letter that Telegram has kept.
+        let sent = f::messages::SendMessage::from_boxed_bytes(&calls.borrow()[0]).unwrap();
+        assert_eq!(sent.message, words);
         let wanted = [("example.org".to_owned(), Style::Address)];
         let found = styles(&marks, words);
         assert!(if padded {
@@ -242,4 +296,25 @@ fn every_shown_text_brings_its_marks_and_a_preview_keeps_a_secret() {
     );
     let place = row(m);
     assert!(place.extra.marks.has_spoiler() && !place.preview().contains("test"));
+    // The title of something else than a text.
+    let title = t::TextWithEntities {
+        text: "Подарок".into(),
+        entities: vec![spoiler()],
+    };
+    let list = t::TodoList {
+        others_can_append: false,
+        others_can_complete: false,
+        title: title.into(),
+        list: vec![],
+    };
+    let mut m = text(12);
+    m.message.clear();
+    m.media = Some(
+        t::MessageMediaToDo {
+            todo: list.into(),
+            completions: None,
+        }
+        .into(),
+    );
+    assert_eq!(row(m).preview(), "Список задач «•••рок»");
 }

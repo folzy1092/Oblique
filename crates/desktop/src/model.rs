@@ -2118,7 +2118,9 @@ impl Model {
                     row.date = date;
                     row.byline = byline;
                     if marks.fit(&row.text) {
+                        let before = content::row_bytes(row);
                         row.extra.marks = marks;
+                        t.text_bytes += content::row_bytes(row) - before;
                     }
                 }
             }

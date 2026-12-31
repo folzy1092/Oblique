@@ -255,7 +255,7 @@ async fn one_edit_and_one_private_delete_use_the_selected_revision_only_once() {
     assert!(matches!(edit.peer, e::InputPeer::User(user) if user.user_id == PEER.0));
     assert_eq!(edit.id, ID.0);
     assert_eq!(edit.message.as_deref(), Some("changed"));
-    assert!(edit.no_webpage && edit.schedule_date.is_none() && edit.media.is_none());
+    assert!(!edit.no_webpage && edit.schedule_date.is_none() && edit.media.is_none());
     let delete = f::messages::DeleteMessages::from_boxed_bytes(&log[4]).unwrap();
     assert_eq!(delete.id, [ID.0]);
     assert!(!delete.revoke);

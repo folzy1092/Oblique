@@ -875,7 +875,10 @@ pub(crate) async fn send(
             allow_paid_floodskip: false,
             peer: reference.into(),
             reply_to: item.reply_to.map(reply),
-            message: item.text.clone(),
+            // Telegram drops the outer space and counts the places of the links
+            // in what is left. The transport repeats a short answer with the
+            // text of this request. As in MawGram, apiwrap.cpp.
+            message: item.text.trim().to_owned(),
             random_id: item.random_id,
             reply_markup: None,
             entities: None,

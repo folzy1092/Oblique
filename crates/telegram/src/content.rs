@@ -5,7 +5,8 @@
 //! can read no file references or addresses for a request in it, and no bytes
 //! besides the tiny preview of a photograph.
 use crate::{
-    Document, Failure, Marks, Message, MessageId, Picture, TextKind, authors, chats, picture,
+    Document, Failure, Marks, Message, MessageId, Picture, TextKind, authors, chats, entities,
+    picture,
 };
 use grammers_client::tl::{enums as e, types as t};
 use std::{borrow::Cow, sync::Arc};
@@ -405,7 +406,7 @@ fn short(text: &str) -> Box<str> {
 
 fn plain(text: &e::TextWithEntities) -> Box<str> {
     let e::TextWithEntities::Entities(text) = text;
-    short(&text.text)
+    short(&entities::marks(&text.text, Some(&text.entities)).covered(&text.text))
 }
 
 fn seconds(value: i32) -> u32 {

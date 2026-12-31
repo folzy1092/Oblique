@@ -141,6 +141,10 @@ pub(crate) fn formatted(entities: Option<&Vec<E>>) -> bool {
     entities.is_some_and(|list| !list.iter().all(found))
 }
 
+pub(crate) fn links(entities: Option<&Vec<E>>) -> bool {
+    entities.is_some_and(|list| list.iter().any(|entity| matches!(entity, E::Url(_))))
+}
+
 /// What Oblique shows of it: the beginning and the length, and how.
 fn shown(entity: &E) -> Option<(i32, i32, Style)> {
     Some(match entity {
