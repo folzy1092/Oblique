@@ -154,6 +154,7 @@ pub(crate) fn apply_page(
         Coverage::Unknown => Continuity::Unknown,
         Coverage::CompleteUnfilteredHistory => Continuity::CompletePage,
     };
+    let mut peerless_gap = false;
     let mut inputs = Vec::with_capacity(rows.len());
     let mut deleted = Vec::new();
     for row in rows {
@@ -165,6 +166,7 @@ pub(crate) fn apply_page(
             // A peerless empty row cannot be assigned to this conversation.
             // Avoid both a false barrier ID and any certificate across it.
             continuity = Continuity::Unknown;
+            peerless_gap = true;
             continue;
         };
         let observed = chats::peer_id(raw_peer).map_err(|_| Error::InvalidPage)?;
@@ -182,6 +184,12 @@ pub(crate) fn apply_page(
         inputs.push(candidate(row, observed, id));
     }
     state.page(scope, revision, continuity, &inputs)?;
+    if peerless_gap {
+        // The row cannot belong to a proven peer, yet this page cannot
+        // certify existing adjacency either. Remove only certificates at or
+        // before this revision; later complete proof still takes precedence.
+        state.invalidate_continuity(scope, revision)?;
+    }
     for id in deleted {
         // Every non-stale deleted ID was just admitted into the same bounded state.
         state.revoke(scope, id)?;
@@ -477,6 +485,117 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state.rows(state.scope, 124).unwrap(), vec![Row::Single(1)]);
+    }
+
+    #[test]
+    fn peerless_gap_invalidates_prior_certificates_but_not_newer_proof() {
+        let (peer, mut state) = state();
+        let a: e::Message = photo(1).into();
+        let b: e::Message = photo(9).into();
+        let pa = projected(&a);
+        let pb = projected(&b);
+        let empty: e::Message = t::MessageEmpty {
+            id: 5,
+            peer_id: None,
+        }
+        .into();
+        let ends = [
+            WireRow {
+                raw: &a,
+                projected: Some(&pa),
+            },
+            WireRow {
+                raw: &b,
+                projected: Some(&pb),
+            },
+        ];
+        let gap = [
+            WireRow {
+                raw: &a,
+                projected: Some(&pa),
+            },
+            WireRow {
+                raw: &empty,
+                projected: None,
+            },
+            WireRow {
+                raw: &b,
+                projected: Some(&pb),
+            },
+        ];
+        apply_page(
+            &mut state,
+            CURRENT,
+            peer,
+            1,
+            Admission::OrdinaryHistory,
+            Coverage::CompleteUnfilteredHistory,
+            &ends,
+        )
+        .unwrap();
+        assert!(matches!(
+            &state.rows(state.scope, 124).unwrap()[..],
+            [Row::Album { first_id: 1, .. }]
+        ));
+        apply_page(
+            &mut state,
+            CURRENT,
+            peer,
+            2,
+            Admission::OrdinaryHistory,
+            Coverage::CompleteUnfilteredHistory,
+            &gap,
+        )
+        .unwrap();
+        assert_eq!(
+            state.rows(state.scope, 124).unwrap(),
+            vec![Row::Single(1), Row::Single(9)]
+        );
+        // Neither the old page nor another response with the same revision can recertify.
+        for rev in [1, 2] {
+            apply_page(
+                &mut state,
+                CURRENT,
+                peer,
+                rev,
+                Admission::OrdinaryHistory,
+                Coverage::CompleteUnfilteredHistory,
+                &ends,
+            )
+            .unwrap();
+            assert_eq!(
+                state.rows(state.scope, 124).unwrap(),
+                vec![Row::Single(1), Row::Single(9)]
+            );
+        }
+        apply_page(
+            &mut state,
+            CURRENT,
+            peer,
+            3,
+            Admission::OrdinaryHistory,
+            Coverage::CompleteUnfilteredHistory,
+            &ends,
+        )
+        .unwrap();
+        assert!(matches!(
+            &state.rows(state.scope, 124).unwrap()[..],
+            [Row::Album { first_id: 1, .. }]
+        ));
+        apply_page(
+            &mut state,
+            CURRENT,
+            peer,
+            2,
+            Admission::OrdinaryHistory,
+            Coverage::CompleteUnfilteredHistory,
+            &gap,
+        )
+        .unwrap();
+        assert!(matches!(
+            &state.rows(state.scope, 124).unwrap()[..],
+            [Row::Album { first_id: 1, .. }]
+        ));
     }
 
     #[test]
