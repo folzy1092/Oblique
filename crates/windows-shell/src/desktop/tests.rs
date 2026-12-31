@@ -53,6 +53,13 @@ fn a_second_start_calls_the_hidden_window_and_the_end_removes_it() {
     assert!(matches!(only_copy(&name, Duration::ZERO), Start::Shown));
     wakes.recv_timeout(PATIENCE).unwrap();
     assert_eq!(desktop.events().collect::<Vec<_>>(), [Event::Come]);
+    // While the program ends, the second start has to wait for that.
+    desktop.ending(true);
+    assert!(matches!(only_copy(&name, Duration::ZERO), Start::Silent));
+    desktop.ending(false);
+    assert!(matches!(only_copy(&name, Duration::ZERO), Start::Shown));
+    wakes.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(desktop.events().collect::<Vec<_>>(), [Event::Come]);
     // Another program cannot take the icon away, only ask to end.
     post(hidden, wm::WM_CLOSE);
     wakes.recv_timeout(PATIENCE).unwrap();
@@ -73,17 +80,20 @@ fn every_order_is_accepted_without_a_shell() {
     for (unread, popup) in [(1, true), (120, false), (0, true)] {
         desktop.show(Toast {
             key: 1,
+            turn: 1,
             title: "Анна & <Борис>".into(),
             text: "Синтетическое сообщение".into(),
             more: Some("Новых сообщений: 2".into()),
             popup,
             sound: false,
+            expires: popup.then_some(60),
         });
         desktop.look(Look {
             tip: "Oblique".into(),
             menu: vec![],
             unread,
             muted: false,
+            cut: !popup,
         });
     }
     desktop.balloon("Oblique", "Проверка");
@@ -98,7 +108,7 @@ fn every_order_is_accepted_without_a_shell() {
 #[test]
 fn icons_of_every_scale_can_be_made() {
     for size in [16, 17, 20, 24, 32, 40, 48, 64] {
-        Icon::new(&logo().tray(size, true, false)).unwrap();
+        Icon::new(&logo().tray(size, true, false, true)).unwrap();
         Icon::new(&Picture::number(size, 99, true)).unwrap();
     }
     assert!((16..=256).contains(&small()));
@@ -113,4 +123,13 @@ fn a_long_text_is_cut_between_letters() {
     assert_eq!(String::from_utf16_lossy(&field), "abcdef\0\0");
     fill(&mut field, "abcdefghij");
     assert_eq!(String::from_utf16_lossy(&field), "abcdefg\0");
+}
+
+#[test]
+fn a_window_which_nobody_can_see_is_not_in_front() {
+    let name = format!("Oblique-order-{}", std::process::id());
+    let desktop = Desktop::start(&name, None, logo(), || ()).unwrap();
+    assert!(!order::in_front(window(&name).unwrap()));
+    assert!(!order::in_front(HWND::default()));
+    drop(desktop);
 }

@@ -5,6 +5,7 @@
 //! icon blocks its thread while it is open, so that must not be the thread
 //! which draws. Orders and events pass through channels.
 mod markup;
+mod order;
 mod picture;
 mod toasts;
 
@@ -62,6 +63,8 @@ pub struct Look {
     pub unread: u32,
     /// Everything unread is in muted chats.
     pub muted: bool,
+    /// The account is not connected.
+    pub cut: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,13 +74,16 @@ pub enum Event {
     /// Another program asks this one to end. The close button of the real
     /// window cannot tell that apart from a person.
     Close,
-    /// The icon was pressed.
-    Icon,
+    /// The icon was pressed. `front` tells whether the window with the taskbar
+    /// button was in front of all others then.
+    Icon {
+        front: bool,
+    },
     Item(u16),
-    /// A notification was pressed.
-    Pressed(u64),
+    /// A notification was pressed: its key and its turn.
+    Pressed(u64, u64),
     /// Or thrown away.
-    Dismissed(u64),
+    Dismissed(u64, u64),
 }
 
 /// Whether Windows shows the notifications of this program.
@@ -104,6 +110,8 @@ enum Order {
 struct Status {
     tray: AtomicBool,
     toasts: AtomicU8,
+    /// The program is about to end.
+    ending: AtomicBool,
 }
 
 /// Events for the interface, with what wakes it up.
@@ -213,6 +221,12 @@ impl Desktop {
         });
     }
 
+    /// While the program ends, a second start is not sent away with the promise
+    /// of a window. It waits and becomes the first.
+    pub fn ending(&self, on: bool) {
+        self.status.ending.store(on, Ordering::Relaxed);
+    }
+
     pub fn events(&self) -> impl Iterator<Item = Event> + '_ {
         self.events.try_iter()
     }
@@ -242,6 +256,8 @@ thread_local! {
     // among them. It only leaves a note, and the loop does the work.
     static NOTES: RefCell<VecDeque<Note>> = const { RefCell::new(VecDeque::new()) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    /// For its answer to a second start, which cannot wait for the loop.
+    static STATUS: RefCell<Arc<Status>> = RefCell::default();
 }
 
 fn post(window: HWND, message: u32) {
@@ -267,6 +283,9 @@ unsafe extern "system" fn procedure(
 ) -> LRESULT {
     match message {
         COME => {
+            if STATUS.with_borrow(|status| status.ending.load(Ordering::Relaxed)) {
+                return LRESULT(0);
+            }
             note(window, Note::Come);
             return LRESULT(1);
         }
@@ -426,7 +445,9 @@ impl State<'_> {
     /// Put the icon into the tray or correct it.
     fn tray(&self) {
         let look = &self.look;
-        let picture = self.logo.tray(small(), look.unread > 0, look.muted);
+        let picture = self
+            .logo
+            .tray(small(), look.unread > 0, look.muted, look.cut);
         let icon = Icon::new(&picture);
         let mut data = NOTIFYICONDATAW {
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
@@ -513,7 +534,8 @@ impl State<'_> {
                 let double = Duration::from_millis(500);
                 if self.pressed.is_none_or(|at| at.elapsed() >= double) {
                     self.pressed = Some(Instant::now());
-                    self.outbox.send(Event::Icon);
+                    let front = self.main.is_some_and(order::in_front);
+                    self.outbox.send(Event::Icon { front });
                 }
             }
             Note::Menu => {
@@ -579,6 +601,7 @@ fn run(
     ready: &mpsc::Sender<std::io::Result<isize>>,
 ) {
     let _com = Com::enter();
+    STATUS.set(status.clone());
     let window = match Window::create(name) {
         Ok(window) => window,
         Err(error) => {

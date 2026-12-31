@@ -59,10 +59,6 @@ impl Recent {
             .count()
     }
 
-    pub(super) fn counted(&self, peer: PeerId, id: MessageId) -> bool {
-        matches!(self.rows.get(&(peer.0, id.0)), Some(Delivery::Incoming(_)))
-    }
-
     pub(super) fn removed(&self, peer: PeerId, id: MessageId) -> bool {
         matches!(self.rows.get(&(peer.0, id.0)), Some(Delivery::Removed))
     }

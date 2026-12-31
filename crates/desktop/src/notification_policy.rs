@@ -5,8 +5,10 @@
 //! messages, `crate::desktop_shell` shows the result.
 use crate::model::{short_line, text_prefix};
 use oblique_telegram::dialog_mute::{DialogMute, MuteSetting, UnixTime};
-use oblique_telegram::{Message, MessageId, PeerId, TextKind};
+use oblique_telegram::{Kind, Message, MessageId, PeerId};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::time::Duration;
 
 const APP: &str = "Oblique";
 /// As in the reference. Windows shows less, but keeps the rest in its list.
@@ -88,11 +90,42 @@ pub struct Chat<'a> {
     pub mute: DialogMute,
     /// What it inherits. Absent if the server has not told it.
     pub inherited: Option<MuteSetting>,
+    /// The person has switched off its sound, or that of its category.
+    pub soundless: bool,
     pub read: MessageId,
     /// Its newest messages are in front of the person right now.
     pub front: bool,
     /// The chat forbids to pass its messages on, or can no longer be read.
     pub protected: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Place<'a> {
+    Listed(Chat<'a>),
+    /// No page has brought it, and the question about it is not answered.
+    Awaited,
+    /// Telegram does not describe it. Whether such chats are muted, if that is
+    /// known and the same for all which it could be.
+    Lost(Option<bool>),
+}
+
+/// The chat list of the account.
+pub trait Chats {
+    fn place(&self, peer: PeerId) -> Place<'_>;
+    /// Whether this person has been muted. `None` as long as nobody knows.
+    fn muted(&self, person: PeerId, now: UnixTime) -> Option<bool>;
+}
+
+/// What the message itself says about the way in which it may call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Call {
+    /// Sent "without sound".
+    pub silent: bool,
+    /// Who mentions the person in a group or answers them. The mute setting of
+    /// this author decides then, not only that of the group.
+    pub mention: Option<PeerId>,
+    /// Written by the person for this time. It comes even in a muted chat.
+    pub scheduled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,30 +135,69 @@ pub enum Verdict {
     /// from a muted chat nor lose the message: ask again when more is known.
     Wait,
     Show {
-        /// Not sent "without sound", so the taskbar button may flash.
+        /// Not "without sound", so the taskbar button may flash.
         alert: bool,
         sound: bool,
     },
 }
 
-/// `chat` is absent while the list has not loaded it.
-pub fn decide(id: MessageId, silent: bool, chat: Option<&Chat>, now: &Now) -> Verdict {
+/// Shown, but neither heard nor seen on the taskbar.
+pub const QUIETLY: Verdict = Verdict::Show {
+    alert: false,
+    sound: false,
+};
+
+pub fn decide(id: MessageId, call: &Call, place: &Place, now: &Now, chats: &impl Chats) -> Verdict {
     if now.locked || !now.choices.enabled {
         return Verdict::Nothing;
     }
-    let Some(chat) = chat else {
-        return Verdict::Wait;
+    let show = |quiet: bool| Verdict::Show {
+        alert: !quiet,
+        sound: !quiet && now.choices.sound,
+    };
+    let chat = match place {
+        Place::Listed(chat) => chat,
+        Place::Awaited => return Verdict::Wait,
+        Place::Lost(Some(true)) => return Verdict::Nothing,
+        // It could be a chat which the person has muted.
+        Place::Lost(muted) => return show(call.silent || muted.is_none()),
     };
     if chat.front || id.0 <= chat.read.0 {
         return Verdict::Nothing;
     }
+    let loud = show(call.silent || chat.soundless);
     match chat.mute.effective(chat.inherited, now.time).is_muted() {
         None => Verdict::Wait,
-        Some(true) => Verdict::Nothing,
-        Some(false) => Verdict::Show {
-            alert: !silent,
-            sound: !silent && now.choices.sound,
+        Some(false) => loud,
+        Some(true) => match call.mention.map(|person| chats.muted(person, now.time)) {
+            Some(Some(false)) => loud,
+            Some(None) => Verdict::Wait,
+            _ if call.scheduled => QUIETLY,
+            _ => Verdict::Nothing,
         },
+    }
+}
+
+/// Time for a deletion or a receipt of another device which comes right after
+/// the message, and for several messages at once.
+pub const RIPE: Duration = Duration::from_millis(100);
+
+/// How long a message waits because the person may be reading it on another
+/// device: at `elsewhere` they were last active there, or will be until then.
+/// `here` is the last second in which they looked at this window. The numbers
+/// are the ones which the reference takes when the server names none.
+pub fn ripening(now: i64, elsewhere: Option<i32>, here: Option<i64>) -> Duration {
+    const RECENT: i64 = 300;
+    let Some(elsewhere) = elsewhere.map(i64::from) else {
+        return RIPE;
+    };
+    let active = here.is_some_and(|here| here >= now);
+    if !active && elsewhere + RECENT > now && here.is_none_or(|here| elsewhere > here) {
+        Duration::from_secs(30)
+    } else if elsewhere >= now {
+        Duration::from_millis(1500)
+    } else {
+        RIPE
     }
 }
 
@@ -133,31 +205,33 @@ pub fn decide(id: MessageId, silent: bool, chat: Option<&Chat>, now: &Now) -> Ve
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Content {
     /// Said instead of the text whenever that is absent or must not be shown.
-    pub kind: &'static str,
+    pub kind: Cow<'static, str>,
     pub text: Option<String>,
     pub author: Option<String>,
-    pub silent: bool,
 }
 
 const MESSAGE: &str = "Новое сообщение";
 
-/// The only place which turns a row into words. A new kind of row gets its
-/// short line here, and so does the mark "without sound" once a row has it.
+/// The only place which turns a row into words. They are those of the chat
+/// list, except that a protected message tells no more than its kind.
 pub fn content(message: &Message) -> Content {
-    let (kind, text) = if message.text_kind == TextKind::Poll {
-        // The text of this row is a button.
-        ("Опрос", None)
-    } else if message.document.is_some() {
-        ("Файл", Some(&message.text))
+    let kind = &message.extra.kind;
+    // A one-time attachment has a line of its own instead of its content.
+    let text = message.preview();
+    let (kind_line, text) = if kind.withheld() {
+        (text.into(), None)
     } else {
-        (MESSAGE, Some(&message.text))
+        let bare = Some(kind.bare()).filter(|bare| !bare.is_empty());
+        let open = !message.extra.protected;
+        (bare.unwrap_or(MESSAGE.into()), open.then_some(text))
     };
     let author = message.byline.author.as_ref().map(|a| name(&a.name));
+    // A service line names the person itself.
+    let author = author.filter(|_| !matches!(kind, Kind::Service(_)));
     Content {
-        kind,
-        text: text.and_then(|text| line(text)),
+        kind: kind_line,
+        text: text.and_then(|text| line(&text)),
         author: author.filter(|name| !name.is_empty()),
-        silent: false,
     }
 }
 
@@ -221,7 +295,7 @@ pub fn words(
     };
     let hidden = protected || CODES.contains(&peer);
     let text = last.text.as_deref().filter(|_| !hidden);
-    let text = text.unwrap_or(last.kind);
+    let text = text.unwrap_or(&last.kind);
     Words {
         title,
         text: match &last.author {
@@ -241,9 +315,19 @@ pub fn summary(messages: usize, chats: usize) -> Words {
     }
 }
 
+/// Nothing will come until the person connects again.
+pub fn lost() -> Words {
+    Words {
+        title: APP.into(),
+        text: "Связь с Telegram прекращена, новые сообщения не приходят. Откройте Oblique, чтобы подключиться снова.".into(),
+        more: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oblique_telegram::{Once, TextKind};
 
     const ID: MessageId = MessageId(10);
     const PERSON: PeerId = PeerId(5);
@@ -262,6 +346,7 @@ mod tests {
             title: "Анна",
             mute: DialogMute::Inherit,
             inherited: Some(MuteSetting::Audible),
+            soundless: false,
             read: MessageId(9),
             front: false,
             protected: false,
@@ -273,12 +358,28 @@ mod tests {
         sound: true,
     };
 
+    /// Whether the author of a mention is muted.
+    struct Author(Option<bool>);
+
+    impl Chats for Author {
+        fn place(&self, _: PeerId) -> Place<'_> {
+            unreachable!()
+        }
+        fn muted(&self, person: PeerId, _: UnixTime) -> Option<bool> {
+            assert_eq!(person, PERSON);
+            self.0
+        }
+    }
+
+    fn ask(place: &Place, now: &Now) -> Verdict {
+        decide(ID, &Call::default(), place, now, &Author(None))
+    }
+
     fn text(text: &str) -> Content {
         Content {
-            kind: MESSAGE,
+            kind: MESSAGE.into(),
             text: Some(text.into()),
             author: None,
-            silent: false,
         }
     }
 
@@ -297,9 +398,15 @@ mod tests {
         }
     }
 
+    fn of(kind: Kind, text: &str) -> Message {
+        let mut message = message(text);
+        message.extra.kind = kind;
+        message
+    }
+
     #[test]
     fn a_new_message_calls_with_sound_by_default() {
-        assert_eq!(decide(ID, false, Some(&chat()), &now()), LOUD);
+        assert_eq!(ask(&Place::Listed(chat()), &now()), LOUD);
         assert_eq!(Choices::default().level, Level::Full);
         assert!(Choices::default().count_muted);
     }
@@ -313,9 +420,10 @@ mod tests {
         let mut off = now();
         off.choices.enabled = false;
         for now in [locked, off] {
-            assert_eq!(decide(ID, false, Some(&chat()), &now), Verdict::Nothing);
             // Nor is anything kept for later.
-            assert_eq!(decide(ID, false, None, &now), Verdict::Nothing);
+            for place in [Place::Listed(chat()), Place::Awaited, Place::Lost(None)] {
+                assert_eq!(ask(&place, &now), Verdict::Nothing);
+            }
         }
     }
 
@@ -327,7 +435,7 @@ mod tests {
         };
         let read = Chat { read: ID, ..chat() };
         for chat in [front, read] {
-            assert_eq!(decide(ID, false, Some(&chat), &now()), Verdict::Nothing);
+            assert_eq!(ask(&Place::Listed(chat), &now()), Verdict::Nothing);
         }
     }
 
@@ -361,23 +469,95 @@ mod tests {
                 inherited,
                 ..chat()
             };
-            let verdict = decide(ID, false, Some(&chat), &now());
+            let verdict = ask(&Place::Listed(chat), &now());
             assert_eq!(verdict, expected, "{mute:?} {inherited:?}");
         }
-        assert_eq!(decide(ID, false, None, &now()), wait);
+    }
+
+    #[test]
+    fn a_chat_outside_the_list_calls_unless_it_must_be_muted() {
+        for (place, expected) in [
+            (Place::Awaited, Verdict::Wait),
+            (Place::Lost(Some(false)), LOUD),
+            (Place::Lost(Some(true)), Verdict::Nothing),
+            (Place::Lost(None), QUIETLY),
+        ] {
+            assert_eq!(ask(&place, &now()), expected, "{place:?}");
+        }
     }
 
     #[test]
     fn a_message_without_sound_is_shown_quietly() {
-        let quiet = |alert| Verdict::Show {
-            alert,
-            sound: false,
+        let silent = Call {
+            silent: true,
+            ..Call::default()
         };
-        assert_eq!(decide(ID, true, Some(&chat()), &now()), quiet(false));
+        let place = Place::Listed(chat());
+        let verdict = decide(ID, &silent, &place, &now(), &Author(None));
+        assert_eq!(verdict, QUIETLY);
+        let soundless = Chat {
+            soundless: true,
+            ..chat()
+        };
+        assert_eq!(ask(&Place::Listed(soundless), &now()), QUIETLY);
         // The switched-off sound still lets the taskbar button flash.
         let mut mute = now();
         mute.choices.sound = false;
-        assert_eq!(decide(ID, false, Some(&chat()), &mute), quiet(true));
+        let flash = Verdict::Show {
+            alert: true,
+            sound: false,
+        };
+        assert_eq!(ask(&place, &mute), flash);
+    }
+
+    #[test]
+    fn a_muted_chat_lets_a_mention_and_a_planned_message_through() {
+        let muted = Place::Listed(Chat {
+            mute: DialogMute::Explicit(MuteSetting::Forever),
+            ..chat()
+        });
+        let mention = Call {
+            mention: Some(PERSON),
+            ..Call::default()
+        };
+        let planned = Call {
+            scheduled: true,
+            ..Call::default()
+        };
+        let ask = |call: &Call, author| decide(ID, call, &muted, &now(), &Author(author));
+        assert_eq!(ask(&mention, Some(false)), LOUD);
+        assert_eq!(ask(&mention, Some(true)), Verdict::Nothing);
+        assert_eq!(ask(&mention, None), Verdict::Wait);
+        assert_eq!(ask(&planned, None), QUIETLY);
+        // The mention can be sent without sound too.
+        let quiet = Call {
+            silent: true,
+            ..mention
+        };
+        assert_eq!(ask(&quiet, Some(false)), QUIETLY);
+    }
+
+    #[test]
+    fn a_reader_on_another_device_is_given_time() {
+        let long = Duration::from_secs(30);
+        let short = Duration::from_millis(1500);
+        for (elsewhere, here, expected) in [
+            (None, None, RIPE),
+            (None, Some(1000), RIPE),
+            // Active there now or a few minutes ago, and not here since.
+            (Some(1200), None, long),
+            (Some(701), None, long),
+            (Some(701), Some(600), long),
+            (Some(700), None, RIPE),
+            // In front of this window: nearly no time, whatever happens there.
+            (Some(1200), Some(1000), short),
+            (Some(990), Some(1000), RIPE),
+            // The person has come over from there.
+            (Some(900), Some(950), RIPE),
+        ] {
+            let wait = ripening(1000, elsewhere, here);
+            assert_eq!(wait, expected, "{elsewhere:?} {here:?}");
+        }
     }
 
     #[test]
@@ -408,14 +588,15 @@ mod tests {
             now.streamer = true;
             assert_eq!(now.level(), Level::Nothing);
         }
+        // The names in a service line are part of its text.
+        let line = content(&of(Kind::Service("Анна вступила в группу".into()), ""));
+        let w = words(PERSON, "Поход", false, Some(&line), 1, Level::Nothing);
+        assert_eq!((&*w.title, &*w.text), (APP, MESSAGE));
     }
 
     #[test]
     fn codes_and_protected_messages_are_never_quoted() {
-        let code = Content {
-            author: None,
-            ..text("Код для входа: 12345")
-        };
+        let code = text("Код для входа: 12345");
         for peer in [777_000, 333_000, 489_000] {
             let w = words(PeerId(peer), "Коды", false, Some(&code), 1, Level::Full);
             assert_eq!((&*w.title, &*w.text), ("Коды", MESSAGE), "{peer}");
@@ -427,18 +608,57 @@ mod tests {
     }
 
     #[test]
-    fn a_row_tells_its_text_or_only_its_kind() {
+    fn a_row_speaks_as_in_the_chat_list() {
         assert_eq!(content(&message("Привет")), text("Привет"));
         assert_eq!(content(&message(" \n\t ")).text, None);
-        let mut poll = message("Опрос · Открыть");
-        poll.text_kind = TextKind::Poll;
-        let poll = content(&poll);
-        assert_eq!((poll.kind, &poll.text), ("Опрос", &None));
-        let w = words(PERSON, "Анна", false, Some(&poll), 1, Level::Full);
-        assert_eq!(w.text, "Опрос");
+        let photo = of(Kind::Photo, "Лес");
+        let words_of = |message: &Message, level| {
+            words(PERSON, "Анна", false, Some(&content(message)), 1, level).text
+        };
+        assert_eq!(words_of(&photo, Level::Full), photo.preview());
+        assert!(photo.preview().contains("Лес"));
         // The kind is part of the message, not of the name.
-        let w = words(PERSON, "Анна", false, Some(&poll), 1, Level::Name);
-        assert_eq!(w.text, MESSAGE);
+        assert_eq!(words_of(&photo, Level::Name), MESSAGE);
+        // Who has done it is said in the line itself.
+        let mut service = of(Kind::Service("Борис закрепил сообщение".into()), "");
+        service.byline.author = Some(oblique_telegram::Author {
+            name: "Борис".into(),
+            color: 0,
+        });
+        let line = "Борис закрепил сообщение";
+        assert_eq!(words_of(&service, Level::Full), line);
+    }
+
+    #[test]
+    fn what_is_protected_tells_only_its_kind() {
+        let name: Box<str> = "Отчёт.pdf".into();
+        for (kind, expected) in [
+            (Kind::Text, MESSAGE),
+            (Kind::Photo, "Фотография"),
+            (Kind::File { name: name.clone() }, "Файл"),
+            (Kind::Poll { question: name }, "Опрос"),
+            (Kind::Service("Анна сделала снимок".into()), MESSAGE),
+        ] {
+            let mut row = of(kind, "тайна");
+            row.extra.protected = true;
+            let from_row = content(&row);
+            assert_eq!((&*from_row.kind, &from_row.text), (expected, &None));
+            // A protected chat says the same about an open message.
+            row.extra.protected = false;
+            let open = content(&row);
+            let w = words(PERSON, "Группа", true, Some(&open), 1, Level::Full);
+            assert_eq!(w.text, expected);
+        }
+        // One-time and paid media say that they are such, and nothing else.
+        let once = Kind::Once {
+            of: Once::Photo,
+            gone: false,
+        };
+        for kind in [once, Kind::Paid, Kind::Story, Kind::Unavailable] {
+            let row = of(kind, "");
+            let content = content(&row);
+            assert_eq!((&*content.kind, content.text), (&*row.preview(), None));
+        }
     }
 
     #[test]
@@ -461,11 +681,11 @@ mod tests {
 
     #[test]
     fn long_and_disguised_texts_are_made_plain() {
-        let long = content(&message(&"я".repeat(300))).text.unwrap();
+        let long = line(&"я".repeat(300)).unwrap();
         assert_eq!(long.chars().count(), TEXT_LIMIT + 1);
         assert!(long.ends_with('…'));
         let exact = "я".repeat(TEXT_LIMIT);
-        assert_eq!(content(&message(&exact)).text, Some(exact));
+        assert_eq!(line(&exact), Some(exact));
         let odd = content(&message("a\u{0}b\u{202e}c\nd\u{ffff}"));
         assert_eq!(odd.text.as_deref(), Some("abc\nd"));
         let w = words(PERSON, "Анна\n\u{202e}Код", false, None, 1, Level::Full);

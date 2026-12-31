@@ -801,6 +801,8 @@ impl App {
         #[cfg(feature = "lab")]
         if self.startup.lab {
             let scope = self.model.scope;
+            // Its answers do not come as events.
+            self.desk.count.changed = true;
             match command {
                 Command::Forward {
                     request,
@@ -852,8 +854,19 @@ impl App {
                         },
                     );
                 }
-                Command::FolderChats { ticket, .. } => {
-                    let result = Ok(Default::default());
+                Command::FolderPage { archived } => self.model.ingest(
+                    scope,
+                    tg::Event::Dialogs {
+                        archived,
+                        dialogs: vec![],
+                        more: false,
+                    },
+                ),
+                Command::FolderChats { ticket, ref peers } => {
+                    // The only one behind the list which has messages.
+                    let anna = Some(tg::PeerId(900_001)).filter(|peer| peers.contains(peer));
+                    let found = anna.map(crate::model::fixture::contact_dialog);
+                    let result = Ok((found.into_iter().collect(), vec![]));
                     self.model
                         .ingest(scope, tg::Event::FolderChats { ticket, result });
                 }
@@ -1158,7 +1171,7 @@ impl App {
             .ok_or(tg::Failure::Offline)
             .and_then(|c| c.submit(self.model.scope, command));
         if let Err(e) = result {
-            self.model.ingest(self.model.scope, scope.failed(e));
+            self.desk.deliver(&mut self.model, scope.failed(e));
         }
     }
 
@@ -1170,12 +1183,11 @@ impl App {
         self.login_form = Default::default();
         self.entry.zeroize();
         forget_inputs(ctx);
-        self.model
-            .ingest(self.model.scope, tg::Event::Auth(Auth::Offline));
+        let offline = tg::Event::Auth(Auth::Offline);
+        self.desk.deliver(&mut self.model, offline);
         self.overview.refresh();
         self.page = self.page.after_auth(Auth::Offline);
-        self.model
-            .ingest(self.model.scope, tg::Event::Failed(error));
+        self.desk.deliver(&mut self.model, tg::Event::Failed(error));
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -2452,11 +2464,7 @@ impl eframe::App for App {
         crate::contacts::window::show(&ctx, &mut self.model, p);
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
-        self.model.request_notify_defaults();
-        self.model.request_folders();
-        if let Some(wait) = self.model.folders_due() {
-            ctx.request_repaint_after(wait);
-        }
+        self.ask_about_chats(&ctx);
         self.tell_drawn();
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {

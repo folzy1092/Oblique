@@ -4,13 +4,14 @@
 use super::markup::{Toast, markup};
 use super::{Event, Outbox, Toasts};
 use std::collections::HashMap;
+use std::time::{Duration, SystemTime};
 use windows::Data::Xml::Dom::XmlDocument;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{DateTime, IReference, PropertyValue, TypedEventHandler};
 use windows::UI::Notifications::{
     NotificationSetting, ToastDismissalReason, ToastNotification, ToastNotificationManager,
     ToastNotifier,
 };
-use windows::core::{HSTRING, Result, h};
+use windows::core::{HSTRING, Interface, Result, h};
 
 const GROUP: &HSTRING = h!("chat");
 
@@ -28,6 +29,18 @@ fn program() -> HSTRING {
 
 fn tag(key: u64) -> HSTRING {
     HSTRING::from(key.to_string())
+}
+
+/// The time of Windows counts tenths of a microsecond since the year 1601.
+fn moment(at: SystemTime) -> DateTime {
+    const FROM_1601_TO_1970: Duration = Duration::from_secs(11_644_473_600);
+    let since = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let ticks = (since + FROM_1601_TO_1970).as_nanos() / 100;
+    DateTime {
+        UniversalTime: ticks.try_into().unwrap_or(i64::MAX),
+    }
 }
 
 impl Shown {
@@ -63,10 +76,15 @@ impl Shown {
         shown.SetSuppressPopup(!toast.popup)?;
         // Older systems do not have this. They are cleaned up at the next start.
         let _ = shown.SetExpiresOnReboot(true);
-        let key = toast.key;
+        if let Some(left) = toast.expires {
+            let at = moment(SystemTime::now() + Duration::from_secs(left.into()));
+            let at: IReference<DateTime> = PropertyValue::CreateDateTime(at)?.cast()?;
+            shown.SetExpirationTime(&at)?;
+        }
+        let (key, turn) = (toast.key, toast.turn);
         let outbox = self.outbox.clone();
         shown.Activated(&TypedEventHandler::new(move |_, _| {
-            outbox.send(Event::Pressed(key));
+            outbox.send(Event::Pressed(key, turn));
             Ok(())
         }))?;
         let outbox = self.outbox.clone();
@@ -78,7 +96,7 @@ impl Shown {
                 >| {
                     // After its time it only moves to the notification list.
                     if args.ok()?.Reason()? == ToastDismissalReason::UserCanceled {
-                        outbox.send(Event::Dismissed(key));
+                        outbox.send(Event::Dismissed(key, turn));
                     }
                     Ok(())
                 },
@@ -114,5 +132,16 @@ impl Shown {
         if let Ok(history) = ToastNotificationManager::History() {
             let _ = history.ClearWithId(&program());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_time_of_windows_begins_in_1601() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_millis(1_500);
+        assert_eq!(moment(at).UniversalTime, 116_444_736_015_000_000);
     }
 }

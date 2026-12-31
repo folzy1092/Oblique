@@ -1,14 +1,53 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the chat list knows for a notification (OB-NOTIFY-01).
 use super::{DialogPage, Model};
-use crate::notification_policy::Chat;
-use oblique_telegram::dialog_mute::UnixTime;
-use oblique_telegram::{Auth, Command, GroupInfo, MessageId, PeerId};
+use crate::notification_policy::{Chat, Chats, Place};
+use oblique_telegram::dialog_mute::{MuteSetting, UnixTime};
+use oblique_telegram::{Auth, Dialog, GroupInfo, GroupKind, MessageId, PeerId, Whose};
+use std::time::{Duration, Instant};
+
+/// The chat list for one look at the notifications, with the chats which are
+/// in front of the person.
+pub(crate) struct Seen<'a> {
+    pub model: &'a Model,
+    pub front: [Option<PeerId>; 2],
+}
+
+impl Chats for Seen<'_> {
+    fn place(&self, peer: PeerId) -> Place<'_> {
+        if let Some(dialog) = self.model.dialog(peer) {
+            Place::Listed(
+                self.model
+                    .notice_chat(dialog, self.front.contains(&Some(peer))),
+            )
+        } else if self.model.folders.plan.given_up(peer) {
+            Place::Lost(self.model.lost_muted(peer))
+        } else {
+            Place::Awaited
+        }
+    }
+
+    fn muted(&self, person: PeerId, now: UnixTime) -> Option<bool> {
+        let model = self.model;
+        if let Some(dialog) = model.dialog(person) {
+            let mute = dialog.mute.effective(model.mute_default(dialog), now);
+            return mute.is_muted();
+        }
+        // A group which speaks for its administrators has no setting here.
+        let people = model.notify_defaults.users;
+        (person.0 < 0)
+            .then_some(true)
+            .or_else(|| muted(people, now))
+    }
+}
+
+fn muted(setting: Option<MuteSetting>, now: UnixTime) -> Option<bool> {
+    setting.and_then(|setting| setting.effective(now).is_muted())
+}
 
 impl Model {
-    /// `None` until the list has loaded the chat.
-    pub(crate) fn notice_chat(&self, peer: PeerId, front: [Option<PeerId>; 2]) -> Option<Chat<'_>> {
-        let dialog = self.dialog(peer)?;
+    fn notice_chat<'a>(&'a self, dialog: &'a Dialog, front: bool) -> Chat<'a> {
+        let peer = dialog.peer;
         let read = if self.group_unavailable(peer) {
             // Nothing in it may be seen any more.
             MessageId(i32::MAX)
@@ -17,14 +56,44 @@ impl Model {
         };
         let newest = || self.timelines.get(&peer).is_some_and(|t| t.at_bottom);
         let open = dialog.group.as_deref().is_none_or(GroupInfo::may_copy);
-        Some(Chat {
+        Chat {
             title: &dialog.title,
             mute: dialog.mute,
             inherited: self.mute_default(dialog),
+            soundless: self.soundless(dialog),
             read,
-            front: front.contains(&Some(peer)) && newest(),
+            front: front && newest(),
             protected: !open || self.closed_sharing.contains(&peer),
-        })
+        }
+    }
+
+    /// MawGram takes the chat's own choice, except for Saved Messages, and then
+    /// the one for its category.
+    fn soundless(&self, dialog: &Dialog) -> bool {
+        let peer = dialog.peer;
+        let category = match dialog.group.as_deref() {
+            _ if peer.0 > 0 => Whose::People,
+            Some(GroupInfo::Active(group)) if group.kind == GroupKind::Broadcast => Whose::Channels,
+            _ => Whose::Groups,
+        };
+        let own = self.sounds.get(&Whose::Chat(peer));
+        let own = own.filter(|_| self.notify_defaults.owner != Some(peer));
+        own.or_else(|| self.sounds.get(&category)) == Some(&false)
+    }
+
+    /// Whether a chat which no answer describes is muted by default. The number
+    /// of a large group does not differ from that of a channel.
+    fn lost_muted(&self, peer: PeerId) -> Option<bool> {
+        let now = self.folder_time()?;
+        let defaults = &self.notify_defaults;
+        let groups = muted(defaults.groups, now);
+        if peer.0 > 0 {
+            muted(defaults.users, now)
+        } else if peer.0 > -1_000_000_000_000 {
+            groups
+        } else {
+            groups.filter(|_| groups == muted(defaults.channels, now))
+        }
     }
 
     /// The number for the taskbar button, and whether all of it is muted. A
@@ -51,12 +120,6 @@ impl Model {
         (total, total > 0 && !loud)
     }
 
-    /// This delivery has raised the number of unread messages. An edit which
-    /// is not marked as one looks like a new message and does not.
-    pub(crate) fn counted(&self, peer: PeerId, id: MessageId) -> bool {
-        self.recent.counted(peer, id)
-    }
-
     pub(crate) fn withdrawn(&self, peer: PeerId, id: MessageId) -> bool {
         self.recent.removed(peer, id)
     }
@@ -64,21 +127,25 @@ impl Model {
     /// The first page is there, so a chat outside it has to be asked for.
     pub(crate) fn chats_listed(&self) -> bool {
         self.auth == Auth::Authorized
-            && !matches!(self.pages[0], DialogPage::Initial | DialogPage::Loading)
+            && (!self.dialogs.is_empty() || self.pages[0] == DialogPage::End)
     }
 
-    /// Only a person can write from a chat which the list has not loaded and
-    /// be asked for alone. False while another answer is awaited.
-    pub(crate) fn find_for_notice(&mut self, peer: PeerId) -> bool {
-        if self.contacts.asking_for_notice() {
-            return false;
-        }
-        if self.chats_listed() && peer.0 > 0 && self.dialog(peer).is_none() {
-            self.next_request += 1;
-            let request = self.next_request;
-            self.contacts.ask_for_notice(request, peer);
-            self.commands.push(Command::PeerDialog { request, peer });
-        }
-        true
+    /// A message has come from a chat which no page has brought. The folders
+    /// ask for such chats by themselves, but the first page of a connection
+    /// lets them forget what was new before it.
+    pub(crate) fn find_for_notice(&mut self, peer: PeerId) {
+        self.want_chat(peer, None);
+    }
+
+    /// How long a window where nothing else happens may sleep, until something
+    /// about the chats has to be asked again.
+    pub(crate) fn chats_due(&self) -> Option<Duration> {
+        let settings = self.notify_retry.0;
+        let settings = settings.map(|at| at.saturating_duration_since(Instant::now()));
+        let settings = settings.filter(|wait| !wait.is_zero());
+        settings.into_iter().chain(self.folders_due()).min()
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -2,16 +2,20 @@
 //! The document which describes a notification to Windows. Everything that
 //! people wrote is only text in it.
 
-/// One notification. `key` is its name for removal and for the answer.
+/// One notification. `key` is its name for removal and for the answer, `turn`
+/// the version of it which the answer is about.
 #[derive(Clone, Debug)]
 pub struct Toast {
     pub key: u64,
+    pub turn: u64,
     pub title: String,
     pub text: String,
     pub more: Option<String>,
     /// Without it only the notification list changes.
     pub popup: bool,
     pub sound: bool,
+    /// Seconds after which Windows removes it, even without this program.
+    pub expires: Option<u32>,
 }
 
 /// XML 1.0 has no way to write most control characters.
@@ -59,11 +63,13 @@ mod tests {
     fn what_people_write_stays_text() {
         let toast = Toast {
             key: 1,
+            turn: 1,
             title: "<image src='x'/>".into(),
             text: "a & b\u{0}\u{8}\u{ffff}\n\"c\"".into(),
             more: None,
             popup: true,
             sound: false,
+            expires: None,
         };
         let xml = markup(&toast);
         assert!(xml.contains("<text>&lt;image src=&apos;x&apos;/&gt;</text>"));
@@ -76,11 +82,13 @@ mod tests {
     fn sound_is_named_or_forbidden() {
         let mut toast = Toast {
             key: 1,
+            turn: 1,
             title: "Анна".into(),
             text: "Привет".into(),
             more: Some("Новых сообщений: 2".into()),
             popup: true,
             sound: true,
+            expires: None,
         };
         let loud = markup(&toast);
         assert!(loud.contains("Notification.IM") && !loud.contains("silent"));

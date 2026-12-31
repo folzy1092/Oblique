@@ -16,6 +16,20 @@ pub struct Look {
     pub unseen: bool,
     pub notices: bool,
     pub streamer: bool,
+    pub link: Link,
+}
+
+/// The connection of the account in use, as its worker tells about it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Link {
+    /// There is none, because nobody has signed in or asked for it.
+    #[default]
+    Idle,
+    Up,
+    /// It has broken, and the worker connects again by itself.
+    Broken,
+    /// It has ended for good. Only the person can repair it.
+    Lost,
 }
 
 /// What the person has done outside the window.
@@ -24,16 +38,19 @@ pub struct Look {
 pub enum Signal {
     /// Started the program again.
     Come,
-    /// Pressed the icon in the tray.
-    Icon,
+    /// Pressed the icon in the tray. `front` tells whether the window was in
+    /// front of all others then.
+    Icon {
+        front: bool,
+    },
     /// Asked the menu to open the window or to put it away.
     Window,
     Notices,
     Streamer,
     Quit,
-    /// Pressed a notification or threw it away.
-    Pressed(u64),
-    Dismissed(u64),
+    /// Pressed a notification or threw it away: its key and its version.
+    Pressed(u64, u64),
+    Dismissed(u64, u64),
 }
 
 /// Whether the program starts together with the system.
@@ -62,7 +79,9 @@ pub trait Shell {
     fn clear(&mut self);
     fn look(&mut self, look: &Look);
     /// Say at the icon that the program has not been closed.
-    fn stays(&mut self);
+    fn stays(&mut self, text: &str);
+    /// Whether a second start has to wait, because this program is about to end.
+    fn ending(&mut self, on: bool);
     fn signals(&mut self) -> Vec<Signal>;
     fn obstacle(&self) -> Option<Obstacle>;
     /// `None` if this copy cannot be started that way.
@@ -95,10 +114,31 @@ fn menu(look: &Look) -> Vec<Option<(Signal, &'static str, bool)>> {
 
 #[cfg(any(windows, test))]
 fn tip(look: &Look) -> String {
+    let state = match look.link {
+        _ if !look.unlocked => "",
+        Link::Up => "",
+        Link::Idle => " • не подключён к Telegram",
+        Link::Broken => " • соединение восстанавливается",
+        Link::Lost => " • связь с Telegram прекращена",
+    };
     match look.unread {
-        0 => "Oblique".into(),
-        unread => format!("Oblique • непрочитанных: {unread}"),
+        0 => format!("Oblique{state}"),
+        unread => format!("Oblique • непрочитанных: {unread}{state}"),
     }
+}
+
+/// What to say when the close button has put the window away. `tells` is
+/// whether a new message would be shown at all.
+pub fn farewell(link: Link, tells: bool) -> String {
+    let goes_on = match link {
+        Link::Idle | Link::Lost => {
+            "Программа продолжает работать в трее, но не подключена к Telegram. \
+             О новых сообщениях она не сообщит, пока вы не подключитесь."
+        }
+        _ if tells => "Программа продолжает работать в трее и сообщит о новых сообщениях.",
+        _ => "Программа продолжает работать в трее. Уведомления о новых сообщениях выключены.",
+    };
+    format!("{goes_on} Это можно изменить в настройках.")
 }
 
 /// `None` if the system has none or refuses it. That is no reason to stop.
@@ -112,7 +152,7 @@ pub use windows::start;
 
 #[cfg(windows)]
 mod windows {
-    use super::{Autostart, Look, Notice, Obstacle, Shell, Signal, menu, tip};
+    use super::{Autostart, Link, Look, Notice, Obstacle, Shell, Signal, menu, tip};
     use oblique_windows_shell::{self as shell, Desktop, Event, Item, Picture, Toast};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -162,11 +202,13 @@ mod windows {
         fn show(&mut self, notice: Notice) {
             self.desktop.show(Toast {
                 key: notice.key,
+                turn: notice.turn,
                 title: notice.words.title,
                 text: notice.words.text,
                 more: notice.words.more,
                 popup: notice.popup,
                 sound: notice.sound,
+                expires: notice.expires,
             });
         }
         fn remove(&mut self, key: u64) {
@@ -194,21 +236,23 @@ mod windows {
                 menu: items.collect(),
                 unread: look.unread,
                 muted: look.muted,
+                cut: look.unlocked && look.link != Link::Up,
             });
         }
-        fn stays(&mut self) {
-            let text = "Программа продолжает работать в трее и сообщит о новых сообщениях. \
-                        Это можно изменить в настройках.";
+        fn stays(&mut self, text: &str) {
             self.desktop.balloon("Oblique не закрыт", text);
+        }
+        fn ending(&mut self, on: bool) {
+            self.desktop.ending(on);
         }
         fn signals(&mut self) -> Vec<Signal> {
             let signal = |event| match event {
                 Event::Come => Some(Signal::Come),
                 Event::Close => Some(Signal::Quit),
-                Event::Icon => Some(Signal::Icon),
+                Event::Icon { front } => Some(Signal::Icon { front }),
                 Event::Item(id) => LINES.iter().find(|(line, _)| *line == id).map(|(_, s)| *s),
-                Event::Pressed(key) => Some(Signal::Pressed(key)),
-                Event::Dismissed(key) => Some(Signal::Dismissed(key)),
+                Event::Pressed(key, turn) => Some(Signal::Pressed(key, turn)),
+                Event::Dismissed(key, turn) => Some(Signal::Dismissed(key, turn)),
             };
             self.desktop.events().filter_map(signal).collect()
         }
@@ -274,10 +318,38 @@ mod tests {
     }
 
     #[test]
-    fn the_icon_tells_only_a_number() {
+    fn the_icon_tells_a_number_and_the_state_of_the_connection() {
         let mut look = Look::default();
+        // Behind the lock nobody knows either.
+        assert_eq!(tip(&look), "Oblique");
+        look.unlocked = true;
+        assert_eq!(tip(&look), "Oblique • не подключён к Telegram");
+        look.link = Link::Up;
         assert_eq!(tip(&look), "Oblique");
         look.unread = 5;
         assert_eq!(tip(&look), "Oblique • непрочитанных: 5");
+        look.link = Link::Broken;
+        let broken = "Oblique • непрочитанных: 5 • соединение восстанавливается";
+        assert_eq!(tip(&look), broken);
+        (look.link, look.unread) = (Link::Lost, 0);
+        assert_eq!(tip(&look), "Oblique • связь с Telegram прекращена");
+        look.unread = u32::MAX;
+        // Windows shows no more than this.
+        assert!(tip(&look).encode_utf16().count() < 128);
+    }
+
+    #[test]
+    fn the_farewell_promises_only_what_will_happen() {
+        for (link, tells, part) in [
+            (Link::Up, true, "и сообщит о новых сообщениях"),
+            (Link::Broken, true, "и сообщит о новых сообщениях"),
+            (Link::Up, false, "Уведомления о новых сообщениях выключены"),
+            (Link::Idle, true, "не подключена к Telegram"),
+            (Link::Lost, true, "не подключена к Telegram"),
+        ] {
+            let text = farewell(link, tells);
+            assert!(text.contains(part), "{text}");
+            assert!(text.encode_utf16().count() < 256);
+        }
     }
 }

@@ -1,11 +1,14 @@
 //! OB-NOTIFY-01: what goes on while nobody looks at the window.
-use super::super::desktop::PRESSED;
+use super::super::desktop::server_time;
 use super::*;
-use crate::desktop_shell::{Autostart, Look, Obstacle, Shell, Signal};
+use crate::desktop_shell::{Autostart, Link, Look, Obstacle, Shell, Signal, farewell};
 use crate::notices::Notice;
 use crate::notification_policy::{Choices, Level};
 use std::{cell::RefCell, rc::Rc};
-use tg::{Event as Update, MessageId, PeerId};
+use tg::{Event as Update, MessageId, News, PeerId};
+
+mod arrivals;
+mod connection;
 
 const PEER: PeerId = PeerId(1);
 
@@ -26,7 +29,8 @@ fn tell(lab: &mut Lab, event: Update) {
     lab.app.model.ingest(scope, event);
 }
 
-fn incoming(id: i32) -> tg::Message {
+/// A row as a history or an edit brings it.
+fn row(id: i32) -> tg::Message {
     tg::Message {
         peer: PEER,
         id: MessageId(id),
@@ -40,6 +44,22 @@ fn incoming(id: i32) -> tg::Message {
         extra: Default::default(),
     }
 }
+
+/// The same as somebody has just written it.
+fn marked(news: News, mut message: tg::Message) -> tg::Message {
+    message.extra.delivery = tg::Delivery::new(news);
+    message
+}
+
+fn incoming(id: i32) -> tg::Message {
+    marked(News::default(), row(id))
+}
+
+const MISSED: News = News {
+    missed: true,
+    silent: false,
+    mention: None,
+};
 
 /// The input of a focused window, so that only the picture is missing.
 fn unseen(lab: &mut Lab, how: Unseen) {
@@ -183,7 +203,7 @@ enum Told {
     Show(Notice),
     Remove(u64),
     Clear,
-    Stays,
+    Stays(String),
 }
 
 /// The desktop of a computer without Windows.
@@ -196,6 +216,8 @@ struct Desktop {
     look: Look,
     signals: Vec<Signal>,
     no_tray: bool,
+    /// A second start would wait.
+    ending: bool,
     ended: bool,
     obstacle: Option<Obstacle>,
     autostart: Option<Autostart>,
@@ -220,8 +242,11 @@ impl Shell for Line {
     fn look(&mut self, look: &Look) {
         self.0.0.borrow_mut().look = look.clone();
     }
-    fn stays(&mut self) {
-        self.0.push(Told::Stays);
+    fn stays(&mut self, text: &str) {
+        self.0.push(Told::Stays(text.into()));
+    }
+    fn ending(&mut self, on: bool) {
+        self.0.0.borrow_mut().ending = on;
     }
     fn signals(&mut self) -> Vec<Signal> {
         std::mem::take(&mut self.0.0.borrow_mut().signals)
@@ -393,7 +418,7 @@ fn another_version_of_an_old_message_is_not_new() {
             peer,
             edited,
             text: text.into(),
-            ..incoming(id.0)
+            ..row(id.0)
         })
     };
     // Telegram leaves the mark out when only buttons or reactions change.
@@ -406,53 +431,12 @@ fn another_version_of_an_old_message_is_not_new() {
     let mine = tg::Message {
         peer,
         outgoing: true,
-        ..incoming(id.0 + 1)
+        ..row(id.0 + 1)
     };
     deliver(&mut lab, Update::Message(mine));
     ripen();
     unfocused(&mut lab);
     assert_eq!(stand.take(), []);
-}
-
-#[test]
-fn a_new_person_is_asked_for_and_named() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut lab = lab(&temp);
-    seen(&mut lab);
-    let stand = Stand::attach(&mut lab);
-    let peer = PeerId(900_001);
-    let now = jiff::Timestamp::now().as_second() as i32;
-    let from = |id, date| {
-        Update::Message(tg::Message {
-            peer,
-            date,
-            ..incoming(id)
-        })
-    };
-    // An old message whose reactions have changed looks the same otherwise.
-    // An edit and my own message from another device are recent, but no call.
-    deliver(&mut lab, from(40, now - 1000));
-    for outgoing in [false, true] {
-        let message = tg::Message {
-            peer,
-            date: now,
-            edited: !outgoing,
-            outgoing,
-            ..incoming(41 + i32::from(outgoing))
-        };
-        deliver(&mut lab, Update::Message(message));
-    }
-    ripen();
-    unfocused(&mut lab);
-    unfocused(&mut lab);
-    assert!(lab.app.model.dialog(peer).is_none());
-    assert_eq!(stand.take(), []);
-    deliver(&mut lab, from(50, now));
-    ripen();
-    unfocused(&mut lab);
-    unfocused(&mut lab);
-    let expected = ("Анна Синтетическая".to_owned(), "Проверка".to_owned());
-    assert_eq!(stand.only(), expected);
 }
 
 #[test]
@@ -478,47 +462,6 @@ fn a_deleted_message_which_comes_again_does_not_call() {
     unfocused(&mut lab);
     unfocused(&mut lab);
     assert_eq!(stand.take(), []);
-}
-
-#[test]
-fn a_reconnect_gives_one_summary() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut lab = lab(&temp);
-    seen(&mut lab);
-    let stand = Stand::attach(&mut lab);
-    write(&mut lab, PeerId(2));
-    ripen();
-    unfocused(&mut lab);
-    assert_eq!(stand.take().len(), 1);
-    // The stand mutes groups, and here only people write.
-    let people = lab.app.model.dialogs.iter().filter(|d| d.group.is_none());
-    let mut dialogs: Vec<_> = people.take(3).cloned().collect();
-    for dialog in &mut dialogs {
-        dialog.mute = tg::dialog_mute::DialogMute::Inherit;
-    }
-    // A lost connection does not take back what is still unread.
-    deliver(&mut lab, Update::Auth(Auth::Offline));
-    unfocused(&mut lab);
-    assert_eq!(stand.take(), []);
-    deliver(&mut lab, Update::Auth(Auth::Authorized));
-    for dialog in &dialogs {
-        let message = tg::Message {
-            peer: dialog.peer,
-            ..incoming(dialog.top_message.0 + 10)
-        };
-        deliver(&mut lab, Update::RecoveredMessage(message));
-    }
-    let page = Update::Dialogs {
-        archived: false,
-        dialogs,
-        more: false,
-    };
-    deliver(&mut lab, page);
-    unfocused(&mut lab);
-    thread::sleep(Duration::from_millis(1100));
-    unfocused(&mut lab);
-    let text = "Новых сообщений: 3, чатов: 3";
-    assert_eq!(stand.only(), ("Oblique".into(), text.into()));
 }
 
 #[test]
@@ -631,7 +574,8 @@ fn closing_leaves_the_program_in_the_tray_and_says_so_once() {
         assert!(lab.app.pending.is_none() && !lab.app.joining);
         assert!(lab.app.settings.notices.tray_told);
         assert_eq!(lab.app.save_at.is_some(), first);
-        let told = if first { vec![Told::Stays] } else { vec![] };
+        let text = Told::Stays(farewell(Link::Up, true));
+        let told = if first { vec![text] } else { vec![] };
         assert_eq!(stand.take(), told);
         assert!(stand.look().unseen);
         // The program was started again.
@@ -740,7 +684,8 @@ fn a_locked_program_stays_in_the_tray_and_tells_nothing() {
     let sent = close(&mut lab);
     assert!(sent.contains(&egui::ViewportCommand::CancelClose));
     assert!(lab.app.desk.hidden);
-    assert!(!stand.take().contains(&Told::Stays));
+    let told = stand.take();
+    assert!(!told.iter().any(|told| matches!(told, Told::Stays(_))));
 }
 
 #[test]
@@ -771,21 +716,15 @@ fn the_icon_hides_only_the_window_in_front() {
     let mut lab = lab(&temp);
     seen(&mut lab);
     let stand = Stand::attach(&mut lab);
-    let press = |lab: &mut Lab, focused| {
-        stand.send(Signal::Icon);
-        lab.draw_input(RawInput {
-            focused,
-            ..Default::default()
-        });
+    // The press itself has taken the focus away, so only the shell knows.
+    let mut press = |front| {
+        stand.send(Signal::Icon { front });
+        unfocused(&mut lab);
         lab.app.desk.hidden
     };
-    seen(&mut lab);
-    // The press itself has just taken the focus away.
-    assert!(press(&mut lab, false));
-    assert!(!press(&mut lab, false));
-    // Behind another window it comes up first.
-    lab.app.desk.unfocused = Some(Instant::now().checked_sub(PRESSED * 2).unwrap());
-    assert!(!press(&mut lab, false));
+    assert!(!press(false), "behind another window it comes up first");
+    assert!(press(true));
+    assert!(!press(true), "a window in the tray is not in front");
 }
 
 #[test]
@@ -794,33 +733,39 @@ fn a_pressed_notification_opens_its_chat() {
     let mut lab = lab(&temp);
     seen(&mut lab);
     let stand = Stand::attach(&mut lab);
-    let shown = |lab: &mut Lab| {
-        write(lab, PeerId(2));
+    // The history of the stand is older than its chat list.
+    let mut ids = next_id(&lab, PeerId(2))..;
+    let mut shown = |lab: &mut Lab| {
+        let message = tg::Message {
+            peer: PeerId(2),
+            ..incoming(ids.next().unwrap())
+        };
+        deliver(lab, Update::Message(message));
         ripen();
         unfocused(lab);
         match &stand.take()[..] {
-            [Told::Show(notice)] => notice.key,
+            [Told::Show(notice)] => (notice.key, notice.turn),
             other => panic!("{other:?}"),
         }
     };
-    let key = shown(&mut lab);
+    let (key, turn) = shown(&mut lab);
     lab.app.go(Page::Settings);
     lab.app.desk.hidden = true;
-    stand.send(Signal::Pressed(key));
+    stand.send(Signal::Pressed(key, turn));
     let out = lab.draw(vec![]);
     assert!(UP.iter().all(|up| commands(&out).contains(up)));
     assert_eq!(lab.app.page, Page::Chats);
     assert_eq!(lab.app.model.primary, Some(PeerId(2)));
     // Thrown away, it opens nothing. Nor does one of another account.
     lab.app.model.open(PEER);
-    let key = shown(&mut lab);
-    stand.send(Signal::Dismissed(key));
+    let (key, turn) = shown(&mut lab);
+    stand.send(Signal::Dismissed(key, turn));
     unfocused(&mut lab);
-    stand.send(Signal::Pressed(key));
+    stand.send(Signal::Pressed(key, turn));
     unfocused(&mut lab);
     assert_eq!(lab.app.model.primary, Some(PEER));
-    let key = shown(&mut lab);
-    stand.send(Signal::Pressed(key));
+    let (key, turn) = shown(&mut lab);
+    stand.send(Signal::Pressed(key, turn));
     lab.app.shield = Some(AfterSave::Lock);
     unfocused(&mut lab);
     lab.app.shield = None;
@@ -852,13 +797,12 @@ fn a_pressed_notification_waits_for_an_open_question_and_for_the_list() {
     let peer = PeerId(900_001);
     lab.app.desk.wanted = Some((scope, peer, Instant::now()));
     unfocused(&mut lab);
+    assert_ne!(lab.app.model.primary, Some(peer));
     let message = tg::Message {
         peer,
-        date: jiff::Timestamp::now().as_second() as i32,
         ..incoming(50)
     };
     deliver(&mut lab, Update::Message(message));
-    ripen();
     for _ in 0..3 {
         unfocused(&mut lab);
     }

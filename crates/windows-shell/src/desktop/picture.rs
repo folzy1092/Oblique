@@ -62,9 +62,18 @@ impl Picture {
         Self { size, rgba }
     }
 
-    /// The program's icon, with a dot while something is unread.
-    pub fn tray(&self, size: usize, unread: bool, muted: bool) -> Self {
+    /// The program's icon, with a dot while something is unread, and without
+    /// its colours while the account is not connected.
+    pub fn tray(&self, size: usize, unread: bool, muted: bool, cut: bool) -> Self {
         let mut picture = self.scaled(size);
+        if cut {
+            for [r, g, b, _] in picture.rgba.as_chunks_mut::<4>().0 {
+                let [red, green, blue] = [*r, *g, *b].map(u32::from);
+                let grey = (red * 77 + green * 150 + blue * 29) / 256;
+                // Not quite, so that it differs from a grey icon too.
+                [*r, *g, *b] = [((grey + 128) / 2) as u8; 3];
+            }
+        }
         if unread {
             let radius = size as f32 * 0.26;
             let middle = size as f32 - radius;
@@ -166,7 +175,7 @@ mod tests {
     fn the_icon_keeps_its_colour_at_every_size() {
         let logo = plain(128, [10, 20, 30, 255]);
         for size in [16, 20, 24, 32, 40, 48, 64, 128, 200] {
-            let icon = logo.tray(size, false, false);
+            let icon = logo.tray(size, false, false, false);
             assert_eq!(icon.rgba, plain(size, [10, 20, 30, 255]).rgba, "{size}");
         }
         // An empty neighbour must not darken an edge.
@@ -180,10 +189,17 @@ mod tests {
     fn a_dot_marks_unread_messages() {
         let logo = plain(128, [10, 20, 30, 255]);
         for (muted, colour) in [(false, LOUD), (true, MUTED)] {
-            let icon = logo.tray(32, true, muted);
+            let icon = logo.tray(32, true, muted, false);
             assert_eq!(at(&icon, 23, 23)[..3], colour);
             assert_eq!(at(&icon, 2, 2), [10, 20, 30, 255]);
         }
+    }
+
+    #[test]
+    fn a_lost_connection_takes_the_colours_but_not_the_dot() {
+        let icon = plain(128, [200, 20, 30, 77]).tray(32, true, false, true);
+        assert_eq!(at(&icon, 2, 2), [101, 101, 101, 77]);
+        assert_eq!(at(&icon, 23, 23)[..3], LOUD);
     }
 
     #[test]

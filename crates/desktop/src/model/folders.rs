@@ -215,6 +215,11 @@ impl Plan {
         self.settled.insert(peer);
     }
 
+    /// Telegram does not show this chat, or no attempt to ask for it is left.
+    pub(super) fn given_up(&self, peer: PeerId) -> bool {
+        self.settled.contains(&peer) || self.chats.refused() && self.chats.0.is_none()
+    }
+
     /// No attempt is left. Only the user, a change or a new connection helps.
     pub(crate) fn refused(&self) -> bool {
         self.retry.refused() || self.chats.refused()
