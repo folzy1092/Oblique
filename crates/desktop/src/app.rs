@@ -2755,6 +2755,8 @@ mod tests {
     mod next_send;
     mod notify_defaults;
     mod photo_viewer;
+    mod probe_global_search;
+    mod second_global_search;
     mod start;
     mod streamer;
     mod unlock;
