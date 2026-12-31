@@ -25,6 +25,7 @@ mod pending;
 pub(crate) mod photo;
 pub(crate) mod poll;
 mod presence;
+pub(crate) mod question;
 mod reaction_counts;
 pub(crate) mod removal;
 mod rich_text;

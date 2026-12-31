@@ -1637,7 +1637,7 @@ impl Model {
                     self.muting.clear();
                     self.marking.clear();
                     crate::chats::forward::cancel(self);
-                    crate::chats::removal::cancel(self);
+                    crate::chats::question::cancel(self);
                     crate::chats::poll::cancel(self);
                     crate::chats::message_link::cancel(self);
                     crate::chats::shot::cancel(self);
@@ -2352,7 +2352,7 @@ impl Model {
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
         crate::chats::poll::revoke(self);
-        crate::chats::removal::revoke(self);
+        crate::chats::question::revoke(self);
     }
 }
 
