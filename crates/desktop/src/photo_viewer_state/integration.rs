@@ -181,6 +181,7 @@ impl Session {
             self.viewer.close();
             return false;
         }
+        photo_viewer_egui::opened(ctx, modal_id());
         (self.target, self.return_to) = (Some(intent), None);
         for peer in model.drawn.into_iter().flatten() {
             if let Some(t) = model.timelines.get_mut(&peer) {

@@ -6,11 +6,14 @@
 //! no input. That holds for the frame which closes the view as well, because
 //! the click or the key of that frame belongs to the view.
 
-use crate::photo_viewer_state::Viewer;
+use crate::photo_viewer_state::{self as viewer, Viewer};
 use eframe::egui::{
-    self, Color32, Context, Event, Frame, Id, Key, Modal, Modifiers, MouseWheelUnit, Pos2, Rect,
-    Sense, TextureHandle, Vec2, pos2, vec2,
+    self, Color32, Context, Event, EventFilter, Frame, Id, Key, Modal, Modifiers, MouseWheelUnit,
+    Pos2, Rect, Role, Sense, TextureHandle, Vec2, WidgetInfo, gui_zoom::kb_shortcuts, pos2, vec2,
 };
+
+/// Of a button or a key.
+const STEP: f64 = 1.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -73,6 +76,54 @@ fn zoom_factor(events: &[Event]) -> f64 {
     log.clamp(-2.0, 2.0).exp()
 }
 
+/// Ctrl or Cmd with plus, minus and zero, which otherwise change the size of
+/// the interface at the end of the frame.
+fn zoom_keys(ctx: &Context, frame: &viewer::Frame) -> Option<f64> {
+    use kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
+    ctx.input_mut(|i| {
+        let mut target = None;
+        for (keys, zoom) in [
+            (ZOOM_IN, frame.zoom * STEP),
+            (ZOOM_IN_SECONDARY, frame.zoom * STEP),
+            (ZOOM_OUT, frame.zoom / STEP),
+            (ZOOM_RESET, frame.fill),
+        ] {
+            if i.consume_shortcut(&keys) {
+                target = Some(zoom);
+            }
+        }
+        target
+    })
+}
+
+fn opening(id: Id) -> Id {
+    id.with("opening-click")
+}
+
+/// A click has opened the view in this frame.
+pub(crate) fn opened(ctx: &Context, id: Id) {
+    let click = ctx.input(|i| (i.time, i.pointer.interact_pos()));
+    ctx.data_mut(|d| d.insert_temp(opening(id), click));
+}
+
+/// Whether a click here still belongs to the series whose first one has opened
+/// the view. An impatient person clicks more than twice.
+fn opening_echo(ctx: &Context, id: Id) -> bool {
+    let (now, to) = ctx.input(|i| (i.time, i.pointer.interact_pos()));
+    let last = ctx.data(|d| d.get_temp::<(f64, Option<Pos2>)>(opening(id)));
+    let echo = ctx.options(|o| {
+        let options = &o.input_options;
+        let near = |(from, to): (Pos2, Pos2)| from.distance(to) < options.max_click_dist;
+        last.is_some_and(|(at, from)| {
+            now - at < options.max_double_click_delay && from.zip(to).is_some_and(near)
+        })
+    });
+    if echo && ctx.input(|i| i.pointer.primary_clicked()) {
+        opened(ctx, id);
+    }
+    echo
+}
+
 /// Shows nothing and takes the input of this frame.
 fn shield(ctx: &Context, id: Id) {
     let size = ctx.content_rect().size();
@@ -116,14 +167,18 @@ pub(crate) fn show(
         return Outcome::Hidden;
     }
     let texture = texture.filter(|_| ctx.input(|i| i.focused));
-    let Some(((texture, word), size)) = texture.zip(draw_size(ctx.content_rect().size())) else {
+    let room = draw_size(ctx.content_rect().size());
+    let room = room.map(|size| (size, [f64::from(size.x), f64::from(size.y)]));
+    let frame = room.and_then(|(_, view)| viewer.frame(view));
+    let (Some((texture, word)), Some((size, view)), Some(mut frame)) = (texture, room, frame)
+    else {
         viewer.close();
         shield(ctx, id);
         return closed(Outcome::Revoked);
     };
-    let view = [f64::from(size.x), f64::from(size.y)];
-    let mut zoom = viewer.frame(view).map_or(1.0, |f| f.zoom);
     let first_pass = ctx.current_pass_index() == 0;
+    let echo = opening_echo(ctx, id);
+    let pressed = |button: egui::Response| button.clicked() && first_pass && !echo;
     let result = Modal::new(id)
         .backdrop_color(Color32::from_black_alpha(224))
         .frame(Frame::new().fill(Color32::from_gray(24)).inner_margin(8))
@@ -136,34 +191,37 @@ pub(crate) fn show(
             ui.visuals_mut().clone_from(&visuals);
             let mut close = false;
             let center = [view[0] / 2.0, view[1] / 2.0];
+            let top = ctx.memory(|m| m.top_modal_layer() == Some(ui.layer_id()));
+            if top
+                && first_pass
+                && let Some(target) = zoom_keys(ctx, &frame)
+            {
+                viewer.zoom(view, target, center);
+                frame = viewer.frame(view).unwrap_or(frame);
+            }
             ui.horizontal_wrapped(|ui| {
-                close |= ui.button("Закрыть").clicked() && first_pass;
-                if ui
-                    .add_enabled(zoom > 1.0, egui::Button::new("Уменьшить"))
-                    .clicked()
-                    && first_pass
-                {
-                    viewer.zoom(view, zoom / 1.25, center);
+                let zoom = frame.zoom;
+                close |= pressed(ui.button("Закрыть"));
+                let less = egui::Button::new("Уменьшить");
+                if pressed(ui.add_enabled(zoom > 1.0, less)) {
+                    viewer.zoom(view, zoom / STEP, center);
                 }
-                if ui
-                    .add_enabled(zoom < 8.0, egui::Button::new("Увеличить"))
-                    .clicked()
-                    && first_pass
-                {
-                    viewer.zoom(view, zoom * 1.25, center);
+                let more = egui::Button::new("Увеличить");
+                if pressed(ui.add_enabled(zoom < frame.limit, more)) {
+                    viewer.zoom(view, zoom * STEP, center);
                 }
-                if ui.button("По размеру окна").clicked() && first_pass {
-                    viewer.zoom(view, 1.0, center);
+                if pressed(ui.button("По размеру окна")) {
+                    viewer.zoom(view, frame.fill, center);
                 }
-                zoom = viewer.frame(view).map_or(1.0, |f| f.zoom);
-                ui.label(format!("{:.0}%", zoom * 100.0));
+                frame = viewer.frame(view).unwrap_or(frame);
+                ui.label(format!("{:.0}%", frame.zoom * 100.0));
                 if let Some(word) = word {
                     ui.label(word);
                 }
             });
 
             let (canvas, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-            let top = ctx.memory(|m| m.top_modal_layer() == Some(ui.layer_id()));
+            response.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Фотография"));
             if top {
                 // The outside/backdrop also blocks wheel, not just the canvas.
                 ctx.input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
@@ -176,10 +234,20 @@ pub(crate) fn show(
                 if let Some(pos) = response.hover_pos() {
                     let factor = ctx.input(|input| zoom_factor(&input.events));
                     if factor != 1.0 {
-                        viewer.zoom(view, zoom * factor, point(pos, canvas));
+                        viewer.zoom(view, frame.zoom * factor, point(pos, canvas));
                     }
                 }
                 if response.has_focus() {
+                    // Otherwise egui also goes to a button with them.
+                    let filter = EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    };
+                    ctx.memory_mut(|m| m.set_focus_lock_filter(response.id, filter));
+                }
+                // From one button to another they still lead.
+                if ctx.memory(|m| m.focused().is_none_or(|id| id == response.id)) {
                     let delta = ctx.input_mut(|i| {
                         let step = 32.0;
                         let mut delta = [0.0, 0.0];
@@ -209,9 +277,8 @@ pub(crate) fn show(
                 painter.rect_filled(canvas, 0.0, Color32::BLACK);
                 if top
                     && first_pass
+                    && !echo
                     && response.clicked_by(egui::PointerButton::Primary)
-                    // The second click of the pair whose first one has opened it.
-                    && !response.double_clicked_by(egui::PointerButton::Primary)
                     && response
                         .interact_pointer_pos()
                         .is_some_and(|p| !image.contains(p))
@@ -231,8 +298,9 @@ pub(crate) fn show(
             }
             close
         });
-    let outside = result.backdrop_response.double_clicked();
-    if first_pass && result.is_top_modal && (result.inner || result.should_close() && !outside) {
+    let outside = result.backdrop_response.clicked();
+    let close = result.inner || result.should_close() && !(echo && outside);
+    if first_pass && result.is_top_modal && close {
         viewer.close();
         closed(Outcome::Dismissed)
     } else {

@@ -275,6 +275,68 @@ fn a_small_photograph_stays_at_its_own_size() {
     let (rect, width) = shown(&mut lab)[0];
     assert_eq!(rect.size().round(), vec2(160., 120.));
     assert_eq!(width, 160);
+    // Until somebody wants to see it larger.
+    let fit = label(&mut lab, "По размеру окна");
+    rest(&mut lab);
+    click(&mut lab, fit, PointerButton::Primary);
+    let (large, _) = shown(&mut lab)[0];
+    assert_eq!(large.size().round(), vec2(933., 700.));
+    assert_eq!(large.center().round(), rect.center().round());
+}
+
+/// Pressed and released.
+fn stroke(lab: &mut Lab, key: Key, modifiers: Modifiers) {
+    for pressed in [true, false] {
+        lab.draw(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        }]);
+    }
+}
+
+#[test]
+fn the_keys_change_the_photograph_and_not_the_interface() {
+    let (_dir, mut lab) = opened(photo(2, 9001, WHOLE), WINDOW);
+    lab.ctx.enable_accesskit();
+    rest(&mut lab);
+    let place = |lab: &mut Lab| shown(lab)[0].0;
+    let fit = place(&mut lab);
+    for (key, zoom) in [
+        (Key::Plus, 1.25),
+        (Key::Equals, 1.5625),
+        (Key::Minus, 1.25),
+        (Key::Num0, 1.),
+        (Key::Plus, 1.25),
+        (Key::Plus, 1.5625),
+    ] {
+        stroke(&mut lab, key, Modifiers::COMMAND);
+        let width = place(&mut lab).width();
+        assert!((width - fit.width() * zoom).abs() < 0.5, "{key:?} {width}");
+        assert_eq!(lab.ctx.zoom_factor(), 1., "{key:?}");
+    }
+    // Nothing has the focus. The view goes to the right, so the photograph
+    // goes to the left.
+    assert_eq!(focused(&mut lab), None);
+    let before = place(&mut lab);
+    stroke(&mut lab, Key::ArrowRight, Modifiers::NONE);
+    stroke(&mut lab, Key::ArrowDown, Modifiers::NONE);
+    let moved = place(&mut lab).min - before.min;
+    assert_eq!(moved.round(), vec2(-32., -32.));
+    // The same with the focus, which has a name and stays there.
+    tab_to(&mut lab, "Фотография");
+    for key in [Key::ArrowLeft, Key::ArrowUp] {
+        stroke(&mut lab, key, Modifiers::NONE);
+    }
+    assert_eq!(place(&mut lab).min.round(), before.min.round());
+    assert_eq!(focused(&mut lab).as_deref(), Some("Фотография"));
+    // Without the photograph they are for the interface again.
+    escape(&mut lab);
+    stroke(&mut lab, Key::Plus, Modifiers::COMMAND);
+    lab.draw(vec![]);
+    assert!(lab.ctx.zoom_factor() > 1.);
 }
 
 #[test]
@@ -402,8 +464,8 @@ fn a_wider_window_leaves_the_photograph_of_each_pane_open() {
 }
 
 #[test]
-fn a_double_click_leaves_the_photograph_open() {
-    // In the first window the second click falls beside the photograph, in the
+fn quick_clicks_leave_the_photograph_open() {
+    // In the first window the next clicks fall beside the photograph, in the
     // second one beside the whole view.
     for (view, at) in [
         (vec2(1920., 1080.), vec2(0.5, 0.5)),
@@ -417,7 +479,7 @@ fn a_double_click_leaves_the_photograph_open() {
         let at = chat.min + chat.size() * at;
         rest(&mut lab);
         lab.draw(vec![Event::PointerMoved(at)]);
-        for _ in 0..2 {
+        for _ in 0..4 {
             lab.draw(vec![button(at, true)]);
             lab.draw(vec![button(at, false)]);
             for _ in 0..4 {

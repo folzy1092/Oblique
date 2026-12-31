@@ -12,9 +12,14 @@ pub(crate) struct Bounds {
     pub size: [f64; 2],
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Frame {
     pub image: Bounds,
     pub zoom: f64,
+    /// The zoom at which the photograph fills the view.
+    pub fill: f64,
+    /// The greatest one which is allowed.
+    pub limit: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -25,6 +30,8 @@ struct Open {
     zoom: f64,
     /// The greatest zoom so far.
     most: f64,
+    /// A small one was made to fill the view, and does so in any other view.
+    filled: bool,
     offset: [f64; 2],
 }
 
@@ -41,7 +48,21 @@ impl Open {
         [w * scale, h * scale]
     }
 
+    /// Beyond one only for a small photograph.
+    fn fill(&self, view: [f64; 2]) -> f64 {
+        let [w, h] = self.size;
+        (view[0] / w).min(view[1] / h).max(1.0)
+    }
+
+    fn limit(&self, view: [f64; 2]) -> f64 {
+        MAX_ZOOM.max(self.fill(view))
+    }
+
     fn clamp(&mut self, view: [f64; 2]) {
+        if self.filled {
+            self.zoom = self.fill(view);
+            self.most = self.most.max(self.zoom);
+        }
         let size = self.image_size(view, self.zoom);
         for i in 0..2 {
             let limit = ((size[i] - view[i]) / 2.0).max(0.0);
@@ -57,6 +78,7 @@ impl Viewer {
             size: [size.0.max(1).into(), size.1.max(1).into()],
             zoom: 1.0,
             most: 1.0,
+            filled: false,
             offset: [0.0; 2],
         });
     }
@@ -79,6 +101,8 @@ impl Viewer {
                 size,
             },
             zoom: open.zoom,
+            fill: open.fill(view),
+            limit: open.limit(view),
         })
     }
 
@@ -99,13 +123,14 @@ impl Viewer {
             return;
         }
         open.clamp(view);
-        let zoom = target.clamp(1.0, MAX_ZOOM);
+        let zoom = target.clamp(1.0, open.limit(view));
         let ratio = zoom / open.zoom;
         for i in 0..2 {
             let center = anchor[i] - view[i] / 2.0;
             open.offset[i] = center - (center - open.offset[i]) * ratio;
         }
         (open.zoom, open.most) = (zoom, open.most.max(zoom));
+        open.filled = zoom > 1.0 && zoom == open.fill(view);
         open.clamp(view);
     }
 
@@ -154,6 +179,24 @@ mod tests {
         assert_eq!(f.image.size, [160.0, 120.0]);
         viewer.zoom(VIEW, 2.0, [400.0, 300.0]);
         assert_eq!(viewer.frame(VIEW).unwrap().image.size, [320.0, 240.0]);
+    }
+
+    #[test]
+    fn a_small_photograph_can_fill_the_view() {
+        for size in [(400, 200), (20, 10)] {
+            let mut viewer = opened(size);
+            let fill = viewer.frame(VIEW).unwrap().fill;
+            viewer.zoom(VIEW, fill, [400.0, 300.0]);
+            assert_eq!(viewer.frame(VIEW).unwrap().image.size, [800.0, 400.0]);
+            // The window can change its size meanwhile.
+            let f = viewer.frame([1000.0, 600.0]).unwrap();
+            assert_eq!(f.image.size, [1000.0, 500.0]);
+            viewer.zoom(VIEW, 1.0, [400.0, 300.0]);
+            let f = viewer.frame([1000.0, 600.0]).unwrap();
+            assert_eq!(f.image.size, [f64::from(size.0), f64::from(size.1)]);
+        }
+        // A large one does so from the beginning.
+        assert_eq!(opened((1600, 800)).frame(VIEW).unwrap().fill, 1.0);
     }
 
     #[test]
