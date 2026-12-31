@@ -766,10 +766,20 @@ impl Model {
     fn fail_action(&mut self, message: impl Into<String>) {
         self.connection_failure = None;
         crate::chats::forward::cancel(self);
-        self.shot = None;
+        crate::chats::shot::cancel(self);
         let mut message = message.into();
         if let Some(left) = crate::attachment::abandon(self) {
             message = format!("{message} {left}");
+        }
+        self.fail_notice(message);
+    }
+    /// The same failure often follows the event that has lost a copy.
+    fn fail_notice(&mut self, message: impl Into<String>) {
+        let mut message = message.into();
+        let lost = crate::chats::shot::NOT_COPIED;
+        if self.notice.as_deref().is_some_and(|s| s.contains(lost)) {
+            message.push(' ');
+            message.push_str(lost);
         }
         self.warn(message);
     }
@@ -1238,11 +1248,11 @@ impl Model {
                     self.muting.clear();
                     crate::chats::forward::cancel(self);
                     crate::chats::poll::cancel(self);
-                    self.shot = None;
+                    crate::chats::shot::cancel(self);
                     if let Some(left) = crate::attachment::abandon(self)
                         && auth == Auth::Offline
                     {
-                        self.warn(left);
+                        self.fail_notice(left);
                     }
                     self.typing.clear();
                     self.incoming_call = None;
