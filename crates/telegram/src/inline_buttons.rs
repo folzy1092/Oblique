@@ -49,6 +49,30 @@ impl Keyboard {
     pub fn partial(&self) -> bool {
         self.partial
     }
+
+    /// Account for all bounded allocations in the existing timeline budget.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + std::mem::size_of_val(&*self.rows)
+            + self
+                .rows
+                .iter()
+                .map(|row| {
+                    std::mem::size_of_val(&**row)
+                        + row
+                            .iter()
+                            .map(|button| {
+                                button.label.len()
+                                    + match &button.effect {
+                                        Effect::WebLink { target, .. }
+                                        | Effect::CallbackCommand(target) => target.len(),
+                                        _ => 0,
+                                    }
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]

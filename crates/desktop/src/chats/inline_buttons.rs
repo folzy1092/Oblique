@@ -44,6 +44,7 @@ struct Chip {
 pub(super) struct Strip {
     chips: Vec<Chip>,
     pub(super) height: f32,
+    partial: bool,
 }
 
 impl Strip {
@@ -79,7 +80,12 @@ impl Strip {
                 y += HEIGHT + GAP;
             }
         }
-        (!chips.is_empty()).then_some(Self { chips, height: y })
+        let partial = keyboard.partial();
+        (!chips.is_empty()).then_some(Self {
+            chips,
+            height: y + if partial { 18. } else { 0. },
+            partial,
+        })
     }
 
     /// The caller must pass the currently admitted keyboard of the exact
@@ -128,6 +134,8 @@ impl Strip {
                 id.with((chip.row, chip.column)),
                 Sense::focusable_noninteractive(),
             );
+            response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, button.label()));
             let focused = response.has_focus();
             let hovered = response.hovered()
                 && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| hit.contains(pos)));
@@ -142,6 +150,16 @@ impl Strip {
                     response.on_hover_text(tip);
                 }
             }
+        }
+        if self.partial && keyboard.partial() {
+            let top = origin.y + self.height - 18.;
+            painter.text(
+                pos2(origin.x, top),
+                egui::Align2::LEFT_TOP,
+                "Часть кнопок не показана",
+                FontId::proportional(11.),
+                p.muted,
+            );
         }
     }
 
