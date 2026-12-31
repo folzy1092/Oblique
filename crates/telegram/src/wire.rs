@@ -592,7 +592,9 @@ impl Wire {
         R::Return: tl::Serializable,
     {
         use tl::Serializable;
-        let body = self.raw(request).await
+        let body = self
+            .raw(request)
+            .await
             .map_err(|error| CheckedReadError::Transport(error.into()))?;
         let decoded: R::Return = decode(&body).map_err(CheckedReadError::Payload)?;
         if Zeroizing::new(decoded.to_bytes()) != body {

@@ -6,7 +6,10 @@
 //! A newer update waiting for dispatch is incompatible with a current-rights
 //! decision: cancel instead of admitting possibly stale results.
 use super::{Status, WireSearch, scope_key};
-use crate::{Failure, GroupInfo, GroupKind, PeerId, Scope, chats, wire::{CheckedReadError, Wire}};
+use crate::{
+    Failure, GroupInfo, GroupKind, PeerId, Scope, chats,
+    wire::{CheckedReadError, Wire},
+};
 use grammers_client::tl::enums as e;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Weak;
@@ -105,8 +108,14 @@ pub(crate) enum PageError {
 impl PageError {
     fn request(error: Failure) -> Self {
         match error {
-            Failure::Busy | Failure::Timeout | Failure::Slow | Failure::Denied
-            | Failure::UnknownPeer | Failure::Changed | Failure::Unsupported | Failure::Server => Self::Scoped(error),
+            Failure::Busy
+            | Failure::Timeout
+            | Failure::Slow
+            | Failure::Denied
+            | Failure::UnknownPeer
+            | Failure::Changed
+            | Failure::Unsupported
+            | Failure::Server => Self::Scoped(error),
             // Preserve raw transport Protocol, offline/proxy, auth/identity,
             // vault, and FloodWait handling in the account worker.
             _ => Self::Account(error),
@@ -157,7 +166,12 @@ pub(crate) async fn page(
         Some(peer) if !state.search.revoked_peers.contains(&peer.0) => {
             match chats::resolve(wire, peer).await {
                 Ok(resolved) => Some(resolved),
-                Err(Failure::UnknownPeer | Failure::Denied | Failure::Changed | Failure::Unsupported) => None,
+                Err(
+                    Failure::UnknownPeer
+                    | Failure::Denied
+                    | Failure::Changed
+                    | Failure::Unsupported,
+                ) => None,
                 Err(error) => {
                     state.cancel();
                     return Err(PageError::Account(error));
@@ -172,7 +186,9 @@ pub(crate) async fn page(
         return Err(PageError::Account(error));
     }
     if let Some(peer) = peer
-        && resolved.as_ref().is_none_or(|reference| reference.id.bot_api_dialog_id() != Some(peer.0))
+        && resolved
+            .as_ref()
+            .is_none_or(|reference| reference.id.bot_api_dialog_id() != Some(peer.0))
     {
         state.revoke_peer(scope, peer);
     }
@@ -197,8 +213,10 @@ pub(crate) async fn page(
         Ok(response) => response,
         Err(CheckedReadError::Transport(error)) => {
             state.failed_read(request_ticket, error);
-            if matches!(error, Failure::Denied | Failure::UnknownPeer | Failure::Changed)
-                && let Some(peer) = peer
+            if matches!(
+                error,
+                Failure::Denied | Failure::UnknownPeer | Failure::Changed
+            ) && let Some(peer) = peer
             {
                 state.revoke_peer(scope, peer);
             }

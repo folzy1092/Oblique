@@ -178,7 +178,8 @@ impl WireSearch {
         // A server cursor that cycles is not an authoritative end. Do not
         // admit any new rows from this page or substitute another boundary.
         // The worker still applies the existing stricter duplicate redactions.
-        let cycled = rate.and_then(|rate| rows.last().map(|row| super::Cursor::new(rate, row.hit)))
+        let cycled = rate
+            .and_then(|rate| rows.last().map(|row| super::Cursor::new(rate, row.hit)))
             .is_some_and(|cursor| self.search.seen_cursors.contains(&cursor));
         if cycled {
             self.search.fail(ticket);
@@ -431,7 +432,8 @@ mod tests {
                 assert!(peer == PeerId(7));
                 None
             })
-            .unwrap().is_none()
+            .unwrap()
+            .is_none()
         );
         assert!(s.status() == Status::Partial);
         assert!(s.request(scope(1), |_| None).unwrap().is_none());
@@ -537,7 +539,8 @@ mod tests {
         assert!(s.revoke_peer(scope(1), PeerId(7)));
         assert!(
             s.request(scope(1), |_| panic!("revoked cursor must not resolve"))
-                .unwrap().is_none()
+                .unwrap()
+                .is_none()
         );
         assert!(s.status() == Status::Partial);
     }
