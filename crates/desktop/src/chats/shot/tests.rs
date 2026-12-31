@@ -38,7 +38,7 @@ fn frame(ctx: &Context, m: &mut Model) -> egui::FullOutput {
 fn shaped_russian_text_wraps_and_missing_glyphs_are_rejected() {
     let ctx = Context::default();
     ctx.run_ui(Default::default(), |ui| {
-        let mut raster = raster::Raster::new(ui.ctx());
+        let mut raster = raster::Raster::new(ui.ctx(), []);
         let mask = raster
             .rasterize("Встреча в пятницу\nКофе в 10:00", TextRole::Body, 115, 600)
             .unwrap();
@@ -92,6 +92,25 @@ fn copy_requires_its_own_check_and_renders_again() {
     let f = frame(&ctx, &mut m);
     assert!(!copied(&f));
     f.drop_without_applying_deltas();
+}
+
+#[test]
+fn text_in_fonts_found_for_the_chat_reaches_the_image_with_its_colors() {
+    let mut m = model();
+    m.shot = None;
+    let row = &mut m.timelines.get_mut(&PeerId(1)).unwrap().rows[5];
+    (row.text, row.outgoing) = ("Спасибо ❤️ 500 ₽".into(), false);
+    begin(&mut m, PeerId(1), MessageId(6));
+    let ctx = Context::default();
+    raster::tests::provide(&ctx, &[("ruble", "₽", false), ("heart", "❤", true)]);
+    let look = Look::new(night());
+    let shot = m.shot.as_ref().unwrap();
+    let image = shot.image(&ctx, &m, Prefs::default(), look).unwrap();
+    let [r, g, b, a] = raster::tests::TINT;
+    let bubble = night().incoming.fill;
+    let heart = bubble.blend(Color32::from_rgba_unmultiplied(r, g, b, a));
+    let near = |p: &&Color32| (0..4).all(|i| p[i].abs_diff(heart[i]) <= 2);
+    assert!(image.pixels().iter().filter(near).count() > 100);
 }
 
 #[test]

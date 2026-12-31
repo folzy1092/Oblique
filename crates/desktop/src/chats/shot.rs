@@ -330,7 +330,12 @@ impl Shot {
             chat_access: core::ChatAccess::ConfirmedOrdinary,
         };
         let options = prefs.options(look.palette);
-        let pixels = core::render_preview(&selection, options, &mut raster::Raster::new(ctx))?;
+        let texts = rows
+            .iter()
+            .flat_map(|r| [Some(r.body), r.timestamp, r.day])
+            .flatten();
+        let mut font = raster::Raster::new(ctx, texts);
+        let pixels = core::render_preview(&selection, options, &mut font)?;
         let size = [pixels.width() as usize, pixels.height() as usize];
         let rgba = Zeroizing::new(pixels.into_rgba());
         Ok(ColorImage::from_rgba_unmultiplied(size, &rgba))

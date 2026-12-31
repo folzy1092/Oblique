@@ -66,9 +66,19 @@ in memory, GPU resources or the system clipboard. Keep message text and
 preview data out of logs and telemetry. Use only synthetic data in tests.
 
 The [font adapter](../crates/desktop/src/chats/shot/raster.rs) uses a private
-egui atlas at one pixel per point. The `TextRasterizer` contract specifies
-20 px body text, 16 px sender names and dates and 14 px timestamps. Missing glyphs,
-elided text and invalid or oversized coverage masks fail rendering.
+egui atlas at one pixel per point. It copies the configured fonts and the
+system fonts that egui has found for the chat, in the same order. It does not
+search the system itself. Color emoji keep their own colors. The
+`TextRasterizer` contract specifies 20 px body text, 16 px sender names and
+dates and 14 px timestamps. Missing glyphs, elided text, a full atlas and
+invalid or oversized masks fail rendering.
+
+A missing glyph means that no font has the first character of a cluster, so
+the chat history would show a box. The font of the first character draws the
+rest of the cluster. As in the history, it leaves out a mark it does not have.
+For example, «1️⃣» and «за́мок» look like «1» and «замок» if the font has only the
+digit and the letters. The invisible variation selectors need no glyph.
+
 The desktop uses a 720 px image width and checks both dimensions against
 the device texture limit before preview or copy.
 
@@ -85,7 +95,7 @@ and IEND chunks. The desktop clipboard path uses the raw image.
 |---|---|---|
 | MS-01 | Selection | One direct chat and up to eight adjacent loaded rows. Noncontiguous selection is pending. |
 | MS-02 | PNG and preview | Standalone tests compare the encoded image with preview pixels. File export is pending. |
-| MS-03 | Fonts and layout | Tests cover Russian text, missing glyphs and texture limits. Pixel parity and accessibility remain open. |
+| MS-03 | Fonts and layout | Tests cover Russian text, every emoji of the picker, joined and marked characters, missing glyphs and texture limits. Synthetic fonts stand in for system fonts. The color emoji fonts of Windows and macOS, pixel parity and accessibility remain open. |
 | MS-04 | Interaction | [Windows checks](reviews/windows-wave2.md) covered one and two messages and cancellation. Tests inspect the egui copy command without changing the system clipboard. |
 | MS-05 | Authority | Scripted reads cover cancellation, incomplete replies and changed permissions between preview and copy. Live Telegram interoperability remains unverified. |
 | MS-06 | Other content | Media, avatars, reactions, badges and reply context are omitted. |
