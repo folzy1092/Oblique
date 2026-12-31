@@ -395,3 +395,41 @@ fn photo_caption_keyboard_spoiler_remains_available_and_shift_enter_opens_photo(
     );
     assert!(!lab.app.photo_viewer.is_open());
 }
+
+#[test]
+fn opening_photo_revokes_hidden_global_search_lease_and_query() {
+    let (_dir, mut lab) = fixture();
+    let at = load_photo(&mut lab);
+    let view = crate::chats::global_search::view(&lab.app.model);
+    assert!(lab.app.model.global_search.open(view, true));
+    lab.app
+        .model
+        .global_search
+        .query_mut()
+        .push_str("synthetic private search");
+    let demands = lab.app.model.global_search.start(view, true);
+    let ticket = demands
+        .iter()
+        .find_map(|d| match d {
+            crate::chats::global_search::Demand::Start { ticket, .. } => Some(ticket.clone()),
+            _ => None,
+        })
+        .expect("leased global request");
+    for demand in demands {
+        crate::chats::global_search::dispatch(
+            &mut lab.app.model,
+            lab.app.settings.theme.streamer,
+            demand,
+        );
+    }
+    lab.draw(vec![]);
+    assert!(lab.app.model.global_search.is_open());
+    assert_eq!(ticket.strong_count(), 1);
+    open(&mut lab, at);
+    assert!(!lab.app.model.global_search.is_open());
+    assert!(lab.app.model.global_search.query().is_empty());
+    assert_eq!(ticket.strong_count(), 0);
+    escape(&mut lab);
+    assert!(!lab.app.model.global_search.is_open());
+    untouched(&lab);
+}
