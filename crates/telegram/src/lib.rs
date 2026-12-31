@@ -937,6 +937,9 @@ pub struct Byline {
     pub speaker: Option<Author>,
     /// The speaker's too.
     pub portrait: Portrait,
+    /// An outgoing message which stands among those of others: a post, or what
+    /// somebody else has written and the owner has saved.
+    pub aside: bool,
     pub brief: Brief,
     pub end: RowEnd,
 }

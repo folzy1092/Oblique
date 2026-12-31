@@ -85,7 +85,7 @@ impl Strip {
                 });
             }
         });
-        if row.outgoing {
+        if super::portraits::own(row) {
             // Right-align each line without reversing the server's display order.
             for line in chips.chunk_by_mut(|a, b| a.rect.top() == b.rect.top()) {
                 let right = line.last()?.rect.right();

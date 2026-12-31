@@ -382,6 +382,7 @@ impl Names {
             author: shown.then(|| speaker.clone()),
             speaker: Some(speaker),
             portrait,
+            aside: m.out && !outgoing,
             brief,
             end: end(m),
         }

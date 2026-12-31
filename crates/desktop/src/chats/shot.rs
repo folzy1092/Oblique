@@ -323,7 +323,7 @@ impl Shot {
                 id: r.id.0,
                 selected: true,
                 access: core::RowAccess::ConfirmedOrdinaryText,
-                outgoing: r.outgoing,
+                outgoing: super::portraits::own(r),
                 body: &r.text,
                 sender: None,
                 timestamp: Some(time),

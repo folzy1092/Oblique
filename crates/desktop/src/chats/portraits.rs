@@ -22,6 +22,12 @@ pub(super) fn left(row: &Message) -> f32 {
     }
 }
 
+/// Whether the bubble stands at the right in the colors of own messages.
+/// Message::hasOutLayout.
+pub(super) fn own(row: &Message) -> bool {
+    row.outgoing && !row.byline.aside
+}
+
 #[derive(Default)]
 pub(super) struct Portraits {
     /// The upper edge of the first visible bubble of this author.

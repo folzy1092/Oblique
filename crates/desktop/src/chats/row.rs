@@ -73,7 +73,7 @@ impl Rows<'_> {
         #[cfg(test)]
         LAID.set(LAID.get() + 1);
         let (message, p) = (&t.rows[index], self.palette);
-        let colors = if message.outgoing {
+        let colors = if portraits::own(message) {
             p.outgoing
         } else {
             p.incoming

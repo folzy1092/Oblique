@@ -1379,11 +1379,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 break;
             }
             let message = &t.rows[index];
-            let colors = if message.outgoing {
-                p.outgoing
-            } else {
-                p.incoming
-            };
+            let own = portraits::own(message);
+            let colors = if own { p.outgoing } else { p.incoming };
             let upper = edge;
             edge = rows.markers.before(t.rows.get(index + 1), Some(message));
             let joined = upper.joined;
@@ -1424,7 +1421,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             }
             let x = if service {
                 base.x + (width - size.x) * 0.5
-            } else if message.outgoing {
+            } else if own {
                 base.x + width - size.x - portraits::RIGHT
             } else {
                 base.x + portraits::left(message)
@@ -1436,7 +1433,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             // A strip can remain visible after the text scrolls away. It
             // never extends the message hit target or its read boundary.
             if let Some(strip) = &reactions {
-                let origin = if message.outgoing {
+                let origin = if own {
                     bubble.right_bottom()
                 } else {
                     bubble.left_bottom()
@@ -1818,7 +1815,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 };
                 framed.paint(ui.painter(), &mut m.previews, &p);
                 // The time covers the picture only when somebody looks for it.
-                let last = index + 1 == n && message.outgoing;
+                let last = index + 1 == n && own;
                 if photo::ends(message) && (last || hovered) {
                     photo::paint_stamp(&painter, rect, stamp.clone(), p.edited_icon);
                 }

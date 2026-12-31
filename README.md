@@ -331,9 +331,10 @@ Oblique хранит загруженные фотографии только в
 скрыл. Режим стримера закрывает эти фотографии и не запрашивает их.
 
 В группах фотография автора стоит рядом с нижним из его сообщений подряд
-и остаётся на экране, пока видно хотя бы одно из них. У автора, который
-скрыл себя при пересылке, видна буква. Нажатие на фотографию пока ничего
-не открывает.
+и остаётся на экране, пока видно хотя бы одно из них. У пересланного
+сообщения это тот, кто его переслал. В «Избранном» это тот, от кого оно
+сохранено, а если он скрыл себя, видна буква. Нажатие на фотографию пока
+ничего не открывает.
 
 События чата, например новый участник, другое название или закреплённое
 сообщение, стоят короткой строкой посередине. Звонок показан сообщением
@@ -879,8 +880,9 @@ chat and the contacts show the pictures of people, groups and channels in place
 of letters. They have the same limits and need no click, because they are small.
 Streamer mode covers them and does not ask for them. In a group the picture of the
 author stands beside the lowest of their messages in a row and stays on the screen
-while one of these does. An author who is hidden in a forwarded message has a
-letter. A click on the picture does nothing yet. Service events stand in the
+while one of these does. For a forwarded message that is whoever has forwarded it.
+In Saved Messages it is whoever it was saved from, with a letter for somebody who
+hides the account. A click on the picture does nothing yet. Service events stand in the
 middle as one short line, and rare ones are only called **Служебное сообщение**.
 One-time media, paid media, stories and restricted messages stay a neutral line.
 A protected message can be read, but not copied, forwarded or put into a

@@ -135,7 +135,11 @@ struct Reply {
 
 /// A color of an author which this bubble does not hide.
 fn tone(row: &Message, p: &Palette, color: u8) -> Color32 {
-    let names = if row.outgoing { &p.own_names } else { &p.names };
+    let names = if super::portraits::own(row) {
+        &p.own_names
+    } else {
+        &p.names
+    };
     names[usize::from(color) % names.len()]
 }
 

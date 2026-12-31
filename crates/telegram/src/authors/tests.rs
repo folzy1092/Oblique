@@ -743,3 +743,33 @@ fn the_photograph_beside_a_message_is_that_of_whoever_it_belongs_to() {
     let code = from(user(VERIFY_CODES), Some(user(VERIFY_CODES)), &|_| ());
     assert_eq!(code, of(user(VERIFY_CODES)));
 }
+
+/// The server marks these as outgoing too, but `Message::hasOutLayout` is false.
+#[test]
+fn a_post_and_a_saved_message_of_others_stand_aside() {
+    let mut names = Names::default();
+    names.learn(&[], &[channel(12, "Канал", true).into()]);
+    let aside = |peer: e::Peer, from: Option<e::Peer>, change: &dyn Fn(&mut t::Message)| {
+        let mut m = text(peer);
+        (m.out, m.from_id) = (true, from);
+        change(&mut m);
+        row(&names, &m).aside
+    };
+    for chat in [user(6), supergroup(9), user(OWNER)] {
+        assert!(!aside(chat, Some(user(OWNER)), &|_| ()));
+    }
+    // With and without the profiles of the authors.
+    for chat in [supergroup(9), supergroup(12)] {
+        assert!(aside(chat, Some(user(OWNER)), &|m| m.post = true));
+    }
+    for (writer, expected) in [(user(6), true), (user(OWNER), false)] {
+        let saved = aside(user(OWNER), None, &|m| {
+            let mut forward = header();
+            forward.from_id = Some(writer.clone());
+            m.fwd_from = Some(forward.into());
+        });
+        assert_eq!(saved, expected);
+    }
+    // One of somebody else is no outgoing one at all.
+    assert!(!aside(supergroup(9), Some(user(6)), &|m| m.out = false));
+}

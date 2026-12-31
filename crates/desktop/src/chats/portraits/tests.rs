@@ -217,6 +217,26 @@ fn a_group_of_messages_has_one_beside_its_last_bubble() {
 }
 
 #[test]
+fn an_own_post_stands_among_the_others() {
+    let mut stand = Stand::new(&[(ANNA, 1), (ANNA, 2), (0, 1), (ANNA, 1)]);
+    let rows = &mut stand.m.timelines.get_mut(&GROUP).unwrap().rows;
+    // The posts of a channel which shows the profiles, and an ordinary message.
+    for row in rows.iter_mut().take(2) {
+        row.outgoing = true;
+        row.byline.aside = true;
+    }
+    stand.rest();
+    stand.beside(2);
+    for id in [1, 2] {
+        assert_eq!(stand.bubbles[&id].left(), stand.bubbles[&4].left());
+    }
+    assert!(stand.bubbles[&3].left() > stand.bubbles[&1].left());
+    // The two still belong together.
+    let gap = |a: i32, b: i32| stand.bubbles[&b].top() - stand.bubbles[&a].bottom();
+    assert!(gap(1, 2) < gap(2, 3), "{} {}", gap(1, 2), gap(2, 3));
+}
+
+#[test]
 fn a_chat_with_one_person_has_none() {
     let mut stand = Stand::new(&[(ANNA, 1), (0, 1)]);
     let with = stand.bubbles[&1].left();
