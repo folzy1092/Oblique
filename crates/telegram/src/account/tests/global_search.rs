@@ -730,6 +730,19 @@ async fn closing_a_slow_search_frees_the_account_at_once() {
     assert!(events.try_recv().is_err());
 }
 
+/// The person goes on in a chat beside the results, whose history waits too.
+#[tokio::test(start_paused = true)]
+async fn a_slow_search_which_stays_open_holds_the_account_only_for_a_while() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let (started, _waiting) = oneshot::channel();
+    c.wire = Wire::fixture_pending(c.wire.session.clone(), started);
+    let lease = Arc::new(());
+    let work = c.command(ask(1, None, &lease));
+    let answer = tokio::time::timeout(Duration::from_secs(10), work).await;
+    assert_eq!(answer, Ok(Err(Failure::Slow)));
+}
+
 /// The packet which arrives together with the refusal must not hide it.
 #[tokio::test]
 async fn a_demanded_wait_is_told_and_kept() {

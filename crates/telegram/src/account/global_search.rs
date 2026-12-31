@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The search over all chats in the account worker.
 use super::Connected;
-use crate::{Event, Failure, GlobalSearchCursor, global_search};
+use crate::{Event, Failure, GlobalSearchCursor, global_search, notify_defaults::PATIENCE};
 use std::{
     sync::Weak,
     time::{Instant, SystemTime},
@@ -9,7 +9,8 @@ use std::{
 
 impl Connected<'_> {
     /// The answer goes out before the updates which arrive meanwhile, so an
-    /// edit or a deletion always finds the row it is about.
+    /// edit or a deletion always finds the row it is about. They and the other
+    /// commands of the account wait for it, but not for long.
     pub(super) async fn global_search(
         &mut self,
         request: u64,
@@ -31,10 +32,9 @@ impl Connected<'_> {
             let page = global_search::page(&self.wire, names, known, query, after, archive);
             tokio::select! {
                 biased;
-                // The other commands of the account need not wait for an
-                // answer which nobody wants any more.
+                // Nobody wants the answer any more.
                 () = crate::profile::closed(ticket) => Err(Failure::Stale),
-                page = page => page,
+                page = self.wire.within(PATIENCE, page) => page,
             }
         };
         self.visits().await?;
