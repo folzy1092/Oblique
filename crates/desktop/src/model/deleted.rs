@@ -130,6 +130,7 @@ impl Model {
                 } else {
                     timeline.remove_rows(&ids, None, &mut self.recent);
                 }
+                timeline.lose_answered(&ids);
                 timeline.remove_matches(|m| deleted(&m.id));
             }
         }

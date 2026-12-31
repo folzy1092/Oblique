@@ -451,6 +451,14 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
                 && focused(composer_id(scope, peer))
             {
                 ctx.memory_mut(|mem| mem.surrender_focus(composer_id(scope, peer)));
+            } else if let Some(t) = [active, m.secondary, m.primary]
+                .into_iter()
+                .flatten()
+                .find(|peer| m.timelines.get(peer).is_some_and(|t| t.search.answered()))
+                .and_then(|peer| m.timelines.get_mut(&peer))
+            {
+                // It lies above the results of a search, if there are any.
+                t.leave_context();
             } else if let Some(peer) = [active, m.secondary, m.primary]
                 .into_iter()
                 .flatten()

@@ -381,6 +381,7 @@ fn what_has_happened_since_the_question_is_newer_than_the_answer() {
     let muted = DialogMute::Explicit(MuteSetting::Forever);
     let own = |m: &mut Model| {
         m.pending.push(crate::model::Pending {
+            reply_to: None,
             options: Default::default(),
             request: None,
             peer,

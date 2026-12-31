@@ -2,18 +2,18 @@
 use super::*;
 use grammers_client::tl::{Deserializable, Serializable};
 
-const OWNER: i64 = 42;
+pub(crate) const OWNER: i64 = 42;
 
-fn user(id: i64) -> e::Peer {
+pub(crate) fn user(id: i64) -> e::Peer {
     t::PeerUser { user_id: id }.into()
 }
 
-fn supergroup(id: i64) -> e::Peer {
+pub(crate) fn supergroup(id: i64) -> e::Peer {
     t::PeerChannel { channel_id: id }.into()
 }
 
 /// A message with no optional fields.
-fn text(peer: e::Peer) -> t::Message {
+pub(crate) fn text(peer: e::Peer) -> t::Message {
     let mut bare = vec![0; 8];
     bare.extend_from_slice(&7i32.to_le_bytes());
     bare.extend_from_slice(&peer.to_bytes());
@@ -22,13 +22,13 @@ fn text(peer: e::Peer) -> t::Message {
     t::Message::from_bytes(&bare).unwrap()
 }
 
-fn header() -> t::MessageFwdHeader {
+pub(crate) fn header() -> t::MessageFwdHeader {
     let mut bare = vec![0; 4];
     bare.extend_from_slice(&5i32.to_le_bytes());
     t::MessageFwdHeader::from_bytes(&bare).unwrap()
 }
 
-fn person(id: i64, first: &str, last: &str) -> e::User {
+pub(crate) fn person(id: i64, first: &str, last: &str) -> e::User {
     let mut bare = vec![0; 8];
     bare.extend_from_slice(&id.to_le_bytes());
     let mut user = t::User::from_bytes(&bare).unwrap();
@@ -368,7 +368,7 @@ fn only_the_confirmed_message_completes_a_sent_row() {
     assert_eq!((date, quick), (456, byline));
 }
 
-fn channel(id: i64, title: &str, profiles: bool) -> t::Channel {
+pub(crate) fn channel(id: i64, title: &str, profiles: bool) -> t::Channel {
     let mut bare = vec![0; 8];
     bare.extend_from_slice(&id.to_le_bytes());
     bare.extend_from_slice(&title.to_owned().to_bytes());

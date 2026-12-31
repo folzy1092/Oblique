@@ -9,6 +9,8 @@ pub(crate) enum Find {
     Older,
     Newer,
     Around(MessageId),
+    /// Around a message which some header shows. No search has found it.
+    Answered(MessageId),
 }
 
 #[derive(Default)]
@@ -19,11 +21,22 @@ pub(crate) struct Search {
     pub(crate) shown: bool,
     pub(crate) context: Option<MessageId>,
     pub(crate) neighbors: Vec<Message>,
+    /// The context stands for `Find::Answered`.
+    answered: bool,
     pub(crate) center: bool,
     pub(crate) retry: Option<Find>,
     pub(crate) unavailable: bool,
     pending: Option<(u64, Find)>,
     pub(crate) revision: u64,
+}
+
+impl Search {
+    /// An answered message is being shown or looked for. That needs neither the
+    /// field for a search nor its results.
+    pub(crate) fn answered(&self) -> bool {
+        let intent = self.pending.map(|(_, intent)| intent).or(self.retry);
+        self.answered || matches!(intent, Some(Find::Answered(_)))
+    }
 }
 
 impl Timeline {
@@ -35,10 +48,14 @@ impl Timeline {
     pub(crate) fn leave_context(&mut self) {
         self.search.context = None;
         self.search.neighbors = Vec::new();
+        self.search.answered = false;
         self.search.center = false;
         self.search.unavailable = false;
         self.search.retry = None;
-        if matches!(self.search.pending, Some((_, Find::Around(_)))) {
+        if matches!(
+            self.search.pending,
+            Some((_, Find::Around(_) | Find::Answered(_)))
+        ) {
             self.finding = false;
             self.search.pending = None;
         }
@@ -47,6 +64,13 @@ impl Timeline {
     pub(super) fn remove_matches(&mut self, changed: impl Fn(&Message) -> bool) {
         self.results.retain(|r| !changed(r));
         self.search.neighbors.retain(|r| !changed(r));
+        if self.search.answered {
+            let shown = |id| self.search.neighbors.iter().any(|r| r.id == id);
+            if !self.search.context.is_some_and(shown) {
+                self.leave_context();
+            }
+            return;
+        }
         let target = self.search.context.or_else(|| {
             match self.search.pending.map(|x| x.1).or(self.search.retry) {
                 Some(Find::Around(id)) => Some(id),
@@ -58,19 +82,15 @@ impl Timeline {
             self.search.unavailable = true;
         }
     }
+    /// Returns the answered message which this page had to show and does not.
     pub(super) fn search_page(
         &mut self,
         peer: PeerId,
         request: u64,
         next: Option<MessageId>,
         mut messages: Vec<Message>,
-    ) {
-        let Some((token, intent)) = self.search.pending else {
-            return;
-        };
-        if token != request {
-            return;
-        }
+    ) -> Option<MessageId> {
+        let (_, intent) = self.search.pending.filter(|(token, _)| *token == request)?;
         self.finding = false;
         self.search.pending = None;
         self.search.revision = request;
@@ -81,11 +101,22 @@ impl Timeline {
         match intent {
             Find::First => self.search.offsets.clear(),
             Find::Older => {
-                let Some(next) = self.search.next else { return };
+                let next = self.search.next?;
                 self.search.offsets.push(next);
             }
             Find::Newer => {
                 self.search.offsets.pop();
+            }
+            Find::Answered(id) => {
+                if !messages.iter().any(|row| row.id == id) {
+                    return Some(id);
+                }
+                messages.reverse();
+                self.search.neighbors = messages;
+                self.search.context = Some(id);
+                self.search.answered = true;
+                self.search.center = true;
+                return None;
             }
             Find::Around(id) => {
                 // The answer can also bring another copy of any other result.
@@ -97,13 +128,13 @@ impl Timeline {
                 if !target(&messages) || !target(&self.results) {
                     self.results.retain(|r| r.id != id);
                     self.search.unavailable = true;
-                    return;
+                    return None;
                 }
                 messages.reverse();
                 self.search.neighbors = messages;
                 self.search.context = Some(id);
                 self.search.center = true;
-                return;
+                return None;
             }
         }
         let advances = |id: MessageId| self.search.offsets.last().is_none_or(|last| id.0 < last.0);
@@ -111,6 +142,7 @@ impl Timeline {
         self.search.next = next.filter(|n| n.0 > 0 && advances(*n));
         self.search.shown = true;
         self.results = messages;
+        None
     }
 }
 
@@ -125,11 +157,18 @@ impl Model {
         let Some(t) = self.timelines.get_mut(&peer) else {
             return;
         };
-        if t.finding || t.query.trim().is_empty() {
+        // A click on a header says what the person wants to see now.
+        let answered = matches!(intent, Find::Answered(_));
+        if !answered && (t.finding || t.query.trim().is_empty()) {
             return;
         }
         let request = self.next_request + 1;
         let command = match intent {
+            Find::Answered(around) if around.0 > 0 => Command::SearchContext {
+                peer,
+                request,
+                around,
+            },
             Find::Around(around) => {
                 if !t
                     .results
@@ -214,17 +253,25 @@ impl Model {
             (visible, more)
         } else if let Some(id) = offset {
             let i = t.rows.partition_point(|m| m.id.0 < id.0);
-            (
-                t.rows
-                    .range(i.saturating_sub(10)..(i + 11).min(t.rows.len()))
-                    .cloned()
-                    .collect(),
-                None,
-            )
+            let near = t
+                .rows
+                .range(i.saturating_sub(10)..(i + 11).min(t.rows.len()));
+            let rows = if t.has(id) {
+                near.cloned().collect()
+            } else {
+                super::content::stand::unloaded()
+            };
+            (rows, None)
         } else {
             return;
         };
-        t.search_page(peer, request, next, messages);
+        let page = oblique_telegram::Event::Search {
+            peer,
+            request,
+            next,
+            messages,
+        };
+        self.ingest(self.scope, page);
     }
 }
 

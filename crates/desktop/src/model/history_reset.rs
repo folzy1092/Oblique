@@ -26,12 +26,7 @@ impl Timeline {
                 let mut live = self.rows[i].clone();
                 content::tighten(&mut live, row);
                 // The edit may have come without its author's name.
-                if live.byline.group == row.byline.group
-                    && let Some(author) = &live.byline.author
-                    && author.name.is_empty()
-                {
-                    live.byline.author = row.byline.author.take();
-                }
+                super::keep_names(&mut live.byline, std::mem::take(&mut row.byline));
                 *row = live;
             }
         }
@@ -75,6 +70,7 @@ impl Model {
             Command::History { peer, .. }
             | Command::Search { peer, .. }
             | Command::SearchContext { peer, .. }
+            | Command::Answered { peer, .. }
             | Command::Read { peer, .. }
             | Command::Edit { peer, .. }
             | Command::CheckEdit { peer, .. }

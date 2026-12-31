@@ -527,6 +527,7 @@ mod tests {
                 m.ingest(
                     m.scope,
                     Event::Pending {
+                        reply_to: None,
                         peer: A,
                         request: Some(request),
                         text: text.clone(),

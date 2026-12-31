@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What a message takes in the history, before anything of it is painted.
 use super::{
-    Palette, bubbles, content, links, markers, message_clock, photo, reaction_counts, rich_text,
+    Palette, above, bubbles, content, links, markers, message_clock, photo, reaction_counts,
+    rich_text,
 };
 use crate::{heights, model::Timeline};
 use eframe::egui::{FontId, Galley, Rect, Ui, Vec2, vec2};
@@ -14,6 +15,8 @@ pub(super) struct Rows<'a> {
     /// Reaction counts are shown in this chat.
     pub reactions: bool,
     pub hide_text: bool,
+    /// The other person of a direct chat, or empty.
+    pub title: &'a str,
     pub width: f32,
     pub bubble_width: f32,
     pub markers: markers::Markers<'a>,
@@ -27,6 +30,8 @@ pub(super) struct Row {
     pub veiled: bool,
     pub heading: Option<Arc<Galley>>,
     pub name: Option<Arc<Galley>>,
+    /// Below the name.
+    pub above: Option<above::Above>,
     pub text: rich_text::Text,
     /// Its spoilers are open.
     pub open: bool,
@@ -74,8 +79,18 @@ impl Rows<'_> {
         let named = |width| bubbles::name(ui, message, upper.joined, width - 26., &p);
         let mut name = named(self.bubble_width);
         let name_size = name.as_ref().map_or(Vec2::ZERO, |n| n.size());
-        let mut text_top = name_size.y + 9.;
+        let view = above::View {
+            title: self.title,
+            hide_text: self.hide_text,
+            palette: &p,
+        };
+        let above = |width| above::lay(ui, t, message, colors, width - 26., view);
+        let below = |above: &Option<above::Above>| {
+            name_size.y + above.as_ref().map_or(0., |above| above.size.y)
+        };
+        let mut text_top = 9.;
         let mut picture = None;
+        let mut header = None;
         let size = if service {
             text_size + content::PILL
         } else if let Some(shown) = photo::of(message) {
@@ -86,27 +101,33 @@ impl Rows<'_> {
                 (false, 1) => (text_size.y, text_size.x + space),
                 (false, _) => (text_size.y, self.bubble_width),
             };
-            let bubble = (caption > 0. || name.is_some()).then_some(wide);
+            let headed = name.is_some() || message.extra.above.is_some();
+            let bubble = (caption > 0. || headed).then_some(wide);
             let area = photo::area(shown.size(), self.bubble_width, stamp.size().x, bubble);
-            let place = photo::place(message, area, name_size.y, caption);
+            header = above(area.x);
+            let place = photo::place(message, area, below(&header), caption);
             (text_top, picture) = (place.text, Some(place.picture));
             if name_size.x > area.x - 26. {
                 name = named(area.x);
             }
             place.size
         } else {
+            header = above(self.bubble_width);
+            let top = below(&header);
+            text_top += top;
+            let wide = header.as_ref().map_or(0., |above| above.size.x);
             vec2(
                 (text_size.x + space)
-                    .max(name_size.x + 26.)
+                    .max(name_size.x.max(wide) + 26.)
                     .min(self.bubble_width),
-                (name_size.y + text_size.y + 18.).max(heights::BODY).ceil(),
+                (top + text_size.y + 18.).max(heights::BODY).ceil(),
             )
         };
         // MawGram 005e8da8, Message::marginTop/marginBottom and chat.style.
         // The same inset positions the paint, hit rectangle and scroll row.
         let heading = upper.title.map(|t| self.markers.heading(ui, self.width, t));
-        let header = heading.as_ref().map_or(0., |h| markers::height(h));
-        let inset = header.ceil() + if upper.joined { 0. } else { heights::TOP };
+        let heading_height = heading.as_ref().map_or(0., |h| markers::height(h));
+        let inset = heading_height.ceil() + if upper.joined { 0. } else { heights::TOP };
         let reactions = (self.reactions && message.peer == self.peer)
             .then(|| {
                 let counts = t.reaction_counts(message.id);
@@ -119,6 +140,7 @@ impl Rows<'_> {
             veiled: content::veiled(message, self.hide_text, &p),
             heading,
             name,
+            above: header,
             text,
             open,
             text_top,

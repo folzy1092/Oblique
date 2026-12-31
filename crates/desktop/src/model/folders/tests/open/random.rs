@@ -216,6 +216,7 @@ impl World {
         let words = format!("сообщение {}", self.id + 1);
         m.clock.set(900_000 + self.id, Instant::now());
         m.pending.push(crate::model::Pending {
+            reply_to: None,
             options: Default::default(),
             request: None,
             peer,

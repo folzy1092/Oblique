@@ -114,6 +114,7 @@ fn pending(m: &mut Model, cmd: &Command) {
     m.ingest(
         m.scope,
         Event::Pending {
+            reply_to: None,
             options: *options,
             peer: A,
             request: Some(*request),

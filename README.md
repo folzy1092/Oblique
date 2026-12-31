@@ -217,6 +217,26 @@ Oblique сначала покажет адрес и спросит. Другие
 можно переслать и удалить, но нельзя изменить или добавить на снимок, чтобы
 оформление не пропало.
 
+## Ответы и пересланные сообщения
+
+Над текстом ответа стоят имя автора и одна строка сообщения, на которое
+ответили. Если отправитель выделил цитату, вместо строки видна она, не длиннее
+двух строк. Щелчок по этому месту или клавиша Enter показывает само сообщение
+и ненадолго выделяет его. Если оно ещё не загружено, Oblique найдёт его
+вместе с соседними и покажет их над перепиской. Удалённое сообщение так
+и называется. То же место есть у вашего ответа сразу после отправки,
+а над полем ввода видно, на что вы отвечаете.
+
+Для незагруженных сообщений Oblique сам запрашивает у Telegram строку, но
+только для ответов на экране. Если запрос не удался, он повторит его позже.
+Сообщение из другого чата или историю отсюда открыть нельзя: видно только
+то, что пришло вместе с ответом. Ответить с цитатой пока нельзя.
+
+У пересланного сообщения видно, от кого оно, а у публикации канала ещё
+и подпись. Скрытое имя остаётся просто именем. Режим стримера скрывает эти
+имена и строки вместе с именами и текстами чата. На снимок сообщения они
+не попадают. В автономном стенде примеры есть в чате «Поход выходного дня».
+
 ## Фотографии, стикеры и другие сообщения без текста
 
 У каждого сообщения есть строка в чате и в списке чатов, и каждое входящее
@@ -722,6 +742,20 @@ the link below the pointer, and Enter does it for the message chosen with Tab.
 Hashtags, @names and `t.me` links do not work inside Oblique yet. A message with
 such a look can be forwarded and deleted, but not edited or put into a snapshot,
 because it would lose its look.
+
+An answer shows the name and one line of the message it answers above its text,
+or the part which the sender has quoted, in at most two lines. A click there, or
+Enter, shows that message and marks it for a moment. If it is not loaded yet,
+Oblique finds it with its neighbours and shows them above the conversation. A
+deleted message is called so. Your own answer has the same place right after
+sending, and the line above the message field says what you are answering. For
+messages which are not loaded, Oblique asks Telegram for that line by itself, but
+only for the answers on the screen, and tries again later if this fails. A
+message of another chat or a story cannot be opened from here, only what came
+with the answer is shown. You cannot answer with a quote yet. A forwarded message
+says from whom it is, and a channel post also its signature. A hidden name stays
+only a name. Streamer mode hides these names and lines together with the names
+and texts of the chat. A snapshot of a message does not contain them.
 
 Every message has a row in the chat, a line in the chat list and, if it is
 incoming, a place in the unread count. A video, voice message, sticker, file,

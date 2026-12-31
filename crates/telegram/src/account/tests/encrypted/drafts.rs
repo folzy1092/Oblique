@@ -174,7 +174,7 @@ async fn shutdown_before_pending_restores_only_the_staged_send_and_other_peer() 
         Ok(Event::Auth(Auth::Authorized))
     ));
     assert!(matches!(events.try_recv(), Ok(Event::Pending {
-        peer: PeerId(6), request: None, random_id, text,
+        peer: PeerId(6), request: None, random_id, text, reply_to: Some(MessageId(8)),
         options: SendOptions { silent: true, no_webpage: true, schedule_date: None },
     }) if random_id == id && text == "fixture"));
     assert!(events.try_recv().is_err());

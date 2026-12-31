@@ -16,7 +16,7 @@ use crate::folder_projection::{DialogMetadata, Kind};
 use crate::outbox::Intent;
 use crate::session::{channel_id, chat_id};
 use crate::wire::Wire;
-use crate::{Dialog, Failure, GroupInfo, Marks, Message, MessageId, PeerId};
+use crate::{Answered, Dialog, Failure, GroupInfo, Marks, Message, MessageId, PeerId};
 
 pub(crate) const PAGE: i32 = 50;
 /// A page which nobody waits for.
@@ -794,6 +794,59 @@ pub(crate) async fn history(
         reactions,
         chats,
     })
+}
+
+/// What the headers of answers in this chat show of these messages, and the
+/// chats which the reply describes. These rows are not in the window, so
+/// nothing can be done with them.
+pub(crate) async fn answered(
+    wire: &Wire,
+    names: &mut Names,
+    known: &PrivateRestrictions,
+    peer: PeerId,
+    ids: &[MessageId],
+) -> Result<(Vec<(MessageId, Option<Answered>)>, Vec<e::Chat>), Failure> {
+    let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
+    let reference = resolve(wire, peer).await?;
+    let id = ids
+        .iter()
+        .map(|id| t::InputMessageId { id: id.0 }.into())
+        .collect();
+    let response = if reference.id.kind() == PeerKind::Channel {
+        let channel = reference.into();
+        wire.invoke(&f::channels::GetMessages { channel, id })
+            .await?
+    } else {
+        wire.invoke(&f::messages::GetMessages { id }).await?
+    };
+    let (mut messages, users, chats) = match response {
+        e::messages::Messages::Messages(m) => (m.messages, m.users, m.chats),
+        e::messages::Messages::Slice(m) => (m.messages, m.users, m.chats),
+        e::messages::Messages::ChannelMessages(m) => (m.messages, m.users, m.chats),
+        e::messages::Messages::NotModified(_) => return Err(Failure::Protocol),
+    };
+    if messages.len() > ids.len() {
+        return Err(Failure::Protocol);
+    }
+    cache(wire, &users, &chats).await?;
+    wire.keep_statuses(&users);
+    names.learn(&users, &chats);
+    // Outside of channels the numbers belong to the account, not to the chat.
+    messages.retain(|raw| row_key(raw).0.is_some_and(|p| peer_id(p) == Ok(peer)));
+    wire.sharing.rows(&messages);
+    let mut limits = Limits::default();
+    for raw in &messages {
+        limits.note(raw, known);
+    }
+    let mut found = HashMap::with_capacity(messages.len());
+    for mut raw in messages {
+        limits.impose(&mut raw);
+        if let Some(row) = content::row(raw, None, names, owner)? {
+            found.insert(row.id, row.answered());
+        }
+    }
+    let answers = ids.iter().map(|id| (*id, found.remove(id))).collect();
+    Ok((answers, chats))
 }
 
 pub(crate) async fn read(wire: &Wire, peer: PeerId, through: MessageId) -> Result<(), Failure> {

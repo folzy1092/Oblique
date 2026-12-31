@@ -63,6 +63,11 @@
 * В сообщениях работают ссылки и видно оформление: жирный текст, курсив,
   код, цитаты и спойлеры. Если за словами скрыт другой адрес, Oblique сначала
   покажет его и спросит. Открываются только сайты и почта.
+* Ответ показывает имя и строку сообщения, на которое ответили, или цитату
+  из него. По щелчку Oblique покажет само сообщение. У пересланного сообщения
+  видно, от кого оно.
+* Над полем ввода видно, на какое сообщение вы отвечаете. Раньше там был
+  только его номер.
 * Своё сообщение со ссылкой теперь можно изменить, а сообщение с оформлением
   переслать и удалить.
 * Чат сразу открывается на последнем сообщении. Раньше окно несколько кадров
@@ -93,6 +98,9 @@ collection entries. The builds improve dialog search and the measured row index.
 Enter sends in new profiles and Shift+Enter starts a line. Existing profiles
 keep Ctrl+Enter until the choice is changed under **Ввод и правки**.
 Older messages load while scrolling up, and tall rows no longer push the text away.
+An answer shows the name and a line of the message it answers, or the quoted part.
+A click there shows the message itself. A forwarded message says from whom it is.
+The line above the message field names the answered message instead of its number.
 The profile can lock itself after 1 minute to 5 hours without input. This is
 off by default, because a locked Oblique is not connected and gets no messages.
 The [benchmarks](BENCHMARKS.md) include regressions and device limitations.

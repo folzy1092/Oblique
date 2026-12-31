@@ -177,7 +177,7 @@ impl Names {
         (known.reply == self.reply && !name.is_empty()).then_some(name)
     }
 
-    fn author(&self, id: PeerId) -> Author {
+    pub(crate) fn author(&self, id: PeerId) -> Author {
         match self.known.get(&id) {
             Some(known) => known.author.clone(),
             None => Author {
@@ -185,6 +185,17 @@ impl Names {
                 color: default_color(id),
             },
         }
+    }
+
+    /// An account, or else the bare name of someone who hides the account.
+    pub(crate) fn who(&self, id: Option<PeerId>, hidden: Option<&str>) -> Author {
+        id.map(|id| self.author(id)).unwrap_or_else(|| {
+            let name = hidden.unwrap_or_default();
+            Author {
+                name: clean(name).into(),
+                color: hidden_color(name),
+            }
+        })
     }
 
     /// The server's date and the author of a message that this reply confirms.
@@ -203,6 +214,7 @@ impl Names {
                 let own = key(&(false, Some(PeerId(owner)), None::<&str>, 1, None::<&str>));
                 let byline = Byline {
                     group: own.max(1),
+                    speaker: Some(self.author(PeerId(owner))),
                     ..Default::default()
                 };
                 return (m.date > 0).then_some((m.date, byline));
@@ -251,8 +263,7 @@ impl Names {
         };
         let guest = m.guestchat_via_from.is_some();
         let forwarded = m.fwd_from.as_ref().map(|e::MessageFwdHeader::Header(f)| f);
-        let foreign =
-            forwarded.filter(|f| f.imported || [owner, REPLIES, VERIFY_CODES].contains(&peer.0));
+        let foreign = forwarded.filter(|f| foreign(f, peer, owner));
         let known = |id: &Option<e::Peer>| id.as_ref().and_then(|id| peer_id(id).ok());
         // A header that names nobody leaves the message to its own sender.
         let origin = foreign.and_then(|f| match (&f.from_id, f.from_name.as_deref()) {
@@ -283,16 +294,7 @@ impl Names {
         } else {
             foreign.is_some_and(|f| !(f.imported && origin == Some(peer)))
         };
-        let author = shown.then(|| match (sender, hidden) {
-            (Some(id), _) => self.author(id),
-            (None, name) => {
-                let name = name.unwrap_or_default();
-                Author {
-                    name: clean(name).into(),
-                    color: hidden_color(name),
-                }
-            }
-        });
+        let speaker = self.who(sender, hidden);
         // A post that hides its author never joins its neighbours, nor does a
         // reply through a guest bot or a message sent as a channel.
         let alone = hiding
@@ -310,7 +312,8 @@ impl Names {
         };
         Byline {
             group,
-            author,
+            author: shown.then(|| speaker.clone()),
+            speaker: Some(speaker),
             end: end(m),
         }
     }
@@ -347,9 +350,14 @@ fn key(value: &impl Hash) -> u64 {
     hasher.finish()
 }
 
-/// One line without direction controls. Empty if nothing would be visible.
+/// The name of a person or a chat.
 pub(crate) fn clean(name: &str) -> String {
-    let line: String = name
+    one_line(name, NAME)
+}
+
+/// One line without direction controls. Empty if nothing would be visible.
+pub(crate) fn one_line(text: &str, limit: usize) -> String {
+    let line: String = text
         .chars()
         .filter(|c| {
             !matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
@@ -360,7 +368,7 @@ pub(crate) fn clean(name: &str) -> String {
             c if c.is_control() => ' ',
             c => c,
         })
-        .take(NAME)
+        .take(limit)
         .collect();
     let blank = |c: char| {
         c.is_whitespace()
@@ -374,7 +382,12 @@ pub(crate) fn clean(name: &str) -> String {
     line.trim().to_owned()
 }
 
-fn channel_id(id: PeerId) -> bool {
+/// Whether the byline names the origin of the forward instead of who sent it.
+pub(crate) fn foreign(f: &t::MessageFwdHeader, peer: PeerId, owner: i64) -> bool {
+    f.imported || [owner, REPLIES, VERIFY_CODES].contains(&peer.0)
+}
+
+pub(crate) fn channel_id(id: PeerId) -> bool {
     id.0 <= -CHANNELS
 }
 
@@ -443,4 +456,4 @@ fn end(m: &t::Message) -> RowEnd {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

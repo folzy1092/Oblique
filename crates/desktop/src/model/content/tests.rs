@@ -670,3 +670,41 @@ fn one_time_media_is_withheld_like_paid_and_restricted_content() {
         assert!(!kind.withheld());
     }
 }
+
+#[cfg(feature = "lab")]
+#[test]
+fn the_stand_has_an_example_of_every_header() {
+    let mut rows: Vec<_> = (1..=35).map(|id| row(id, Kind::Text)).collect();
+    let m = setup();
+    super::stand::mix(&mut rows, &m.clock);
+    let loaded = |id: MessageId| rows.iter().find(|row| row.id == id);
+    let mut seen = Vec::new();
+    for row in &rows {
+        let Some(above) = &row.extra.above else {
+            continue;
+        };
+        if let Some(author) = &above.forward {
+            seen.push(author.name.to_string());
+            continue;
+        }
+        let id = row.extra.answers().unwrap();
+        let quote = above.reply.as_ref().unwrap().quote.as_deref();
+        seen.push(match (loaded(id), quote) {
+            (Some(to), Some(quote)) => {
+                assert!(to.text.contains(quote));
+                "quote".into()
+            }
+            (Some(to), None) => {
+                assert!(to.id.0 < row.id.0);
+                to.answered().author.unwrap().name.to_string()
+            }
+            (None, _) => match m.stand_answers(&[id]).remove(0) {
+                (_, Some(_)) => "unloaded".into(),
+                (_, None) => "deleted".into(),
+            },
+        });
+    }
+    let names = ["Пётр Ильин", "Новости гор (Мария)", "Борис"];
+    assert_eq!(seen[..4], ["Анна", "unloaded", "deleted", "quote"]);
+    assert_eq!(seen[4..], names);
+}

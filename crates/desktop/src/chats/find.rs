@@ -17,7 +17,8 @@ pub(super) fn panel(
     can_copy: bool,
     hide: bool,
 ) -> Option<Pick> {
-    if !t.search.shown && !t.finding && t.search.retry.is_none() {
+    let answered = t.search.answered();
+    if !t.search.shown && !t.finding && t.search.retry.is_none() && !answered {
         return None;
     }
     let mut pick = None;
@@ -29,11 +30,18 @@ pub(super) fn panel(
             if t.finding {
                 ui.spinner();
                 close = ui.small_button("Отмена").clicked();
-            } else if context.is_some() {
+            } else if context.is_some() && t.search.shown {
                 back = ui.small_button("К результатам").clicked();
+            } else if context.is_some() {
+                close = ui.small_button("Закрыть").clicked();
             } else {
                 if let Some(intent) = t.search.retry {
-                    if ui.small_button("Повторить поиск").clicked() {
+                    let again = if answered {
+                        "Повторить"
+                    } else {
+                        "Повторить поиск"
+                    };
+                    if ui.small_button(again).clicked() {
                         pick = Some(Pick::Request(intent));
                     }
                 } else if t.search.unavailable {
