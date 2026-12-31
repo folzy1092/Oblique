@@ -2,15 +2,13 @@
 //! Read-only dialog overrides for one connection. No category defaults, sound
 //! settings, message previews or system notification policy are inferred here.
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Instant, SystemTime};
 
 use grammers_client::tl::enums as e;
 use grammers_session::updates::{UpdateAndPeers, UpdatesLike};
 
 use crate::dialog_mute::{DialogMute, MuteSetting};
-use crate::{Dialog, Event, PeerId, chats};
+use crate::{Dialog, Event, PeerId, ServerClock, chats};
 
 pub(crate) fn project(settings: &e::PeerNotifySettings) -> DialogMute {
     let e::PeerNotifySettings::Settings(settings) = settings;
@@ -120,14 +118,14 @@ struct Snapshot {
 pub(crate) struct Loaded {
     rows: HashMap<PeerId, Snapshot>,
     reference: Option<(i32, Instant)>,
-    /// How far ahead of this computer's clock it was, for the window.
-    ahead: Arc<AtomicI64>,
+    /// The same clock for the window, which outlives this connection.
+    shared: ServerClock,
 }
 
 impl Loaded {
-    pub(crate) fn new(ahead: Arc<AtomicI64>) -> Self {
+    pub(crate) fn new(shared: ServerClock) -> Self {
         Self {
-            ahead,
+            shared,
             ..Default::default()
         }
     }
@@ -141,9 +139,7 @@ impl Loaded {
             })
         {
             self.reference = Some((date, now));
-            let wall = second(SystemTime::now());
-            self.ahead
-                .store(i64::from(date) - i64::from(wall), Ordering::Relaxed);
+            self.shared.set(date, now);
         }
     }
 

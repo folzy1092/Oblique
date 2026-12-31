@@ -35,7 +35,7 @@ pub(crate) struct Account {
     // Restoring a socket for the same session preserves its unresolved gap.
     common_retry: std::cell::Cell<Option<CommonRetry>>,
     pub(crate) login: LoginControl,
-    pub(crate) ahead: Arc<std::sync::atomic::AtomicI64>,
+    pub(crate) clock: crate::ServerClock,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -130,7 +130,7 @@ impl Account {
             events,
             common_retry: Default::default(),
             login: LoginControl::new(),
-            ahead: Default::default(),
+            clock: Default::default(),
             wake: None,
         }
     }
@@ -446,7 +446,7 @@ impl<'a> Connected<'a> {
             inboxes: Default::default(),
             cursors: Default::default(),
             groups: Default::default(),
-            mutes: crate::mute::Loaded::new(account.ahead.clone()),
+            mutes: crate::mute::Loaded::new(account.clock.clone()),
             notify_defaults: Default::default(),
             unread_marks: Default::default(),
             typing: Default::default(),
@@ -532,7 +532,7 @@ impl<'a> Connected<'a> {
             self.targets = Targets::default();
             self.cursors = Default::default();
             self.groups = Default::default();
-            self.mutes = Default::default();
+            self.mutes = crate::mute::Loaded::new(self.account.clock.clone());
             self.notify_defaults = Default::default();
             self.unread_marks = Default::default();
             self.typing = Default::default();
@@ -986,8 +986,20 @@ impl<'a> Connected<'a> {
                 }
             }
             Command::PinDialog { peer, pinned } => actions::pin(&self.wire, peer, pinned).await?,
-            Command::Mute { peer, change } => {
-                crate::mute_change::set(&self.wire, &mut self.mutes, peer, change).await?
+            Command::Mute {
+                request,
+                peer,
+                change,
+            } => {
+                if !self.groups.can_mute(peer) {
+                    return Err(Failure::Unsupported);
+                }
+                let mute = crate::mute_change::set(&self.wire, &mut self.mutes, peer, change);
+                Event::Muted {
+                    request,
+                    peer,
+                    result: Ok(mute.await?),
+                }
             }
             Command::Archive { peer, archived } => {
                 actions::archive(&self.wire, peer, archived).await?

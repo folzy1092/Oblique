@@ -3,14 +3,16 @@
 //! and data/notify/data_peer_notify_settings.cpp.
 use std::time::{Instant, SystemTime};
 
-use grammers_client::tl::{Identifiable, RemoteCall, enums as e, functions as f, types as t};
+use grammers_client::tl::{
+    Identifiable, RemoteCall, Serializable, enums as e, functions as f, types as t,
+};
 use grammers_session::Session;
 use grammers_session::types::{ChannelKind, PeerInfo};
 
 use crate::dialog_mute::{DialogMute, MuteSetting};
 use crate::notify_defaults::PATIENCE;
 use crate::wire::Wire;
-use crate::{Event, Failure, PeerId, chats, mute};
+use crate::{Failure, PeerId, chats, mute};
 
 /// What the user chose for one chat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,13 +33,13 @@ impl MuteChange {
 }
 
 /// For the two reads before the change. Nothing has happened yet, so a slow or
-/// odd answer refuses this one action instead of dropping the connection.
-async fn read<R: RemoteCall + Identifiable>(
-    wire: &Wire,
-    request: &R,
-) -> Result<R::Return, Failure> {
-    let answer = tokio::time::timeout(PATIENCE, wire.invoke(request)).await;
-    match answer.map(|reply| reply.map_err(Failure::from)) {
+/// odd answer refuses this one action instead of dropping the connection. A
+/// setting unknown to this version is refused too, or the change would drop it.
+async fn read<R: RemoteCall + Identifiable>(wire: &Wire, request: &R) -> Result<R::Return, Failure>
+where
+    R::Return: Serializable,
+{
+    match tokio::time::timeout(PATIENCE, wire.checked(request)).await {
         Err(_) | Ok(Err(Failure::Timeout | Failure::Protocol)) => Err(Failure::Server),
         Ok(reply) => reply,
     }
@@ -48,7 +50,7 @@ pub(crate) async fn set(
     clock: &mut mute::Loaded,
     peer: PeerId,
     change: MuteChange,
-) -> Result<Event, Failure> {
+) -> Result<DialogMute, Failure> {
     let write = f::account::UpdateNotifySettings::CONSTRUCTOR_ID;
     wire.limits.check(write, None)?;
     let target = chats::resolve(wire, peer).await?;
@@ -67,17 +69,18 @@ pub(crate) async fn set(
         peer: target.into(),
     }
     .into();
-    // The request replaces every setting of the chat, and an absent one falls
-    // back to the account's. Read them first so that only the mute changes.
-    let request = f::account::GetNotifySettings {
-        peer: notify.clone(),
-    };
-    let e::PeerNotifySettings::Settings(old) = read(wire, &request).await?;
     // A period counted from a wrong clock could end before it starts.
     if matches!(change, MuteChange::For(_)) && clock.server(Instant::now()).is_none() {
         let e::updates::State::State(state) = read(wire, &f::updates::GetState {}).await?;
         clock.observe_server(state.date, Instant::now());
     }
+    // The request replaces every setting of the chat, and an absent one falls
+    // back to the account's. Read them right before, so that only the mute
+    // changes. Another device could still change something in between.
+    let request = f::account::GetNotifySettings {
+        peer: notify.clone(),
+    };
+    let e::PeerNotifySettings::Settings(old) = read(wire, &request).await?;
     let until = match change {
         MuteChange::Off => 0,
         MuteChange::Forever => i32::MAX,
@@ -113,5 +116,5 @@ pub(crate) async fn set(
     };
     let stamp = clock.stamp(SystemTime::now(), Instant::now());
     clock.settle(peer, mute, stamp);
-    outcome.map(|()| Event::DialogMute { peer, mute })
+    outcome.map(|()| mute)
 }

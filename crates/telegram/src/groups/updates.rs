@@ -97,6 +97,11 @@ impl Loaded {
         )
     }
 
+    /// Private chats are not listed here and have no such limits.
+    pub(crate) fn can_mute(&self, peer: PeerId) -> bool {
+        peer.0 > 0 || self.0.get(&peer).is_some_and(|group| group.can_mute())
+    }
+
     pub(crate) fn changes(&mut self, batch: &UpdateAndPeers, owner: i64) -> Option<Event> {
         if self.0.is_empty() {
             return None;

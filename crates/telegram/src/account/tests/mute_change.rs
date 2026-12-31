@@ -3,10 +3,12 @@
 use super::*;
 use crate::MuteChange::{self, For, Forever, Off};
 use crate::dialog_mute::{DialogMute, MuteSetting, UnixTime};
+use crate::{Dialog, GroupDetails, GroupInfo, GroupKind, MessageId};
 use grammers_session::types::{ChannelKind, PeerAuth};
 
 /// The first row of the synthetic list.
 const PEER: PeerId = PeerId(100_001);
+const REQUEST: u64 = 41;
 /// The server's clock, far from the clock of any computer.
 const SERVER: i32 = 1_000_000;
 
@@ -50,7 +52,11 @@ fn recorded(script: Vec<(u32, Result<Vec<u8>, RpcFailure>)>) -> (Script, Bodies)
 }
 
 fn mute(change: MuteChange) -> Command {
-    Command::Mute { peer: PEER, change }
+    Command::Mute {
+        request: REQUEST,
+        peer: PEER,
+        change,
+    }
 }
 
 fn list() -> (u32, Result<Vec<u8>, RpcFailure>) {
@@ -78,6 +84,21 @@ fn sent(bodies: &[Vec<u8>]) -> t::InputPeerNotifySettings {
     settings
 }
 
+/// The answer to the own change.
+fn answer(events: &mut mpsc::Receiver<Event>) -> DialogMute {
+    let Ok(Event::Muted {
+        request: REQUEST,
+        result: Ok(mute),
+        ..
+    }) = events.try_recv()
+    else {
+        panic!("expected an answer")
+    };
+    assert!(events.try_recv().is_err());
+    mute
+}
+
+/// A change which some device has made.
 fn event(events: &mut mpsc::Receiver<Event>) -> DialogMute {
     let Ok(Event::DialogMute { peer: PEER, mute }) = events.try_recv() else {
         panic!("expected the new setting")
@@ -99,12 +120,6 @@ async fn listed<'a>(
         .unwrap();
     assert!(matches!(events.try_recv(), Ok(Event::Dialogs { .. })));
     c
-}
-
-/// The second after this one by the computer's clock.
-fn next() -> i32 {
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    now.unwrap().as_secs() as i32 + 1
 }
 
 fn change(date: i32, mute_until: i32) -> Input {
@@ -151,7 +166,7 @@ async fn only_the_mute_changes_and_its_end_follows_the_clock_of_the_server() {
         let until = sent.mute_until.unwrap();
         assert!(expected.contains(&until), "{choice:?}: {until}");
         let known = MuteSetting::from_protocol(until.into()).unwrap();
-        assert_eq!(event(&mut events), DialogMute::Explicit(known));
+        assert_eq!(answer(&mut events), DialogMute::Explicit(known));
         // Everything else as it was, with the sound chosen for computers.
         let old = old();
         assert_eq!(sent.show_previews, old.show_previews);
@@ -173,12 +188,16 @@ async fn settings_the_chat_never_had_keep_following_the_account() {
     let mut only = t::InputPeerNotifySettings::from_bytes(&[0; 4]).unwrap();
     only.mute_until = Some(i32::MAX);
     assert_eq!(sent(&bodies.lock().unwrap()[1..]), only);
-    event(&mut events);
+    answer(&mut events);
 }
 
 #[tokio::test]
 async fn a_refusal_changes_nothing_and_a_failed_read_writes_nothing() {
     let unread = |error| (read(old()).0, Err(RpcFailure::Other(error)));
+    let mut newer = read(old());
+    if let Ok(body) = &mut newer.1 {
+        body[4 + 3] |= 0x40;
+    }
     let cases = [
         (vec![unread(Failure::Denied)], Failure::Denied),
         (vec![read(old()), written(Ok(false))], Failure::Denied),
@@ -190,6 +209,8 @@ async fn a_refusal_changes_nothing_and_a_failed_read_writes_nothing() {
         (vec![unread(Failure::Timeout)], Failure::Server),
         (vec![unread(Failure::Protocol)], Failure::Server),
         (vec![(read(old()).0, Ok(vec![1, 2, 3]))], Failure::Server),
+        // A setting this version does not know would be lost by the change.
+        (vec![newer], Failure::Unsupported),
     ];
     for (answers, expected) in cases {
         let (a, mut events) = account(Arc::new(TestVault::default()));
@@ -251,7 +272,7 @@ async fn a_packet_between_the_page_and_the_own_change_does_not_win() {
     let mut c = listed(&a, script, &mut events).await;
     c.mutes.observe_server(SERVER + 100, Instant::now());
     c.command(mute(Forever)).await.unwrap();
-    event(&mut events);
+    answer(&mut events);
     c.process(change(SERVER + 50, 0)).await.unwrap();
     assert_eq!(event(&mut events), DialogMute::Unknown);
 }
@@ -277,32 +298,30 @@ async fn a_period_waits_for_the_clock_of_the_server_and_the_rest_does_not() {
     for (choice, answers, expected) in [
         (
             For(900),
-            vec![read(old()), clock(), written(Ok(true))],
+            vec![clock(), read(old()), written(Ok(true))],
             Ok(()),
         ),
-        (For(900), vec![read(old()), unknown()], Err(Failure::Server)),
+        (For(900), vec![unknown()], Err(Failure::Server)),
         (Forever, vec![read(old()), written(Ok(true))], Ok(())),
         (Off, vec![read(old()), written(Ok(true))], Ok(())),
     ] {
         let (a, mut events) = account(Arc::new(TestVault::default()));
         let mut c = authorized_fixture(&a, scripted(answers)).await;
         let command = Command::Mute {
+            request: REQUEST,
             peer: PeerId(6),
             change: choice,
         };
         assert_eq!(c.command(command).await, expected);
         if let (For(period), Ok(())) = (choice, expected) {
-            let Ok(Event::DialogMute { mute, .. }) = events.try_recv() else {
-                panic!("expected the new setting")
-            };
-            let DialogMute::Explicit(MuteSetting::Until(until)) = mute else {
+            let DialogMute::Explicit(MuteSetting::Until(until)) = answer(&mut events) else {
                 panic!("not a period")
             };
             let left = until.seconds() - i64::from(SERVER);
             assert!((i64::from(period)..i64::from(period) + 5).contains(&left));
             // The window compares deadlines with the same clock.
-            let ahead = a.ahead.load(std::sync::atomic::Ordering::Relaxed);
-            assert!((i64::from(SERVER - next()) - ahead).abs() <= 2);
+            let now = a.clock.now().unwrap().as_secs() as i32;
+            assert!((SERVER..SERVER + 5).contains(&now));
         }
     }
 }
@@ -335,7 +354,7 @@ async fn a_later_change_replaces_the_own_one_and_an_older_one_never_does() {
         .unwrap();
     assert!(matches!(events.try_recv(), Ok(Event::Dialogs { .. })));
     c.command(mute(Forever)).await.unwrap();
-    event(&mut events);
+    answer(&mut events);
     // Repeats what is known, whenever it was sent.
     c.process(change(SERVER + 3, i32::MAX)).await.unwrap();
     assert!(events.try_recv().is_err());
@@ -365,18 +384,67 @@ async fn chats_without_this_setting_and_wrong_periods_are_refused_without_a_requ
         }])
         .await
         .unwrap();
+    let [forum, partial, unlisted] = [81, 82, 83].map(|id| PeerId(-1_000_000_000_000 - id));
+    let row = |peer, group: GroupInfo| Dialog {
+        peer,
+        group: Some(group.into()),
+        title: String::new(),
+        preview: String::new(),
+        read_inbox_max_id: MessageId(0),
+        top_message: MessageId(1),
+        unread: 0,
+        unread_mark: None,
+        mute: DialogMute::Unknown,
+        pinned: false,
+        archived: false,
+    };
+    let details = GroupDetails {
+        kind: GroupKind::Forum,
+        members: None,
+        role: None,
+        protected: false,
+        admin: Box::new([]),
+        personal: None,
+        defaults: None,
+        community: false,
+    };
+    c.groups.watch(&[
+        row(forum, GroupInfo::Active(details)),
+        row(partial, GroupInfo::Partial),
+    ]);
     for (peer, change, expected) in [
         (PeerId(5), Forever, Failure::Unsupported),
         (community, Forever, Failure::Unsupported),
+        (forum, Forever, Failure::Unsupported),
+        (partial, Forever, Failure::Unsupported),
+        (unlisted, Forever, Failure::Unsupported),
         (PeerId(77), Forever, Failure::UnknownPeer),
         (PeerId(6), For(0), Failure::Input),
         (PeerId(6), For(86_400 * 93 + 1), Failure::Input),
         (PeerId(6), For(u32::MAX), Failure::Input),
     ] {
         assert_eq!(
-            c.command(Command::Mute { peer, change }).await,
+            c.command(Command::Mute {
+                request: REQUEST,
+                peer,
+                change
+            })
+            .await,
             Err(expected)
         );
     }
     assert!(events.try_recv().is_err());
+}
+
+/// Signing in starts everything else anew, but the window keeps this clock.
+#[tokio::test]
+async fn the_window_still_sees_the_clock_after_a_new_sign_in() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    assert!(a.clock.now().is_none());
+    c.transition(Auth::Login).await.unwrap();
+    let passed = Duration::from_secs(30);
+    c.mutes.observe_server(SERVER, Instant::now() - passed);
+    let now = a.clock.now().unwrap().as_secs() as i32;
+    assert!((SERVER + 29..SERVER + 35).contains(&now), "{now}");
 }

@@ -9,15 +9,15 @@ pub(super) struct Badges {
 }
 
 impl Badges {
-    /// Deadlines are dates of the server, whose clock may be ahead of ours.
-    pub(super) fn new(ahead: i64) -> Self {
-        let shift = Duration::from_secs(ahead.unsigned_abs());
-        let sampled = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    /// Deadlines are dates of the server. Only the offline stand and the first
+    /// moments of a connection have to do with this computer's clock.
+    pub(super) fn new(clock: &oblique_telegram::ServerClock) -> Self {
+        let local = || {
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+            now.ok()
+        };
         Self {
-            sampled: sampled.ok().and_then(|now| match ahead {
-                0.. => now.checked_add(shift),
-                _ => now.checked_sub(shift),
-            }),
+            sampled: clock.now().or_else(local),
             earliest: None,
         }
     }

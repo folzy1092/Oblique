@@ -16,8 +16,14 @@ use oblique_telegram::{
 };
 
 const PEER: PeerId = PeerId(2);
-const ON: &str = "Включить уведомления";
-const OFF: &str = "Отключить уведомления";
+/// Which private chat is Saved Messages.
+fn own(m: &mut Model, owner: Option<PeerId>) {
+    let defaults = oblique_telegram::NotifyDefaults {
+        owner,
+        ..Default::default()
+    };
+    m.ingest(m.scope, Event::NotifyDefaults(defaults));
+}
 
 struct Screen {
     ctx: Context,
@@ -34,6 +40,7 @@ impl Screen {
             generation: 1,
         });
         fixture::load(&mut m, 3, 0);
+        own(&mut m, Some(PeerId(900)));
         m.ingest(m.scope, Event::DialogMute { peer: PEER, mute });
         m.commands.clear();
         let ctx = Context::default();
@@ -146,7 +153,12 @@ impl Screen {
 
     fn sent(&mut self) -> MuteChange {
         let commands = std::mem::take(&mut self.m.commands);
-        let [Command::Mute { peer: PEER, change }] = commands[..] else {
+        let [
+            Command::Mute {
+                peer: PEER, change, ..
+            },
+        ] = commands[..]
+        else {
             panic!(
                 "expected one change, not {}: {:?}",
                 commands.len(),
@@ -155,6 +167,19 @@ impl Screen {
         };
         change
     }
+}
+
+fn active(kind: GroupKind) -> GroupInfo {
+    GroupInfo::Active(GroupDetails {
+        kind,
+        members: None,
+        role: None,
+        protected: false,
+        admin: Box::new([]),
+        personal: None,
+        defaults: None,
+        community: false,
+    })
 }
 
 fn explicit(setting: MuteSetting) -> DialogMute {
@@ -257,8 +282,8 @@ fn the_keyboard_scrolls_to_the_period_it_reaches() {
         x.key(Key::Tab);
         let focus = x.ctx.memory(|memory| memory.focused());
         let area = focus.and_then(|id| x.ctx.read_response(id)).map(|r| r.rect);
-        if area.is_some() && area == x.spot(last) {
-            assert!(screen.contains_rect(area.unwrap()), "{area:?}");
+        if let Some(area) = area.filter(|area| x.spot(last) == Some(*area)) {
+            assert!(screen.contains_rect(area), "{area:?}");
             x.key(Key::Enter);
             assert_eq!(x.sent(), MuteChange::For(8_035_200));
             assert!(x.spot("В архив").is_none());
@@ -271,27 +296,34 @@ fn the_keyboard_scrolls_to_the_period_it_reaches() {
 #[test]
 fn nothing_is_offered_until_the_answer_and_a_failure_offers_it_again() {
     let scope = Screen::new(DialogMute::Unknown).m.scope;
-    let failed = |error| Event::MuteFailed { peer: PEER, error };
-    let muted = Event::DialogMute {
-        peer: PEER,
-        mute: explicit(MuteSetting::Forever),
-    };
-    for (answer, offers, noticed) in [
+    let muted = Ok(explicit(MuteSetting::Forever));
+    for (result, offers, noticed) in [
         (muted, [true, false], false),
-        (failed(Failure::Denied), [false, true], true),
-        (failed(Failure::Busy), [false, true], true),
-        (failed(Failure::Unconfirmed), [true, true], true),
+        (Err(Failure::Denied), [false, true], true),
+        (Err(Failure::Busy), [false, true], true),
+        (Err(Failure::Unconfirmed), [true, true], true),
     ] {
         let mut x = Screen::new(explicit(MuteSetting::Audible));
         x.open();
         x.choose(OFF);
         x.choose("Навсегда");
+        let request = x.m.muting[&PEER];
         x.sent();
+        // Another device or an earlier connection does not end the waiting.
+        x.mute(explicit(MuteSetting::Audible));
+        let answer = |request, result| Event::Muted {
+            request,
+            peer: PEER,
+            result,
+        };
+        x.m.ingest(scope, answer(request - 1, muted));
+        x.m.ingest(scope, answer(request - 1, Err(Failure::Unconfirmed)));
+        assert!(x.m.notice.is_none());
         x.open();
         assert_eq!(x.offers(), [false; 2]);
         assert!(x.spot("Меняем уведомления…").is_some());
         x.key(Key::Escape);
-        x.m.ingest(scope, answer);
+        x.m.ingest(scope, answer(request, result));
         assert_eq!((x.m.notice.is_some(), x.m.error), (noticed, noticed));
         x.settle();
         x.open();
@@ -300,7 +332,7 @@ fn nothing_is_offered_until_the_answer_and_a_failure_offers_it_again() {
     }
     // An answer which never comes, because the connection is gone.
     let mut x = Screen::new(explicit(MuteSetting::Audible));
-    x.m.muting.insert(PEER);
+    x.m.muting.insert(PEER, 1);
     x.m.ingest(scope, Event::Auth(oblique_telegram::Auth::Offline));
     assert!(x.m.muting.is_empty());
 }
@@ -320,6 +352,39 @@ fn an_open_menu_never_turns_an_action_into_its_opposite() {
     assert_eq!(x.offers(), [false, true]);
 }
 
+/// The chat turns out to be a forum, Saved Messages or gone while its menu is
+/// open. The items stay in their places, but do nothing.
+#[test]
+fn an_open_menu_loses_its_actions_together_with_the_chat() {
+    for case in 0..3 {
+        for submenu in [false, true] {
+            let mut x = Screen::new(explicit(MuteSetting::Audible));
+            x.open();
+            let item = x.spot(OFF).unwrap();
+            let next = x.spot("Открыть рядом").unwrap();
+            if submenu {
+                x.choose(OFF);
+            }
+            let period = x.spot("Навсегда");
+            assert_eq!(period.is_some(), submenu);
+            let index = x.m.indices[&PEER];
+            match case {
+                0 => x.m.dialogs[index].group = Some(active(GroupKind::Forum).into()),
+                1 => x.m.dialogs[index].group = Some(GroupInfo::Left.into()),
+                _ => own(&mut x.m, Some(PEER)),
+            }
+            x.settle();
+            assert_eq!(x.spot("Открыть рядом"), Some(next));
+            for area in [Some(item), period].into_iter().flatten() {
+                x.click(area.center(), PointerButton::Primary);
+            }
+            assert!(x.m.muting.is_empty());
+            let muted = |command: &Command| matches!(command, Command::Mute { .. });
+            assert!(!x.m.commands.iter().any(muted));
+        }
+    }
+}
+
 /// The deadline is a date of the server, which this computer may not share.
 #[test]
 fn a_wrong_clock_neither_hides_a_mute_nor_stretches_it() {
@@ -330,7 +395,8 @@ fn a_wrong_clock_neither_hides_a_mute_nor_stretches_it() {
     for ahead in [-1200, 0, 7200] {
         let until = UnixTime::new(now() + ahead + 900).unwrap();
         let mut x = Screen::new(explicit(MuteSetting::Until(until)));
-        x.m.clock_ahead = ahead;
+        let date = (now() + ahead) as i32;
+        x.m.clock.set(date, std::time::Instant::now());
         x.settle();
         x.open();
         assert_eq!(x.offers(), [true, false], "{ahead}");
@@ -351,46 +417,38 @@ fn an_unknown_state_offers_both_and_chats_without_the_setting_offer_none() {
         x.m.scope,
         Event::NotifyDefaults(oblique_telegram::NotifyDefaults {
             users: Some(MuteSetting::Forever),
+            owner: Some(PeerId(900)),
             ..Default::default()
         }),
     );
     x.open();
     assert_eq!(x.offers(), [true, false]);
 
-    // Saved Messages.
-    let mut x = Screen::new(explicit(MuteSetting::Audible));
-    x.m.ingest(
-        x.m.scope,
-        Event::NotifyDefaults(oblique_telegram::NotifyDefaults {
-            owner: Some(PEER),
-            ..Default::default()
-        }),
-    );
-    x.open();
-    assert_eq!(x.offers(), [false; 2]);
+    // Saved Messages, and any private chat which could still be them.
+    for owner in [Some(PEER), None] {
+        let mut x = Screen::new(explicit(MuteSetting::Audible));
+        own(&mut x.m, owner);
+        x.open();
+        assert_eq!(x.offers(), [false; 2]);
+    }
 
     let kinds = [
-        (GroupKind::Forum, [false; 2]),
-        (GroupKind::Community, [false; 2]),
-        (GroupKind::Supergroup, [false, true]),
-        (GroupKind::Broadcast, [false, true]),
+        (active(GroupKind::Forum), [false; 2]),
+        (active(GroupKind::Community), [false; 2]),
+        (active(GroupKind::Group), [false, true]),
+        (active(GroupKind::Supergroup), [false, true]),
+        (active(GroupKind::Broadcast), [false, true]),
+        // It may be a forum, or no notifications come from it any more.
+        (GroupInfo::Partial, [false; 2]),
+        (GroupInfo::Left, [false; 2]),
+        (GroupInfo::Migrated, [false; 2]),
+        (GroupInfo::Inactive, [false; 2]),
+        (GroupInfo::Unavailable, [false; 2]),
     ];
-    for (kind, expected) in kinds {
+    for (group, expected) in kinds {
         let mut x = Screen::new(explicit(MuteSetting::Audible));
         let index = x.m.dialogs.iter().position(|d| d.peer == PEER).unwrap();
-        x.m.dialogs[index].group = Some(
-            GroupInfo::Active(GroupDetails {
-                kind,
-                members: None,
-                role: None,
-                protected: false,
-                admin: Box::new([]),
-                personal: None,
-                defaults: None,
-                community: false,
-            })
-            .into(),
-        );
+        x.m.dialogs[index].group = Some(group.into());
         x.open();
         assert_eq!(x.offers(), expected);
     }

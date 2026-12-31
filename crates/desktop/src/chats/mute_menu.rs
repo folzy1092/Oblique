@@ -59,6 +59,9 @@ fn opened(ui: &Ui, state: Option<MuteState>) -> Option<MuteState> {
     })
 }
 
+const ON: &str = "Включить уведомления";
+const OFF: &str = "Отключить уведомления";
+
 /// `state` is `None` for a chat which has no such setting here. When it is not
 /// known both actions are offered, because either of them settles it.
 pub(super) fn show(
@@ -67,14 +70,29 @@ pub(super) fn show(
     pending: bool,
     now: Option<i64>,
 ) -> Option<MuteChange> {
+    let allowed = state.is_some();
     let state = opened(ui, state)?;
     if pending {
         ui.add_enabled(false, Button::new("Меняем уведомления…"));
         return None;
     }
+    let (on, off) = (
+        state != MuteState::Audible,
+        matches!(state, MuteState::Audible | MuteState::Unknown),
+    );
+    if !allowed {
+        // The chat has just lost this setting. Keep the items in their places,
+        // or another one would slide under the pointer.
+        for (shown, title) in [(on, ON), (off, OFF)] {
+            if shown {
+                ui.add_enabled(false, Button::new(title));
+            }
+        }
+        return None;
+    }
     let mut picked = None;
-    if state != MuteState::Audible {
-        let mut button = Button::new("Включить уведомления");
+    if on {
+        let mut button = Button::new(ON);
         if let (MuteState::MutedUntil(at), Some(now)) = (state, now)
             && let Some(left) = left(at.seconds().saturating_sub(now))
         {
@@ -84,8 +102,8 @@ pub(super) fn show(
             picked = Some(MuteChange::Off);
         }
     }
-    if matches!(state, MuteState::Audible | MuteState::Unknown) {
-        ui.menu_button("Отключить уведомления", |ui| {
+    if off {
+        ui.menu_button(OFF, |ui| {
             // Half of the window always fits above or below the item which
             // opens the list. A taller one could cover that item, and a click
             // meant for it would choose a period.
