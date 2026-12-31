@@ -144,5 +144,9 @@ def progress(features, project):
     record("RPC.api.account.getPassword RPC.api.auth.checkPassword", "crates/telegram/src/wire.rs",
            "delegated sign-in flow, no live account verification")
     record("MOD.maw_presets_store", "crates/migration/src/lib.rs", "local explicit-only import and reviewed undo")
+    record("Core.sendSubmitWay", "crates/desktop/src/chat_keys/enter.rs",
+           "Enter or Ctrl+Enter, existing profiles keep Ctrl+Enter, no import, native input methods unverified")
+    record("Core.autoLock", "crates/desktop/src/app/idle_lock.rs",
+           "four times, off by default, ends the connection, input in this window only, no custom time, no import, real sleep unverified")
     record("CFG.exd_paste_guard MOD.exd_safety", "crates/desktop/src/paste_guard.rs",
            "1648 Qt comparisons, scoped confirmation and volatile drafts, link warnings pending")

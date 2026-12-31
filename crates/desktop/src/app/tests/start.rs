@@ -60,6 +60,10 @@ fn open(lab: &mut Lab, slot: u64) {
 
 fn relock(lab: &mut Lab) {
     lab.app.lock(&lab.ctx);
+    unlock(lab);
+}
+
+fn unlock(lab: &mut Lab) {
     wait_for_slot(lab);
     assert!(lab.app.page == Page::Unlock && lab.app.client.is_none());
     *lab.app.entry = "synthetic-local-pass".into();
@@ -127,6 +131,29 @@ fn whoever_went_offline_stays_offline_until_connecting_by_hand() {
     assert_eq!(dials.lock().unwrap()[1], (4, None, false));
     relock(&mut lab);
     assert_eq!(count(&dials), 3);
+    finish(lab);
+}
+
+#[test]
+fn an_automatic_lock_ends_the_connection_until_the_profile_is_open_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, dials) = stand(&crate::lab_dir(&temp).unwrap().join("idle"));
+    let idle = |lab: &mut Lab| {
+        lab.app.settings.auto_lock = 60;
+        lab.app.idle.passed = [Duration::from_secs(60); 2];
+        lab.draw(vec![]);
+        unlock(lab);
+    };
+    open(&mut lab, 4);
+    idle(&mut lab);
+    assert_eq!(dials.lock().unwrap()[1..], [(4, None, true)]);
+    assert!(lab.app.client.is_some());
+
+    lab.app.model.auth = Auth::Authorized;
+    lab.app.go(Page::Settings);
+    lab.click("Отключиться от сети");
+    idle(&mut lab);
+    assert!(count(&dials) == 2 && lab.app.client.is_none());
     finish(lab);
 }
 

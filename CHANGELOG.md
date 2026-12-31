@@ -49,6 +49,9 @@
 * Сообщение отправляет Enter, а Shift+Enter начинает новую строку. В «Ввод
   и правки» можно вернуть отправку по Ctrl+Enter. Существующие профили
   сохраняют Ctrl+Enter, пока вы не измените выбор.
+* Профиль может блокироваться сам после 1 минуты, 5 минут, 1 часа или
+  5 часов без действий. По умолчанию это выключено, потому что без
+  разблокировки Oblique не подключён и не получает сообщения.
 * Более ранние сообщения загружаются при прокрутке вверх. Кнопка
   «Предыдущие сообщения» осталась для клавиатуры и повтора после ошибки.
 * По желанию можно включить переключение мест в сохранённом порядке
@@ -77,6 +80,8 @@ collection entries. The builds improve dialog search and the measured row index.
 Enter sends in new profiles and Shift+Enter starts a line. Existing profiles
 keep Ctrl+Enter until the choice is changed under **Ввод и правки**.
 Older messages load while scrolling up.
+The profile can lock itself after 1 minute to 5 hours without input. This is
+off by default, because a locked Oblique is not connected and gets no messages.
 The [benchmarks](BENCHMARKS.md) include regressions and device limitations.
 
 Oblique connects by itself after unlocking and after a switch of the account

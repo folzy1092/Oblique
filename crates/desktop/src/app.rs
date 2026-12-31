@@ -18,6 +18,7 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 mod account_keys;
+pub(crate) mod idle_lock;
 mod login;
 mod network;
 mod start;
@@ -124,6 +125,7 @@ pub struct App {
     advice: std::collections::HashMap<u64, String>,
     client: Option<Telegram>,
     start: start::Start,
+    idle: idle_lock::IdleLock,
     player: oblique_media::Player,
     job: Option<Receiver<JobResult>>,
     login_form: login::Form,
@@ -198,6 +200,7 @@ impl App {
             local: None,
             client: None,
             start: Default::default(),
+            idle: Default::default(),
             player: Default::default(),
             job: None,
             login_form: Default::default(),
@@ -1593,6 +1596,7 @@ impl App {
                 .changed();
             dirty |= self.settings.theme.motion_controls(ui);
         });
+        dirty |= idle_lock::controls(ui, &mut self.settings.auto_lock);
         ui.strong("Безопасность сообщений");
         dirty |= self.settings.theme.streamer.controls(ui);
         dirty |= ui
@@ -2094,6 +2098,7 @@ impl eframe::App for App {
         if ctx.input(chats::message_link::left) {
             chats::message_link::interrupt(&mut self.model);
         }
+        self.lock_when_idle(ctx);
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
         if ctx.input(|i| i.viewport().close_requested())
@@ -2435,6 +2440,7 @@ mod tests {
     mod chat_removal;
     mod contacts;
     mod enter;
+    mod idle_lock;
     mod invite;
     mod login;
     mod migration_layout;

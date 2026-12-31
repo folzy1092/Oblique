@@ -18,7 +18,7 @@ use std::{
 use zeroize::Zeroizing;
 
 /// The worker stops earlier. This also counts the wait behind other requests.
-const PATIENCE: Duration = Duration::from_secs(45);
+pub const PATIENCE: Duration = Duration::from_secs(45);
 const SLOW: &str = "Telegram отвечает слишком медленно.";
 
 type ResultCode = Result<(), oblique_migration::Error>;
@@ -105,6 +105,14 @@ pub fn choose(ctx: &egui::Context, m: &mut Model, document: Document) {
     if save.current(m) {
         m.save_document = Some(save);
     }
+}
+
+/// A file is on its way to the disk.
+pub fn writing(m: &Model) -> bool {
+    matches!(
+        m.save_document.as_ref().map(|s| &s.stage),
+        Some(Stage::Downloading { .. } | Stage::Saving(_))
+    )
 }
 
 /// Another page is open. A transfer goes on without the chat.

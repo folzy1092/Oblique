@@ -314,6 +314,19 @@ Oblique не загружает список участников и поэто�
 Он также ждёт вас после отклонённого сеанса, при несохранённой правке прокси
 и при несогласованном переносе настроек.
 
+## Автоблокировка
+
+В «Настройках» под «Блокировать автоматически» выберите 1 минуту, 5 минут,
+1 час или 5 часов без действий. Пока вы не выберете срок, профиль сам не
+блокируется. Пока Oblique заблокирован, он не подключён к Telegram: сообщения
+и уведомления придут только после разблокировки. После неё Oblique снова
+подключается сам, если вы не отключались от сети.
+Действием считаются нажатия, движения указателя и касания в окне Oblique.
+Музыка и новые сообщения не считаются. Время сна компьютера учитывается,
+а первое нажатие после срока ничего не вводит. Черновики сохраняются
+так же, как по кнопке «Заблокировать». Запись файла и перенос настроек
+сначала завершаются. Во время входа в аккаунт автоблокировка не действует.
+
 ## Старые сообщения
 
 Прокрутите историю вверх, и более ранние сообщения загрузятся сами, пока до
@@ -579,6 +592,13 @@ Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded
 dialogs. Use **Ещё диалоги** at the end of the list when available to
 load another page.
+
+**Блокировать автоматически** in Settings locks the profile after 1 minute,
+5 minutes, 1 hour or 5 hours without input in this window. It is off until
+you choose a time. While Oblique is locked it is not connected, and messages
+and notifications come only after unlocking. It then connects by itself
+unless you had gone offline. Sleep counts, music does not. Drafts are saved
+as with **Заблокировать**.
 
 Older messages load while you scroll up in a chat, one page at a time.
 After a failure, or from the keyboard, use **Предыдущие сообщения** above
