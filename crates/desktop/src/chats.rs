@@ -496,7 +496,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let visible = ui.available_height().max(height);
     let mut picked = None;
     let n = m.filtered.len();
-    let mut mutes = dialog_mute::Badges::new();
+    let mut mutes = dialog_mute::Badges::new(m.clock_ahead);
     let rows = n + usize::from(m.page() != DialogPage::End);
     let salt = ("dialogs", m.scope, m.archived, m.dialog_filter());
     let mut dialogs_scroll_area = ScrollArea::vertical();
@@ -557,6 +557,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     }
                     let now = mutes.now();
                     let notifies = m.mute_state(d, now);
+                    let muting = m.muting.contains(&d.peer);
                     response.context_menu(|ui| {
                         if ui
                             .button(if d.pinned {
@@ -586,7 +587,8 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                             });
                             ui.close();
                         }
-                        if let Some(change) = mute_menu::show(ui, notifies, now) {
+                        if let Some(change) = mute_menu::show(ui, notifies, muting, now) {
+                            m.muting.insert(d.peer);
                             m.commands.push(Command::Mute {
                                 peer: d.peer,
                                 change,

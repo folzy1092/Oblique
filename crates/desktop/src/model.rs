@@ -343,6 +343,10 @@ pub struct Model {
     notify_asked: bool,
     /// After a refusal: when to ask again, and how often it was refused.
     notify_retry: (Option<Instant>, u8),
+    /// Chats whose own mute setting is being changed.
+    pub(crate) muting: std::collections::HashSet<PeerId>,
+    /// How many seconds the server's clock is ahead of this computer's.
+    pub(crate) clock_ahead: i64,
     pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
@@ -403,6 +407,8 @@ impl Model {
             notify_defaults: Default::default(),
             notify_asked: false,
             notify_retry: Default::default(),
+            muting: Default::default(),
+            clock_ahead: 0,
             typing: Default::default(),
             incoming_call: None,
             dialogs: vec![],
@@ -489,9 +495,9 @@ impl Model {
         }
     }
 
-    /// Whether this chat notifies, for its menu. `None` when MawGram has no
-    /// such item: Saved Messages, a forum with its topics, a community, or a
-    /// group which is not available any more.
+    /// Whether this chat notifies, for its menu. `None` when the menu has no
+    /// such item: Saved Messages and forums, as in MawGram, an unavailable
+    /// group, and a community, which needs a request of its own.
     pub(crate) fn mute_state(
         &self,
         dialog: &Dialog,
@@ -1099,6 +1105,7 @@ impl Model {
             Event::Auth(auth) => {
                 if auth != Auth::Authorized {
                     self.sync_delayed = false;
+                    self.muting.clear();
                     crate::chats::forward::cancel(self);
                     crate::chats::poll::cancel(self);
                     self.shot = None;
@@ -1200,6 +1207,7 @@ impl Model {
             | Event::ReadFailed { error, .. }
             | Event::HistoryFailed { error, .. }
             | Event::ContactsFailed { error, .. }
+            | Event::MuteFailed { error, .. }
                 if self.auth == Auth::Offline =>
             {
                 self.network_error(error)
@@ -1426,7 +1434,22 @@ impl Model {
                     }
                 }
             }
+            Event::MuteFailed { peer, error } => {
+                self.muting.remove(&peer);
+                self.network_error(error);
+                if error == Failure::Unconfirmed {
+                    self.notice = Some(
+                        "Telegram не подтвердил изменение уведомлений. \
+                         Выберите нужное в меню чата ещё раз."
+                            .into(),
+                    );
+                    if let Some(&i) = self.indices.get(&peer) {
+                        self.dialogs[i].mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
+                    }
+                }
+            }
             Event::DialogMute { peer, mute } => {
+                self.muting.remove(&peer);
                 if let Some(&i) = self.indices.get(&peer)
                     && !self.group_unavailable(peer)
                 {

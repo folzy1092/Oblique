@@ -44,10 +44,34 @@ fn left(seconds: i64) -> Option<String> {
     Some(format!("{} {name}", (seconds + unit / 2) / unit))
 }
 
-/// `None` for a chat which has no such setting here. When the state is not
+/// An item keeps its meaning while the menu is open, even if the chat changes
+/// on another device, so that a click never does the opposite.
+fn opened(ui: &Ui, state: Option<MuteState>) -> Option<MuteState> {
+    let id = ui.scope_id().with("mute-state");
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.data_mut(|data| {
+        let shown: &mut (u64, Option<MuteState>) = data.get_temp_mut_or(id, (pass, state));
+        if pass > shown.0 + 1 {
+            shown.1 = state;
+        }
+        shown.0 = pass;
+        shown.1
+    })
+}
+
+/// `state` is `None` for a chat which has no such setting here. When it is not
 /// known both actions are offered, because either of them settles it.
-pub(super) fn show(ui: &mut Ui, state: Option<MuteState>, now: Option<i64>) -> Option<MuteChange> {
-    let state = state?;
+pub(super) fn show(
+    ui: &mut Ui,
+    state: Option<MuteState>,
+    pending: bool,
+    now: Option<i64>,
+) -> Option<MuteChange> {
+    let state = opened(ui, state)?;
+    if pending {
+        ui.add_enabled(false, Button::new("Меняем уведомления…"));
+        return None;
+    }
     let mut picked = None;
     if state != MuteState::Audible {
         let mut button = Button::new("Включить уведомления");
@@ -62,18 +86,24 @@ pub(super) fn show(ui: &mut Ui, state: Option<MuteState>, now: Option<i64>) -> O
     }
     if matches!(state, MuteState::Audible | MuteState::Unknown) {
         ui.menu_button("Отключить уведомления", |ui| {
-            let height = (ui.ctx().content_rect().height() - 40.).max(60.);
-            // A menu near the bottom moves up, so it may need all of this height
-            // and not only the space below the pointer.
+            // Half of the window always fits above or below the item which
+            // opens the list. A taller one could cover that item, and a click
+            // meant for it would choose a period.
+            let height = ((ui.ctx().content_rect().height() - 40.) / 2.).max(60.);
             let list = ScrollArea::vertical().max_height(height);
             list.min_scrolled_height(height).show(ui, |ui| {
-                if ui.button("Навсегда").clicked() {
-                    picked = Some(MuteChange::Forever);
-                }
-                for (seconds, label) in PERIODS {
-                    if ui.button(label).clicked() {
-                        picked = Some(MuteChange::For(seconds));
+                let mut item = |label, change| {
+                    let button = ui.button(label);
+                    if button.gained_focus() {
+                        button.scroll_to_me(None);
                     }
+                    if button.clicked() {
+                        picked = Some(change);
+                    }
+                };
+                item("Навсегда", MuteChange::Forever);
+                for (seconds, label) in PERIODS {
+                    item(label, MuteChange::For(seconds));
                 }
             });
         });

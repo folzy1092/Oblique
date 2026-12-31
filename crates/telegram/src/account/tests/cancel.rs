@@ -18,6 +18,7 @@ pub(super) fn handle(
         observed: 0,
         history_seen: 0,
         login: actor.login.clone(),
+        ahead: Default::default(),
         cancelling: std::sync::atomic::AtomicUsize::new(0),
         events,
         stop: None,

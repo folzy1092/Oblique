@@ -2,6 +2,8 @@
 //! Read-only dialog overrides for one connection. No category defaults, sound
 //! settings, message previews or system notification policy are inferred here.
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Instant, SystemTime};
 
 use grammers_client::tl::enums as e;
@@ -118,9 +120,18 @@ struct Snapshot {
 pub(crate) struct Loaded {
     rows: HashMap<PeerId, Snapshot>,
     reference: Option<(i32, Instant)>,
+    /// How far ahead of this computer's clock it was, for the window.
+    ahead: Arc<AtomicI64>,
 }
 
 impl Loaded {
+    pub(crate) fn new(ahead: Arc<AtomicI64>) -> Self {
+        Self {
+            ahead,
+            ..Default::default()
+        }
+    }
+
     // Only a fresh GetState or the terminal common difference may supply
     // this connection's clock. A socket packet cannot validate itself.
     pub(crate) fn observe_server(&mut self, date: i32, now: Instant) {
@@ -130,19 +141,28 @@ impl Loaded {
             })
         {
             self.reference = Some((date, now));
+            let wall = second(SystemTime::now());
+            self.ahead
+                .store(i64::from(date) - i64::from(wall), Ordering::Relaxed);
         }
     }
 
     pub(crate) fn stamp(&self, wall: SystemTime, now: Instant) -> Stamp {
-        let Some((reference, at)) = self.reference else {
-            return Stamp::uncertain(wall);
-        };
-        let elapsed = now.saturating_duration_since(at).as_secs();
-        Stamp {
-            date: reference.saturating_add(elapsed.try_into().unwrap_or(i32::MAX)),
-            live: false,
-            reference,
+        match (self.server(now), self.reference) {
+            (Some(date), Some((reference, _))) => Stamp {
+                date,
+                live: false,
+                reference,
+            },
+            _ => Stamp::uncertain(wall),
         }
+    }
+
+    /// The server's time, once it is known.
+    pub(crate) fn server(&self, now: Instant) -> Option<i32> {
+        let (reference, at) = self.reference?;
+        let elapsed = now.saturating_duration_since(at).as_secs();
+        Some(reference.saturating_add(elapsed.try_into().unwrap_or(i32::MAX)))
     }
 
     pub(crate) fn watch(&mut self, dialogs: &mut [Dialog], stamp: Stamp) {
@@ -171,9 +191,10 @@ impl Loaded {
         }
     }
 
-    // The server accepted this account's own change. A delayed packet from
-    // before it can only make the value doubtful, as after a page.
-    pub(crate) fn confirm(&mut self, peer: PeerId, mute: DialogMute, stamp: Stamp) {
+    // The outcome of this account's own change, `Unknown` when the server may
+    // or may not have made it. A delayed packet from before it can only make
+    // the value doubtful, as after a page.
+    pub(crate) fn settle(&mut self, peer: PeerId, mute: DialogMute, stamp: Stamp) {
         if let Some(current) = self.rows.get_mut(&peer)
             && !current.unavailable
         {

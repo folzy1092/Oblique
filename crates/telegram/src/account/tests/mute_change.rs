@@ -101,6 +101,12 @@ async fn listed<'a>(
     c
 }
 
+/// The second after this one by the computer's clock.
+fn next() -> i32 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.unwrap().as_secs() as i32 + 1
+}
+
 fn change(date: i32, mute_until: i32) -> Input {
     let mut notify_settings = old();
     notify_settings.mute_until = Some(mute_until);
@@ -171,21 +177,19 @@ async fn settings_the_chat_never_had_keep_following_the_account() {
 }
 
 #[tokio::test]
-async fn a_failure_changes_nothing_and_a_failed_read_writes_nothing() {
+async fn a_refusal_changes_nothing_and_a_failed_read_writes_nothing() {
+    let unread = |error| (read(old()).0, Err(RpcFailure::Other(error)));
     let cases = [
-        (
-            vec![(read(old()).0, Err(RpcFailure::Other(Failure::Denied)))],
-            Failure::Denied,
-        ),
+        (vec![unread(Failure::Denied)], Failure::Denied),
         (vec![read(old()), written(Ok(false))], Failure::Denied),
-        (
-            vec![read(old()), written(Err(Failure::Server))],
-            Failure::Server,
-        ),
         (
             vec![read(old()), written(Err(Failure::Timeout))],
             Failure::Timeout,
         ),
+        // Nothing was sent to change, so the connection need not be dropped.
+        (vec![unread(Failure::Timeout)], Failure::Server),
+        (vec![unread(Failure::Protocol)], Failure::Server),
+        (vec![(read(old()).0, Ok(vec![1, 2, 3]))], Failure::Server),
     ];
     for (answers, expected) in cases {
         let (a, mut events) = account(Arc::new(TestVault::default()));
@@ -202,6 +206,121 @@ async fn a_failure_changes_nothing_and_a_failed_read_writes_nothing() {
             DialogMute::Explicit(MuteSetting::Forever)
         );
     }
+}
+
+/// Telegram may have made the change before it failed to say so.
+#[tokio::test]
+async fn an_error_of_the_server_after_the_change_leaves_the_setting_unknown() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let (script, _) = recorded(vec![
+        list(),
+        read(old()),
+        written(Err(Failure::Server)),
+        list(),
+    ]);
+    let mut c = listed(&a, script, &mut events).await;
+    assert_eq!(
+        c.command(mute(Forever)).await,
+        Err(Failure::Unconfirmed),
+        "the window must be told that the old value may be wrong"
+    );
+    // Another page with the same chat does not bring the old value back.
+    c.command(Command::Dialogs { archived: true })
+        .await
+        .unwrap();
+    let Ok(Event::Dialogs { dialogs, .. }) = events.try_recv() else {
+        panic!("expected a page")
+    };
+    assert_eq!(
+        (dialogs[0].peer, dialogs[0].mute),
+        (PEER, DialogMute::Unknown)
+    );
+    // Any newer word from the server settles it.
+    c.process(change(SERVER + 1, 0)).await.unwrap();
+    assert_eq!(
+        event(&mut events),
+        DialogMute::Explicit(MuteSetting::Audible)
+    );
+}
+
+/// The page is old, the own change is new, and a delayed packet lies between.
+#[tokio::test]
+async fn a_packet_between_the_page_and_the_own_change_does_not_win() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let (script, _) = recorded(vec![list(), read(old()), written(Ok(true))]);
+    let mut c = listed(&a, script, &mut events).await;
+    c.mutes.observe_server(SERVER + 100, Instant::now());
+    c.command(mute(Forever)).await.unwrap();
+    event(&mut events);
+    c.process(change(SERVER + 50, 0)).await.unwrap();
+    assert_eq!(event(&mut events), DialogMute::Unknown);
+}
+
+#[tokio::test]
+async fn a_period_waits_for_the_clock_of_the_server_and_the_rest_does_not() {
+    let clock = || {
+        let state = t::updates::State {
+            date: SERVER,
+            ..state()
+        };
+        (
+            f::updates::GetState::CONSTRUCTOR_ID,
+            Ok(e::updates::State::State(state).to_bytes()),
+        )
+    };
+    let unknown = || {
+        (
+            f::updates::GetState::CONSTRUCTOR_ID,
+            Err(RpcFailure::Other(Failure::Timeout)),
+        )
+    };
+    for (choice, answers, expected) in [
+        (
+            For(900),
+            vec![read(old()), clock(), written(Ok(true))],
+            Ok(()),
+        ),
+        (For(900), vec![read(old()), unknown()], Err(Failure::Server)),
+        (Forever, vec![read(old()), written(Ok(true))], Ok(())),
+        (Off, vec![read(old()), written(Ok(true))], Ok(())),
+    ] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut c = authorized_fixture(&a, scripted(answers)).await;
+        let command = Command::Mute {
+            peer: PeerId(6),
+            change: choice,
+        };
+        assert_eq!(c.command(command).await, expected);
+        if let (For(period), Ok(())) = (choice, expected) {
+            let Ok(Event::DialogMute { mute, .. }) = events.try_recv() else {
+                panic!("expected the new setting")
+            };
+            let DialogMute::Explicit(MuteSetting::Until(until)) = mute else {
+                panic!("not a period")
+            };
+            let left = until.seconds() - i64::from(SERVER);
+            assert!((i64::from(period)..i64::from(period) + 5).contains(&left));
+            // The window compares deadlines with the same clock.
+            let ahead = a.ahead.load(std::sync::atomic::Ordering::Relaxed);
+            assert!((i64::from(SERVER - next()) - ahead).abs() <= 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wait_for_the_change_is_honoured_before_anything_is_read() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let (script, bodies) = recorded(vec![
+        list(),
+        read(old()),
+        written(Err(Failure::FloodWait(60))),
+    ]);
+    let mut c = listed(&a, script, &mut events).await;
+    for _ in 0..2 {
+        let result = c.command(mute(Forever)).await;
+        assert!(matches!(result, Err(Failure::FloodWait(1..=60))));
+    }
+    assert_eq!(bodies.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]

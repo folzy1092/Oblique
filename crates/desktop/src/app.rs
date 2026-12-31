@@ -1060,6 +1060,7 @@ impl App {
             return;
         }
         if let Some(client) = &mut self.client {
+            self.model.clock_ahead = client.clock_ahead();
             if self.model.auth == Auth::Qr {
                 ctx.request_repaint_after(Duration::from_secs(1));
             }

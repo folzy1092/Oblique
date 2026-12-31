@@ -35,6 +35,7 @@ pub(crate) struct Account {
     // Restoring a socket for the same session preserves its unresolved gap.
     common_retry: std::cell::Cell<Option<CommonRetry>>,
     pub(crate) login: LoginControl,
+    pub(crate) ahead: Arc<std::sync::atomic::AtomicI64>,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -129,6 +130,7 @@ impl Account {
             events,
             common_retry: Default::default(),
             login: LoginControl::new(),
+            ahead: Default::default(),
             wake: None,
         }
     }
@@ -444,7 +446,7 @@ impl<'a> Connected<'a> {
             inboxes: Default::default(),
             cursors: Default::default(),
             groups: Default::default(),
-            mutes: Default::default(),
+            mutes: crate::mute::Loaded::new(account.ahead.clone()),
             notify_defaults: Default::default(),
             unread_marks: Default::default(),
             typing: Default::default(),
@@ -626,6 +628,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Edit(..)
                     | crate::FailureScope::History(..)
                     | crate::FailureScope::Contacts(..)
+                    | crate::FailureScope::Mute(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }

@@ -49,7 +49,7 @@ impl NotifyDefaults {
 
 /// Longer than a slow answer, much shorter than an ordinary request, because
 /// the user's next command waits for it.
-const PATIENCE: std::time::Duration = std::time::Duration::from_secs(8);
+pub(crate) const PATIENCE: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// `Unknown` stands for a value that two sources contradict.
 fn project(settings: &e::PeerNotifySettings) -> DialogMute {

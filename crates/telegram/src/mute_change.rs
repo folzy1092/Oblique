@@ -3,11 +3,12 @@
 //! and data/notify/data_peer_notify_settings.cpp.
 use std::time::{Instant, SystemTime};
 
-use grammers_client::tl::{enums as e, functions as f, types as t};
+use grammers_client::tl::{Identifiable, RemoteCall, enums as e, functions as f, types as t};
 use grammers_session::Session;
 use grammers_session::types::{ChannelKind, PeerInfo};
 
 use crate::dialog_mute::{DialogMute, MuteSetting};
+use crate::notify_defaults::PATIENCE;
 use crate::wire::Wire;
 use crate::{Event, Failure, PeerId, chats, mute};
 
@@ -27,18 +28,18 @@ impl MuteChange {
     pub(crate) fn valid(self) -> bool {
         !matches!(self, Self::For(seconds) if !(1..=LONGEST).contains(&seconds))
     }
+}
 
-    fn until(self, now: i32) -> Result<i32, Failure> {
-        match self {
-            Self::Off => Ok(0),
-            Self::Forever => Ok(i32::MAX),
-            // The maximum means forever, so no date may reach it.
-            Self::For(seconds) => i32::try_from(seconds)
-                .ok()
-                .and_then(|period| now.checked_add(period))
-                .filter(|until| *until < i32::MAX)
-                .ok_or(Failure::State),
-        }
+/// For the two reads before the change. Nothing has happened yet, so a slow or
+/// odd answer refuses this one action instead of dropping the connection.
+async fn read<R: RemoteCall + Identifiable>(
+    wire: &Wire,
+    request: &R,
+) -> Result<R::Return, Failure> {
+    let answer = tokio::time::timeout(PATIENCE, wire.invoke(request)).await;
+    match answer.map(|reply| reply.map_err(Failure::from)) {
+        Err(_) | Ok(Err(Failure::Timeout | Failure::Protocol)) => Err(Failure::Server),
+        Ok(reply) => reply,
     }
 }
 
@@ -48,6 +49,8 @@ pub(crate) async fn set(
     peer: PeerId,
     change: MuteChange,
 ) -> Result<Event, Failure> {
+    let write = f::account::UpdateNotifySettings::CONSTRUCTOR_ID;
+    wire.limits.check(write, None)?;
     let target = chats::resolve(wire, peer).await?;
     let community = matches!(
         wire.session.peer(target.id).await?,
@@ -66,12 +69,27 @@ pub(crate) async fn set(
     .into();
     // The request replaces every setting of the chat, and an absent one falls
     // back to the account's. Read them first so that only the mute changes.
-    let e::PeerNotifySettings::Settings(old) = wire
-        .invoke(&f::account::GetNotifySettings {
-            peer: notify.clone(),
-        })
-        .await?;
-    let until = change.until(clock.stamp(SystemTime::now(), Instant::now()).date)?;
+    let request = f::account::GetNotifySettings {
+        peer: notify.clone(),
+    };
+    let e::PeerNotifySettings::Settings(old) = read(wire, &request).await?;
+    // A period counted from a wrong clock could end before it starts.
+    if matches!(change, MuteChange::For(_)) && clock.server(Instant::now()).is_none() {
+        let e::updates::State::State(state) = read(wire, &f::updates::GetState {}).await?;
+        clock.observe_server(state.date, Instant::now());
+    }
+    let until = match change {
+        MuteChange::Off => 0,
+        MuteChange::Forever => i32::MAX,
+        // The maximum means forever, so no date may reach it.
+        MuteChange::For(seconds) => clock
+            .server(Instant::now())
+            .zip(i32::try_from(seconds).ok())
+            .and_then(|(now, period)| now.checked_add(period))
+            .filter(|until| *until < i32::MAX)
+            .ok_or(Failure::Server)?,
+    };
+    let mute = MuteSetting::from_protocol(i64::from(until)).map_err(|_| Failure::Server)?;
     let settings = t::InputPeerNotifySettings {
         show_previews: old.show_previews,
         silent: old.silent,
@@ -81,17 +99,19 @@ pub(crate) async fn set(
         stories_hide_sender: old.stories_hide_sender,
         stories_sound: old.stories_other_sound,
     };
-    if !wire
-        .invoke(&f::account::UpdateNotifySettings {
-            peer: notify,
-            settings: settings.into(),
-        })
-        .await?
-    {
-        return Err(Failure::Denied);
-    }
-    let mute = MuteSetting::from_protocol(i64::from(until)).map_err(|_| Failure::Protocol)?;
-    let mute = DialogMute::Explicit(mute);
-    clock.confirm(peer, mute, clock.stamp(SystemTime::now(), Instant::now()));
-    Ok(Event::DialogMute { peer, mute })
+    let request = f::account::UpdateNotifySettings {
+        peer: notify,
+        settings: settings.into(),
+    };
+    let answer = wire.invoke(&request).await.map_err(Failure::from);
+    let (mute, outcome) = match answer {
+        Ok(true) => (DialogMute::Explicit(mute), Ok(())),
+        Ok(false) => return Err(Failure::Denied),
+        // An error of the server says nothing about what it had done before.
+        Err(Failure::Server) => (DialogMute::Unknown, Err(Failure::Unconfirmed)),
+        Err(error) => return Err(error),
+    };
+    let stamp = clock.stamp(SystemTime::now(), Instant::now());
+    clock.settle(peer, mute, stamp);
+    outcome.map(|()| Event::DialogMute { peer, mute })
 }

@@ -7,10 +7,11 @@ use crate::{
     profile::Settings,
 };
 use eframe::egui::{
-    Context, Event as Input, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, accesskit, vec2,
+    Context, Event as Input, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, accesskit,
+    vec2,
 };
 use oblique_telegram::{
-    AccountId, Command, Event, GroupDetails, GroupInfo, GroupKind, PeerId, Scope,
+    AccountId, Command, Event, Failure, GroupDetails, GroupInfo, GroupKind, PeerId, Scope,
     dialog_mute::{DialogMute, MuteSetting, UnixTime},
 };
 
@@ -103,10 +104,34 @@ impl Screen {
     }
 
     fn open(&mut self) {
-        let row = chat_keys::row_id(self.m.scope, PEER);
+        self.open_at(PEER, 0.5);
+    }
+
+    /// Right-clicks a row at a part of its width.
+    fn open_at(&mut self, peer: PeerId, part: f32) {
+        let row = chat_keys::row_id(self.m.scope, peer);
         let row = self.ctx.read_response(row).unwrap().rect;
-        self.click(row.center(), PointerButton::Secondary);
+        let pos = Pos2::new(row.left() + row.width() * part, row.center().y);
+        self.click(pos, PointerButton::Secondary);
         assert!(self.spot("В архив").is_some(), "{:?}", self.spots);
+    }
+
+    fn key(&mut self, key: Key) {
+        for pressed in [true, false] {
+            self.draw(vec![Input::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        self.settle();
+    }
+
+    fn mute(&mut self, mute: DialogMute) {
+        let scope = self.m.scope;
+        self.m.ingest(scope, Event::DialogMute { peer: PEER, mute });
     }
 
     fn choose(&mut self, label: &str) {
@@ -141,7 +166,7 @@ fn an_audible_chat_is_muted_for_the_chosen_period_and_a_muted_one_is_turned_on()
     for (label, change) in [
         ("Навсегда", MuteChange::Forever),
         ("На 8 часов", MuteChange::For(28_800)),
-        ("На 3 месяца", MuteChange::For(8_035_200)),
+        ("На 1 день", MuteChange::For(86_400)),
     ] {
         let mut x = Screen::new(explicit(MuteSetting::Audible));
         x.open();
@@ -186,6 +211,132 @@ fn every_period_can_be_reached_in_the_smallest_window() {
     assert!(screen.contains_rect(last), "{last:?}");
     x.choose("На 3 месяца");
     assert_eq!(x.sent(), MuteChange::For(8_035_200));
+}
+
+/// The list opens under a resting pointer. It must never cover the item which
+/// opened it, or a click meant for the item would choose a period.
+#[test]
+fn a_click_on_the_item_itself_never_chooses_a_period() {
+    for size in [
+        vec2(420., 480.),
+        vec2(420., 520.),
+        vec2(480., 600.),
+        vec2(700., 480.),
+    ] {
+        for (peer, part) in [(1, 0.1), (1, 0.9), (2, 0.5), (3, 0.3), (3, 0.9)] {
+            let mut x = Screen::new(explicit(MuteSetting::Audible));
+            for d in &mut x.m.dialogs {
+                d.mute = explicit(MuteSetting::Audible);
+            }
+            x.size = size;
+            x.settle();
+            x.open_at(PeerId(peer), part);
+            let item = x.spot(OFF).unwrap();
+            for across in [0.2, 0.8, 0.95] {
+                let pos = Pos2::new(item.left() + item.width() * across, item.center().y);
+                x.draw(vec![Input::PointerMoved(pos)]);
+                x.settle();
+                x.click(pos, PointerButton::Primary);
+                assert!(x.m.commands.is_empty(), "{size:?} {peer} {part} {across}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_keyboard_scrolls_to_the_period_it_reaches() {
+    let mut x = Screen::new(explicit(MuteSetting::Audible));
+    x.size = vec2(420., 260.);
+    x.settle();
+    x.open();
+    x.choose(OFF);
+    let screen = Rect::from_min_size(Pos2::ZERO, x.size);
+    let last = "На 3 месяца";
+    assert!(!x.spot(last).is_some_and(|area| screen.contains_rect(area)));
+    for _ in 0..40 {
+        x.key(Key::Tab);
+        let focus = x.ctx.memory(|memory| memory.focused());
+        let area = focus.and_then(|id| x.ctx.read_response(id)).map(|r| r.rect);
+        if area.is_some() && area == x.spot(last) {
+            assert!(screen.contains_rect(area.unwrap()), "{area:?}");
+            x.key(Key::Enter);
+            assert_eq!(x.sent(), MuteChange::For(8_035_200));
+            assert!(x.spot("В архив").is_none());
+            return;
+        }
+    }
+    panic!("the last period was never reached: {:?}", x.spots);
+}
+
+#[test]
+fn nothing_is_offered_until_the_answer_and_a_failure_offers_it_again() {
+    let scope = Screen::new(DialogMute::Unknown).m.scope;
+    let failed = |error| Event::MuteFailed { peer: PEER, error };
+    let muted = Event::DialogMute {
+        peer: PEER,
+        mute: explicit(MuteSetting::Forever),
+    };
+    for (answer, offers, noticed) in [
+        (muted, [true, false], false),
+        (failed(Failure::Denied), [false, true], true),
+        (failed(Failure::Busy), [false, true], true),
+        (failed(Failure::Unconfirmed), [true, true], true),
+    ] {
+        let mut x = Screen::new(explicit(MuteSetting::Audible));
+        x.open();
+        x.choose(OFF);
+        x.choose("Навсегда");
+        x.sent();
+        x.open();
+        assert_eq!(x.offers(), [false; 2]);
+        assert!(x.spot("Меняем уведомления…").is_some());
+        x.key(Key::Escape);
+        x.m.ingest(scope, answer);
+        assert_eq!((x.m.notice.is_some(), x.m.error), (noticed, noticed));
+        x.settle();
+        x.open();
+        assert_eq!(x.offers(), offers);
+        assert!(x.spot("Меняем уведомления…").is_none());
+    }
+    // An answer which never comes, because the connection is gone.
+    let mut x = Screen::new(explicit(MuteSetting::Audible));
+    x.m.muting.insert(PEER);
+    x.m.ingest(scope, Event::Auth(oblique_telegram::Auth::Offline));
+    assert!(x.m.muting.is_empty());
+}
+
+/// Another device may change the chat while its menu is open.
+#[test]
+fn an_open_menu_never_turns_an_action_into_its_opposite() {
+    let mut x = Screen::new(explicit(MuteSetting::Forever));
+    x.open();
+    x.mute(explicit(MuteSetting::Audible));
+    x.settle();
+    assert_eq!(x.offers(), [true, false]);
+    x.choose(ON);
+    assert_eq!(x.sent(), MuteChange::Off);
+    x.m.muting.clear();
+    x.open();
+    assert_eq!(x.offers(), [false, true]);
+}
+
+/// The deadline is a date of the server, which this computer may not share.
+#[test]
+fn a_wrong_clock_neither_hides_a_mute_nor_stretches_it() {
+    let now = || {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        now.unwrap().as_secs() as i64
+    };
+    for ahead in [-1200, 0, 7200] {
+        let until = UnixTime::new(now() + ahead + 900).unwrap();
+        let mut x = Screen::new(explicit(MuteSetting::Until(until)));
+        x.m.clock_ahead = ahead;
+        x.settle();
+        x.open();
+        assert_eq!(x.offers(), [true, false], "{ahead}");
+        let shown = x.spots.iter().find(|(text, _)| text.starts_with(ON));
+        assert!(shown.unwrap().0.ends_with("15 мин"), "{shown:?}");
+    }
 }
 
 #[test]
