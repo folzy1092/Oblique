@@ -140,7 +140,7 @@ fn global_page(id: i32) -> Vec<u8> {
 async fn pinned_blocked_full_fences_future_global_until_fresh_authorized_proof() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let e::users::UserFull::Full(mut full) =
-        e::users::UserFull::from_boxed_bytes(&documents::full(false)).unwrap();
+        e::users::UserFull::from_bytes(&documents::full(false)).unwrap();
     let e::UserFull::Full(info) = &mut full.full_user;
     info.blocked = true; // Sharing itself remains open: no noforwards flag.
     let blocked = e::users::UserFull::Full(full).to_bytes();
@@ -169,6 +169,18 @@ async fn pinned_blocked_full_fences_future_global_until_fresh_authorized_proof()
     snapshot(&mut events, 0, 2, None, false, true);
     assert!(c.account.sharing.knows(PeerId(6)));
     assert!(!c.account.sharing.search_allowed(PeerId(6)));
+    // A gap removes sharing freshness, but not the cache's peer entry. An
+    // unrelated denial must not prune this fence, and an ordinary profile
+    // observation without the pin actor's full rights proof cannot clear it.
+    c.account.sharing.missed();
+    c.invalidate_pin_search_authority(PeerId(7));
+    assert!(c.pin_search_denied.contains(&PeerId(6)));
+    let e::users::UserFull::Full(fresh) =
+        e::users::UserFull::from_bytes(&documents::full(false)).unwrap();
+    let e::UserFull::Full(info) = fresh.full_user;
+    c.wire.sharing.full(&info);
+    c.sharing().await.unwrap();
+    assert!(c.account.sharing.search_allowed(PeerId(6)));
     c.execute(query(2)).await.unwrap();
     assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearch {
         search:2, status:crate::GlobalSearchStatus::Partial, hits, ..
