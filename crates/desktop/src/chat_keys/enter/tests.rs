@@ -400,6 +400,7 @@ impl Stand {
             _ => None,
         });
         let event = Reply::Pending {
+            reply_to: None,
             options: options.unwrap(),
             request: Some(request),
             peer: PEER,
@@ -537,6 +538,7 @@ fn a_waiting_press_dies_with_everything_it_was_meant_for() {
         s.m.open(PEER);
         s.m.commands.retain(|c| matches!(c, Command::Send { .. }));
         let event = Reply::Pending {
+            reply_to: None,
             options: Default::default(),
             request: Some(first),
             peer: PEER,
@@ -827,6 +829,7 @@ fn two_panes_with_a_waiting_press_each_send_to_their_own_chat() {
     for (peer, value) in [(other, "one"), (PEER, "раз")] {
         let request = s.request(value);
         let event = Reply::Pending {
+            reply_to: None,
             options: Default::default(),
             request: Some(request),
             peer,

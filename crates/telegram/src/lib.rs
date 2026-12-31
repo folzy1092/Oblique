@@ -23,6 +23,7 @@ mod forward;
 mod group_create;
 mod group_invite;
 mod groups;
+mod headers;
 mod link;
 mod mute;
 mod mute_change;
@@ -40,6 +41,7 @@ pub use group_create::{
 pub use group_invite::{GroupInvitation, InviteRefusal, Invited, SHOWN_MESSAGES, invite_portion};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 mod message_link;
+pub use headers::{Answered, Headers, Reply, Target};
 pub use link::Link;
 pub use message_link::MessageLink;
 pub use mute_change::MuteChange;
@@ -235,6 +237,9 @@ pub struct Network {
 /// The most chats of one `messages.getPeerDialogs`, as in MawGram.
 pub const FOLDER_CHATS: usize = 100;
 
+/// The most messages of one `Command::Answered`.
+pub const ANSWERED: usize = 100;
+
 /// This interface is for trusted native UI actions. Do not deserialize untrusted
 /// links, plugin input, or chat contents as commands.
 pub enum Command {
@@ -343,6 +348,13 @@ pub enum Command {
         peer: PeerId,
         request: u64,
         around: MessageId,
+    },
+    /// Read messages of one chat which rows on the screen answer and the window
+    /// does not have. At most `ANSWERED`.
+    Answered {
+        request: u64,
+        peer: PeerId,
+        ids: Vec<MessageId>,
     },
     /// Explicit read of a currently selected poll row.
     OpenPoll {
@@ -669,6 +681,13 @@ pub enum Event {
         request: u64,
         error: Failure,
     },
+    /// The answer to one `Command::Answered`, with every message it asked for.
+    /// None for one which is deleted or cannot be reached.
+    Answered {
+        request: u64,
+        peer: PeerId,
+        result: Result<Vec<(MessageId, Option<Answered>)>, Failure>,
+    },
     Message(Message),
     /// The same difference also establishes a new incoming delivery. Keep
     /// the final edited projection without displaying the original first.
@@ -741,6 +760,7 @@ pub enum Event {
         peer: PeerId,
         random_id: i64,
         text: String,
+        reply_to: Option<MessageId>,
         options: SendOptions,
     },
     SendFailed {
@@ -897,6 +917,9 @@ pub struct Byline {
     pub group: u64,
     /// Absent where MawGram shows no name, such as in a direct chat.
     pub author: Option<Author>,
+    /// The same author for the header of an answer, which names everybody.
+    /// None if Telegram has not described the message.
+    pub speaker: Option<Author>,
     pub end: RowEnd,
 }
 
@@ -1274,6 +1297,7 @@ pub enum FailureScope {
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
+    Answered(PeerId, u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
 }
@@ -1315,6 +1339,11 @@ impl FailureScope {
                 peer,
                 request,
                 error,
+            },
+            Self::Answered(peer, request) => Event::Answered {
+                request,
+                peer,
+                result: Err(error),
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
             Self::Folders(ticket) => Event::Folders {
@@ -1488,6 +1517,7 @@ impl Command {
             Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
                 FailureScope::Search(peer, request)
             }
+            Self::Answered { peer, request, .. } => FailureScope::Answered(peer, request),
             Self::Send { peer, request, .. } => FailureScope::Send(peer, request),
             Self::Read {
                 peer,
@@ -1531,6 +1561,12 @@ impl Command {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
             }
             Self::SearchContext { around, .. } => around.0 > 0,
+            Self::Answered { request, peer, ids } => {
+                *request > 0
+                    && peer.0 != 0
+                    && (1..=ANSWERED).contains(&ids.len())
+                    && ids.iter().all(|id| id.0 > 0)
+            }
             Self::Mute { change, .. } => change.valid(),
             Self::Folders { ticket } => ticket.request_id() > 0,
             Self::FolderChats { ticket, peers } => {

@@ -383,6 +383,7 @@ fn a_deleted_last_message_gives_way_to_the_one_before_it() {
 
 fn write_to(m: &mut Model, peer: PeerId) {
     m.pending.push(crate::model::Pending {
+        reply_to: None,
         options: Default::default(),
         request: None,
         peer,

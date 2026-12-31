@@ -991,6 +991,7 @@ impl App {
                     peer,
                     request,
                     ref text,
+                    reply_to,
                     ..
                 } => {
                     if let Err(error) = options.check_schedule() {
@@ -1011,6 +1012,7 @@ impl App {
                     self.model.ingest(
                         scope,
                         tg::Event::Pending {
+                            reply_to,
                             options,
                             request: Some(request),
                             peer,
@@ -1187,6 +1189,21 @@ impl App {
                     request,
                     around,
                 } => self.model.fixture_find(peer, request, None, Some(around)),
+                Command::Answered {
+                    request,
+                    peer,
+                    ref ids,
+                } => {
+                    let result = Ok(self.model.stand_answers(ids));
+                    self.model.ingest(
+                        scope,
+                        tg::Event::Answered {
+                            request,
+                            peer,
+                            result,
+                        },
+                    );
+                }
                 _ => (),
             }
             return;
@@ -4534,6 +4551,7 @@ mod tests {
         m.ingest(
             m.scope,
             tg::Event::Pending {
+                reply_to: None,
                 options: Default::default(),
                 request: Some(request),
                 peer,
@@ -4811,6 +4829,7 @@ mod tests {
         lab.app.model.ingest(
             scope,
             tg::Event::Pending {
+                reply_to: None,
                 options: Default::default(),
                 request: Some(request),
                 peer,
@@ -4970,6 +4989,7 @@ mod tests {
         m.ingest(
             m.scope,
             tg::Event::Pending {
+                reply_to: None,
                 peer,
                 request: Some(request),
                 text: text.clone(),

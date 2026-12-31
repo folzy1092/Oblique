@@ -139,6 +139,7 @@ fn server_dates_order_peers_across_and_within_frames_even_under_search() {
 fn only_a_matching_unscheduled_ack_with_a_new_top_moves_the_peer() {
     let mut m = model();
     let pending = |peer, random_id, schedule_date| Event::Pending {
+        reply_to: None,
         peer: PeerId(peer),
         random_id,
         request: None,
@@ -205,6 +206,7 @@ fn sent_at_orders_matching_ack_once_without_requiring_a_timeline() {
             m.ingest(
                 m.scope,
                 Event::Pending {
+                    reply_to: None,
                     peer,
                     random_id: 17,
                     request: None,
@@ -483,6 +485,7 @@ fn the_own_message_moves_its_chat_at_once_and_a_cancelled_one_moves_it_back() {
             panic!("expected the message")
         };
         let pending = Event::Pending {
+            reply_to: None,
             peer,
             random_id: peer.0,
             request: Some(request),
@@ -721,6 +724,7 @@ fn an_open_folder_keeps_its_pins_and_is_put_in_order_once_per_frame() {
     let peer = PeerId(1);
     let id = MessageId(5);
     let pending = Event::Pending {
+        reply_to: None,
         peer,
         random_id: 1,
         request: None,

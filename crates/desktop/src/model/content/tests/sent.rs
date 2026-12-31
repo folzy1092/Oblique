@@ -15,6 +15,7 @@ fn send(m: &mut Model, id: i32) {
     let marks = vec![Mark::lab(0..SITE.len(), Style::Address)];
     for event in [
         Event::Pending {
+            reply_to: None,
             options: Default::default(),
             request: None,
             peer: PEER,

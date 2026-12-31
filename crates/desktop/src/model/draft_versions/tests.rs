@@ -177,6 +177,7 @@ fn a_rejection_in_the_other_pane_cannot_make_the_next_message_inherit_a_reply() 
     m.ingest(
         m.scope,
         Event::Pending {
+            reply_to: None,
             options: Default::default(),
             peer: A,
             request: Some(request),
@@ -293,6 +294,7 @@ fn identical_single_edit_gets_an_autosave_even_at_the_same_cursor() {
     m.ingest(
         m.scope,
         Event::Pending {
+            reply_to: None,
             options: Default::default(),
             peer: A,
             request: Some(request),
@@ -345,6 +347,7 @@ fn a_volatile_submission_never_consumes_the_safe_draft_under_it() {
     model.ingest(
         model.scope,
         Event::Pending {
+            reply_to: None,
             options: Default::default(),
             peer: A,
             request: Some(request),

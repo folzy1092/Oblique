@@ -559,11 +559,14 @@ async fn wait_until(deadline: Option<Instant>) {
     }
 }
 
-/// The folders are read by themselves, so the commands of the user go first.
+/// These are read by themselves, so the commands of the user go first.
 fn unasked(command: &Command) -> bool {
     matches!(
         command,
-        Command::Folders { .. } | Command::FolderChats { .. } | Command::FolderPage { .. }
+        Command::Folders { .. }
+            | Command::FolderChats { .. }
+            | Command::FolderPage { .. }
+            | Command::Answered { .. }
     )
 }
 
@@ -830,6 +833,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::GroupInvitation(..)
                     | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..)
+                    | crate::FailureScope::Answered(..)
                     | crate::FailureScope::Folders(..)
                     | crate::FailureScope::FolderChats(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
@@ -1234,6 +1238,21 @@ impl<'a> Connected<'a> {
                     request,
                     next,
                     messages,
+                }
+            }
+            Command::Answered {
+                request,
+                peer,
+                ref ids,
+            } => {
+                let result = match self.answered(peer, ids).await {
+                    Err(error) if !passing(error) => return Err(error),
+                    result => result,
+                };
+                Event::Answered {
+                    request,
+                    peer,
+                    result,
                 }
             }
             Command::Contacts { request } => match crate::contacts::load(&self.wire).await {
@@ -1662,6 +1681,29 @@ impl<'a> Connected<'a> {
             page.reactions = None;
         }
         Ok(page)
+    }
+
+    async fn answered(
+        &mut self,
+        peer: PeerId,
+        ids: &[MessageId],
+    ) -> Result<Vec<(MessageId, Option<crate::Answered>)>, Failure> {
+        if self.groups.unavailable(peer) {
+            return Err(Failure::UnknownPeer);
+        }
+        let names = &mut self.targets.names;
+        let answer = chats::answered(&self.wire, names, &self.restrictions, peer, ids);
+        let answer = tokio::time::timeout(crate::notify_defaults::PATIENCE / 2, answer).await;
+        self.visits().await?;
+        let (answers, chats) = answer.unwrap_or(Err(Failure::Timeout))?;
+        if let Some(event) = self.groups.restrict_page(peer, &chats) {
+            self.group_update(event, self.mutes.stamp(SystemTime::now(), Instant::now()))
+                .await?;
+        }
+        if self.groups.unavailable(peer) {
+            return Err(Failure::UnknownPeer);
+        }
+        Ok(answers)
     }
 
     /// Collect the people from an answer before anything else is awaited.

@@ -3,7 +3,9 @@ use super::*;
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
 use eframe::egui::{Event, PointerButton, Vec2, accesskit::Role};
-use oblique_telegram::{Author, Byline, Event as Telegram, GroupDetails, Kind};
+use oblique_telegram::{
+    Author, Byline, Event as Telegram, GroupDetails, Headers, Kind, Reply, Target,
+};
 
 const GROUP: PeerId = PeerId(-1_000_000_000_003);
 const CHANNEL: PeerId = PeerId(-1_000_000_000_004);
@@ -92,6 +94,23 @@ impl Screen {
         kind(&mut m, GROUP, Kind::Service("Автор-секрет здесь".into()));
         let name = "Песня-секрет".into();
         kind(&mut m, CHANNEL, Kind::Audio { name });
+        for peer in [PEER, GROUP, CHANNEL] {
+            let rows = &mut m.timelines.get_mut(&peer).unwrap().rows;
+            for (i, quote) in [(1, None), (2, Some("Цитата-секрет".into()))] {
+                rows[i].extra.above = Some(std::sync::Arc::new(Headers {
+                    reply: Some(Reply {
+                        to: Target::Here(MessageId(1)),
+                        quote,
+                        spare: false,
+                    }),
+                    forward: Some(Author {
+                        name: "Источник-секрет".into(),
+                        color: 2,
+                    }),
+                    copied: true,
+                }));
+            }
+        }
         m.primary = Some(PEER);
         m.secondary = None;
         m.drafts.insert(GROUP.0, "Черновик-секрет".into());
@@ -238,6 +257,7 @@ const PLACES: [(&str, Setup); 12] = [
         x.m.ingest(
             x.m.scope,
             Telegram::Pending {
+                reply_to: Some(MessageId(1)),
                 options: Default::default(),
                 request: None,
                 peer: PEER,

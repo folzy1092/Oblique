@@ -49,6 +49,7 @@ impl Intent {
             peer: self.peer,
             random_id: self.random_id,
             text: self.text.clone(),
+            reply_to: self.reply_to,
             options: self.options,
         }
     }

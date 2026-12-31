@@ -30,6 +30,7 @@ fn stand(root: &std::path::Path) -> (Lab, u64) {
 fn staged(lab: &mut Lab, request: u64) {
     let m = &mut lab.app.model;
     let event = tg::Event::Pending {
+        reply_to: None,
         options: Default::default(),
         request: Some(request),
         peer: CHAT,

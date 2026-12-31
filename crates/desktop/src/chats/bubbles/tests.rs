@@ -156,7 +156,7 @@ fn a_group_shows_each_author_once_inside_the_bubble() {
             byline: Byline {
                 group,
                 author,
-                end: RowEnd::Text,
+                ..Default::default()
             },
             extra: Default::default(),
         })
@@ -558,6 +558,7 @@ fn a_sent_row_joins_after_the_server_date_and_a_later_projection_wins() {
         m.request_send(PEER);
         for event in [
             Event::Pending {
+                reply_to: None,
                 options: Default::default(),
                 request: Some(1),
                 peer: PEER,
@@ -611,7 +612,7 @@ fn an_update_without_users_keeps_the_known_name_of_the_same_author() {
             name: name.into(),
             color: 3,
         }),
-        end: RowEnd::Text,
+        ..Default::default()
     };
     let mut row = m.timelines[&PEER].rows[0].clone();
     let mut update = |byline: Byline| {

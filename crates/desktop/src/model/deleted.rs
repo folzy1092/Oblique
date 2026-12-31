@@ -116,6 +116,7 @@ impl Model {
                 }
             }
         }
+        let mut closed = false;
         for (&id, timeline) in &mut self.timelines {
             if applies(id) {
                 if let Some(&index) = self.indices.get(&id) {
@@ -130,8 +131,14 @@ impl Model {
                 } else {
                     timeline.remove_rows(&ids, None, &mut self.recent);
                 }
-                timeline.remove_matches(|m| deleted(&m.id));
+                timeline.lose_answered(&ids);
+                let read = [self.primary, self.secondary].contains(&Some(id));
+                closed |= timeline.remove_matches(|m| deleted(&m.id)) && read;
             }
+        }
+        // A warning is more important.
+        if closed && !(self.error && self.notice.is_some()) {
+            self.say(super::answered::GONE);
         }
         // Loaded rows are already marked removed. A live delivery can also
         // have advanced a chat that was never opened or has been evicted.

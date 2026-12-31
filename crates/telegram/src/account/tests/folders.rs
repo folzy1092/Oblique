@@ -473,16 +473,23 @@ async fn a_silent_server_does_not_hold_the_queue_for_long() {
         ticket: ticket(2),
         peers: vec![PeerId(7)],
     };
-    let (page, chats) = tokio::join!(
+    let answered = Command::Answered {
+        request: 1,
+        peer: PeerId(6),
+        ids: vec![MessageId(3)],
+    };
+    let (page, chats, answered) = tokio::join!(
         silent(Command::FolderPage { archived: false }),
-        silent(chats)
+        silent(chats),
+        silent(answered)
     );
     assert!(page < Duration::from_secs(20), "{page:?}");
+    assert!(answered < Duration::from_millis(7_500), "{answered:?}");
     assert!(chats < Duration::from_millis(7_500), "{chats:?}");
 }
 
 #[tokio::test]
-async fn commands_of_the_user_go_before_the_folders() {
+async fn commands_of_the_user_go_before_what_the_window_reads_by_itself() {
     let (a, _events) = account(Arc::new(TestVault::default()));
     let mut c = authorized_fixture(&a, scripted(vec![])).await;
     let (started, _wait) = tokio::sync::oneshot::channel();
@@ -492,6 +499,11 @@ async fn commands_of_the_user_go_before_the_folders() {
     for command in [
         Command::FolderPage { archived: false },
         Command::Folders { ticket },
+        Command::Answered {
+            request: 1,
+            peer: PeerId(6),
+            ids: vec![MessageId(3)],
+        },
         Command::Contacts { request: 1 },
         Command::FolderChats { ticket, peers },
         Command::Contacts { request: 2 },
@@ -499,16 +511,19 @@ async fn commands_of_the_user_go_before_the_folders() {
         tx.try_send(disconnected(command)).unwrap();
     }
     let mut order = vec![];
-    for _ in 0..5 {
+    for _ in 0..6 {
         order.push(match c.next(&mut queue, 0).await.unwrap() {
             Input::Command(Command::Contacts { .. }) => "user",
             Input::Command(Command::FolderPage { .. }) => "page",
             Input::Command(Command::Folders { .. }) => "folders",
             Input::Command(Command::FolderChats { .. }) => "chats",
+            Input::Command(Command::Answered { .. }) => "answered",
             _ => panic!("expected the commands"),
         });
     }
-    assert_eq!(order, ["user", "user", "page", "folders", "chats"]);
+    let own = ["user", "user"];
+    assert_eq!(order[..2], own);
+    assert_eq!(order[2..], ["page", "folders", "answered", "chats"]);
 }
 
 #[tokio::test]

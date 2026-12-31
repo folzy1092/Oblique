@@ -3,8 +3,7 @@
 //! info_profile_shared_media_classic.cpp. A result only locates a row.
 use super::{Glyph, Model, Palette, PeerId, card, egui, icon};
 use crate::{
-    chat_keys,
-    chats::{active_window, content, may_copy},
+    chats::{active_window, content, may_copy, show_row},
     model::Timeline,
 };
 use egui::{Button, Id, RichText, TextEdit, Ui};
@@ -362,16 +361,8 @@ pub(super) fn jump(ctx: &egui::Context, m: &mut Model, peer: PeerId, id: Message
     if t.loading || lookup(t, id).is_none_or(|row| row.peer != peer) {
         return;
     }
-    // Same local anchor and transient highlight as a search result. Leave
-    // the other pane, focused composer, outbox and read cursor alone.
-    t.passive = true;
-    t.begin_at(id);
-    t.reset_search();
-    chat_keys::show_search(ctx, m.scope, peer, false);
-    let highlight = Id::unique(("found-row", m.scope, peer));
-    let end = ctx.input(|i| i.time) + 2.0;
-    ctx.data_mut(|d| d.insert_temp(highlight, (id.0, end)));
-    ctx.request_repaint();
+    // Leave the other pane, focused composer, outbox and read cursor alone.
+    show_row(ctx, t, m.scope, peer, id);
 }
 
 #[cfg(test)]

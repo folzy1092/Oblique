@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The rows of one group of the offline stand, one for most kinds.
 use oblique_telegram::{
+    Author, Headers,
     Kind::{self, *},
-    LoadedPicture, Mark, Marks, Message, Picture, PictureFile, ServerClock, Style, TextKind,
-    WantedPicture,
+    LoadedPicture, Mark, Marks, Message, MessageId, PeerId, Picture, PictureFile, Reply,
+    ServerClock, Style, Target, TextKind, WantedPicture,
 };
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 /// Previews of drawn hills under a low sun, 40x30 and 24x40.
 const WIDE: &[u8] = &[
@@ -96,6 +97,86 @@ fn formatted(row: &mut Message) {
     row.text_kind = TextKind::Formatted;
 }
 
+/// Beyond the numbers of the loaded rows and those which the stand sends.
+const UNLOADED: i32 = 901;
+const DELETED: i32 = 950;
+
+fn author(name: &str, color: u8) -> Option<Author> {
+    let name = name.into();
+    Some(Author { name, color })
+}
+
+/// Messages of the group which are not in its loaded history.
+pub(in crate::model) fn unloaded() -> Vec<Message> {
+    let rows = [
+        ("Борис", 5, "Кто берёт палатку?"),
+        ("Анна", 2, "Палатку берёт Вера, а котелок и горелку несу я."),
+        ("Вера", 6, "Да, палатка у меня."),
+    ];
+    let row = |((name, color, text), id): ((&str, u8, &str), i32)| Message {
+        peer: PeerId(-3),
+        id: MessageId(id),
+        text: text.into(),
+        text_kind: TextKind::Plain,
+        outgoing: false,
+        date: 1_799_900_000 + id * 60,
+        edited: false,
+        document: None,
+        byline: oblique_telegram::Byline {
+            author: author(name, color),
+            speaker: author(name, color),
+            ..Default::default()
+        },
+        extra: Default::default(),
+    };
+    rows.into_iter().zip(UNLOADED - 1..).map(row).collect()
+}
+
+fn answer(row: &mut Message, id: MessageId, quote: Option<&str>) {
+    let reply = Reply {
+        to: Target::Here(id),
+        quote: quote.map(Into::into),
+        spare: false,
+    };
+    row.extra.above = Some(Arc::new(Headers {
+        reply: Some(reply),
+        ..Default::default()
+    }));
+}
+
+fn forward(row: &mut Message, name: &str, color: u8) {
+    row.extra.above = Some(Arc::new(Headers {
+        reply: None,
+        forward: author(name, color),
+        copied: true,
+    }));
+    row.text_kind = TextKind::Other;
+}
+
+/// Rows which answer others or come from somewhere else.
+fn headed(rows: &mut [Message]) {
+    let [.., anna, loaded, unloaded, deleted, quoted, person, post] = rows else {
+        return;
+    };
+    named(anna, "Анна", 2);
+    anna.text = "Беру термос, верёвку и карту. Кто возьмёт палатку?".into();
+    answer(loaded, anna.id, None);
+    answer(unloaded, MessageId(UNLOADED), None);
+    answer(deleted, MessageId(DELETED), None);
+    answer(quoted, anna.id, Some("Кто возьмёт палатку?"));
+    forward(person, "Пётр Ильин", 0);
+    forward(post, "Новости гор (Мария)", 4);
+}
+
+fn named(row: &mut Message, name: &str, color: u8) {
+    row.byline = oblique_telegram::Byline {
+        author: author(name, color),
+        speaker: author(name, color),
+        group: 10 + u64::from(color),
+        ..Default::default()
+    };
+}
+
 /// Replaces the last rows. One of them stays only for a minute.
 pub(in crate::model) fn mix(rows: &mut [Message], clock: &ServerClock) {
     let service = |line: &str| Service(line.into());
@@ -141,6 +222,11 @@ pub(in crate::model) fn mix(rows: &mut [Message], clock: &ServerClock) {
     ]
     .into_iter();
     let start = rows.len() - kinds.len();
+    headed(&mut rows[..start]);
+    if let [_, _, photo, _, _, voice, ..] = &mut rows[start..] {
+        named(photo, "Борис", 5);
+        answer(voice, photo.id, None);
+    }
     for (row, kind) in rows[start..].iter_mut().zip(kinds) {
         row.edited = false;
         row.text_kind = TextKind::Other;
