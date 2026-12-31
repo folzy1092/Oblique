@@ -66,6 +66,15 @@ fn created(request: u64) -> (PeerId, GroupCreation) {
     (group.dialog.peer, outcome)
 }
 
+/// The connection goes and comes back, and the contact list with it.
+fn reconnect(m: &mut Model) {
+    m.ingest(SCOPE, Event::Auth(Auth::Offline));
+    m.ingest(SCOPE, Event::Auth(Auth::Authorized));
+    let contacts = fixture::contacts(m);
+    m.commands.clear();
+    list(m, contacts);
+}
+
 fn chosen(m: &Model) -> Vec<PeerId> {
     m.new_group.chosen().iter().map(|p| p.peer).collect()
 }
@@ -346,6 +355,244 @@ fn a_request_that_never_left_is_not_called_unknown() {
         assert!(!m.new_group.unsure());
         assert!(told(&m, "Группа не создана") && !told(&m, UNCERTAIN));
     }
+}
+
+#[test]
+fn a_later_attempt_does_not_settle_an_earlier_unknown_one() {
+    // The first attempt is unknown on its own page or by a lost connection.
+    for lost_first in [false, true] {
+        let mut m = prepared();
+        let (first, _) = pressed(&mut m);
+        if lost_first {
+            reconnect(&mut m);
+        } else {
+            settle(&mut m, first, GroupCreation::Unknown);
+            m.new_group.seen();
+            m.leave_group();
+            assert_eq!(m.notice, None);
+        }
+        m.new_group();
+        m.new_group.ask_name();
+        let (second, _) = pressed(&mut m);
+        m.ingest(SCOPE, Event::Auth(Auth::Offline));
+        settle(&mut m, second, GroupCreation::Refused(Failure::Offline));
+        assert!(m.new_group.unsure());
+        assert!(told(&m, NOT_CREATED) && told(&m, UNCERTAIN), "{lost_first}");
+    }
+    // A plain refusal by Telegram, after the page has been left.
+    let mut m = prepared();
+    pressed(&mut m);
+    reconnect(&mut m);
+    m.new_group();
+    m.new_group.ask_name();
+    let (second, _) = pressed(&mut m);
+    m.leave_group();
+    settle(&mut m, second, GroupCreation::Refused(Failure::Denied));
+    assert!(m.new_group.unsure());
+    assert!(told(&m, "Telegram отклонил запрос") && told(&m, UNCERTAIN));
+}
+
+#[test]
+fn a_confirmed_group_takes_the_old_warnings_back() {
+    let forward = crate::chats::forward::UNCERTAIN;
+    for other in ["", forward] {
+        let mut m = prepared();
+        m.notice = (!other.is_empty()).then(|| other.into());
+        pressed(&mut m);
+        reconnect(&mut m);
+        assert!(told(&m, UNCERTAIN) && m.error);
+        m.new_group();
+        m.new_group.ask_name();
+        let (request, _) = pressed(&mut m);
+        // Pressing the button alone settles nothing.
+        assert!(told(&m, UNCERTAIN));
+        settle(&mut m, request, created(request).1);
+        assert_eq!(m.notice.as_deref().unwrap_or_default(), other);
+        assert_eq!(m.error, !other.is_empty());
+    }
+    // An old refusal goes with its whole explanation at the next press.
+    let mut m = prepared();
+    let (request, _) = pressed(&mut m);
+    m.leave_group();
+    settle(&mut m, request, GroupCreation::Refused(Failure::Denied));
+    assert!(told(&m, "временно ограничен"));
+    m.new_group();
+    m.new_group.ask_name();
+    pressed(&mut m);
+    assert_eq!((m.notice.as_deref(), m.error), (None, false));
+    // Somebody else's message only loses the outdated sentence.
+    m.notice = Some(format!("Сбой. {CREATED} {forward}"));
+    m.end_news(&NEWS[1..]);
+    assert_eq!(m.notice, Some(format!("Сбой. {forward}")));
+}
+
+#[test]
+fn news_about_a_group_and_a_forward_keep_each_other() {
+    let forward = crate::chats::forward::UNCERTAIN;
+    let mut m = prepared();
+    pressed(&mut m);
+    m.notice = Some(forward.into());
+    m.ingest(SCOPE, Event::Auth(Auth::Offline));
+    m.ingest(SCOPE, Event::Failed(Failure::Offline));
+    assert!(told(&m, forward) && told(&m, UNCERTAIN) && m.error);
+    m.ingest(SCOPE, Event::HistoryReset { peer: None });
+    assert!(told(&m, forward) && told(&m, UNCERTAIN));
+
+    for (outcome, text) in [
+        (created(1).1, CREATED),
+        (GroupCreation::Unknown, UNCERTAIN),
+        (GroupCreation::Refused(Failure::Denied), NOT_CREATED),
+    ] {
+        let mut m = prepared();
+        let (request, _) = pressed(&mut m);
+        m.leave_group();
+        m.warn(forward);
+        settle(&mut m, request, outcome);
+        assert!(told(&m, forward) && told(&m, text), "{text}");
+        // The advice about the forward is still a warning.
+        assert!(m.error);
+    }
+}
+
+#[test]
+fn an_answer_that_nobody_has_seen_survives_the_loss_of_the_connection() {
+    let outcomes = |request| {
+        [
+            (created(request).1, CREATED),
+            (GroupCreation::Unknown, UNCERTAIN),
+            (GroupCreation::Refused(Failure::Denied), NOT_CREATED),
+        ]
+    };
+    for case in 0..3 {
+        let mut m = prepared();
+        let (request, _) = pressed(&mut m);
+        let (outcome, text) = outcomes(request).into_iter().nth(case).unwrap();
+        settle(&mut m, request, outcome);
+        assert!(!told(&m, text));
+        m.ingest(SCOPE, Event::Auth(Auth::Offline));
+        m.ingest(SCOPE, Event::Failed(Failure::Offline));
+        assert!(told(&m, text), "{text}");
+        // Another page can open in the same frame as well.
+        let mut m = prepared();
+        let (request, _) = pressed(&mut m);
+        let (outcome, text) = outcomes(request).into_iter().nth(case).unwrap();
+        settle(&mut m, request, outcome);
+        m.leave_group();
+        assert!(told(&m, text), "{text}");
+        // Once is enough.
+        m.notice = None;
+        m.leave_group();
+        assert_eq!(m.notice, None);
+    }
+}
+
+#[test]
+fn a_revoked_permission_leaves_the_answer_in_its_place() {
+    for created_anyway in [false, true] {
+        let mut m = prepared();
+        let (request, ticket) = pressed(&mut m);
+        m.revoke_group();
+        assert_eq!(ticket.strong_count(), 0);
+        assert!(m.new_group.busy() && m.notice.is_none());
+        m.fail(WAIT);
+        if created_anyway {
+            // It had left before.
+            settle(&mut m, request, created(request).1);
+            assert!(m.new_group.take_ready().is_some());
+        } else {
+            settle(&mut m, request, GroupCreation::Refused(Failure::Stale));
+            let trouble = m.new_group.trouble().unwrap();
+            assert!(explain(trouble).contains("отменён до отправки"));
+            assert_eq!(chosen(&m), [NAMELESS, ANNA]);
+        }
+        // Nothing has to be waited for any more.
+        assert_eq!(m.notice, None);
+    }
+}
+
+#[test]
+fn a_replaced_model_hands_over_every_result_without_a_name() {
+    let advice = |prepare: &dyn Fn(&mut Model)| {
+        let mut m = prepared();
+        prepare(&mut m);
+        let advice = m.last_advice();
+        assert!(chosen(&m).is_empty() && m.new_group.title.is_empty());
+        assert!(m.new_group.report().is_none() && !m.new_group.busy());
+        if let Some(advice) = &advice {
+            assert!(!advice.contains("Анна") && !advice.contains(TITLE));
+        }
+        advice
+    };
+    let answered = |outcome: fn(u64) -> GroupCreation| {
+        move |m: &mut Model| {
+            let (request, _) = pressed(m);
+            settle(m, request, outcome(request));
+        }
+    };
+    let whole = |request| {
+        let GroupCreation::Created(mut group) = created(request).1 else {
+            unreachable!()
+        };
+        group.missing.clear();
+        GroupCreation::Created(group)
+    };
+    assert_eq!(advice(&|_| ()), None);
+    let running = advice(&|m| drop(pressed(m)));
+    assert_eq!(running.as_deref(), Some(UNCERTAIN));
+    assert_eq!(advice(&answered(whole)).as_deref(), Some(CREATED));
+    let unknown = advice(&answered(|_| GroupCreation::Unknown));
+    assert_eq!(unknown.as_deref(), Some(UNCERTAIN));
+    let refused = advice(&answered(|_| GroupCreation::Refused(Failure::Denied)));
+    assert_eq!(refused.as_deref(), Some(NOT_CREATED));
+    let partly = advice(&|m| {
+        answered(|request| created(request).1)(m);
+        m.new_group.take_ready();
+    });
+    assert_eq!(partly.as_deref(), Some(PARTLY));
+    // The explanation has been read and the notice closed, but the question
+    // is still open.
+    let read = advice(&|m| {
+        answered(|_| GroupCreation::Unknown)(m);
+        m.new_group.seen();
+        m.leave_group();
+        m.notice = None;
+    });
+    assert_eq!(read.as_deref(), Some(UNCERTAIN));
+    // The answer comes while the profile is still being saved.
+    let late = advice(&|m| {
+        let (request, _) = pressed(m);
+        m.drop_group();
+        settle(m, request, whole(request));
+    });
+    assert_eq!(late.as_deref(), Some(CREATED));
+    // Shown again, only the good news is not a warning.
+    for (advice, error) in [(CREATED, false), (UNCERTAIN, true), (PARTLY, true)] {
+        let mut m = Model::new(SCOPE);
+        m.recall_advice(advice.into());
+        assert_eq!((m.notice.as_deref(), m.error), (Some(advice), error));
+    }
+}
+
+#[test]
+fn a_second_group_keeps_the_unread_list_of_the_first() {
+    let mut m = prepared();
+    let (first, _) = pressed(&mut m);
+    m.leave_group();
+    settle(&mut m, first, created(first).1);
+    let mut groups = vec![created(first).0];
+    m.new_group();
+    m.new_group.toggle(NAMELESS, "");
+    m.new_group.toggle(ANNA, "Анна Синтетическая");
+    m.new_group.ask_name();
+    m.new_group.title.push_str("Второй");
+    let (second, _) = pressed(&mut m);
+    settle(&mut m, second, created(second).1);
+    groups.push(created(second).0);
+    for group in groups {
+        assert_eq!(m.new_group.report().unwrap().group, group);
+        m.new_group.close_report();
+    }
+    assert!(m.new_group.report().is_none());
 }
 
 #[test]

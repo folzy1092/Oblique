@@ -86,8 +86,7 @@ pub(crate) const UNCERTAIN: &str =
 
 pub(crate) fn cancel(m: &mut Model) {
     if m.forward.take().is_some_and(|f| f.pending.is_some()) {
-        m.error = true;
-        m.notice = Some(UNCERTAIN.into());
+        m.warn(UNCERTAIN);
     }
 }
 
@@ -108,7 +107,6 @@ pub(crate) fn finished(m: &mut Model, request: u64, result: Result<(), Failure>)
         return;
     }
     m.forward = None;
-    m.error = result.is_err();
     let success = "Сообщение переслано.";
     #[cfg(feature = "lab")]
     let success = if m.offline_fixture {
@@ -116,16 +114,13 @@ pub(crate) fn finished(m: &mut Model, request: u64, result: Result<(), Failure>)
     } else {
         success
     };
-    m.notice = Some(
-        match result {
-            Ok(()) => success,
-            Err(Failure::Denied | Failure::Stale) => {
-                "Не удалось подтвердить права или исходное сообщение."
-            }
-            Err(_) => UNCERTAIN,
+    match result {
+        Ok(()) => m.say(success),
+        Err(Failure::Denied | Failure::Stale) => {
+            m.warn("Не удалось подтвердить права или исходное сообщение.")
         }
-        .into(),
-    );
+        Err(_) => m.warn(UNCERTAIN),
+    }
 }
 
 pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
@@ -342,6 +337,31 @@ mod tests {
             m.fail("Сбой.");
             assert!(m.forward.is_none());
             assert_eq!(m.notice.unwrap(), format!("Сбой. {UNCERTAIN}"));
+        }
+    }
+
+    #[test]
+    fn its_result_keeps_the_advice_about_a_new_group() {
+        use crate::model::new_group::{CREATED, UNCERTAIN as GROUP};
+        for (result, group, error) in [
+            (Ok(()), GROUP, true),
+            (Err(Failure::Denied), GROUP, true),
+            (Err(Failure::Unconfirmed), GROUP, true),
+            // Two good news are not a warning.
+            (Ok(()), CREATED, false),
+        ] {
+            let (mut m, mut f) = picked();
+            f.confirm(&mut m);
+            m.forward = Some(f);
+            let Some(Command::Forward { request, .. }) = m.commands.pop() else {
+                panic!()
+            };
+            m.notice = Some(group.into());
+            m.error = group != CREATED;
+            finished(&mut m, request, result);
+            let shown = m.notice.unwrap();
+            assert!(shown.ends_with(group) && shown.len() > group.len());
+            assert_eq!(m.error, error, "{shown}");
         }
     }
 

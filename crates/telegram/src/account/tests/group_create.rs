@@ -307,8 +307,11 @@ async fn one_exact_request_creates_the_group_and_its_row() {
     });
     let mut c = live(&a, &mut rx, rpc).await;
     let ticket = Arc::new(());
+    c.dirty = false;
     c.command(create(&[LISTED, NEAR], &ticket)).await.unwrap();
     assert_eq!(sent.get(), 1);
+    // The next flush saves what the answer has taught.
+    assert!(c.dirty);
     let group = created(&mut rx);
     assert!(group.missing.is_empty());
     let row = group.dialog;
@@ -415,6 +418,42 @@ async fn later_changes_of_the_new_group_reach_its_row() {
     let ticket = Arc::new(());
     c.command(create(&[NEAR], &ticket)).await.unwrap();
     created(&mut rx);
+    // Its own notification settings and the unread mark, set on another device.
+    let peer: e::Peer = t::PeerChat { chat_id: CHAT }.into();
+    let mut settings = t::PeerNotifySettings::from_bytes(&[0; 4]).unwrap();
+    settings.mute_until = Some(i32::MAX);
+    let now = c.mutes.stamp(SystemTime::now(), Instant::now());
+    let elsewhere = e::Updates::Updates(t::Updates {
+        updates: vec![
+            t::UpdateNotifySettings {
+                peer: t::NotifyPeer { peer: peer.clone() }.into(),
+                notify_settings: settings.into(),
+            }
+            .into(),
+            t::UpdateDialogUnreadMark {
+                peer: t::DialogPeer { peer }.into(),
+                saved_peer_id: None,
+                unread: true,
+            }
+            .into(),
+        ],
+        users: vec![],
+        chats: vec![],
+        date: now.date + 1,
+        seq: 0,
+    });
+    let elsewhere = UpdatesLike::from_bytes(&elsewhere.to_bytes()).unwrap();
+    c.process(Input::Update(Box::new(elsewhere))).await.unwrap();
+    use crate::dialog_mute::{DialogMute, MuteSetting};
+    let muted = DialogMute::Explicit(MuteSetting::Forever);
+    assert!(
+        matches!(rx.try_recv(), Ok(Event::DialogMute { peer: PeerId(p), mute })
+            if p == -CHAT && mute == muted)
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Event::DialogUnreadMark { peer: PeerId(p), marked: Some(true) }) if p == -CHAT
+    ));
     let mut left = chat(CHAT);
     left.left = true;
     let mut change = answer();

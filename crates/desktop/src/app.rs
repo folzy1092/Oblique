@@ -103,6 +103,8 @@ pub struct App {
     wallpaper: oblique_wallpaper::Wallpaper,
     local: Option<Local>,
     model: Model,
+    /// Advice about an unknown result waits here until its account is open again.
+    advice: std::collections::HashMap<u64, String>,
     client: Option<Telegram>,
     player: oblique_media::Player,
     job: Option<Receiver<JobResult>>,
@@ -174,6 +176,7 @@ impl App {
             updates: Default::default(),
             wallpaper: Default::default(),
             model,
+            advice: Default::default(),
             local: None,
             client: None,
             player: Default::default(),
@@ -245,7 +248,7 @@ impl App {
         }
         self.overview = Default::default();
         self.model.contacts.leave();
-        self.model.new_group.leave();
+        self.model.leave_group();
         self.page = page;
     }
     fn back(&mut self) {
@@ -304,13 +307,22 @@ impl App {
         self.model.draft_changed = false;
         true
     }
+    fn keep_advice(&mut self) {
+        if let Some(advice) = self.model.last_advice() {
+            self.advice.insert(self.model.scope.account.0, advice);
+        }
+    }
     fn reset_slot(&mut self, slot: u64) {
         self.diagnostics = Default::default();
+        self.keep_advice();
         self.settings.active = slot;
         self.model = Model::new(Scope {
             account: AccountId(slot),
             generation: self.model.scope.generation + 1,
         });
+        if let Some(advice) = self.advice.remove(&slot) {
+            self.model.recall_advice(advice);
+        }
         self.read_error = false;
         self.go(Page::Login);
     }
@@ -395,6 +407,7 @@ impl App {
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
+            self.model.revoke_group();
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
@@ -403,6 +416,12 @@ impl App {
         {
             self.model
                 .fail("Дождитесь подтверждения отправки и выберите аккаунт ещё раз.");
+            return;
+        }
+        // The answer would find neither its account nor its screen.
+        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_)) && self.model.new_group.busy()
+        {
+            self.model.fail(crate::model::new_group::WAIT);
             return;
         }
         if self.job.is_some()
@@ -581,7 +600,7 @@ impl App {
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
         crate::chats::poll::cancel(&mut self.model);
-        self.model.drop_group();
+        self.keep_advice();
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -665,6 +684,7 @@ impl App {
         self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
+        self.keep_advice();
         self.model = Model::new(Scope {
             account: AccountId(1),
             generation: self.model.scope.generation + 1,

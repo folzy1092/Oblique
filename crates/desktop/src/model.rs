@@ -725,18 +725,37 @@ impl Model {
         crate::chats::forward::cancel(self);
         self.shot = None;
         self.save_document = None;
+        self.warn(message);
+    }
+    /// Worker loss can arrive as Offline followed by a generic failure. Keep
+    /// the advice about an unknown result visible until the user dismisses it.
+    pub(crate) fn warn(&mut self, message: impl Into<String>) {
         self.error = true;
-        // Worker loss can arrive as Offline followed by a generic failure.
-        // Keep the advice visible until the user dismisses the notice.
-        let mut message = new_group::warned(self.notice.as_deref(), message.into());
-        let warning = crate::chats::forward::UNCERTAIN;
-        if self.notice.as_deref().is_some_and(|s| s.ends_with(warning))
-            && !message.ends_with(warning)
-        {
-            message.push(' ');
-            message.push_str(warning);
+        self.notice = Some(self.with_advice(message.into()));
+    }
+    /// Good news keeps the advice as well. Two good ones are not an error.
+    pub(crate) fn say(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        let notice = self.with_advice(message.clone());
+        self.error &= notice != message;
+        self.notice = Some(notice);
+    }
+    fn with_advice(&self, mut message: String) -> String {
+        let shown = self.notice.as_deref().unwrap_or_default();
+        for advice in [
+            crate::chats::forward::UNCERTAIN,
+            new_group::UNCERTAIN,
+            new_group::NOT_CREATED,
+            new_group::CREATED,
+            new_group::PARTLY,
+            new_group::NO_ROOM,
+        ] {
+            if shown.contains(advice) && !message.contains(advice) {
+                message.push(' ');
+                message.push_str(advice);
+            }
         }
-        self.notice = Some(message);
+        message
     }
     pub(crate) fn next_edit_request(&mut self) -> u64 {
         self.next_request += 1;
@@ -1063,9 +1082,7 @@ impl Model {
     }
 
     pub(crate) fn network_error(&mut self, error: oblique_telegram::Failure) {
-        self.error = true;
-        let message = crate::errors::network(error);
-        self.notice = Some(new_group::warned(self.notice.as_deref(), message));
+        self.warn(crate::errors::network(error));
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1518,8 +1535,7 @@ impl Model {
                 }) {
                     self.pending.remove(idx);
                     let time = crate::chats::schedule::label(schedule_date);
-                    self.error = false;
-                    self.notice = Some(format!("Запрос на отправку {time} принят."));
+                    self.say(format!("Запрос на отправку {time} принят."));
                 }
             }
             Event::Sent {
@@ -2664,7 +2680,10 @@ mod tests {
             m.ingest(m.scope, unrelated);
             assert_eq!(m.pending.len(), 1);
         }
+        // The advice about something unknown is not over with this receipt.
+        m.warn(new_group::UNCERTAIN);
         m.ingest(m.scope, receipt(peer, 7, date));
+        assert!(m.error && m.notice.as_ref().unwrap().ends_with(new_group::UNCERTAIN));
         assert!(m.pending.is_empty());
         assert_eq!(m.timelines[&peer].rows.len(), rows);
         assert_eq!(m.dialog(peer).unwrap().preview, preview);
