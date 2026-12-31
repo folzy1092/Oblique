@@ -123,7 +123,8 @@ impl Model {
     /// How long until the first muted chat with unread messages gets its sound
     /// back.
     pub(crate) fn next_sound(&self, now: UnixTime) -> Option<Duration> {
-        let unread = self.dialogs.iter().filter(|d| !d.archived && d.unread > 0);
+        let counts = |d: &&Dialog| d.unread > 0 || d.unread_mark == Some(true);
+        let unread = self.dialogs.iter().filter(|d| !d.archived && counts(d));
         let ends = unread.filter_map(|dialog| {
             match dialog.mute.effective(self.mute_default(dialog), now) {
                 MuteState::MutedUntil(end) => Some(end.seconds() - now.seconds()),

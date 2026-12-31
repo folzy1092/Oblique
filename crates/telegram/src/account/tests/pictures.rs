@@ -454,8 +454,9 @@ async fn a_demanded_wait_stops_pictures_and_nothing_else() {
         w.want(&[want(1, 1000)]);
         w.rest(36).await;
         assert_eq!(w.files().len(), 1);
-        // The window tries it again by itself, or somebody clicks.
-        assert_eq!(w.picture().await.1.err(), Some(PictureFailure::Later));
+        // The window tries it again after the rest of the wait.
+        let told = w.picture().await.1.err();
+        assert!(matches!(told, Some(PictureFailure::Wait(39..=41))));
         w.want(&[]);
         w.rest(0).await;
         w.want(&[want(2, 1000), want(1, 1000)]);

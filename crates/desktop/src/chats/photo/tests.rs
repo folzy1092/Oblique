@@ -314,6 +314,9 @@ fn a_spoiler_says_so() {
     row.extra.picture = Some(Picture::lab(800, 600, &STRIPPED, true));
     let stand = Stand::new(vec![row]);
     assert!(stand.pictures[0].contains_rect(stand.text("Спойлер").unwrap()));
+    // A screen reader hears the same.
+    let says = |name: &str| name.contains("Спойлер. Нажмите, чтобы показать.");
+    assert!(stand.names.iter().any(|(name, _)| says(name)));
 }
 
 #[test]

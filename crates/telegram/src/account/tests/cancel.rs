@@ -451,3 +451,52 @@ async fn shutdown_or_drop_during_a_ready_login_reply_prevents_publication() {
     }
 }
 mod reconnect;
+
+/// Telegram demands a wait at the sign-in, and the disk is full.
+#[tokio::test]
+async fn a_wait_at_the_sign_in_is_kept_on_a_full_disk() {
+    for full in [false, true] {
+        let vault = Arc::new(TestVault::default());
+        let (actor, events) = account(vault.clone());
+        let (mut client, commands) = handle(&actor, events);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let worker = actor.run_with_transport(commands, move |session, _, _| {
+            let count = count.clone();
+            Wire::fixture_active(
+                session,
+                Box::new(move |bytes| {
+                    let id = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                    assert_eq!(id, f::auth::SendCode::CONSTRUCTOR_ID);
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Err(RpcFailure::Other(Failure::FloodWait(3600)))
+                }),
+            )
+        });
+        let seen = asked.clone();
+        let ui = async move {
+            let scope = client.scope();
+            expect_auth(&mut client, Auth::Offline).await;
+            for attempt in 0..3 {
+                let _ = client.submit(scope, Command::Connect);
+                for _ in 0..200 {
+                    tokio::task::yield_now().await;
+                }
+                if attempt == 0 {
+                    vault.reject.store(full, Ordering::Relaxed);
+                }
+                let _ = client.submit(scope, Command::RequestCode("00000".into()));
+                for _ in 0..200 {
+                    tokio::task::yield_now().await;
+                }
+                let mut waits = 0;
+                while let Ok(Some(event)) = client.poll_scoped(scope) {
+                    waits += u32::from(matches!(event, Event::Failed(Failure::FloodWait(_))));
+                }
+                assert!(waits > 0, "full disk {full}, attempt {attempt}");
+            }
+        };
+        exercise(worker, ui).await;
+        assert_eq!(seen.load(Ordering::Relaxed), 1, "full disk {full}");
+    }
+}

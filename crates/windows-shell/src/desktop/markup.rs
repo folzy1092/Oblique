@@ -16,6 +16,9 @@ pub struct Toast {
     pub sound: bool,
     /// Seconds after which Windows removes it, even without this program.
     pub expires: Option<u32>,
+    /// The time to show with it, written as in RFC 3339. Without it Windows
+    /// takes the time of the last correction.
+    pub sent: Option<String>,
 }
 
 /// XML 1.0 has no way to write most control characters.
@@ -50,8 +53,13 @@ pub fn markup(toast: &Toast) -> String {
     } else {
         r#"<audio silent="true"/>"#
     };
+    let sent = toast.sent.as_deref().map(escaped).unwrap_or_default();
+    let sent = match sent.as_str() {
+        "" => String::new(),
+        sent => format!(r#" displayTimestamp="{sent}""#),
+    };
     format!(
-        r#"<toast><visual><binding template="ToastGeneric">{lines}</binding></visual>{audio}</toast>"#
+        r#"<toast{sent}><visual><binding template="ToastGeneric">{lines}</binding></visual>{audio}</toast>"#
     )
 }
 
@@ -70,6 +78,7 @@ mod tests {
             popup: true,
             sound: false,
             expires: None,
+            sent: None,
         };
         let xml = markup(&toast);
         assert!(xml.contains("<text>&lt;image src=&apos;x&apos;/&gt;</text>"));
@@ -89,11 +98,31 @@ mod tests {
             popup: true,
             sound: true,
             expires: None,
+            sent: None,
         };
         let loud = markup(&toast);
         assert!(loud.contains("Notification.IM") && !loud.contains("silent"));
         assert_eq!(loud.matches("<text>").count(), 3);
         toast.sound = false;
         assert!(markup(&toast).contains(r#"<audio silent="true"/>"#));
+    }
+
+    #[test]
+    fn a_correction_keeps_the_time_of_the_message() {
+        let mut toast = Toast {
+            key: 1,
+            turn: 2,
+            title: "Анна".into(),
+            text: "Привет".into(),
+            more: None,
+            popup: false,
+            sound: false,
+            expires: None,
+            sent: Some("2026-12-31T10:00:00Z".into()),
+        };
+        let start = r#"<toast displayTimestamp="2026-12-31T10:00:00Z"><visual>"#;
+        assert!(markup(&toast).starts_with(start));
+        toast.sent = None;
+        assert!(markup(&toast).starts_with("<toast><visual>"));
     }
 }
