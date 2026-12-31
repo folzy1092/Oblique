@@ -6,7 +6,7 @@
 use crate::theme::Palette;
 use eframe::egui::{self, FontId, Galley, Id, Pos2, Rect, Sense, Ui, pos2, vec2};
 use oblique_telegram::{
-    GroupAction, GroupInfo, GroupKind, Message, PeerId,
+    GroupAction, GroupInfo, GroupKind, Message, MessageId, PeerId, Scope,
     inline_buttons::{Button, CallbackCopyKind, Effect, Keyboard},
 };
 use std::sync::{Arc, Weak};
@@ -77,9 +77,18 @@ fn description(effect: &Effect) -> String {
 
 /// Menu leases keep only weak identity and widget IDs, never callback text.
 /// The Arc allocation stays distinct even when a row is edited/replaced.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Identity {
+    pub scope: Scope,
+    pub peer: PeerId,
+    pub epoch: u64,
+    pub message: MessageId,
+}
+
 #[derive(Clone)]
 struct CopyLease {
     widget: Id,
+    identity: Identity,
     keyboard: Weak<Keyboard>,
     seen: u64,
 }
@@ -110,6 +119,71 @@ fn close_copy(ctx: &egui::Context) {
     forget(ctx, menu_key());
 }
 
+/// May be called from App::logic even when eframe does not paint.
+pub(crate) fn revoke_inline_copy(ctx: &egui::Context) {
+    close_copy(ctx);
+    forget(ctx, press_key());
+}
+
+pub(crate) fn inline_copy_modal_free(model: &crate::model::Model) -> bool {
+    !model.split_pick
+        && model.change.is_none()
+        && model.details.is_none()
+        && model.save_document.is_none()
+        && model.forward.is_none()
+        && model.shot.is_none()
+        && model.poll.is_none()
+        && model.removal.is_none()
+        && model.guard.pending.is_none()
+}
+
+fn still_current(model: &crate::model::Model, l: &CopyLease) -> bool {
+    let k = l.identity;
+    if model.scope != k.scope
+        || !super::may_copy(model, k.peer)
+        || !model
+            .dialog(k.peer)
+            .is_some_and(|d| allowed_chat(k.peer, d.group.as_deref()))
+    {
+        return false;
+    }
+    let Some(t) = model
+        .timelines
+        .get(&k.peer)
+        .filter(|t| t.history_epoch == k.epoch)
+    else {
+        return false;
+    };
+    let Ok(index) = t.rows.binary_search_by_key(&k.message.0, |r| r.id.0) else {
+        return false;
+    };
+    t.rows
+        .get(index)
+        .and_then(|r| current_keyboard(r, k.peer, true))
+        .is_some_and(|keyboard| l.keyboard.ptr_eq(&Arc::downgrade(keyboard)))
+}
+
+/// Recheck current row/scope/rights even on logic-only worker updates.
+pub(crate) fn reconcile_inline_copy(ctx: &egui::Context, model: &crate::model::Model) {
+    if !inline_copy_modal_free(model) {
+        revoke_inline_copy(ctx);
+        return;
+    }
+    if lease(ctx, menu_key()).is_some_and(|l| {
+        !still_current(model, &l) || !egui::Popup::is_id_open(ctx, l.widget.with("popup"))
+    }) {
+        close_copy(ctx);
+    }
+    if lease(ctx, press_key()).is_some_and(|l| !still_current(model, &l)) {
+        forget(ctx, press_key());
+    }
+}
+
+#[cfg(all(test, feature = "lab"))]
+pub(crate) fn inline_copy_pending(ctx: &egui::Context) -> bool {
+    lease(ctx, menu_key()).is_some() || lease(ctx, press_key()).is_some()
+}
+
 /// A render-pass guard closes a menu on any absent current row, route,
 /// authorization, streamer, raw focus or viewport loss. It never keeps
 /// a strong reference or callback text between frames.
@@ -121,8 +195,11 @@ impl CopyFrame {
     pub(super) fn begin(ctx: &egui::Context, allowed: bool) -> Self {
         let pass = ctx.cumulative_pass_nr();
         if !allowed
-            || lease(ctx, menu_key())
-                .is_some_and(|l| l.seen.saturating_add(1) < pass || l.keyboard.strong_count() == 0)
+            || lease(ctx, menu_key()).is_some_and(|l| {
+                l.seen.saturating_add(1) < pass
+                    || l.keyboard.strong_count() == 0
+                    || !egui::Popup::is_id_open(ctx, l.widget.with("popup"))
+            })
         {
             close_copy(ctx);
         }
@@ -155,7 +232,13 @@ impl Drop for CopyFrame {
     }
 }
 
-fn copy_context(response: &egui::Response, keyboard: &Arc<Keyboard>, button: &Button, hit: Rect) {
+fn copy_context(
+    response: &egui::Response,
+    keyboard: &Arc<Keyboard>,
+    button: &Button,
+    hit: Rect,
+    identity: Identity,
+) {
     let kind = button.callback_copy_kind();
     if kind == CallbackCopyKind::None {
         return;
@@ -177,6 +260,7 @@ fn copy_context(response: &egui::Response, keyboard: &Arc<Keyboard>, button: &Bu
             press_key(),
             CopyLease {
                 widget: response.id,
+                identity,
                 keyboard: Arc::downgrade(keyboard),
                 seen: pass,
             },
@@ -189,13 +273,15 @@ fn copy_context(response: &egui::Response, keyboard: &Arc<Keyboard>, button: &Bu
     }
     let right_release = response.clicked_by(egui::PointerButton::Secondary)
         && lease(ctx, press_key()).is_some_and(|l| l.matches(response.id, keyboard));
-    if right_release && !egui::Popup::is_any_open(ctx) {
+    let opening = right_release && !egui::Popup::is_any_open(ctx);
+    if opening {
         forget(ctx, press_key());
         remember(
             ctx,
             menu_key(),
             CopyLease {
                 widget: response.id,
+                identity,
                 keyboard: Arc::downgrade(keyboard),
                 seen: pass,
             },
@@ -204,6 +290,10 @@ fn copy_context(response: &egui::Response, keyboard: &Arc<Keyboard>, button: &Bu
     let Some(mut l) = lease(ctx, menu_key()).filter(|l| l.matches(response.id, keyboard)) else {
         return;
     };
+    if !opening && !egui::Popup::is_id_open(ctx, response.id.with("popup")) {
+        close_copy(ctx);
+        return;
+    }
     l.seen = pass;
     remember(ctx, menu_key(), l);
     response.context_menu(|ui| {
@@ -243,6 +333,7 @@ pub(super) struct Placement {
     pub origin: Pos2,
     pub visible: Rect,
     pub id: Id,
+    pub identity: Identity,
 }
 
 impl Strip {
@@ -306,6 +397,7 @@ impl Strip {
             origin,
             visible,
             id,
+            identity,
         } = placement;
         let painter = ui.painter_at(visible);
         for chip in &self.chips {
@@ -352,7 +444,7 @@ impl Strip {
                     data.insert_temp(Id::unique("inline-test-focus"), response.id)
                 });
             }
-            copy_context(&response, keyboard, button, hit);
+            copy_context(&response, keyboard, button, hit, identity);
             let focused = response.has_focus();
             let hovered = response.hovered()
                 && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| hit.contains(pos)));
@@ -838,6 +930,15 @@ mod tests {
                             origin: Pos2::ZERO,
                             visible: Rect::from_min_size(Pos2::ZERO, vec2(width, 100.)),
                             id: Id::unique("fixture"),
+                            identity: Identity {
+                                scope: Scope {
+                                    account: oblique_telegram::AccountId(1),
+                                    generation: 1,
+                                },
+                                peer: PeerId(1),
+                                epoch: 1,
+                                message: MessageId(1),
+                            },
                         },
                         p,
                         false,

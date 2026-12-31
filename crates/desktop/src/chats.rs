@@ -17,6 +17,11 @@ pub(crate) mod global_search;
 mod inactive;
 pub(crate) mod indicators;
 mod inline_buttons;
+#[cfg(all(test, feature = "lab"))]
+pub(crate) use inline_buttons::inline_copy_pending;
+pub(crate) use inline_buttons::{
+    inline_copy_modal_free, reconcile_inline_copy, revoke_inline_copy,
+};
 pub(crate) mod links;
 mod markers;
 pub(crate) mod message_link;
@@ -1191,6 +1196,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         .streamer
         .elsewhere(peer, dialog.and_then(|d| d.group.as_deref()));
     // Inline keyboard inspection is local presentation, never an action.
+    let inline_inspect = inline_copy_modal_free(m);
     let inline_allowed = m.auth == oblique_telegram::Auth::Authorized
         && (m.primary == Some(peer) || m.secondary == Some(peer))
         && !p.streamer.on()
@@ -1463,11 +1469,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if let Some(strip) = &inline {
                 let origin = bubble.left_bottom() + vec2(0., reactions.as_ref().map_or(0., |r| r.height));
                 let keyboard = inline_buttons::current_keyboard(message, peer, inline_allowed && !veiled);
-                let inspect = !global_search::privacy_lost(ui.ctx());
+                let inspect = !global_search::privacy_lost(ui.ctx()) && inline_inspect;
                 strip.paint(ui, keyboard, inline_buttons::Placement {
                     origin,
                     visible,
                     id: ui.scope_id().with(("inline-button", m.scope, peer, t.history_epoch, message.id)),
+                    identity: inline_buttons::Identity {scope:m.scope,peer,epoch:t.history_epoch,message:message.id},
                 }, p, inspect);
                 if activate_history && keyboard.is_some() && strip.pressed(ui, origin, visible) {
                     activate_history = false;
@@ -2384,11 +2391,13 @@ pub fn render(
     p: Palette,
     wallpaper: &mut oblique_wallpaper::Wallpaper,
 ) -> Option<Route> {
+    reconcile_inline_copy(ui.ctx(), m);
     let _inline_copy_frame = inline_buttons::CopyFrame::begin(
         ui.ctx(),
         m.auth == oblique_telegram::Auth::Authorized
             && !p.streamer.on()
-            && !global_search::privacy_lost(ui.ctx()),
+            && !global_search::privacy_lost(ui.ctx())
+            && inline_copy_modal_free(m),
     );
     // The editor can keep its widget focus after the window loses focus.
     // Discard late clipboard deliveries before shortcut handling and either

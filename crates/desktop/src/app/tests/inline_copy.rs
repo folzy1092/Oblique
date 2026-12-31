@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Native offline App proof: logic-only privacy boundaries revoke copy leases.
+#![cfg(feature = "lab")]
+use super::*;
+use egui::{Modifiers, OutputCommand};
+use oblique_telegram::{MessageId, PeerId, RowEnd, inline_buttons::Keyboard};
+use std::sync::Arc;
+
+const PEER: PeerId = PeerId(1);
+
+fn fixture() -> (tempfile::TempDir, Lab) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("inline-copy"), false);
+    crate::model::fixture::load(&mut lab.app.model, 3, 5);
+    lab.app.go(Page::Chats);
+    let t = lab.app.model.timelines.get_mut(&PEER).unwrap();
+    let row = t.rows.back_mut().unwrap();
+    assert!(row.id.0 > 0);
+    row.extra.inline = Some(Arc::new(Keyboard::lab()));
+    row.byline.end = RowEnd::Buttons;
+    t.passive = true;
+    lab.app.model.commands.clear();
+    (dir, lab)
+}
+
+fn no_copy(out: &egui::FullOutput) {
+    assert!(
+        !out.platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, OutputCommand::CopyText(_)))
+    );
+}
+fn label(lab: &mut Lab, text: &str) -> Pos2 {
+    let start = Instant::now();
+    loop {
+        let out = lab.draw(vec![]);
+        no_copy(&out);
+        if let Some(pos) = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == text => {
+                let pos = crate::text_layout_bounds(t).center();
+                s.clip_rect.contains(pos).then_some(pos)
+            }
+            _ => None,
+        }) {
+            return pos;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "missing label {text}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+fn click(lab: &mut Lab, pos: Pos2, button: PointerButton) {
+    let event = |pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    no_copy(&lab.draw(vec![Event::PointerMoved(pos), event(true)]));
+    no_copy(&lab.draw(vec![event(false)]));
+}
+
+fn logic_only(lab: &mut Lab, raw: RawInput) {
+    let ctx = lab.ctx.clone();
+    let mut frame = eframe::Frame::_new_kittest();
+    let _ = ctx.run_logic(&raw, |ctx| lab.app.logic(ctx, &mut frame));
+}
+
+#[test]
+fn inline_copy_menu_and_press_are_revoked_without_paint() {
+    for case in 0..4 {
+        let (_dir, mut lab) = fixture();
+        let at = label(&mut lab, "Далее");
+        click(&mut lab, at, PointerButton::Secondary);
+        let menu = label(&mut lab, "Скопировать callback");
+        assert!(crate::chats::inline_copy_pending(&lab.ctx));
+        let mut raw = RawInput {
+            focused: true,
+            ..Default::default()
+        };
+        match case {
+            0 => raw.focused = false,
+            1 => lab.app.desk.hidden = true,
+            2 => lab.app.desk.screen_locked = true,
+            3 => raw.events = vec![Event::WindowFocused(false), Event::WindowFocused(true)],
+            _ => unreachable!(),
+        }
+        logic_only(&mut lab, raw);
+        assert!(
+            !crate::chats::inline_copy_pending(&lab.ctx),
+            "menu lease survived logic-only boundary {case}"
+        );
+        lab.app.desk.hidden = false;
+        lab.app.desk.screen_locked = false;
+        logic_only(
+            &mut lab,
+            RawInput {
+                focused: true,
+                ..Default::default()
+            },
+        );
+        click(&mut lab, menu, PointerButton::Primary);
+        assert!(!crate::chats::inline_copy_pending(&lab.ctx));
+        assert!(lab.app.model.commands.iter().all(|c| !matches!(
+            c,
+            tg::Command::Send { .. } | tg::Command::CopyMessageLink { .. }
+        )));
+    }
+    // A held right press cannot create a fresh menu after losing focus.
+    let (_dir, mut lab) = fixture();
+    let at = label(&mut lab, "Далее");
+    let right = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    no_copy(&lab.draw(vec![Event::PointerMoved(at), right(true)]));
+    assert!(crate::chats::inline_copy_pending(&lab.ctx));
+    logic_only(
+        &mut lab,
+        RawInput {
+            focused: false,
+            ..Default::default()
+        },
+    );
+    assert!(!crate::chats::inline_copy_pending(&lab.ctx));
+    no_copy(&lab.draw(vec![right(false)]));
+    assert!(!crate::chats::inline_copy_pending(&lab.ctx));
+    assert_ne!(
+        lab.app.model.timelines[&PEER].rows.back().unwrap().id,
+        MessageId(0)
+    );
+}
