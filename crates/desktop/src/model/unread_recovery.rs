@@ -51,7 +51,7 @@ impl Recent {
         matches!(self.rows.get(&(peer.0, 0)), Some(Delivery::UnassignedInbox))
     }
 
-    fn known_count(&self, peer: PeerId, through: MessageId, unread: usize) -> usize {
+    pub(super) fn known_count(&self, peer: PeerId, through: MessageId, unread: usize) -> usize {
         self.rows
             .range((peer.0, through.0)..=(peer.0, i32::MAX))
             .filter(|((_, id), row)| *id > through.0 && matches!(row, Delivery::Incoming(_)))
@@ -305,7 +305,11 @@ pub(super) mod tests {
 
     pub(crate) fn read_receipts(m: &mut Model) -> Vec<i32> {
         let ctx = egui::Context::default();
-        let mut s = crate::profile::Settings::default();
+        // The side panel reads the details of every chat it shows.
+        let mut s = crate::profile::Settings {
+            profile: false,
+            ..Default::default()
+        };
         for _ in 0..3 {
             ctx.run_ui(
                 egui::RawInput {

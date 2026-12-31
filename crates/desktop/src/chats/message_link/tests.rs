@@ -178,7 +178,10 @@ impl Screen {
         let label = self.menu().unwrap();
         self.click(label, PointerButton::Primary, modifiers);
         let peer = self.m.primary;
-        match &std::mem::take(&mut self.m.commands)[..] {
+        let mut commands = std::mem::take(&mut self.m.commands);
+        // The panel beside the chat asks for its details by itself.
+        commands.retain(|c| !matches!(c, Command::Profile { .. }));
+        match &commands[..] {
             [] => None,
             [
                 Command::CopyMessageLink {

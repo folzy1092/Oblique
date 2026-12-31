@@ -1,5 +1,6 @@
 mod bubbles;
 mod calls;
+mod chat_menu;
 mod details;
 pub(crate) use details::forget_filter;
 mod dialog_mute;
@@ -16,7 +17,9 @@ pub(crate) mod message_link;
 mod mute_menu;
 mod pending;
 pub(crate) mod poll;
+mod presence;
 mod reaction_counts;
+pub(crate) mod removal;
 pub(crate) mod schedule;
 pub(crate) mod shot;
 pub(crate) mod typing;
@@ -520,7 +523,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let stride = height + ui.spacing().item_spacing.y;
     let visible = ui.available_height().max(height);
     let mut picked = None;
-    let mut mute = None;
+    let (mut mute, mut choice) = (None, None);
     let n = m.filtered.len();
     let mut mutes = dialog_mute::Badges::new(&m.clock);
     let rows = n + usize::from(m.page() != DialogPage::End);
@@ -589,37 +592,48 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     let now = mutes.now();
                     let notifies = m.mute_state(d, now);
                     let muting = m.muting.contains_key(&d.peer);
+                    let items = chat_menu::Items::of(m, d);
                     response.context_menu(|ui| {
-                        if ui
-                            .button(if d.pinned {
+                        let opened = items.opened(ui);
+                        let item = |ui: &mut Ui, label: &str| {
+                            ui.add_enabled(items.free(), egui::Button::new(label))
+                                .clicked()
+                        };
+                        if item(
+                            ui,
+                            if d.pinned {
                                 "Открепить"
                             } else {
                                 "Закрепить"
-                            })
-                            .clicked()
-                        {
+                            },
+                        ) {
                             m.commands.push(Command::PinDialog {
                                 peer: d.peer,
                                 pinned: !d.pinned,
                             });
                             ui.close();
                         }
-                        if ui
-                            .button(if d.archived {
+                        if item(
+                            ui,
+                            if d.archived {
                                 "Вернуть из архива"
                             } else {
                                 "В архив"
-                            })
-                            .clicked()
-                        {
+                            },
+                        ) {
                             m.commands.push(Command::Archive {
                                 peer: d.peer,
                                 archived: !d.archived,
                             });
                             ui.close();
                         }
-                        if let Some(change) = mute_menu::show(ui, notifies, muting, now) {
+                        if let Some(change) =
+                            mute_menu::show(ui, notifies, muting, items.free(), now)
+                        {
                             mute = Some((d.peer, change));
+                        }
+                        if let Some(picked) = opened.mark(ui, items) {
+                            choice = Some((d.peer, picked));
                         }
                         let alongside = ui.button("Открыть рядом");
                         if alongside.clicked() {
@@ -627,6 +641,9 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                             picked =
                                 Some((d.peer, alongside.clicked_by(egui::PointerButton::Primary)));
                             ui.close();
+                        }
+                        if let Some(picked) = opened.removal(ui, items, &p) {
+                            choice = Some((d.peer, picked));
                         }
                     });
                     if selected || response.hovered() || response.has_focus() {
@@ -740,6 +757,9 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     m.capture_dialog_anchor(scroll.state.clamped_offset().y, stride);
     if let Some((peer, change)) = mute {
         m.change_mute(peer, change);
+    }
+    if let Some((peer, choice)) = choice {
+        chat_menu::apply(m, peer, choice);
     }
     if let Some((peer, pointer)) = picked {
         if pointer {
@@ -1411,6 +1431,7 @@ fn pane(
 ) -> Option<Route> {
     let p = style.palette;
     let mut route = None;
+    m.drawn[usize::from(secondary)] = Some(peer);
     let title = m.dialog(peer).map(|d| {
         let hide = p.streamer.elsewhere(peer, d.group.as_deref());
         hide.name(&d.title).to_owned()
@@ -1442,34 +1463,7 @@ fn pane(
                     let width = (ui.available_width()
                         - if wide && !secondary { 133. } else { 48. })
                     .max(0.);
-                    let remaining = m.typing.remaining(peer, std::time::Instant::now());
-                    let hint = if remaining.is_some() && width >= 150. {
-                        78.
-                    } else {
-                        0.
-                    };
-                    let title_button = ui.add_sized(
-                        [(width - hint).max(0.), 33.],
-                        egui::Label::new(
-                            RichText::new(&title).size(16.).strong().color(p.chat_name),
-                        )
-                        .truncate()
-                        .sense(Sense::click()),
-                    );
-                    if let Some(ttl) = remaining {
-                        ui.ctx().request_repaint_after(ttl);
-                        if hint > 0. {
-                            ui.add_sized(
-                                [hint - ui.spacing().item_spacing.x, 33.],
-                                egui::Label::new(
-                                    RichText::new("печатает…").size(12.).color(p.primary),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
-                        }
-                    }
-                    let mut opener = title_button.clicked().then_some(title_button.id);
+                    let mut opener = presence::heading(ui, m, p, peer, &title, width);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if wide && !secondary {
                             let info = icon(
@@ -1578,7 +1572,8 @@ fn pane(
             }
             ui.add_enabled_ui(m.drafts_ready, |ui| {
                 crate::paste_guard::warning(ui, m, peer, p);
-                if unavailable {
+                let removing = m.removing(peer);
+                if unavailable || removing {
                     // A local warning can still discard a transient edit.
                     ui.disable();
                 }
@@ -1616,7 +1611,11 @@ fn pane(
                                 .event_filter(chat_keys::EDIT_KEYS)
                                 .desired_rows(1)
                                 .font(egui::FontId::proportional(16.))
-                                .hint_text("Сообщение…")
+                                .hint_text(if removing {
+                                    "Ждём ответа Telegram о чате…"
+                                } else {
+                                    "Сообщение…"
+                                })
                                 .desired_width(width - padding.sum().x)
                                 .char_limit(indicators::TEXT_LIMIT)
                                 .frame(Frame::NONE);
@@ -1776,13 +1775,17 @@ pub fn render(
         false
     });
     m.guard.enabled = s.paste_guard;
+    if let Some(wait) = m.settle_profile(s.profile, ui.input(|i| i.time)) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+    }
     if !active || m.primary.is_none() || !s.paste_guard {
         m.guard.pending = None;
     }
     if !active || m.primary.is_none() {
         m.typing.clear();
         forward::cancel(m);
-        m.shot = None;
+        shot::cancel(m);
     }
     message_link::show(ui.ctx(), m, p.streamer);
     calls::notice(ui, m, p);
@@ -1895,6 +1898,7 @@ pub fn render(
         wallpaper,
         dock_details: ui.available_width() >= 710. && !(split && m.secondary.is_some()),
     };
+    let panel = s.profile && style.dock_details;
     if let Some(other) = m.secondary.filter(|_| split) {
         let width = ui.available_width();
         Panel::right("second")
@@ -1905,7 +1909,7 @@ pub fn render(
             .show(ui, |ui| {
                 route = pane(ui, m, other, true, &mut style, s, true).or(route.take());
             });
-    } else if s.profile && style.dock_details {
+    } else if panel {
         Panel::right("profile")
             .resizable(false)
             .show_separator_line(false)
@@ -1920,7 +1924,7 @@ pub fn render(
     }
     let mut route = pane(ui, m, peer, false, &mut style, s, split).or(route);
     crate::attachment::show_preview(ui.ctx(), m, split, p.streamer);
-    details::modal(ui.ctx(), m, p, split);
+    details::modal(ui.ctx(), m, p, split, panel);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split, p.streamer);
     poll::show(ui.ctx(), m, split, p.streamer);

@@ -363,9 +363,9 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
     if ok || cancel || (change.pending().is_none() && result.should_close()) {
         forget();
         if !ok && change.unconfirmed_write {
-            m.notice = Some(LATE_WRITE.into());
+            m.warn(LATE_WRITE);
         } else if cancel && matches!(change.state, EditState::Saving(_)) {
-            m.notice = Some("Результат правки неизвестен. Проверьте сообщение в чате.".into());
+            m.warn("Результат правки неизвестен. Проверьте сообщение в чате.");
         }
         if ok && let Some(command) = change.command(m) {
             m.commands.push(command);

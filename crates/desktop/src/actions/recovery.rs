@@ -423,3 +423,27 @@ fn edit_does_not_survive_an_inaccessible_deleted_or_replaced_revision() {
         }
     }
 }
+
+#[test]
+fn a_closed_edit_keeps_the_doubt_about_another_chat() {
+    use crate::chats::removal::LEAVE_UNKNOWN;
+    for late in [true, false] {
+        let ctx = Context::default();
+        let mut m = editing();
+        m.warn(LEAVE_UNKNOWN);
+        let scope = submit(&mut m);
+        if late {
+            m.ingest(m.scope, scope.failed(Failure::Timeout));
+        }
+        let close = if late {
+            "Отмена"
+        } else {
+            "Закрыть"
+        };
+        click(&ctx, &mut m, close);
+        assert!(m.change.is_none() && m.error);
+        let told = m.notice.unwrap();
+        assert!(told.starts_with("Результат правки неизвестен."), "{told}");
+        assert!(told.ends_with(LEAVE_UNKNOWN), "{told}");
+    }
+}

@@ -204,6 +204,12 @@ impl Contacts {
         let rows = self.list.rows(self.scope);
         rows.iter().find(|row| row.peer == peer)
     }
+
+    /// Whether this person is a contact, unless the list cannot tell now.
+    pub fn certain(&self, peer: PeerId) -> Option<bool> {
+        let sure = self.state() == State::Ready && !self.people.unsure();
+        sure.then(|| self.listed(peer).is_some())
+    }
 }
 
 impl Window {
@@ -484,6 +490,7 @@ impl Model {
             list.remove(scope, peer);
         }
         self.contacts.filter();
+        self.refresh_group();
         if let Some(Search {
             progress: Progress::Found(found),
             ..

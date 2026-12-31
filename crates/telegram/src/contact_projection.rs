@@ -289,7 +289,7 @@ fn order(row: &ContactRow) -> (bool, String, i64) {
 }
 
 /// Characters which draw nothing, or only an empty space.
-fn blank(ch: char) -> bool {
+pub fn blank(ch: char) -> bool {
     ch.is_whitespace()
         || ch.is_control()
         || matches!(ch,

@@ -30,7 +30,7 @@ fn check_route(lab: &mut Lab, route: &str) {
 
 // Start an idle worker with synthetic material. Wait for its initial
 // Offline event before injecting a reply. Never submit Connect to it.
-fn attach_idle_worker(lab: &mut Lab) {
+pub(super) fn attach_idle_worker(lab: &mut Lab) {
     let scope = lab.app.model.scope;
     let mut client = Telegram::with_profile(
         scope,
@@ -313,5 +313,37 @@ fn cancelling_or_correcting_an_invalid_route_leaves_no_stale_error_on_connect() 
         ],
     );
     assert!(lab.app.client.is_none() && lab.app.model.commands.is_empty());
+    lab.app.local.take().unwrap().finish();
+}
+
+#[test]
+fn the_worker_knows_which_chats_are_on_the_screen() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = slot_lab(&crate::lab_dir(&temp).unwrap().join("shown"), true);
+    lab.app.startup.lab = true;
+    attach_idle_worker(&mut lab);
+    crate::model::fixture::load(&mut lab.app.model, 4, 3);
+    let (one, two) = (Some(tg::PeerId(1)), Some(tg::PeerId(2)));
+    for (page, primary, secondary, expected) in [
+        (Page::Chats, one, None, [one, None]),
+        (Page::Chats, two, one, [two, one]),
+        (Page::Settings, two, one, [None, None]),
+        (Page::Chats, two, None, [two, None]),
+    ] {
+        lab.app.page = page;
+        (lab.app.model.primary, lab.app.model.secondary) = (primary, secondary);
+        lab.draw(vec![]);
+        assert_eq!(lab.app.client.as_ref().unwrap().shown(), expected);
+    }
+    // No room for the second one.
+    lab.app.model.secondary = one;
+    lab.viewport = vec2(500., 700.);
+    lab.draw(vec![]);
+    assert_eq!(lab.app.client.as_ref().unwrap().shown(), [two, None]);
+    // The lock could not be saved: only «Данные скрыты» is drawn.
+    lab.app.shield = Some(AfterSave::Lock);
+    lab.draw(vec![]);
+    assert_eq!(lab.app.client.as_ref().unwrap().shown(), [None, None]);
+    lab.app.client.take().unwrap().shutdown().unwrap();
     lab.app.local.take().unwrap().finish();
 }

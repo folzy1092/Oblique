@@ -6,7 +6,7 @@ use oblique_telegram::contact_projection::{
     ContactInput, ContactProjection, ContactRow, MAX_PAGE_ROWS, PageKey, PageResult, Status,
 };
 use oblique_telegram::{Auth, Command, Contact, Dialog, Failure, PeerId, Scope};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use zeroize::Zeroizing;
 
 pub mod people;
@@ -78,6 +78,13 @@ impl Contacts {
 
     pub fn total(&self) -> usize {
         self.list.rows(self.scope).len()
+    }
+
+    /// Everyone in the list, for a choice made from it earlier.
+    pub(super) fn names(&self) -> HashMap<PeerId, &str> {
+        let rows = self.list.rows(self.scope).iter();
+        rows.map(|row| (row.peer, row.name().unwrap_or_default()))
+            .collect()
     }
 
     /// Apply the text typed since the last frame and count matching rows.
@@ -311,6 +318,26 @@ impl Model {
             self.look_up(wanted);
         }
         None
+    }
+
+    /// The account has just left or deleted this chat. An answer which is still
+    /// on its way finds nobody who waits for it.
+    pub(super) fn forget_found(&mut self, peer: PeerId) {
+        let contacts = &mut self.contacts;
+        contacts.apart.remove(&peer);
+        contacts.ready.take_if(|ready| *ready == peer);
+        contacts.refused.take_if(|(refused, _)| *refused == peer);
+        let Some(lookup) = &mut contacts.lookup else {
+            return;
+        };
+        lookup.wanted.take_if(|wanted| *wanted == peer);
+        let (request, sent) = (lookup.request, lookup.sent);
+        let queued =
+            |c: &Command| matches!(c, Command::PeerDialog { request: id, .. } if *id == request);
+        if sent == peer && self.commands.iter().any(queued) {
+            self.commands.retain(|command| !queued(command));
+            self.settle_lookup(request);
+        }
     }
 
     /// Neither the page state nor the server's offsets change here.

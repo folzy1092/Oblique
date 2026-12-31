@@ -164,6 +164,7 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
         || m.shot.is_some()
         || m.change.is_some()
         || m.guard.pending.is_some()
+        || m.removal.as_ref().is_some_and(|r| r.visible())
         || ctx.memory(|mem| mem.top_modal_layer().is_some())
         || egui::Popup::is_any_open(ctx);
     // The platform may deliver preedit, a key and commit in separate frames.
@@ -584,7 +585,11 @@ mod tests {
             events,
             ..Default::default()
         };
-        let mut settings = Settings::default();
+        // The side panel reads the details of every chat it shows.
+        let mut settings = Settings {
+            profile: false,
+            ..Default::default()
+        };
         let mut wallpaper = Default::default();
         ctx.run_ui(input, |ui| {
             let palette = settings.theme.palette(false);

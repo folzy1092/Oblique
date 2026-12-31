@@ -65,6 +65,7 @@ impl TextRasterizer for FixtureFont {
             width,
             height,
             coverage,
+            own: vec![],
         })
     }
 }
@@ -340,26 +341,43 @@ impl TextRasterizer for InvalidFont {
                 width: 0,
                 height: 1,
                 coverage: vec![],
+                own: vec![],
             }),
             1 => Ok(TextMask {
                 width: max_width + 1,
                 height: 1,
                 coverage: vec![1],
+                own: vec![],
             }),
             2 => Ok(TextMask {
                 width: 1,
                 height: max_height + 1,
                 coverage: vec![1],
+                own: vec![],
             }),
             3 => Ok(TextMask {
                 width: 2,
                 height: 2,
                 coverage: vec![1],
+                own: vec![],
             }),
             4 => Ok(TextMask {
                 width: 1,
                 height: 1,
                 coverage: vec![0],
+                own: vec![],
+            }),
+            5 => Ok(TextMask {
+                width: 2,
+                height: 1,
+                coverage: vec![255; 2],
+                own: vec![[9, 9, 9, 255]],
+            }),
+            6 => Ok(TextMask {
+                width: 1,
+                height: 1,
+                coverage: vec![255],
+                own: vec![[9, 9, 9, 0]],
             }),
             _ => Err(ShotError::Rasterization),
         }
@@ -369,11 +387,11 @@ impl TextRasterizer for InvalidFont {
 #[test]
 fn invalid_masks_and_missing_glyphs_never_produce_a_png() {
     let rows = [row(1, "body", false)];
-    for kind in 0..=5 {
+    for kind in 0..=7 {
         let result = render_png(&selected(&rows), Options::default(), &mut InvalidFont(kind));
         assert_eq!(
             result.err(),
-            Some(if kind < 5 {
+            Some(if kind < 7 {
                 ShotError::InvalidMask
             } else {
                 ShotError::Rasterization
@@ -396,6 +414,7 @@ impl TextRasterizer for TallFont {
             width: max_width,
             height: max_height,
             coverage: vec![128; (max_width * max_height) as usize],
+            own: vec![],
         })
     }
 }
@@ -457,6 +476,45 @@ fn background_and_bubble_direction_are_observable_in_both_themes() {
             pixel(&transparent, options.width - OUTER - 2, second),
             palette.outgoing.fill
         );
+    }
+}
+
+/// One text pixel between an opaque and a translucent pixel of a color glyph.
+/// Without the text only the glyph is left.
+struct ColorFont {
+    text: bool,
+}
+
+impl TextRasterizer for ColorFont {
+    fn rasterize(&mut self, _: &str, _: TextRole, _: u32, _: u32) -> Result<TextMask, ShotError> {
+        Ok(TextMask {
+            width: 3,
+            height: 1,
+            coverage: vec![0, if self.text { 255 } else { 0 }, 0],
+            own: vec![[250, 200, 10, 255], [0; 4], [255, 0, 0, 51]],
+        })
+    }
+}
+
+#[test]
+fn color_glyphs_keep_their_colors_next_to_text_of_the_bubble() {
+    let rows = [row(1, "body", false)];
+    let options = Options {
+        hide_names: true,
+        hide_timestamps: true,
+        ..Options::default()
+    };
+    let bubble = Palette::of(Theme::Dark).incoming;
+    let blend = |c: usize| {
+        let over = [255, 0, 0][c];
+        ((over + 4 * u32::from(bubble.fill[c]) + 2) / 5) as u8
+    };
+    for (text, middle) in [(true, bubble.text), (false, bubble.fill)] {
+        let image = render_preview(&selected(&rows), options, &mut ColorFont { text }).unwrap();
+        let at = |x| pixel(&image, OUTER + INSET + x, OUTER + INSET);
+        assert_eq!(at(0), [250, 200, 10, 255]);
+        assert_eq!(at(1), middle);
+        assert_eq!(at(2), [blend(0), blend(1), blend(2), 255]);
     }
 }
 

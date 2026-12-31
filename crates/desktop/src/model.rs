@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
+mod chat_menu;
 pub(crate) mod contacts;
 mod deleted;
 mod find;
@@ -18,7 +19,10 @@ pub(crate) mod dialog_search;
 mod draft_versions;
 mod history;
 mod history_reset;
+pub(crate) mod invite;
+pub(crate) mod new_group;
 mod paired_drafts;
+pub(crate) mod profile;
 mod reaction_counts;
 mod reconnect;
 mod retention;
@@ -89,6 +93,8 @@ struct Reading {
     request: u64,
     through: MessageId,
     failed: bool,
+    /// Everything that was in the chat, whether or not it is loaded here.
+    whole: bool,
 }
 
 pub struct Pending {
@@ -343,6 +349,8 @@ pub struct Model {
     pub message_link: Option<crate::chats::message_link::PendingLink>,
     pub shot: Option<crate::chats::shot::Shot>,
     pub poll: Option<crate::chats::poll::Panel>,
+    pub(crate) removal: Option<crate::chats::removal::Removal>,
+    pub(crate) removal_doubts: Vec<(Option<PeerId>, &'static str)>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
     /// What chats inherit, as far as this connection knows.
@@ -352,12 +360,19 @@ pub struct Model {
     notify_retry: (Option<Instant>, u8),
     /// Chats whose own mute setting is being changed, with the request.
     pub(crate) muting: HashMap<PeerId, u64>,
+    /// The same for the manual unread mark.
+    marking: HashMap<PeerId, u64>,
     pub(crate) clock: oblique_telegram::ServerClock,
     pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
     pub contacts: contacts::Contacts,
+    /// The chats drawn in this frame.
+    pub drawn: [Option<PeerId>; 2],
+    pub profile: profile::Profiles,
+    pub new_group: new_group::NewGroup,
+    pub invite: invite::Invite,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -410,18 +425,25 @@ impl Model {
             message_link: None,
             shot: None,
             poll: None,
+            removal: None,
+            removal_doubts: vec![],
             auth: Auth::Offline,
             qr: None,
             notify_defaults: Default::default(),
             notify_asked: false,
             notify_retry: Default::default(),
             muting: Default::default(),
+            marking: Default::default(),
             clock: Default::default(),
             typing: Default::default(),
             incoming_call: None,
             dialogs: vec![],
             indices: HashMap::new(),
             contacts: contacts::Contacts::new(scope),
+            drawn: [None; 2],
+            profile: Default::default(),
+            new_group: Default::default(),
+            invite: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -759,10 +781,20 @@ impl Model {
     fn fail_action(&mut self, message: impl Into<String>) {
         self.connection_failure = None;
         crate::chats::forward::cancel(self);
-        self.shot = None;
+        crate::chats::shot::cancel(self);
         let mut message = message.into();
         if let Some(left) = crate::attachment::abandon(self) {
             message = format!("{message} {left}");
+        }
+        self.fail_notice(message);
+    }
+    /// The same failure often follows the event that has lost a copy.
+    fn fail_notice(&mut self, message: impl Into<String>) {
+        let mut message = message.into();
+        let lost = crate::chats::shot::NOT_COPIED;
+        if self.notice.as_deref().is_some_and(|s| s.contains(lost)) {
+            message.push(' ');
+            message.push_str(lost);
         }
         self.warn(message);
     }
@@ -772,11 +804,12 @@ impl Model {
         self.error = true;
         self.notice = Some(self.with_advice(message.into()));
     }
-    /// Good news keeps the advice as well.
+    /// Good news keeps the advice as well. It looks like an error only if
+    /// something of it is still in doubt.
     pub(crate) fn say(&mut self, message: impl Into<String>) {
         let message = message.into();
         let notice = self.with_advice(message.clone());
-        self.error = notice != message;
+        self.error = Self::doubtful(&notice);
         self.notice = Some(notice);
     }
     /// The result is known by now, so nothing is left to check.
@@ -793,14 +826,35 @@ impl Model {
         self.error &= !rest.is_empty();
         self.notice = (!rest.is_empty()).then_some(rest);
     }
+    const DOUBTS: [&str; 13] = [
+        crate::chats::forward::UNCERTAIN,
+        crate::chats::removal::LEAVE_UNKNOWN,
+        crate::chats::removal::DELETE_UNKNOWN,
+        crate::chats::removal::REST_LEFT,
+        crate::chats::removal::REST_UNKNOWN,
+        crate::chats::removal::NOT_DELETED,
+        crate::chats::removal::NOT_LEFT,
+        new_group::UNCERTAIN,
+        new_group::NOT_CREATED,
+        invite::UNCERTAIN,
+        contacts::people::UNCERTAIN,
+        crate::attachment::DROPPED,
+        crate::attachment::UNKNOWN,
+    ];
+    fn doubtful(notice: &str) -> bool {
+        Self::DOUBTS.iter().any(|doubt| notice.contains(doubt))
+    }
     fn with_advice(&self, mut message: String) -> String {
         let shown = self.notice.as_deref().unwrap_or_default();
-        for advice in [
-            crate::chats::forward::UNCERTAIN,
-            contacts::people::UNCERTAIN,
-            crate::attachment::DROPPED,
-            crate::attachment::UNKNOWN,
-        ] {
+        let settled = [
+            new_group::CREATED,
+            new_group::PARTLY,
+            new_group::NO_ROOM,
+            invite::PARTIAL,
+            invite::ADDED,
+            invite::UNREAD,
+        ];
+        for advice in Self::DOUBTS.into_iter().chain(settled) {
             if shown.contains(advice) && !message.contains(advice) {
                 message.push(' ');
                 message.push_str(advice);
@@ -940,6 +994,11 @@ impl Model {
         }
     }
     fn enqueue_send(&mut self, peer: PeerId, force_silent: bool) {
+        // The message would open the chat again right after its deletion.
+        if self.removing(peer) {
+            self.warn("Дождитесь ответа о чате, прежде чем писать в него.");
+            return;
+        }
         let selected = self.send_options(peer);
         // Modal confirmation can arrive long after the time was selected.
         if let Err(error) = selected.check_schedule() {
@@ -1037,6 +1096,7 @@ impl Model {
                 request,
                 through,
                 failed: false,
+                whole: false,
             },
         );
         self.commands.push(Command::Read {
@@ -1237,14 +1297,16 @@ impl Model {
                 if auth != Auth::Authorized {
                     self.sync_delayed = false;
                     self.muting.clear();
+                    self.marking.clear();
                     crate::chats::forward::cancel(self);
+                    crate::chats::removal::cancel(self);
                     crate::chats::poll::cancel(self);
                     crate::chats::message_link::cancel(self);
-                    self.shot = None;
+                    crate::chats::shot::cancel(self);
                     if let Some(left) = crate::attachment::abandon(self)
                         && auth == Auth::Offline
                     {
-                        self.warn(left);
+                        self.fail_notice(left);
                     }
                     self.typing.clear();
                     self.incoming_call = None;
@@ -1271,6 +1333,9 @@ impl Model {
                 } else {
                     self.pages = Default::default();
                     self.suspend_contacts();
+                    self.profile.suspend();
+                    self.suspend_group(auth);
+                    self.suspend_invite(auth);
                     self.change = None;
                     self.details = None;
                     self.guard = Default::default();
@@ -1338,7 +1403,13 @@ impl Model {
                 "{} Вход не подтверждён в Oblique. Проверьте «Устройства» в Telegram.",
                 crate::errors::network(err)
             )),
-            Event::Contacts { request, contacts } => self.contacts_loaded(request, &contacts),
+            Event::Contacts { request, contacts } => {
+                self.contacts_loaded(request, &contacts);
+                self.refresh_group();
+                self.refresh_invite();
+            }
+            Event::GroupCreation { request, outcome } => self.group_creation(request, outcome),
+            Event::GroupInvitation { request, outcome } => self.group_invitation(request, outcome),
             Event::DialogsFailed { archived, error } => {
                 let page = &mut self.pages[usize::from(archived)];
                 if *page == DialogPage::Loading {
@@ -1352,9 +1423,11 @@ impl Model {
             }
             // Offline has dropped the timelines. A late background page or
             // read receipt must not replace a failed action's warning.
-            Event::HistoryFailed { error, .. } | Event::ReadFailed { error, .. }
-                if self.auth == Auth::Offline =>
-            {
+            Event::HistoryFailed { error, .. }
+            | Event::ReadFailed { error, .. }
+            | Event::Profile {
+                result: Err(error), ..
+            } if self.auth == Auth::Offline => {
                 self.late_page_failure(error);
             }
             // A fatal failure may follow the worker's offline transition.
@@ -1363,6 +1436,12 @@ impl Model {
             | Event::PeerDialogFailed { error, .. }
             | Event::DownloadFailed { error, .. }
             | Event::Muted {
+                result: Err(error), ..
+            }
+            | Event::UnreadMarked {
+                result: Err(error), ..
+            }
+            | Event::ChatRemoved {
                 result: Err(error), ..
             } if self.auth == Auth::Offline => self.network_error(error),
             Event::MessageLink {
@@ -1390,6 +1469,12 @@ impl Model {
             Event::PeerDialog { request, dialog } => self.found_dialog(request, dialog),
             Event::PeerDialogFailed { request, error } => self.lookup_failed(request, error),
             _ if self.auth != Auth::Authorized => (),
+            Event::Presence(changes) => return self.profile.told(changes),
+            Event::Profile {
+                request,
+                peer,
+                result,
+            } => return self.profile_answered(peer, request, result),
             Event::EditChecked { peer, id, request } => {
                 crate::actions::edit_checked(self, peer, id, request)
             }
@@ -1404,12 +1489,18 @@ impl Model {
                 request,
                 through,
             } => {
-                if self
+                if let Some(whole) = self
                     .reads
                     .get(&peer)
-                    .is_some_and(|r| !r.failed && r.request == request && r.through == through)
+                    .filter(|r| !r.failed && r.request == request && r.through == through)
+                    .map(|r| r.whole)
                 {
-                    self.inbox(peer, through, None);
+                    // The answer has no count, but what came later is known.
+                    let later = self.dialog(peer).filter(|_| whole).map(|d| {
+                        let known = self.recent.known_count(peer, through, d.unread as usize);
+                        known as u32
+                    });
+                    self.inbox(peer, through, later);
                 }
             }
             Event::Inbox {
@@ -1529,7 +1620,7 @@ impl Model {
                             self.change = None;
                         }
                     }
-                    dialog.group = Some(info);
+                    dialog.group = Some(profile::keep_size(dialog.group.as_deref(), info));
                     if dialog.archived == self.archived
                         && (included != self.dialog_filter.includes(dialog)
                             || (clear_preview && !self.filter_lower.is_empty()))
@@ -1590,20 +1681,17 @@ impl Model {
                 request,
                 error,
             } => self.find_failed(peer, request, error),
-            Event::DialogUnreadMark { peer, marked } => {
-                if let Some(&index) = self.indices.get(&peer)
-                    && !self.group_unavailable(peer)
-                {
-                    let dialog = &mut self.dialogs[index];
-                    let was_unread = has_unread(dialog);
-                    dialog.unread_mark = marked;
-                    if self.dialog_filter == DialogFilter::Unread
-                        && was_unread != has_unread(dialog)
-                    {
-                        self.refresh_filter_row(index);
-                    }
-                }
-            }
+            Event::DialogUnreadMark { peer, marked } => self.unread_marked(peer, marked),
+            Event::UnreadMarked {
+                request,
+                peer,
+                result,
+            } => self.finish_marking(request, peer, result),
+            Event::ChatRemoved {
+                request,
+                peer,
+                result,
+            } => crate::chats::removal::finished(self, request, peer, result),
             Event::Muted {
                 request,
                 peer,
@@ -1797,6 +1885,7 @@ impl Model {
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
         crate::chats::poll::revoke(self);
+        crate::chats::removal::revoke(self);
     }
 }
 
@@ -1849,6 +1938,49 @@ pub mod fixture {
             pinned: false,
             archived: false,
         }
+    }
+    /// A new group without messages. The nameless contact cannot be added.
+    #[cfg(any(test, feature = "lab"))]
+    pub fn group(request: u64, title: &str, people: &[PeerId]) -> oblique_telegram::GroupCreation {
+        use oblique_telegram::*;
+        let missing: Vec<_> = people
+            .iter()
+            .filter(|peer| peer.0 == 900_002)
+            .map(|&peer| NotAdded {
+                peer,
+                premium: false,
+            })
+            .collect();
+        let details = GroupDetails {
+            kind: GroupKind::Group,
+            // With the owner.
+            members: u32::try_from(people.len() - missing.len() + 1).ok(),
+            role: Some(GroupRole::Owner),
+            protected: false,
+            admin: Box::new([]),
+            personal: None,
+            defaults: None,
+            community: false,
+        };
+        GroupCreation::Created(Box::new(NewGroup {
+            dialog: Dialog {
+                group: Some(std::sync::Arc::new(GroupInfo::Active(details))),
+                peer: PeerId(-700_000 - request as i64),
+                title: title.into(),
+                ..contact_dialog(PeerId(900_002))
+            },
+            missing,
+        }))
+    }
+    /// Everyone joins but the nameless contact, whose settings forbid it.
+    #[cfg(feature = "lab")]
+    pub fn invitation(people: &[PeerId]) -> oblique_telegram::GroupInvitation {
+        use oblique_telegram::{GroupInvitation, InviteRefusal, Invited};
+        let told = |&peer: &PeerId| match peer.0 {
+            900_002 => (peer, Invited::Missed(InviteRefusal::Privacy)),
+            _ => (peer, Invited::Added),
+        };
+        GroupInvitation::Answered(people.iter().map(told).collect())
     }
     pub fn load_at(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId) {
         load_rows(model, dialogs, messages, peer, false);
@@ -1916,7 +2048,7 @@ pub mod fixture {
                 archived: i % 17 == 16,
             })
             .map(|mut row| {
-                use oblique_telegram::{GroupDetails, GroupInfo, GroupKind};
+                use oblique_telegram::{GroupDetails, GroupInfo, GroupKind, GroupRole};
                 if demo {
                     let kind = match row.peer.0 {
                         3 => GroupKind::Group,
@@ -1934,7 +2066,11 @@ pub mod fixture {
                         GroupInfo::Active(GroupDetails {
                             kind,
                             members: None,
-                            role: None,
+                            // Leaving has a different answer for an owner.
+                            role: Some(match kind {
+                                GroupKind::Supergroup => GroupRole::Owner,
+                                _ => GroupRole::Member,
+                            }),
                             protected: false,
                             admin: Box::new([]),
                             personal: None,
@@ -2121,6 +2257,11 @@ mod tests {
                     request: 2,
                     through: MessageId(3),
                     error,
+                },
+                Event::Profile {
+                    request: 4,
+                    peer: PeerId(1),
+                    result: Err(error),
                 },
                 Event::DialogsFailed {
                     archived: false,
@@ -3088,7 +3229,10 @@ mod tests {
             m.ingest(m.scope, unrelated);
             assert_eq!(m.pending.len(), 1);
         }
+        // The advice about something unknown is not over with this receipt.
+        m.warn(new_group::UNCERTAIN);
         m.ingest(m.scope, receipt(peer, 7, date));
+        assert!(m.error && m.notice.as_ref().unwrap().ends_with(new_group::UNCERTAIN));
         assert!(m.pending.is_empty());
         assert_eq!(m.timelines[&peer].rows.len(), rows);
         assert_eq!(m.dialog(peer).unwrap().preview, preview);

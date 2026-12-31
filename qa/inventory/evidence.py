@@ -104,6 +104,16 @@ def progress(features, project):
            "account-wide mute settings for the badges of chats without their own, scripted replies only")
     record("RPC.api.account.updateNotifySettings", "crates/telegram/src/mute_change.rs",
            "mute period of one chat with its other settings kept, scripted replies, no live acceptance")
+    record("RPC.api.messages.markDialogUnread", "crates/telegram/src/unread_change.rs",
+           "manual unread mark of one chat, counters untouched, scripted replies, no live acceptance")
+    record("RPC.api.messages.getChats RPC.api.channels.getChannels",
+           "crates/telegram/src/account/chat_removal.rs",
+           "fresh role and state of one group before it is left, scripted replies only")
+    record("RPC.api.messages.deleteChatUser RPC.api.channels.leaveChannel",
+           "crates/telegram/src/account/chat_removal.rs",
+           "own membership only after a confirmation, owners refused, scripted replies, no live acceptance")
+    record("RPC.api.messages.deleteHistory", "crates/telegram/src/account/chat_removal.rs",
+           "one private chat for this account only after a confirmation, scripted replies, no live acceptance")
     record("RPC.api.contacts.getContacts", "crates/telegram/src/contacts.rs",
            "read-only list in memory, search and opening a chat, scripted replies, no live acceptance")
     record("RPC.api.contacts.resolveUsername", "crates/telegram/src/people_search.rs",
@@ -113,6 +123,10 @@ def progress(features, project):
            "one confirmed person at a time, no note or phone number, scripted replies, no live acceptance")
     record("RPC.api.messages.getPeerDialogs", "crates/telegram/src/peer_dialog.rs",
            "one private chat opened from contacts or a name search, no folders or batches, scripted replies, no live acceptance")
+    record("RPC.api.messages.createChat", "crates/telegram/src/group_create.rs",
+           "one ordinary group of contacts, no timer or photo, scripted replies, no live acceptance")
+    record("RPC.api.messages.addChatUser RPC.api.channels.inviteToChannel", "crates/telegram/src/group_invite.rs",
+           "contacts added to a group after a confirmation, no invitation links, scripted replies, no live acceptance")
     record("RPC.api.messages.forwardMessages", "crates/telegram/src/forward.rs",
            "one attributed plain text forward after rechecking both direct chats, scripted replies only")
     record("RPC.api.channels.exportMessageLink", "crates/telegram/src/message_link.rs",
@@ -120,7 +134,10 @@ def progress(features, project):
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",
            "explicit UTF-8 saves or PNG and JPEG previews up to 256 KiB, no CDN or resume")
     record("RPC.api.users.getFullUser", "crates/telegram/src/documents.rs",
-           "direct chat protection checks for documents, message snapshots and forwarding, contact changes, synthetic replies")
+           "direct chat protection checks for documents, message snapshots and forwarding, contact changes, synthetic replies, "
+           "read-only details of the open chat in crates/telegram/src/profile.rs")
+    record("RPC.api.messages.getFullChat RPC.api.channels.getFullChannel", "crates/telegram/src/profile.rs",
+           "read-only details of the open chat, one request once they stay open, scripted replies, no live acceptance")
     record("RPC.api.updates.getDifference RPC.api.updates.getChannelDifference",
            "crates/telegram/src/account.rs", "gap recovery requests, live synchronization unverified")
     record("RPC.api.auth.logOut", "crates/telegram/src/account.rs", "explicit logout, live verification pending")

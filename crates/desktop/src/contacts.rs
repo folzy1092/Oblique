@@ -2,14 +2,16 @@
 //! Contact list, after MawGram 0.7.0 boxes/contacts_box.cpp. People are found
 //! by an exact public name, added and removed only after a confirmation.
 use crate::{
-    model::{Model, contacts::State},
+    model::{Model, contacts::State, new_group::Step},
     theme::Palette,
 };
 use eframe::egui::{self, Align2, FontId, Key, ScrollArea, Sense, Ui, pos2, vec2};
 use oblique_telegram::PeerId;
 
+pub mod invite;
 #[cfg(feature = "lab")]
 pub mod lab;
+pub mod new_group;
 mod search;
 #[cfg(test)]
 mod tests;
@@ -35,10 +37,18 @@ pub enum Choice {
 
 pub fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
     m.open_contacts();
+    if m.invite.step() != crate::model::invite::Step::Closed {
+        return invite::show(ui, m, p);
+    }
+    if m.new_group.step() != Step::Closed {
+        return new_group::show(ui, m, p);
+    }
     // The requested chat has arrived and nothing else was chosen since.
-    let mut choice = m.contacts.take_ready().map(Choice::Open);
+    let ready = m.contacts.take_ready().or_else(|| m.new_group.take_ready());
+    let mut choice = ready.map(Choice::Open);
     ui.heading("Контакты");
     let top = ui.cursor().top();
+    new_group::button(ui, m, p);
     if let Some((peer, error)) = m.contacts.refused() {
         let error = crate::errors::network(error);
         ui.colored_label(p.danger, format!("Не удалось открыть чат. {error}"));
