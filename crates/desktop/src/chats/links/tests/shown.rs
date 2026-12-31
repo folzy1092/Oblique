@@ -7,7 +7,7 @@ use eframe::egui::{FontData, FontDefinitions, FontFamily, FullOutput};
 const HEBREW: &str = "שלוםעולםטובמאודוברכהרבהכאן";
 
 impl Stand {
-    fn frame(&mut self) -> FullOutput {
+    pub(super) fn frame(&mut self) -> FullOutput {
         let input = RawInput {
             focused: true,
             time: Some(self.time),

@@ -115,9 +115,10 @@ impl Address {
         })
     }
 
-    /// Whether a text shows this address and no other one.
+    /// Whether a text shows this address and no other one. A date can be read
+    /// as a number of a computer.
     pub fn is(&self, text: &str) -> bool {
-        Self::page(text).is_some_and(|shown| shown.url == self.url)
+        Self::page(text).is_some_and(|shown| !shown.doubtful && shown.url == self.url)
     }
 }
 

@@ -201,6 +201,7 @@ impl Stand {
 
 const SHOWN: &str = "https://example.org/shown";
 
+mod clicks;
 mod kinds;
 
 #[test]
@@ -437,7 +438,7 @@ fn a_question_does_not_outlive_its_message_or_account() {
         s.click(link);
         assert!(s.m.links.question.is_some());
         let row = s.m.timelines[&PEER].rows[0].clone();
-        s.m.links.uncover(&row);
+        s.m.links.uncover(&row, 0.);
         match end {
             "deleted" => {
                 let ids = vec![MessageId(1)];

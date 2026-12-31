@@ -1147,6 +1147,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut forward_id = None;
     let mut link_id = None;
     let mut link_press = None;
+    let links_seen = m.links.seen(ui.ctx());
+    let menu_open = egui::Popup::is_any_open(ui.ctx());
     let mut uncover = None;
     let mut snapshot = None;
     let width = ui.available_width();
@@ -1374,11 +1376,17 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 None
             };
             let taken = pressed_spot.is_some();
+            // Such a click only closes the menu.
+            let pressed_spot = pressed_spot.filter(|_| !menu_open);
             match pressed_spot {
-                Some(rich_text::Spot::Link(index)) => link_press = Some((message.id, Some(index))),
+                Some(rich_text::Spot::Link(index)) if links_seen => {
+                    link_press = Some((message.id, Some(index)));
+                }
+                Some(rich_text::Spot::Link(_)) => (),
                 Some(rich_text::Spot::Spoiler) => uncover = Some(message.id),
                 // From the keyboard there is no point in the text.
                 None if response.clicked()
+                    && !taken
                     && !veiled
                     && response.interact_pointer_pos().is_none()
                     && state.action.is_none()
@@ -1400,7 +1408,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 None => None,
             };
             let response = match behind {
-                Some(address) => response.on_hover_text(address),
+                Some(address) => response.on_hover_text_at_pointer(address),
                 None => response,
             };
             let response = match state.hint.filter(|_| spot.is_none()) {
@@ -1624,7 +1632,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             t.rows.get(index.ok()?)
         })
     {
-        m.links.uncover(row);
+        m.links.uncover(row, ui.input(|i| i.time));
         ui.ctx().request_repaint();
     }
     if let Some((id, index)) = link_press {

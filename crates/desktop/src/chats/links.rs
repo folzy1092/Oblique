@@ -27,6 +27,8 @@ pub(crate) struct Links {
     chosen: Vec<Address>,
     opening: Vec<Opening>,
     covers: Covers,
+    /// When the last spoiler has been opened.
+    uncovered_at: Option<f64>,
     /// Gets the keyboard back when the question has gone.
     focus: Option<Id>,
 }
@@ -69,9 +71,14 @@ impl Link {
             _ => return None,
         };
         let seen = !matches!(mark.style, Style::Hidden(_));
+        // The author can put the mark on a part of a longer address.
+        let std::ops::Range { start, end } = mark.range();
+        let ends = |c: Option<char>| c.is_none_or(char::is_whitespace);
+        let whole =
+            ends(row.text[..start].chars().next_back()) && ends(row.text[end..].chars().next());
         let clear = page
             .as_ref()
-            .is_some_and(|page| !page.doubtful && (seen || page.is(words)));
+            .is_some_and(|page| !page.doubtful && (seen || whole && page.is(words)));
         Some(Self {
             address: address.trim().to_owned(),
             unclear: !clear,
@@ -100,12 +107,21 @@ impl Links {
             && self.covers.open.get(&key) == Some(&self.covers.revision(row))
     }
 
-    pub fn uncover(&mut self, row: &Message) {
+    pub fn uncover(&mut self, row: &Message, now: f64) {
+        self.uncovered_at = Some(now);
         if self.covers.open.len() >= COVERS {
             self.covers.open.clear();
         }
         let revision = self.covers.revision(row);
         self.covers.open.insert((row.peer, row.id), revision);
+    }
+
+    /// The second press of a double click on a cover would open a link which
+    /// nobody has seen yet.
+    pub fn seen(&self, ctx: &Context) -> bool {
+        let now = ctx.input(|i| i.time);
+        let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+        self.uncovered_at.is_none_or(|at| now - at > delay)
     }
 
     /// A lost connection. The person still knows what they have uncovered.
@@ -208,7 +224,13 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
     let settled = now - since > ctx.options(|o| o.input_options.max_double_click_delay);
     let (mut closed, mut copied, mut chosen) = (false, false, None);
     let id = Id::unique(("message-links", question.scope, question.peer));
-    let dialog = egui::Modal::new(id).show(ctx, |ui| {
+    // The system can have another theme than Oblique.
+    let frame = egui::Frame::new()
+        .fill(p.surface)
+        .corner_radius(p.round)
+        .inner_margin(14);
+    let dialog = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
+        p.apply(ui);
         ui.set_width((ctx.content_rect().width() - 64.).clamp(210., 440.));
         let links = &question.links;
         let one = links.len() == 1;
