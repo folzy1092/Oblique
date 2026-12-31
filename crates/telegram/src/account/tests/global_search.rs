@@ -137,6 +137,48 @@ async fn every_found_chat_gives_its_row_with_title_and_author() {
     assert_eq!(&*speaker.name, "Анна");
 }
 
+/// The server can send the account of the administrator all the same, also with
+/// a post which was forwarded from elsewhere.
+#[tokio::test]
+async fn a_found_post_of_a_channel_which_hides_its_authors_never_names_them() {
+    let post = |id, forwarded: bool| {
+        at(t::PeerChannel { channel_id: 72 }, id, |m| {
+            m.post = true;
+            m.from_id = Some(t::PeerUser { user_id: 7 }.into());
+            let mut header = crate::authors::tests::header();
+            header.from_id = Some(t::PeerChannel { channel_id: 71 }.into());
+            m.fwd_from = forwarded.then(|| header.into());
+        })
+    };
+    let in_group = at(t::PeerChannel { channel_id: 71 }, 7, |m| {
+        m.from_id = Some(t::PeerUser { user_id: 7 }.into());
+    });
+    let hides = channel(72, |c| {
+        (c.megagroup, c.broadcast, c.signatures) = (false, true, true);
+    });
+    let rows = vec![post(9, false), post(8, true), in_group];
+    let answer = page(rows, None, vec![channel(71, |_| ()), hides]);
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, Ok(answer))])).await;
+    c.command(ask(1, None, &Arc::new(()))).await.unwrap();
+    let mut told = std::iter::from_fn(|| events.try_recv().ok());
+    let answer = told.find(|event| matches!(event, Event::GlobalSearch { .. }));
+    let (_, rows, _) = found(answer.unwrap());
+    let named = |row: &crate::FoundMessage| {
+        let byline = &row.message.byline;
+        let mut names = byline.author.iter().chain(&byline.speaker);
+        names.any(|author| &*author.name == "Local fixture")
+    };
+    let heads = rows
+        .iter()
+        .map(|row| row.message.head().who != crate::Who::Nobody);
+    assert_eq!(heads.collect::<Vec<_>>(), [false, false, true]);
+    assert_eq!(
+        rows.iter().map(named).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+}
+
 /// The rows of the first page still name her, so the window has to know.
 #[tokio::test]
 async fn a_page_which_says_that_a_channel_hides_its_authors_is_told_before_its_rows() {
