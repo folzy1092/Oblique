@@ -428,6 +428,10 @@ pub struct Model {
     send_options: HashMap<PeerId, SendOptions>,
     reconnect: reconnect::Reconnect,
     next_sends: next_send::NextSends,
+    /// The pointer has just opened this chat, and its composer comes next.
+    pub(crate) take_focus: Option<PeerId>,
+    /// It has got the focus from there, and nobody has written in it yet.
+    pub(crate) lent_focus: Option<PeerId>,
     pairs: paired_drafts::Pairs,
     pub send_requested: HashMap<PeerId, Sending>,
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
@@ -507,6 +511,8 @@ impl Model {
             send_options: HashMap::new(),
             reconnect: Default::default(),
             next_sends: Default::default(),
+            take_focus: None,
+            lent_focus: None,
             pairs: Default::default(),
             send_requested: HashMap::new(),
             draft_versions: HashMap::new(),

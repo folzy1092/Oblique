@@ -644,3 +644,97 @@ fn a_break_loses_neither_a_text_nor_sends_one_twice() {
     assert_eq!(s.m.draft_pair(PEER), Some(("два", "три")));
 }
 
+/// Clicks on the first place where the list shows this chat.
+fn click_chat(s: &mut Stand, peer: PeerId, touch: bool) {
+    let title = s.m.dialog(peer).unwrap().title.clone();
+    let mut out = s.pass(vec![]);
+    out.textures_delta.clear();
+    let pos = out.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(t) if t.galley.text().contains(&title) => {
+            Some(crate::text_layout_bounds(t).center())
+        }
+        _ => None,
+    });
+    let pos = pos.unwrap();
+    for pressed in [true, false] {
+        let mut events = vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        if touch {
+            events.push(Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase: if pressed {
+                    egui::TouchPhase::Start
+                } else {
+                    egui::TouchPhase::End
+                },
+                pos,
+                force: None,
+            });
+        }
+        s.draw(events);
+    }
+}
+
+#[test]
+fn a_chat_opened_with_the_mouse_takes_the_next_words() {
+    let other = PeerId(2);
+    let mut s = stand(true, "");
+    click_chat(&mut s, other, false);
+    assert_eq!(s.m.primary, Some(other));
+    s.draw(vec![text("Привет")]);
+    assert_eq!(s.m.composer(other), "Привет");
+    assert_eq!(s.m.composer(PEER), "");
+
+    // The keys of the list go on from there, as long as nothing is written.
+    let mut s = stand(true, "");
+    click_chat(&mut s, other, false);
+    s.draw(vec![press(Key::ArrowDown, Modifiers::ALT)]);
+    let next = s.m.primary.unwrap();
+    assert!(next != other && next != PEER);
+    let row = chat_keys::row_id(s.m.scope, next);
+    assert!(s.ctx.memory(|mem| mem.has_focus(row)));
+    s.m.drafts.insert(other.0, "Черновик".into());
+    click_chat(&mut s, other, false);
+    s.draw(vec![press(Key::ArrowDown, Modifiers::ALT)]);
+    assert_eq!(s.m.primary, Some(other));
+}
+
+#[test]
+fn an_opened_chat_leaves_the_focus_where_it_belongs() {
+    let other = PeerId(2);
+    let focus = |s: &Stand| s.ctx.memory(|mem| mem.focused());
+    // A finger may only want to read.
+    let mut s = stand(true, "");
+    click_chat(&mut s, other, true);
+    assert_eq!((s.m.primary, focus(&s)), (Some(other), None));
+    // Nobody can write here.
+    let mut s = stand(true, "");
+    let index = s.m.dialogs.iter().position(|d| d.peer == other).unwrap();
+    s.m.dialogs[index].group = Some(std::sync::Arc::new(
+        oblique_telegram::GroupInfo::Unavailable,
+    ));
+    click_chat(&mut s, other, false);
+    assert_eq!((s.m.primary, focus(&s)), (Some(other), None));
+    // A field which was not on the screen in time does not get it later.
+    let mut s = stand(true, "");
+    s.m.take_focus = Some(other);
+    s.draw(vec![]);
+    s.m.open(other);
+    s.draw(vec![]);
+    assert_ne!(focus(&s), Some(composer_id(s.m.scope, other)));
+    // The search was left open in this chat.
+    let mut s = stand(true, "");
+    let search = chat_keys::search_id(s.m.scope, other);
+    chat_keys::show_search(&s.ctx, s.m.scope, other, true);
+    s.ctx.memory_mut(|mem| mem.surrender_focus(search));
+    click_chat(&mut s, other, false);
+    assert_eq!((s.m.primary, focus(&s)), (Some(other), Some(search)));
+}

@@ -906,7 +906,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     }
     if let Some((peer, pointer)) = picked {
         if pointer {
-            m.open(peer);
+            chat_keys::open_by_pointer(ui.ctx(), m, peer);
         } else {
             chat_keys::open_passive(m, peer);
         }
@@ -1807,6 +1807,7 @@ fn pane(
                                     return None;
                                 }
                             }
+                            chat_keys::settle_focus(ui, m, peer);
                             let transient = m.guard.transient(peer);
                             let awaiting = m.awaiting_submission(peer);
                             if was_transient || transient || awaiting {
@@ -2011,7 +2012,7 @@ pub fn render(
                 });
                 if let Some((peer, pointer)) = pick {
                     if pointer {
-                        m.open(peer);
+                        chat_keys::open_by_pointer(ui.ctx(), m, peer);
                     } else {
                         chat_keys::open_passive(m, peer);
                     }
@@ -2093,6 +2094,7 @@ pub fn render(
     }
     let mut route = pane(ui, m, peer, false, &mut style, s, split).or(route);
     crate::attachment::show_preview(ui.ctx(), m, split, p.streamer);
+    m.take_focus = None;
     details::modal(ui.ctx(), m, p, split, panel);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split, p.streamer);
