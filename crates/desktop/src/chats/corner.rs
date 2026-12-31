@@ -30,8 +30,8 @@ pub struct Return {
     pub answer: MessageId,
     place: Option<(MessageId, f32)>,
     room: Room,
-    /// How much of the answer was below the lower edge.
-    cut: f32,
+    /// How much of the answer was above the lower edge.
+    seen: f32,
 }
 
 /// The bubbles are at most so wide, and the history is so high.
@@ -76,8 +76,8 @@ pub(super) struct View<'a> {
     pub count: Option<&'a str>,
     /// For the bubbles.
     pub width: f32,
-    /// A click belongs to something else: it is the second one of a double
-    /// click, or it closes a menu.
+    /// A click belongs to something else: it is the second one on a header, or
+    /// it closes a menu.
     pub deaf: bool,
 }
 
@@ -85,20 +85,28 @@ fn index(t: &Timeline, id: MessageId) -> Option<usize> {
     t.rows.binary_search_by_key(&id.0, |row| row.id.0).ok()
 }
 
-/// Whether the end is far. A photograph below the view which has not been
-/// drawn since the last change still counts as one line of text.
+/// Whether the end is far. What stands below the view and has not been drawn
+/// since the last change still counts as one line of text.
 fn far(t: &Timeline, bottom: f32, view: &View) -> bool {
     let mut left = view.content - bottom;
     let mut i = t.rows.len();
     while left <= AFTER && i > 0 && t.heights.top(i - 1) >= bottom {
         i -= 1;
         let known = t.heights.top(i + 1) - t.heights.top(i);
-        if let Some(picture) = photo::of(&t.rows[i]) {
-            let whole = photo::area(picture.size(), view.width, 0., None).y;
-            left += (whole - known).max(0.);
+        let row = &t.rows[i];
+        let mut whole = least(&row.text, view.width);
+        if let Some(picture) = photo::of(row) {
+            whole += photo::area(picture.size(), view.width, 0., None).y;
         }
+        left += (whole - known).max(0.);
     }
     left > AFTER
+}
+
+/// A text of narrow letters is at least so high.
+fn least(text: &str, width: f32) -> f32 {
+    let lines = |line: &str| (line.chars().count() as f32 * 5. / width).ceil().max(1.);
+    text.lines().map(lines).sum::<f32>() * 16.
 }
 
 pub(super) fn show(ui: &Ui, t: &mut Timeline, view: &View, p: &Palette) -> Option<Way> {
@@ -245,13 +253,13 @@ impl Timeline {
         }
         let place = self.anchor;
         let y = place.and_then(|place| self.offset(place));
-        let end = index(self, answer).map(|i| self.heights.top(i + 1));
-        let cut = y.zip(end).map_or(0., |(y, end)| end - y - room.height);
+        let row = index(self, answer).map(|i| (self.heights.top(i), self.heights.top(i + 1)));
+        let seen = |(y, (top, end)): (f32, (f32, f32))| end.min(y + room.height) - top;
         self.returns.places.push(Return {
             answer,
             place,
             room,
-            cut: cut.max(0.),
+            seen: y.zip(row).map_or(0., seen).max(0.),
         });
     }
 
@@ -263,20 +271,23 @@ impl Timeline {
     pub(super) fn go_back(&mut self, back: Return, room: Room) {
         self.returns.reached(back.answer);
         // In another width the same offset would show other rows.
-        if let Some(y) = back.place.and_then(|place| self.offset(place))
+        if let Some(place) = back.place.filter(|(id, _)| index(self, *id).is_some())
             && room.width == back.room.width
-            && let Some(i) = index(self, back.answer)
         {
+            // The rows between may not have been measured yet, so whether the
+            // answer is there can only be seen after the next frame.
             self.returns.landing = Some((back, TRIES));
-            self.show_at(self.with_answer(i, y, &back, room.height));
+            self.begin_at(place.0);
+            self.anchor = Some(place);
         }
     }
 
     /// Next to `y`, but with as much of the answer as there was. The history
     /// can be lower now, or the rows between longer.
     fn with_answer(&self, i: usize, y: f32, back: &Return, height: f32) -> f32 {
-        let end = self.heights.top(i + 1) - back.cut;
-        y.max(end - height).min(self.heights.top(i))
+        let top = self.heights.top(i);
+        // It could have begun above the view.
+        y.max((top + back.seen - height).min(top))
     }
 
     fn show_at(&mut self, y: f32) {

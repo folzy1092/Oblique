@@ -209,7 +209,7 @@ fn it_leads_to_the_new_messages_first() {
 }
 
 #[test]
-fn the_second_press_of_a_double_click_does_nothing_else() {
+fn both_presses_of_a_double_click_belong_to_the_button() {
     let mut x = Stand::long(vec![
         message(3, "Начало"),
         answer(30, 3, None),
@@ -223,10 +223,9 @@ fn the_second_press_of_a_double_click_does_nothing_else() {
         x.at(at, PointerButton::Primary);
     }
     x.settle();
-    // One step back, and no answer to a row which has come under the pointer.
-    assert_eq!(x.found(), Some(30));
-    assert_eq!(x.says().as_deref(), Some(BACK));
-    x.press_corner(Modifiers::NONE);
+    // Two steps back, and no answer to a row which has come under the pointer.
+    assert_eq!(x.found(), Some(58));
+    assert_eq!(x.says(), None);
     x.at(at, PointerButton::Primary);
     assert!(x.m.replies.is_empty());
 }
@@ -347,12 +346,13 @@ fn a_click_on_the_number_belongs_to_the_button() {
     let (_, number, _) = numbers.next_back().unwrap();
     let at = number.center_top();
     x.draw(vec![Event::PointerMoved(at)]);
-    for _ in 0..2 {
-        x.at(at, PointerButton::Primary);
-    }
+    x.at(at, PointerButton::Primary);
     x.settle();
-    assert!(x.m.replies.is_empty());
     assert!(x.text("Строка 31, она довольно длинная").unwrap().top() < 200.);
+    // The new messages are on the screen, so the next press leads to the end.
+    x.at(at, PointerButton::Primary);
+    x.settle();
+    assert!(x.at_end() && x.m.replies.is_empty());
 }
 
 #[test]
@@ -406,6 +406,155 @@ fn photographs_below_keep_the_button() {
     assert_eq!(x.says().as_deref(), Some(LAST));
     x.press_corner(Modifiers::NONE);
     assert!(x.at_end() && x.says().is_none());
+}
+
+/// Fifty rows above the first one.
+fn older(x: &mut Stand) {
+    let older = (51..=100).map(|id| message(id, &format!("Строка {id}")));
+    let t = x.m.timelines.get_mut(&PEER).unwrap();
+    t.page(PEER, older.collect());
+    x.settle();
+}
+
+/// The rows from the question on. Those at the end have another height than the
+/// one which they count for before they are drawn.
+fn after_a_question(kind: &str, reply: i32) -> Vec<Message> {
+    let row = |id: i32| {
+        let line = format!("Строка {id}");
+        match kind {
+            _ if id == 103 => message(id, "Вопрос"),
+            _ if id == reply => answer(id, 103, None),
+            "photographs" if id > 140 => photo(message(id, &line)),
+            "texts" if id > 140 => message(id, &format!("{line} {}", "слово ".repeat(120))),
+            _ => message(id, &line),
+        }
+    };
+    (101..=160).map(row).collect()
+}
+
+/// The rows of the older page make all heights unknown again.
+#[test]
+fn the_way_back_ends_in_the_same_place_after_an_older_page() {
+    for kind in ["lines", "photographs", "texts"] {
+        let mut tried = 0;
+        for up in (0..1400).step_by(70) {
+            let mut x = Stand::new(after_a_question(kind, 156));
+            for _ in 0..up / 280 {
+                x.wheel(280.);
+            }
+            x.wheel((up % 280) as f32);
+            let asks = |r: &Rect| r.top() > 100. && r.bottom() < 600.;
+            if !x.texts("Вопрос").last().is_some_and(asks) {
+                continue;
+            }
+            tried += 1;
+            let before = x.rows();
+            header(&mut x, "Вопрос");
+            assert_eq!(x.found(), Some(103));
+            older(&mut x);
+            x.press_corner(Modifiers::NONE);
+            let after = x.rows();
+            assert_eq!(after.len(), before.len(), "{kind} {up}");
+            for ((text, at), (same, was)) in after.iter().zip(&before) {
+                assert!(
+                    text == same && (at.top() - was.top()).abs() < 1.5,
+                    "{kind} {up}"
+                );
+            }
+        }
+        assert!(tried > 1, "{kind} {tried}");
+    }
+}
+
+#[test]
+fn an_answer_which_began_above_the_view_is_there_again() {
+    let mut tried = 0;
+    for up in (0..160).step_by(4) {
+        let mut x = Stand::new(after_a_question("lines", 140));
+        x.wheel(200.);
+        x.wheel(140. + up as f32);
+        let Some(at) = x.texts("Вопрос").pop() else {
+            continue;
+        };
+        let before = x.rows();
+        x.draw(vec![Event::PointerMoved(at.center())]);
+        x.at(at.center(), PointerButton::Primary);
+        x.settle();
+        if x.found() != Some(103) {
+            continue;
+        }
+        x.press_corner(Modifiers::NONE);
+        assert_eq!(x.rows(), before, "{up}");
+        tried += 1;
+    }
+    assert!(tried > 3, "{tried}");
+}
+
+/// An older page and a lower view, and a part of the answer was not seen.
+#[test]
+fn a_long_answer_is_seen_again_in_a_lower_view() {
+    let mut tried = 0;
+    for up in (0..700).step_by(70) {
+        let mut rows = after_a_question("lines", 156);
+        let i = rows.iter().position(|row| row.id.0 == 156).unwrap();
+        rows[i].text = format!("Ответ 156 {}", "слово ".repeat(60));
+        let mut x = Stand::new(rows);
+        x.wheel(up as f32);
+        let whole = |x: &Stand| x.whole.iter().any(|text| text == "Вопрос");
+        if !whole(&x) {
+            continue;
+        }
+        header(&mut x, "Вопрос");
+        if x.found() != Some(103) {
+            continue;
+        }
+        x.size.y = 420.;
+        x.settle();
+        older(&mut x);
+        x.press_corner(Modifiers::NONE);
+        assert_eq!(x.found(), Some(156));
+        assert!(whole(&x), "{up}");
+        tried += 1;
+    }
+    assert!(tried > 3, "{tried}");
+}
+
+/// Each quick press of the button is a step. A header takes only the first.
+#[test]
+fn quick_presses_walk_the_whole_chain() {
+    let chain = [3, 15, 27, 39, 58];
+    let mut rows = vec![message(3, "Начало")];
+    rows.extend(chain.windows(2).map(|w| answer(w[1], w[0], None)));
+    let mut x = Stand::long(rows);
+    for line in ["Ответ 39", "Ответ 27", "Ответ 15", "Начало"] {
+        header(&mut x, line);
+    }
+    assert_eq!(x.found(), Some(3));
+    let at = x.corner().unwrap().1.center();
+    x.draw(vec![Event::PointerMoved(at)]);
+    let mut seen = vec![];
+    for _ in 0..3 {
+        x.at(at, PointerButton::Primary);
+        seen.push(x.found());
+    }
+    assert_eq!(seen, [Some(15), Some(27), Some(39)]);
+}
+
+#[test]
+fn long_texts_below_keep_the_button() {
+    for long in 2..=6 {
+        let row = |id| match id > 150 - long {
+            true => message(id, &format!("Строка {id} {}", "слово ".repeat(120))),
+            false => message(id, &format!("Строка {id}")),
+        };
+        let mut x = Stand::new((101..=150).map(row).collect());
+        for _ in 0..6 + long * 2 {
+            x.wheel(200.);
+        }
+        assert_eq!(x.says().as_deref(), Some(LAST), "{long}");
+        older(&mut x);
+        assert_eq!(x.says().as_deref(), Some(LAST), "{long}");
+    }
 }
 
 #[test]

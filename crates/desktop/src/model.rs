@@ -417,9 +417,6 @@ pub struct Model {
     pub(crate) links: crate::chats::links::Links,
     /// Private chats whose messages may only be read, by `Event::Sharing`.
     pub(crate) closed_sharing: HashSet<PeerId>,
-    /// They were, before this worker, which has not spoken of them yet. Their
-    /// notifications still keep the words.
-    once_closed: HashSet<PeerId>,
     /// Which notifications may sound, by `Event::Sounds`.
     sounds: HashMap<oblique_telegram::Whose, bool>,
     reader: whole_list::Reader,
@@ -514,7 +511,6 @@ impl Model {
             loads: Default::default(),
             links: Default::default(),
             closed_sharing: HashSet::new(),
-            once_closed: HashSet::new(),
             sounds: HashMap::new(),
             reader: Default::default(),
             typing: Default::default(),
@@ -1184,9 +1180,7 @@ impl Model {
         };
         let text = self.composer(peer).to_owned();
         self.next_sends.forget(peer);
-        if self.next_sends.made_up(peer) {
-            self.drop_advice(next_send::LEFT);
-        }
+        self.made_up(peer);
         self.next_request += 1;
         let request = self.next_request;
         let reply_to = self.replies.get(&peer).copied();
@@ -1243,6 +1237,9 @@ impl Model {
             // The first persistent text stays in drafts until staging. Its
             // identity is independent of the bytes typed into the next field.
             submitted.replaced = !submitted.persistent || self.resume.view.second(peer).is_some();
+        }
+        if self.composer(peer).trim().is_empty() {
+            self.made_up(peer);
         }
     }
     pub fn read_failed(&self, peer: PeerId) -> bool {
@@ -1485,15 +1482,15 @@ impl Model {
     }
 
     /// What a worker tells only when it changes. Another worker begins anew.
+    /// A chat which was closed for sharing stays so until it says otherwise.
     pub(crate) fn forget_facts(&mut self) {
-        self.once_closed.extend(self.closed_sharing.drain());
         self.sounds.clear();
     }
 
     /// Another account begins, or nobody is signed in.
     pub(crate) fn forget_account_facts(&mut self) {
         self.forget_facts();
-        self.once_closed.clear();
+        self.closed_sharing.clear();
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1733,7 +1730,6 @@ impl Model {
                         self.closed_sharing.insert(peer);
                     } else {
                         self.closed_sharing.remove(&peer);
-                        self.once_closed.remove(&peer);
                     }
                 }
             }
