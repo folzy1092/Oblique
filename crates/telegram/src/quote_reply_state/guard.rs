@@ -18,10 +18,18 @@ pub(crate) struct Guard {
     digest: [u8; 32],
 }
 
-fn fingerprint(salt: &[u8; 32], peer: PeerId, row: &t::Message) -> [u8; 32] {
+fn fingerprint(
+    salt: &[u8; 32],
+    peer: PeerId,
+    row: &t::Message,
+    offset: i32,
+    length: i32,
+) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"oblique-quote-v1\0");
     hash.update(salt);
+    hash.update(offset.to_le_bytes());
+    hash.update(length.to_le_bytes());
     hash.update(peer.0.to_le_bytes());
     hash.update(row.id.to_le_bytes());
     hash.update(row.date.to_le_bytes());
@@ -86,7 +94,7 @@ impl Guard {
             offset,
             length,
             salt,
-            digest: fingerprint(&salt, peer, row),
+            digest: fingerprint(&salt, peer, row, offset, length),
         };
         if !guard.valid() || slice(&row.message, offset, length).is_none_or(|s| s.trim().is_empty())
         {
@@ -115,12 +123,53 @@ impl Guard {
         id: MessageId,
         row: &t::Message,
     ) -> Result<e::InputReplyTo, Failure> {
-        if !self.valid() || row.id != id.0 || fingerprint(&self.salt, peer, row) != self.digest {
+        if !self.valid()
+            || row.id != id.0
+            || fingerprint(&self.salt, peer, row, self.offset, self.length) != self.digest
+        {
             return Err(Failure::Changed);
         }
         let text = slice(&row.message, self.offset, self.length)
             .filter(|s| !s.trim().is_empty())
             .ok_or(Failure::Changed)?;
         Ok(super::wire::fields(id, text, self.offset))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use grammers_client::tl::Deserializable;
+    #[test]
+    fn valid_but_altered_durable_range_cannot_change_quote() {
+        let mut bare = vec![0; 8];
+        bare.extend_from_slice(&9i32.to_le_bytes());
+        let peer: e::Peer = t::PeerUser { user_id: 42 }.into();
+        bare.extend_from_slice(&peer.to_bytes());
+        bare.extend_from_slice(&123i32.to_le_bytes());
+        bare.extend_from_slice(&"😀 abc".to_owned().to_bytes());
+        let row = t::Message::from_bytes(&bare).unwrap();
+        let original = Guard::new(PeerId(42), &row, 3, 3).unwrap();
+        assert!(original.reply(PeerId(42), MessageId(9), &row).is_ok());
+        let changed = Guard {
+            offset: 4,
+            length: 2,
+            ..original
+        };
+        assert!(changed.valid());
+        assert!(matches!(
+            changed.reply(PeerId(42), MessageId(9), &row),
+            Err(Failure::Changed)
+        ));
+        let changed = Guard {
+            offset: 3,
+            length: 2,
+            ..original
+        };
+        assert!(changed.valid());
+        assert!(matches!(
+            changed.reply(PeerId(42), MessageId(9), &row),
+            Err(Failure::Changed)
+        ));
     }
 }
