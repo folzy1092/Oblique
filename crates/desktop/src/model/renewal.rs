@@ -3,7 +3,7 @@
 //! history go over them from the end, and what they have covered is confirmed.
 //! There is one store of rows, so a live edit, a deletion or a timer meets the
 //! old ones as well.
-use super::{Command, Message, MessageId, Model, PeerId, Timeline, content};
+use super::{Command, Message, MessageId, Model, PeerId, Timeline, content, held::Waits};
 use std::time::{Duration, Instant};
 
 /// How many pages are asked without the person.
@@ -53,6 +53,11 @@ impl Timeline {
         self.renewal.as_ref().is_none_or(|renewal| {
             id.0 > renewal.kept.0 || renewal.from.is_some_and(|from| id.0 >= from)
         })
+    }
+
+    /// As `Model::waits_for`, for a chat which waits for this.
+    pub(crate) fn waits_for(&self, chat: Option<Waits>, id: MessageId) -> Option<Waits> {
+        chat.or_else(|| (!self.confirmed(id)).then_some(Waits::Message))
     }
 
     /// Whether a receipt for this message would cover others which the person

@@ -237,7 +237,7 @@ fn the_keyboard_goes_back_when_the_break_closes_a_question() {
 }
 
 #[test]
-fn a_photograph_does_not_say_that_it_is_being_loaded_without_a_connection() {
+fn a_photograph_says_what_it_waits_for() {
     let file = oblique_telegram::PictureFile::lab(b'x', 800, 600, 10_000);
     let picture = oblique_telegram::Picture::lab_with_files(5, (800, 600), &[], false, &[file]);
     let mut s = stand(300);
@@ -252,10 +252,14 @@ fn a_photograph_does_not_say_that_it_is_being_loaded_without_a_connection() {
             s.frame(vec![]);
             std::thread::sleep(Duration::from_millis(100));
         }
-        let words = ["Загрузка…", crate::model::held::OFFLINE];
+        let words = ["Загрузка…", crate::model::held::OFFLINE, "Не обновлено"];
         words.map(|word| s.find(word).is_some())
     };
-    assert_eq!(says(&mut s), [true, false]);
+    assert_eq!(says(&mut s), [true, false, false]);
     s.cut();
-    assert_eq!(says(&mut s), [false, true]);
+    assert_eq!(says(&mut s), [false, true, false]);
+    // Nor above a hole, where nothing asks for the picture of an old message.
+    s.back(600);
+    s.serve_all();
+    assert_eq!(says(&mut s), [false, false, true]);
 }

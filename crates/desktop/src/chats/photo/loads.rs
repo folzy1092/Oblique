@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The photographs on the screen in full: which are asked for, how they are
 //! decoded, and how long they stay. Nothing of them is written to a disk.
-use crate::model::held::OFFLINE;
+use crate::model::held::{OFFLINE, Waits};
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions, Vec2, vec2};
 use image::{DynamicImage, ImageDecoder, Limits, codecs::jpeg::JpegDecoder};
 use oblique_telegram::{
@@ -45,8 +45,8 @@ fn key(picture: &Picture) -> Key {
 pub(crate) struct Loads {
     /// Only after a click. The small photographs of people come anyway.
     pub by_hand: bool,
-    /// The connection is lost, so nothing comes.
-    pub closed: bool,
+    /// Why nothing is asked for the next row which is drawn.
+    pub(crate) waits: Option<Waits>,
     frame: u64,
     /// Pictures drawn in this frame.
     places: usize,
@@ -168,7 +168,7 @@ impl Photo {
         &self,
         (covered, clicked): (bool, bool),
         by_hand: bool,
-        closed: bool,
+        waits: Option<Waits>,
         crowded: bool,
         now: Instant,
     ) -> State {
@@ -227,15 +227,24 @@ impl Photo {
                 "Нажмите, чтобы загрузить фотографию.",
             ),
             None if now.saturating_duration_since(self.since) < SLOW => State::default(),
-            None if closed => State {
-                word: Some(OFFLINE),
-                hint: Some("Фотография загрузится, когда вернётся соединение."),
-                ..Default::default()
-            },
-            None => State {
-                word: Some("Загрузка…"),
-                ..Default::default()
-            },
+            None => {
+                let (word, hint) = match waits {
+                    None => ("Загрузка…", None),
+                    Some(Waits::Connection) => {
+                        let hint = "Фотография загрузится, когда вернётся соединение.";
+                        (OFFLINE, Some(hint))
+                    }
+                    Some(_) => {
+                        let hint = "Фотография загрузится, когда обновится её сообщение.";
+                        ("Не обновлено", Some(hint))
+                    }
+                };
+                State {
+                    word: Some(word),
+                    hint,
+                    ..Default::default()
+                }
+            }
         }
     }
 }
@@ -333,7 +342,7 @@ impl Loads {
         let pixels = pixels(picture, area * ctx.pixels_per_point());
         let place = self.places;
         self.places += 1;
-        let (frame, by_hand, closed) = (self.frame, self.by_hand, self.closed);
+        let (frame, by_hand, waits) = (self.frame, self.by_hand, self.waits);
         let crowded = self.crowded;
         let photo = self.photos.entry(key(picture)).or_insert_with(|| Photo {
             picture: Arc::downgrade(picture),
@@ -370,7 +379,7 @@ impl Loads {
         let covered = picture.spoiler && !open;
         photo.plain = !covered || photo.plain && photo.frame == frame;
         (photo.frame, photo.drawn) = (frame, now);
-        let state = photo.state((covered, open), by_hand, closed, crowded, now);
+        let state = photo.state((covered, open), by_hand, waits, crowded, now);
         let texture = photo.texture.as_ref().filter(|_| !covered);
         (texture.map(|(_, texture)| texture), state)
     }

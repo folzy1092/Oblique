@@ -106,8 +106,10 @@ impl Model {
     /// The same for one message of an open chat. During the break it can have
     /// been changed or deleted.
     pub(crate) fn waits_for(&self, peer: PeerId, id: MessageId) -> Option<Waits> {
-        let message = || (!self.confirmed(peer, id)).then_some(Waits::Message);
-        self.waits(peer).or_else(message)
+        let Some(t) = self.timelines.get(&peer) else {
+            return self.offline().or(Some(Waits::Message));
+        };
+        t.waits_for(self.waits(peer), id)
     }
 
     /// Somebody has asked for something which has to wait. Nothing repeats it.

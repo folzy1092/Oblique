@@ -1488,6 +1488,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 } else if rect.intersect(visible).is_positive() {
                     // Not while only its long caption is on the screen.
                     let row = (peer, message.id);
+                    m.loads.waits = t.waits_for(waits, message.id);
                     (sharp, state) = m.loads.draw(ui.ctx(), row, picture, rect.size());
                 }
             }
@@ -1673,9 +1674,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     link_press = Some((message.id, Some(index)));
                 }
                 const VEILED: &str = "Сообщения этого чата скрыты режимом стримера.";
-                // As `Model::waits_for`.
-                let old = (!t.confirmed(message.id)).then_some(Waits::Message);
-                let waits = waits.or(old);
+                let waits = t.waits_for(waits, message.id);
                 let ready = waits.is_none();
                 let veil = |button: egui::Response| match hide.text {
                     true => button.on_disabled_hover_text(VEILED),
@@ -2374,7 +2373,6 @@ pub fn render(
     m.guard.enabled = s.paste_guard;
     m.enter_sends = s.enter_sends;
     m.loads.by_hand = s.photos_by_hand;
-    m.loads.closed = m.held.is_some();
     if let Some(wait) = m.settle_profile(s.profile, ui.input(|i| i.time)) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(wait));
