@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::stage::{held, patiently, place};
+use crate::{
+    Saved,
+    stage::{held, patiently, place},
+};
 use oblique_windows_shell as shell;
 use std::{
     ffi::OsStr,
@@ -27,15 +30,15 @@ pub fn sync(file: &File) -> io::Result<()> {
 
 /// Tell Windows that the file comes from the internet. SmartScreen and Office
 /// look at this before they open it. The rename takes the mark along.
-pub fn mark(_: &File, stage: &Path) -> io::Result<()> {
-    if unwanted(POLICY) {
+pub fn mark(file: &File, stage: &Path) -> io::Result<()> {
+    if unwanted(POLICY) || !shell::has_streams(file) {
         return Ok(());
     }
     let mut stream = stage.as_os_str().to_owned();
     stream.push(":Zone.Identifier");
     match patiently(|| fs::write(&stream, "[ZoneTransfer]\r\nZoneId=3\r\n")) {
         Err(error) if held(&error) || error.kind() == ErrorKind::StorageFull => Err(error),
-        // FAT and some network drives have no streams.
+        // Some network drives refuse a stream which they have promised.
         _ => Ok(()),
     }
 }
@@ -66,27 +69,26 @@ pub fn identity(file: &File, _: &Path) -> io::Result<(u64, u64)> {
     shell::file_index(file)
 }
 
-pub fn publish(file: File, from: &Path, name: &str) -> io::Result<Option<String>> {
-    match place(name, |name| shell::publish_new(&file, OsStr::new(name))) {
+pub fn publish(file: File, from: &Path, name: &str) -> io::Result<Option<Saved>> {
+    let (name, certain) = match place(name, |name| shell::publish_new(&file, OsStr::new(name))) {
         // A network drive may not know this way. The other one needs the file
-        // closed, so it is only the second choice.
+        // closed, so it is only the second choice. It waits for the disk itself.
         Err(error) if error.raw_os_error().is_some() && !held(&error) => {
             drop(file);
-            place(name, |name| {
-                shell::move_new(from, &from.with_file_name(name))
-            })
+            let rename = |name: &str| shell::move_new(from, &from.with_file_name(name));
+            (place(name, rename)?, true)
         }
-        done => done,
-    }
+        // Windows cannot ask a folder, but the file knows its new name.
+        done => (done?, sync(&file).is_ok()),
+    };
+    Ok(name.map(|name| Saved {
+        path: from.with_file_name(name),
+        certain,
+    }))
 }
 
 pub fn discard(file: File, _: &Path) -> io::Result<()> {
     shell::discard_handle(file)
-}
-
-/// Windows has no way to ask a folder.
-pub fn confirmed(_: &Path) -> bool {
-    true
 }
 
 #[cfg(test)]
@@ -118,6 +120,7 @@ mod tests {
         assert_eq!(mark_of(&part).unwrap(), MARK);
         let saved = stage.publish("a.exe").unwrap();
         assert_eq!(mark_of(&saved.path).unwrap(), MARK);
+        assert!(saved.certain);
     }
 
     /// The real key of the computer is left alone.

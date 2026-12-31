@@ -22,7 +22,7 @@ pub use permissions::check_private as lab_require_private;
 pub use permissions::{require_local_drive, require_private};
 pub use publication::{file_index, move_new, publish_new, publish_stage};
 pub use registration::register_notifications;
-pub use space::available_space;
+pub use space::{available_space, has_streams};
 
 use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 

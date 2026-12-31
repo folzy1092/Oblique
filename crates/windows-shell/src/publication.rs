@@ -19,7 +19,7 @@ use windows_sys::{
         Foundation::{HANDLE, RtlNtStatusToDosError, STATUS_SUCCESS},
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            GetFileInformationByHandle, MoveFileExW,
+            GetFileInformationByHandle, MOVEFILE_WRITE_THROUGH, MoveFileExW,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -116,9 +116,9 @@ pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
     }
     let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
     let (from, to) = (wide(from), wide(to));
-    // SAFETY: both NUL-terminated paths outlive the call. Without flags it
-    // neither replaces a file nor copies one to another volume.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+    // SAFETY: both NUL-terminated paths outlive the call. With this flag alone
+    // it neither replaces a file nor copies one to another volume.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

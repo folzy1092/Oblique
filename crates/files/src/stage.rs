@@ -44,7 +44,7 @@ impl Stage {
         let path = folder.join(&part);
         let fail = |error| trouble(&error, folder, size);
         let mut options = File::options();
-        let file = options.write(true).create_new(true).open(&path);
+        let file = options.read(true).write(true).create_new(true).open(&path);
         let file = file.map_err(fail)?;
         let made = system::mark(&file, &path).and_then(|()| system::identity(&file, &path));
         drop(file);
@@ -106,12 +106,9 @@ impl Stage {
         }
         self.sync()?;
         let (folder, part) = (self.folder, self.now.part);
-        let name = system::publish(self.file, &folder.join(part), &stored_name(name));
-        let name = name.map_err(|error| trouble(&error, &folder, 0))?;
-        Ok(Saved {
-            path: folder.join(name.ok_or(Trouble::Names)?),
-            certain: system::confirmed(&folder),
-        })
+        let saved = system::publish(self.file, &folder.join(part), &stored_name(name));
+        let saved = saved.map_err(|error| trouble(&error, &folder, 0))?;
+        saved.ok_or(Trouble::Names)
     }
 
     /// Delete it. [`Trouble::Changed`]: it is no longer there, and what stands

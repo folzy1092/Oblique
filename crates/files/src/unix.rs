@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::stage::place;
+use crate::{Saved, stage::place};
 use rustix::{
     fs::{CWD, RenameFlags, fsync, renameat_with, statvfs},
     io::Errno,
@@ -79,15 +79,19 @@ pub fn identity(file: &File, path: &Path) -> io::Result<(u64, u64)> {
     Ok((0, open.ino()))
 }
 
-pub fn publish(file: File, from: &Path, name: &str) -> io::Result<Option<String>> {
-    place(name, |name| {
+pub fn publish(file: File, from: &Path, name: &str) -> io::Result<Option<Saved>> {
+    let name = place(name, |name| {
         identity(&file, from)?;
         let to = from.with_file_name(name);
         match renameat_with(CWD, from, CWD, &to, RenameFlags::NOREPLACE) {
             Err(Errno::INVAL | Errno::NOTSUP | Errno::NOSYS) => rename_if_free(from, &to),
             done => Ok(done?),
         }
-    })
+    })?;
+    Ok(name.map(|name| Saved {
+        path: from.with_file_name(name),
+        certain: from.parent().is_some_and(confirmed),
+    }))
 }
 
 /// For a file system which cannot promise to replace nothing. Another program
@@ -107,13 +111,14 @@ pub fn discard(file: File, path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
-pub fn confirmed(folder: &Path) -> bool {
+fn confirmed(folder: &Path) -> bool {
     File::open(folder).and_then(|f| sync(&f)).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn neither_way_to_rename_replaces_a_file() {
@@ -127,7 +132,7 @@ mod tests {
         rename_if_free(&part, &free).unwrap();
         assert_eq!(fs::read(&free).unwrap(), b"new");
         let saved = publish(File::open(&free).unwrap(), &free, "taken").unwrap();
-        assert_eq!(saved.unwrap(), "taken (2)");
+        assert_eq!(saved.unwrap().path, folder.path().join("taken (2)"));
         assert_eq!(fs::read(&taken).unwrap(), b"mine");
     }
 
@@ -160,7 +165,9 @@ mod tests {
         let file = File::open(&part).unwrap();
         fs::remove_file(&part).unwrap();
         fs::write(&part, "theirs").unwrap();
-        let error = publish(file.try_clone().unwrap(), &part, "name").unwrap_err();
+        let error = publish(file.try_clone().unwrap(), &part, "name")
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert!(discard(file, &part).is_err());
         assert_eq!(fs::read(&part).unwrap(), b"theirs");
@@ -209,5 +216,14 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         assert!(confirmed(folder.path()));
         assert!(!confirmed(&folder.path().join("gone")));
+        // Names can be written there and not read, except by the administrator.
+        let closed = folder.path().join("closed");
+        fs::create_dir(&closed).unwrap();
+        fs::write(closed.join("part"), "").unwrap();
+        let file = File::open(closed.join("part")).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o300)).unwrap();
+        let saved = publish(file, &closed.join("part"), "name").unwrap();
+        assert_eq!(saved.unwrap().certain, File::open(&closed).is_ok());
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

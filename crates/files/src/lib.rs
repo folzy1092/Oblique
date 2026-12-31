@@ -28,7 +28,7 @@ pub struct Kept {
 pub struct Saved {
     /// Can end in « (2)». The person has to see this name, not the wanted one.
     pub path: PathBuf,
-    /// The disk has confirmed the name too, where a system can ask for that.
+    /// The disk has confirmed the name too, not only the content.
     pub certain: bool,
 }
 
