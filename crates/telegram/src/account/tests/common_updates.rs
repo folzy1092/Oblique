@@ -437,7 +437,7 @@ async fn a_message_which_found_no_room_comes_with_the_missed_updates() {
         let date = state().date;
         UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort { update, date }))
     };
-    let send = |update| tx.try_send(packet(update));
+    let send = |update| tx.try_send(packet(update)).is_ok();
     async fn take(c: &mut Connected<'_>) -> bool {
         let update = c.wire.next().await.unwrap();
         let closed = matches!(update, UpdatesLike::ConnectionClosed);
@@ -446,7 +446,7 @@ async fn a_message_which_found_no_room_comes_with_the_missed_updates() {
     }
     // Almost full, nothing is lost and nothing is asked for.
     for _ in 0..ROOM - 1 {
-        send(e::Update::Config).unwrap();
+        assert!(send(e::Update::Config));
     }
     for _ in 0..ROOM - 1 {
         assert!(!take(&mut c).await);
@@ -454,9 +454,9 @@ async fn a_message_which_found_no_room_comes_with_the_missed_updates() {
     assert!(c.boxes.get_difference().is_none());
 
     for _ in 0..ROOM {
-        send(e::Update::Config).unwrap();
+        assert!(send(e::Update::Config));
     }
-    assert!(send(new(62, 14)).is_err());
+    assert!(!send(new(62, 14)));
     for _ in 0..ROOM {
         assert!(!take(&mut c).await);
         assert!(c.boxes.get_difference().is_none());
@@ -464,8 +464,8 @@ async fn a_message_which_found_no_room_comes_with_the_missed_updates() {
         assert_ne!(c.wire.waiting(), 0);
     }
     // These have room again, and the gap is asked for all the same.
-    send(new(63, 15)).unwrap();
-    send(e::Update::Config).unwrap();
+    assert!(send(new(63, 15)));
+    assert!(send(e::Update::Config));
     assert!(take(&mut c).await);
     assert!(!take(&mut c).await);
     assert!(
