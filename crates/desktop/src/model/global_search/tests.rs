@@ -391,26 +391,67 @@ fn a_message_which_can_be_seen_once_is_no_result() {
 }
 
 #[test]
-fn a_break_closes_the_search_and_none_begins_until_the_return() {
+fn a_break_keeps_the_words_and_the_rows_of_the_chats_on_the_screen() {
     let mut m = results();
+    m.global_search.chosen = Some((PeerId(2), MessageId(7)));
+    m.hold();
+    assert!(m.global_search.is_open() && *m.global_search.query == "чай");
+    assert_eq!(keys(&m), [(1, 3), (2, 7)], "the channel is in no list");
+    assert!(matches!(m.global_search.stage, Stage::Outdated));
+    assert_eq!(m.global_search.chosen, None, "Enter repeats the search");
+    m.search_everywhere();
+    assert!(m.commands.is_empty());
+    let notice = m.notice.take().expect("an answer to the press");
+    assert!(notice.contains("Нет соединения"));
+    m.open_found((PeerId(2), MessageId(7)));
+    assert_eq!(m.primary, Some(PeerId(2)), "it can still be read");
+    assert!(m.commands.is_empty() && !m.global_search.opens());
+    m.ingest(SCOPE, Event::Auth(Auth::Authorized));
+    assert_eq!(keys(&m), [(1, 3), (2, 7)]);
+    m.search_everywhere();
+    assert_eq!(asked(&mut m).1, "чай");
+}
+
+#[test]
+fn a_break_ends_a_page_on_its_way_and_leaves_unsent_words_alone() {
+    let mut m = model();
     let request = search(&mut m, "чай");
     m.hold();
-    assert!(!m.global_search.is_open() && !m.dialogs.is_empty());
+    let rows = vec![found(1, 3)];
+    answer(&mut m, request, rows, GlobalSearchEnd::Complete);
+    assert_eq!(keys(&m), []);
+    assert!(matches!(m.global_search.stage, Stage::Outdated));
+    let mut m = model();
     m.global_search.open();
-    *m.global_search.query = "чай".into();
-    m.search_everywhere();
-    assert!(
-        m.commands
-            .iter()
-            .all(|command| !matches!(command, Command::GlobalSearch { .. }))
-    );
-    // The answer from before the break is nobody's.
-    answer(
-        &mut m,
-        request,
-        vec![found(1, 3)],
-        GlobalSearchEnd::Complete,
-    );
+    *m.global_search.query = "ча".into();
+    m.hold();
+    assert!(matches!(m.global_search.stage, Stage::Idle));
+    assert_eq!(*m.global_search.query, "ча");
+}
+
+/// The list tells it after the return, or a page of the open chat.
+#[test]
+fn what_has_gone_during_a_break_leaves_the_results() {
+    let mut m = results();
+    m.open(PeerId(1));
+    m.hold();
+    m.ingest(SCOPE, Event::Auth(Auth::Authorized));
+    m.leave_list(&[PeerId(2)].into());
+    assert_eq!(keys(&m), [(1, 3)]);
+    m.commands.clear();
+    m.told(PeerId(1));
+    let request = m.commands.iter().find_map(|command| match command {
+        Command::History { request, .. } => Some(*request),
+        _ => None,
+    });
+    let page = Event::History {
+        peer: PeerId(1),
+        request: request.expect("the messages of the open chat"),
+        head: None,
+        next: None,
+        messages: vec![message(1, 10, "последнее")],
+    };
+    m.ingest(SCOPE, page);
     assert_eq!(keys(&m), []);
 }
 

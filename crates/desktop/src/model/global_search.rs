@@ -144,6 +144,16 @@ impl Search {
         };
     }
 
+    /// The connection has ended, and a page on its way with it. The words stay,
+    /// and what was found in these chats can still be read.
+    pub(super) fn interrupt(&mut self, kept: impl Fn(PeerId) -> bool) {
+        self.remove(|(peer, _)| !kept(peer));
+        (self.chosen, self.opening) = (None, None);
+        if !matches!(self.stage, Stage::Idle) {
+            self.stage = Stage::Outdated;
+        }
+    }
+
     pub(crate) fn too_long(&self) -> bool {
         words(&self.query).len() > GLOBAL_QUERY
     }
@@ -279,10 +289,13 @@ impl Search {
 impl Model {
     /// The words go to Telegram, so only Enter and the button lead here.
     pub(crate) fn search_everywhere(&mut self) {
-        let search = &mut self.global_search;
-        if !search.open || !search.ready() {
+        if !self.global_search.open || !self.global_search.ready() {
             return;
         }
+        if let Some(waits) = self.offline() {
+            return self.not_yet(waits);
+        }
+        let search = &mut self.global_search;
         search.edited();
         search.asked = words(&search.query);
         search.archive = self.archived;

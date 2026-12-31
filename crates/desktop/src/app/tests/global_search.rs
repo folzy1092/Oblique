@@ -518,6 +518,20 @@ fn the_panel_says_whether_the_results_are_everything() {
 }
 
 #[test]
+fn the_search_waits_for_the_connection_and_says_so() {
+    let (_dir, mut lab) = results();
+    lab.app.model.hold();
+    assert!(says(&mut lab, "Повторите поиск") && says(&mut lab, "второй чай"));
+    lab.click("Найти");
+    assert!(waits(&lab).is_none() && lab.app.model.notice.is_none());
+    lab.app
+        .model
+        .ingest(lab.app.model.scope, tg::Event::Auth(Auth::Authorized));
+    lab.click("Найти");
+    assert!(waits(&lab).is_some());
+}
+
+#[test]
 fn the_stand_answers_from_what_is_loaded() {
     let (_dir, mut lab) = fixture();
     lab.app.model.offline_fixture = true;

@@ -387,6 +387,7 @@ impl Model {
             told.is_err()
         });
         let gone: Vec<_> = gone.collect();
+        self.global_search.deleted(Some(peer), &gone);
         t.lose_answered(&gone);
         t.remove_rows(&gone, None, &mut self.recent);
         let closed = t.remove_matches(|hit| gone.contains(&hit.id));

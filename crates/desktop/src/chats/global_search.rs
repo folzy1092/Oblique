@@ -3,6 +3,7 @@
 //! and paints its rows like the list does.
 use super::*;
 use crate::model::global_search::{Search, Stage};
+use crate::model::held::Waits;
 use egui::{Event, Id, Key, text_edit::TextEditState};
 use oblique_telegram::Auth;
 
@@ -95,6 +96,7 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Model, s: &Settings, p: &Palette) -> bo
     let mut close = false;
     let mut find = false;
     let archive = m.archived;
+    let waits = m.offline();
     let search = &mut m.global_search;
     p.panel_frame(9).corner_radius(12).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -125,7 +127,8 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Model, s: &Settings, p: &Palette) -> bo
                 edit.request_focus();
             }
             let button = Button::new("Найти").min_size(vec2(62., 32.));
-            find = ui.add_enabled(search.ready(), button).clicked();
+            let button = ui.add_enabled(search.ready() && waits.is_none(), button);
+            find = Waits::over(waits, button).clicked();
         });
         ui.horizontal_wrapped(|ui| {
             if matches!(search.stage, Stage::Waits { .. }) || search.opens() {
