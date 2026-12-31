@@ -413,10 +413,12 @@ impl Recovery {
         let sequenced = matches!(&input, UpdatesLike::Updates(e::Updates::Updates(u)) if u.seq > 0)
             || matches!(&input, UpdatesLike::Updates(e::Updates::Combined(u)) if u.seq_start > 0);
         self.observe(&input, now);
-        let closed = matches!(input, UpdatesLike::ConnectionClosed);
+        if boxes.get_difference().is_some() && !keep_date(&mut input) {
+            return Ok(None);
+        }
         let Ok(mut batch) = boxes.process_updates(input) else {
             self.missing_seq |= sequenced;
-            if closed && boxes.get_difference().is_some() {
+            if boxes.get_difference().is_some() {
                 self.clear(Stream::Common);
                 self.fetching.insert(Stream::Common);
             }
@@ -496,6 +498,31 @@ impl Recovery {
         });
         self.gaps.values().map(|g| g.until).min()
     }
+}
+
+/// What has no pts is asked for by the date. While something is missing, a later
+/// packet must not move that date on. Returns whether anything of the packet is
+/// left which the difference does not bring.
+fn keep_date(packet: &mut UpdatesLike) -> bool {
+    let packet = match packet {
+        UpdatesLike::Updates(u) => u,
+        UpdatesLike::InvitedUsers(u) => &mut u.updates,
+        UpdatesLike::ChatInviteJoinResult(u) => &mut u.updates,
+        UpdatesLike::ShortSentMessage { .. } => return false,
+        _ => return true,
+    };
+    // Grammers leaves its own date alone if there is none.
+    match packet {
+        e::Updates::UpdateShort(u) => u.date = 0,
+        e::Updates::Updates(u) => u.date = 0,
+        e::Updates::Combined(u) => u.date = 0,
+        e::Updates::TooLong => (),
+        // Each of them is one message with a pts.
+        e::Updates::UpdateShortMessage(_)
+        | e::Updates::UpdateShortChatMessage(_)
+        | e::Updates::UpdateShortSentMessage(_) => return false,
+    }
+    true
 }
 
 fn channel_hint(channel_id: i64) -> UpdatesLike {

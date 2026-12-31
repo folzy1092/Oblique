@@ -482,3 +482,148 @@ async fn a_message_which_found_no_room_comes_with_the_missed_updates() {
     assert_eq!(c.wire.waiting(), 0);
     assert!(c.boxes.get_difference().is_none());
 }
+
+/// What has no pts is found by the date alone, and a channel by its hint.
+#[tokio::test]
+async fn later_packets_do_not_move_the_place_from_which_missed_updates_are_asked() {
+    const CHANNEL: i64 = 42;
+    // Either of two chats is marked as unread.
+    let mark = |user_id| -> e::Update {
+        t::UpdateDialogUnreadMark {
+            peer: t::DialogPeer {
+                peer: t::PeerUser { user_id }.into(),
+            }
+            .into(),
+            unread: true,
+            saved_peer_id: None,
+        }
+        .into()
+    };
+    let short = |date, update| {
+        UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort { update, date }))
+    };
+    for lost_connection in [false, true] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let list = e::messages::Dialogs::Slice(paging::slice(1..=2)).to_bytes();
+        let list = (f::messages::GetDialogs::CONSTRUCTOR_ID, Ok(list));
+        let mut c = authorized_fixture(&a, scripted(vec![list])).await;
+        let hash = grammers_session::types::PeerAuth::from_hash(1);
+        c.wire
+            .session
+            .cache_peer(PeerInfo::Channel {
+                id: CHANNEL,
+                auth: Some(hash),
+                kind: Some(grammers_session::types::ChannelKind::Megagroup),
+            })
+            .await
+            .unwrap();
+        c.boxes.try_set_channel_state(CHANNEL, 100);
+        let (mut dialogs, _) = chats::dialogs(&c.wire, false, Cursor::Start, &mut c.boxes)
+            .await
+            .unwrap();
+        let start = std::time::SystemTime::UNIX_EPOCH;
+        c.unread_marks
+            .watch(&mut dialogs, crate::mute::Stamp::uncertain(start));
+        let hint = t::UpdateChannelTooLong {
+            channel_id: CHANNEL,
+            pts: Some(103),
+        };
+        let mut page = common_page(
+            false,
+            vec![text(62).into(), text(63).into()],
+            vec![mark(100_001), mark(100_002), hint.into()],
+        );
+        let e::updates::Difference::Difference(d) = &mut page else {
+            panic!()
+        };
+        let e::updates::State::State(last) = &mut d.state;
+        (last.date, last.seq) = (60, 4);
+        let script: Script = Box::new(move |bytes| {
+            let from_before = f::updates::GetDifference {
+                pts: 10,
+                pts_limit: None,
+                pts_total_limit: None,
+                date: 6,
+                qts: 0,
+                qts_limit: None,
+            };
+            assert_eq!(bytes, from_before.to_bytes());
+            Ok(page.to_bytes())
+        });
+        let (tx, updates) = mpsc::channel(ROOM);
+        c.wire = Wire::fixture_with(c.wire.session.clone(), script, updates);
+        let mut before = 1;
+        tx.try_send(short(6, e::Update::Config)).unwrap();
+        if lost_connection {
+            tx.try_send(UpdatesLike::ConnectionClosed).unwrap();
+        } else {
+            while tx.try_send(short(6, e::Update::Config)).is_ok() {
+                before += 1;
+            }
+            // The first mark is lost, a message and the last one of the channel.
+        }
+        for _ in 0..=before {
+            let update = c.wire.next().await.unwrap();
+            c.process(Input::Update(Box::new(update))).await.unwrap();
+        }
+        assert!(c.boxes.get_difference().is_some());
+        assert!(events.try_recv().is_err());
+
+        // All these are newer than the gap.
+        let row = e::Updates::Combined(t::UpdatesCombined {
+            updates: vec![new(63, 15), mark(100_002)],
+            users: vec![],
+            chats: vec![],
+            date: 40,
+            seq_start: 4,
+            seq: 4,
+        });
+        let message = e::Updates::UpdateShortMessage(t::UpdateShortMessage {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            silent: false,
+            id: 63,
+            user_id: 100_001,
+            message: "test".into(),
+            pts: 15,
+            pts_count: 1,
+            date: 50,
+            fwd_from: None,
+            via_bot_id: None,
+            reply_to: None,
+            entities: None,
+            ttl_period: None,
+        });
+        for later in [UpdatesLike::Updates(row), UpdatesLike::Updates(message)] {
+            c.process(Input::Update(Box::new(later))).await.unwrap();
+        }
+        c.process(Input::Update(Box::new(short(55, e::Update::Config))))
+            .await
+            .unwrap();
+        let mut seen = vec![];
+        let mut take = |events: &mut mpsc::Receiver<Event>| {
+            while let Ok(event) = events.try_recv() {
+                seen.push(match event {
+                    Event::Message(m) => i64::from(m.id.0),
+                    // A difference only says that the mark has changed.
+                    Event::DialogUnreadMark { peer, marked } => match marked {
+                        Some(true) => peer.0,
+                        _ => -peer.0,
+                    },
+                    _ => panic!(),
+                });
+            }
+        };
+        take(&mut events);
+        c.recover().await.unwrap();
+        take(&mut events);
+        // The mark of the later packet does not wait. The lost one is found.
+        assert_eq!(seen, [100_002, -100_001, -100_002, 62, 63]);
+        let asked = c.boxes.get_channel_difference().unwrap();
+        assert_eq!(asked.pts, 100, "from the last known place of the channel");
+        assert!(c.boxes.get_difference().is_none());
+        let now = c.boxes.session_state();
+        assert_eq!((now.pts, now.date, now.seq), (15, 60, 4));
+    }
+}
