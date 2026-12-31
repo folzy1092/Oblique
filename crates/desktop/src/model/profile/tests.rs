@@ -421,3 +421,17 @@ fn going_to_and_fro_with_a_slow_server_does_not_repeat_the_requests() {
     stay_from(&mut m, HERE, now);
     self::asked(&mut m, HERE);
 }
+
+/// "5 minutes ago" must not become 4, whatever this computer's clock says.
+#[cfg(feature = "lab")]
+#[test]
+fn the_visits_on_the_stand_follow_its_own_clock() {
+    let mut m = model();
+    m.clock.set(1_700_000_000, std::time::Instant::now());
+    stand::load(&mut m);
+    let Some(Presence::LastSeen { at }) = m.profile.presence(THERE) else {
+        panic!("no visit")
+    };
+    let passed = m.clock.now().unwrap().as_secs() as i64 - i64::from(at);
+    assert!((300..330).contains(&passed), "{passed}");
+}

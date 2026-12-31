@@ -1505,9 +1505,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     && state.action.is_none()
                     && message.document.is_none() =>
                 {
-                    if message.extra.marks.has_spoiler() && !open {
+                    // A key which is held goes on pressing.
+                    let held = ui.input(|i| {
+                        let held = |e: &egui::Event| matches!(e, egui::Event::Key { repeat, .. } if *repeat);
+                        i.events.iter().any(held)
+                    });
+                    let spoiler = message.extra.marks.has_spoiler() && !open;
+                    if spoiler && !held {
                         uncover = Some(message.id);
-                    } else if links::has_links(message) {
+                    } else if links_seen && !held && links::has_links(message) {
                         link_press = Some((message.id, None));
                     }
                 }

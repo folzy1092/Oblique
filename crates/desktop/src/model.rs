@@ -1175,6 +1175,7 @@ impl Model {
         };
         let text = self.composer(peer).to_owned();
         self.next_sends.forget(peer);
+        self.drop_advice(next_send::LEFT);
         self.next_request += 1;
         let request = self.next_request;
         let reply_to = self.replies.get(&peer).copied();

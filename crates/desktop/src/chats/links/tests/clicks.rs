@@ -17,9 +17,85 @@ fn a_link_on_a_part_of_a_visible_address_asks_first() {
     assert!(part("www.bank.", "example.com", "", "https://example.com"));
     // It stands alone, so the person sees all of it.
     assert!(!part("Вход: ", "example.org/login", "\nЗавтра", end));
+    assert!(!part("Вход (", "example.org/login", "), завтра", end));
+    assert!(!part("Вход:", "example.org/login", ".", end));
     // A date and a time are also numbers of computers.
     assert!(part("", "31.12.2026", "", "https://31.12.7.234/"));
     assert!(part("в ", "10.15", "", "https://10.0.0.15/"));
+}
+
+/// The row reads example.com, and the link leads to example.co.
+#[test]
+fn a_space_which_nobody_sees_does_not_end_an_address() {
+    let page = "https://example.co";
+    for space in "\u{200a}\u{2006}\u{2009}\u{202f}\u{200b}\u{1680}".chars() {
+        let rest = format!("{space}m/login");
+        for style in [Some(Style::Address), hidden("https://example.co/")] {
+            let mut s = Stand::new(vec![message(1, &[(page, style), (&rest, None)])]);
+            let at = s.part(1, page);
+            s.click(at);
+            assert!(s.chosen().is_empty(), "{space:?}");
+            assert!(s.m.links.question.is_some(), "{space:?}");
+        }
+    }
+    // The same before the link.
+    let row = message(
+        1,
+        &[
+            ("https://sb\u{200a}", None),
+            ("erbank.example", Some(Style::Address)),
+        ],
+    );
+    assert!(Link::number(&row, 0).unwrap().unclear);
+    let row = message(1, &[("sb", None), ("erbank.example", Some(Style::Address))]);
+    assert!(Link::number(&row, 0).unwrap().unclear);
+}
+
+/// Nobody has seen the whole address yet, only its harmless beginning.
+#[test]
+fn a_link_whose_end_is_covered_shows_it_first() {
+    let words = "https://user@bank.example.evil.example/";
+    let mut row = message(1, &[(words, Some(Style::Address))]);
+    let cover = words.find(".evil").unwrap()..words.len();
+    row.extra.marks = Marks::lab(vec![
+        Mark::lab(0..words.len(), Style::Address),
+        Mark::lab(cover, Style::Spoiler),
+    ]);
+    let mut s = Stand::new(vec![row.clone()]);
+    let mut at = s.part(1, words);
+    at.x = s.text(words).unwrap().left() + 10.;
+    s.draw(vec![Event::PointerMoved(at)]);
+    s.time += 2.;
+    s.rest();
+    // The row itself without ink, and no hint which reads it out.
+    let shown = s.texts.iter().filter(|(text, _)| text.contains("evil"));
+    assert_eq!(shown.count(), 1);
+    assert!(s.text("Показать скрытый текст").is_some());
+    s.click(at);
+    assert!(s.chosen().is_empty() && s.m.links.question.is_none());
+    assert!(s.m.links.uncovered(&row));
+    s.time += 1.;
+    s.click(at);
+    assert!(s.m.links.question.is_some());
+}
+
+#[test]
+fn a_held_key_opens_one_page() {
+    let mut s = Stand::new(vec![message(1, &[(SHOWN, Some(Style::Address))])]);
+    s.focus(SHOWN);
+    let mut opened = 0;
+    for repeat in 0..20 {
+        s.time += 1.;
+        s.draw(vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: repeat > 0,
+            modifiers: Modifiers::NONE,
+        }]);
+        opened += s.chosen().len();
+    }
+    assert_eq!(opened, 1);
 }
 
 #[test]

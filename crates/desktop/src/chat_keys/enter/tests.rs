@@ -862,3 +862,108 @@ fn one_letter_behind_a_waiting_message_starts_a_line() {
     s.draw(vec![text("!")]);
     assert_eq!(s.m.composer(PEER), "два!");
 }
+
+/// The next message, written with an input method or pasted, behind a press
+/// which still waits.
+#[test]
+fn every_way_to_write_behind_a_waiting_message_starts_a_line() {
+    let ways: [(&str, Vec<Event>); 4] = [
+        ("typed", vec![text("три")]),
+        (
+            "input method",
+            vec![Event::Ime(ImeEvent::Commit("три".into()))],
+        ),
+        ("pasted", vec![Event::Paste("https://example.org/a".into())]),
+        ("typed with Enter in one frame", {
+            let mut all = vec![text("три")];
+            all.extend(enter(Modifiers::NONE));
+            all
+        }),
+    ];
+    let mut wrong = vec![];
+    for (what, events) in ways {
+        let mut s = stand(true, "");
+        s.two();
+        s.draw(events);
+        s.draw(enter(Modifiers::NONE));
+        s.staged("раз");
+        for _ in 0..3 {
+            s.draw(vec![]);
+        }
+        if !s.sent().get(1).is_some_and(|t| t.starts_with("два\n")) {
+            wrong.push(what);
+        }
+    }
+    assert!(wrong.is_empty(), "one word: {wrong:?}");
+}
+
+/// The undo of the field after the line which nobody has typed.
+#[test]
+fn the_undo_behind_a_waiting_message_glues_no_words() {
+    let mut s = stand(true, "");
+    s.two();
+    for c in ["т", "р", "и"] {
+        s.draw(vec![text(c)]);
+    }
+    for _ in 0..80 {
+        s.draw(vec![]);
+    }
+    let mut seen = vec![s.m.composer(PEER).to_owned()];
+    for _ in 0..4 {
+        s.draw(vec![press(Key::Z, CTRL)]);
+        s.draw(vec![]);
+        seen.push(s.m.composer(PEER).to_owned());
+    }
+    assert_eq!(seen[0], "два\nтри");
+    assert!(
+        !seen
+            .iter()
+            .any(|t| t.starts_with("двт") || t == "дват" || t == "дватри")
+    );
+}
+
+/// Leave and come back while the first message is still on its way.
+#[test]
+fn a_message_which_waited_leaves_with_the_next_enter() {
+    let mut s = stand(true, "");
+    s.m.timelines.entry(PeerId(2)).or_default().passive = true;
+    s.two();
+    click_chat(&mut s, PeerId(2), false);
+    click_chat(&mut s, PEER, false);
+    s.staged("раз");
+    for _ in 0..3 {
+        s.draw(vec![]);
+    }
+    s.draw(enter(Modifiers::NONE));
+    assert_eq!(s.sent(), ["раз", "два"]);
+}
+
+/// The message has left in the end, and Telegram has it.
+#[test]
+fn the_warning_goes_when_the_message_has_been_sent() {
+    let mut s = stand(true, "");
+    s.m.timelines.entry(PeerId(2)).or_default().passive = true;
+    s.two();
+    click_chat(&mut s, PeerId(2), false);
+    s.staged("раз");
+    s.draw(vec![]);
+    assert!(s.m.notice.is_some());
+    click_chat(&mut s, PEER, false);
+    s.draw(vec![]);
+    s.draw(enter(Modifiers::NONE));
+    s.staged("два");
+    for (id, request) in [(500, "раз"), (501, "два")].map(|(id, t)| (id, s.request(t))) {
+        let event = Reply::Sent {
+            peer: PEER,
+            random_id: 70 + request as i64,
+            id: oblique_telegram::MessageId(id),
+        };
+        s.m.ingest(s.m.scope, event);
+        s.draw(vec![]);
+    }
+    assert_eq!(s.sent(), ["раз", "два"]);
+    assert!(
+        s.m.notice.is_none(),
+        "the message is there, and the screen denies it"
+    );
+}

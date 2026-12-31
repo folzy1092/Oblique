@@ -117,11 +117,15 @@ fn neighbours_stay_apart_among_words_from_right_to_left() {
             ("https://b.example/other", Some(Style::Address)),
         ],
     )]);
+    // Each of them touches the other one, so its address is shown first.
     for site in ["https://a.example/first", "https://b.example/other"] {
         let at = s.letters(site);
         s.time += 5.;
         s.click(at);
-        assert_eq!(s.chosen(), [site]);
+        let question = s.m.links.question.take().unwrap();
+        assert_eq!(question.links[0].address, site);
+        assert!(s.chosen().is_empty());
+        s.rest();
     }
 }
 

@@ -14,7 +14,7 @@ struct NextSend {
 }
 
 /// Told when the press is lost although the text and its choices are the same.
-const LEFT: &str =
+pub(super) const LEFT: &str =
     "Последнее сообщение не отправлено, потому что вы ушли из чата. Текст остался в его поле.";
 
 impl NextSends {
