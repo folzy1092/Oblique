@@ -393,4 +393,36 @@ mod tests {
         assert_eq!(p.close(),Some(UNKNOWN));
         assert_eq!(lease.strong_count(),0);
     }
+    #[test]
+    fn native_modal_pointer_action_is_explicit_and_never_optimistic() {
+        use egui::{Context, Event, PointerButton, Pos2, RawInput, Rect, Shape};
+        let ctx = Context::default();
+        let t = target();
+        let (mut picker, request, _) = setup();
+        picker.opened(Some(t), request, t.peer, t.id, Ok(snapshot()));
+        fn frame(ctx: &Context, picker: &mut Picker, events: Vec<Event>) -> (Option<Command>, Option<Rect>) {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.,480.))),
+                focused: true, events, ..Default::default() };
+            let mut effect = None;
+            let output = ctx.run_ui(input, |_| { effect = Some(picker.show(ctx, Some(target()))); });
+            let bounds = output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(text) if text.galley.text().contains("Огонь") => Some(crate::text_layout_bounds(text)),
+                _ => None,
+            });
+            output.drop_without_applying_deltas();
+            (effect.unwrap().command, bounds)
+        }
+        let (cmd, _) = frame(&ctx, &mut picker, vec![]);
+        assert!(cmd.is_none());
+        let (cmd, bounds) = frame(&ctx, &mut picker, vec![]);
+        assert!(cmd.is_none());
+        let pos = bounds.expect("real picker reaction choice").center();
+        let click = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        assert!(frame(&ctx, &mut picker, vec![Event::PointerMoved(pos)]).0.is_none());
+        assert!(frame(&ctx, &mut picker, vec![click(true)]).0.is_none());
+        assert!(matches!(frame(&ctx, &mut picker, vec![click(false)]).0, Some(Command::React{..})));
+        assert_eq!(picker.panel.as_ref().unwrap().snapshot.as_ref().unwrap().own(), vec!["👍"]);
+        assert!(frame(&ctx, &mut picker, vec![click(true),click(false)]).0.is_none());
+    }
+
 }
