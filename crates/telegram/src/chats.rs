@@ -775,7 +775,10 @@ pub(crate) async fn history(
         if more && id > 0 && (offset_id == 0 || id < offset_id) && next.is_none_or(|n| id < n.0) {
             next = Some(MessageId(id));
         }
-        wire.sharing.rows(std::slice::from_ref(&raw));
+        // An old service line in the middle says nothing about today.
+        if !window {
+            wire.sharing.rows(std::slice::from_ref(&raw));
+        }
         limits.impose(&mut raw);
         targets.observe(&raw, owner)?;
         let document = targets.documents.get(&raw, wire.session.home_dc_id()?);
