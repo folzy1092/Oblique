@@ -80,6 +80,8 @@ fn redact(err: InvocationError, proxy: bool, method: Option<u32>) -> RpcFailure 
         Rpc(e) if e.is("SLOWMODE_WAIT") => {
             return RpcFailure::SlowMode(e.value.unwrap_or(60).max(1));
         }
+        // The account is frozen. Waiting does not help.
+        Rpc(e) if e.is("FROZEN_METHOD_INVALID") => Failure::Denied,
         Rpc(e) if e.code == 420 || e.is("FLOOD_WAIT") => {
             Failure::FloodWait(e.value.unwrap_or(60).max(1))
         }
@@ -655,6 +657,7 @@ mod tests {
             (406, "USER_RESTRICTED", Restricted),
             (400, "NO_CHAT_TITLE", Title),
             (400, "CHAT_TITLE_EMPTY", Title),
+            (400, "CHAT_ABOUT_TOO_LONG", About),
         ] {
             let result = refused(create, code, name);
             assert_eq!(result, RpcFailure::Channel(reason), "{name}");
@@ -678,6 +681,14 @@ mod tests {
             ("FLOOD_WAIT", RpcFailure::Other(Failure::FloodWait(60))),
         ] {
             assert_eq!(refused(create, 400, name), reason);
+        }
+        // A frozen account cannot wait until it may.
+        for (name, reason) in [
+            ("FROZEN_METHOD_INVALID", Failure::Denied),
+            ("SOMETHING_NEW", Failure::FloodWait(60)),
+        ] {
+            let expected = RpcFailure::Other(reason);
+            assert_eq!(refused(create, 420, name), expected, "{name}");
         }
         let invite = refused(messages::AddChatUser::CONSTRUCTOR_ID, 400, "USER_KICKED");
         assert_eq!(invite, RpcFailure::Invite(crate::InviteRefusal::Removed));

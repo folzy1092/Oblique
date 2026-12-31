@@ -2145,6 +2145,7 @@ impl eframe::App for App {
             account.apply(self, ctx);
         }
         self.submit_invites();
+        crate::contacts::tidy(ctx, &mut self.model);
         // An unlocked or imported profile may have brought its own choice.
         self.settings.theme.streamer.protect(ctx);
     }
@@ -2465,6 +2466,7 @@ mod tests {
     mod migration_layout;
     mod network;
     mod new_channel;
+    mod new_forms;
     mod new_group;
     mod notify_defaults;
     mod streamer;

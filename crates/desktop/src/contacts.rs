@@ -31,6 +31,22 @@ const REMOVING: &str = "Удаляем из контактов…";
 const UNSURE: &str = "Последнее изменение контактов не подтверждено.";
 const REFRESH: &str = "Обновить список контактов";
 
+/// Undo in the next form must not bring back the texts of the last one.
+pub(crate) fn tidy(ctx: &egui::Context, m: &mut Model) {
+    let group = std::mem::take(&mut m.new_group.stale);
+    let channel = std::mem::take(&mut m.new_channel.stale);
+    for (stale, field) in [
+        (group, new_group::TITLE_FIELD),
+        (channel, new_channel::TITLE_FIELD),
+        (channel, new_channel::ABOUT_FIELD),
+    ] {
+        if stale {
+            let id = egui::Id::unique(field);
+            ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+        }
+    }
+}
+
 pub enum Choice {
     Open(PeerId),
     Back,

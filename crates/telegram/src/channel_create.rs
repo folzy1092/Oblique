@@ -33,7 +33,8 @@ pub enum ChannelCreation {
     Unknown,
 }
 
-/// The reasons which MawGram tells apart in GroupInfoBox::createChannel.
+/// The reasons which MawGram tells apart in GroupInfoBox::createChannel, and a
+/// description which only the server has found too long.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelRefusal {
     /// This account is in too many groups and channels.
@@ -41,6 +42,7 @@ pub enum ChannelRefusal {
     /// This account may not create channels for now.
     Restricted,
     Title,
+    About,
 }
 
 // Outcomes only. Not the name of the channel.
@@ -81,6 +83,7 @@ pub(crate) fn refusal(method: u32, error: &InvocationError) -> Option<ChannelRef
         "CHANNELS_TOO_MUCH" => ChannelRefusal::TooMany,
         "USER_RESTRICTED" => ChannelRefusal::Restricted,
         "NO_CHAT_TITLE" | "CHAT_TITLE_EMPTY" => ChannelRefusal::Title,
+        "CHAT_ABOUT_TOO_LONG" => ChannelRefusal::About,
         _ => return None,
     })
 }

@@ -62,8 +62,8 @@ fn a_channel_is_created_opened_and_said_to_be_private() {
     click(&mut lab, OPEN);
     for text in [
         "частным",
-        "без ссылки-приглашения",
-        "Люди в него не добавляются",
+        "Ссылку-приглашение Oblique не создаёт",
+        "людей в канал не добавляет",
     ] {
         assert!(shows(&mut lab, text), "{text}");
     }

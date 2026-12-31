@@ -268,7 +268,7 @@ Telegram кого-то не добавил, Oblique покажет имена, �
 Кнопка «Новый канал» рядом создаёт частный канал. Введите название до
 128 символов и, если хотите, описание до 255 символов, затем нажмите «Создать».
 После подтверждения Telegram канал появится в списке чатов и откроется.
-Ссылки-приглашения у него пока нет, и людей Oblique в него не добавляет. Фото,
+Ссылку-приглашение Oblique не создаёт и людей в канал не добавляет. Фото,
 публичное имя и ссылку можно задать в другом приложении Telegram. После отказа
 название и описание сохраняются для новой попытки. Если ответа нет, канал мог
 быть создан: переподключитесь и проверьте список чатов. Повтор, смена аккаунта,
@@ -556,7 +556,7 @@ not available.
 **Новый канал** on the same page creates a private channel from a title of up to
 128 characters and an optional description of up to 255. One press of
 **Создать** sends one request. The confirmed channel appears in the chat list and
-opens. It has no invite link yet, and Oblique adds nobody to it. A photo, a public
+opens. Oblique creates no invite link and adds nobody to it. A photo, a public
 name and a link can be set in another Telegram app. A refusal keeps both texts for
 another attempt. Without an answer the channel may exist, so Oblique calls the
 result unknown and never repeats the request by itself: reconnect and check the

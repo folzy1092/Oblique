@@ -153,8 +153,8 @@ fn a_created_channel_goes_below_the_pins_and_opens_once() {
     assert_eq!((m.notice.as_deref(), m.error), (Some(CREATED), false));
     for text in [
         "частный",
-        "ссылки-приглашения пока нет",
-        "люди в него не добавлены",
+        "Ссылку-приглашение Oblique не создаёт",
+        "людей в канал не добавляет",
     ] {
         assert!(CREATED.contains(text));
     }

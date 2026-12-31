@@ -89,6 +89,8 @@ pub struct NewGroup {
     pub(super) focus: Option<Focus>,
     pub(super) chosen: Vec<Person>,
     pub title: Zeroizing<String>,
+    /// The field on the page may still remember a dropped title.
+    pub(crate) stale: bool,
     pub(super) trouble: Option<Trouble>,
     /// How many chosen people have left the contact list.
     pub(super) gone: usize,
@@ -240,6 +242,7 @@ impl NewGroup {
     fn forget(&mut self) {
         *self = Self {
             turn: self.turn + 1,
+            stale: true,
             lost: std::mem::take(&mut self.lost),
             reports: std::mem::take(&mut self.reports),
             ..Self::default()
@@ -292,6 +295,8 @@ impl Model {
         if self.auth != Auth::Authorized {
             return;
         }
+        // A contact chosen before must not open in place of the group.
+        self.contacts.leave();
         let group = &mut self.new_group;
         if let Some(sending) = &mut group.sending {
             sending.open = true;
@@ -317,7 +322,10 @@ impl Model {
     pub fn cancel_group(&mut self) {
         if !self.new_group.busy() {
             self.contacts.query = Default::default();
+            // An earlier attempt remains as unknown as it was.
+            let unsure = std::mem::take(&mut self.new_group.unsure);
             self.new_group.forget();
+            self.new_group.unsure = unsure;
             self.new_group.focus = Some(Focus::Open);
         }
     }

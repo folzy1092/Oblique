@@ -17,7 +17,7 @@ pub const UNCERTAIN: &str = "Прошлая попытка создать кан
 pub const NOT_CREATED: &str = "Канал не создан.";
 /// The new channel looks like any other one, so this is said at once.
 pub const CREATED: &str =
-    "Канал создан. Он частный: ссылки-приглашения пока нет, люди в него не добавлены.";
+    "Канал создан. Он частный. Ссылку-приглашение Oblique не создаёт и людей в канал не добавляет.";
 pub const NO_ROOM: &str = "Канал создан, но в списке чатов нет места для него.";
 
 /// Another account cannot be opened before the answer.
@@ -41,6 +41,7 @@ pub enum Step {
 pub enum Focus {
     Open,
     Title,
+    About,
     Create,
     Chats,
 }
@@ -61,6 +62,8 @@ pub struct NewChannel {
     focus: Option<Focus>,
     pub title: Zeroizing<String>,
     pub about: Zeroizing<String>,
+    /// The two fields on the page may still remember dropped texts.
+    pub(crate) stale: bool,
     trouble: Option<Trouble>,
     /// The answer waits in the open step and has not been drawn yet.
     unread: bool,
@@ -113,6 +116,11 @@ impl NewChannel {
         self.focus.take_if(|focus| *focus == target).is_some()
     }
 
+    #[cfg(all(test, feature = "lab"))]
+    pub fn focus_title(&mut self) {
+        self.focus = Some(Focus::Title);
+    }
+
     /// The current step has been drawn.
     pub fn seen(&mut self) {
         self.unread = false;
@@ -127,6 +135,7 @@ impl NewChannel {
     fn forget(&mut self) {
         *self = Self {
             turn: self.turn + 1,
+            stale: true,
             lost: std::mem::take(&mut self.lost),
             ..Self::default()
         };
@@ -139,6 +148,8 @@ impl Model {
         if self.auth != Auth::Authorized {
             return;
         }
+        // A contact chosen before must not open in place of the channel.
+        self.contacts.leave();
         let channel = &mut self.new_channel;
         channel.trouble = None;
         channel.show(Step::Form, Focus::Title);
@@ -159,12 +170,27 @@ impl Model {
         true
     }
 
-    /// The user has dropped the draft.
+    /// The user has dropped the draft. That does not answer what became of an
+    /// earlier attempt.
     pub fn cancel_channel(&mut self) {
-        if !self.new_channel.busy() {
-            self.new_channel.forget();
-            self.new_channel.focus = Some(Focus::Open);
+        let channel = &mut self.new_channel;
+        if !channel.busy() {
+            let unsure = std::mem::take(&mut channel.unsure);
+            channel.forget();
+            channel.unsure = unsure;
+            channel.focus = Some(Focus::Open);
         }
+    }
+
+    /// Enter in the title leads to the description, but not without a title.
+    pub fn titled_channel(&mut self) {
+        let channel = &mut self.new_channel;
+        channel.focus = Some(if group_title(&channel.title).is_some() {
+            Focus::About
+        } else {
+            channel.trouble = Some(Trouble::NoName);
+            Focus::Title
+        });
     }
 
     /// The explicit «Создать». A second press finds the first one running.
@@ -241,6 +267,7 @@ impl Model {
             channel.trouble = Some(trouble);
             let focus = match trouble {
                 Trouble::Declined(ChannelRefusal::Title) => Focus::Title,
+                Trouble::Declined(ChannelRefusal::About) => Focus::About,
                 _ => Focus::Create,
             };
             channel.show(Step::Form, focus);
@@ -355,13 +382,14 @@ pub fn explain(trouble: Trouble) -> String {
         Trouble::Declined(ChannelRefusal::Title) => {
             "Telegram не принял название. Измените его и нажмите «Создать» снова.".into()
         }
+        Trouble::Declined(ChannelRefusal::About) => {
+            "Telegram не принял описание. Сократите его и нажмите «Создать» снова.".into()
+        }
         // Only a revoked permission. The worker checks it before sending.
         Trouble::Refused(Failure::Stale) => {
             "Запрос отменён до отправки. Если канал ещё нужен, нажмите «Создать» снова.".into()
         }
-        Trouble::Refused(Failure::Denied) => {
-            "Telegram отклонил запрос и не сообщил понятную причину.".into()
-        }
+        Trouble::Refused(Failure::Denied) => "Telegram отклонил запрос.".into(),
         Trouble::Refused(error) => crate::errors::network(error),
     };
     format!("{NOT_CREATED} {reason}")
