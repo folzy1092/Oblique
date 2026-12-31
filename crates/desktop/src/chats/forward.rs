@@ -5,6 +5,7 @@ use crate::model::{Model, dialog_search};
 use crate::streamer::Streamer;
 use eframe::egui;
 use oblique_telegram::{Dialog, Failure, Message, MessageId, PeerId, Scope};
+use std::collections::HashSet;
 use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -17,6 +18,10 @@ pub(crate) struct Forward {
     scope: Scope,
     source: Message,
     query: Zeroizing<String>,
+    /// The chats as they stood when the window opened. Messages change the
+    /// order of the list, but nobody may move under the pointer here.
+    order: Vec<PeerId>,
+    known: HashSet<PeerId>,
     recipient: Option<Recipient>,
     silent: bool,
     pending: Option<(u64, Arc<()>)>,
@@ -38,6 +43,15 @@ fn eligible(m: &Model, d: &Dialog, source: PeerId) -> bool {
 }
 
 impl Forward {
+    /// As in MawGram, a chat which comes later goes below the others.
+    fn complete_order(&mut self, m: &Model) {
+        for d in &m.dialogs {
+            if self.known.insert(d.peer) {
+                self.order.push(d.peer);
+            }
+        }
+    }
+
     fn current(&self, m: &Model) -> bool {
         self.scope == m.scope
             && m.shot.is_none()
@@ -81,6 +95,8 @@ pub(crate) fn begin(m: &mut Model, peer: PeerId, id: MessageId) {
         scope: m.scope,
         source: row.clone(),
         query: Default::default(),
+        order: vec![],
+        known: HashSet::new(),
         recipient: None,
         silent: false,
         pending: None,
@@ -150,6 +166,7 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
     if f.pending.is_none() && f.recipient.as_ref().is_some_and(|r| hidden(r.peer)) {
         f.recipient = None;
     }
+    f.complete_order(m);
     let mut close = false;
     let mut confirm = false;
     let dialog = egui::Modal::new(egui::Id::unique((
@@ -211,9 +228,10 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
                 .max_height(height)
                 .show(ui, |ui| {
                     let mut empty = true;
-                    for (count, d) in m
-                        .dialogs
+                    for (count, d) in f
+                        .order
                         .iter()
+                        .filter_map(|peer| m.dialog(*peer))
                         .filter(|d| {
                             eligible(m, d, f.source.peer)
                                 && !hidden(d.peer)
@@ -227,13 +245,15 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
                             break;
                         }
                         empty = false;
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 30.],
-                                egui::Button::new(format!("{} · {}", d.peer.0, d.title)).truncate(),
-                            )
-                            .clicked()
-                        {
+                        let text = format!("{} · {}", d.peer.0, d.title);
+                        let button = egui::Button::new(text).truncate();
+                        let size = [ui.available_width(), 30.];
+                        // Neither the focus nor a press goes over to another chat.
+                        // `push_id` would count the rows above into the ID.
+                        let id = egui::Id::unique(("forward-to", f.scope, d.peer));
+                        let own = egui::UiBuilder::new().scope_id(id);
+                        let button = ui.scope_builder(own, |ui| ui.add_sized(size, button));
+                        if button.inner.clicked() {
                             f.recipient = Some(Recipient {
                                 peer: d.peer,
                                 title: Zeroizing::new(d.title.clone()),

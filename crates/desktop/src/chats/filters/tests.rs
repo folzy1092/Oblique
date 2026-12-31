@@ -2,7 +2,7 @@
 use super::*;
 use crate::model::fixture;
 use egui::{Context, Event, FullOutput, Key, Modifiers, PointerButton, RawInput};
-use oblique_telegram::{AccountId, Command, Scope};
+use oblique_telegram::{AccountId, Command, MessageId, Scope};
 
 fn model(n: usize) -> Model {
     let mut m = Model::new(Scope {
@@ -703,4 +703,192 @@ fn unread_filter_stays_at_top_when_an_earlier_dialog_gains_an_unread_message() {
     frame(&mut m);
     assert_eq!(label(&frame(&mut m), "Студия").top(), start);
     assert!(m.commands.is_empty());
+}
+
+/// Somebody writes in another chat, which goes above all the others.
+fn message(m: &mut Model, peer: i64) {
+    let mut row = m.timelines[&PeerId(1)].rows[0].clone();
+    row.peer = PeerId(peer);
+    row.id = MessageId(7_000);
+    row.date = 950_000;
+    row.edited = false;
+    row.outgoing = false;
+    m.ingest(m.scope, oblique_telegram::Event::Message(row));
+}
+
+fn rest(ctx: &Context, m: &mut Model, size: Vec2) -> FullOutput {
+    for _ in 0..6 {
+        draw(ctx, m, size, vec![]);
+    }
+    draw(ctx, m, size, vec![])
+}
+
+fn click(pos: Pos2, button: PointerButton, pressed: bool) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(pos),
+        Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        },
+    ]
+}
+
+fn places(frame: &FullOutput, text: &str) -> Vec<Rect> {
+    let place = |s: &egui::epaint::ClippedShape| {
+        let egui::Shape::Text(t) = &s.shape else {
+            return None;
+        };
+        let r = crate::text_layout_bounds(t);
+        (t.galley.text() == text && s.clip_rect.expand(1.).contains_rect(r)).then_some(r)
+    };
+    frame.shapes.iter().filter_map(place).collect()
+}
+
+fn shown(frame: &FullOutput, text: &str) -> Option<Rect> {
+    places(frame, text).first().copied()
+}
+
+#[test]
+fn a_message_during_the_choice_does_not_change_the_recipient_of_a_forward() {
+    let size = vec2(1200., 800.);
+    for keyboard in [false, true] {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut m = model(6);
+        for d in &mut m.dialogs {
+            (d.group, d.pinned, d.archived) = (None, false, false);
+            d.title = format!("Собеседник {}", d.peer.0);
+        }
+        rest(&ctx, &mut m, size);
+        crate::chats::forward::begin(&mut m, PeerId(1), MessageId(6));
+        let frame = rest(&ctx, &mut m, size);
+        let wanted = "3 · Собеседник 3";
+        let at = shown(&frame, wanted).unwrap().center();
+        if keyboard {
+            let focused = |frame: &FullOutput| {
+                let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+                let focus = tree.nodes.iter().find(|(id, _)| *id == tree.focus);
+                focus.and_then(|(_, node)| node.label().map(str::to_owned))
+            };
+            let mut frame = frame;
+            for _ in 0..40 {
+                if focused(&frame).as_deref() == Some(wanted) {
+                    break;
+                }
+                draw(&ctx, &mut m, size, key(Key::Tab));
+                frame = rest(&ctx, &mut m, size);
+            }
+            assert_eq!(focused(&frame).as_deref(), Some(wanted));
+        } else {
+            draw(&ctx, &mut m, size, click(at, PointerButton::Primary, true));
+        }
+        message(&mut m, 5);
+        // One above can no longer be chosen, so the others move up.
+        m.dialogs
+            .iter_mut()
+            .find(|d| d.peer == PeerId(2))
+            .unwrap()
+            .title
+            .clear();
+        if keyboard {
+            draw(&ctx, &mut m, size, key(Key::Enter));
+        } else {
+            draw(&ctx, &mut m, size, click(at, PointerButton::Primary, false));
+        }
+        let frame = rest(&ctx, &mut m, size);
+        assert_eq!(m.dialogs[0].peer, PeerId(5), "the list itself has moved");
+        assert!(shown(&frame, "ID 3").is_some(), "keyboard {keyboard}");
+        // A chat which has come since goes below those which were there.
+        let mut late = m.dialogs[0].clone();
+        (late.peer, late.title) = (PeerId(40), "Новый собеседник".into());
+        let last = m.dialogs.len();
+        m.dialogs.insert(0, late);
+        for (i, d) in m.dialogs.iter().enumerate() {
+            m.indices.insert(d.peer, i);
+        }
+        assert_eq!(m.dialogs.len(), last + 1);
+        let back = shown(&frame, "Назад").unwrap().center();
+        for pressed in [true, false] {
+            draw(
+                &ctx,
+                &mut m,
+                size,
+                click(back, PointerButton::Primary, pressed),
+            );
+        }
+        let frame = rest(&ctx, &mut m, size);
+        let top = |text: &str| shown(&frame, text).unwrap().top();
+        assert!(top("5 · Собеседник 5") > top("3 · Собеседник 3"));
+        assert!(top("40 · Новый собеседник") > top("6 · Собеседник 6"));
+    }
+}
+
+#[test]
+fn the_menu_of_a_chat_stays_open_when_its_row_moves_out_of_the_view() {
+    let size = vec2(1200., 800.);
+    let ctx = Context::default();
+    let mut m = model(60);
+    for d in &mut m.dialogs {
+        (d.pinned, d.archived) = (false, false);
+        d.title = format!("Собеседник {}", d.peer.0);
+    }
+    m.refilter();
+    rest(&ctx, &mut m, size);
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0., -30. * 68.),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    let over = vec![Event::PointerMoved(pos2(200., 400.)), wheel];
+    draw(&ctx, &mut m, size, over);
+    // The wheel scrolls smoothly for a while.
+    for _ in 0..9 {
+        rest(&ctx, &mut m, size);
+    }
+    let frame = rest(&ctx, &mut m, size);
+    let (peer, at) = (20..50)
+        .find_map(|peer| {
+            let row = shown(&frame, &format!("Собеседник {peer}"))?;
+            (row.top() > 200.).then_some((peer, row.center()))
+        })
+        .unwrap();
+    for pressed in [true, false] {
+        draw(
+            &ctx,
+            &mut m,
+            size,
+            click(at, PointerButton::Secondary, pressed),
+        );
+    }
+    let frame = rest(&ctx, &mut m, size);
+    let before = shown(&frame, "В архив").unwrap();
+    let open = m.primary;
+    m.commands.clear();
+    message(&mut m, peer);
+    let frame = rest(&ctx, &mut m, size);
+    assert_eq!(m.dialogs[0].peer, PeerId(peer));
+    // Its name is only in the bar of the first ten chats now.
+    let names = places(&frame, &format!("Собеседник {peer}"));
+    assert!(names.iter().all(|name| name.top() > 700.));
+    assert_eq!(shown(&frame, "В архив"), Some(before), "the same place");
+    let at = before.center();
+    for pressed in [true, false] {
+        draw(
+            &ctx,
+            &mut m,
+            size,
+            click(at, PointerButton::Primary, pressed),
+        );
+    }
+    assert!(matches!(
+        m.commands[..],
+        [Command::Archive { peer: chat, archived: true }] if chat == PeerId(peer)
+    ));
+    assert_eq!(m.primary, open, "no row below the menu was pressed");
+    let frame = rest(&ctx, &mut m, size);
+    assert!(shown(&frame, "Открыть рядом").is_none() && !Popup::is_any_open(&ctx));
 }

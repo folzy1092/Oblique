@@ -542,6 +542,77 @@ fn secondary_released_here(response: &egui::Response) -> bool {
     }
 }
 
+/// What was chosen in the menu of a chat.
+#[derive(Default)]
+struct RowMenu {
+    mute: Option<(PeerId, oblique_telegram::MuteChange)>,
+    choice: Option<(PeerId, chat_menu::Choice)>,
+    /// To be opened beside the other chat, and whether the pointer chose that.
+    alongside: Option<(PeerId, bool)>,
+}
+
+fn row_menu(ui: &mut Ui, m: &mut Model, peer: PeerId, now: Option<i64>, p: &Palette) -> RowMenu {
+    let mut chosen = RowMenu::default();
+    let custom = m.folders.custom(m.scope);
+    let Some(d) = m.dialog(peer) else {
+        return chosen;
+    };
+    let (pinned, archived) = (d.pinned, d.archived);
+    let notifies = m.mute_state(d, now);
+    let muting = m.muting.contains_key(&peer);
+    let items = chat_menu::Items::of(m, d);
+    let opened = items.opened(ui);
+    let item = |ui: &mut Ui, label: &str| {
+        ui.add_enabled(items.free(), egui::Button::new(label))
+            .clicked()
+    };
+    if item(
+        ui,
+        match (custom, pinned) {
+            (true, true) => "Открепить в общем списке",
+            (true, false) => "Закрепить в общем списке",
+            (false, true) => "Открепить",
+            (false, false) => "Закрепить",
+        },
+    ) {
+        m.commands.push(Command::PinDialog {
+            peer,
+            pinned: !pinned,
+        });
+        ui.close();
+    }
+    if item(
+        ui,
+        if archived {
+            "Вернуть из архива"
+        } else {
+            "В архив"
+        },
+    ) {
+        m.commands.push(Command::Archive {
+            peer,
+            archived: !archived,
+        });
+        ui.close();
+    }
+    if let Some(change) = mute_menu::show(ui, notifies, muting, items.free(), now) {
+        chosen.mute = Some((peer, change));
+    }
+    if let Some(picked) = opened.mark(ui, items) {
+        chosen.choice = Some((peer, picked));
+    }
+    let alongside = ui.button("Открыть рядом");
+    if alongside.clicked() {
+        m.split_pick = true;
+        chosen.alongside = Some((peer, alongside.clicked_by(egui::PointerButton::Primary)));
+        ui.close();
+    }
+    if let Some(picked) = opened.removal(ui, items, p) {
+        chosen.choice = Some((peer, picked));
+    }
+    chosen
+}
+
 fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usize>) {
     ui.add_space(4.);
     Frame::new()
@@ -591,6 +662,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let visible = ui.available_height().max(height);
     let mut picked = None;
     let (mut mute, mut choice) = (None, None);
+    let mut menu: Option<(PeerId, egui::Popup<'static>)> = None;
     let n = m.filtered.len();
     let mut mutes = dialog_mute::Badges::new(&m.clock);
     let rows = n + usize::from(page != DialogPage::End);
@@ -678,73 +750,14 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     {
                         picked = Some((d.peer, pointer));
                     }
-                    let now = mutes.now();
-                    let notifies = m.mute_state(d, now);
-                    let muting = m.muting.contains_key(&d.peer);
+                    let popup = egui::Popup::default_response_id(&response);
                     if response.secondary_clicked() && !secondary_released_here(&response) {
                         // Do not open or retain a menu for the old row rectangle.
-                        egui::Popup::close_id(
-                            ui.ctx(),
-                            egui::Popup::default_response_id(&response),
-                        );
-                    } else {
-                        let items = chat_menu::Items::of(m, d);
-                        response.context_menu(|ui| {
-                            let opened = items.opened(ui);
-                            let item = |ui: &mut Ui, label: &str| {
-                                ui.add_enabled(items.free(), egui::Button::new(label))
-                                    .clicked()
-                            };
-                            if item(
-                                ui,
-                                match (custom, d.pinned) {
-                                    (true, true) => "Открепить в общем списке",
-                                    (true, false) => "Закрепить в общем списке",
-                                    (false, true) => "Открепить",
-                                    (false, false) => "Закрепить",
-                                },
-                            ) {
-                                m.commands.push(Command::PinDialog {
-                                    peer: d.peer,
-                                    pinned: !d.pinned,
-                                });
-                                ui.close();
-                            }
-                            if item(
-                                ui,
-                                if d.archived {
-                                    "Вернуть из архива"
-                                } else {
-                                    "В архив"
-                                },
-                            ) {
-                                m.commands.push(Command::Archive {
-                                    peer: d.peer,
-                                    archived: !d.archived,
-                                });
-                                ui.close();
-                            }
-                            if let Some(change) =
-                                mute_menu::show(ui, notifies, muting, items.free(), now)
-                            {
-                                mute = Some((d.peer, change));
-                            }
-                            if let Some(picked) = opened.mark(ui, items) {
-                                choice = Some((d.peer, picked));
-                            }
-                            let alongside = ui.button("Открыть рядом");
-                            if alongside.clicked() {
-                                m.split_pick = true;
-                                picked = Some((
-                                    d.peer,
-                                    alongside.clicked_by(egui::PointerButton::Primary),
-                                ));
-                                ui.close();
-                            }
-                            if let Some(picked) = opened.removal(ui, items, &p) {
-                                choice = Some((d.peer, picked));
-                            }
-                        });
+                        egui::Popup::close_id(ui.ctx(), popup);
+                    } else if response.secondary_clicked()
+                        || menu.is_none() && egui::Popup::is_id_open(ui.ctx(), popup)
+                    {
+                        menu = Some((d.peer, egui::Popup::context_menu(&response)));
                     }
                     if selected || response.hovered() || response.has_focus() {
                         ui.painter().rect_filled(
@@ -852,6 +865,33 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                 }
             },
         );
+    let menu = menu.or_else(|| {
+        // Its chat has moved out of the view. The menu stays where it is.
+        let peer = m.row_menu.filter(|peer| m.dialog(*peer).is_some())?;
+        let popup = chat_keys::row_id(m.scope, peer).with("popup");
+        let menu = egui::Popup::new(
+            popup,
+            ui.ctx().clone(),
+            egui::PopupAnchor::PointerFixed,
+            ui.layer_id(),
+        );
+        let menu = menu
+            .kind(egui::PopupKind::Menu)
+            .layout(egui::Layout::top_down_justified(egui::Align::Min))
+            .style(egui::containers::menu::menu_style)
+            .open_memory(None);
+        Some((peer, menu))
+    });
+    m.row_menu = None;
+    if let Some((peer, popup)) = menu {
+        let now = mutes.now();
+        let shown = popup.show(|ui| row_menu(ui, m, peer, now, &p));
+        if let Some(shown) = shown {
+            m.row_menu = Some(peer);
+            (mute, choice) = (shown.inner.mute, shown.inner.choice);
+            picked = shown.inner.alongside.or(picked);
+        }
+    }
     mutes.schedule(ui.ctx());
     // Capture the next frame's position, including input processed after painting.
     m.capture_dialog_anchor(scroll.state.clamped_offset().y, stride);

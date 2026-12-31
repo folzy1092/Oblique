@@ -383,6 +383,8 @@ pub struct Model {
     filter_lower: String,
     dialog_filter: DialogFilter,
     dialog_anchor: Option<DialogAnchor>,
+    /// The chat whose menu is open in the list, wherever its row is now.
+    pub(crate) row_menu: Option<PeerId>,
     pub archived: bool,
     pub(crate) folders: crate::folder_view::FolderState,
     pub filtered: Vec<usize>,
@@ -456,6 +458,7 @@ impl Model {
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
             dialog_anchor: None,
+            row_menu: None,
             archived: false,
             folders: Default::default(),
             filtered: vec![],
