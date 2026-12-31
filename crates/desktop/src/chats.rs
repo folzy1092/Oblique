@@ -1342,6 +1342,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 } else {
                     content::label(message)
                 };
+                let text = match (state.word, state.hint) {
+                    (Some(word), Some(hint)) => format!("{text}. {word}. {hint}"),
+                    (Some(word), None) => format!("{text}. {word}"),
+                    (None, Some(hint)) => format!("{text}. {hint}"),
+                    (None, None) => text,
+                };
                 let label = match author.filter(|a| !a.name.trim().is_empty()) {
                     Some(_) if p.streamer.authors() => text,
                     Some(author) => format!("{}: {text}", author.name),

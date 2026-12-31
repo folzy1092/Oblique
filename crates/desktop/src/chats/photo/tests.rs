@@ -140,8 +140,14 @@ impl Stand {
             .map(|(_, rect)| *rect)
     }
 
+    /// The name goes on with why there is only a preview.
     fn named(&self, name: &str) -> Option<Rect> {
-        self.names.iter().find(|(n, _)| n == name).map(|(_, r)| *r)
+        let of = |n: &str| {
+            n.strip_prefix(name)
+                .is_some_and(|n| n.starts_with(". Виден"))
+        };
+        let mut names = self.names.iter();
+        names.find(|(n, _)| of(n)).map(|(_, r)| *r)
     }
 
     fn heights(&self) -> Vec<f32> {

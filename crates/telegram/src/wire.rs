@@ -1,5 +1,7 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -9,7 +11,7 @@ use grammers_client::sender::{ConnectionParams, NoRetries, SenderPoolHandle};
 use grammers_client::{Client, InvocationError, SenderPool, SignInError, tl};
 use grammers_session::Session;
 use grammers_session::updates::UpdatesLike;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 use zeroize::Zeroizing;
@@ -18,6 +20,8 @@ use crate::session::AccountSession;
 use crate::{Failure, Network, VaultError};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// So often a request beside the account can make it check its session.
+const DOUBTS: Duration = Duration::from_secs(60);
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
 /// Redirects and password challenges are valid only at the expected step of
@@ -239,12 +243,65 @@ enum Endpoint {
     Slow(std::rc::Rc<dyn Fn(Vec<u8>) -> Reply>),
 }
 
+/// What the requests of the account and those beside them have to know of each
+/// other at once.
+#[derive(Default)]
+struct Shared {
+    /// When the last answer to a request came. See `within`.
+    answered: Cell<Option<Instant>>,
+    /// By method. The account stores a wait only when it is free again.
+    waits: RefCell<HashMap<u32, Instant>>,
+    /// The session has been refused beside the account.
+    refused: Notify,
+    doubted: Cell<Option<Instant>>,
+}
+
+impl Shared {
+    fn wait(&self, method: u32, until: Option<Instant>) {
+        if let Some(until) = until {
+            let mut waits = self.waits.borrow_mut();
+            let known = waits.entry(method).or_insert(until);
+            *known = until.max(*known);
+        }
+    }
+
+    fn check(&self, method: u32) -> Result<(), RpcFailure> {
+        let left = self.waits.borrow().get(&method).copied();
+        let left = left.map_or(Duration::ZERO, |until| until - Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
+        let seconds = u32::try_from(seconds).unwrap_or(u32::MAX);
+        Err(RpcFailure::Other(Failure::FloodWait(seconds)))
+    }
+
+    fn learn(&self, method: u32, answer: &Answer) {
+        match answer {
+            Ok(_) => self.answered.set(Some(Instant::now())),
+            Err(RpcFailure::Other(Failure::FloodWait(seconds))) => {
+                let wait = Duration::from_secs((*seconds).into());
+                self.wait(method, Instant::now().checked_add(wait));
+            }
+            Err(RpcFailure::Other(Failure::Revoked | Failure::ConflictingSession)) => {
+                let now = Instant::now();
+                if self.doubted.get().is_none_or(|last| now - last >= DOUBTS) {
+                    self.doubted.set(Some(now));
+                    self.refused.notify_one();
+                }
+            }
+            Err(_) => (),
+        }
+    }
+}
+
 /// Requests beside those of the account, on the same connection. They wait for
 /// nothing but their own answers and outlive no connection.
 #[derive(Clone)]
 pub(crate) struct Courier {
     pub(crate) session: Arc<AccountSession>,
     late: mpsc::UnboundedSender<Wait>,
+    shared: Rc<Shared>,
     way: Way,
 }
 
@@ -289,12 +346,20 @@ impl Courier {
         &self,
         request: &R,
     ) -> Result<R::Return, RpcFailure> {
+        self.shared.check(R::CONSTRUCTOR_ID)?;
         let body = self.send(request)?.await;
+        self.shared.learn(R::CONSTRUCTOR_ID, &body);
         if let Err(RpcFailure::Other(Failure::FloodWait(seconds))) = body {
             let wait = (R::CONSTRUCTOR_ID, seconds, Instant::now());
             let _ = self.late.send(wait);
         }
         decode(&Zeroizing::new(body?)).map_err(RpcFailure::Other)
+    }
+
+    /// The end of a wait which is known for this method.
+    pub(crate) fn ready_at(&self, method: u32) -> Option<Instant> {
+        let until = self.shared.waits.borrow().get(&method).copied();
+        until.filter(|until| *until > Instant::now())
     }
 }
 
@@ -308,8 +373,7 @@ pub(crate) struct Wire {
     // and the precise RPC that failed, even for commands with several requests.
     refused: Cell<Option<(u32, bool)>>,
     late: (mpsc::UnboundedSender<Wait>, mpsc::UnboundedReceiver<Wait>),
-    /// When the last answer to a request came. See `within`.
-    answered: Cell<Option<Instant>>,
+    shared: Rc<Shared>,
     endpoint: Endpoint,
     updates: mpsc::Receiver<UpdatesLike>,
     #[cfg(test)]
@@ -344,7 +408,7 @@ impl Wire {
             sounds: Default::default(),
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),
-            answered: Cell::new(None),
+            shared: Default::default(),
             endpoint: Endpoint::Live(live),
             updates: pool.updates,
             #[cfg(test)]
@@ -381,7 +445,7 @@ impl Wire {
             sounds: Default::default(),
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),
-            answered: Cell::new(None),
+            shared: Default::default(),
             endpoint: Endpoint::Fixture(script.into()),
             updates,
             _keep_alive: None,
@@ -419,7 +483,7 @@ impl Wire {
             sounds: Default::default(),
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),
-            answered: Cell::new(None),
+            shared: Default::default(),
             endpoint: Endpoint::Slow(script.into()),
             updates,
             _keep_alive: Some(tx),
@@ -431,6 +495,7 @@ impl Wire {
         Courier {
             session: self.session.clone(),
             late: self.late.0.clone(),
+            shared: self.shared.clone(),
             way: match &self.endpoint {
                 Endpoint::Live(live) => Way::Live(live.handle.clone(), live.proxy),
                 #[cfg(test)]
@@ -438,6 +503,14 @@ impl Wire {
                 #[cfg(test)]
                 Endpoint::Slow(script) => Way::Slow(script.clone()),
             },
+        }
+    }
+
+    /// Tell the requests beside the account what it knows about their methods.
+    pub(crate) fn share_waits(&self, methods: &[u32]) {
+        for method in methods {
+            let until = self.limits.ready_at(*method).map(Instant::from_std);
+            self.shared.wait(*method, until);
         }
     }
 
@@ -451,8 +524,14 @@ impl Wire {
         self.statuses.keep(users, self.waiting());
     }
 
+    /// The next update. A session which has been refused for a picture makes
+    /// the account ask for missed updates, and the answer to that decides.
     pub(crate) async fn next(&mut self) -> Result<UpdatesLike, Failure> {
-        self.updates.recv().await.ok_or(Failure::Offline)
+        tokio::select! {
+            biased;
+            update = self.updates.recv() => update.ok_or(Failure::Offline),
+            _ = self.shared.refused.notified() => Ok(UpdatesLike::ConnectionClosed),
+        }
     }
 
     pub(crate) fn take_wait(
@@ -504,6 +583,7 @@ impl Wire {
         self.limits
             .check(R::CONSTRUCTOR_ID, None)
             .map_err(RpcFailure::Other)?;
+        self.shared.check(R::CONSTRUCTOR_ID)?;
         #[cfg(test)]
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
@@ -517,9 +597,7 @@ impl Wire {
                 matches!(error, RpcFailure::SlowMode(_)),
             )));
         }
-        if body.is_ok() {
-            self.answered.set(Some(Instant::now()));
-        }
+        self.shared.learn(R::CONSTRUCTOR_ID, &body);
         body.map(Zeroizing::new)
     }
 
@@ -536,7 +614,7 @@ impl Wire {
         let half = Instant::now() + limit / 2;
         match timeout(limit, reads).await {
             Ok(result) => result,
-            Err(_) if self.answered.get().is_some_and(|at| at >= half) => Err(Failure::Slow),
+            Err(_) if self.shared.answered.get().is_some_and(|at| at >= half) => Err(Failure::Slow),
             Err(_) => Err(Failure::Timeout),
         }
     }

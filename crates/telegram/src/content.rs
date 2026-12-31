@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What a row says about a message besides its text: the kind of an attachment
 //! or a service line. MawGram 005e8da8, data/data_media_types.cpp (the names in
-//! the chat list) and history/history_item.cpp (the service lines). No file
-//! references or addresses for a request leave the worker with it, and no bytes
+//! the chat list) and history/history_item.cpp (the service lines). The window
+//! can read no file references or addresses for a request in it, and no bytes
 //! besides the tiny preview of a photograph.
 use crate::{Document, Failure, Message, MessageId, Picture, TextKind, authors, chats, picture};
 use grammers_client::tl::{enums as e, types as t};

@@ -273,8 +273,7 @@ impl Account {
             let online = live.as_ref().filter(|_| was_authorized);
             lane.attach(online.map(|c| || c.wire.courier()));
             if let Some(c) = online {
-                let files = f::upload::GetFile::CONSTRUCTOR_ID;
-                lane.wait_until(c.wire.limits.ready_at(files));
+                c.wire.share_waits(&crate::picture::lane::METHODS);
             }
             let mut due = false;
             let input = match live.as_mut() {

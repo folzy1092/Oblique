@@ -758,7 +758,11 @@ impl App {
     /// Only visits of people on the screen may wake the window.
     /// The photographs on the screen are loaded, and no others.
     fn tell_drawn(&mut self, ctx: &egui::Context) {
-        let pictures = self.model.loads.wanted(ctx);
+        let pictures = if self.unseen(ctx) {
+            Vec::new()
+        } else {
+            self.model.loads.wanted(ctx)
+        };
         #[cfg(feature = "lab")]
         if self.startup.lab && !pictures.is_empty() {
             self.model.stand_loads(&pictures);
@@ -2235,7 +2239,8 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
-        self.model.loads.tidy(ctx);
+        let unseen = self.unseen(ctx);
+        self.model.loads.tidy(ctx, unseen);
         if let Some(account) = account {
             account.apply(self, ctx);
         }

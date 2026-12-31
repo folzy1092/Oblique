@@ -190,9 +190,10 @@ fn a_texture_goes_after_a_while_and_comes_back_without_the_network() {
     s.settle(&[&a], 200.);
     s.wait(29_000);
     s.draw(&[&b], 200.);
+    s.draw(&[&b], 200.);
     assert!(s.held().1 > 0);
     s.wait(1_100);
-    s.loads.tidy(&s.ctx.clone());
+    s.loads.tidy(&s.ctx.clone(), false);
     assert_eq!(s.held().1, 0);
     assert!(s.held().0 > 0);
     assert!(s.settle(&[&a], 200.).is_empty());
@@ -222,7 +223,7 @@ fn a_picture_goes_with_its_last_message() {
     s.draw(&[], 200.);
     s.draw(&[], 200.);
     drop(again);
-    s.loads.tidy(&s.ctx.clone());
+    s.loads.tidy(&s.ctx.clone(), false);
     assert!(s.loads.photos.is_empty());
 }
 
@@ -335,7 +336,7 @@ fn a_file_which_is_no_picture_ends_there() {
         s.settle(&[&a], 200.);
         assert!(s.look(&[&a], 200.).is_empty());
         assert_eq!(s.held(), (0, 0));
-        assert!(s.states[0].hint.unwrap().contains("не отдал"));
+        assert!(s.states[0].hint.unwrap().contains("не смог прочитать"));
     }
 }
 
@@ -398,9 +399,162 @@ fn nothing_is_left_of_a_hidden_picture() {
     let wanted = s.look(&[&a], 200.);
     s.answer(&wanted[0]);
     s.settle(&[&a], 200.);
+    let ctx = s.ctx.clone();
+    s.loads.begin(&ctx);
     s.loads.hide(&a);
+    assert!(s.loads.wanted(&ctx).is_empty());
     assert_eq!(s.held(), (0, 0));
-    assert!(s.loads.wanted(&s.ctx.clone()).is_empty());
+}
+
+#[test]
+fn a_hidden_chat_leaves_the_same_picture_to_the_one_beside_it() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.);
+    s.answer(&wanted[0]);
+    for _ in 0..2 {
+        // In any order.
+        s.loads.hide(&a);
+        s.settle(&[&a], 200.);
+    }
+    s.draw(&[&a], 200.);
+    assert!(s.sizes[0].is_some());
+}
+
+/// A minimised window sends no list which lacks the failed picture.
+#[test]
+fn every_new_try_is_another_wish_for_the_worker() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let first = s.look(&[&a], 200.);
+    s.fail(&first[0], PictureFailure::Later);
+    s.wait(6_000);
+    let second = s.draw(&[&a], 200.);
+    assert_eq!((ids(&second), first == second), (vec![1], false));
+    s.fail(&second[0], PictureFailure::Later);
+    s.loads.click(a.id(), Action::Again);
+    let third = s.draw(&[&a], 200.);
+    assert_eq!((ids(&third), second == third), (vec![1], false));
+    assert!(third == s.draw(&[&a], 200.));
+}
+
+#[test]
+fn what_the_last_frame_has_shown_stays_a_little_longer() {
+    let (a, b) = (picture(1, false), picture(2, false));
+    let mut s = Screen::new();
+    for wanted in s.look(&[&a, &b], 200.) {
+        s.answer(&wanted);
+        s.settle(&[&a, &b], 200.);
+    }
+    s.draw(&[&a, &b], 200.);
+    // The timer comes late.
+    s.wait(31_000);
+    s.draw(&[&a, &b], 200.);
+    assert!(s.sizes.iter().all(Option::is_some));
+    // Not on the screen: the usual time.
+    s.draw(&[&a], 200.);
+    s.draw(&[&a], 200.);
+    s.wait(31_000);
+    s.draw(&[&a], 200.);
+    assert_eq!(s.held().1, 200 * 150 * 4);
+    // The window has been minimised.
+    s.wait(36_000);
+    s.loads.tidy(&s.ctx.clone(), true);
+    assert_eq!(s.held().1, 0);
+}
+
+#[test]
+fn a_minimised_window_forgets_a_deleted_picture_at_once() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.);
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 200.);
+    drop((a, wanted));
+    s.loads.tidy(&s.ctx.clone(), true);
+    assert_eq!(s.held(), (0, 0));
+}
+
+#[test]
+fn a_file_smaller_than_announced_is_decoded_once() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 300.);
+    let loaded = Ok(LoadedPicture::lab(jpeg((160, 120))));
+    s.loads.told(a.id(), wanted[0].file, loaded);
+    s.settle(&[&a], 300.);
+    assert_eq!(s.loads.photos[&a.id()].fits, (300, 225));
+    for _ in 0..3 {
+        assert!(s.draw(&[&a], 300.).is_empty());
+        assert!(s.loads.decoding.is_none());
+    }
+    assert_eq!(s.sizes, [Some([160, 120])]);
+}
+
+#[test]
+fn each_row_decides_about_its_own_spoiler() {
+    let (open, closed) = (picture(1, false), picture(1, true));
+    for rows in [[&open, &closed], [&closed, &open]] {
+        let mut s = Screen::new();
+        let wanted = s.look(&rows, 200.);
+        s.answer(&wanted[0]);
+        s.settle(&rows, 200.);
+        s.draw(&rows, 200.);
+        for (row, picture) in rows.iter().enumerate() {
+            assert_eq!(s.sizes[row].is_some(), !picture.spoiler);
+            let action = picture.spoiler.then_some(Action::Open);
+            assert_eq!(s.states[row].action, action);
+        }
+    }
+}
+
+#[test]
+fn nothing_stands_over_a_picture_which_can_be_seen() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.);
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 200.);
+    // A wider place needs the larger file.
+    let wanted = s.look(&[&a], 700.);
+    assert!(wanted[0].file == file(b'x', LARGE));
+    s.wait(2_000);
+    s.draw(&[&a], 700.);
+    let silent =
+        |s: &Screen| s.sizes[0].is_some() && s.states[0].word.or(s.states[0].hint).is_none();
+    assert!(silent(&s));
+    for failure in [PictureFailure::Later, PictureFailure::Gone] {
+        s.fail(&wanted[0], failure);
+        s.draw(&[&a], 700.);
+        assert!(silent(&s));
+    }
+}
+
+#[test]
+fn a_screen_with_too_many_pictures_says_why_some_stay_blurred() {
+    let all: Vec<_> = (1..=9)
+        .map(|id| {
+            let files = [file(b'y', (1280, 1280))];
+            Picture::lab_with_files(id, (1280, 1280), &[], false, &files)
+        })
+        .collect();
+    let rows: Vec<_> = all.iter().collect();
+    let mut s = Screen::new();
+    // 1280 x 1280 x 4 bytes, and 24 MiB hold three of them.
+    for wanted in s.look(&rows, 1707.) {
+        s.answer(&wanted);
+    }
+    for _ in 0..10 {
+        s.settle(&rows, 1707.);
+    }
+    let shown = s.sizes.iter().filter(|size| size.is_some()).count();
+    assert_eq!(shown, 3);
+    let crowded = |state: &State| {
+        state
+            .hint
+            .is_some_and(|hint| hint.contains("слишком много"))
+    };
+    assert_eq!(s.states.iter().filter(|state| crowded(state)).count(), 6);
 }
 
 #[test]

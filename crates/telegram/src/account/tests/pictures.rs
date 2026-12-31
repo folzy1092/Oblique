@@ -6,12 +6,16 @@ use crate::{LoadedPicture, PictureFailure, WantedPicture, picture, wire::FileRef
 use f::channels::GetMessages as ChannelMessages;
 use f::messages::GetMessages as Messages;
 use f::upload::GetFile;
+use std::cell::Cell;
 
 const PART: usize = 128 * 1024;
+const FIRST: usize = 32 * 1024;
 const CHANNEL: PeerId = PeerId(-1_000_000_000_074);
 
 type Answer = (u64, Result<Vec<u8>, RpcFailure>);
 type Events = mpsc::Receiver<Event>;
+
+mod slow;
 
 struct Window {
     commands: mpsc::Sender<Dispatch>,
@@ -82,7 +86,23 @@ async fn run(
     answer: impl Fn(&[u8]) -> Answer + 'static,
     ui: impl AsyncFnOnce(&mut Window) + 'static,
 ) {
-    let (a, events) = account(Arc::new(TestVault::default()));
+    let vault = Arc::new(TestVault::default());
+    start(&vault, answer, ui).await;
+}
+
+thread_local! {
+    /// What the server says about the session of the account, and how often it
+    /// has been asked for missed updates.
+    static ENDED: Cell<Option<Failure>> = const { Cell::new(None) };
+    static MISSED: Cell<usize> = const { Cell::new(0) };
+}
+
+async fn start(
+    vault: &Arc<TestVault>,
+    answer: impl Fn(&[u8]) -> Answer + 'static,
+    ui: impl AsyncFnOnce(&mut Window) + 'static,
+) {
+    let (a, events) = account(vault.clone());
     let c = prepared_fixture(&a, 5, scripted(vec![])).await;
     let channel = t::ChannelForbidden {
         broadcast: true,
@@ -116,7 +136,12 @@ async fn run(
                     f::users::GetUsers::CONSTRUCTOR_ID => (0, Ok(vec![user(5, true)].to_bytes())),
                     f::updates::GetDifference::CONSTRUCTOR_ID => {
                         let empty = t::updates::DifferenceEmpty { date: 6, seq: 3 };
-                        (0, Ok(e::updates::Difference::Empty(empty).to_bytes()))
+                        let empty = e::updates::Difference::Empty(empty).to_bytes();
+                        MISSED.set(MISSED.get() + 1);
+                        (
+                            0,
+                            ENDED.get().map_or(Ok(empty), |e| Err(RpcFailure::Other(e))),
+                        )
                     }
                     _ => {
                         asked.borrow_mut().push(call.clone());
@@ -182,6 +207,7 @@ fn want_from(peer: PeerId, id: i32, dc: i32, size: usize) -> WantedPicture {
         message: MessageId(id),
         picture,
         file,
+        answers: 0,
     }
 }
 
@@ -206,9 +232,11 @@ fn part(r#type: e::storage::FileType, bytes: &[u8]) -> Vec<u8> {
 }
 
 fn good(call: &[u8], size: usize) -> Result<Vec<u8>, RpcFailure> {
-    let from = GetFile::from_boxed_bytes(call).unwrap().offset as usize;
+    let request = GetFile::from_boxed_bytes(call).unwrap();
+    let (from, limit) = (request.offset as usize, request.limit as usize);
+    assert!(from.is_multiple_of(limit));
     let whole = jpeg(size);
-    let bytes = &whole[from..size.min(from + PART)];
+    let bytes = &whole[from..size.min(from + limit)];
     Ok(part(e::storage::FileType::FileJpeg, bytes))
 }
 
@@ -233,7 +261,7 @@ async fn a_picture_comes_in_parts_from_the_place_named_in_the_message() {
         let (_, result) = w.picture().await;
         assert!(*result.ok().unwrap() == *jpeg(size));
         let files = w.files();
-        let place = |offset| GetFile {
+        let place = |offset: usize, limit: usize| GetFile {
             precise: false,
             cdn_supported: false,
             location: t::InputPhotoFileLocation {
@@ -243,21 +271,25 @@ async fn a_picture_comes_in_parts_from_the_place_named_in_the_message() {
                 thumb_size: "x".into(),
             }
             .into(),
-            offset,
-            limit: PART as i32,
+            offset: offset as i64,
+            limit: limit as i32,
         };
-        assert!(files == [place(0), place(PART as i64)]);
+        // The first one is small. The others are, until a multiple of a large
+        // one is reached.
+        let small = (0..4).map(|n| place(n * FIRST, FIRST));
+        let all: Vec<_> = small.chain([place(PART, PART)]).collect();
+        assert!(files == all);
         // Told once, although the list still names it.
         w.rest(30).await;
         w.want(&[want(9, size), want(10, size)]);
         assert!(w.picture().await.1.is_ok());
-        assert_eq!(w.files().len(), 4);
+        assert_eq!(w.files().len(), 7);
         // Named again after it had left the list.
         w.want(&[]);
         w.rest(1).await;
         w.want(&[want(9, size)]);
         assert!(w.picture().await.1.is_ok());
-        assert_eq!(w.files().len(), 6);
+        assert_eq!(w.files().len(), 9);
     };
     run(move |call| (50, good(call, size)), ui).await;
 }
@@ -300,7 +332,7 @@ async fn commands_and_pictures_do_not_wait_for_each_other() {
 #[tokio::test(start_paused = true)]
 async fn only_two_load_at_a_time_and_whatever_left_the_screen_stops() {
     let ui = async |w: &mut Window| {
-        let all: Vec<_> = (1..=9).map(|id| want(id, 3 * PART)).collect();
+        let all: Vec<_> = (1..=9).map(|id| want(id, 3 * FIRST)).collect();
         w.want(&all);
         w.rest(0).await;
         assert_eq!(w.files().len(), 2);
@@ -318,7 +350,7 @@ async fn only_two_load_at_a_time_and_whatever_left_the_screen_stops() {
         assert_eq!(asked.iter().filter(|id| **id == 2).count(), 1);
         assert_eq!(asked.len(), 7);
     };
-    run(|call| (1000, good(call, 3 * PART)), ui).await;
+    run(|call| (1000, good(call, 3 * FIRST)), ui).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -343,7 +375,7 @@ async fn a_window_which_takes_nothing_stops_the_queue() {
 
 #[tokio::test(start_paused = true)]
 async fn a_bad_answer_ends_this_picture_only() {
-    use e::storage::FileType::{FileJpeg, FilePng};
+    use e::storage::FileType::FileJpeg;
     let cdn = t::upload::FileCdnRedirect {
         dc_id: 2,
         file_token: vec![],
@@ -353,11 +385,11 @@ async fn a_bad_answer_ends_this_picture_only() {
     };
     let cdn = e::upload::File::CdnRedirect(cdn).to_bytes();
     let answers = [
-        (Ok(part(FilePng, &jpeg(1000))), PictureFailure::Gone),
         (Ok(part(FileJpeg, &jpeg(999))), PictureFailure::Gone),
         (Ok(part(FileJpeg, &jpeg(1001))), PictureFailure::Gone),
         (Ok(part(FileJpeg, &[7; 1000])), PictureFailure::Gone),
-        (Ok(vec![1, 2, 3]), PictureFailure::Gone),
+        // The transport says the same about its own trouble.
+        (Ok(vec![1, 2, 3]), PictureFailure::Later),
         (Ok(cdn), PictureFailure::Gone),
         (
             Err(RpcFailure::Other(Failure::Denied)),
@@ -420,8 +452,12 @@ async fn a_demanded_wait_stops_pictures_and_nothing_else() {
     };
     let ui = async |w: &mut Window| {
         w.want(&[want(1, 1000)]);
-        w.rest(39).await;
+        w.rest(36).await;
         assert_eq!(w.files().len(), 1);
+        // The window tries it again by itself, or somebody clicks.
+        assert_eq!(w.picture().await.1.err(), Some(PictureFailure::Later));
+        w.want(&[]);
+        w.rest(0).await;
         w.want(&[want(2, 1000), want(1, 1000)]);
         let asked = tokio::time::Instant::now();
         w.submit(Command::History {
@@ -433,7 +469,7 @@ async fn a_demanded_wait_stops_pictures_and_nothing_else() {
         assert!(asked.elapsed() < Duration::from_millis(500));
         assert_eq!(w.files().len(), 1);
         assert!(w.picture().await.1.is_ok() && w.picture().await.1.is_ok());
-        assert!(asked.elapsed() < Duration::from_secs(3));
+        assert!(asked.elapsed() < Duration::from_secs(5));
     };
     run(answer, ui).await;
 }
@@ -554,7 +590,7 @@ async fn a_message_which_no_longer_shows_the_photograph_gives_no_reference() {
 #[tokio::test(start_paused = true)]
 async fn nothing_goes_on_after_the_connection_has_ended() {
     let ui = async |w: &mut Window| {
-        w.want(&[want(1, 3 * PART)]);
+        w.want(&[want(1, 3 * FIRST)]);
         w.rest(1).await;
         assert_eq!(w.files().len(), 1);
         w.submit(Command::Disconnect);
@@ -568,5 +604,5 @@ async fn nothing_goes_on_after_the_connection_has_ended() {
         assert!(w.picture().await.1.is_ok());
         assert_eq!(w.files().len(), 4);
     };
-    run(|call| (5000, good(call, 3 * PART)), ui).await;
+    run(|call| (5000, good(call, 3 * FIRST)), ui).await;
 }

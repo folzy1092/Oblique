@@ -230,7 +230,7 @@ pub(super) fn server_time(model: &Model) -> UnixTime {
 
 impl App {
     /// `focused` and the time of a skipped frame are old, the viewport is not.
-    fn unseen(&self, ctx: &egui::Context) -> bool {
+    pub(super) fn unseen(&self, ctx: &egui::Context) -> bool {
         self.desk.hidden || ctx.input(|i| i.viewport().visible() == Some(false))
     }
 
