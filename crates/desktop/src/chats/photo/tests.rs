@@ -526,6 +526,33 @@ fn a_click_opens_a_spoiler_and_nothing_else() {
 }
 
 #[test]
+fn a_click_which_only_closes_the_menu_opens_no_spoiler() {
+    let mut stand = Stand::new(vec![loadable(1, "", true)]);
+    let rect = stand.pictures[0];
+    let at = rect.left_top() + vec2(30., 30.);
+    stand.draw(vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        stand.draw(vec![Event::PointerButton {
+            pos: at,
+            button: eframe::egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        }]);
+    }
+    stand.rest();
+    let menu = stand.text("Ответить").unwrap();
+    let away = rect.right_bottom() - vec2(20., 20.);
+    assert!(!menu.expand(80.).contains(away));
+    stand.click(away);
+    stand.rest();
+    assert!(stand.text("Ответить").is_none());
+    assert!(stand.text("Спойлер").is_some());
+    stand.click(away);
+    stand.rest();
+    assert!(stand.text("Спойлер").is_none());
+}
+
+#[test]
 fn without_automatic_loading_a_click_loads_one_picture() {
     let mut stand = Stand::new(vec![loadable(1, "", false), loadable(2, "", false)]);
     stand.s.photos_by_hand = true;

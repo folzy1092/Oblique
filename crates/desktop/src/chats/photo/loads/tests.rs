@@ -60,6 +60,11 @@ impl Screen {
         wanted
     }
 
+    fn click(&mut self, picture: &Arc<Picture>, id: i32, action: Action) {
+        let row = (PeerId(7), MessageId(id));
+        self.loads.click(picture.id(), row, action);
+    }
+
     fn wait(&mut self, millis: u64) {
         self.loads.ahead += Duration::from_millis(millis);
     }
@@ -292,7 +297,7 @@ fn trouble_is_retried_three_times_and_then_only_by_a_click() {
     s.fail(&wanted[0], PictureFailure::Later);
     s.wait(3_600_000);
     assert!(s.look(&[&a], 200.).is_empty());
-    s.loads.click(a.id(), Action::Again);
+    s.click(&a, 1, Action::Again);
     let wanted = s.draw(&[&a], 200.);
     assert_eq!(wanted.len(), 1);
     // The click begins a new series.
@@ -346,7 +351,7 @@ fn a_spoiler_waits_for_a_click() {
     let mut s = Screen::new();
     assert!(s.look(&[&a], 200.).is_empty());
     assert_eq!(s.states[0].action, Some(Action::Open));
-    s.loads.click(a.id(), Action::Open);
+    s.click(&a, 1, Action::Open);
     let wanted = s.draw(&[&a], 200.);
     s.answer(&wanted[0]);
     s.settle(&[&a], 200.);
@@ -383,7 +388,7 @@ fn by_hand_nothing_is_loaded_before_a_click() {
     assert!(s.look(&[&a, &b], 200.).is_empty());
     assert_eq!(s.states[0].action, Some(Action::Load));
     assert_eq!(s.states[0].word, Some("Загрузить"));
-    s.loads.click(a.id(), Action::Load);
+    s.click(&a, 1, Action::Load);
     assert_eq!(ids(&s.draw(&[&a, &b], 200.)), [1]);
     assert!(s.states[0].word.is_none());
     s.wait(1_100);
@@ -432,7 +437,7 @@ fn every_new_try_is_another_wish_for_the_worker() {
     let second = s.draw(&[&a], 200.);
     assert_eq!((ids(&second), first == second), (vec![1], false));
     s.fail(&second[0], PictureFailure::Later);
-    s.loads.click(a.id(), Action::Again);
+    s.click(&a, 1, Action::Again);
     let third = s.draw(&[&a], 200.);
     assert_eq!((ids(&third), second == third), (vec![1], false));
     assert!(third == s.draw(&[&a], 200.));
@@ -505,6 +510,36 @@ fn each_row_decides_about_its_own_spoiler() {
             let action = picture.spoiler.then_some(Action::Open);
             assert_eq!(s.states[row].action, action);
         }
+    }
+}
+
+#[test]
+fn a_click_opens_the_spoiler_of_one_message() {
+    let a = picture(1, true);
+    let mut s = Screen::new();
+    s.look(&[&a, &a], 200.);
+    s.click(&a, 2, Action::Open);
+    let wanted = s.look(&[&a, &a], 200.);
+    s.answer(&wanted[0]);
+    s.settle(&[&a, &a], 200.);
+    s.draw(&[&a, &a], 200.);
+    assert_eq!(s.sizes, [None, Some([200, 150])]);
+    assert_eq!(s.states[0].action, Some(Action::Open));
+}
+
+#[test]
+fn a_click_in_vain_is_answered_without_the_pointer() {
+    for (spoiler, action) in [(false, Action::Load), (true, Action::Open)] {
+        let a = picture(1, spoiler);
+        let mut s = Screen::new();
+        s.loads.by_hand = !spoiler;
+        s.look(&[&a], 200.);
+        s.click(&a, 1, action);
+        let wanted = s.look(&[&a], 200.);
+        s.fail(&wanted[0], PictureFailure::Elsewhere);
+        s.draw(&[&a], 200.);
+        assert_eq!(s.states[0].word, Some("Недоступно"));
+        assert!(s.states[0].action.is_none());
     }
 }
 

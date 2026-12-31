@@ -82,8 +82,8 @@ struct Photo {
     unreadable: bool,
     /// Somebody has clicked for it.
     asked: bool,
-    /// Its spoiler has been opened.
-    open: bool,
+    /// The messages whose spoiler has been opened.
+    open: Vec<(PeerId, MessageId)>,
     /// A row of this frame shows it without a spoiler.
     plain: bool,
 }
@@ -149,13 +149,22 @@ impl Photo {
         }
     }
 
-    fn state(&self, covered: bool, by_hand: bool, crowded: bool, now: Instant) -> State {
+    /// `clicked` if somebody has opened the spoiler of this row.
+    fn state(
+        &self,
+        (covered, clicked): (bool, bool),
+        by_hand: bool,
+        crowded: bool,
+        now: Instant,
+    ) -> State {
         let of = |action, word, hint| State {
             action: Some(action),
             word: Some(word),
             hint: Some(hint),
         };
+        // Without the pointer nobody reads a hint, and a click needs an answer.
         let only = |hint| State {
+            word: (self.asked || clicked).then_some("Недоступно"),
             hint: Some(hint),
             ..Default::default()
         };
@@ -243,7 +252,8 @@ impl Loads {
             // A new page can bring the same photograph in another row. Only
             // after the next look it is clear that its message has gone.
             let told = photo.failed.is_some() || photo.unreadable;
-            let kept = told || photo.bytes.is_some() || photo.asked || photo.open;
+            let clicked = photo.asked || !photo.open.is_empty();
+            let kept = told || photo.bytes.is_some() || clicked;
             (photo.alive() || latest && !unseen) && (kept || !rest.is_zero())
         });
         if let Some(rest) = next {
@@ -305,7 +315,7 @@ impl Loads {
             failed: None,
             unreadable: false,
             asked: false,
-            open: false,
+            open: Vec::new(),
             plain: false,
         });
         if photo.frame + 1 < frame {
@@ -318,21 +328,27 @@ impl Loads {
             photo.file = picture.file(pixels);
             photo.place = place;
         }
-        // Each row has its own spoiler, and one click opens all of them.
-        let covered = picture.spoiler && !photo.open;
+        // Each message has its own spoiler, here and in every other chat.
+        let open = photo.open.contains(&(peer, message));
+        let covered = picture.spoiler && !open;
         photo.plain = !covered || photo.plain && photo.frame == frame;
         (photo.frame, photo.drawn) = (frame, now);
-        let state = photo.state(covered, by_hand, crowded, now);
+        let state = photo.state((covered, open), by_hand, crowded, now);
         let texture = photo.texture.as_ref().filter(|_| !covered);
         (texture.map(|(_, texture)| texture), state)
     }
 
-    pub(in crate::chats) fn click(&mut self, photo: PhotoId, action: Action) {
+    pub(in crate::chats) fn click(
+        &mut self,
+        photo: PhotoId,
+        row: (PeerId, MessageId),
+        action: Action,
+    ) {
         let Some(photo) = self.photos.get_mut(&photo) else {
             return;
         };
         match action {
-            Action::Open => photo.open = true,
+            Action::Open => photo.open.push(row),
             Action::Load | Action::Again => {
                 (photo.asked, photo.failed) = (true, None);
             }

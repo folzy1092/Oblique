@@ -1140,6 +1140,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut reply = None;
     let mut clicked = None;
     let mut press = None;
+    // Such a click only closes it.
+    let menu = egui::Popup::is_any_open(ui.ctx());
     let mut open_poll = None;
     let mut save = None;
     let mut forward_id = None;
@@ -1469,9 +1471,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if let Some(action) = state.action
                 && response.clicked()
                 && on_picture
+                && !menu
                 && let Some(picture) = photo::of(message)
             {
-                press = Some((picture.id(), action));
+                press = Some((picture.id(), (peer, message.id), action));
             } else if response.clicked_by(egui::PointerButton::Primary)
                 && message.text_kind != oblique_telegram::TextKind::Poll
             {
@@ -1561,8 +1564,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     if let Some(id) = open_poll {
         poll::begin(m, peer, id);
     }
-    if let Some((photo, action)) = press {
-        m.loads.click(photo, action);
+    if let Some((photo, row, action)) = press {
+        m.loads.click(photo, row, action);
         ui.ctx().request_repaint();
     }
     if let Some((index, response)) = clicked {
