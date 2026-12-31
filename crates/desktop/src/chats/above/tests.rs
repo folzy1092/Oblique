@@ -96,6 +96,8 @@ struct Stand {
     texts: Vec<(String, Rect, Color32)>,
     bars: Vec<(Rect, Color32)>,
     nodes: Vec<(Role, String, Rect)>,
+    /// The texts of which no edge cuts off a part.
+    whole: Vec<String>,
 }
 
 impl Stand {
@@ -124,6 +126,7 @@ impl Stand {
             texts: vec![],
             bars: vec![],
             nodes: vec![],
+            whole: vec![],
         };
         stand.rest();
         stand
@@ -160,12 +163,16 @@ impl Stand {
         out.textures_delta.clear();
         self.texts.clear();
         self.bars.clear();
+        self.whole.clear();
         for shape in &out.shapes {
             match &shape.shape {
                 Shape::Text(t) => {
                     let bounds = Rect::from_min_size(t.pos, t.galley.size());
                     let ink = t.galley.job.sections.last().map(|s| s.format.color);
                     let text = t.galley.text().to_owned();
+                    if shape.clip_rect.contains_rect(bounds) {
+                        self.whole.push(text.clone());
+                    }
                     self.texts.push((text, bounds, ink.unwrap_or_default()));
                 }
                 Shape::Rect(r) if r.rect.width() == BAR => self.bars.push((r.rect, r.fill)),

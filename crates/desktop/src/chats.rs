@@ -1119,13 +1119,13 @@ fn show_answered(
     m: &mut Model,
     peer: PeerId,
     (answer, id): (MessageId, MessageId),
-    width: f32,
+    room: corner::Room,
 ) {
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
     if t.has(id) {
-        t.returns.leave(answer, id, t.anchor, width);
+        t.leave_answer(answer, id, room);
         show_row(ctx, t, m.scope, peer, id);
     } else if matches!(t.original(id), Original::Gone) {
         m.say(crate::model::answered::GONE);
@@ -1169,7 +1169,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let echo = header_echo(ui);
     let mut jump = None;
     if chat_keys::search_open(ui.ctx(), m.scope, peer) || t.search.answered() {
-        t.passive = true;
+        t.passive = !t.returns.arriving;
         match find::panel(ui, t, m.scope, peer, p, can_copy, hide.text) {
             Some(find::Pick::Jump(id)) => jump = Some(id),
             Some(find::Pick::Request(action)) => {
@@ -1779,13 +1779,19 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         content: scroll.content_size.y,
         unread: first_unread,
         count: count.as_deref(),
-        echo,
+        width: bubble_width,
+        deaf: echo || menu,
     };
+    let room = corner::Room {
+        width: bubble_width,
+        height: view.area.height(),
+    };
+    t.returns.arriving &= t.restore;
     if let Some(way) = corner::show(ui, t, &view, &p) {
         match way {
             corner::Way::Back(back) => {
                 show_row(ui.ctx(), t, m.scope, peer, back.answer);
-                t.go_back(back, bubble_width);
+                t.go_back(back, room);
             }
             corner::Way::Unread(id) => {
                 t.leave_context();
@@ -1798,6 +1804,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         }
         // Whoever asks for the new messages reads them.
         t.activate_history();
+        t.returns.arriving = true;
         // Another row can lie under the pointer now.
         ui.data_mut(|d| d.insert_temp(header_click(), now));
         ui.ctx().request_repaint();
@@ -1810,7 +1817,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         m.replies.insert(peer, id);
     }
     if let Some(way) = answered {
-        show_answered(ui.ctx(), m, peer, way, bubble_width);
+        show_answered(ui.ctx(), m, peer, way, room);
     }
     wanted.extend(m.replies.get(&peer));
     wanted.extend(m.send_requested.get(&peer).and_then(|sent| sent.reply));

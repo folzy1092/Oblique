@@ -33,7 +33,7 @@ impl Stand {
         self.rest();
     }
 
-    fn enter(&mut self, repeat: bool) {
+    pub(super) fn enter(&mut self, repeat: bool) {
         self.draw(vec![Event::Key {
             key: Key::Enter,
             physical_key: None,
