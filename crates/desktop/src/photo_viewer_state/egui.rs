@@ -73,6 +73,10 @@ fn zoom_factor(events: &[Event]) -> f64 {
     log.clamp(-2.0, 2.0).exp()
 }
 
+fn input_held(ctx: &Context) -> bool {
+    ctx.input(|input| input.pointer.any_down() || !input.keys_down.is_empty())
+}
+
 /// Keep the fence through the release frame so a held pointer or key
 /// cannot act on an obscured chat after its viewer closes.
 fn input_releasing(ctx: &Context) -> bool {
@@ -119,6 +123,13 @@ pub(crate) fn show<P: Copy + Eq>(
         if frame == frame_nr || input_releasing(ctx) {
             viewer.close();
             shield(ctx, id);
+            // The final release still needs a quiet frame without the modal.
+            // Otherwise a sleeping UI could leave the transparent shield
+            // registered until the next unrelated click. Do not busy-repaint
+            // for the entire time a key or button is held.
+            if !input_held(ctx) {
+                ctx.request_repaint();
+            }
             return outcome;
         }
         ctx.data_mut(|d| d.remove::<(u64, Outcome)>(fence));
@@ -296,7 +307,17 @@ mod tests {
         current: Option<&Current<'_, u32, TextureId, TextureHandle>>,
         events: Vec<Event>,
     ) -> Outcome {
+        draw_observed(ctx, viewer, current, events).0
+    }
+
+    fn draw_observed(
+        ctx: &Context,
+        viewer: &mut Viewer<u32, TextureId>,
+        current: Option<&Current<'_, u32, TextureId, TextureHandle>>,
+        events: Vec<Event>,
+    ) -> (Outcome, bool) {
         let mut outcome = Outcome::Hidden;
+        let mut underlying_clicked = false;
         let mut output = ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 650.))),
@@ -314,11 +335,12 @@ mod tests {
                 if outcome != Outcome::Hidden {
                     assert!(!below.clicked(), "modal click leaked to chat");
                 }
+                underlying_clicked |= below.clicked();
             },
         );
         // The lab has no renderer; discard deltas explicitly as App::Lab does.
         output.textures_delta.clear();
-        outcome
+        (outcome, underlying_clicked)
     }
 
     #[test]
@@ -467,6 +489,80 @@ mod tests {
             Outcome::Revoked
         );
         assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Hidden);
+    }
+
+    #[test]
+    fn final_release_requests_quiet_frame_and_next_click_reaches_chat() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let ctx = Context::default();
+        let texture = image(&ctx, Color32::WHITE);
+        let c = Current {
+            key: key(texture.id()),
+            pixels: [8, 4],
+            handle: &texture,
+        };
+        let mut viewer = Viewer::default();
+        viewer.open(Some(&c));
+        for _ in 0..3 {
+            assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Showing);
+        }
+        let escape = |pressed| Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        assert_eq!(
+            draw(&ctx, &mut viewer, Some(&c), vec![escape(true)]),
+            Outcome::Dismissed
+        );
+        assert_eq!(
+            draw(&ctx, &mut viewer, Some(&c), vec![]),
+            Outcome::Dismissed
+        );
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let observed = repaints.clone();
+        ctx.set_repaint_observer(move |request| {
+            if request.delay.is_zero() {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(
+            draw(&ctx, &mut viewer, Some(&c), vec![escape(false)]),
+            Outcome::Dismissed
+        );
+        assert!(
+            repaints.load(Ordering::Relaxed) > 0,
+            "release must schedule a quiet follow-up"
+        );
+        assert_eq!(draw(&ctx, &mut viewer, None, vec![]), Outcome::Hidden);
+        assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+
+        let pos = pos2(2.0, 2.0);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert_eq!(
+            draw_observed(
+                &ctx,
+                &mut viewer,
+                None,
+                vec![Event::PointerMoved(pos), button(true)]
+            ),
+            (Outcome::Hidden, false)
+        );
+        assert_eq!(
+            draw_observed(&ctx, &mut viewer, None, vec![button(false)]),
+            (Outcome::Hidden, true)
+        );
     }
 
     #[test]
