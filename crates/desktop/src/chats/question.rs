@@ -7,7 +7,9 @@ use crate::{
     streamer::Hide,
     theme::Palette,
 };
-use eframe::egui::{self, Context, Id, Key, ModalResponse, PointerButton, Response, Ui};
+use eframe::egui::{
+    self, Button, Context, Event, Id, Key, ModalResponse, PointerButton, Response, RichText, Ui,
+};
 use oblique_telegram::{Scope, contact_projection::blank};
 use std::{sync::Arc, time::Duration};
 
@@ -35,6 +37,11 @@ impl Pause {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         first
+    }
+
+    /// The question waits as if it had just appeared.
+    pub(super) fn again(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -99,25 +106,111 @@ pub(super) fn waiting(ui: &mut Ui) -> bool {
     ui.button("Закрыть").clicked()
 }
 
-/// A held key repeats, and a repeated press is not an answer.
-pub(super) fn pressed(ctx: &Context, response: &Response) -> bool {
-    let held = || {
-        ctx.input(|i| {
-            let mut presses = i.events.iter().filter_map(|event| match event {
-                egui::Event::Key {
-                    key: Key::Enter | Key::Space,
+/// What the input of one frame means for one control of a question.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Click {
+    No,
+    Own,
+    /// Nobody can say what was meant.
+    Unclear,
+}
+
+/// egui gives every click of a frame to whatever is below the pointer at its
+/// end, and every key to whatever has the focus then. When the window is busy
+/// for a moment, one frame can hold a click and the way to another button.
+pub(super) fn click(response: &Response) -> Click {
+    let (mut here, mut elsewhere) = ([false; 2], false);
+    let (mut fresh, mut repeated, mut other) = (false, false, false);
+    response.ctx.input(|i| {
+        for event in &i.events {
+            match *event {
+                Event::PointerButton { pos, pressed, .. } => {
+                    if response.interact_rect.contains(pos) {
+                        here[usize::from(pressed)] = true;
+                    } else {
+                        elsewhere = true;
+                    }
+                }
+                Event::Key {
+                    key,
                     pressed: true,
                     repeat,
                     ..
-                } => Some(*repeat),
-                _ => None,
-            });
-            presses
-                .next()
-                .is_some_and(|first| first && presses.all(|repeat| repeat))
-        })
-    };
-    response.clicked() && (response.clicked_by(PointerButton::Primary) || !held())
+                } => match key {
+                    Key::Enter | Key::Space if repeat => repeated = true,
+                    Key::Enter | Key::Space => fresh = true,
+                    _ => other = true,
+                },
+                _ => (),
+            }
+        }
+    });
+    // It was pressed and let go here, but the click can be somebody else's.
+    let lost = here == [true; 2] && !response.clicked();
+    // Two of them can be meant for two buttons.
+    let mixed = fresh && (other || elsewhere || here.contains(&true));
+    if lost || mixed || response.clicked() && (elsewhere || other) {
+        return Click::Unclear;
+    }
+    // A held key repeats, and a repeated press is not an answer.
+    let held = repeated && !fresh && !response.clicked_by(PointerButton::Primary);
+    if response.clicked() && !held {
+        Click::Own
+    } else {
+        Click::No
+    }
+}
+
+/// What the person does with the buttons of a question.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reply {
+    Waits,
+    Cancels,
+    Accepts,
+    /// The question has to wait anew for a deliberate answer.
+    Unclear,
+}
+
+/// The buttons below a question. The second one has this word, if there is one
+/// at all, and can be pressed when it is ready.
+pub(super) fn buttons(ui: &mut Ui, p: Palette, first: bool, accept: Option<(&str, bool)>) -> Reply {
+    let row = ui.horizontal_wrapped(|ui| {
+        let cancel = ui.button("Отмена");
+        if first {
+            cancel.request_focus();
+        }
+        let mut reply = match click(&cancel) {
+            Click::No => Reply::Waits,
+            Click::Own => Reply::Cancels,
+            Click::Unclear => Reply::Unclear,
+        };
+        if let Some((word, ready)) = accept {
+            let label = RichText::new(word).color(p.danger);
+            let accept = ui.add_enabled(ready, Button::new(label));
+            // The clicks before this one were meant for something else.
+            let repeated = accept.double_clicked() || accept.triple_clicked();
+            match click(&accept) {
+                Click::Unclear => reply = Reply::Unclear,
+                Click::Own if reply == Reply::Waits && !repeated => reply = Reply::Accepts,
+                _ => (),
+            }
+        }
+        reply
+    });
+    row.inner
+}
+
+/// A box which lets more be deleted when it is on. Whether it is unclear what
+/// was meant. Then it is off, so that the next click cannot delete too much.
+pub(super) fn tick(ui: &mut Ui, on: &mut bool, label: &str) -> bool {
+    let mut now = *on;
+    let click = click(&ui.checkbox(&mut now, label));
+    match click {
+        Click::No => (),
+        Click::Own => *on = now,
+        Click::Unclear => *on = false,
+    }
+    click == Click::Unclear
 }
 
 /// Another page is shown. A question is withdrawn, but a request goes on.

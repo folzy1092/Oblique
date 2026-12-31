@@ -369,6 +369,8 @@ fn the_way_to_the_import_closes_the_connection_and_brings_it_back() {
     lab.app.go(Page::Settings);
     lab.click("Отключиться от сети");
     lab.app.go(Page::Settings);
+    // The answer of the worker adds this line and moves everything below it.
+    lab.wait_for_labels("Закрыть подключение и изменить", &[(CLOSE, 1)]);
     lab.click(CLOSE);
     wait_for_slot(&mut lab);
     assert_eq!(lab.app.page, Page::Wizard);

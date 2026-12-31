@@ -580,7 +580,13 @@ fn question(
             *close = ui.button("Отмена").clicked();
             if !veiled {
                 let accept = ui.button("Переслать");
-                *confirm |= question::pressed(ui.ctx(), &accept);
+                // The clicks before this one were meant for something else.
+                let repeated = accept.double_clicked() || accept.triple_clicked();
+                match question::click(&accept) {
+                    question::Click::Own => *confirm |= !repeated,
+                    question::Click::Unclear => f.pause.again(),
+                    question::Click::No => (),
+                }
             }
         });
     });

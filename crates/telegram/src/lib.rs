@@ -21,6 +21,7 @@ mod entities;
 mod faces;
 pub mod folder_projection;
 mod forward;
+mod global_search;
 mod group_create;
 mod group_invite;
 mod groups;
@@ -69,10 +70,12 @@ pub mod profile;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 pub use server_clock::ServerClock;
+mod seen;
 mod server_clock;
 mod session;
 mod sharing;
 mod shot;
+mod signed;
 mod sounds;
 pub use sounds::Whose;
 mod transfer_plan;
@@ -353,6 +356,29 @@ pub enum Command {
         before: Option<MessageId>,
         query: String,
     },
+    /// Explicit global search. The view owns one strong lease; dropping it
+    /// revokes this entire search. Search and request IDs increase per scope.
+    StartGlobalSearch {
+        scope: Scope,
+        search: u64,
+        request: u64,
+        query: String,
+        include_archive: bool,
+        ticket: std::sync::Weak<()>,
+    },
+    ContinueGlobalSearch {
+        scope: Scope,
+        search: u64,
+        request: u64,
+        retry: bool,
+        ticket: std::sync::Weak<()>,
+    },
+    CancelGlobalSearch {
+        scope: Scope,
+        search: u64,
+        request: u64,
+        ticket: std::sync::Weak<()>,
+    },
     /// A bounded, read-only window. Its rows must not advance the history cursor.
     SearchContext {
         peer: PeerId,
@@ -507,6 +533,19 @@ pub enum ChatRemoval {
     Leave,
     /// Delete a private chat for this account only. The other person keeps it.
     Delete,
+}
+
+/// Presentation state of one explicit global-message search lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobalSearchStatus {
+    Idle,
+    Loading,
+    More,
+    Complete,
+    Partial,
+    Failed,
+    Retryable,
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -730,6 +769,23 @@ pub enum Event {
         request: u64,
         error: Failure,
     },
+    /// IDs only. The view must separately revalidate a hit before showing
+    /// its content or navigating. Revocation updates use the same search and
+    /// latest request ID; they are not new requests.
+    GlobalSearch {
+        scope: Scope,
+        search: u64,
+        request: u64,
+        status: GlobalSearchStatus,
+        hits: Vec<(PeerId, MessageId)>,
+    },
+    GlobalSearchFailed {
+        scope: Scope,
+        search: u64,
+        request: u64,
+        error: Failure,
+        retryable: bool,
+    },
     /// The answer to one `Command::Answered`, with every message it asked for.
     /// None for one which is deleted or cannot be reached.
     Answered {
@@ -830,6 +886,12 @@ pub enum Event {
         through: MessageId,
         error: Failure,
     },
+    /// How far others have read the own messages. It never goes back, whatever
+    /// the order in which these arrive.
+    Seen(Vec<(PeerId, MessageId)>),
+    /// These channels have stopped showing who writes. The posts which are
+    /// loaded with their authors lose them, and the channel stands there.
+    Unsigned(Vec<(PeerId, Author)>),
     /// Authoritative inbox update, including reads on another device.
     Inbox {
         peer: PeerId,
@@ -966,6 +1028,17 @@ pub struct Author {
     pub color: u8,
 }
 
+/// Whose photograph stands beside a row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Portrait {
+    /// The row is an own one, or the chat itself says who writes.
+    #[default]
+    None,
+    Of(PeerId),
+    /// The speaker hides the account.
+    Hidden,
+}
+
 /// What ends a bubble. Only text leaves room for its tail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RowEnd {
@@ -987,6 +1060,12 @@ pub struct Byline {
     /// The same author for the header of an answer, which names everybody.
     /// None if Telegram has not described the message.
     pub speaker: Option<Author>,
+    /// The speaker's too.
+    pub portrait: Portrait,
+    /// Whether it stands among the own messages, if [`Message::outgoing`] is
+    /// wrong about that. A post and the saved message of somebody else do not.
+    /// A note in Saved Messages does, and Telegram does not call it outgoing.
+    pub own: Option<bool>,
     pub brief: Brief,
     pub end: RowEnd,
 }
@@ -1240,6 +1319,9 @@ impl Telegram {
             || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::CreateChannel { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::InviteToGroup { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::StartGlobalSearch { scope: sent, .. }
+                | Command::ContinueGlobalSearch { scope: sent, .. }
+                | Command::CancelGlobalSearch { scope: sent, .. } if *sent != scope)
         {
             return Err(Failure::Stale);
         }
@@ -1391,6 +1473,7 @@ pub enum FailureScope {
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
+    GlobalSearch(Scope, u64, u64),
     Answered(PeerId, u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
@@ -1434,6 +1517,13 @@ impl FailureScope {
                 peer,
                 request,
                 error,
+            },
+            Self::GlobalSearch(scope, search, request) => Event::GlobalSearchFailed {
+                scope,
+                search,
+                request,
+                error,
+                retryable: false,
             },
             Self::Answered(peer, request) => Event::Answered {
                 request,
@@ -1531,6 +1621,7 @@ impl Event {
             | Self::HistoryFailed { error, .. }
             | Self::EditFailed { error, .. }
             | Self::SearchFailed { error, .. }
+            | Self::GlobalSearchFailed { error, .. }
             | Self::DialogsFailed { error, .. }
             | Self::ContactsFailed { error, .. }
             | Self::PeerDialogFailed { error, .. }
@@ -1638,6 +1729,24 @@ impl Command {
             Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
                 FailureScope::Search(peer, request)
             }
+            Self::StartGlobalSearch {
+                scope,
+                search,
+                request,
+                ..
+            }
+            | Self::ContinueGlobalSearch {
+                scope,
+                search,
+                request,
+                ..
+            }
+            | Self::CancelGlobalSearch {
+                scope,
+                search,
+                request,
+                ..
+            } => FailureScope::GlobalSearch(scope, search, request),
             Self::Answered { peer, request, .. } => FailureScope::Answered(peer, request),
             Self::Send { peer, request, .. } => FailureScope::Send(peer, request),
             Self::Read {
@@ -1681,6 +1790,36 @@ impl Command {
             Self::SubmitPassword(pass) => (1..=1024).contains(&pass.len()),
             Self::Search { query, before, .. } => {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
+            }
+            Self::StartGlobalSearch {
+                scope,
+                search,
+                request,
+                query,
+                ..
+            } => {
+                global_search::Scope::new(scope.account.0, scope.generation).is_some()
+                    && *search > 0
+                    && *request > 0
+                    && query.len() <= 512
+                    && !query.trim().is_empty()
+                    && !query.chars().any(char::is_control)
+            }
+            Self::ContinueGlobalSearch {
+                scope,
+                search,
+                request,
+                ..
+            }
+            | Self::CancelGlobalSearch {
+                scope,
+                search,
+                request,
+                ..
+            } => {
+                global_search::Scope::new(scope.account.0, scope.generation).is_some()
+                    && *search > 0
+                    && *request > 0
             }
             Self::SearchContext { around, .. } => around.0 > 0,
             Self::Answered { request, peer, ids } => {
@@ -1799,6 +1938,7 @@ impl Drop for Command {
             | Self::SubmitCode(value)
             | Self::SubmitPassword(value)
             | Self::Search { query: value, .. }
+            | Self::StartGlobalSearch { query: value, .. }
             | Self::CheckEdit {
                 expected: value, ..
             }

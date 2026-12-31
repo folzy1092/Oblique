@@ -221,7 +221,8 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 - В личном чате и обычной группе можно удалить сообщение у себя или у всех.
   Если Telegram разрешает второе, флажок «Также удалить у собеседника» или
   «Удалить у всех участников» сразу установлен, и его можно снять.
-- Бот уже получил сообщение, поэтому оно исчезнет только из вашей истории.
+- В чате с ботом сообщение исчезает только из вашей истории. Ваше сообщение бот
+  уже получил.
 - В супергруппе и канале сообщение исчезает у всех.
 - Из «Избранного» оно исчезает на всех ваших устройствах.
 
@@ -229,9 +230,11 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 Публикацию, за которую ещё не пришла оплата, Oblique не удаляет.
 
 Кнопка «Удалить» включается через полсекунды, а Enter сразу после открытия
-окна выбирает «Отмена». Вопрос закрывается, если сообщение изменилось или уже
-удалено, окно стало неактивным, экран заблокирован или связь пропала. Если имя
-чата или текст скрыты режимом стримера, подтвердить удаление нельзя.
+окна выбирает «Отмена». Если окно на миг зависло и непонятно, какую кнопку вы
+нажали, Oblique ничего не удаляет и ждёт нового ответа. Флажок он при этом может
+снять, чтобы не удалить лишнего. Вопрос закрывается, если сообщение изменилось
+или уже удалено, окно стало неактивным, экран заблокирован или связь пропала.
+Если имя чата или текст скрыты режимом стримера, подтвердить удаление нельзя.
 
 Сообщение остаётся на экране, пока Telegram не ответит. До ответа нельзя удалить
 другое сообщение или сменить аккаунт, а блокировка и закрытие программы ждут его.
@@ -370,6 +373,18 @@ Oblique сначала покажет адрес и спросит. Другие
 Обычные опросы и небольшие файлы, которые можно было открыть раньше,
 работают как прежде.
 
+В строке чата в списке видно, когда пришло последнее сообщение: время за
+сегодня, день недели за последнюю неделю, иначе дата. В группе перед текстом
+стоит имя автора, а перед вашим сообщением слово «Вы». Режим стримера
+скрывает имя вместе с текстом.
+
+Рядом со временем вашего сообщения стоит одна галочка, если Telegram его
+получил, и две, если его прочитали. То же видно в списке чатов, когда последнее
+сообщение ваше. В группе хватает одного читателя, а кто именно прочитал,
+пока не показывается. В «Избранном» и в чате с ботом всегда стоят две
+галочки. У публикаций в самом канале их нет, а в списке чатов у своей
+публикации всегда две.
+
 Фотография занимает в чате своё место с верными пропорциями и показывает
 размытый предпросмотр, который приходит вместе с сообщением. Затем
 загружается сама фотография, но только та, что видна на экране. Если снять
@@ -392,8 +407,13 @@ Oblique хранит загруженные фотографии только в
 фотография, если строка на экране. Для них действуют те же пределы памяти
 и то же правило о центре данных, а выключатель автоматической загрузки на них
 не влияет: они маленькие. Буквы остаются, если фотографии нет или автор её
-скрыл. Режим стримера закрывает эти фотографии и не запрашивает их. Рядом
-с сообщениями в группах лиц пока нет.
+скрыл. Режим стримера закрывает эти фотографии и не запрашивает их.
+
+В группах фотография автора стоит рядом с нижним из его сообщений подряд
+и остаётся на экране, пока видно хотя бы одно из них. У пересланного
+сообщения это тот, кто его переслал. В «Избранном» это тот, от кого оно
+сохранено, а если он скрыл себя, видна буква. Нажатие на фотографию пока
+ничего не открывает.
 
 События чата, например новый участник, другое название или закреплённое
 сообщение, стоят короткой строкой посередине. Звонок показан сообщением
@@ -574,22 +594,45 @@ Telegram, соблюдается полностью, его нельзя сок�
 ответ и место в переписке сохраняются, а Oblique сам восстанавливает соединение
 с такими же паузами, как при запуске. Если связи нет дольше секунды, внизу
 списка чатов видно, что происходит. В узком окне с открытым чатом эта строка
-стоит над полем сообщения. «Подключиться сейчас» сокращает паузу, если её
-не назначил Telegram. «Остановить подключение» закрывает чаты.
+стоит над полем сообщения. У неё своё место, поэтому она ничего не закрывает.
+«Подключиться сейчас» сокращает паузу, если её не назначил Telegram.
+«Остановить подключение» закрывает чаты. Новая кнопка начинает работать через
+секунду, чтобы её не нажали вместо того, что было на этом месте раньше.
 
-Без связи можно читать загруженные сообщения и писать тексты. Отправить,
-изменить, удалить или переслать сообщение нельзя. Если нажать Enter, текст
-останется в поле и сам потом не отправится: нажмите ещё раз, когда связь
-вернётся. Сообщения с таймером исчезают вовремя и без связи, автоблокировка
-тоже работает.
+Без связи можно читать загруженные сообщения, открывать ссылки в них и писать
+тексты. Отправить, изменить, удалить или переслать сообщение нельзя. Если нажать
+Enter, текст останется в поле и сам потом не отправится: нажмите ещё раз, когда
+связь вернётся. Oblique скажет, если связь прервала действие и неизвестно, чем
+оно закончилось, например голос в опросе. Сам он такое действие не повторяет.
+Сообщения с таймером исчезают вовремя без связи и после сна компьютера,
+автоблокировка тоже работает.
 
 Когда связь вернулась, список и открытые чаты обновляются на месте. Сообщение,
 которое вы читали, не сдвигается. Если вы были в конце чата, а новые сообщения
-не помещаются на экран, вверху окажется первое пропущенное. Если пропущено очень
-много сообщений, на их месте стоит надпись, а остальные загружаются при
-прокрутке или по кнопке. Пока Oblique не узнал о чате заново, в нём нельзя
-ничего сделать, а из группы нельзя копировать. Закрытые чаты загружаются снова,
-когда вы их откроете.
+не помещаются на экран, вверху окажется первое пропущенное. Найденные сообщения
+и открытый ответ Oblique запрашивает снова.
+
+Если пропущено очень много сообщений, на их месте стоит надпись. Она остаётся,
+пока они не загружены, даже если связь прервётся ещё раз. Остальные сообщения
+загружаются, когда вы прокручиваете к ним, или по кнопке. Вернуться к надписи
+можно кнопкой «К пропущенным сообщениям» над перепиской. Круглая кнопка внизу
+сначала ведёт к первому пропущенному, а ещё одно нажатие ведёт в конец. Пока вы
+не дошли до пропущенных сообщений и не прошли мимо них этой кнопкой, чат
+остаётся непрочитанным.
+
+Пока Oblique не узнал о чате заново, с его сообщениями нельзя ничего сделать,
+а из группы нельзя копировать. Наведите указатель на пункт меню сообщения,
+и Oblique скажет, чего он ждёт. Начатая правка сообщения тоже ждёт. Если
+сообщение за это время изменилось или удалено, Oblique скажет, что правка
+не сохранилась. Написать в чат, закрепить его, отключить уведомления или выйти
+из него можно сразу.
+
+Если Telegram не отвечает о группе, над её сообщениями появится кнопка «Обновить
+сообщения». Oblique и сам спрашивает о таких чатах снова, но только раз в десять
+минут или после нового сообщения в них. Чат, который вы отключили до потери
+связи, остаётся отключённым. Закрытые чаты загружаются снова, когда вы их
+откроете. Число непрочитанных в закрытом чате может несколько секунд быть
+неточным.
 
 Oblique закрывает чаты и ждёт вас, если Telegram отклонил сеанс или попытки
 закончились. Черновики остаются. Выход из аккаунта, который прервала потеря
@@ -876,11 +919,14 @@ whatever kind it is. In a supergroup or a channel the messages of others need
 the right to delete them. Oblique first asks Telegram who can lose the message,
 and the question then says it. In a private chat or an ordinary group a box
 decides whether the other side loses it too. The box is there only if Telegram
-allows that, and it is ticked at first. A bot has the message already.
+allows that, and it is ticked at first. In a chat with a bot the message only
+leaves your own history, and the bot has already got what you wrote.
 A supergroup or a channel loses it for everyone, and Saved Messages on all your
 devices. Of an album only the chosen message goes. A post whose payment has not
 arrived yet is not deleted here. **Удалить** works after half a second, and Enter
-right after the question has opened means no. The question closes when the
+right after the question has opened means no. If the window was stuck and it is
+unclear which button a click was meant for, nothing is deleted, the box may be
+unticked, and the question waits for a new answer. The question closes when the
 message changes, the window loses the focus, the screen is locked or the
 connection breaks. It cannot be confirmed while streamer mode hides the chat or
 the text. The message stays on the screen until Telegram answers. Until then no
@@ -998,7 +1044,13 @@ and texts of the chat. A snapshot of a message does not contain them.
 Every message has a row in the chat, a line in the chat list and, if it is
 incoming, a place in the unread count. A video, voice message, sticker, file,
 location, contact, link or poll shows the name of its kind, its length or name,
-and its caption. None of these is downloaded or opened yet, except for the
+and its caption. The line in the list also shows when the message has come: the
+time today, the weekday within a week, otherwise the date. In a group the name of
+the author stands before the text, and **Вы** before your own message. One tick
+beside the time of your message says that Telegram has it, and two that somebody
+has read it, in the chat and in the list. Who has read it in a group is not shown
+yet. Saved Messages and chats with bots always have two. Posts have none in the
+channel itself, and an own post always has two in the list. None of these kinds is downloaded or opened yet, except for the
 ordinary polls and small files that already worked. A photo takes its place in
 the right proportions and shows the blurred preview that comes inside the
 message. Then the photo itself is loaded, but only while it is on the screen.
@@ -1010,8 +1062,11 @@ larger view, saving or copying yet. Streamer mode hides photos together with the
 texts of a chat and requests nothing for them. The chat list, the details of a
 chat and the contacts show the pictures of people, groups and channels in place
 of letters. They have the same limits and need no click, because they are small.
-Streamer mode covers them and does not ask for them. There are none beside the
-messages of a group yet. Service events stand in the
+Streamer mode covers them and does not ask for them. In a group the picture of the
+author stands beside the lowest of their messages in a row and stays on the screen
+while one of these does. For a forwarded message that is whoever has forwarded it.
+In Saved Messages it is whoever it was saved from, with a letter for somebody who
+hides the account. A click on the picture does nothing yet. Service events stand in the
 middle as one short line, and rare ones are only called **Служебное сообщение**.
 One-time media, paid media, stories and restricted messages stay a neutral line.
 A protected message can be read, but not copied, forwarded or put into a
@@ -1129,20 +1184,42 @@ A lost connection leaves the chats on the screen. Texts, the chosen reply and
 the place in a chat stay while Oblique repairs the connection by itself, with
 the pauses described above. After a second a line at the foot of the chat list
 tells about it. In a narrow window with an open chat it is above the message
-field. **Подключиться сейчас** shortens a pause unless Telegram demands it, and
-**Остановить подключение** closes the chats.
+field. The line has room of its own and covers nothing.
+**Подключиться сейчас** shortens a pause unless Telegram demands it, and
+**Остановить подключение** closes the chats. A button which has just come works
+after a second, so nobody presses it instead of what was there before.
 
-Without a connection you can read what is loaded and write texts. Nothing can
-be sent, edited, deleted or forwarded. A text for which you pressed Enter stays
-in the field and is not sent later by itself. Timers of messages and the
-automatic lock go on.
+Without a connection you can read what is loaded, open its links and write
+texts. Nothing can be sent, edited, deleted or forwarded. A text for which you
+pressed Enter stays in the field and is not sent later by itself. If the break
+cut off an action and nobody knows how it ended, for example a vote, Oblique
+tells you and does not repeat it. Timers of messages go on, also after the
+computer has slept, and so does the automatic lock.
 
 After the return the list and the open chats are renewed in place, and the
 message you were reading does not move. If you were at the end and the missed
-messages do not fit, the first of them is at the top. A heading marks the place
-of very many missed messages, which load when you scroll or press the button.
-Until Telegram has described a chat again, nothing can be done in it, and
-nothing can be copied from a group. A rejected session or the end of all
+messages do not fit, the first of them is at the top. Found messages and an open
+answered message are asked for again.
+
+A heading marks the place of very many missed messages. It stays until they are
+loaded, also after another break. The rest loads when you scroll near it or press
+the button. **К пропущенным сообщениям** above the messages leads back to the
+heading. The round button leads to the first missed message, and to the end when
+pressed again. The chat stays unread until you have reached the missed messages
+or have gone past them with this button.
+
+Until Telegram has described a chat again, nothing can be done with its
+messages, and nothing can be copied from a group. The items of the menu of a
+message say what they wait for. A begun correction of a message waits as well.
+If the message was changed or deleted meanwhile, Oblique says that the
+correction was not saved. You can write to the chat, pin it, mute it or leave it
+at once.
+
+If Telegram does not answer about a group, **Обновить сообщения** above its
+messages asks again. Oblique also asks again by itself, but only every ten
+minutes or after a new message in the chat. A chat which you had muted before
+the break stays muted. The number of unread messages of a closed chat can be
+wrong for some seconds. A rejected session or the end of all
 attempts closes the chats and keeps the drafts. A sign-out which was cut off has
 to be repeated. None of this is proved on a real network yet. The section
 "A lost connection" of the [transport notes][transport] lists what to check.

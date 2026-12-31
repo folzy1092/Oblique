@@ -28,6 +28,8 @@ impl Timeline {
         self.anchor = Some((id, 0.));
         self.restore = true;
         self.at_bottom = false;
+        self.older.bare = false;
+        self.drawn = Default::default();
     }
 
     /// The saved row can have been deleted. Then the view begins at the next.

@@ -2,7 +2,10 @@
 //! When a chat of the list has got its last message, and who has written it.
 //! MawGram 005e8da8, Ui::FormatDialogsDate and HistoryItem::toPreview.
 use crate::theme::Palette;
-use eframe::egui::{Align2, FontId, Painter, Pos2, pos2};
+use eframe::egui::{
+    Align2, FontId, Painter, Pos2, pos2,
+    text::{LayoutJob, TextWrapping},
+};
 use jiff::{Timestamp, tz::TimeZone};
 use oblique_telegram::Head;
 
@@ -10,6 +13,8 @@ use oblique_telegram::Head;
 const RECENT: i64 = 20 * 3600;
 /// Between the time and whatever stands before it.
 const SKIP: f32 = 5.;
+/// Of the line, which the name of a channel or a group can fill by itself.
+const NAME: f32 = 0.6;
 
 pub(super) struct Times {
     now: Option<i64>,
@@ -56,14 +61,19 @@ pub(super) fn paint_name(painter: &Painter, left: Pos2, head: &Head, p: &Palette
         return left;
     };
     let font = FontId::proportional(14.);
-    let place = painter.text(
-        left,
-        Align2::LEFT_CENTER,
-        format!("{name}: "),
-        font,
-        p.list_accent,
-    );
-    pos2(place.right(), left.y)
+    let line = format!("{name}: ");
+    let mut galley = painter.layout_no_wrap(line, font.clone(), p.list_accent);
+    let room = (painter.clip_rect().right() - left.x).max(0.) * NAME;
+    let mut width = galley.size().x;
+    if width > room {
+        let mut job = LayoutJob::simple_singleline(name.to_owned(), font, p.list_accent);
+        job.wrap = TextWrapping::truncate_at_width(room - SKIP);
+        galley = painter.layout_job(job);
+        width = galley.size().x + SKIP;
+    }
+    let top = left.y - galley.size().y / 2.;
+    painter.galley(pos2(left.x, top), galley, p.list_accent);
+    pos2(left.x + width, left.y)
 }
 
 #[cfg(test)]

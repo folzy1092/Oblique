@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
-    model::{Model, held::OFFLINE, short_line, stored_forward::StoredForward},
+    model::{Model, held::Waits, short_line, stored_forward::StoredForward},
     theme::Palette,
 };
-use eframe::egui::{Button, Frame, Id, Label, Margin, Panel, RichText, ScrollArea, TextStyle, Ui};
+use eframe::egui::{
+    Button, Frame, Id, Label, Margin, Panel, Response, RichText, ScrollArea, TextStyle, Ui,
+};
 use oblique_telegram::{Command, ForwardOutcome, MessageId, PeerId};
 use std::time::Duration;
 
@@ -67,7 +69,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
     let count = items().count();
     let preparing = m.send_requested.get(&peer);
     let follows = m.sends_next(peer);
-    let online = m.online();
+    let waits = m.offline();
     let settled = settled(ui, m, peer);
     if count == 0 && preparing.is_none() {
         return;
@@ -178,14 +180,15 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                                 .selectable(false),
                             );
                             ui.horizontal(|ui| {
-                                let wait = if online { WAIT } else { OFFLINE };
-                                let ready = online && !busy && settled;
+                                let why = |button: Response| match waits {
+                                    None if busy => button.on_disabled_hover_text(WAIT),
+                                    _ => Waits::over(waits, button),
+                                };
+                                let ready = waits.is_none() && !busy && settled;
                                 let retry = Button::new("Повторить").small();
-                                let mut retry =
+                                let retry =
                                     ui.add_enabled(ready && !unavailable && can_retry, retry);
-                                if !online || busy {
-                                    retry = retry.on_disabled_hover_text(wait);
-                                }
+                                let mut retry = why(retry);
                                 if item.forward.is_some() {
                                     retry = retry.on_hover_text(CHECK_FIRST);
                                 }
@@ -199,7 +202,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                                 let abort = ui
                                     .add_enabled(ready, abort)
                                     .on_hover_text("Убрать из локальной очереди. Это не отменяет отправку, уже принятую Telegram.");
-                                if abort.on_disabled_hover_text(wait).clicked() {
+                                if why(abort).clicked() {
                                     command = Some(Command::Abort(item.id));
                                 }
                             });
@@ -218,6 +221,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
 
 #[cfg(test)]
 mod tests {
+    use crate::model::held::OFFLINE;
     use crate::{
         chat_keys, chats,
         model::{Model, fixture},
@@ -786,8 +790,8 @@ mod tests {
         use oblique_telegram::Auth;
         for (busy, auth, reason) in [
             (true, Auth::Authorized, super::WAIT),
-            (false, Auth::Offline, super::OFFLINE),
-            (true, Auth::Offline, super::OFFLINE),
+            (false, Auth::Offline, OFFLINE),
+            (true, Auth::Offline, OFFLINE),
         ] {
             for caption in ["Повторить", "Отменить повтор"] {
                 let ctx = Context::default();
@@ -807,7 +811,7 @@ mod tests {
                 }
                 let frame = render(&ctx, &mut m, vec![]);
                 let other = if reason == super::WAIT {
-                    super::OFFLINE
+                    OFFLINE
                 } else {
                     super::WAIT
                 };

@@ -91,13 +91,20 @@ pub(super) fn handle(m: &mut Model, peer: PeerId, index: usize, response: &Respo
     }) {
         return;
     }
+    let waits = match action {
+        DoubleClick::Edit | DoubleClick::Forward => m.waits_for(peer, row.id),
+        _ => None,
+    };
+    if let Some(waits) = waits {
+        return m.not_yet(waits);
+    }
     match action {
         DoubleClick::Reply if m.drafts_ready => {
             m.replies.insert(peer, row.id);
             ctx.memory_mut(|mem| mem.request_focus(chat_keys::composer_id(m.scope, peer)));
             ctx.request_repaint();
         }
-        DoubleClick::Edit if row.outgoing && m.online() => {
+        DoubleClick::Edit if row.outgoing => {
             m.change = Change::new(m.scope, row, Operation::Edit);
         }
         DoubleClick::Forward => super::forward::begin(m, peer, row.id),

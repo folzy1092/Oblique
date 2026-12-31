@@ -15,11 +15,11 @@ const PEER: PeerId = PeerId(1);
 
 /// Both ways to have no picture. eframe calls only `logic` for the first.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Unseen {
+pub(super) enum Unseen {
     Minimized,
     Hidden,
 }
-const UNSEEN: [Unseen; 2] = [Unseen::Minimized, Unseen::Hidden];
+pub(super) const UNSEEN: [Unseen; 2] = [Unseen::Minimized, Unseen::Hidden];
 
 fn lab(temp: &tempfile::TempDir) -> Lab {
     Lab::new(crate::lab_dir(temp).unwrap().join("desktop"), true)
@@ -63,7 +63,7 @@ const MISSED: News = News {
 };
 
 /// The input of a focused window, so that only the picture is missing.
-fn unseen(lab: &mut Lab, how: Unseen) {
+pub(super) fn unseen(lab: &mut Lab, how: Unseen) {
     let mut raw = RawInput {
         focused: true,
         ..Default::default()
@@ -80,7 +80,7 @@ fn unseen(lab: &mut Lab, how: Unseen) {
     let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx, &mut frame));
 }
 
-fn seen(lab: &mut Lab) {
+pub(super) fn seen(lab: &mut Lab) {
     lab.app.desk.hidden = false;
     for _ in 0..3 {
         lab.draw_input(RawInput {
@@ -122,6 +122,8 @@ fn an_unseen_window_loads_no_photographs() {
         let temp = tempfile::tempdir().unwrap();
         let mut lab = lab(&temp);
         lab.app.model.open(PEER);
+        // The small ones of the list have been seen for longer.
+        lab.app.model.faces.clear();
         seen(&mut lab);
         let mut message = incoming(next_id(&lab, PEER));
         let file = tg::PictureFile::lab(b'x', 800, 600, 1000);
@@ -946,11 +948,17 @@ fn every_choice_can_be_made_in_the_settings_and_is_saved() {
     assert_eq!(lab.app.settings.notices, chosen);
     lab.click("Запускать вместе с Windows");
     assert_eq!(stand.0.borrow().autostart, Some(Autostart::On));
-    assert!(lab.app.save_at.is_some());
-    lab.app.defer(AfterSave::ConfirmProfile);
-    wait_for_slot(&mut lab);
-    assert_eq!(saved_slot(&lab).notices, chosen);
+    // The choices are saved without any further word. A slow machine has done
+    // that already.
+    while lab.app.save_at.is_some() {
+        std::thread::sleep(Duration::from_millis(20));
+        lab.draw(vec![]);
+    }
+    let store = lab.app.local.as_ref().unwrap().store.clone();
     lab.app.local.take().unwrap().finish();
+    let saved = store.read(oblique_store::Record::Preferences);
+    let saved: Settings = serde_json::from_slice(&saved.unwrap().unwrap()).unwrap();
+    assert_eq!(saved.notices, chosen);
 }
 
 #[test]

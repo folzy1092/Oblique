@@ -8,6 +8,10 @@ use oblique_telegram::{AccountId, Auth, Event as Reply, Failure, Scope, TextKind
 use std::collections::BTreeMap;
 
 mod any_order;
+mod correction;
+mod found;
+mod holes;
+mod refused;
 
 const PEER: PeerId = PeerId(2);
 const OTHER: PeerId = PeerId(3);
@@ -40,8 +44,11 @@ struct Stand {
     /// What Telegram has.
     server: BTreeMap<i32, Message>,
     time: f64,
+    size: egui::Vec2,
     shapes: Vec<egui::epaint::ClippedShape>,
     headings: Vec<String>,
+    /// How long the window waits for the next frame if nothing happens.
+    sleep: Duration,
 }
 
 /// The newest page of a chat, whose rows are numbered up to `newest`.
@@ -62,8 +69,10 @@ fn stand(newest: i32) -> Stand {
         m,
         server: (1..=newest).map(|id| (id, message(id))).collect(),
         time: 0.,
+        size: vec2(1000., 700.),
         shapes: vec![],
         headings: vec![],
+        sleep: Duration::ZERO,
     };
     assert_eq!(stand.serve(), 1);
     stand.rest();
@@ -76,7 +85,7 @@ impl Stand {
         let input = egui::RawInput {
             focused: true,
             time: Some(self.time),
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 700.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             events,
             ..Default::default()
         };
@@ -88,8 +97,10 @@ impl Stand {
         let mut out = self.ctx.run_ui(input, |ui| {
             let palette = settings.theme.palette(false);
             chats::render(ui, m, &mut settings, palette, &mut Default::default());
+            chats::links::show(ui.ctx(), m, palette);
         });
         out.textures_delta.clear();
+        self.sleep = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         self.shapes = std::mem::take(&mut out.shapes);
         let holes = self.shapes.iter().filter_map(|s| match &s.shape {
             Shape::Text(t) => Some(t.galley.text().to_owned()),
@@ -120,7 +131,10 @@ impl Stand {
     }
 
     fn click(&mut self, label: &str) {
-        let pos = self.find(label).expect(label);
+        self.press(self.find(label).expect(label));
+    }
+
+    fn press(&mut self, pos: Pos2) {
         for pressed in [true, false] {
             self.frame(vec![
                 Event::PointerMoved(pos),
@@ -339,27 +353,6 @@ fn whoever_was_at_the_end_begins_with_the_first_missed_message() {
 }
 
 #[test]
-fn scrolling_past_an_open_hole_ends_the_renewal() {
-    let mut s = stand(300);
-    s.cut();
-    s.back(1_000);
-    assert_eq!(s.serve_all(), usize::from(PAGES));
-    let new = 1_300 - 50 * i32::from(PAGES) + 1;
-    assert!(s.ids().contains(&300) && s.ids().contains(&new) && !s.ids().contains(&(new - 1)));
-    assert!(s.find(RENEW).is_some());
-    s.wheel(-60.);
-    s.rest();
-    assert!(s.find(MISSING).is_some());
-    for _ in 0..20 {
-        s.wheel(-300.);
-    }
-    s.rest();
-    assert!(s.t().renewal.is_none() && s.find(MISSING).is_none());
-    assert_eq!((s.ids()[0], s.t().before), (new, Some(MessageId(new))));
-    assert!(!s.t().end);
-}
-
-#[test]
 fn no_receipt_leaves_a_pane_before_its_rows_are_confirmed() {
     let mut s = stand(300);
     s.t().passive = false;
@@ -566,7 +559,7 @@ fn whoever_reads_far_up_sees_no_hole_which_is_not_there() {
     // So many pages do not reach the view, but nothing is missing below it.
     assert_eq!(s.top(), place);
     assert_eq!(s.headings, [""; 0]);
-    assert!(s.t().older.failed && !s.m.confirmed(PEER, MessageId(place.0)));
+    assert!(s.t().halted() && !s.m.confirmed(PEER, MessageId(place.0)));
     s.click(RENEW);
     s.serve_all();
     assert!(s.t().renewal.is_none() && s.m.confirmed(PEER, MessageId(place.0)));
@@ -589,13 +582,14 @@ fn a_second_break_during_the_renewal_keeps_old_rows_unconfirmed() {
         s.cut();
         s.rest();
         assert_eq!(s.top(), place);
-        assert_eq!(s.ids().last(), Some(&300), "only the side with the view");
+        let last = if pages == 1 { 500 } else { 300 };
+        assert_eq!(s.ids().last(), Some(&last), "nothing which was read goes");
         s.back(0);
         assert!(!s.m.confirmed(PEER, MessageId(300)));
         // The answer to the last connection comes too late.
         let page = s.page(late[0].0, None);
         s.m.ingest(s.m.scope, page);
-        assert_eq!(s.ids().last(), Some(&300));
+        assert_eq!(s.ids().last(), Some(&last));
         assert_eq!(s.serve_all(), 5);
         let ids = s.ids();
         assert!(ids.windows(2).all(|pair| pair[0] + 1 == pair[1]));
@@ -604,24 +598,68 @@ fn a_second_break_during_the_renewal_keeps_old_rows_unconfirmed() {
 }
 
 #[test]
-fn a_break_beyond_an_open_hole_keeps_the_new_side() {
+fn an_empty_chat_is_read_again_after_the_return() {
+    let mut s = stand(60);
+    let ids = s.t().rows.iter().map(|row| row.id).collect();
+    let peer = Some(PEER);
+    s.m.ingest(s.m.scope, Reply::Deleted { peer, ids });
+    s.server.clear();
+    s.t().end = true;
+    s.cut();
+    s.server.insert(60, message(60));
+    s.back(1);
+    assert_eq!(s.serve_all(), 1);
+    assert_eq!(s.ids(), [60, 61]);
+}
+
+#[test]
+fn a_chat_whose_messages_all_expire_during_the_break_shows_the_missed_ones() {
     let mut s = stand(300);
-    s.cut();
-    s.back(200);
-    s.serve();
-    for _ in 0..60 {
-        s.wheel(-300.);
+    s.m.clock.set(1_900_000_000, Instant::now());
+    let ids = s.ids();
+    for id in &ids {
+        let mut row = message(*id);
+        row.edited = true;
+        row.extra.expires = Some(1_900_000_600);
+        s.m.ingest(s.m.scope, Reply::Message(row));
     }
-    s.rest();
-    let place = s.top();
-    assert!(place.0 > 450 && s.t().renewal.is_some());
     s.cut();
-    s.rest();
-    assert_eq!(s.top(), place);
-    assert_eq!((s.ids()[0], s.t().end), (451, false));
-    s.back(0);
+    s.m.clock.sleep(3600);
+    s.m.expire();
+    assert!(s.ids().is_empty() && s.t().before.is_some());
+    s.back(5);
+    s.server.retain(|id, _| !ids.contains(id));
     s.serve_all();
-    assert!(s.t().renewal.is_none());
+    assert_eq!(s.ids(), Vec::from_iter((206..=250).chain(301..=305)));
+}
+
+#[test]
+fn a_break_while_a_gap_is_read_anew_keeps_no_deleted_message() {
+    let mut s = stand(60);
+    s.m.ingest(s.m.scope, Reply::HistoryReset { peer: None });
+    assert_eq!(s.requests().len(), 1);
+    // It comes before the page, and is deleted during the break.
+    s.m.ingest(s.m.scope, Reply::Message(message(61)));
+    s.cut();
+    s.back(0);
+    assert!(!s.m.confirmed(PEER, MessageId(61)));
+    s.serve_all();
+    assert_eq!(s.ids(), Vec::from_iter(11..=60));
+}
+
+#[test]
+fn a_poll_which_the_break_closes_says_so() {
+    let mut s = stand(60);
+    let row = s.t().rows.back_mut().unwrap();
+    row.text_kind = TextKind::Poll;
+    let id = row.id;
+    chats::poll::begin(&mut s.m, PEER, id);
+    let command = s.m.commands.pop().expect("a request for the poll");
+    s.cut();
+    let failed = command.failure_scope().failed(Failure::Offline);
+    s.m.ingest(s.m.scope, failed);
+    assert!(s.m.poll.is_none());
+    assert!(s.m.notice.as_deref().unwrap().contains("Опрос закрыт"));
 }
 
 #[test]

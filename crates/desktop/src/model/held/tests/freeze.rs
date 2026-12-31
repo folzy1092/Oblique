@@ -2,6 +2,7 @@
 //! What ends at the break, and what stays as the person has left it.
 use super::super::CUT_OFF;
 use super::*;
+use crate::model::chat_menu::MARK_UNKNOWN;
 use oblique_telegram::profile::Presence;
 
 fn text(m: &mut Model, peer: PeerId, text: &str) {
@@ -20,7 +21,7 @@ fn send(m: &mut Model, peer: PeerId) -> u64 {
     }
 }
 
-fn message(peer: PeerId, id: i32) -> Message {
+pub(super) fn message(peer: PeerId, id: i32) -> Message {
     Message {
         byline: Default::default(),
         extra: Default::default(),
@@ -185,7 +186,12 @@ fn each_unfinished_action_ends_at_the_break_and_its_late_answer_changes_nothing(
         assert!(!m.folders.book.loading(m.scope));
         assert!(m.timelines.values().all(|t| !t.loading && !t.finding));
         assert!(m.profile.details(A).is_none());
-        assert!(m.notice.is_none(), "{:?}", m.notice);
+        // What may have been done is told once, and nothing is repeated.
+        let told = m.notice.as_deref().unwrap();
+        assert_eq!(
+            told,
+            format!("{} {}", crate::model::MUTE_UNKNOWN, MARK_UNKNOWN)
+        );
     };
     ended(&m);
     // Each of them is refused, and no answer of theirs is taken any more.
@@ -308,6 +314,36 @@ fn open_details_stay_and_are_read_again_after_their_chat_was_told() {
 }
 
 #[test]
+fn a_link_which_was_asked_for_ends_with_a_word() {
+    let mut m = setup();
+    m.offline_fixture = false;
+    crate::chats::message_link::begin(&Default::default(), &mut m, A, MessageId(5));
+    let command = m.commands.pop().expect("a request");
+    text(&mut m, A, "Привет");
+    send(&mut m, A);
+    m.hold();
+    tell(&mut m, command.failure_scope().failed(Failure::Offline));
+    // The message which was cut off is told beside it.
+    let notice = m.notice.as_deref().unwrap();
+    assert!(
+        notice.starts_with(CUT_OFF) && notice.contains("Ссылка не скопирована"),
+        "{notice}"
+    );
+}
+
+#[test]
+fn a_chat_takes_a_text_before_it_is_described_again() {
+    let mut m = setup();
+    m.hold();
+    tell(&mut m, Event::Auth(Auth::Authorized));
+    m.commands.clear();
+    // Telegram may refuse to describe it for a long time.
+    assert!(m.untold.contains(&A));
+    text(&mut m, A, "Привет");
+    send(&mut m, A);
+}
+
+#[test]
 fn the_answer_to_a_press_for_sending_goes_after_a_moment() {
     let mut m = setup();
     text(&mut m, A, "Привет");
@@ -379,7 +415,7 @@ fn a_timer_removes_the_message_and_its_preview_during_a_break() {
 
 #[test]
 fn a_timer_counts_the_sleep_of_the_computer_during_a_break() {
-    let day = Duration::from_secs(86_400);
+    let day = 86_400;
     let mut m = setup();
     m.clock.set(1_900_000_000, Instant::now());
     let mut row = message(A, 21);
@@ -387,12 +423,12 @@ fn a_timer_counts_the_sleep_of_the_computer_during_a_break() {
     tell(&mut m, Event::Message(row));
     m.hold();
     // The clock which was set back says nothing.
-    m.held.as_mut().unwrap().wall += day;
+    m.clock.sleep(-day);
     let wait = m.expire().unwrap();
     assert!(wait > Duration::from_secs(85_000));
     assert!(m.timelines[&A].has(MessageId(21)));
     // Only the clock of the computer has gone on.
-    m.held.as_mut().unwrap().wall -= 2 * day;
+    m.clock.sleep(2 * day);
     m.expire();
     assert!(!m.timelines[&A].has(MessageId(21)));
     // The next connection tells the time before it lets the chats go on. The
@@ -401,6 +437,26 @@ fn a_timer_counts_the_sleep_of_the_computer_during_a_break() {
     m.clock.set(now, Instant::now());
     let shown = m.server_now().unwrap().as_secs();
     assert!((now as u64..=now as u64 + 5).contains(&shown));
+}
+
+#[test]
+fn a_timer_counts_a_sleep_before_the_break_is_noticed() {
+    for held in [false, true] {
+        let mut m = setup();
+        m.clock.set(1_900_000_000, Instant::now());
+        let mut row = message(A, 21);
+        row.text = "Скоро исчезнет".into();
+        row.extra.expires = Some(1_900_000_600);
+        tell(&mut m, Event::Message(row));
+        // The connection has died meanwhile, and nobody knows it yet.
+        m.clock.sleep(3600);
+        if held {
+            m.hold();
+        }
+        m.expire();
+        assert!(!m.timelines[&A].has(MessageId(21)), "held {held}");
+        assert_ne!(m.dialog(A).unwrap().preview, "Скоро исчезнет");
+    }
 }
 
 #[test]

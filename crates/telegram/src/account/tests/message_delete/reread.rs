@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The update about an edit can be late, while the question already reads the
+//! new words. The window has to hear them before it hears the offer.
+use super::reaction_counts::{current, history, incoming, load, summary};
+use super::*;
+use crate::Message;
+
+fn arrives(message: t::Message, pts: i32) -> Input {
+    let channel = message.peer_id == peer_of(CHANNEL);
+    let message = message.into();
+    let pts_count = 1;
+    let update = if channel {
+        t::UpdateNewChannelMessage {
+            message,
+            pts,
+            pts_count,
+        }
+        .into()
+    } else {
+        t::UpdateNewMessage {
+            message,
+            pts,
+            pts_count,
+        }
+        .into()
+    };
+    incoming(6, vec![update])
+}
+
+fn rows(told: Vec<Event>) -> Vec<Message> {
+    let rows = told.into_iter().map(|event| match event {
+        Event::Message(row) => row,
+        _ => panic!("expected a message"),
+    });
+    rows.collect()
+}
+
+/// The date of the edit is there even if Telegram does not want it marked.
+#[tokio::test]
+async fn the_window_hears_the_words_which_were_read_before_the_offer() {
+    for peer in [PERSON, GROUP, CHANNEL] {
+        for (out, hidden) in [(true, false), (true, true), (false, false), (false, true)] {
+            let (a, mut events) = account(Arc::new(TestVault::default()));
+            let mut old = own(peer, 43);
+            (old.out, old.message) = (out, "Старый текст".into());
+            if !out && peer != PERSON {
+                old.from_id = Some(peer_of(PERSON));
+            }
+            let mut new = old.clone();
+            new.message = "Новый текст".into();
+            (new.edit_date, new.edit_hide) = (Some(SERVER - 60), hidden);
+            let script = vec![config(), found(peer, vec![new.into()])];
+            let (script, _, ticket) = recorded(script, usize::MAX);
+            let mut c = connected(&a, script).await;
+            c.boxes.try_set_channel_state(99, 10);
+            c.process(arrives(old, 11)).await.unwrap();
+            assert_eq!(rows(drain(&mut events))[0].text, "Старый текст");
+
+            c.command(check(peer, &[43], &ticket)).await.unwrap();
+            let mut told = drain(&mut events);
+            offered(&mut told, peer);
+            let now = rows(told);
+            assert_eq!(now.len(), 1, "{peer:?} {out} {hidden}");
+            assert_eq!((now[0].peer, now[0].id), (peer, MessageId(43)));
+            assert_eq!((&*now[0].text, now[0].edited), ("Новый текст", !hidden));
+            assert_eq!(now[0].outgoing, out);
+            // The answer has named the author, whom the update had left out.
+            let author = now[0].byline.speaker.as_ref().map(|author| &*author.name);
+            assert!(out || peer != GROUP || author == Some("Local fixture"));
+        }
+    }
+}
+
+fn edited() -> t::Message {
+    let mut message = own(PERSON, 43);
+    message.edit_date = Some(SERVER - 120);
+    message
+}
+
+/// The strictest copy counts, also one which still waits for its turn.
+#[tokio::test]
+async fn a_message_which_is_told_again_keeps_its_limits() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let script = vec![config(), found(PERSON, vec![edited().into()])];
+    let (script, _, ticket) = recorded(script, usize::MAX);
+    let mut c = connected(&a, script).await;
+    // Position 11 is missing.
+    let mut strict = edited();
+    strict.noforwards = true;
+    let waiting = t::UpdateEditMessage {
+        message: strict.into(),
+        pts: 12,
+        pts_count: 1,
+    };
+    c.process(incoming(6, vec![waiting.into()])).await.unwrap();
+    assert!(drain(&mut events).is_empty());
+    c.command(check(PERSON, &[43], &ticket)).await.unwrap();
+    let mut told = drain(&mut events);
+    offered(&mut told, PERSON);
+    assert!(rows(told)[0].extra.protected);
+}
+
+/// The window forgets the reactions together with the old row.
+#[tokio::test]
+async fn a_message_which_is_told_again_keeps_its_reactions() {
+    let liked = |count| {
+        let reaction = t::ReactionEmoji {
+            emoticon: "🔥".into(),
+        };
+        let one = t::ReactionCount {
+            chosen_order: None,
+            reaction: reaction.into(),
+            count,
+        };
+        let mut message = edited();
+        message.reactions = Some(summary(vec![one.into()]).into());
+        message
+    };
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let script = vec![
+        history(vec![liked(1)]),
+        config(),
+        found(PERSON, vec![liked(2).into()]),
+    ];
+    let (script, _, ticket) = recorded(script, usize::MAX);
+    let mut c = connected(&a, script).await;
+    load(&mut c).await;
+    let start = current();
+    drain(&mut events);
+    // Two answers of the same second are not told apart.
+    while current() == start {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    c.command(check(PERSON, &[43], &ticket)).await.unwrap();
+    let mut told = drain(&mut events);
+    offered(&mut told, PERSON);
+    let [
+        Event::Message(row),
+        Event::ReactionCounts {
+            peer: PERSON,
+            id,
+            counts,
+        },
+    ] = &told[..]
+    else {
+        panic!("{} events", told.len())
+    };
+    assert_eq!((row.id, *id), (MessageId(43), MessageId(43)));
+    assert_eq!(counts[..], [("🔥", 2)]);
+}
+
+/// The window keeps its question if nothing differs, and closes it for another
+/// file with the same name.
+#[tokio::test]
+async fn an_unchanged_file_is_told_as_the_same_one() {
+    use super::pictures::slow::note;
+    let file = |size| {
+        let mut message = edited();
+        message.media = Some(note(size).into());
+        message
+    };
+    for size in [1000, 2000] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let script = vec![
+            history(vec![file(1000)]),
+            config(),
+            found(PERSON, vec![file(size).into()]),
+        ];
+        let (script, _, ticket) = recorded(script, usize::MAX);
+        let mut c = connected(&a, script).await;
+        load(&mut c).await;
+        let told = drain(&mut events);
+        let Event::History { messages, .. } = &told[0] else {
+            panic!()
+        };
+        assert!(messages[0].document.is_some());
+        c.command(check(PERSON, &[43], &ticket)).await.unwrap();
+        let mut told = drain(&mut events);
+        offered(&mut told, PERSON);
+        assert_eq!(rows(told) == messages[..], size == 1000);
+    }
+}
+
+/// Nobody could say what the question would be about.
+#[tokio::test]
+async fn an_edited_message_without_a_row_is_not_offered() {
+    let mut message = edited();
+    message.date = -1;
+    let script = vec![config(), found(PERSON, vec![message.into()])];
+    let asked = ask(script, PERSON, &[43]).await;
+    assert_eq!(asked.result, Err(Failure::Server));
+    assert!(asked.told.is_empty());
+}

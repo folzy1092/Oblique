@@ -43,6 +43,7 @@ pub(crate) mod stored_forward;
 #[cfg(test)]
 mod type_ahead;
 mod unread_recovery;
+mod unsigned;
 mod whole_list;
 
 // Keep the existing Unicode scalar limits without allocating an intermediate
@@ -153,6 +154,8 @@ pub struct Timeline {
     history_followups: u8,
     pub(crate) older: crate::chats::older::Older,
     pub(crate) renewal: Option<renewal::Renewal>,
+    holes: renewal::Holes,
+    drawn: renewal::Drawn,
     /// The answers from which the person has gone up to other messages.
     pub(crate) returns: crate::chats::corner::Returns,
     pub end: bool,
@@ -314,6 +317,10 @@ fn keep_names(row: &mut Byline, old: Byline) {
     }
 }
 
+/// Told when it is not known whether Telegram has changed the setting.
+const MUTE_UNKNOWN: &str =
+    "Telegram не подтвердил изменение уведомлений. Выберите нужное в меню чата ещё раз.";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DialogPage {
     #[default]
@@ -418,6 +425,7 @@ pub struct Model {
     /// The chats are on the screen while the worker repairs the connection,
     /// since this moment. Only with `Auth::Offline`.
     pub(crate) held: Option<held::Held>,
+    pub(crate) line: crate::chats::connection::Line,
     /// Chats from the last connection which this one has not described yet.
     /// What is known about them may be out of date.
     pub(crate) untold: HashSet<PeerId>,
@@ -443,6 +451,8 @@ pub struct Model {
     pub(crate) previews: crate::chats::photo::Previews,
     pub(crate) loads: crate::chats::photo::Loads,
     pub(crate) faces: crate::chats::faces::Faces,
+    /// How far others have read the own messages.
+    pub(crate) reached: HashMap<PeerId, MessageId>,
     pub(crate) links: crate::chats::links::Links,
     /// Private chats whose messages may only be read, by `Event::Sharing`.
     pub(crate) closed_sharing: HashSet<PeerId>,
@@ -462,6 +472,7 @@ pub struct Model {
     pub new_group: new_group::NewGroup,
     pub new_channel: new_channel::NewChannel,
     pub invite: invite::Invite,
+    pub(crate) global_search: crate::chats::global_search::Search,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -531,6 +542,7 @@ impl Model {
             deletion_doubts: vec![],
             auth: Auth::Offline,
             held: None,
+            line: Default::default(),
             untold: HashSet::new(),
             unpaged: HashSet::new(),
             first_page: false,
@@ -546,6 +558,7 @@ impl Model {
             previews: Default::default(),
             loads: Default::default(),
             faces: Default::default(),
+            reached: Default::default(),
             links: Default::default(),
             closed_sharing: HashSet::new(),
             sounds: HashMap::new(),
@@ -561,6 +574,7 @@ impl Model {
             new_group: Default::default(),
             new_channel: Default::default(),
             invite: Default::default(),
+            global_search: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -873,14 +887,18 @@ impl Model {
         info: std::sync::Arc<oblique_telegram::GroupInfo>,
     ) -> Option<usize> {
         let index = *self.indices.get(&peer)?;
+        self.dialogs[index].group.as_ref()?;
+        let closes = matches!(*info, oblique_telegram::GroupInfo::Unavailable);
+        if closes && self.change.as_ref().is_some_and(|c| c.peer == peer) {
+            crate::actions::lost(self);
+        }
         let dialog = &mut self.dialogs[index];
-        dialog.group.as_ref()?;
         let included = self.dialog_filter.includes(dialog);
         let clear_preview = info.hide_preview() && !dialog.preview.is_empty();
         if clear_preview {
             dialog.preview.clear();
         }
-        if matches!(*info, oblique_telegram::GroupInfo::Unavailable) {
+        if closes {
             self.recent.reset(Some(peer));
             dialog.unread_mark = None;
             dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
@@ -902,9 +920,6 @@ impl Model {
             }
             if self.guard.pending.as_ref().is_some_and(|q| q.peer == peer) {
                 self.guard.pending = None;
-            }
-            if self.change.as_ref().is_some_and(|c| c.peer == peer) {
-                self.change = None;
             }
         }
         dialog.group = Some(profile::keep_size(dialog.group.as_deref(), info));
@@ -1154,7 +1169,12 @@ impl Model {
             invite::UNREAD,
             crate::actions::LOST,
             crate::actions::UNKNOWN,
+            crate::actions::GONE,
             crate::paste_guard::LOST,
+            crate::chats::poll::VOTE_UNKNOWN,
+            chat_menu::MARK_UNKNOWN,
+            held::CUT_OFF,
+            MUTE_UNKNOWN,
         ];
         for advice in Self::DOUBTS.into_iter().chain(settled) {
             if shown.contains(advice) && !message.contains(advice) {
@@ -1269,7 +1289,7 @@ impl Model {
 
     fn begin_send(&mut self, peer: PeerId, force_silent: bool) {
         self.refuse_send(peer);
-        if self.auth != Auth::Authorized
+        if self.offline().is_some()
             || self.group_unavailable(peer)
             || !self.drafts_ready
             || self.change.is_some()
@@ -1388,14 +1408,13 @@ impl Model {
     // Only the focused view calls this, with its last visible incoming row.
     // A failure blocks automatic retries, even as the scroll position changes.
     pub fn request_read(&mut self, peer: PeerId, through: MessageId, retry: bool) {
-        if self.auth != Auth::Authorized
+        if self.waits(peer).is_some()
             || (self.primary != Some(peer) && self.secondary != Some(peer))
             // It would also cover the messages of a hole.
-            || self.untold.contains(&peer)
             || self
                 .timelines
                 .get(&peer)
-                .is_none_or(|t| t.passive || t.renewal.is_some())
+                .is_none_or(|t| t.passive || t.covers_missed(through))
             || self.dialog(peer).is_none_or(|d| {
                 // A stale cursor and changes to a manual mark cannot on
                 // their own establish that any message needs a receipt.
@@ -1649,6 +1668,7 @@ impl Model {
     pub(crate) fn forget_account_facts(&mut self) {
         self.forget_facts();
         self.closed_sharing.clear();
+        self.reached.clear();
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1658,6 +1678,7 @@ impl Model {
         let recovered = matches!(&event, Event::RecoveredMessage(_));
         if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);
+            crate::actions::told(self, row);
         }
         match event {
             Event::PollViewed { request, result } => {
@@ -1674,6 +1695,7 @@ impl Model {
                     self.forget_account_facts();
                 }
                 if auth != Auth::Authorized {
+                    let _ = self.global_search.close();
                     self.sync_delayed = false;
                     self.muting.clear();
                     self.marking.clear();
@@ -1863,6 +1885,13 @@ impl Model {
                 self.marking.remove(&peer);
                 self.network_error(error);
             }
+            // What the break has cut off was told in that moment.
+            Event::MessageLink {
+                result: Err(error), ..
+            }
+            | Event::Person {
+                result: Err(error), ..
+            } if self.held.is_some() => self.network_error(error),
             Event::MessageLink {
                 result: Err(error), ..
             } if self.auth == Auth::Offline => crate::chats::message_link::failed(self, error),
@@ -1908,14 +1937,31 @@ impl Model {
                 for (peer, closed) in chats {
                     if closed {
                         self.closed_sharing.insert(peer);
+                        if let Some(cancel) = self.global_search.revoke_peer(scope, peer) {
+                            crate::chats::global_search::dispatch(
+                                self,
+                                crate::streamer::Streamer::default(),
+                                cancel,
+                            );
+                        }
                     } else {
                         self.closed_sharing.remove(&peer);
                     }
                 }
             }
             Event::Faces(news) => {
-                let listed = |peer: PeerId| self.indices.contains_key(&peer);
-                self.faces.told(news, listed);
+                self.faces.told(news);
+            }
+            Event::Seen(news) => {
+                for (peer, through) in news {
+                    let reached = self.reached.entry(peer).or_insert(through);
+                    reached.0 = reached.0.max(through.0);
+                }
+            }
+            Event::Unsigned(news) => {
+                for (channel, author) in news {
+                    self.hide_authors(channel, &author);
+                }
             }
             Event::Sounds(news) => {
                 for (whose, sound) in news {
@@ -2088,8 +2134,10 @@ impl Model {
                 if self.folders.custom(self.scope) || refilter {
                     self.refilter_after_event();
                 }
+                crate::chats::global_search::revalidate_model(self);
             }
             Event::HistoryReset { peer } => {
+                crate::chats::global_search::cancel(self);
                 if let Some(peer) = peer {
                     self.want_chat(peer, None);
                 }
@@ -2143,6 +2191,28 @@ impl Model {
                 request,
                 error,
             } => self.find_failed(peer, request, error),
+            Event::GlobalSearch {
+                scope,
+                search,
+                request,
+                status,
+                hits,
+            } => {
+                crate::chats::global_search::worker_snapshot(
+                    self, scope, search, request, status, &hits,
+                );
+            }
+            Event::GlobalSearchFailed {
+                scope,
+                search,
+                request,
+                error,
+                retryable,
+            } => {
+                crate::chats::global_search::worker_failed(
+                    self, scope, search, request, error, retryable,
+                );
+            }
             Event::Answered {
                 request,
                 peer,
@@ -2182,10 +2252,7 @@ impl Model {
                 let mute = match result {
                     Ok(mute) => mute,
                     Err(Failure::Unconfirmed) => {
-                        self.warn(
-                            "Telegram не подтвердил изменение уведомлений. \
-                             Выберите нужное в меню чата ещё раз.",
-                        );
+                        self.warn(MUTE_UNKNOWN);
                         oblique_telegram::dialog_mute::DialogMute::Unknown
                     }
                     Err(error) => return self.network_error(error),
@@ -2236,6 +2303,7 @@ impl Model {
                     self.dialogs[i].pinned = false;
                     self.reorder();
                 }
+                crate::chats::global_search::revalidate_model(self);
             }
             Event::MessageLink { request, result } => {
                 crate::chats::message_link::finished(self, request, result)
@@ -2324,6 +2392,10 @@ impl Model {
                     p.id == random_id && p.peer == peer && p.options.schedule_date.is_none()
                 }) {
                     let sent = self.pending.remove(idx);
+                    // `SentAt` brings the rest of it.
+                    let group = self.dialog(peer).and_then(|d| d.group.as_deref());
+                    let post = matches!(group, Some(oblique_telegram::GroupInfo::Active(group))
+                        if group.kind == oblique_telegram::GroupKind::Broadcast);
                     let message = Message {
                         document: None,
                         peer,
@@ -2333,7 +2405,10 @@ impl Model {
                         date: 0,
                         text_kind: oblique_telegram::TextKind::Acknowledged,
                         edited: false,
-                        byline: Default::default(),
+                        byline: oblique_telegram::Byline {
+                            own: post.then_some(false),
+                            ..Default::default()
+                        },
                         extra: oblique_telegram::Extra {
                             above: sent.reply_to.map(oblique_telegram::Headers::answer),
                             ..Default::default()
@@ -2423,6 +2498,21 @@ impl Model {
 #[cfg(any(test, feature = "lab"))]
 pub mod fixture {
     use super::*;
+
+    /// Small and good enough to mix the steps of a test.
+    #[cfg(all(test, feature = "lab"))]
+    pub(crate) struct Dice(pub(crate) u64);
+
+    #[cfg(all(test, feature = "lab"))]
+    impl Dice {
+        pub(crate) fn roll(&mut self, sides: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % sides
+        }
+    }
+
     #[cfg(test)]
     pub fn load(model: &mut Model, dialogs: usize, messages: usize) {
         load_at(model, dialogs, messages, PeerId(1));
@@ -2539,15 +2629,28 @@ pub mod fixture {
         load_rows(model, dialogs, messages, peer, false);
     }
 
+    #[cfg(all(test, feature = "lab"))]
+    pub fn face(peer: PeerId) -> Option<std::sync::Arc<oblique_telegram::Picture>> {
+        content::stand::face(peer)
+    }
+
     // Imported fixture views refer to numbered users. Only the standalone
     // lab can replace individual positions with group or channel peers.
     #[cfg(feature = "lab")]
     pub fn demo(model: &mut Model, dialogs: usize, messages: usize) {
         content::stand::start(&model.clock);
         load_rows(model, dialogs, messages, PeerId(1), true);
-        let face = |d: &Dialog| (d.peer, content::stand::face(d.peer));
-        let faces = model.dialogs.iter().map(face).collect();
+        // The authors in the groups come after the chats.
+        let authors = (1000..1010).map(PeerId);
+        let peers = model.dialogs.iter().map(|d| d.peer).chain(authors);
+        let faces = peers.map(|peer| (peer, content::stand::face(peer)));
+        let faces = faces.collect();
         model.ingest(model.scope, Event::Faces(faces));
+        // Somebody has read all but the last lines of each chat.
+        let peers = model.dialogs.iter().map(|d| (d.peer, d.top_message.0 - 3));
+        let seen = peers.map(|(peer, id)| (peer, MessageId(id.max(0))));
+        let seen = seen.collect();
+        model.ingest(model.scope, Event::Seen(seen));
     }
 
     fn load_rows(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId, demo: bool) {

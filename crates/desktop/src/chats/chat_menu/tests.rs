@@ -321,3 +321,5 @@ fn own(m: &mut Model, owner: Option<PeerId>) {
 
 mod items;
 mod question;
+#[cfg(feature = "lab")]
+mod waits;

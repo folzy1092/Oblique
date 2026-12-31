@@ -3,9 +3,9 @@
 //! 005e8da8, boxes/moderate_messages_box.cpp. One answer belongs to one chat of
 //! one connection and is used once. Nothing is ever repeated by itself.
 use super::active_window;
-use super::question::{Pause, Sent, dialog, name, pressed, waiting};
+use super::question::{Pause, Reply, Sent, buttons, dialog, name, waiting};
 use crate::{model::Model, streamer::Hide, theme::Palette};
-use eframe::egui::{Button, Context, Id, Key, RichText};
+use eframe::egui::{Context, Id, Key};
 use oblique_telegram::{
     Auth, ChatRemoval, Command, Dialog, Failure, GroupInfo, GroupKind, GroupRole, PeerId, Scope,
 };
@@ -381,7 +381,7 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
     if let State::Asking(pause) = &mut r.state {
         first = pause.first(ctx);
     }
-    let (mut cancelled, mut accepted) = (false, false);
+    let mut reply = Reply::Waits;
     let id = Id::unique(("chat-removal", r.scope, r.peer));
     let dialog = dialog(ctx, id, p, |ui| {
         ui.heading(match r.state {
@@ -395,7 +395,9 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
             ui.monospace(format!("ID {}", r.peer.0));
         }
         let State::Asking(Pause { ready, .. }) = r.state else {
-            cancelled = waiting(ui);
+            if waiting(ui) {
+                reply = Reply::Cancels;
+            }
             return;
         };
         ui.label(r.kind.consequences());
@@ -406,34 +408,26 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
         if hide.name {
             ui.label(HIDDEN);
         }
-        ui.horizontal_wrapped(|ui| {
-            let cancel = ui.button("Отмена");
-            if first {
-                cancel.request_focus();
-            }
-            cancelled = pressed(ctx, &cancel);
-            if hide.name {
-                return;
-            }
-            let label = RichText::new(r.kind.accept()).color(p.danger);
-            let accept = ui.add_enabled(ready, Button::new(label));
-            // The clicks before this one were meant for something else.
-            let repeated = accept.double_clicked() || accept.triple_clicked();
-            accepted = pressed(ctx, &accept) && !repeated;
-        });
+        let accept = (!hide.name).then_some((r.kind.accept(), ready));
+        reply = buttons(ui, p, first, accept);
     });
     match &mut r.state {
         State::Asking(pause) => {
             // The same early click may land outside of the question.
             let escape = ctx.input(|i| i.key_pressed(Key::Escape));
-            cancelled |= dialog.should_close() && (pause.ready || escape);
-            if cancelled {
-                m.removal = None;
-            } else if accepted {
-                accept(m);
-                ctx.request_repaint();
+            if dialog.should_close() && (pause.ready || escape) {
+                reply = Reply::Cancels;
+            }
+            match reply {
+                Reply::Waits => (),
+                Reply::Unclear => pause.again(),
+                Reply::Cancels => m.removal = None,
+                Reply::Accepts => {
+                    accept(m);
+                    ctx.request_repaint();
+                }
             }
         }
-        State::Sent(sent) => sent.hidden = cancelled || dialog.should_close(),
+        State::Sent(sent) => sent.hidden = reply == Reply::Cancels || dialog.should_close(),
     }
 }

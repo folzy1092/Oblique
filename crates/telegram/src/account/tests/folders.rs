@@ -989,11 +989,16 @@ async fn a_refused_reading_of_the_folders_still_brings_the_dates_and_later_chang
 /// One of three rows has a counter which cannot be.
 #[tokio::test]
 async fn an_odd_row_does_not_cost_the_other_chats_of_a_batch() {
+    odd_row(|row| row.unread_count = -1).await;
+    odd_row(|row| row.read_outbox_max_id = -1).await;
+}
+
+async fn odd_row(spoil: fn(&mut t::Dialog)) {
     let mut page = paging::slice(1..=3);
     let e::Dialog::Dialog(row) = &mut page.dialogs[1] else {
         panic!()
     };
-    row.unread_count = -1;
+    spoil(row);
     let request = f::messages::GetPeerDialogs::CONSTRUCTOR_ID;
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let script = scripted(vec![(request, Ok(chats_answer(page)))]);

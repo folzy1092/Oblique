@@ -8,7 +8,7 @@ use tg::Failure;
 const PEER: tg::PeerId = tg::PeerId(2);
 
 /// The lab with the question about one private chat, ready for an answer.
-fn asking() -> (tempfile::TempDir, Lab) {
+pub(super) fn asking() -> (tempfile::TempDir, Lab) {
     let temp = tempfile::tempdir().unwrap();
     let mut lab = Lab::new(crate::lab_dir(&temp).unwrap().join("removal"), false);
     crate::model::fixture::load(&mut lab.app.model, 3, 5);

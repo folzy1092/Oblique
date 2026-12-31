@@ -56,6 +56,7 @@ pub struct Head {
     pub people: bool,
     /// `Message::counts`.
     pub counts: bool,
+    pub outgoing: bool,
     /// Zero if it is not known.
     pub date: i32,
     pub who: Who,
@@ -365,6 +366,7 @@ impl Message {
             expires: self.extra.expires,
             people: self.extra.kind.names_people(),
             counts: self.counts(),
+            outgoing: self.outgoing || self.byline.own == Some(true),
             date: self.date,
             who: Who::of(&self.byline),
         }

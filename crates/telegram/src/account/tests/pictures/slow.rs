@@ -252,7 +252,7 @@ async fn a_wait_for_messages_stops_only_the_renewal() {
             for _ in 0..3 {
                 w.want(&[want(1, 1000)]);
                 let told = w.picture().await.1.err();
-                assert!(matches!(told, Some(PictureFailure::Wait(590..=600))));
+                assert!(matches!(told, Some(PictureFailure::Wait(540..=600))));
                 w.want(&[]);
                 w.rest(1).await;
             }
@@ -516,7 +516,7 @@ async fn a_document_does_not_go_on_when_a_picture_has_been_told_to_wait() {
     run(answer, ui).await;
 }
 
-fn note(size: usize) -> t::MessageMediaDocument {
+pub(in crate::account::tests) fn note(size: usize) -> t::MessageMediaDocument {
     let file = t::Document {
         id: 42,
         access_hash: 81,

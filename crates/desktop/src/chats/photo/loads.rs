@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The photographs on the screen in full: which are asked for, how they are
 //! decoded, and how long they stay. Nothing of them is written to a disk.
+use crate::model::held::{OFFLINE, Waits};
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions, Vec2, vec2};
 use image::{DynamicImage, ImageDecoder, Limits, codecs::jpeg::JpegDecoder};
 use oblique_telegram::{
@@ -32,6 +33,8 @@ const RETRIES: [Duration; 3] = [
     Duration::from_secs(30),
     Duration::from_secs(120),
 ];
+/// Nobody can click on the small photograph of a person, so it goes on.
+const RARELY: Duration = Duration::from_secs(900);
 
 /// A message can show the photograph of a person as well, in another shape.
 type Key = (PhotoId, bool);
@@ -44,6 +47,8 @@ fn key(picture: &Picture) -> Key {
 pub(crate) struct Loads {
     /// Only after a click. The small photographs of people come anyway.
     pub by_hand: bool,
+    /// Why nothing is asked for the next row which is drawn.
+    pub(crate) waits: Option<Waits>,
     frame: u64,
     /// Pictures drawn in this frame.
     places: usize,
@@ -56,6 +61,9 @@ pub(crate) struct Loads {
     decoding: Option<Decoding>,
     #[cfg(test)]
     pub ahead: Duration,
+    /// A clock which only `ahead` moves.
+    #[cfg(test)]
+    still: Option<Instant>,
 }
 
 struct Decoding {
@@ -108,6 +116,7 @@ pub(in crate::chats) enum Action {
 #[derive(Clone, Copy, Default)]
 pub(in crate::chats) struct State {
     pub action: Option<Action>,
+    pub viewer_ready: bool,
     pub word: Option<&'static str>,
     pub hint: Option<&'static str>,
 }
@@ -152,7 +161,11 @@ impl Photo {
     /// None if it is not tried by itself any more.
     fn retry(&self) -> Option<Instant> {
         match self.failed? {
-            (PictureFailure::Later, tries, at) => at.checked_add(*RETRIES.get(tries)?),
+            (PictureFailure::Later, tries, at) => {
+                let face = self.file.is_some_and(|file| file.is_face());
+                let pause = RETRIES.get(tries).copied();
+                at.checked_add(pause.or(face.then_some(RARELY))?)
+            }
             (PictureFailure::Wait(rest), _, at) => {
                 at.checked_add(Duration::from_secs(u64::from(rest.max(1))))
             }
@@ -165,11 +178,13 @@ impl Photo {
         &self,
         (covered, clicked): (bool, bool),
         by_hand: bool,
+        waits: Option<Waits>,
         crowded: bool,
         now: Instant,
     ) -> State {
         let of = |action, word, hint| State {
             action: Some(action),
+            viewer_ready: false,
             word: Some(word),
             hint: Some(hint),
         };
@@ -222,11 +237,25 @@ impl Photo {
                 "Загрузить",
                 "Нажмите, чтобы загрузить фотографию.",
             ),
-            None if now.saturating_duration_since(self.since) >= SLOW => State {
-                word: Some("Загрузка…"),
-                ..Default::default()
-            },
-            None => State::default(),
+            None if now.saturating_duration_since(self.since) < SLOW => State::default(),
+            None => {
+                let (word, hint) = match waits {
+                    None => ("Загрузка…", None),
+                    Some(Waits::Connection) => {
+                        let hint = "Фотография загрузится, когда вернётся соединение.";
+                        (OFFLINE, Some(hint))
+                    }
+                    Some(_) => {
+                        let hint = "Фотография загрузится, когда обновится её сообщение.";
+                        ("Не обновлено", Some(hint))
+                    }
+                };
+                State {
+                    word: Some(word),
+                    hint,
+                    ..Default::default()
+                }
+            }
         }
     }
 }
@@ -234,7 +263,7 @@ impl Photo {
 impl Loads {
     fn clock(&self) -> Instant {
         #[cfg(test)]
-        return Instant::now() + self.ahead;
+        return self.still.unwrap_or_else(Instant::now) + self.ahead;
         #[cfg(not(test))]
         Instant::now()
     }
@@ -324,7 +353,8 @@ impl Loads {
         let pixels = pixels(picture, area * ctx.pixels_per_point());
         let place = self.places;
         self.places += 1;
-        let (frame, by_hand, crowded) = (self.frame, self.by_hand, self.crowded);
+        let (frame, by_hand, waits) = (self.frame, self.by_hand, self.waits);
+        let crowded = self.crowded;
         let photo = self.photos.entry(key(picture)).or_insert_with(|| Photo {
             picture: Arc::downgrade(picture),
             peer,
@@ -360,7 +390,13 @@ impl Loads {
         let covered = picture.spoiler && !open;
         photo.plain = !covered || photo.plain && photo.frame == frame;
         (photo.frame, photo.drawn) = (frame, now);
-        let state = photo.state((covered, open), by_hand, crowded, now);
+        let mut state = photo.state((covered, open), by_hand, waits, crowded, now);
+        state.viewer_ready = !covered
+            && photo.sharp()
+            && photo
+                .picture
+                .upgrade()
+                .is_some_and(|p| Arc::ptr_eq(&p, picture));
         let texture = photo.texture.as_ref().filter(|_| !covered);
         (texture.map(|(_, texture)| texture), state)
     }
@@ -382,6 +418,51 @@ impl Loads {
         }
         // The click is the look, however short the row has been there.
         photo.since = photo.since.checked_sub(LOOK).unwrap_or(photo.since);
+    }
+
+    /// Existing sharp texture for exactly this visible/authorized message.
+    /// The caller checks scope, row and policy before calling; neither this
+    /// accessor nor a viewer keep-alive creates network demand.
+    pub(crate) fn viewer_texture(
+        &self,
+        row: (PeerId, MessageId),
+        picture: &Arc<Picture>,
+    ) -> Option<&TextureHandle> {
+        let photo = self.photos.get(&key(picture))?;
+        if !photo.sharp()
+            || !photo
+                .picture
+                .upgrade()
+                .is_some_and(|p| Arc::ptr_eq(&p, picture))
+            || (picture.spoiler && !photo.open.contains(&row))
+        {
+            return None;
+        }
+        photo.texture.as_ref().map(|(_, handle)| handle)
+    }
+
+    pub(crate) fn touch_viewer(
+        &mut self,
+        row: (PeerId, MessageId),
+        id: PhotoId,
+        texture: eframe::egui::TextureId,
+    ) {
+        let now = self.clock();
+        if let Some(photo) = self.photos.get_mut(&(id, false))
+            && photo.sharp()
+            && photo
+                .picture
+                .upgrade()
+                .is_some_and(|picture| !picture.spoiler || photo.open.contains(&row))
+            && photo
+                .texture
+                .as_ref()
+                .is_some_and(|(_, handle)| handle.id() == texture)
+        {
+            // Keep the admitted cache entry while viewed. Do not mark the
+            // history row as drawn or schedule a file request.
+            photo.drawn = now;
+        }
     }
 
     /// Hidden by the streamer mode. Not even a texture stays, unless another

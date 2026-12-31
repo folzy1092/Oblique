@@ -3,7 +3,7 @@
 //! answers show one line of each. They live in the timeline, so they go with it
 //! after a gap, a lock, a sign-out or a change of the account.
 use super::{Command, Message, MessageId, Model, PeerId, Timeline, content};
-use oblique_telegram::{ANSWERED, Answered, Failure};
+use oblique_telegram::{ANSWERED, Answered, Author, Failure};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
@@ -113,6 +113,11 @@ impl Timeline {
         self.original(id)
     }
 
+    /// Somebody has deleted it, whatever an older answer still says.
+    pub(super) fn removed(&self, id: MessageId) -> bool {
+        matches!(self.answers.known.get(&id), Some(Err(Gone::Removed)))
+    }
+
     pub(super) fn note_answered(&mut self, id: MessageId, answered: Result<Answered, Gone>) {
         let expires = answered.as_ref().ok().and_then(|answered| answered.expires);
         self.next_expiry = content::sooner(self.next_expiry, expires);
@@ -126,6 +131,15 @@ impl Timeline {
         }
     }
 
+    /// The posts of this channel do not say any more who has written them.
+    pub(super) fn hide_answered(&mut self, channel: &Author) {
+        for answered in self.answers.known.values_mut().flatten() {
+            if answered.author.is_some() {
+                answered.author = Some(channel.clone());
+            }
+        }
+    }
+
     /// These messages are deleted. The numbers are sorted. Their answers have
     /// to know it without asking for them.
     pub(super) fn lose_answered(&mut self, ids: &[MessageId]) {
@@ -133,6 +147,7 @@ impl Timeline {
         let named = self.rows.iter().filter_map(|row| row.extra.answers());
         let lost: Vec<_> = named
             .chain(self.answers.known.keys().copied())
+            .chain(self.search.target())
             .filter(gone)
             .collect();
         for id in lost {
@@ -149,7 +164,7 @@ impl Model {
         peer: PeerId,
         ids: impl Iterator<Item = MessageId>,
     ) -> Option<Duration> {
-        if !self.online() || self.untold.contains(&peer) || self.group_unavailable(peer) {
+        if self.waits(peer).is_some() || self.group_unavailable(peer) {
             return None;
         }
         let t = self.timelines.get_mut(&peer)?;
@@ -178,6 +193,14 @@ impl Model {
         None
     }
 
+    /// The panel with an answered message of this chat has closed.
+    pub(super) fn say_gone(&mut self, peer: PeerId) {
+        // A warning is more important.
+        if self.is_open(peer) && !(self.error && self.notice.is_some()) {
+            self.say(GONE);
+        }
+    }
+
     /// A failure stays quiet: the headers go on waiting, and nobody has asked
     /// for them.
     pub(super) fn receive_answered(
@@ -197,8 +220,13 @@ impl Model {
             Ok(found) => {
                 t.answers.later = None;
                 t.answers.failures = 0;
+                let mut closed = false;
                 for (id, answered) in found.into_iter().take(ANSWERED) {
+                    closed |= answered.is_none() && t.remove_matches(|hit| hit.id == id);
                     t.note_answered(id, answered.ok_or(Gone::Missing));
+                }
+                if closed {
+                    self.say_gone(peer);
                 }
             }
             Err(error) => {

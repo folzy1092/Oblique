@@ -157,10 +157,11 @@ impl Model {
     /// It does not tell: each client watches the timers by itself. Returns the
     /// wait for the next one.
     pub(crate) fn expire(&mut self) -> Option<Duration> {
-        // Until the server has named its time, this computer has to do. A wrong
-        // clock can hide a message until the history is read again.
+        // Until the server has named its time, this computer has to do, and it
+        // knows how long it has slept. A wrong clock can hide a message until
+        // the history is read again.
         let local = || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-        let now = self.server_now().or_else(|| local().ok())?;
+        let now = self.clock.after_sleep().or_else(|| local().ok())?;
         let date = i32::try_from(now.as_secs()).unwrap_or(i32::MAX);
         let due = |next: Option<i32>| next.is_some_and(|next| next <= date);
 

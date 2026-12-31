@@ -248,6 +248,8 @@ impl Model {
                     // delivery after eviction could reuse the same Inbox count.
                     if recovered {
                         self.recent.record((peer.0, id), Delivery::Incoming(top));
+                        // Only Telegram knows the number now.
+                        self.folders.order.outdated.insert(peer);
                     }
                     return;
                 }

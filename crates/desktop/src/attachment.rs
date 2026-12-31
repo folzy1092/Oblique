@@ -59,9 +59,8 @@ impl Save {
     fn current(&self, m: &Model) -> bool {
         let (peer, id) = self.document.message();
         m.scope == self.scope
-            && m.online()
+            && m.waits_for(peer, id).is_none()
             && crate::chats::may_copy(m, peer)
-            && m.confirmed(peer, id)
             && m.timelines.get(&peer).is_some_and(|t| {
                 t.rows
                     .binary_search_by_key(&id.0, |row| row.id.0)

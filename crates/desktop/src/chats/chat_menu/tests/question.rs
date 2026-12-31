@@ -163,6 +163,52 @@ fn a_held_key_answers_nothing() {
     assert!(x.asking() && x.m.commands.is_empty());
 }
 
+/// While the window is busy, several inputs pile up for one frame, and egui
+/// gives all of them to one button.
+#[test]
+fn an_answer_which_was_meant_for_another_button_counts_for_none() {
+    let part = |pos, pressed| Input::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let key = |key, pressed| Input::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let asked = || {
+        let mut x = Screen::new();
+        x.ask(PERSON, DELETE);
+        x
+    };
+    let x = asked();
+    let (cancel, danger) = (x.area(CANCEL).center(), x.area(ERASE).center());
+    let click = |pos| [Input::PointerMoved(pos), part(pos, true), part(pos, false)];
+    let keys = [Key::Enter, Key::Tab].map(|k| [key(k, true), key(k, false)]);
+    for events in [
+        [&click(cancel)[..], &[Input::PointerMoved(danger)]].concat(),
+        [&click(danger)[..], &[Input::PointerMoved(cancel)]].concat(),
+        [click(cancel), click(danger)].concat(),
+        keys.concat(),
+    ] {
+        let mut x = asked();
+        x.draw(events);
+        x.draw(vec![]);
+        assert_eq!(x.enabled(ERASE), Some(false));
+        // Nor does the next click, which comes before anybody could look.
+        x.click(danger, PointerButton::Primary);
+        x.settle();
+        assert!(x.asking() && x.m.commands.is_empty());
+        x.wait();
+        x.choose(ERASE);
+        assert_eq!(x.sent().peer, PERSON);
+    }
+}
+
 type Act = fn(&mut Screen);
 
 #[test]

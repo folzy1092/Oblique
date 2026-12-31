@@ -1168,7 +1168,7 @@ async fn only_successful_receipts_confirm_the_requested_peer_and_visible_id() {
 }
 
 #[tokio::test]
-async fn inbox_updates_preserve_counts_and_ignore_outbox_and_thread_receipts() {
+async fn inbox_updates_preserve_counts_and_ignore_thread_receipts() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut c = authorized_fixture(&a, scripted(vec![])).await;
     let read = |pts, top_msg_id, still_unread_count| {
@@ -1220,6 +1220,10 @@ async fn inbox_updates_preserve_counts_and_ignore_outbox_and_thread_receipts() {
             unread: 7
         })
     ));
+    let Ok(Event::Seen(seen)) = events.try_recv() else {
+        panic!("somebody else has read the chat");
+    };
+    assert_eq!(seen, [(PEER, MessageId(50))]);
     assert!(matches!(
         events.try_recv(),
         Ok(Event::Inbox {
