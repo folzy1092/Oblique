@@ -42,6 +42,7 @@ mod scaling;
 #[cfg(test)]
 mod type_ahead;
 mod unread_recovery;
+mod unsigned;
 mod whole_list;
 
 // Keep the existing Unicode scalar limits without allocating an intermediate
@@ -1914,6 +1915,11 @@ impl Model {
                 for (peer, through) in news {
                     let reached = self.reached.entry(peer).or_insert(through);
                     reached.0 = reached.0.max(through.0);
+                }
+            }
+            Event::Unsigned(news) => {
+                for (channel, author) in news {
+                    self.hide_authors(channel, &author);
                 }
             }
             Event::Sounds(news) => {
