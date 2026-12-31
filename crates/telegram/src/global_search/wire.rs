@@ -2,7 +2,7 @@
 //! Typed searchGlobal request and response adapter. No RPC, logging, learning
 //! peer access hashes or read commands. The account worker owns the resolver
 //! and checks current authorization before calling this adapter.
-use super::{Accepted, Hit, MAX_PAGES, PAGE_SIZE, ResultRow, Scope, Search, Ticket};
+use super::{Accepted, Hit, Invalidation, MAX_PAGES, PAGE_SIZE, ResultRow, Scope, Search, Ticket};
 use crate::{Failure, PeerId};
 use grammers_client::tl::{enums as e, functions as f};
 use grammers_session::types::PeerRef;
@@ -10,11 +10,21 @@ use grammers_session::types::PeerRef;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Status {
     Idle,
+    Loading,
     More,
     Complete,
     Partial,
     Failed,
+    Retryable,
     Cancelled,
+}
+
+/// Main excludes archived dialogs; archive-origin search includes them as
+/// MawGram does by omitting folder_id. Changing area creates a new lifetime.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Area {
+    Main,
+    IncludingArchive,
 }
 
 pub(crate) struct WireSearch {
@@ -22,15 +32,21 @@ pub(crate) struct WireSearch {
     status: Status,
     partial: bool,
     raw_seen: std::collections::BTreeSet<Hit>,
+    area: Area,
 }
 
 impl WireSearch {
     pub(crate) fn new(scope: crate::Scope, query: &str) -> Option<Self> {
+        Self::new_in(scope, query, Area::Main)
+    }
+
+    pub(crate) fn new_in(scope: crate::Scope, query: &str, area: Area) -> Option<Self> {
         Some(Self {
             search: Search::new(scope_key(scope)?, query)?,
             status: Status::Idle,
             partial: false,
             raw_seen: Default::default(),
+            area,
         })
     }
 
@@ -49,15 +65,48 @@ impl WireSearch {
         scope: crate::Scope,
         resolve: impl FnOnce(PeerId) -> Option<PeerRef>,
     ) -> Result<Option<(Ticket, f::messages::SearchGlobal)>, Failure> {
+        self.request_inner(scope, resolve, false)
+    }
+
+    /// The UI invokes this only on explicit retry action, never on a timer,
+    /// status update, reconnect, or flood hint.
+    pub(crate) fn retry(
+        &mut self,
+        scope: crate::Scope,
+        resolve: impl FnOnce(PeerId) -> Option<PeerRef>,
+    ) -> Result<Option<(Ticket, f::messages::SearchGlobal)>, Failure> {
+        self.request_inner(scope, resolve, true)
+    }
+
+    fn request_inner(
+        &mut self,
+        scope: crate::Scope,
+        resolve: impl FnOnce(PeerId) -> Option<PeerRef>,
+        retry: bool,
+    ) -> Result<Option<(Ticket, f::messages::SearchGlobal)>, Failure> {
         let Some(scope) = scope_key(scope) else {
             return Ok(None);
         };
-        let Some(req) = self.search.request(scope) else {
+        let cursor_revoked = self
+            .search
+            .cursor
+            .is_some_and(|c| self.search.revoked_peers.contains(&c.boundary().peer()));
+        let folder_id = match self.area {
+            Area::Main => Some(0),
+            Area::IncludingArchive => None,
+        };
+        let req = if retry {
+            self.search.retry(scope)
+        } else {
+            self.search.request(scope)
+        };
+        let Some(req) = req else {
             return Ok(None);
         };
         let ticket = req.ticket;
         let offset = match req.cursor {
             None => Some((0, e::InputPeer::Empty, 0)),
+            Some(_) if cursor_revoked => None,
             Some(cursor) => {
                 let hit = cursor.boundary();
                 resolve(PeerId(hit.peer()))
@@ -70,13 +119,14 @@ impl WireSearch {
             self.status = Status::Failed;
             return Err(Failure::Protocol);
         };
+        self.status = Status::Loading;
         Ok(Some((
             ticket,
             f::messages::SearchGlobal {
                 broadcasts_only: false,
                 groups_only: false,
                 users_only: false,
-                folder_id: None,
+                folder_id,
                 community: None,
                 q: req.query.to_owned(),
                 filter: e::MessagesFilter::InputMessagesFilterEmpty,
@@ -107,7 +157,10 @@ impl WireSearch {
         if scope != self.search.scope || self.search.pending != Some(ticket) {
             return Ok(false);
         }
-        let projected = project(response, &mut admit);
+        let projected = project(response, &mut |peer, raw| {
+            let (_, id) = crate::chats::row_key(raw);
+            Hit::new(peer.0, id).is_some_and(|hit| !self.search.excluded(hit)) && admit(peer, raw)
+        });
         let (rows, rate, partial, count) = match projected {
             Ok(x) => x,
             Err(err) => {
@@ -151,6 +204,75 @@ impl WireSearch {
             true
         } else {
             false
+        }
+    }
+
+    /// Only known read-only failures may enable a manual retry. Unknown
+    /// protocol errors, flood waits, and payment hints never do.
+    pub(crate) fn failed_read(&mut self, ticket: Ticket, failure: Failure) -> bool {
+        if self.search.pending != Some(ticket) {
+            return false;
+        }
+        match failure {
+            Failure::Busy | Failure::Timeout | Failure::Slow => {
+                self.search.fail_read(ticket);
+                self.status = if self.search.can_retry() {
+                    Status::Retryable
+                } else {
+                    Status::Failed
+                };
+                true
+            }
+            Failure::Revoked | Failure::ConflictingSession | Failure::Identity | Failure::Stale => {
+                self.cancel();
+                true
+            }
+            _ => self.fail(ticket),
+        }
+    }
+
+    /// Forward Event::Deleted using its exact peer, or None for the ordinary
+    /// non-channel ID namespace. Retired entries remain excluded from a late
+    /// response; no RPC or implicit request is issued.
+    pub(crate) fn deleted(
+        &mut self,
+        scope: crate::Scope,
+        peer: Option<PeerId>,
+        ids: &[i32],
+    ) -> bool {
+        let Some(scope) = scope_key(scope) else {
+            return false;
+        };
+        let previous = self.search.hits(scope).len();
+        let update = self.search.deleted(scope, peer.map(|p| p.0), ids);
+        self.invalidated(update, self.search.hits(scope).len() < previous)
+    }
+
+    pub(crate) fn revoke_peer(&mut self, scope: crate::Scope, peer: PeerId) -> bool {
+        let Some(scope) = scope_key(scope) else {
+            return false;
+        };
+        let previous = self.search.hits(scope).len();
+        let update = self.search.revoke_peer(scope, peer.0);
+        self.invalidated(update, self.search.hits(scope).len() < previous)
+    }
+
+    fn invalidated(&mut self, update: Invalidation, removed: bool) -> bool {
+        match update {
+            Invalidation::Ignored => false,
+            Invalidation::Applied => {
+                if removed {
+                    self.partial = true;
+                    if self.status == Status::Complete {
+                        self.status = Status::Partial;
+                    }
+                }
+                true
+            }
+            Invalidation::Cancelled => {
+                self.cancel();
+                true
+            }
         }
     }
 
@@ -212,7 +334,7 @@ fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grammers_client::tl::types as t;
+    use grammers_client::tl::{Deserializable, Serializable, types as t};
 
     fn scope(generation: u64) -> crate::Scope {
         crate::Scope {
@@ -243,7 +365,7 @@ mod tests {
     }
     #[test]
     fn first_request_uses_exact_tl_offsets() {
-        let mut s = WireSearch::new(scope(1), "query").unwrap();
+        let mut s = WireSearch::new(scope(1), "  query  ").unwrap();
         let (_, req) = s
             .request(scope(1), |_| panic!("no resolver needed"))
             .unwrap()
@@ -251,6 +373,10 @@ mod tests {
         assert_eq!((req.offset_rate, req.offset_id, req.limit), (0, 0, 50));
         assert!(matches!(req.offset_peer, e::InputPeer::Empty));
         assert_eq!(req.q, "query");
+        assert_eq!(req.folder_id, Some(0));
+        let mut archive = WireSearch::new_in(scope(1), "query", Area::IncludingArchive).unwrap();
+        let (_, req) = archive.request(scope(1), |_| None).unwrap().unwrap();
+        assert_eq!(req.folder_id, None);
     }
     #[test]
     fn hidden_raw_boundary_is_resolved_and_failure_is_terminal() {
@@ -327,6 +453,103 @@ mod tests {
         assert!(
             matches!(req.offset_peer, e::InputPeer::User(u) if u.user_id == 7 && u.access_hash == 17)
         );
+    }
+
+    #[test]
+    fn read_failure_requires_explicit_retry_and_fences_old_ticket() {
+        let mut s = WireSearch::new(scope(1), "query").unwrap();
+        let (first, req) = s.request(scope(1), |_| None).unwrap().unwrap();
+        assert!(s.failed_read(first, Failure::Timeout));
+        assert!(s.status() == Status::Retryable);
+        assert!(s.request(scope(1), |_| panic!()).unwrap().is_none());
+        assert!(s.retry(scope(2), |_| panic!()).unwrap().is_none());
+        let (retry, again) = s.retry(scope(1), |_| None).unwrap().unwrap();
+        assert!(retry != first);
+        assert_eq!(
+            (req.q, req.offset_rate, req.offset_id, req.folder_id),
+            (again.q, again.offset_rate, again.offset_id, again.folder_id)
+        );
+        assert!(
+            !s.accept(scope(1), first, &slice(vec![], None, 0), |_, _| panic!())
+                .unwrap()
+        );
+        assert!(s.failed_read(retry, Failure::Slow));
+        assert!(s.status() == Status::Failed);
+        assert!(s.retry(scope(1), |_| panic!()).unwrap().is_none());
+    }
+
+    #[test]
+    fn flood_denial_and_auth_revocation_cannot_retry() {
+        for failure in [Failure::FloodWait(10), Failure::Denied, Failure::Revoked] {
+            let mut s = WireSearch::new(scope(1), "query").unwrap();
+            let (ticket, _) = s.request(scope(1), |_| None).unwrap().unwrap();
+            assert!(s.failed_read(ticket, failure));
+            assert!(s.retry(scope(1), |_| panic!()).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn revoked_boundary_is_never_resolved_and_wrong_scope_does_not_remove() {
+        let mut s = WireSearch::new(scope(1), "query").unwrap();
+        let (ticket, _) = s.request(scope(1), |_| None).unwrap().unwrap();
+        s.accept(
+            scope(1),
+            ticket,
+            &slice(vec![empty(Some(7), 12)], Some(2), 3),
+            |_, _| false,
+        )
+        .unwrap();
+        assert!(!s.revoke_peer(scope(2), PeerId(7)));
+        assert!(s.revoke_peer(scope(1), PeerId(7)));
+        assert!(
+            s.request(scope(1), |_| panic!("revoked cursor must not resolve"))
+                .is_err()
+        );
+        assert!(s.status() == Status::Failed);
+    }
+
+    fn ordinary(peer: e::Peer, id: i32) -> e::Message {
+        let mut bare = vec![0; 8];
+        bare.extend_from_slice(&id.to_le_bytes());
+        bare.extend_from_slice(&peer.to_bytes());
+        bare.extend_from_slice(&123i32.to_le_bytes());
+        bare.extend_from_slice(&"fixture".to_owned().to_bytes());
+        t::Message::from_bytes(&bare).unwrap().into()
+    }
+    #[test]
+    fn exact_tl_delete_and_revoked_peer_block_late_admission() {
+        let user = t::PeerUser { user_id: 7 }.into();
+        let channel = t::PeerChannel { channel_id: 7 }.into();
+        let mut s = WireSearch::new(scope(1), "query").unwrap();
+        let (ticket, _) = s.request(scope(1), |_| None).unwrap().unwrap();
+        s.accept(
+            scope(1),
+            ticket,
+            &slice(vec![ordinary(user, 12), ordinary(channel, 12)], None, 2),
+            |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(s.hits(scope(1)).len(), 2);
+        assert!(s.deleted(scope(1), None, &[12]));
+        assert!(s.hits(scope(1)) == [Hit::new(-1_000_000_000_007, 12).unwrap()]);
+        assert!(s.status() == Status::Partial);
+        let mut pending = WireSearch::new(scope(1), "query").unwrap();
+        let (ticket, _) = pending.request(scope(1), |_| None).unwrap().unwrap();
+        assert!(pending.revoke_peer(scope(1), PeerId(7)));
+        let user = t::PeerUser { user_id: 7 }.into();
+        let channel = t::PeerChannel { channel_id: 7 }.into();
+        pending
+            .accept(
+                scope(1),
+                ticket,
+                &slice(vec![ordinary(user, 12), ordinary(channel, 12)], None, 2),
+                |peer, _| {
+                    assert!(peer == PeerId(-1_000_000_000_007));
+                    true
+                },
+            )
+            .unwrap();
+        assert!(pending.hits(scope(1)) == [Hit::new(-1_000_000_000_007, 12).unwrap()]);
     }
 
     #[test]
