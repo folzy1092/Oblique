@@ -1085,6 +1085,55 @@ mod tests {
         assert_eq!(m.primary, Some(a));
     }
 
+    #[cfg(feature = "lab")]
+    #[test]
+    fn reading_the_open_chat_of_an_unread_folder_keeps_its_neighbours() {
+        use oblique_telegram::Event as Network;
+        use oblique_telegram::folder_projection::{
+            DialogMetadata, Kind, Rules, TabId, lab_folders,
+        };
+        let unread = Rules {
+            contacts: true,
+            exclude_read: true,
+            ..Rules::default()
+        };
+        for (way, expected) in [(Action::Previous, 2), (Action::Next, 4)] {
+            let mut m = model();
+            let scope = m.scope;
+            let mut facts = vec![];
+            for d in &mut m.dialogs {
+                (d.unread, d.archived, d.group) = (1, false, None);
+                facts.push(DialogMetadata {
+                    peer: d.peer,
+                    kind: Kind::Contact,
+                    has_unread_mention: Some(false),
+                    activity: Some((d.top_message.0, 900_000 - d.peer.0 as i32)),
+                    stale: false,
+                });
+            }
+            m.folders.update(facts);
+            m.folders.book.activate(scope);
+            let ticket = m.folders.book.begin(scope).unwrap();
+            let folders = lab_folders(&[("Новые", &[], unread)]);
+            assert!(m.folders.book.complete(ticket, Ok(folders)));
+            m.folder_action(crate::folder_view::Action::Choose(scope, TabId::Folder(2)));
+            let peer = PeerId(3);
+            m.open(peer);
+            let through = m.dialog(peer).unwrap().top_message;
+            m.ingest(
+                scope,
+                Network::Inbox {
+                    peer,
+                    through,
+                    unread: 0,
+                },
+            );
+            m.prepare_folder_frame();
+            assert!(jump(&mut m, way, Some(peer)).is_some());
+            assert_eq!(m.primary, Some(PeerId(expected)));
+        }
+    }
+
     #[test]
     fn filtered_navigation_reveals_the_target_and_preserves_passive_history() {
         let ctx = Context::default();

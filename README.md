@@ -167,16 +167,23 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 ## Папки
 
 Папки Telegram появляются вкладками над списком чатов, в том же порядке, что и
-в Telegram. Загружать их отдельно не нужно. Если папок нет, вкладок тоже нет.
+в Telegram, а без Premium вкладка «Все чаты» всегда первая. Загружать их
+отдельно не нужно. Если папок нет, вкладок тоже нет.
 Когда папку изменили на другом устройстве, вкладки обновятся сами. Закреплённые
 в папке чаты стоят первыми, поиск и фильтр над списком действуют внутри
 открытой папки. Полоса вкладок прокручивается колесом мыши.
 
-Чаты папки берутся из загруженного списка, поэтому при открытой папке Oblique
-догружает его страницами, а архив только тогда, когда он нужен папке. Если
-сведений о чате пока не хватает, под вкладками об этом сказано, и чат появится
-позже. После отказа Telegram рядом есть кнопка «Повторить», сам Oblique
-пробует ещё не больше двух раз.
+Чаты, которые добавлены в папку по одному, Oblique читает сразу. Остальные
+берутся из загруженного списка, поэтому при открытой папке Oblique догружает его
+страницами, а архив только тогда, когда он нужен папке. После сбоя он делает
+паузу, кнопка под списком продолжает без неё. Папка собирается не больше чем
+из 10 000 чатов. Об этом и о чатах, о которых пока не хватает сведений, сказано
+под вкладками, и о таких чатах Oblique спросит снова.
+
+Открытый чат остаётся в папке непрочитанных, пока его не закрыли. После отказа
+Telegram Oblique сам читает папки ещё не больше двух раз. Если они уже известны,
+рядом с вкладками затем появляется кнопка «Повторить», а если нет, она видна
+сразу.
 
 Создавать и менять папки, переходить между ними с клавиатуры и видеть на вкладке
 число непрочитанных пока нельзя.
@@ -419,12 +426,17 @@ and rollback. Use `--lab` for the chat fixture and F1–F4 to change styles.
 Distribution builds reject lab flags. Standard builds run with
 `cargo run --locked -p oblique`.
 
-Telegram folders are tabs above the chat list, in the order Telegram keeps them.
+Telegram folders are tabs above the chat list, in the order Telegram keeps them,
+but without Premium the tab with all chats is always the first.
 They load by themselves and follow changes made on another device. Chats pinned
 in a folder come first, and the search and the filter above the list work inside
-the open folder. The ordinary wheel turns the strip. An open folder loads more
-pages of the chat list, and those of the archive only if the folder needs them.
-A line below the tabs says when some chats cannot be sorted yet. Folders cannot
+the open folder. The ordinary wheel turns the strip. Chats added to a folder one
+by one are read at once. For the others an open folder loads more pages of the
+chat list, and those of the archive only if the folder needs them. It is made of
+10,000 chats at most. A line below the tabs says so, and also when some chats
+cannot be sorted yet. An open chat stays in a folder of unread chats until it is
+closed. After a refusal Oblique reads the folders at most two more times, then a
+button beside the tabs does. Folders cannot
 be created or edited here yet, and there are no unread counters on the tabs and
 no shortcuts between them.
 

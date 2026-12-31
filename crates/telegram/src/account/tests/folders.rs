@@ -13,6 +13,42 @@ fn ticket(slot: u64) -> Ticket {
     book.begin(scope).unwrap()
 }
 
+fn chats_answer(page: t::messages::DialogsSlice) -> Vec<u8> {
+    let answer = t::messages::PeerDialogs {
+        dialogs: page.dialogs,
+        messages: page.messages,
+        users: page.users,
+        chats: page.chats,
+        state: state().into(),
+    };
+    e::messages::PeerDialogs::from(answer).to_bytes()
+}
+
+/// The people of one request, in its order.
+fn asked_people(bytes: &[u8]) -> Vec<i64> {
+    let request = f::messages::GetPeerDialogs::from_boxed_bytes(bytes).unwrap();
+    let person = |peer| match peer {
+        e::InputDialogPeer::Peer(t::InputDialogPeer {
+            peer: e::InputPeer::User(user),
+        }) => user.user_id,
+        _ => panic!("expected people only"),
+    };
+    request.peers.into_iter().map(person).collect()
+}
+
+fn live(update: impl Into<e::Update>, users: Vec<e::User>) -> Input {
+    Input::Update(Box::new(UpdatesLike::Updates(
+        t::Updates {
+            updates: vec![update.into()],
+            users,
+            chats: vec![],
+            date: 60_000,
+            seq: 0,
+        }
+        .into(),
+    )))
+}
+
 fn filters() -> Vec<u8> {
     e::messages::DialogFilters::Filters(t::messages::DialogFilters {
         tags_enabled: false,
@@ -181,156 +217,430 @@ async fn malformed_folder_reply_is_scoped_and_account_remains_authorized() {
 }
 
 #[tokio::test]
-async fn explicit_refresh_reconciles_loaded_mentions_kind_and_activity() {
-    use crate::folder_projection::DialogMetadata;
+async fn an_answer_about_loaded_chats_settles_their_doubtful_facts() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    let mut page = paging::slice(1..=1);
-    let e::User::User(user) = &mut page.users[0] else {
-        panic!()
+    let page = |contact, mentions, head| {
+        let mut page = paging::slice(1..=1);
+        let e::User::User(user) = &mut page.users[0] else {
+            panic!()
+        };
+        user.contact = contact;
+        let e::Dialog::Dialog(row) = &mut page.dialogs[0] else {
+            panic!()
+        };
+        (row.unread_mentions_count, row.top_message) = (mentions, head);
+        let e::Message::Message(message) = &mut page.messages[0] else {
+            panic!()
+        };
+        (message.id, message.date) = (head, 50_000 + head);
+        page
     };
-    user.contact = true;
-    user.bot = false;
-    user.min = false;
-    let e::Dialog::Dialog(row) = &mut page.dialogs[0] else {
-        panic!()
-    };
-    row.unread_mentions_count = 1;
-    let mut refreshed = paging::slice(1..=1);
-    let e::User::User(user) = &mut refreshed.users[0] else {
-        panic!()
-    };
-    user.contact = false;
-    user.bot = false;
-    user.min = false;
-    let e::Dialog::Dialog(row) = &mut refreshed.dialogs[0] else {
-        panic!()
-    };
-    row.unread_mentions_count = 0;
-    row.top_message = 2;
-    let e::Message::Message(message) = &mut refreshed.messages[0] else {
-        panic!()
-    };
-    message.id = 2;
-    message.date = 50_000;
-    let response: e::messages::PeerDialogs = t::messages::PeerDialogs {
-        dialogs: refreshed.dialogs,
-        messages: refreshed.messages,
-        users: refreshed.users,
-        chats: refreshed.chats,
-        state: state().into(),
-    }
-    .into();
     let script = scripted(vec![
         (
             f::messages::GetDialogs::CONSTRUCTOR_ID,
-            Ok(e::messages::Dialogs::Slice(page).to_bytes()),
+            Ok(e::messages::Dialogs::Slice(page(true, 1, 3)).to_bytes()),
         ),
-        (f::messages::GetDialogFilters::CONSTRUCTOR_ID, Ok(filters())),
-        (f::messages::GetDialogFilters::CONSTRUCTOR_ID, Ok(filters())),
         (
             f::messages::GetPeerDialogs::CONSTRUCTOR_ID,
-            Ok(response.to_bytes()),
+            Ok(chats_answer(page(false, 0, 2))),
         ),
     ]);
-    let script = Box::new(move |bytes: Vec<u8>| {
-        if u32::from_le_bytes(bytes[..4].try_into().unwrap())
-            == f::messages::GetPeerDialogs::CONSTRUCTOR_ID
-        {
-            let request = f::messages::GetPeerDialogs::from_boxed_bytes(&bytes).unwrap();
-            assert_eq!(request.peers.len(), 1);
-            assert!(
-                matches!(&request.peers[0], e::InputDialogPeer::Peer(p) if matches!(&p.peer,e::InputPeer::User(u) if u.user_id==100_001))
-            );
-        }
-        script(bytes)
-    });
     let mut c = authorized_fixture(&a, script).await;
     c.command(Command::Dialogs { archived: false })
         .await
         .unwrap();
-    assert!(matches!(events.try_recv(), Ok(Event::Dialogs { .. })));
-    let scope = Scope {
-        account: AccountId(2),
-        generation: 1,
-    };
-    let mut book = FolderBook::default();
-    book.activate(scope);
-    let first = book.begin(scope).unwrap();
-    c.command(Command::Folders { ticket: first }).await.unwrap();
-    let Event::Folders { metadata, .. } = events.try_recv().unwrap() else {
-        panic!()
-    };
-    assert_eq!(metadata.len(), 1);
-    assert_eq!(metadata[0].has_unread_mention, Some(true));
-    let mut m = text(2);
-    m.peer_id = t::PeerUser { user_id: 100_001 }.into();
-    m.date = 50_000;
-    m.mentioned = false;
-    m.media_unread = false;
-    m.out = false;
-    let update = e::Update::NewMessage(t::UpdateNewMessage {
-        message: m.into(),
+    let person = PeerId(100_001);
+    let gone = e::Update::DeleteMessages(t::UpdateDeleteMessages {
+        messages: vec![3],
         pts: 11,
         pts_count: 1,
     });
-    let (changed, _) = c.folder_metadata.observe(&[], [&update]);
-    assert_eq!(changed[0].activity, Some((2, 50_000)));
-    assert_eq!(changed[0].has_unread_mention, Some(true));
-    let user_update = e::Update::User(t::UpdateUser { user_id: 100_001 });
-    c.folder_metadata.observe(&[], [&user_update]);
-    assert_eq!(c.folder_metadata.snapshot()[0].kind, Kind::Contact);
-    let read = e::Update::ReadMessagesContents(t::UpdateReadMessagesContents {
-        messages: vec![2],
-        pts: 12,
-        pts_count: 1,
-        date: None,
-    });
-    c.folder_metadata.observe(&[], [&read]);
-    assert_eq!(c.folder_metadata.snapshot()[0].has_unread_mention, None);
-    let refresh = book.begin(scope).unwrap();
-    c.command(Command::Folders { ticket: refresh })
+    let (changed, _) = c.folder_metadata.observe(&[], [&gone]);
+    // Whether another mention is left, only Telegram knows.
+    assert!(changed[0].stale && changed[0].has_unread_mention.is_none());
+    assert_eq!(changed[0].activity, Some((3, 50_003)));
+    while events.try_recv().is_ok() {}
+    let ticket = ticket(2);
+    let peers = vec![person];
+    c.command(Command::FolderChats { ticket, peers })
         .await
         .unwrap();
-    // The folders do not wait for the uncertain facts.
-    assert!(matches!(
-        events.try_recv(),
-        Ok(Event::Folders { ticket, result: Ok(_), metadata })
-            if ticket == refresh && metadata[0].has_unread_mention.is_none()
-    ));
-    let Event::FolderMetadata(metadata) = events.try_recv().unwrap() else {
+    let Ok(Event::FolderChats {
+        ticket: answered,
+        result: Ok((_, metadata)),
+    }) = events.try_recv()
+    else {
+        panic!("expected the chat")
+    };
+    let settled = crate::folder_projection::DialogMetadata {
+        peer: person,
+        kind: Kind::NonContact,
+        has_unread_mention: Some(false),
+        activity: Some((2, 50_002)),
+        stale: false,
+    };
+    assert!(answered == ticket && metadata == [settled]);
+    assert!(c.folder_metadata.snapshot() == [settled]);
+    assert!(events.try_recv().is_err());
+}
+
+/// Telegram gives no details of such a group, but it still says what it is.
+#[tokio::test]
+async fn a_group_without_access_keeps_its_type() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut page = paging::slice(1..=3);
+    let peers: [e::Peer; 3] = [
+        t::PeerChat { chat_id: 11 }.into(),
+        t::PeerChannel { channel_id: 12 }.into(),
+        t::PeerChannel { channel_id: 13 }.into(),
+    ];
+    for (i, peer) in peers.into_iter().enumerate() {
+        let (e::Dialog::Dialog(row), e::Message::Message(message)) =
+            (&mut page.dialogs[i], &mut page.messages[i])
+        else {
+            panic!()
+        };
+        (row.peer, message.peer_id) = (peer.clone(), peer);
+    }
+    let title = || "Синтетика".to_owned();
+    let channel = |id, broadcast| t::ChannelForbidden {
+        id,
+        access_hash: 0,
+        title: title(),
+        broadcast,
+        megagroup: !broadcast,
+        monoforum: false,
+        until_date: None,
+    };
+    let group = t::ChatForbidden {
+        id: 11,
+        title: title(),
+    };
+    page.chats = vec![
+        group.into(),
+        channel(12, true).into(),
+        channel(13, false).into(),
+    ];
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![(
+            f::messages::GetDialogs::CONSTRUCTOR_ID,
+            Ok(e::messages::Dialogs::Slice(page).to_bytes()),
+        )]),
+    )
+    .await;
+    c.command(Command::Dialogs { archived: false })
+        .await
+        .unwrap();
+    let Ok(Event::Dialogs { dialogs, .. }) = events.try_recv() else {
+        panic!("expected the chats")
+    };
+    let unavailable = |row: &crate::Dialog| {
+        let group = row.group.as_deref();
+        matches!(group, Some(crate::GroupInfo::Unavailable))
+    };
+    assert!(dialogs.iter().all(unavailable));
+    let mut known: Vec<_> = c.folder_metadata.snapshot();
+    known.sort_by_key(|row| std::cmp::Reverse(row.peer.0));
+    let kinds: Vec<_> = known.iter().map(|row| row.kind).collect();
+    assert_eq!(kinds, [Kind::Group, Kind::Channel, Kind::Group]);
+}
+
+#[tokio::test]
+async fn chats_named_by_the_folders_are_read_without_their_pages() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    // Telegram adds a chat which nobody has asked for and repeats one.
+    let mut page = paging::slice(1..=2);
+    page.dialogs.push(page.dialogs[0].clone());
+    let e::Dialog::Dialog(row) = &mut page.dialogs[0] else {
         panic!()
     };
-    assert_eq!(metadata.len(), 1);
-    let DialogMetadata {
-        peer,
-        kind,
-        has_unread_mention,
-        activity,
-    } = metadata[0];
-    assert_eq!(peer, PeerId(100_001));
-    assert_eq!(kind, Kind::NonContact);
-    assert_eq!(has_unread_mention, Some(false));
-    assert_eq!(activity, Some((2, 50_000)));
-    c.folder_metadata.observe(&[], [&read]);
-    assert_eq!(
-        c.folder_metadata.snapshot()[0].has_unread_mention,
-        Some(false)
-    );
-    let mut mention = text(3);
-    mention.peer_id = t::PeerUser { user_id: 100_001 }.into();
-    mention.date = 50_001;
-    mention.mentioned = true;
-    mention.media_unread = true;
-    mention.out = false;
-    let update = e::Update::NewMessage(t::UpdateNewMessage {
-        message: mention.into(),
-        pts: 13,
-        pts_count: 1,
+    row.folder_id = Some(1);
+    let answer = chats_answer(page);
+    let script = Box::new(move |bytes: Vec<u8>| {
+        let constructor = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        if constructor == f::messages::GetDialogFilters::CONSTRUCTOR_ID {
+            return Ok(filters());
+        }
+        assert_eq!(constructor, f::messages::GetPeerDialogs::CONSTRUCTOR_ID);
+        assert_eq!(asked_people(&bytes), [100_001]);
+        Ok(answer.clone())
     });
-    let (changed, _) = c.folder_metadata.observe(&[], [&update]);
-    assert_eq!(changed[0].has_unread_mention, Some(true));
-    assert_eq!(changed[0].activity, Some((3, 50_001)));
+    let mut c = authorized_fixture(&a, script).await;
+    let ticket = ticket(2);
+    let named = PeerId(100_001);
+    // Nothing says how to ask for a chat before the folders are known.
+    for known in [false, true] {
+        if known {
+            c.command(Command::Folders { ticket }).await.unwrap();
+            assert!(matches!(events.try_recv(), Ok(Event::Folders { .. })));
+        }
+        let peers = vec![PeerId(100_077), named];
+        c.command(Command::FolderChats { ticket, peers })
+            .await
+            .unwrap();
+        let Ok(Event::FolderChats {
+            result: Ok((dialogs, metadata)),
+            ..
+        }) = events.try_recv()
+        else {
+            panic!("expected the chats")
+        };
+        let rows: Vec<_> = dialogs.iter().map(|row| (row.peer, row.archived)).collect();
+        let expected = if known { vec![(named, true)] } else { vec![] };
+        assert_eq!(rows, expected);
+        assert_eq!(metadata.len(), expected.len());
+    }
+    // From now on it is a chat like any other.
+    assert!(chats::resolve(&c.wire, named).await.is_ok());
+    assert!(c.folder_metadata.snapshot()[0].peer == named);
+    for peers in [vec![], vec![named; crate::FOLDER_CHATS + 1]] {
+        let refused = c.command(Command::FolderChats { ticket, peers }).await;
+        assert_eq!(refused, Err(Failure::Input));
+    }
+}
+
+#[tokio::test]
+async fn a_page_for_a_folder_is_larger_and_its_trouble_keeps_the_connection() {
+    let slice = |range| Ok(e::messages::Dialogs::Slice(paging::slice(range)).to_bytes());
+    let refused = |failure| Err(RpcFailure::Other(failure));
+    // Every page continues where the last one ended, whoever asked for it.
+    let mut script = VecDeque::from([
+        ((50, 0), slice(1..=2)),
+        ((100, 2), refused(Failure::Timeout)),
+        ((100, 2), Ok(vec![0; 4])),
+        ((100, 2), slice(3..=4)),
+        ((50, 4), slice(5..=6)),
+        ((100, 6), refused(Failure::FloodWait(30))),
+    ]);
+    let script = std::cell::RefCell::new(move |bytes: Vec<u8>| {
+        let q = f::messages::GetDialogs::from_boxed_bytes(&bytes).unwrap();
+        let (place, reply) = script.pop_front().expect("unexpected RPC");
+        assert_eq!((q.limit, q.offset_id), place);
+        reply
+    });
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, Box::new(move |bytes| script.borrow_mut()(bytes))).await;
+    for (folder, expected) in [
+        (false, Ok(2)),
+        (true, Err(Failure::Timeout)),
+        (true, Err(Failure::Protocol)),
+        (true, Ok(2)),
+        (false, Ok(2)),
+    ] {
+        let archived = false;
+        let page = if folder {
+            Command::FolderPage { archived }
+        } else {
+            Command::Dialogs { archived }
+        };
+        c.command(page).await.unwrap();
+        let result = match events.try_recv() {
+            Ok(Event::Dialogs { dialogs, .. }) => Ok(dialogs.len()),
+            Ok(Event::DialogsFailed {
+                archived: false,
+                error,
+            }) => Err(error),
+            _ => panic!("expected a page or its failure"),
+        };
+        assert_eq!(result, expected);
+    }
+    // A wait goes on to the account, which holds back the next request.
+    let page = Command::FolderPage { archived: true };
+    let scope = page.failure_scope();
+    assert!(matches!(scope, crate::FailureScope::Dialogs(true)));
+    let page = Command::FolderPage { archived: false };
+    assert_eq!(c.command(page).await, Err(Failure::FloodWait(30)));
     assert!(events.try_recv().is_err());
+}
+
+/// Neither may hold a message of the user for longer.
+#[tokio::test]
+async fn a_silent_server_does_not_hold_the_queue_for_long() {
+    let silent = async |command: Command| {
+        let (a, _events) = account(Arc::new(TestVault::default()));
+        let mut c = authorized_fixture(&a, scripted(vec![])).await;
+        let person = e::InputPeer::User(t::InputPeerUser {
+            user_id: 7,
+            access_hash: 0,
+        });
+        c.folder_references.insert(PeerId(7), person);
+        let (started, _wait) = tokio::sync::oneshot::channel();
+        c.wire = Wire::fixture_pending(c.wire.session.clone(), started);
+        let before = Instant::now();
+        c.command(command).await.unwrap();
+        before.elapsed()
+    };
+    let chats = Command::FolderChats {
+        ticket: ticket(2),
+        peers: vec![PeerId(7)],
+    };
+    let (page, chats) = tokio::join!(
+        silent(Command::FolderPage { archived: false }),
+        silent(chats)
+    );
+    assert!(page < Duration::from_secs(20), "{page:?}");
+    assert!(chats < Duration::from_millis(7_500), "{chats:?}");
+}
+
+#[tokio::test]
+async fn commands_of_the_user_go_before_the_folders() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let (started, _wait) = tokio::sync::oneshot::channel();
+    c.wire = Wire::fixture_pending(c.wire.session.clone(), started);
+    let (tx, mut queue) = mpsc::channel(8);
+    let (ticket, peers) = (ticket(2), vec![PeerId(7)]);
+    for command in [
+        Command::FolderPage { archived: false },
+        Command::Folders { ticket },
+        Command::Contacts { request: 1 },
+        Command::FolderChats { ticket, peers },
+        Command::Contacts { request: 2 },
+    ] {
+        tx.try_send(disconnected(command)).unwrap();
+    }
+    let mut order = vec![];
+    for _ in 0..5 {
+        order.push(match c.next(&mut queue, 0).await.unwrap() {
+            Input::Command(Command::Contacts { .. }) => "user",
+            Input::Command(Command::FolderPage { .. }) => "page",
+            Input::Command(Command::Folders { .. }) => "folders",
+            Input::Command(Command::FolderChats { .. }) => "chats",
+            _ => panic!("expected the commands"),
+        });
+    }
+    assert_eq!(order, ["user", "user", "page", "folders", "chats"]);
+}
+
+#[tokio::test]
+async fn a_change_on_another_device_is_announced_and_premium_orders_the_folders() {
+    let folder = |raw: Vec<u8>| {
+        let e::messages::DialogFilters::Filters(mut filters) =
+            e::messages::DialogFilters::from_bytes(&raw).unwrap();
+        filters.filters.reverse();
+        e::messages::DialogFilters::Filters(filters).to_bytes()
+    };
+    let definitions = f::messages::GetDialogFilters::CONSTRUCTOR_ID;
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let script = scripted(vec![
+        (definitions, Ok(folder(filters()))),
+        (definitions, Ok(folder(filters()))),
+    ]);
+    let mut c = authorized_fixture(&a, script).await;
+    let own = |premium| {
+        let e::User::User(mut own) = user(5, true) else {
+            panic!()
+        };
+        own.premium = premium;
+        e::User::User(own)
+    };
+    let changed = || live(e::Update::DialogFilters, vec![]);
+    // Before the first request nobody has old folders.
+    c.process(changed()).await.unwrap();
+    assert!(events.try_recv().is_err());
+    let ticket = ticket(2);
+    for (premium, order) in [
+        (false, [TabId::All, TabId::Folder(2)]),
+        (true, [TabId::Folder(2), TabId::All]),
+    ] {
+        c.process(live(e::Update::ContactsReset, vec![own(premium)]))
+            .await
+            .unwrap();
+        let mut announced = 0;
+        while let Ok(event) = events.try_recv() {
+            announced += usize::from(matches!(event, Event::FoldersInvalidated));
+        }
+        assert_eq!(announced, usize::from(premium));
+        c.command(Command::Folders { ticket }).await.unwrap();
+        let Ok(Event::Folders {
+            result: Ok(set), ..
+        }) = events.try_recv()
+        else {
+            panic!("expected the folders")
+        };
+        let ids: Vec<_> = set.tabs().iter().map(|tab| tab.id()).collect();
+        assert_eq!(ids, order);
+    }
+    c.process(changed()).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::FoldersInvalidated)));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn the_facts_of_the_folders_end_with_the_session() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let script = scripted(vec![
+        (
+            f::messages::GetDialogs::CONSTRUCTOR_ID,
+            Ok(e::messages::Dialogs::Slice(paging::slice(1..=2)).to_bytes()),
+        ),
+        (f::messages::GetDialogFilters::CONSTRUCTOR_ID, Ok(filters())),
+    ]);
+    let mut c = authorized_fixture(&a, script).await;
+    let page = Command::Dialogs { archived: false };
+    c.command(page).await.unwrap();
+    let ticket = ticket(2);
+    c.command(Command::Folders { ticket }).await.unwrap();
+    assert_eq!(c.folder_metadata.snapshot().len(), 2);
+    assert!(c.folders_requested && !c.folder_references.is_empty());
+    c.transition(Auth::Login).await.unwrap();
+    assert!(c.folder_metadata.snapshot().is_empty());
+    assert!(!c.folders_requested && c.folder_references.is_empty());
+}
+
+/// Such a message gives the chat no row, but it does move the chat.
+#[tokio::test]
+async fn a_photo_and_a_service_message_date_the_loaded_chat() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    c.folders_requested = true;
+    c.folder_metadata
+        .page(vec![crate::folder_projection::DialogMetadata {
+            peer: PeerId(6),
+            kind: Kind::Contact,
+            has_unread_mention: Some(false),
+            activity: Some((1, 100)),
+            stale: false,
+        }]);
+    let mut photo = text(50);
+    photo.message = String::new();
+    photo.media = Some(
+        t::MessageMediaPhoto {
+            spoiler: false,
+            live_photo: false,
+            photo: None,
+            ttl_seconds: None,
+            video: None,
+        }
+        .into(),
+    );
+    let mut service = vec![0; 4];
+    service.extend_from_slice(&51i32.to_le_bytes());
+    service.extend_from_slice(&peer().to_bytes());
+    service.extend_from_slice(&124i32.to_le_bytes());
+    service.extend_from_slice(&e::MessageAction::PinMessage.to_bytes());
+    let service = t::MessageService::from_bytes(&service).unwrap();
+    for (pts, message, date) in [
+        (11, e::Message::from(photo), (50, 123)),
+        (12, service.into(), (51, 124)),
+    ] {
+        let update = t::UpdateNewMessage {
+            message,
+            pts,
+            pts_count: 1,
+        };
+        c.process(live(update, vec![])).await.unwrap();
+        let mut dated = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                Event::FolderMetadata(rows) => dated = rows[0].activity,
+                Event::Message(_) => panic!("this message has no row"),
+                _ => {}
+            }
+        }
+        assert_eq!(dated, Some(date));
+    }
 }
 
 #[tokio::test]
@@ -370,6 +680,7 @@ async fn acknowledged_short_send_reports_only_confirmed_loaded_folder_activity()
             kind: Kind::Contact,
             has_unread_mention: Some(false),
             activity: Some((old_id, 10)),
+            stale: false,
         };
         c.folder_metadata.page(vec![row]);
         c.folders_requested = requested;
@@ -413,12 +724,9 @@ async fn acknowledged_short_send_reports_only_confirmed_loaded_folder_activity()
 }
 
 /// Nobody has asked for the folders, so their trouble is no reason to connect
-/// again, and a refusal of the second request keeps the folders.
+/// again.
 #[tokio::test]
-async fn trouble_with_the_folders_costs_neither_the_connection_nor_the_folders() {
-    let refused = |failure| Err(RpcFailure::Other(failure));
-    let definitions = f::messages::GetDialogFilters::CONSTRUCTOR_ID;
-    let facts = f::messages::GetPeerDialogs::CONSTRUCTOR_ID;
+async fn trouble_with_the_folders_does_not_cost_the_connection() {
     let transient = [
         Failure::Server,
         Failure::Timeout,
@@ -426,55 +734,35 @@ async fn trouble_with_the_folders_costs_neither_the_connection_nor_the_folders()
         Failure::Proxy,
         Failure::Unsupported,
     ];
-    let mut page = paging::slice(1..=1);
-    let e::Dialog::Dialog(row) = &mut page.dialogs[0] else {
-        panic!()
-    };
-    // Unknown until it is read again.
-    row.unread_mentions_count = -1;
-    let mut script = vec![(
-        f::messages::GetDialogs::CONSTRUCTOR_ID,
-        Ok(e::messages::Dialogs::Slice(page).to_bytes()),
-    )];
-    script.extend(transient.map(|failure| (definitions, refused(failure))));
-    script.push((definitions, Ok(filters())));
-    for failure in transient.into_iter().chain([Failure::Denied]) {
-        script.push((definitions, Ok(filters())));
-        script.push((facts, refused(failure)));
-    }
-    script.push((definitions, Ok(filters())));
-    script.push((facts, refused(Failure::FloodWait(30))));
-    script.push((definitions, Ok(filters())));
-    let (a, mut events) = account(Arc::new(TestVault::default()));
-    let mut c = authorized_fixture(&a, scripted(script)).await;
-    c.command(Command::Dialogs { archived: false })
-        .await
-        .unwrap();
-    assert!(matches!(events.try_recv(), Ok(Event::Dialogs { .. })));
-    let scope = Scope {
-        account: AccountId(2),
-        generation: 1,
-    };
-    let mut book = FolderBook::default();
-    book.activate(scope);
-    let mut ask = async || {
-        let ticket = book.begin(scope).unwrap();
-        let result = c.command(Command::Folders { ticket }).await;
-        let Ok(Event::Folders {
-            result: folders, ..
-        }) = events.try_recv()
-        else {
-            panic!("expected the folders or their failure")
+    // Only a wait, and a refusal of chats, go on to the account.
+    let others = [Failure::FloodWait(30), Failure::Denied];
+    let failures = transient.into_iter().chain(others);
+    for (failure, chats) in failures.flat_map(|failure| [(failure, false), (failure, true)]) {
+        let constructor = if chats {
+            f::messages::GetPeerDialogs::CONSTRUCTOR_ID
+        } else {
+            f::messages::GetDialogFilters::CONSTRUCTOR_ID
         };
-        assert!(events.try_recv().is_err());
-        (result, folders.map(|set| set.tabs().len()))
-    };
-    for failure in transient {
-        assert_eq!(ask().await, (Ok(()), Err(failure)));
+        let script = scripted(vec![(constructor, Err(RpcFailure::Other(failure)))]);
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut c = authorized_fixture(&a, script).await;
+        let ticket = ticket(2);
+        let peers = vec![PeerId(6)];
+        let result = if chats {
+            c.command(Command::FolderChats { ticket, peers }).await
+        } else {
+            c.command(Command::Folders { ticket }).await
+        };
+        if others.contains(&failure) {
+            assert_eq!(result, Err(failure));
+            continue;
+        }
+        assert_eq!(result, Ok(()));
+        let told = match events.try_recv() {
+            Ok(Event::Folders { result, .. }) if !chats => result.err(),
+            Ok(Event::FolderChats { result, .. }) if chats => result.err(),
+            _ => panic!("expected the failure"),
+        };
+        assert_eq!(told, Some(failure));
     }
-    for _ in 0..transient.len() + 2 {
-        assert_eq!(ask().await, (Ok(()), Ok(2)));
-    }
-    // Only a wait goes on to the account, which holds back the next request.
-    assert_eq!(ask().await, (Err(Failure::FloodWait(30)), Ok(2)));
 }

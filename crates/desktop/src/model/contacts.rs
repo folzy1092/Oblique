@@ -278,7 +278,10 @@ impl Model {
 
     pub(super) fn found_dialog(&mut self, request: u64, dialog: Dialog) {
         if let Some(peer) = self.settle_lookup(request) {
-            if dialog.peer == peer && self.insert_found(dialog) {
+            if dialog.peer == peer {
+                self.insert_found(vec![dialog]);
+            }
+            if self.indices.contains_key(&peer) {
                 self.contacts.ready = Some(peer);
             } else {
                 self.contacts.refused = Some((peer, Failure::Unsupported));
@@ -314,18 +317,21 @@ impl Model {
     }
 
     /// Neither the page state nor the server's offsets change here.
-    fn insert_found(&mut self, dialog: Dialog) -> bool {
-        // A row from a page may already have received live updates.
-        if self.indices.contains_key(&dialog.peer) {
-            return true;
+    pub(super) fn insert_found(&mut self, found: Vec<Dialog>) {
+        let known = self.dialogs.len();
+        for mut dialog in found {
+            // A row from a page may already have received live updates.
+            if self.indices.contains_key(&dialog.peer) || self.dialogs.len() >= MAX_DIALOGS {
+                continue;
+            }
+            self.revoke_unavailable(&mut dialog);
+            self.contacts.apart.insert(dialog.peer);
+            self.indices.insert(dialog.peer, self.dialogs.len());
+            self.dialogs.push(dialog);
         }
-        if self.dialogs.len() >= MAX_DIALOGS {
-            return false;
+        if self.dialogs.len() > known {
+            self.reorder();
         }
-        self.contacts.apart.insert(dialog.peer);
-        self.dialogs.push(dialog);
-        self.reorder();
-        true
     }
 
     /// Take the waiting rows of this folder out before its next page. The

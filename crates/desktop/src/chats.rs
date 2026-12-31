@@ -500,7 +500,9 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                 filters::search(ui, m, p, search_id);
             });
         });
-    if let Some(action) = crate::folder_view::show(ui, &m.folders.book, m.scope) {
+    if let Some(action) =
+        crate::folder_view::show(ui, &m.folders.book, m.scope, m.folders.plan.refused())
+    {
         m.folder_action(action);
     }
     let custom = m.folders.custom(m.scope);
@@ -508,7 +510,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let page = if custom { m.folder_page() } else { m.page() };
     if custom {
         m.folders.schedule_mute_refresh(ui.ctx(), m.folder_time());
-        crate::folder_view::hint(ui, m.folders.unknown, m.folders.limited);
+        crate::folder_view::hint(ui, m.folders.unknown, m.folder_limited());
     }
     if m.split_pick {
         ui.colored_label(p.primary, "Выберите второй чат");
@@ -516,7 +518,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     if m.filtered.is_empty() && page != DialogPage::Loading {
         if let Some(text) = filters::empty(m) {
             ui.label(text);
-        } else if page == DialogPage::End && !m.folders.limited {
+        } else if page == DialogPage::End && !(custom && m.folder_incomplete()) {
             ui.label(if custom {
                 "В этой папке нет чатов"
             } else if m.archived {

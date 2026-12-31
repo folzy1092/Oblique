@@ -760,6 +760,11 @@ impl App {
                         },
                     );
                 }
+                Command::FolderChats { ticket, .. } => {
+                    let result = Ok(Default::default());
+                    self.model
+                        .ingest(scope, tg::Event::FolderChats { ticket, result });
+                }
                 Command::NotifyDefaults => self.model.ingest(
                     scope,
                     tg::Event::NotifyDefaults(tg::NotifyDefaults {
@@ -2230,7 +2235,7 @@ impl eframe::App for App {
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.model.request_notify_defaults();
-        self.model.request_folders();
+        self.model.request_folders(&ctx);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);

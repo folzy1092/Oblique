@@ -205,6 +205,9 @@ pub struct Network {
     pub socks5: Option<SocketAddr>,
 }
 
+/// The most chats of one `messages.getPeerDialogs`, as in MawGram.
+pub const FOLDER_CHATS: usize = 100;
+
 /// This interface is for trusted native UI actions. Do not deserialize untrusted
 /// links, plugin input, or chat contents as commands.
 pub enum Command {
@@ -223,9 +226,20 @@ pub enum Command {
     Dialogs {
         archived: bool,
     },
+    /// The next page for an open folder. It is larger, nobody waits for it, and
+    /// its trouble does not take the account offline.
+    FolderPage {
+        archived: bool,
+    },
     /// Read-only custom folders for the active authenticated scope.
     Folders {
         ticket: folder_projection::Ticket,
+    },
+    /// Read some chats by themselves: those which the open folder names, or
+    /// whose facts are in doubt. At most `FOLDER_CHATS`.
+    FolderChats {
+        ticket: folder_projection::Ticket,
+        peers: Vec<PeerId>,
     },
     /// Read what chats without their own mute setting inherit.
     NotifyDefaults,
@@ -386,6 +400,11 @@ pub enum Event {
         ticket: folder_projection::Ticket,
         result: Result<folder_projection::FolderSet, Failure>,
         metadata: Vec<folder_projection::DialogMetadata>,
+    },
+    /// Telegram's own answer. Chats which it leaves out are missing.
+    FolderChats {
+        ticket: folder_projection::Ticket,
+        result: Result<(Vec<Dialog>, Vec<folder_projection::DialogMetadata>), Failure>,
     },
     FolderMetadata(Vec<folder_projection::DialogMetadata>),
     FoldersInvalidated,
@@ -882,7 +901,9 @@ impl Telegram {
             return Err(Failure::Stale);
         }
         command.validate()?;
-        if matches!(&command, Command::Folders { ticket } if ticket.scope() != scope) {
+        if matches!(&command, Command::Folders { ticket } | Command::FolderChats { ticket, .. }
+            if ticket.scope() != scope)
+        {
             return Err(Failure::Stale);
         }
         if self.commands.is_closed() {
@@ -996,6 +1017,7 @@ pub enum FailureScope {
     Poll(u64),
     Dialogs(bool),
     Folders(folder_projection::Ticket),
+    FolderChats(folder_projection::Ticket),
     NotifyDefaults,
     Mute(u64, PeerId),
     Contacts(u64),
@@ -1047,6 +1069,10 @@ impl FailureScope {
                 result: Err(error),
                 metadata: vec![],
             },
+            Self::FolderChats(ticket) => Event::FolderChats {
+                ticket,
+                result: Err(error),
+            },
             Self::NotifyDefaults => Event::NotifyDefaultsFailed(error),
             Self::Mute(request, peer) => Event::Muted {
                 request,
@@ -1077,8 +1103,11 @@ impl FailureScope {
 impl Command {
     pub fn failure_scope(&self) -> FailureScope {
         match *self {
-            Self::Dialogs { archived } => FailureScope::Dialogs(archived),
+            Self::Dialogs { archived } | Self::FolderPage { archived } => {
+                FailureScope::Dialogs(archived)
+            }
             Self::Folders { ticket } => FailureScope::Folders(ticket),
+            Self::FolderChats { ticket, .. } => FailureScope::FolderChats(ticket),
             Self::NotifyDefaults => FailureScope::NotifyDefaults,
             Self::Mute { request, peer, .. } => FailureScope::Mute(request, peer),
             Self::Contacts { request } => FailureScope::Contacts(request),
@@ -1130,6 +1159,9 @@ impl Command {
             Self::SearchContext { around, .. } => around.0 > 0,
             Self::Mute { change, .. } => change.valid(),
             Self::Folders { ticket } => ticket.request_id() > 0,
+            Self::FolderChats { ticket, peers } => {
+                ticket.request_id() > 0 && (1..=FOLDER_CHATS).contains(&peers.len())
+            }
             Self::Forward {
                 request,
                 source,

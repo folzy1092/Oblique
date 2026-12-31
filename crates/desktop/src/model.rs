@@ -712,6 +712,16 @@ impl Model {
             _ => (),
         }
     }
+    fn revoke_unavailable(&mut self, dialog: &mut Dialog) {
+        if matches!(
+            dialog.group.as_deref(),
+            Some(oblique_telegram::GroupInfo::Unavailable)
+        ) {
+            dialog.unread_mark = None;
+            dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
+            self.replies.remove(&dialog.peer);
+        }
+    }
     fn append_dialogs(&mut self, archived: bool, dialogs: Vec<Dialog>, more: bool) {
         let mut found = self.lift_found(archived, &dialogs);
         let start = self.dialogs.len();
@@ -728,14 +738,7 @@ impl Model {
                 continue;
             }
             let mut dialog = self.contacts.place(&mut found, dialog);
-            if matches!(
-                dialog.group.as_deref(),
-                Some(oblique_telegram::GroupInfo::Unavailable)
-            ) {
-                dialog.unread_mark = None;
-                dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
-                self.replies.remove(&dialog.peer);
-            }
+            self.revoke_unavailable(&mut dialog);
             pinned |= dialog.pinned;
             self.indices.insert(dialog.peer, self.dialogs.len());
             self.dialogs.push(dialog);
@@ -768,9 +771,10 @@ impl Model {
         self.refilter_after_event();
     }
     pub fn open(&mut self, peer: PeerId) {
-        if !self.indices.contains_key(&peer) {
+        let Some(&index) = self.indices.get(&peer) else {
             return;
-        }
+        };
+        self.folders.hold(&self.dialogs[index]);
         self.resume.cancel();
         if self.split_pick && self.primary.is_some() && self.primary != Some(peer) {
             self.secondary = Some(peer);
@@ -1292,6 +1296,7 @@ impl Model {
                     if auth != Auth::Offline {
                         // Perhaps another person signs in.
                         self.folders.book.forget_choice();
+                        self.folders.plan = Default::default();
                     }
                     self.suspend_contacts();
                     self.change = None;
@@ -1368,9 +1373,10 @@ impl Model {
                 if *page == DialogPage::Loading {
                     *page = DialogPage::Retry;
                 }
+                let unasked = self.folders.plan.page_failed(archived, error);
                 if self.auth == Auth::Offline {
                     self.late_page_failure(error);
-                } else {
+                } else if !unasked {
                     self.network_error(error);
                 }
             }
@@ -1395,22 +1401,23 @@ impl Model {
             // Without this the account would go offline and never say why.
             // A request which nobody has asked for can be the one which learns
             // that the session has ended.
-            Event::NotifyDefaultsFailed(
-                error @ (Failure::Revoked
-                | Failure::ConflictingSession
-                | Failure::Credentials
-                | Failure::Vault(_)),
-            )
+            Event::NotifyDefaultsFailed(error)
             | Event::Folders {
-                result:
-                    Err(
-                        error @ (Failure::Revoked
+                result: Err(error), ..
+            }
+            | Event::FolderChats {
+                result: Err(error), ..
+            } if self.auth == Auth::Offline
+                && matches!(
+                    error,
+                    Failure::Revoked
                         | Failure::ConflictingSession
                         | Failure::Credentials
-                        | Failure::Vault(_)),
-                    ),
-                ..
-            } if self.auth == Auth::Offline => self.network_error(error),
+                        | Failure::Vault(_)
+                ) =>
+            {
+                self.network_error(error)
+            }
             Event::ContactsFailed { request, error } => {
                 // The scoped contact projection still receives its result.
                 // Offline suspension has already revoked old request keys.
@@ -1493,7 +1500,10 @@ impl Model {
                 archived,
                 dialogs,
                 more,
-            } => self.append_dialogs(archived, dialogs, more),
+            } => {
+                self.append_dialogs(archived, dialogs, more);
+                self.folder_page_read(archived);
+            }
             Event::Owner(peer) => {
                 self.notify_defaults.owner = Some(peer);
                 self.folders.dirty |= self.folders.custom(self.scope);
@@ -1503,13 +1513,17 @@ impl Model {
                 result,
                 metadata,
             } => self.receive_folders(ticket, result, metadata),
+            Event::FolderChats { ticket, result } => self.receive_folder_chats(ticket, result),
             Event::FolderMetadata(metadata) => {
-                self.folders.update(metadata);
-                if self.folders.custom(self.scope) {
-                    self.folders.dirty = true;
+                if metadata
+                    .iter()
+                    .any(|row| row.stale && !self.folders.is_stale(row.peer))
+                {
+                    self.folders.plan.hurry();
                 }
+                self.learn_folder_facts(metadata);
             }
-            Event::FoldersInvalidated => self.folders_changed_elsewhere(),
+            Event::FoldersInvalidated => self.folders.plan.outdated(),
             Event::NotifyDefaults(defaults) => {
                 let known = |d: NotifyDefaults| [d.users, d.groups, d.channels];
                 // An update may only say that a value is no longer certain.
@@ -1680,6 +1694,7 @@ impl Model {
                 };
                 if let Some(&i) = self.indices.get(&peer) {
                     self.dialogs[i].mute = mute;
+                    self.folders.dirty |= self.folders.custom(self.scope);
                 }
             }
             // This may be another device, so a change under way stays so.

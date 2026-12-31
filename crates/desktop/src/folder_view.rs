@@ -3,13 +3,13 @@
 //! request correlation, dialog metadata and the existing chat-list rendering.
 
 use crate::model::folders::Plan;
-use eframe::egui::{Align, Id, ScrollArea, Ui, scroll_area::ScrollBarVisibility};
-use oblique_telegram::dialog_mute::{MuteState, UnixTime};
+use eframe::egui::{Align, Id, Layout, ScrollArea, Ui, scroll_area::ScrollBarVisibility};
+use oblique_telegram::dialog_mute::{DialogMute, MuteState, UnixTime};
 use oblique_telegram::folder_projection::{
     DialogFacts, DialogMetadata, FolderBook, Kind, LoadStatus, MAX_DIALOGS, Tab, TabId, Visible,
 };
 use oblique_telegram::{Dialog, GroupInfo, GroupKind, NotifyDefaults, PeerId, Scope};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,7 +38,12 @@ pub(crate) struct FolderState {
     pub book: FolderBook,
     metadata: HashMap<PeerId, DialogMetadata>,
     pub unknown: usize,
-    pub limited: bool,
+    /// Loaded chats which only Telegram can describe again, those of the open
+    /// folder first.
+    pub(crate) doubtful: Vec<PeerId>,
+    /// Open chats which had something unread when they were opened. As in
+    /// MawGram, reading them does not take them out of a folder.
+    held: Vec<PeerId>,
     mute_deadline: Option<i64>,
     /// The last selection had to do without the time.
     timeless: bool,
@@ -53,43 +58,68 @@ impl FolderState {
         self.book.suspend(scope);
         self.metadata = HashMap::new();
         self.unknown = 0;
-        self.limited = false;
+        self.doubtful = Vec::new();
+        self.held = Vec::new();
         self.mute_deadline = None;
         self.dirty = false;
-        self.plan = Plan::default();
+        self.plan.disconnected();
+    }
+
+    /// A chat is being opened.
+    pub fn hold(&mut self, dialog: &Dialog) {
+        let known = self.metadata.get(&dialog.peer);
+        let mention = known.is_some_and(|row| row.has_unread_mention == Some(true));
+        let unread = crate::unread_badge::is_unread(dialog.unread, dialog.unread_mark);
+        if (unread || mention) && !self.held.contains(&dialog.peer) {
+            self.held.push(dialog.peer);
+        }
+    }
+
+    /// These chats are open, no others.
+    pub fn release(&mut self, open: &[Option<PeerId>]) {
+        let before = self.held.len();
+        self.held.retain(|peer| open.contains(&Some(*peer)));
+        self.dirty |= self.held.len() != before;
     }
 
     pub fn custom(&self, scope: Scope) -> bool {
         matches!(self.book.selected(scope), Some(TabId::Folder(_)))
     }
 
+    /// A row without a date leaves the last known one.
     pub fn update(&mut self, rows: Vec<DialogMetadata>) {
-        for row in rows {
-            if self.metadata.len() < MAX_DIALOGS || self.metadata.contains_key(&row.peer) {
-                self.metadata.insert(row.peer, row);
+        for mut row in rows {
+            if let Some(known) = self.metadata.get(&row.peer) {
+                row.activity = row.activity.or(known.activity);
+            } else if self.metadata.len() >= MAX_DIALOGS {
+                continue;
             }
+            self.metadata.insert(row.peer, row);
         }
     }
 
+    pub fn dated(&self, peer: PeerId) -> bool {
+        let known = self.metadata.get(&peer);
+        known.is_some_and(|row| row.activity.is_some())
+    }
+
+    pub fn is_stale(&self, peer: PeerId) -> bool {
+        self.metadata.get(&peer).is_some_and(|row| row.stale)
+    }
+
     pub fn history_reset(&mut self, scope: Scope, peer: Option<PeerId>) {
-        if let Some(peer) = peer {
-            if let Some(row) = self.metadata.get_mut(&peer) {
+        for row in self.metadata.values_mut() {
+            if peer.is_none_or(|peer| peer == row.peer) {
                 row.has_unread_mention = None;
-                row.activity = None;
-                if self.custom(scope) {
-                    self.dirty = true;
-                }
+                row.stale = true;
             }
-        } else {
-            for row in self.metadata.values_mut() {
-                row.has_unread_mention = None;
-                row.activity = None;
-            }
-            // A common gap can also hide edits to the folder definitions.
-            self.book.outdated(scope);
-            self.plan.outdated();
-            self.dirty = self.custom(scope);
         }
+        if peer.is_none() {
+            // A common gap can also hide edits to the folder definitions.
+            self.plan.outdated();
+        }
+        self.plan.hurry();
+        self.dirty |= self.custom(scope);
     }
 
     /// Whether the clock alone changes which chats belong to the folder.
@@ -114,37 +144,54 @@ impl FolderState {
         now: Option<UnixTime>,
     ) -> Option<Visible> {
         self.unknown = 0;
-        self.limited = false;
         self.mute_deadline = None;
         self.dirty = false;
         #[cfg(test)]
         {
             self.rebuilds += 1;
         }
-        if dialogs.len() > MAX_DIALOGS {
-            self.limited = true;
-            return None;
-        }
         let mut next_expiry = None;
         let track_mute = self.book.filters_muted(scope);
         self.timeless = false;
+        let mut doubtful = Vec::new();
         let facts: Vec<_> = dialogs
             .iter()
+            .take(MAX_DIALOGS)
             .map(|d| {
                 let metadata = self.metadata.get(&d.peer);
-                let kind = match d.group.as_deref() {
+                let group = d.group.as_deref();
+                // Nobody can tell more about a group which this account has
+                // left or lost, so what is missing there is not uncertain.
+                let closed = !matches!(
+                    group,
+                    None | Some(GroupInfo::Active(_) | GroupInfo::Partial)
+                );
+                let lost = matches!(group, Some(GroupInfo::Unavailable));
+                let kind = match group {
                     Some(GroupInfo::Active(g)) => match g.kind {
                         GroupKind::Broadcast => Kind::Channel,
                         GroupKind::Community => Kind::Community,
                         _ => Kind::Group,
                     },
-                    Some(_) => Kind::Unknown,
-                    None => metadata.map_or(Kind::Unknown, |m| m.kind),
+                    // The number of an ordinary group is enough.
+                    _ if (-999_999_999_999..0).contains(&d.peer.0) => Kind::Group,
+                    _ => metadata.map_or(Kind::Unknown, |m| m.kind),
                 };
-                let category = defaults.of(d.peer, d.group.as_deref());
+                let category = match (group, kind) {
+                    (None | Some(GroupInfo::Active(_)), _) => defaults.of(d.peer, group),
+                    (_, Kind::Group) => defaults.groups,
+                    (_, Kind::Channel) => defaults.channels,
+                    _ => None,
+                };
+                let mention = metadata.and_then(|m| m.has_unread_mention);
+                let stale = metadata.is_some_and(|m| m.stale);
+                if !closed && (stale || mention.is_none() || kind == Kind::Unknown) {
+                    doubtful.push((d.peer, stale));
+                }
                 // Without the time only a temporary silence is uncertain.
                 let at = now.or_else(|| UnixTime::new(0).ok());
-                let mut state = at.map(|at| d.mute.effective(category, at));
+                let own = if lost { DialogMute::Inherit } else { d.mute };
+                let mut state = at.map(|at| own.effective(category, at));
                 if now.is_none() && matches!(state, Some(MuteState::MutedUntil(_))) {
                     self.timeless |= track_mute;
                     state = None;
@@ -160,9 +207,10 @@ impl FolderState {
                 } else {
                     state.and_then(MuteState::is_muted)
                 };
-                let read = if d.unread > 0 || d.unread_mark == Some(true) {
+                let held = self.held.contains(&d.peer);
+                let read = if d.unread > 0 || d.unread_mark == Some(true) || held {
                     Some(false)
-                } else if d.unread_mark == Some(false) {
+                } else if d.unread_mark == Some(false) || lost {
                     Some(true)
                 } else {
                     None
@@ -173,31 +221,30 @@ impl FolderState {
                     archived: Some(d.archived),
                     muted,
                     read,
-                    has_unread_mention: metadata.and_then(|m| m.has_unread_mention),
-                    activity_date: metadata
-                        .and_then(|m| m.activity)
-                        .filter(|(id, _)| *id == d.top_message.0)
-                        .map(|(_, date)| date),
+                    has_unread_mention: mention.or(closed.then_some(false)),
+                    activity_date: metadata.and_then(|m| m.activity).map(|(_, date)| date),
                 }
             })
             .collect();
         self.mute_deadline = next_expiry;
-        match self.book.visible(scope, &facts)? {
-            Ok(visible) => {
-                self.unknown = visible.unknown;
-                Some(visible)
-            }
-            Err(_) => {
-                self.limited = true;
-                None
-            }
+        let visible = self.book.visible(scope, &facts)?.ok()?;
+        self.unknown = visible.unknown.len();
+        if !doubtful.is_empty() {
+            let shown: HashSet<_> = visible.peers.iter().collect();
+            let unknown: HashSet<_> = visible.unknown.iter().collect();
+            doubtful
+                .retain(|(peer, stale)| *stale || shown.contains(peer) || unknown.contains(peer));
+            doubtful.sort_by_key(|(peer, _)| (!shown.contains(peer), !unknown.contains(peer)));
         }
+        self.doubtful = doubtful.into_iter().map(|(peer, _)| peer).collect();
+        Some(visible)
     }
 }
 
 /// Draw above the existing dialog list. A selection does not open a chat or
 /// change its read state. As in MawGram, nothing is shown without folders.
-pub fn show(ui: &mut Ui, book: &FolderBook, scope: Scope) -> Option<Action> {
+/// `refused`: nobody will ask Telegram again without the user.
+pub fn show(ui: &mut Ui, book: &FolderBook, scope: Scope, refused: bool) -> Option<Action> {
     match surface(book, scope) {
         Surface::Hidden => None,
         Surface::Failure => {
@@ -206,6 +253,22 @@ pub fn show(ui: &mut Ui, book: &FolderBook, scope: Scope) -> Option<Action> {
                 ui.small_button("Повторить")
                     .clicked()
                     .then_some(Action::Refresh(scope))
+            })
+            .inner
+        }
+        // The known folders stay and may be old.
+        Surface::Tabs if refused => {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let again = ui
+                        .small_button("Повторить")
+                        .on_hover_text("Не удалось обновить папки")
+                        .clicked();
+                    let left = Layout::left_to_right(Align::Center);
+                    let chosen = ui.with_layout(left, |ui| show(ui, book, scope, false));
+                    chosen.inner.or(again.then_some(Action::Refresh(scope)))
+                })
+                .inner
             })
             .inner
         }
@@ -289,6 +352,7 @@ pub(crate) fn fixture(
         kind: Kind::Contact,
         has_unread_mention: Some(false),
         activity: None,
+        stale: false,
     };
     (folders, dialogs.iter().map(facts).collect())
 }
@@ -296,7 +360,7 @@ pub(crate) fn fixture(
 /// Why the open folder may lack chats.
 pub fn hint(ui: &mut Ui, unknown: usize, limited: bool) {
     if limited {
-        ui.small("Слишком много чатов, папка не показана");
+        ui.small("Слишком много чатов, показаны не все");
     }
     if unknown > 0 {
         ui.small("Некоторые чаты пока не удалось отнести к папке");
@@ -386,7 +450,7 @@ mod tests {
                     ..Default::default()
                 };
                 let mut output = ctx.run_ui(input, |ui| {
-                    show(ui, book, scope);
+                    show(ui, book, scope, false);
                 });
                 output.textures_delta.clear();
                 places = output
@@ -464,6 +528,7 @@ mod tests {
             kind: Kind::Contact,
             has_unread_mention: Some(false),
             activity: None,
+            stale: false,
         }]);
         let now = |sec| Some(UnixTime::new(sec).unwrap());
         assert!(
@@ -511,6 +576,7 @@ mod tests {
         assert!(model.folders.custom(scope));
         model.commands.clear();
         model.folder_action(Action::Refresh(scope));
+        model.request_folders(&Default::default());
         let refresh = model
             .commands
             .iter()
@@ -615,6 +681,7 @@ mod tests {
             kind: Kind::Contact,
             has_unread_mention: Some(false),
             activity: None,
+            stale: false,
         }]);
         let now = |sec| Some(UnixTime::new(sec).unwrap());
         let category = |users| NotifyDefaults {
@@ -648,7 +715,7 @@ mod tests {
         );
         assert_eq!(
             rows(&mut folders, &dialog, category(None), now(100)).unknown,
-            1
+            [peer]
         );
         let temporary = category(Some(MuteSetting::Until(UnixTime::new(101).unwrap())));
         assert!(
@@ -707,6 +774,7 @@ mod tests {
             kind: Kind::Contact,
             has_unread_mention: Some(false),
             activity: None,
+            stale: false,
         }]);
         model.folders.book.activate(scope);
         let ticket = model.folders.book.begin(scope).unwrap();
@@ -847,7 +915,7 @@ mod tests {
             .project(scope, std::slice::from_ref(&dialog), defaults, now)
             .unwrap();
         assert!(visible.peers.is_empty());
-        assert_eq!(visible.unknown, 1);
+        assert_eq!(visible.unknown, [peer]);
         dialog.mute = DialogMute::Explicit(MuteSetting::Audible);
         let visible = folders.project(scope, &[dialog], defaults, now).unwrap();
         assert_eq!(visible.peers, vec![peer]);
@@ -882,6 +950,13 @@ mod tests {
             kind: Kind::Contact,
             has_unread_mention: Some(true),
             activity: Some((20, 100)),
+            stale: false,
+        };
+        // The last known date stays.
+        let old = |peer| DialogMetadata {
+            has_unread_mention: None,
+            stale: true,
+            ..data(peer)
         };
         model
             .folders
@@ -918,8 +993,8 @@ mod tests {
             vec![b]
         );
         assert!(model.folders.custom(scope));
-        assert!(model.folders.metadata[&a].activity.is_none());
-        assert!(model.folders.metadata[&b].activity.is_some());
+        assert!(model.folders.metadata[&a] == old(a));
+        assert!(model.folders.metadata[&b] == data(b));
 
         let pending = model.folders.book.begin(scope).unwrap();
         model.commands.clear();
@@ -929,24 +1004,18 @@ mod tests {
         assert!(model.folders.custom(scope));
         model.prepare_folder_frame();
         assert!(model.filtered.is_empty() && model.folders.unknown == 2);
-        assert!(
-            model
-                .folders
-                .metadata
-                .values()
-                .all(|r| r.activity.is_none() && r.has_unread_mention.is_none())
-        );
+        assert!(model.folders.metadata.values().all(|r| *r == old(r.peer)));
         model.ingest(
             scope,
             Event::Folders {
                 ticket: pending,
                 result: Ok(make()),
-                metadata: vec![data(a), data(b)],
+                metadata: vec![old(a), old(b)],
             },
         );
-        assert!(model.folders.metadata[&a].activity.is_none());
         model.commands.clear();
-        model.request_folders();
+        // That answer may be older than the gap.
+        model.request_folders(&Default::default());
         assert!(matches!(&model.commands[..], [Command::Folders { ticket }] if *ticket != pending));
     }
 
@@ -976,6 +1045,7 @@ mod tests {
                         kind: Kind::Contact,
                         has_unread_mention: Some(false),
                         activity: Some((d.top_message.0, if i == 0 { 200 } else { 100 })),
+                        stale: false,
                     }
                 })
                 .collect();

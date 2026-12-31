@@ -118,6 +118,11 @@ fn explicit_exclude_wins_then_pin_include_then_authoritative_rules() {
         row.membership(facts(16, Kind::Unknown)),
         Membership::Unknown
     );
+    // A group is no person, and its type will not become known either.
+    assert_eq!(
+        row.membership(facts(-16, Kind::Unknown)),
+        Membership::Excluded
+    );
 }
 
 #[test]
@@ -198,6 +203,10 @@ fn chatlist_only_explicit_and_default_tab_keeps_server_order() {
         shared.membership(facts(9, Kind::Unknown)),
         Membership::Excluded
     );
+    let mut set = set;
+    set.all_first();
+    let ids: Vec<_> = set.tabs().iter().map(Tab::id).collect();
+    assert_eq!(ids, vec![TabId::All, TabId::Folder(2), TabId::Folder(11)]);
     assert_eq!(project(Vec::new()).tabs()[0].id(), TabId::All);
     let _: grammers_client::tl::functions::messages::GetDialogFilters = request();
 }
@@ -221,10 +230,10 @@ fn ordered_loaded_pages_only_missing_pins_do_not_invent_dialogs() {
         visible.peers,
         vec![PeerId(8), PeerId(4), PeerId(2), PeerId(1), PeerId(3)]
     );
-    assert_eq!(visible.unknown, 1);
+    assert_eq!(visible.unknown, [PeerId(5)]);
     let all = set.select(TabId::All, &loaded).unwrap();
     assert_eq!(all.peers.len(), 7);
-    assert_eq!(all.unknown, 0);
+    assert!(all.unknown.is_empty());
     assert_eq!(
         set.select(
             TabId::All,
@@ -235,7 +244,7 @@ fn ordered_loaded_pages_only_missing_pins_do_not_invent_dialogs() {
         )
         .unwrap()
         .unknown,
-        1
+        [PeerId(1)]
     );
     assert!(matches!(
         set.select(TabId::All, &[loaded[0], loaded[0]]),
@@ -278,6 +287,23 @@ fn malformed_filter_and_peer_fail_snapshot_not_partial() {
 }
 
 #[test]
+fn an_empty_peer_or_title_does_not_cost_the_other_folders() {
+    let mut unusual = filter(3);
+    unusual.pinned_peers = vec![e::InputPeer::Empty, peer(7)];
+    unusual.title = title("\u{202e} ");
+    let filters = response(vec![
+        e::DialogFilter::Filter(filter(2)),
+        e::DialogFilter::Filter(unusual),
+    ]);
+    let references = references(&filters, PeerId(81));
+    assert_eq!(references.keys().collect::<Vec<_>>(), [&PeerId(7)]);
+    let set = FolderSet::from_tl(filters, PeerId(81)).unwrap();
+    assert_eq!(set.tabs().len(), 3);
+    let row = folder(&set, 3);
+    assert_eq!((row.title(), row.pinned()), ("Папка", &[PeerId(7)][..]));
+}
+
+#[test]
 fn authority_budget_and_title_cleanup() {
     let mut f = filter(2);
     f.title = title("  \u{202e}Hello\u{2066}  ");
@@ -305,7 +331,7 @@ fn authority_budget_and_title_cleanup() {
 }
 
 #[test]
-fn scope_switch_refresh_cancel_and_late_results() {
+fn scope_switch_refresh_and_late_results() {
     let (a, b, a2) = (scope(1, 1), scope(2, 2), scope(1, 3));
     let mut book = FolderBook::default();
     assert_eq!(book.status(a), LoadStatus::Inactive);
@@ -331,8 +357,10 @@ fn scope_switch_refresh_cancel_and_late_results() {
     assert!(book.loading(a) && !book.loading(b));
     assert_eq!(book.tabs(a).len(), 2);
     assert_eq!(book.selected(a), Some(TabId::Folder(2)));
-    assert!(book.cancel(refreshing));
+    // An answer about chats leaves the folders alone.
+    assert!(!book.finish(new) && book.finish(refreshing) && !book.loading(a));
     assert!(!book.complete(refreshing, Ok(project(Vec::new()))));
+    assert_eq!(book.selected(a), Some(TabId::Folder(2)));
     let late = book.begin(a).unwrap();
     assert!(book.activate(b));
     assert!(!book.complete(late, Ok(project(Vec::new()))));
@@ -460,11 +488,24 @@ fn same_scope_reauthorization_does_not_reuse_old_request_and_invalidates() {
     assert!(book.complete(new, Ok(project(vec![e::DialogFilter::Filter(filter(2))]))));
     assert!(book.choose(a, TabId::Folder(2)));
     assert!(!book.is_pinned(a, PeerId(3)));
-    // An answer from before the change is not the new state.
-    let old = book.begin(a).unwrap();
-    book.outdated(a);
-    assert!(!book.loading(a) && !book.complete(old, Ok(project(Vec::new()))));
-    assert_eq!(book.selected(a), Some(TabId::Folder(2)));
+}
+
+#[test]
+fn the_named_chats_need_no_pages_and_begin_with_the_pinned_ones() {
+    let a = scope(1, 1);
+    let mut raw = filter(2);
+    (raw.contacts, raw.groups) = (false, false);
+    raw.include_peers = vec![peer(5)];
+    raw.pinned_peers = vec![peer(9), peer(3)];
+    let mut book = FolderBook::default();
+    book.activate(a);
+    let ticket = book.begin(a).unwrap();
+    assert!(book.complete(ticket, Ok(project(vec![e::DialogFilter::Filter(raw)]))));
+    assert_eq!(book.named(a).count(), 0);
+    assert!(book.choose(a, TabId::Folder(2)));
+    let named: Vec<_> = book.named(a).collect();
+    assert_eq!(named, [PeerId(9), PeerId(3), PeerId(5)]);
+    assert!(!book.needs_pages(a, false) && !book.needs_pages(a, true));
 }
 
 #[test]
@@ -508,6 +549,7 @@ fn metadata_page_overlap_and_live_invalidation_do_not_guess_mentions() {
         kind: Kind::Contact,
         has_unread_mention: Some(true),
         activity: Some((1, 100)),
+        stale: false,
     };
     assert_eq!(cache.page(vec![row]).len(), 1);
     assert!(
@@ -572,11 +614,11 @@ fn explicit_standard_navigation_during_refresh_does_not_restore_old_folder() {
         Ok(project(vec![e::DialogFilter::Filter(filter(2))]))
     ));
     assert_eq!(book.selected(a), Some(TabId::All));
-    assert!(!book.filters_muted(a) && !book.needs_archive(a));
+    assert!(!book.filters_muted(a) && !book.needs_pages(a, false));
     assert!(book.choose(a, TabId::Folder(2)));
     assert!(book.filters_muted(a));
     // Its rules leave out archived chats.
-    assert!(!book.needs_archive(a));
+    assert!(book.needs_pages(a, false) && !book.needs_pages(a, true));
 }
 
 #[cfg(feature = "lab")]
@@ -645,46 +687,45 @@ fn global_pin_is_not_folder_pin_and_nonpins_follow_authoritative_date() {
 }
 
 #[test]
-fn explicit_refresh_batches_are_bounded_fair_and_only_existing_peers_update() {
-    let mut cache = MetadataCache::default();
-    let rows = (1..=65)
-        .map(|id| DialogMetadata {
-            peer: PeerId(id),
-            kind: Kind::Contact,
-            has_unread_mention: None,
-            activity: None,
+fn a_change_which_only_telegram_can_tell_marks_the_loaded_chat() {
+    let row = |id| DialogMetadata {
+        peer: PeerId(id),
+        kind: Kind::Contact,
+        has_unread_mention: Some(false),
+        activity: Some((9, 100)),
+        stale: false,
+    };
+    let channel = -1_000_000_000_005;
+    let gone = |messages| {
+        e::Update::DeleteMessages(t::UpdateDeleteMessages {
+            messages,
+            pts: 2,
+            pts_count: 1,
         })
-        .collect();
-    cache.page(rows);
-    let first = cache.unknown_batch();
-    let second = cache.unknown_batch();
-    assert_eq!(first.len(), 32);
-    assert_eq!(second.len(), 32);
-    assert!(!first.iter().any(|id| second.contains(id)));
-    let last = cache.unknown_batch();
-    assert_eq!(last[0], PeerId(65));
-    let fresh = cache.refresh(
-        &[PeerId(65)],
-        vec![
-            DialogMetadata {
-                peer: PeerId(65),
-                kind: Kind::NonContact,
-                has_unread_mention: Some(false),
-                activity: Some((9, 100)),
-            },
-            DialogMetadata {
-                peer: PeerId(66),
-                kind: Kind::Bot,
-                has_unread_mention: Some(false),
-                activity: Some((1, 100)),
-            },
-        ],
-    );
-    assert!(fresh.len() == 1 && fresh[0].peer == PeerId(65));
-    let rows = cache.snapshot();
-    assert_eq!(rows.len(), 65);
-    let found = rows.iter().find(|row| row.peer == PeerId(65)).unwrap();
-    assert_eq!(found.kind, Kind::NonContact);
-    assert_eq!(found.has_unread_mention, Some(false));
-    assert_eq!(found.activity, Some((9, 100)));
+    };
+    let user = e::Update::User(t::UpdateUser { user_id: 7 });
+    let deleted = e::Update::DeleteChannelMessages(t::UpdateDeleteChannelMessages {
+        channel_id: 5,
+        messages: vec![9],
+        pts: 2,
+        pts_count: 1,
+    });
+    for (update, marked) in [
+        (gone(vec![9]), vec![7]),
+        (gone(vec![8]), vec![]),
+        (user, vec![7]),
+        (deleted, vec![channel]),
+    ] {
+        let mut cache = MetadataCache::default();
+        cache.page(vec![row(7), row(channel)]);
+        let (changes, _) = cache.observe(&[], [&update]);
+        // The last known date stays.
+        assert!(changes.iter().all(|row| row.activity == Some((9, 100))));
+        let peers: Vec<_> = changes
+            .iter()
+            .filter(|row| row.stale)
+            .map(|row| row.peer.0)
+            .collect();
+        assert_eq!(peers, marked);
+    }
 }

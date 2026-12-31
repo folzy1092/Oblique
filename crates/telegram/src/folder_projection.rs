@@ -93,7 +93,7 @@ pub struct DialogFacts {
     /// this value; the default represents server truth, not a local guess.
     pub read: Option<bool>,
     pub has_unread_mention: Option<bool>,
-    /// Date of the current projected top message, never a local clock guess.
+    /// The last known date of its top message, never a local clock guess.
     pub activity_date: Option<i32>,
 }
 
@@ -124,6 +124,11 @@ impl Folder {
     pub fn pinned(&self) -> &[PeerId] {
         &self.pinned
     }
+    /// Whether chats which the folder does not name can belong to it.
+    fn has_types(&self) -> bool {
+        let r = self.rules;
+        r.contacts || r.non_contacts || r.bots || r.groups || r.channels
+    }
 
     pub fn membership(&self, facts: DialogFacts) -> Membership {
         use Membership::*;
@@ -143,11 +148,9 @@ impl Folder {
             Kind::Group => Some(r.groups),
             Kind::Channel => Some(r.channels),
             Kind::Community => Some(false),
-            Kind::Unknown
-                if !(r.contacts || r.non_contacts || r.bots || r.groups || r.channels) =>
-            {
-                Some(false)
-            }
+            // A group is never a person, and nobody can tell more about one
+            // whose type Telegram did not name.
+            Kind::Unknown if facts.peer.0 < 0 || !self.has_types() => Some(false),
             Kind::Unknown => None,
         };
         // Telegram's muted exception applies to unread mentions in a
@@ -235,10 +238,10 @@ fn title(raw: e::TextWithEntities) -> Result<String, Invalid> {
         })
         .take(120)
         .collect();
-    if clean.trim().is_empty() {
-        return Err(Invalid::Malformed);
-    }
-    Ok(clean.trim().to_owned())
+    Ok(match clean.trim() {
+        "" => "Папка".to_owned(),
+        name => name.to_owned(),
+    })
 }
 
 fn peers(raw: &[e::InputPeer], own: PeerId, budget: &mut usize) -> Result<Vec<PeerId>, Invalid> {
@@ -249,12 +252,32 @@ fn peers(raw: &[e::InputPeer], own: PeerId, budget: &mut usize) -> Result<Vec<Pe
     let mut seen = HashSet::new();
     let mut result = Vec::new();
     for p in raw {
+        // It names nobody.
+        if matches!(p, e::InputPeer::Empty) {
+            continue;
+        }
         let id = input_id(p, own)?;
         if seen.insert(id) {
             result.push(id);
         }
     }
     Ok(result)
+}
+
+/// How to ask for the chats which the folders name. It stays in the worker.
+pub(crate) type References = HashMap<PeerId, e::InputPeer>;
+
+pub(crate) fn references(response: &e::messages::DialogFilters, own: PeerId) -> References {
+    let e::messages::DialogFilters::Filters(found) = response;
+    let named = found.filters.iter().flat_map(|raw| match raw {
+        e::DialogFilter::Default => [&[][..], &[]],
+        e::DialogFilter::Filter(f) => [&f.pinned_peers[..], &f.include_peers],
+        e::DialogFilter::Chatlist(f) => [&f.pinned_peers[..], &f.include_peers],
+    });
+    named
+        .flatten()
+        .filter_map(|peer| Some((input_id(peer, own).ok()?, peer.clone())))
+        .collect()
 }
 
 pub enum Tab {
@@ -277,7 +300,7 @@ pub struct FolderSet {
 
 impl FolderSet {
     /// This official method returns a complete filter snapshot, not pages.
-    /// No use of peer access hashes or invite links outside this projection.
+    /// No peer access hashes or invite links leave with it.
     pub fn from_tl(response: e::messages::DialogFilters, own: PeerId) -> Result<Self, Invalid> {
         if own.0 <= 0 || Id::user(own.0).is_none() {
             return Err(Invalid::Malformed);
@@ -352,10 +375,15 @@ impl FolderSet {
         &self.tabs
     }
 
+    /// Only Premium can move the whole list from the first place.
+    pub(crate) fn all_first(&mut self) {
+        self.tabs.sort_by_key(|tab| tab.id() != TabId::All);
+    }
+
     /// Stable loaded-dialog projection: manual pins first in folder order,
     /// then included rows by known latest activity. Unknown/tied dates keep
     /// their input order; a global-only pin cannot become a folder pin.
-    /// Unknown facts are withheld and counted, never coerced to non-contact.
+    /// Unknown facts are withheld and named, never coerced to non-contact.
     pub fn select(&self, tab: TabId, loaded: &[DialogFacts]) -> Result<Visible, Invalid> {
         if loaded.len() > MAX_DIALOGS {
             return Err(Invalid::Budget);
@@ -367,7 +395,7 @@ impl FolderSet {
             .ok_or(Invalid::Malformed)?;
         let mut seen = HashSet::new();
         let mut ranked = Vec::new();
-        let mut unknown = 0;
+        let mut unknown = Vec::new();
         for facts in loaded {
             if !seen.insert(facts.peer) {
                 return Err(Invalid::Malformed);
@@ -398,7 +426,7 @@ impl FolderSet {
                     };
                     ranked.push((rank, date, facts.peer));
                 }
-                Membership::Unknown => unknown += 1,
+                Membership::Unknown => unknown.push(facts.peer),
                 Membership::Excluded => {}
             }
         }
@@ -413,7 +441,8 @@ impl FolderSet {
 /// A subset of loaded dialogs, not server totals.
 pub struct Visible {
     pub peers: Vec<PeerId>,
-    pub unknown: usize,
+    /// Loaded chats of which it is not known whether they belong here.
+    pub unknown: Vec<PeerId>,
 }
 
 /// Keep authentication, timeout and server permission in the existing worker.
@@ -493,17 +522,6 @@ impl FolderBook {
         self.wanted = None;
     }
 
-    /// The definitions may have changed. A reply on its way may be older than
-    /// that. The last known folders stay until the next answer, as in MawGram.
-    pub fn outdated(&mut self, scope: Scope) {
-        if self.active == Some(scope) && self.status != LoadStatus::Inactive {
-            self.pending = None;
-            if self.snapshot.is_none() {
-                self.status = LoadStatus::Idle;
-            }
-        }
-    }
-
     /// A disconnected worker can reauthorize in the same model scope.
     /// Drop all private presentation and pending results but do not reset
     /// the request counter or accept old tickets.
@@ -530,10 +548,17 @@ impl FolderBook {
         self.folder(scope).is_some_and(|f| f.rules.exclude_muted)
     }
 
-    /// Whether archived chats can belong to the open folder.
-    pub fn needs_archive(&self, scope: Scope) -> bool {
+    /// Whether pages of the list, or of the archive, can bring chats of the
+    /// open folder. Those which it names are read by themselves.
+    pub fn needs_pages(&self, scope: Scope, archived: bool) -> bool {
         self.folder(scope)
-            .is_some_and(|f| !f.rules.exclude_archived)
+            .is_some_and(|f| f.has_types() && !(archived && f.rules.exclude_archived))
+    }
+
+    /// The chats which the open folder names, the pinned ones first.
+    pub fn named(&self, scope: Scope) -> impl Iterator<Item = PeerId> {
+        let folder = self.folder(scope).into_iter();
+        folder.flat_map(|f| f.pinned.iter().chain(&f.include).copied())
     }
 
     pub fn is_pinned(&self, scope: Scope, peer: PeerId) -> bool {
@@ -585,15 +610,9 @@ impl FolderBook {
         true
     }
 
-    pub fn cancel(&mut self, ticket: Ticket) -> bool {
-        if self.active != Some(ticket.scope) || self.pending != Some(ticket) {
-            return false;
-        }
-        self.pending = None;
-        self.snapshot = None;
-        self.selected = None;
-        self.status = LoadStatus::Idle;
-        true
+    /// The answer about chats, not about the folders themselves.
+    pub fn finish(&mut self, ticket: Ticket) -> bool {
+        self.active == Some(ticket.scope) && self.pending.take_if(|p| *p == ticket).is_some()
     }
 
     pub fn status(&self, scope: Scope) -> LoadStatus {
@@ -653,15 +672,16 @@ pub struct DialogMetadata {
     pub peer: PeerId,
     pub kind: Kind,
     pub has_unread_mention: Option<bool>,
-    /// (top message ID, authoritative Unix second), not a message body.
+    /// (top message ID, authoritative Unix second), not a message body. The
+    /// last known one stays until a newer one or Telegram's own answer.
     pub activity: Option<(i32, i32)>,
+    /// Something has changed which only Telegram's own answer can tell.
+    pub stale: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct MetadataCache {
     rows: HashMap<PeerId, DialogMetadata>,
-    stale_kinds: HashSet<PeerId>,
-    refresh_after: Option<i64>,
 }
 
 impl MetadataCache {
@@ -700,73 +720,30 @@ impl MetadataCache {
     }
 
     /// A skipped history interval may contain a new top or unread mention.
-    /// Keep loaded peer identity, but no longer treat those old facts as known.
     pub(crate) fn history_reset(&mut self, peer: Option<PeerId>) {
-        if let Some(peer) = peer {
-            if let Some(row) = self.rows.get_mut(&peer) {
+        for row in self.rows.values_mut() {
+            if peer.is_none_or(|peer| peer == row.peer) {
                 row.has_unread_mention = None;
-                row.activity = None;
-            }
-        } else {
-            for row in self.rows.values_mut() {
-                row.has_unread_mention = None;
-                row.activity = None;
+                row.stale = true;
             }
         }
     }
 
-    /// One explicitly requested, fair batch of already-loaded unresolved or
-    /// invalidated metadata. No automatic traversal and no new peer search.
-    pub(crate) fn unknown_batch(&mut self) -> Vec<PeerId> {
-        const LIMIT: usize = 32;
-        let mut ids: Vec<_> = self
-            .rows
-            .values()
-            .filter(|row| {
-                row.has_unread_mention.is_none()
-                    || row.activity.is_none()
-                    || (row.peer.0 > 0
-                        && (row.kind == Kind::Unknown || self.stale_kinds.contains(&row.peer)))
-            })
-            .map(|row| row.peer)
-            .collect();
-        ids.sort_by_key(|peer| peer.0);
-        let start = self
-            .refresh_after
-            .map_or(0, |after| ids.partition_point(|peer| peer.0 <= after));
-        let result: Vec<_> = ids
-            .iter()
-            .skip(start)
-            .chain(ids.iter().take(start))
-            .take(LIMIT)
-            .copied()
-            .collect();
-        if let Some(last) = result.last() {
-            self.refresh_after = Some(last.0);
-        }
-        result
-    }
-
-    /// The facts of these chats after the answer.
-    pub(crate) fn refresh(
-        &mut self,
-        requested: &[PeerId],
-        returned: Vec<DialogMetadata>,
-    ) -> Vec<DialogMetadata> {
-        let requested: HashSet<_> = requested.iter().copied().collect();
-        let mut fresh = Vec::with_capacity(returned.len());
-        for row in returned {
-            if requested.contains(&row.peer)
-                && let Some(previous) = self.rows.get_mut(&row.peer)
-            {
-                if row.kind != Kind::Unknown {
-                    previous.kind = row.kind;
-                    self.stale_kinds.remove(&row.peer);
+    /// Telegram's own answer about these chats replaces what was known. An
+    /// incomplete person or a missing message says nothing.
+    pub(crate) fn answered(&mut self, rows: Vec<DialogMetadata>) -> Vec<DialogMetadata> {
+        let mut fresh = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            if let Some(known) = self.rows.get(&row.peer) {
+                if row.kind == Kind::Unknown {
+                    row.kind = known.kind;
                 }
-                previous.has_unread_mention = row.has_unread_mention;
-                previous.activity = row.activity;
-                fresh.push(*previous);
+                row.activity = row.activity.or(known.activity);
+            } else if self.rows.len() == MAX_DIALOGS {
+                continue;
             }
+            self.rows.insert(row.peer, row);
+            fresh.push(row);
         }
         fresh
     }
@@ -797,6 +774,7 @@ impl MetadataCache {
             }
         }
         let mut changed = HashSet::new();
+        let mut stale = HashSet::new();
         let mut clear = HashSet::new();
         let mut clear_nonchannel = false;
         let mut deleted_nonchannel = HashSet::new();
@@ -806,18 +784,14 @@ impl MetadataCache {
             use e::Update::*;
             match update {
                 DialogFilter(_) | DialogFilterOrder(_) | DialogFilters => filters_changed = true,
-                User(u) => {
-                    let peer = PeerId(u.user_id);
-                    if self.rows.contains_key(&peer) && !user_kinds.contains_key(&peer) {
-                        self.stale_kinds.insert(peer);
-                    }
+                User(u) if !user_kinds.contains_key(&PeerId(u.user_id)) => {
+                    stale.insert(PeerId(u.user_id));
                 }
                 PeerSettings(u) => {
-                    if let e::Peer::User(user) = &u.peer {
-                        let peer = PeerId(user.user_id);
-                        if self.rows.contains_key(&peer) && !user_kinds.contains_key(&peer) {
-                            self.stale_kinds.insert(peer);
-                        }
+                    if let e::Peer::User(user) = &u.peer
+                        && !user_kinds.contains_key(&PeerId(user.user_id))
+                    {
+                        stale.insert(PeerId(user.user_id));
                     }
                 }
                 ReadMessagesContents(_) => clear_nonchannel = true,
@@ -847,11 +821,10 @@ impl MetadataCache {
                 DeleteChannelMessages(u) => {
                     if let Some(peer) = metadata_channel(u.channel_id) {
                         clear.insert(peer);
-                        if let Some(row) = self.rows.get_mut(&peer)
+                        if let Some(row) = self.rows.get(&peer)
                             && row.activity.is_some_and(|(id, _)| u.messages.contains(&id))
                         {
-                            row.activity = None;
-                            changed.insert(peer);
+                            stale.insert(peer);
                         }
                     }
                 }
@@ -867,16 +840,13 @@ impl MetadataCache {
             }
         }
         for (peer, kind) in user_kinds {
-            if let Some(row) = self.rows.get_mut(&peer) {
-                if kind != Kind::Unknown {
-                    self.stale_kinds.remove(&peer);
-                    if row.kind != kind {
-                        row.kind = kind;
-                        changed.insert(peer);
-                    }
-                } else {
-                    self.stale_kinds.insert(peer);
-                }
+            if kind == Kind::Unknown {
+                stale.insert(peer);
+            } else if let Some(row) = self.rows.get_mut(&peer)
+                && row.kind != kind
+            {
+                row.kind = kind;
+                changed.insert(peer);
             }
         }
         if clear_nonchannel {
@@ -892,9 +862,14 @@ impl MetadataCache {
                 if row.activity.is_some_and(|(id, _)| {
                     clear_nonchannel_activity || deleted_nonchannel.contains(&id)
                 }) {
-                    row.activity = None;
-                    changed.insert(row.peer);
+                    stale.insert(row.peer);
                 }
+            }
+        }
+        for peer in stale {
+            if let Some(row) = self.rows.get_mut(&peer) {
+                row.stale = true;
+                changed.insert(peer);
             }
         }
         for peer in clear {
@@ -1025,6 +1000,7 @@ mod history_gap_tests {
             kind: Kind::Contact,
             has_unread_mention: Some(false),
             activity: Some((20, 100)),
+            stale: false,
         };
         let mut cache = MetadataCache::default();
         cache.page(vec![row]);
@@ -1050,7 +1026,7 @@ mod history_gap_tests {
         assert_eq!(cache.rows.len(), 1);
     }
     #[test]
-    fn history_gap_invalidates_only_loaded_scoped_facts_until_refresh() {
+    fn a_gap_only_marks_the_dates_until_telegram_answers() {
         let a = PeerId(-1_000_000_000_007);
         let b = PeerId(2);
         let row = |peer| DialogMetadata {
@@ -1058,26 +1034,42 @@ mod history_gap_tests {
             kind: Kind::Contact,
             has_unread_mention: Some(true),
             activity: Some((20, 100)),
+            stale: false,
+        };
+        let old = |peer| DialogMetadata {
+            has_unread_mention: None,
+            stale: true,
+            ..row(peer)
         };
         let mut cache = MetadataCache::default();
         cache.page(vec![row(a), row(b)]);
         cache.history_reset(Some(a));
-        assert!(cache.rows[&a].has_unread_mention.is_none());
-        assert!(cache.rows[&a].activity.is_none());
-        assert!(cache.rows[&b] == row(b));
-        assert_eq!(cache.unknown_batch(), vec![a]);
+        assert!(cache.rows[&a] == old(a) && cache.rows[&b] == row(b));
         // A repeated initial page cannot manufacture fresh evidence.
         assert!(cache.page(vec![row(a)]).is_empty());
-        assert!(cache.rows[&a].activity.is_none());
-        cache.refresh(&[a], vec![row(a)]);
-        assert!(cache.rows[&a] == row(a));
-        cache.history_reset(None);
+        assert!(cache.rows[&a] == old(a));
+        // The answer may name an older message, and an incomplete one says
+        // nothing about the kind and the date.
+        let answer = DialogMetadata {
+            kind: Kind::Unknown,
+            activity: Some((19, 90)),
+            ..row(a)
+        };
+        cache.answered(vec![answer]);
         assert!(
-            cache
-                .rows
-                .values()
-                .all(|r| r.activity.is_none() && r.has_unread_mention.is_none())
+            cache.rows[&a]
+                == DialogMetadata {
+                    activity: Some((19, 90)),
+                    ..row(a)
+                }
         );
+        cache.answered(vec![DialogMetadata {
+            activity: None,
+            ..answer
+        }]);
+        assert_eq!(cache.rows[&a].activity, Some((19, 90)));
+        cache.history_reset(None);
+        assert!(cache.rows.values().all(|r| r.stale));
         assert_eq!(cache.rows.len(), 2);
     }
 }

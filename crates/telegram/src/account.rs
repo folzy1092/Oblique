@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::future::pending;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -12,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::actions::{self, Targets};
 use crate::auth::{self, PhoneChallenge, Proof, Step};
 use crate::chats::{self, Cursor};
+use crate::folder_projection::{self, FolderSet};
 use crate::outbox::Outbox;
 use crate::session::{AccountSession, channel_id};
 use crate::wire::{RpcFailure, Wire};
@@ -96,7 +98,11 @@ struct Connected<'a> {
     notify_defaults: crate::notify_defaults::Loaded,
     unread_marks: crate::unread_mark::Loaded,
     folder_metadata: crate::folder_projection::MetadataCache,
+    folder_references: crate::folder_projection::References,
     folders_requested: bool,
+    premium: bool,
+    /// Commands which nobody waits for, held back for those of the user.
+    later: VecDeque<Dispatch>,
     typing: crate::typing::Ingress,
     reactions: crate::reaction_counts::Watches,
     poll_watch: Option<(i64, std::sync::Weak<()>)>,
@@ -453,6 +459,14 @@ async fn wait_until(deadline: Option<Instant>) {
     }
 }
 
+/// The folders are read by themselves, so the commands of the user go first.
+fn unasked(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Folders { .. } | Command::FolderChats { .. } | Command::FolderPage { .. }
+    )
+}
+
 /// The trouble of a request which nobody has asked for. It must not take the
 /// account offline: a later command finds a dead connection.
 fn passing(error: Failure) -> bool {
@@ -488,7 +502,10 @@ impl<'a> Connected<'a> {
             notify_defaults: Default::default(),
             unread_marks: Default::default(),
             folder_metadata: Default::default(),
+            folder_references: Default::default(),
             folders_requested: false,
+            premium: false,
+            later: Default::default(),
             typing: Default::default(),
             reactions: Default::default(),
             poll_watch: None,
@@ -551,8 +568,22 @@ impl<'a> Connected<'a> {
         } else {
             self.refresh
         };
+        let later = &mut self.later;
+        let command = async {
+            loop {
+                if commands.is_empty()
+                    && let Some(d) = later.pop_front()
+                {
+                    return Some(d);
+                }
+                match commands.recv().await {
+                    Some(d) if unasked(&d.command) && !commands.is_empty() => later.push_back(d),
+                    d => return d,
+                }
+            }
+        };
         tokio::select! {
-            command = commands.recv() => command.map(|d| {
+            command = command => command.map(|d| {
                 // Disconnect is always allowed, including while restore is
                 // finishing. A stale Logout must never revoke a newer login.
                 if self.auth == Auth::Authorized
@@ -579,7 +610,9 @@ impl<'a> Connected<'a> {
             self.notify_defaults = Default::default();
             self.unread_marks = Default::default();
             self.folder_metadata = Default::default();
+            self.folder_references = Default::default();
             self.folders_requested = false;
+            self.later = Default::default();
             self.typing = Default::default();
             self.reactions = Default::default();
             self.restrictions = Default::default();
@@ -606,7 +639,8 @@ impl<'a> Connected<'a> {
     async fn authorize(&mut self, proof: Proof) -> Result<(), Failure> {
         self.verifying_login = !matches!(proof, Proof::Restore);
         self.account.login.check()?;
-        let owner = auth::verify(&self.wire, proof, &self.account.login).await?;
+        let (owner, premium) = auth::verify(&self.wire, proof, &self.account.login).await?;
+        self.premium = premium;
         if self
             .replacement_owner
             .is_some_and(|previous| previous != owner)
@@ -677,7 +711,8 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::PeerDialog(..)
                     | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..)
-                    | crate::FailureScope::Folders(..) => {
+                    | crate::FailureScope::Folders(..)
+                    | crate::FailureScope::FolderChats(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }
                     _ => Ok(()),
@@ -816,23 +851,33 @@ impl<'a> Connected<'a> {
                 }
                 Event::PollViewed { request, result }
             }
-            Command::Dialogs { archived } => {
+            Command::Dialogs { archived } | Command::FolderPage { archived } => {
                 let index = usize::from(archived);
                 let cursor = self.cursors[index];
-                let (mut dialogs, next, folder_metadata) =
-                    chats::dialogs_with_metadata(&self.wire, archived, cursor, &mut self.boxes)
-                        .await?;
-                let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
-                if cursor != Cursor::End {
-                    self.dirty = true;
-                    self.flush().await?;
-                }
+                let unasked = unasked(&command);
+                let limit = if unasked {
+                    chats::FOLDER_PAGE
+                } else {
+                    chats::PAGE
+                };
+                let boxes = &mut self.boxes;
+                let page = chats::dialogs_with_metadata(&self.wire, archived, limit, cursor, boxes);
+                let page = if unasked {
+                    let page = tokio::time::timeout(crate::notify_defaults::PATIENCE, page);
+                    page.await.unwrap_or(Err(Failure::Timeout))
+                } else {
+                    page.await
+                };
+                let (mut dialogs, next, folder_metadata) = match page {
+                    Err(error) if unasked && passing(error) => {
+                        let failed = Event::DialogsFailed { archived, error };
+                        return self.account.emit(failed).await;
+                    }
+                    page => page?,
+                };
+                self.dirty |= cursor != Cursor::End;
+                self.listed(&mut dialogs).await?;
                 self.cursors[index] = next;
-                self.mutes.watch(&mut dialogs, stamp);
-                if let Some(event) = self.groups.watch(&dialogs) {
-                    self.group_update(event, stamp).await?;
-                }
-                self.unread_marks.watch(&mut dialogs, stamp);
                 let metadata = self.folder_metadata.page(folder_metadata);
                 let event = Event::Dialogs {
                     archived,
@@ -856,53 +901,55 @@ impl<'a> Connected<'a> {
                     .ok_or(Failure::Identity)?;
                 // Nobody asks for this request, so its trouble must not take the
                 // account offline, and the next command must not wait long.
-                let request = crate::folder_projection::request();
+                let request = folder_projection::request();
                 let reply = tokio::time::timeout(
                     crate::notify_defaults::PATIENCE,
                     self.wire.checked(&request),
                 );
                 let result = match reply.await.unwrap_or(Err(Failure::Timeout)) {
-                    Ok(response) => crate::folder_projection::FolderSet::from_tl(response, own)
-                        .map_err(|_| Failure::Protocol),
+                    Ok(response) => {
+                        let references = folder_projection::references(&response, own);
+                        FolderSet::from_tl(response, own)
+                            .map(|set| (set, references))
+                            .map_err(|_| Failure::Protocol)
+                    }
                     Err(error) if passing(error) => Err(error),
                     Err(error) => return Err(error),
                 };
-                let known = result.is_ok();
-                let metadata = if known {
-                    self.folder_metadata.snapshot()
-                } else {
-                    Vec::new()
-                };
-                self.account
-                    .emit(Event::Folders {
-                        ticket,
-                        result,
-                        metadata,
-                    })
-                    .await?;
-                // A repeated request also reads a small, fair batch of loaded
-                // chats again whose facts have become uncertain.
-                let again = known && std::mem::replace(&mut self.folders_requested, true);
-                let requested = if again {
-                    self.folder_metadata.unknown_batch()
-                } else {
-                    Vec::new()
-                };
-                if requested.is_empty() {
-                    return Ok(());
-                }
-                let rows = tokio::time::timeout(
-                    crate::notify_defaults::PATIENCE,
-                    chats::refresh_folder_metadata(&self.wire, &requested),
-                );
-                match rows.await.unwrap_or(Err(Failure::Timeout)) {
-                    Ok(rows) => {
-                        Event::FolderMetadata(self.folder_metadata.refresh(&requested, rows))
+                let mut metadata = Vec::new();
+                let result = result.map(|(mut set, references)| {
+                    if !self.premium {
+                        set.all_first();
                     }
-                    Err(Failure::UnknownPeer | Failure::Denied) => return Ok(()),
-                    Err(error) if passing(error) => return Ok(()),
-                    Err(error) => return Err(error),
+                    self.folder_references = references;
+                    self.folders_requested = true;
+                    metadata = self.folder_metadata.snapshot();
+                    set
+                });
+                Event::Folders {
+                    ticket,
+                    result,
+                    metadata,
                 }
+            }
+            Command::FolderChats { ticket, ref peers } => {
+                if ticket.scope().account != self.account.id {
+                    return Err(Failure::Stale);
+                }
+                let named = &self.folder_references;
+                let rows =
+                    crate::peer_dialog::load_batch(&self.wire, named, peers, &mut self.boxes);
+                let rows = tokio::time::timeout(crate::notify_defaults::PATIENCE / 2, rows);
+                let result = match rows.await.unwrap_or(Err(Failure::Timeout)) {
+                    Ok((mut dialogs, metadata)) => {
+                        self.dirty |= !dialogs.is_empty();
+                        self.listed(&mut dialogs).await?;
+                        Ok((dialogs, self.folder_metadata.answered(metadata)))
+                    }
+                    Err(error) if passing(error) => Err(error),
+                    Err(error) => return Err(error),
+                };
+                Event::FolderChats { ticket, result }
             }
             Command::NotifyDefaults => {
                 // The menu of a private chat waits for this alone, whatever
@@ -1007,13 +1054,9 @@ impl<'a> Connected<'a> {
             Command::PeerDialog { request, peer } => {
                 let (mut dialog, metadata) =
                     crate::peer_dialog::load(&self.wire, &self.contacts, peer).await?;
-                let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
                 // The row brings its person into the session, as a page does.
                 self.dirty = true;
-                self.flush().await?;
-                let row = std::slice::from_mut(&mut dialog);
-                self.mutes.watch(row, stamp);
-                self.unread_marks.watch(row, stamp);
+                self.listed(std::slice::from_mut(&mut dialog)).await?;
                 let metadata = self.folder_metadata.page(metadata);
                 if self.folders_requested && !metadata.is_empty() {
                     self.account.emit(Event::FolderMetadata(metadata)).await?;
@@ -1295,6 +1338,18 @@ impl<'a> Connected<'a> {
         Ok(())
     }
 
+    /// The peers of new rows enter the session, and the rows are kept current.
+    async fn listed(&mut self, dialogs: &mut [crate::Dialog]) -> Result<(), Failure> {
+        let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
+        self.flush().await?;
+        self.mutes.watch(dialogs, stamp);
+        if let Some(event) = self.groups.watch(dialogs) {
+            self.group_update(event, stamp).await?;
+        }
+        self.unread_marks.watch(dialogs, stamp);
+        Ok(())
+    }
+
     async fn group_update(
         &mut self,
         event: Event,
@@ -1325,6 +1380,13 @@ impl<'a> Connected<'a> {
         let (metadata, changed_folders) = self
             .folder_metadata
             .observe(users, updates.iter().map(|(update, _)| update));
+        let premium = users.iter().find_map(|user| match user {
+            e::User::User(user) if user.is_self && !user.min => Some(user.premium),
+            _ => None,
+        });
+        // The place of the whole list among the folders depends on it.
+        let changed_folders = changed_folders || premium.is_some_and(|now| now != self.premium);
+        self.premium = premium.unwrap_or(self.premium);
         if self.folders_requested {
             if changed_folders {
                 self.account.emit(Event::FoldersInvalidated).await?;
