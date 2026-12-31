@@ -245,12 +245,14 @@ async fn protected_basic_group_original_protects_the_row_of_a_later_edit() {
         let mut row = text(60);
         row.peer_id = t::PeerChat { chat_id: 42 }.into();
         let group = chats::peer_id(&row.peer_id).unwrap();
+        // Neither copy loses the limit that only the other one names, and the
+        // shorter timer holds for both.
+        row.ttl_period = Some(90);
         let edit = t::UpdateEditMessage {
             message: row.clone().into(),
             pts: 14,
             pts_count: 1,
         };
-        // Neither copy loses the limit that only the other one names.
         row.noforwards = true;
         row.ttl_period = Some(60);
         let data = reply(slice, vec![row.into()], vec![edit.into()]);

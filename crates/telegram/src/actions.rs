@@ -458,6 +458,30 @@ mod tests {
     }
 
     #[test]
+    fn a_group_that_becomes_protected_ends_the_recheck_of_an_edit() {
+        let peer = PeerId(-1_000_000_000_042);
+        for protected in [false, true] {
+            let info = crate::GroupInfo::Active(crate::GroupDetails {
+                kind: crate::GroupKind::Supergroup,
+                members: None,
+                role: None,
+                protected,
+                admin: Box::new([]),
+                personal: None,
+                defaults: None,
+                community: false,
+            });
+            let consumed = Some(((peer, MessageId(5)), 17));
+            let mut targets = Targets {
+                consumed_edit: consumed,
+                ..Default::default()
+            };
+            targets.edit_permissions(&Event::Groups(vec![(peer, info.into())]));
+            assert_eq!(targets.consumed_edit, consumed.filter(|_| !protected));
+        }
+    }
+
+    #[test]
     fn reset_retires_both_generations_for_affected_peers() {
         let mut targets = Targets::default();
         let channel = PeerId(-1_000_000_000_042);

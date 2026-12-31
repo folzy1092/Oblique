@@ -227,6 +227,14 @@ fn a_later_page_takes_the_mute_away_and_never_gives_it_back() {
             // But the end of the access is one, although copying was closed.
             assert!(loaded.watch(&[row(&left)]).is_some());
             assert!(matches!(loaded.get(peer), Some(GroupInfo::Left)));
+            // It is told as well for a group which could not be muted before.
+            let mut loaded = crate::groups::Loaded::default();
+            let mut first = forum.clone();
+            first.noforwards = true;
+            loaded.watch(&[row(&first)]);
+            assert!(!loaded.can_mute(peer));
+            assert!(loaded.watch(&[row(&left)]).is_some());
+            assert!(matches!(loaded.get(peer), Some(GroupInfo::Left)));
         }
         // The objects of a history page say the same.
         let mut loaded = crate::groups::Loaded::default();

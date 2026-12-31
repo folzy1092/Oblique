@@ -163,6 +163,46 @@ fn own_messages_count_only_after_a_scheduled_delivery() {
 }
 
 #[test]
+fn an_own_scheduled_message_gives_its_unit_back() {
+    let own = |id| {
+        let mut own = row(id, Kind::Photo);
+        own.outgoing = true;
+        own.extra.scheduled = true;
+        own
+    };
+    // Read up to it, with an unread photo below.
+    let mut m = setup();
+    live(&mut m, own(6));
+    live(&mut m, row(7, Kind::Photo));
+    assert_eq!(state(&m, PEER).1, 2);
+    assert_eq!(acknowledge(&mut m, 6), 1);
+
+    // Deleted after the pane has gone. The server gave the number, and only
+    // the loaded rows said which message it was about.
+    let mut m = setup();
+    m.dialogs[0].top_message = MessageId(6);
+    fixture::history(&mut m, PEER, None, vec![row(5, Kind::Photo), own(6)]);
+    m.ingest(
+        m.scope,
+        Event::Inbox {
+            peer: PEER,
+            through: MessageId(5),
+            unread: 1,
+        },
+    );
+    m.remember_unread(PEER);
+    m.timelines.remove(&PEER);
+    m.ingest(
+        m.scope,
+        Event::Deleted {
+            peer: Some(PEER),
+            ids: vec![MessageId(6)],
+        },
+    );
+    assert_eq!(state(&m, PEER).1, 0);
+}
+
+#[test]
 fn reading_clears_more_messages_than_one_page_holds() {
     let messages = |first: i32| -> Vec<_> {
         let mut rows: Vec<_> = (first..=100).map(|id| row(id, Kind::Photo)).collect();
@@ -187,6 +227,10 @@ fn reading_clears_more_messages_than_one_page_holds() {
     // The whole interval is loaded, so each unit belongs to a known row.
     read(&mut m, 51, true);
     assert_eq!(acknowledge(&mut m, 90), 80 - 40);
+    // After a gap the rows may not reach the newest message.
+    read(&mut m, 51, false);
+    m.timelines.get_mut(&PEER).unwrap().refreshing_head = true;
+    assert_eq!(acknowledge(&mut m, 90), 80 - 40);
     // The total can already contain a message which has not arrived yet.
     read(&mut m, 51, false);
     m.ingest(
@@ -207,8 +251,7 @@ fn a_row_leaves_every_place_at_its_time() {
     live(&mut m, ends(7, NOW + 90));
     live(&mut m, ends(8, NOW + 3600));
     let t = m.timelines.get_mut(&PEER).unwrap();
-    let found = |ids: &[i32]| -> Vec<_> { ids.iter().map(|&id| ends(id, NOW - 1)).collect() };
-    t.results = found(&[6, 3]);
+    t.results = vec![ends(6, NOW - 1), ends(3, NOW - 1)];
     t.results[1].extra.expires = None;
     t.search.neighbors = t.results.clone();
     m.replies.insert(PEER, MessageId(6));
@@ -246,6 +289,33 @@ fn a_found_row_and_an_open_panel_expire_too() {
     m.clock.set(NOW + 5, Instant::now());
     assert_eq!(m.expire(), None);
     assert!(m.timelines[&PEER].results.is_empty());
+}
+
+#[test]
+fn the_rows_of_a_page_and_the_preview_it_gives_expire_too() {
+    let mut m = setup();
+    m.ingest(m.scope, Event::HistoryReset { peer: Some(PEER) });
+    let request = m.timelines[&PEER].history_request;
+    m.ingest(
+        m.scope,
+        Event::History {
+            peer: PEER,
+            request,
+            head: Some(MessageId(7)),
+            next: None,
+            messages: vec![ends(6, NOW + 10), ends(7, NOW + 20)],
+        },
+    );
+    assert_eq!(ids(&m), [6, 7]);
+    assert!(m.dialogs[0].head.expires == Some(NOW + 20));
+    m.clock.set(NOW + 10, Instant::now());
+    m.expire();
+    assert_eq!(ids(&m), [7]);
+    assert_eq!(state(&m, PEER).0, "Фотография");
+    m.clock.set(NOW + 20, Instant::now());
+    assert_eq!(m.expire(), None);
+    assert!(ids(&m).is_empty());
+    assert_eq!(state(&m, PEER).0, "");
 }
 
 #[test]
@@ -292,6 +362,31 @@ fn a_preview_expires_in_a_chat_which_was_never_opened() {
     m.clock.set(NOW + 60, Instant::now());
     assert_eq!(m.expire(), None);
     assert_eq!(state(&m, PEER), (String::new(), 1));
+}
+
+#[test]
+fn a_message_deleted_before_its_time_does_not_expire_again() {
+    let mut m = setup();
+    let i = m.indices[&OTHER];
+    m.dialogs[i].read_inbox_max_id = MessageId(5);
+    m.dialogs[i].unread = 0;
+    let mut arrival = ends(6, NOW + 10);
+    arrival.peer = OTHER;
+    live(&mut m, arrival);
+    m.ingest(
+        m.scope,
+        Event::Deleted {
+            peer: Some(OTHER),
+            ids: vec![MessageId(6)],
+        },
+    );
+    assert_eq!(state(&m, OTHER), (String::new(), 0));
+    // The server's number after the deletion, and its own evidence has aged.
+    m.dialogs[i].unread = 3;
+    m.recent.reset(Some(OTHER));
+    m.clock.set(NOW + 10, Instant::now());
+    m.expire();
+    assert_eq!(state(&m, OTHER), (String::new(), 3));
 }
 
 fn m_scope() -> Scope {
@@ -362,7 +457,17 @@ fn a_search_answer_and_the_history_share_the_strictest_limits() {
     let mut timed = closed(9);
     timed.extra.protected = false;
     timed.extra.expires = Some(NOW + 50);
-    for row in [open(6), closed(7), open(8), open(9), withheld(10), open(11)] {
+    let mut both = timed.clone();
+    both.id = MessageId(12);
+    for row in [
+        open(6),
+        closed(7),
+        open(8),
+        open(9),
+        withheld(10),
+        open(11),
+        both,
+    ] {
         live(&mut m, row);
     }
     let request = find(&mut m, Find::First);
@@ -371,7 +476,15 @@ fn a_search_answer_and_the_history_share_the_strictest_limits() {
     answer(
         &mut m,
         request,
-        vec![closed(6), open(7), withheld(8), timed, open(10), later],
+        vec![
+            closed(6),
+            open(7),
+            withheld(8),
+            timed,
+            open(10),
+            later,
+            closed(12),
+        ],
     );
     for id in [6, 7] {
         let copies = m.timelines[&PEER].results.iter().find(|r| r.id.0 == id);
@@ -387,6 +500,11 @@ fn a_search_answer_and_the_history_share_the_strictest_limits() {
     }
     assert_eq!(loaded(&m, 9).extra.expires, Some(NOW + 50));
     assert!(loaded(&m, 9).text_kind == TextKind::Other);
+    // One copy named the timer and the other one the protection.
+    let found = m.timelines[&PEER].results.iter().find(|r| r.id.0 == 12);
+    for copy in [found.unwrap(), loaded(&m, 12)] {
+        assert!(copy.extra.protected && copy.extra.expires == Some(NOW + 50));
+    }
     // A search can lag behind an edit. That is no reason to replace the row.
     assert_eq!(loaded(&m, 11).text, "закат");
     assert!(m.expire().is_some());

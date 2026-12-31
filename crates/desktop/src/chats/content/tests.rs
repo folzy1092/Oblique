@@ -294,7 +294,7 @@ fn an_own_scheduled_message_is_marked_and_read_as_unread() {
     d.top_message = MessageId(2);
     chat.m.timelines.get_mut(&PEER).unwrap().passive = false;
     chat.settle();
-    assert!(chat.has("Непрочитанные"));
+    chat.text("Непрочитанные");
     assert_eq!(chat.read(), [2]);
 }
 

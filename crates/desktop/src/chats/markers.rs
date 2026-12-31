@@ -155,6 +155,13 @@ mod tests {
             boundary(&later, Some(&earlier), false, read, &shifted),
             None
         );
+        // An own message which the server has sent at a chosen time is news.
+        later.extra.scheduled = true;
+        assert_eq!(
+            boundary(&later, Some(&earlier), false, read, &shifted).as_deref(),
+            Some("Непрочитанные")
+        );
+        later.extra.scheduled = false;
         assert_eq!(
             boundary(&later, None, true, read, &utc).as_deref(),
             Some("2 января 1970")
