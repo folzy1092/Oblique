@@ -4,7 +4,10 @@
 //! This changes only what is drawn. Nothing here reaches a request or storage
 //! of messages, and actions such as copying keep working on the real text.
 use crate::theme::Palette;
-use eframe::egui::{Color32, Galley, Painter, Pos2, Rect, Ui, ViewportCommand, pos2, vec2};
+use eframe::egui::{
+    Color32, Context, Galley, Id, LayerId, Order, Painter, Pos2, Rect, Ui, ViewportCommand, pos2,
+    vec2,
+};
 use oblique_migration::Preferences;
 use oblique_telegram::{GroupInfo, GroupKind, PeerId};
 use serde::{Deserialize, Serialize};
@@ -156,6 +159,10 @@ impl Hide {
     }
 }
 
+fn capture() -> Id {
+    Id::unique("streamer-capture")
+}
+
 impl Streamer {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
@@ -289,13 +296,27 @@ impl Streamer {
 
     /// Ask the system to leave the window out of screenshots and recordings.
     /// Windows and macOS support this. Send only changes.
-    pub fn protect(self, ctx: &eframe::egui::Context) {
-        let id = eframe::egui::Id::unique("streamer-capture");
+    pub fn protect(self, ctx: &Context) {
         let wanted = self.captured();
-        let applied = ctx.data(|d| d.get_temp(id)).unwrap_or(false);
-        if applied != wanted {
-            ctx.data_mut(|d| d.insert_temp(id, wanted));
+        let frame = ctx.cumulative_frame_nr();
+        let asked = ctx.data(|d| d.get_temp(capture()));
+        if asked.map_or(wanted, |(applied, _): (bool, u64)| applied != wanted) {
+            ctx.data_mut(|d| d.insert_temp(capture(), (wanted, frame)));
             ctx.send_viewport_cmd(ViewportCommand::ContentProtected(wanted));
+        }
+    }
+
+    /// The system hears of the protection only after the frame which asks for
+    /// it has been shown, so nothing may be seen in that frame. Everything is
+    /// still laid out below the cover, which keeps the focus and the scrolling.
+    pub fn cover(ctx: &Context) {
+        let asked: Option<(bool, u64)> = ctx.data(|d| d.get_temp(capture()));
+        if asked == Some((true, ctx.cumulative_frame_nr())) {
+            let layer = LayerId::new(Order::Debug, capture());
+            let fill = ctx.global_style().visuals.panel_fill.to_opaque();
+            let screen = ctx.viewport_rect();
+            ctx.layer_painter(layer).rect_filled(screen, 0, fill);
+            ctx.request_repaint();
         }
     }
 
