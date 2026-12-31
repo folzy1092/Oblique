@@ -133,31 +133,31 @@ async fn pinned_read_only_exact_filter_delta_and_empty_pts() {
 }
 
 #[tokio::test]
-async fn pinned_explicit_refresh_timeout_revokes_previous_ids_and_no_retry() {
-    let (a, mut events) = account(Arc::new(TestVault::default()));
-    let mut script = read(&[9, 7]);
-    script.extend([
-        (USER, Ok(documents::full(false))),
-        (SEARCH, Err(RpcFailure::Other(Failure::Timeout))),
-    ]);
-    let mut c = authorized_fixture(&a, scripted(script)).await;
-    let lease = Arc::new(());
-    c.execute(open(0, 1, &lease)).await.unwrap();
-    snapshot(&mut events, 0, 1, Some(&[9, 7]), true, false);
-    c.execute(open(0, 2, &lease)).await.unwrap();
-    snapshot(&mut events, 0, 2, None, false, true);
-    assert!(matches!(
-        events.try_recv().unwrap(),
-        Event::PinsFailed {
-            scope: S,
-            pane: 0,
-            request: 2,
-            error: Failure::Timeout,
-            ..
+async fn pinned_failed_refresh_revokes_previous_ids_and_never_retries() {
+    for failure in [Failure::Timeout, Failure::Slow, Failure::FloodWait(4)] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut script = read(&[9, 7]);
+        script.extend([
+            (USER, Ok(documents::full(false))),
+            (SEARCH, Err(RpcFailure::Other(failure.clone()))),
+        ]);
+        let mut c = authorized_fixture(&a, scripted(script)).await;
+        let lease = Arc::new(());
+        c.execute(open(0, 1, &lease)).await.unwrap();
+        snapshot(&mut events, 0, 1, Some(&[9, 7]), true, false);
+        let result = c.execute(open(0, 2, &lease)).await;
+        snapshot(&mut events, 0, 2, None, false, true);
+        if matches!(failure, Failure::FloodWait(_)) {
+            assert_eq!(result, Err(failure));
+        } else {
+            assert_eq!(result, Ok(()));
+            assert!(
+                matches!(events.try_recv().unwrap(), Event::PinsFailed{scope:S,pane:0, request:2, error,..} if error==failure)
+            );
         }
-    ));
-    assert_eq!(c.execute(open(0, 2, &lease)).await, Err(Failure::Stale));
-    assert!(events.try_recv().is_err());
+        assert_eq!(c.execute(open(0, 2, &lease)).await, Err(Failure::Stale));
+        assert!(events.try_recv().is_err());
+    }
 }
 
 #[tokio::test]
