@@ -1969,7 +1969,6 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             let renews = t.renewal.is_some() && visible.is_some();
             let text = renews.then(|| rows.text_top(ui, t, first));
             t.drew(text, resized && old_end);
-            t.note_old_end();
         }
     }
     let view = corner::View {

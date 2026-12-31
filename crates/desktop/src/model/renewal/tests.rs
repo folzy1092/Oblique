@@ -251,6 +251,10 @@ impl Stand {
         self.m.ingest(self.m.scope, Reply::Auth(Auth::Authorized));
         self.frame(vec![]);
         assert_eq!(self.requests(), [], "the chat was not described yet");
+        self.described(missed);
+    }
+
+    fn described(&mut self, missed: i32) {
         let last = *self.server.last_key_value().unwrap().0;
         self.server
             .extend((last + 1..=last + missed).map(|id| (id, message(id))));
