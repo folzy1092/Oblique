@@ -185,3 +185,25 @@ async fn forward_stops_before_writing_on_cancel_and_scopes_stale_failures() {
     assert_eq!(c.command(cmd).await, Err(Failure::Stale));
     assert!(events.try_recv().is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn slow_checks_stop_before_the_message_and_keep_the_connection() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let answer = |call: Vec<u8>| match u32::from_le_bytes(call[..4].try_into().unwrap()) {
+        USER => {
+            let get = f::users::GetFullUser::from_boxed_bytes(&call).unwrap();
+            let source = matches!(get.id, e::InputUser::User(u) if u.user_id == 6);
+            Ok(if source {
+                documents::full(false)
+            } else {
+                destination(|_| ())
+            })
+        }
+        ROWS => Ok(shot::batch(vec![text(11)])),
+        _ => panic!("the message left"),
+    };
+    let mut c = live(&a, Box::new(answer)).await;
+    let consent = Arc::new(());
+    c.wire.delay = Duration::from_secs(5);
+    assert_eq!(c.command(command(&consent, 7)).await, Err(Failure::Slow));
+}

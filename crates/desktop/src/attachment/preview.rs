@@ -17,8 +17,17 @@ pub(super) enum Preview {
     Downloading(Instant),
     Decoding(mpsc::Receiver<Option<ColorImage>>, Instant),
     Ready { texture: TextureHandle, view: View },
-    Failed,
+    Failed { reason: String, again: bool },
 }
+
+#[derive(PartialEq)]
+pub(super) enum Answer {
+    Keep,
+    Close,
+    Again,
+}
+
+const FORMATS: &str = "Поддерживаются статичные PNG и JPEG до 256 КиБ, до 2048 пикселей по каждой стороне и до 2 097 152 пикселей суммарно.";
 
 /// Only transform a clipped texture. Zoom never decodes a second copy or
 /// creates a resized buffer, and closing the modal drops all view state.
@@ -29,6 +38,11 @@ pub(super) struct View {
 }
 
 impl View {
+    #[cfg(all(test, feature = "lab"))]
+    pub(super) fn offset(&self) -> egui::Vec2 {
+        self.offset
+    }
+
     fn show(&mut self, ui: &mut egui::Ui, texture: &TextureHandle, height: f32, name: &str) {
         use egui::{Button, Color32, CursorIcon, Pos2, Rect, Sense, Vec2, vec2};
         let size = texture.resolution_vec2();
@@ -67,14 +81,33 @@ impl View {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name));
         let scaled = size * target;
         let edge = ((scaled - viewport.size()) * 0.5).max(Vec2::ZERO);
-        let drag = response.drag_delta();
+        let mut drag = response.drag_delta();
+        if edge != Vec2::ZERO && response.has_focus() {
+            // Tab still leaves the picture. The keys show the side they name.
+            let filter = egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            };
+            ui.memory_mut(|m| m.set_focus_lock_filter(response.id, filter));
+            use egui::Key::*;
+            for (key, step) in [
+                (ArrowLeft, vec2(40., 0.)),
+                (ArrowRight, vec2(-40., 0.)),
+                (ArrowUp, vec2(0., 40.)),
+                (ArrowDown, vec2(0., -40.)),
+            ] {
+                let times = ui.input_mut(|i| i.count_and_consume_key(egui::Modifiers::NONE, key));
+                drag += step * times as f32;
+            }
+        }
         if edge != Vec2::ZERO {
             let cursor = if response.dragged() {
                 CursorIcon::Grabbing
             } else {
                 CursorIcon::Grab
             };
-            response.on_hover_cursor(cursor);
+            response.clone().on_hover_cursor(cursor);
         }
         // Keep the current image point under the center, then constrain pan
         // independently in each axis, including after a window resize.
@@ -86,18 +119,30 @@ impl View {
             Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
             Color32::WHITE,
         );
+        if response.has_focus() {
+            let ring = ui.visuals().selection.stroke;
+            ui.painter()
+                .rect_stroke(viewport, 2., ring, egui::StrokeKind::Inside);
+        }
     }
 }
 
-fn pixels(decoder: impl ImageDecoder, declared: Option<(u32, u32)>) -> Option<DynamicImage> {
+/// Cameras store the sensor's picture and how to turn it. Senders declare the
+/// size either before or after the turn.
+fn pixels(mut decoder: impl ImageDecoder, declared: Option<(u32, u32)>) -> Option<DynamicImage> {
+    use image::metadata::Orientation::*;
+    let turn = decoder.orientation().unwrap_or(NoTransforms);
+    let sideways = matches!(turn, Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH);
     let (w, h) = decoder.dimensions();
     if !DocumentKind::valid_dimensions(w, h)
-        || declared.is_some_and(|expected| expected != (w, h))
+        || declared.is_some_and(|size| size != (w, h) && !(sideways && size == (h, w)))
         || decoder.total_bytes() > 16 * 1024 * 1024
     {
         return None;
     }
-    DynamicImage::from_decoder(decoder).ok()
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(turn);
+    Some(image)
 }
 
 pub(super) fn decode(
@@ -153,12 +198,18 @@ pub(super) fn start(doc: Document, ticket: Weak<()>, bytes: Zeroizing<Vec<u8>>) 
 }
 
 impl Preview {
-    pub(super) fn show(&mut self, ctx: &Context, id: egui::Id, name: &str) -> bool {
-        match self {
-            Self::Downloading(started) if started.elapsed() > Duration::from_secs(45) => {
-                *self = Self::Failed;
-            }
-            Self::Decoding(rx, started) => match rx.try_recv() {
+    pub(super) fn failed(reason: &str, again: bool) -> Self {
+        Self::Failed {
+            reason: format!("Не удалось открыть изображение. {reason}"),
+            again,
+        }
+    }
+
+    /// The second click of a double-click must not close a `fresh` window,
+    /// whether it lands on the backdrop or on a button that has just appeared.
+    pub(super) fn show(&mut self, ctx: &Context, id: egui::Id, name: &str, fresh: bool) -> Answer {
+        if let Self::Decoding(rx, started) = self {
+            match rx.try_recv() {
                 Ok(Some(image))
                     if image
                         .resolution()
@@ -175,16 +226,22 @@ impl Preview {
                     };
                 }
                 Err(mpsc::TryRecvError::Empty) if started.elapsed() < Duration::from_secs(10) => (),
-                _ => *self = Self::Failed,
-            },
-            _ => (),
+                Err(mpsc::TryRecvError::Empty) => {
+                    *self = Self::failed("Обработка заняла слишком много времени.", true);
+                }
+                _ => *self = Self::failed(FORMATS, false),
+            }
         }
         let size = ctx.content_rect().size();
         let width = (size.x - 64.).clamp(210., 880.);
         let height = (size.y - 164.).clamp(80., 680.);
         let modal = egui::Modal::new(id).show(ctx, |ui| {
             ui.set_width(width);
-            ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate().selectable(false));
+            ui.add(
+                egui::Label::new(egui::RichText::new(name).strong())
+                    .truncate()
+                    .selectable(false),
+            );
             let label = match self {
                 Self::Downloading(_) | Self::Decoding(..) => {
                     ctx.request_repaint_after(Duration::from_millis(100));
@@ -194,18 +251,34 @@ impl Preview {
                     });
                     "Отмена"
                 }
-                Self::Ready {texture, view} => {
+                Self::Ready { texture, view } => {
                     view.show(ui, texture, height, name);
-                    ui.weak(format!("{} × {} пикс.", texture.resolution()[0], texture.resolution()[1]));
+                    ui.weak(format!(
+                        "{} × {} пикс.",
+                        texture.resolution()[0],
+                        texture.resolution()[1]
+                    ));
                     "Закрыть"
                 }
-                Self::Failed => {
-                    ui.label("Не удалось открыть изображение. Поддерживаются статичные PNG и JPEG до 256 КиБ и 2 097 152 пикселей.");
+                Self::Failed { reason, again } => {
+                    ui.label(reason.as_str());
+                    if *again && ui.button("Повторить").clicked() {
+                        return Answer::Again;
+                    }
                     "Закрыть"
                 }
             };
-            ui.button(label).clicked()
+            let end = ui.button(label);
+            if end.clicked() && !(fresh && end.clicked_by(egui::PointerButton::Primary)) {
+                Answer::Close
+            } else {
+                Answer::Keep
+            }
         });
-        modal.inner || modal.should_close()
+        let stray = fresh && modal.backdrop_response.clicked();
+        if modal.should_close() && !stray {
+            return Answer::Close;
+        }
+        modal.inner
     }
 }
