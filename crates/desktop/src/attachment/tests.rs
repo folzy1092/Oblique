@@ -283,17 +283,26 @@ fn the_second_click_of_a_double_click_keeps_the_preview_open() {
     settle(&mut m);
     press(&ctx, &mut m, corner);
     assert!(m.save_document.is_none() && ticket.strong_count() == 0);
-    click(&ctx, &mut m, "Пейзаж.png");
-    assert!(m.save_document.is_some());
-    let escape = Event::Key {
-        key: egui::Key::Escape,
+    let key = |key| Event::Key {
+        key,
         physical_key: None,
         pressed: true,
         repeat: false,
         modifiers: Modifiers::NONE,
     };
-    frame(&ctx, &mut m, vec![escape]).drop_without_applying_deltas();
-    assert!(m.save_document.is_none());
+    // Neither does the keyboard have to wait.
+    use egui::Key::{Enter, Escape, Tab};
+    for keys in [&[Escape][..], &[Tab, Enter]] {
+        click(&ctx, &mut m, "Пейзаж.png");
+        assert!(m.save_document.is_some());
+        for &pressed in keys {
+            frame(&ctx, &mut m, vec![]).drop_without_applying_deltas();
+            frame(&ctx, &mut m, vec![key(pressed)]).drop_without_applying_deltas();
+        }
+        assert!(m.save_document.is_none(), "{keys:?}");
+        m.commands.clear();
+        frame(&ctx, &mut m, vec![]).drop_without_applying_deltas();
+    }
 }
 
 #[test]
