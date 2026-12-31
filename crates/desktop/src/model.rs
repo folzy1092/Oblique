@@ -30,6 +30,7 @@ mod paired_drafts;
 pub(crate) mod profile;
 mod reaction_counts;
 mod reconnect;
+pub(crate) use reconnect::Reconnect as KeptChoices;
 mod retention;
 #[cfg(test)]
 mod scaling;
@@ -967,6 +968,9 @@ impl Model {
             invite::PARTIAL,
             invite::ADDED,
             invite::UNREAD,
+            crate::actions::LOST,
+            crate::actions::UNKNOWN,
+            crate::paste_guard::LOST,
         ];
         for advice in Self::DOUBTS.into_iter().chain(settled) {
             if shown.contains(advice) && !message.contains(advice) {

@@ -11,6 +11,16 @@ use oblique_telegram::{Auth, MessageId, PeerId, Scope};
 use std::collections::HashMap;
 use zeroize::Zeroizing;
 
+/// Told after unlocking. It names neither the text nor its chat.
+pub(crate) const LOST: &str = "Oblique заблокировался, и набранный текст с возможным паролем или ключом не сохранился. Такой текст хранится только в памяти.";
+
+/// Everything else in the composers has been saved by now.
+pub(crate) fn lock(m: &mut Model) {
+    if m.guard.has_transient() {
+        m.say(LOST);
+    }
+}
+
 pub fn default_enabled() -> bool {
     true
 }

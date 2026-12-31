@@ -8,6 +8,12 @@ use zeroize::Zeroize;
 
 const LATE_WRITE: &str = "Результат правки неизвестен. Проверка и повтор не отменяют прежний запрос. Telegram может выполнить его позже.";
 
+/// Told after unlocking, because the lock closes the window of a correction.
+pub(crate) const LOST: &str =
+    "Oblique заблокировался, и начатая правка сообщения не сохранилась. Внесите её ещё раз.";
+pub(crate) const UNKNOWN: &str =
+    "Oblique заблокировался, пока сохранялась правка сообщения. Проверьте это сообщение в чате.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Edit,
@@ -189,6 +195,21 @@ pub(crate) fn edit_failed(
     change.state = EditState::Rejected(error);
     change.confirmed = false;
     change.fresh = true;
+}
+
+/// The window goes with its text. A lock must not take either in silence.
+pub(crate) fn lock(m: &mut Model) {
+    let Some(change) = m.change.take() else {
+        return;
+    };
+    if change.unconfirmed_write || matches!(change.state, EditState::Saving(_)) {
+        m.say(UNKNOWN);
+    } else if let Some(text) = &change.replacement
+        && !text.is_empty()
+        && *text != change.expected
+    {
+        m.say(LOST);
+    }
 }
 
 // A successful edit is delivered as an ordinary server message. Both that

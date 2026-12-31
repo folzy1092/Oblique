@@ -123,6 +123,8 @@ pub struct App {
     model: Model,
     /// Advice about an unknown result waits here until its account is open again.
     advice: std::collections::HashMap<u64, String>,
+    /// Replies, times and the like of saved drafts, for the same moment.
+    choices: std::collections::HashMap<u64, crate::model::KeptChoices>,
     client: Option<Telegram>,
     start: start::Start,
     idle: idle_lock::IdleLock,
@@ -197,6 +199,7 @@ impl App {
             wallpaper: Default::default(),
             model,
             advice: Default::default(),
+            choices: Default::default(),
             local: None,
             client: None,
             start: Default::default(),
@@ -344,9 +347,15 @@ impl App {
             self.advice.insert(self.model.scope.account.0, advice);
         }
     }
+    fn keep_choices(&mut self) {
+        if let Some(choices) = self.model.keep_choices() {
+            self.choices.insert(self.model.scope.account.0, choices);
+        }
+    }
     fn reset_slot(&mut self, slot: u64) {
         self.diagnostics = Default::default();
         self.keep_advice();
+        self.keep_choices();
         self.settings.active = slot;
         self.model = Model::new(Scope {
             account: AccountId(slot),
@@ -354,6 +363,9 @@ impl App {
         });
         if let Some(advice) = self.advice.remove(&slot) {
             self.model.recall_advice(advice);
+        }
+        if let Some(choices) = self.choices.remove(&slot) {
+            self.model.recall_choices(choices);
         }
         self.read_error = false;
         self.go(Page::Login);
@@ -655,7 +667,7 @@ impl App {
         self.repeat.zeroize();
         self.login_form = Default::default();
         self.model.qr = None;
-        self.model.change = None;
+        crate::actions::lock(&mut self.model);
         self.model.save_document = None;
         self.model.typing.clear();
         self.model.profile.forget();
@@ -757,7 +769,9 @@ impl App {
         let client = self.client.take();
         let store = self.local.take();
         crate::chats::removal::cancel(&mut self.model);
+        crate::paste_guard::lock(&mut self.model);
         self.keep_advice();
+        self.keep_choices();
         self.model = Model::new(Scope {
             account: AccountId(1),
             generation: self.model.scope.generation + 1,
@@ -1836,16 +1850,33 @@ impl App {
         ui.label(
             "Локальная парольная фраза защищает данные на этом устройстве. Никому её не сообщайте.",
         );
-        clear_undo(
-            ui.add_sized(
-                [ui.available_width(), 40.],
-                TextEdit::singleline(&mut *self.entry)
-                    .id_salt("pass")
-                    .password(true)
-                    .char_limit(1024)
-                    .hint_text("Локальная фраза"),
-            ),
+        let field = egui::Id::unique("local-pass");
+        // A lock forgets the state. A hidden window has not drawn it since.
+        let opened = ui.ctx().read_response(field).is_none()
+            || TextEdit::load_state(ui.ctx(), field).is_none();
+        let pass = ui.add_sized(
+            [ui.available_width(), 40.],
+            TextEdit::singleline(&mut *self.entry)
+                .id(field)
+                .password(true)
+                .char_limit(1024)
+                // It would also take the focus away from an empty field.
+                .return_key(None)
+                .hint_text("Локальная фраза"),
         );
+        if opened && !create {
+            pass.request_focus();
+        }
+        let enter = !create
+            && pass.has_focus()
+            && !self.entry.is_empty()
+            && ui.input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                        if modifiers.is_none())
+                })
+            });
+        clear_undo(pass);
         if create {
             clear_undo(
                 ui.add_sized(
@@ -1871,6 +1902,7 @@ impl App {
             true,
         )
         .clicked()
+            || enter
         {
             if create && (self.entry.chars().count() < 12 || self.entry != self.repeat) {
                 self.model
@@ -2521,6 +2553,7 @@ mod tests {
     mod notify_defaults;
     mod start;
     mod streamer;
+    mod unlock;
 
     struct Lab {
         ctx: egui::Context,
