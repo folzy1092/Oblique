@@ -132,7 +132,12 @@ impl Receipt {
     /// rows, and whenever the real display policy denies a read tick. The
     /// adapter is responsible for Saved Messages and other special chats.
     pub fn mark(&self, key: Key, message: i32, eligible: bool) -> Mark {
-        if self.ticket.lifetime == 0 || key != self.ticket.key || !eligible || message <= 0 || key.kind == PeerKind::Broadcast {
+        if self.ticket.lifetime == 0
+            || key != self.ticket.key
+            || !eligible
+            || message <= 0
+            || key.kind == PeerKind::Broadcast
+        {
             return Mark::Unknown;
         }
         match self.max {
