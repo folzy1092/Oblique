@@ -102,7 +102,11 @@ fn unknown(peer: i64, date: i32) -> (Dialog, i32) {
 
 /// Asks for chats by themselves and answers with these rows.
 fn asked(m: &mut Model) -> Option<(Ticket, Vec<PeerId>)> {
-    m.request_folders();
+    asked_after(m, 0)
+}
+
+fn asked_after(m: &mut Model, seconds: u64) -> Option<(Ticket, Vec<PeerId>)> {
+    m.request_folders_at(Instant::now() + Duration::from_secs(seconds));
     match &m.commands.pop()? {
         Command::FolderChats { ticket, peers } => Some((*ticket, peers.clone())),
         _ => panic!("only chats are asked for"),
@@ -206,6 +210,53 @@ fn kept_rows_do_not_stop_the_paging() {
 }
 
 #[test]
+fn a_chat_which_has_come_before_the_page_mixes_up_no_rows() {
+    let mut m = listed();
+    let before = m.dialogs.clone();
+    let ticket = back(&mut m);
+    folders(&mut m, ticket);
+    // It is pinned, so it stands above the others until a page lists it.
+    let mut pinned = unknown(90, BEFORE + 90);
+    pinned.0.pinned = true;
+    m.want_chat(PeerId(90), None);
+    let (ticket, _) = asked(&mut m).unwrap();
+    chats(&mut m, ticket, vec![pinned.clone()]);
+    assert!(order(&mut m)[..2].contains(&90));
+    let known = (1..=6).map(|peer| same(&m, peer));
+    let rows = std::iter::once(pinned).chain(known).collect();
+    page(&mut m, rows, true);
+    assert_eq!(order(&mut m).len(), 7);
+    for row in before {
+        let now = m.dialog(row.peer).unwrap();
+        assert_eq!((now.peer, &now.title), (row.peer, &row.title));
+    }
+}
+
+#[test]
+fn news_in_a_chat_which_an_answer_has_left_out_asks_about_it_again() {
+    let mut m = listed();
+    let ticket = back(&mut m);
+    folders(&mut m, ticket);
+    let rows = vec![same(&m, 1)];
+    page(&mut m, rows, true);
+    let (ticket, peers) = asked(&mut m).unwrap();
+    assert_eq!(peers, [2, 3, 4, 5, 6].map(PeerId));
+    let rows = [2, 3, 4, 6].map(|peer| same(&m, peer)).to_vec();
+    chats(&mut m, ticket, rows);
+    assert!(m.untold.contains(&PeerId(5)) && asked(&mut m).is_none());
+    let mut news = super::freeze::message(PeerId(5), 30);
+    news.date = BEFORE + 30;
+    tell(&mut m, Event::Message(news));
+    page(&mut m, Vec::new(), false);
+    assert!(m.dialog(PeerId(5)).is_some() && asked(&mut m).is_none());
+    let (ticket, peers) = asked_after(&mut m, 600).unwrap();
+    assert_eq!(peers, [PeerId(5)]);
+    let row = same(&m, 5);
+    chats(&mut m, ticket, vec![row]);
+    assert!(m.untold.is_empty() && m.dialog(PeerId(5)).unwrap().unread == 1);
+}
+
+#[test]
 fn messages_repeated_after_the_return_are_counted_once() {
     let mut m = listed();
     let message = |id| Message {
@@ -240,6 +291,41 @@ fn messages_repeated_after_the_return_are_counted_once() {
     assert_eq!(unread(&m), 1);
     tell(&mut m, Event::Message(message(23)));
     assert_eq!(unread(&m), 2);
+}
+
+/// Telegram may have counted it already in what it said about the chat.
+#[test]
+fn a_repeated_message_which_nobody_can_count_asks_for_the_number() {
+    let mut m = listed();
+    m.timelines.clear();
+    let peer = PeerId(4);
+    let message = |id| super::freeze::message(peer, id);
+    let ticket = back(&mut m);
+    folders(&mut m, ticket);
+    let mut row = same(&m, 4);
+    row.0.top_message = MessageId(25);
+    row.0.read_inbox_max_id = MessageId(22);
+    (row.0.unread, row.1) = (2, BEFORE + 25);
+    let others = [1, 2, 3, 5, 6].map(|peer| same(&m, peer));
+    page(&mut m, [vec![row.clone()], others.to_vec()].concat(), false);
+    for id in [23, 25] {
+        tell(&mut m, Event::RecoveredMessage(message(id)));
+    }
+    let read = Event::Inbox {
+        peer,
+        through: MessageId(22),
+        unread: 2,
+    };
+    tell(&mut m, read);
+    tell(&mut m, Event::RecoveredMessage(message(32)));
+    assert_eq!(m.dialog(peer).unwrap().unread, 2);
+    let (ticket, peers) = asked_after(&mut m, 60).unwrap();
+    assert_eq!(peers, [peer]);
+    row.0.top_message = MessageId(32);
+    (row.0.unread, row.1) = (3, 1_700_000_000 + 32);
+    chats(&mut m, ticket, vec![row]);
+    assert_eq!(m.dialog(peer).unwrap().unread, 3);
+    assert!(asked_after(&mut m, 600).is_none());
 }
 
 #[test]

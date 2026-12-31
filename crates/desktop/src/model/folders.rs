@@ -150,8 +150,12 @@ impl Plan {
         {
             want.last = Some(message.clone());
         }
-        // It is worth one more attempt.
-        if self.chats.refused() && self.chats.0.is_none() {
+        self.once_more(now);
+    }
+
+    /// News is worth one more attempt after the last one.
+    fn once_more(&mut self, now: Instant) {
+        if self.gave_up() {
             self.chats.0 = now.checked_add(PAUSE);
         }
     }
@@ -227,7 +231,12 @@ impl Plan {
 
     /// Telegram does not show this chat, or no attempt to ask for it is left.
     pub(super) fn given_up(&self, peer: PeerId) -> bool {
-        self.settled.contains(&peer) || self.chats.refused() && self.chats.0.is_none()
+        self.settled.contains(&peer) || self.gave_up()
+    }
+
+    /// No attempt to ask for any chat is left.
+    fn gave_up(&self) -> bool {
+        self.chats.refused() && self.chats.0.is_none()
     }
 
     /// No attempt is left. Only the user, a change or a new connection helps.
@@ -474,7 +483,15 @@ impl Model {
     /// is read by itself, because its row belongs above the others now.
     pub(super) fn want_chat(&mut self, peer: PeerId, message: Option<&Message>) {
         let plan = &mut self.folders.plan;
-        if !self.indices.contains_key(&peer) && self.dialogs.len() + plan.wanted.len() < MAX_DIALOGS
+        if self.untold.contains(&peer) {
+            // The chat exists, whatever an answer since the return has said.
+            if message.is_some() && !plan.sent.contains(&peer) {
+                plan.settled.remove(&peer);
+                self.folders.order.outdated.insert(peer);
+                plan.once_more(Instant::now());
+            }
+        } else if !self.indices.contains_key(&peer)
+            && self.dialogs.len() + plan.wanted.len() < MAX_DIALOGS
         {
             plan.want(peer, message, Instant::now());
         }
@@ -533,12 +550,19 @@ impl Model {
     }
 
     /// The person wants the messages of a chat which Telegram has not described.
+    /// If nobody asks about it by himself any more, this is a new attempt.
     pub(super) fn describe_again(&mut self, peer: PeerId) {
-        if let Some(t) = self.timelines.get_mut(&peer)
-            && std::mem::take(&mut t.older.failed)
-        {
-            self.folders.plan.settled.remove(&peer);
-            self.folders.order.outdated.insert(peer);
+        let plan = &mut self.folders.plan;
+        let outdated = &mut self.folders.order.outdated;
+        if plan.gave_up() {
+            plan.chats = Default::default();
+        } else if outdated.contains(&peer) {
+            return;
+        }
+        plan.settled.remove(&peer);
+        outdated.insert(peer);
+        if let Some(t) = self.timelines.get_mut(&peer) {
+            t.older.failed = false;
         }
     }
 
@@ -665,10 +689,13 @@ impl Model {
         for peer in known {
             self.told(peer);
         }
-        // Nobody tells more about an open chat which was left out or refused.
-        for peer in asked {
-            let silent = self.untold.contains(&peer) && self.is_open(peer);
-            if !silent || self.folders.order.outdated.contains(&peer) {
+        // Nobody tells more about an open chat which was left out or refused,
+        // or about any chat after the last attempt.
+        let gave_up = self.folders.plan.gave_up();
+        for peer in [self.primary, self.secondary].into_iter().flatten() {
+            let waits = self.folders.order.outdated.contains(&peer);
+            let over = gave_up || asked.contains(&peer) && !waits;
+            if !over || !self.untold.contains(&peer) {
                 continue;
             }
             if peer.0 > 0 {

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 mod any_order;
 mod correction;
 mod holes;
+mod refused;
 
 const PEER: PeerId = PeerId(2);
 const OTHER: PeerId = PeerId(3);
@@ -42,6 +43,7 @@ struct Stand {
     /// What Telegram has.
     server: BTreeMap<i32, Message>,
     time: f64,
+    width: f32,
     shapes: Vec<egui::epaint::ClippedShape>,
     headings: Vec<String>,
     /// How long the window waits for the next frame if nothing happens.
@@ -66,6 +68,7 @@ fn stand(newest: i32) -> Stand {
         m,
         server: (1..=newest).map(|id| (id, message(id))).collect(),
         time: 0.,
+        width: 1000.,
         shapes: vec![],
         headings: vec![],
         sleep: Duration::ZERO,
@@ -81,7 +84,7 @@ impl Stand {
         let input = egui::RawInput {
             focused: true,
             time: Some(self.time),
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 700.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 700.))),
             events,
             ..Default::default()
         };

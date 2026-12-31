@@ -388,7 +388,7 @@ impl Model {
     }
 
     /// Take the waiting rows of this folder out before its next page. The
-    /// caller puts every one of them back and restores the indices.
+    /// caller puts every one of them back.
     pub(super) fn lift_found(&mut self, archived: bool, page: &[Dialog]) -> Vec<Dialog> {
         let apart = &mut self.contacts.apart;
         if apart.is_empty() {
@@ -415,9 +415,13 @@ impl Model {
             })
             .collect();
         for row in &found {
-            self.indices.remove(&row.peer);
             // The view must not travel behind the new page with its first row.
             self.dialog_anchor.take_if(|anchor| anchor.peer == row.peer);
+        }
+        if !found.is_empty() {
+            // The page looks for the rows of the last connection by them.
+            let rows = self.dialogs.iter().enumerate();
+            self.indices = rows.map(|(i, row)| (row.peer, i)).collect();
         }
         found
     }
