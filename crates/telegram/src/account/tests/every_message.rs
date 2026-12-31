@@ -923,4 +923,22 @@ async fn the_chat_list_describes_a_last_message_without_text() {
     let shown: Vec<_> = dialogs.iter().map(|d| d.preview.as_str()).collect();
     let expected: Vec<_> = cases.iter().map(|(_, line)| *line).collect();
     assert_eq!(shown, expected);
+    // The list hides names and removes an expired line without the row.
+    let heads = dialogs.iter().map(|d| d.head);
+    let facts: Vec<_> = heads
+        .map(|h| (h.service, h.expires.is_some(), h.counts))
+        .collect();
+    assert_eq!(
+        facts,
+        [
+            (false, false, true),
+            (false, false, true),
+            (true, false, true),
+            (false, true, true)
+        ]
+    );
+    let e::Message::Message(last) = &cases[3].0 else {
+        unreachable!()
+    };
+    assert_eq!(dialogs[3].head.expires, row(last.clone()).extra.expires);
 }

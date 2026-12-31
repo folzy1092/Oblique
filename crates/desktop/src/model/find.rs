@@ -77,6 +77,7 @@ impl Timeline {
         messages.retain(|r| r.peer == peer && r.id.0 > 0);
         messages.sort_unstable_by_key(|r| std::cmp::Reverse(r.id.0));
         messages.dedup_by_key(|r| r.id);
+        self.agree(&mut messages);
         match intent {
             Find::First => self.search.offsets.clear(),
             Find::Older => {
@@ -95,7 +96,7 @@ impl Timeline {
                 if !self
                     .results
                     .iter()
-                    .any(|r| r.id == id && r.text == row.text)
+                    .any(|r| r.id == id && r.text == row.text && r.extra == row.extra)
                 {
                     self.results.retain(|r| r.id != id);
                     self.search.unavailable = true;

@@ -24,7 +24,7 @@ mod mute_change;
 mod notify_defaults;
 pub use calls::IncomingCall;
 pub use contacts::Contact;
-pub use content::{Extra, Kind, Once};
+pub use content::{Extra, Head, Kind, Once};
 pub use documents::{Document, DocumentKind};
 pub use group_create::{
     GroupCreation, MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, NewGroup, NotAdded, group_title,
@@ -731,6 +731,7 @@ pub struct Dialog {
     pub peer: PeerId,
     pub title: String,
     pub preview: String,
+    pub head: Head,
     pub top_message: MessageId,
     pub read_inbox_max_id: MessageId,
     pub unread: u32,

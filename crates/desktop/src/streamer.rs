@@ -287,6 +287,12 @@ impl Streamer {
         }
     }
 
+    /// For a line of the chat list which can name anyone. A person's type is
+    /// not known there, so one hidden type hides them all.
+    pub fn names(self) -> bool {
+        self.on() && self.switch(FULL | NAMES)
+    }
+
     /// For the names of authors inside a group. Their type is not known there,
     /// and an anonymous administrator writes as the group itself, so one hidden
     /// type hides them all.

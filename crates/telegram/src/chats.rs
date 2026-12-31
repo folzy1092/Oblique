@@ -429,8 +429,8 @@ pub(crate) fn project_dialogs(
         };
         // A malformed last message costs its line, not the whole list.
         let row = content::row(message, None, &people, owner).ok().flatten();
-        let preview = row.map(|row| row.preview()).unwrap_or_default();
-        latest.insert(key, (date, preview));
+        let line = row.map(|row| (row.preview(), row.head()));
+        latest.insert(key, (date, line.unwrap_or_default()));
     }
     let mut result: Vec<Dialog> = Vec::with_capacity(dialogs.len());
     let mut anchors = Vec::new();
@@ -447,7 +447,7 @@ pub(crate) fn project_dialogs(
             return Err(Failure::Protocol);
         }
         let peer = peer_id(&dialog.peer)?;
-        let (date, preview) = latest
+        let (date, (preview, head)) = latest
             .remove(&(peer, dialog.top_message))
             .unwrap_or_default();
         if !last && !dialog.pinned && dialog.top_message > 0 && date > 0 {
@@ -475,6 +475,7 @@ pub(crate) fn project_dialogs(
         result.push(Dialog {
             peer,
             title,
+            head,
             preview: if group.as_deref().is_some_and(GroupInfo::hide_preview) {
                 String::new()
             } else {

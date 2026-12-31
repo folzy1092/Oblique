@@ -779,6 +779,7 @@ fn debug_output_names_nobody() {
         top_message: MessageId(70),
         read_inbox_max_id: MessageId(70),
         unread: 0,
+        head: Default::default(),
         unread_mark: None,
         pinned: false,
         mute: crate::dialog_mute::DialogMute::Unknown,

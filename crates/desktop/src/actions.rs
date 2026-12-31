@@ -46,6 +46,7 @@ impl Change {
         row.outgoing
             && matches!(row.text_kind, TextKind::Plain | TextKind::Acknowledged)
             && row.document.is_none()
+            && crate::chats::content::free(row)
             && row.id.0 > 0
             && (operation != Operation::Delete || row.peer.0 > -1_000_000_000_000)
     }

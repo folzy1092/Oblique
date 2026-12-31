@@ -183,6 +183,7 @@ async fn queued_continuation_does_not_query_a_revoked_group() {
         read_inbox_max_id: MessageId(0),
         top_message: MessageId(201),
         unread: 0,
+        head: Default::default(),
         unread_mark: None,
         mute: crate::dialog_mute::DialogMute::Unknown,
         pinned: false,

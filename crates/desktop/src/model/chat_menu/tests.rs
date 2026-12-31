@@ -252,6 +252,7 @@ fn listed(id: i64) -> Dialog {
         top_message: MessageId(4),
         read_inbox_max_id: MessageId(4),
         unread: 0,
+        head: Default::default(),
         unread_mark: Some(false),
         pinned: false,
         mute: oblique_telegram::dialog_mute::DialogMute::Unknown,

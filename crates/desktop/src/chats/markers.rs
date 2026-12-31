@@ -6,11 +6,11 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use oblique_telegram::{GroupInfo, Message, MessageId, PeerId};
 
 pub fn may_copy(peer: PeerId, group: Option<&GroupInfo>) -> bool {
-    // The transport already filters TTL, protected and restricted rows.
-    // Require a current full group record for the separate chat-level flag.
+    // Whether the chat allows it. A single message can forbid it by itself,
+    // so everything that takes a text also asks `content::free`.
     match group {
         None => peer.0 > 0,
-        Some(info) => !info.hide_preview(),
+        Some(info) => info.may_copy(),
     }
 }
 
@@ -57,7 +57,7 @@ fn boundary(
     let date = day(row.date, zone)
         .filter(|date| previous.map_or(complete, |before| day(before.date, zone) != Some(*date)));
     // Do not invent a boundary when the preceding page has not loaded.
-    let unread = !row.outgoing
+    let unread = row.counts()
         && read.is_some_and(|id| {
             id.0 >= 0 && row.id.0 > id.0 && previous.map_or(complete, |prev| prev.id.0 <= id.0)
         });

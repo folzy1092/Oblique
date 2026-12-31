@@ -23,6 +23,17 @@ pub struct Extra {
     pub scheduled: bool,
 }
 
+/// What the chat list has to know about the last message besides its preview.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Head {
+    /// The date, by the server's clock, at which the preview has to be gone.
+    pub expires: Option<i32>,
+    /// A service line, which can name people and the chat.
+    pub service: bool,
+    /// `Message::counts`.
+    pub counts: bool,
+}
+
 /// A one-time attachment is never opened here.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Once {
@@ -178,6 +189,14 @@ impl Kind {
         }
     }
 
+    /// Only this line may stand for the message. Its content stays closed.
+    pub fn withheld(&self) -> bool {
+        matches!(
+            self,
+            Self::Once { .. } | Self::Paid | Self::Story | Self::Unavailable
+        )
+    }
+
     fn details(&self) -> &str {
         match self {
             Self::Audio { name } | Self::File { name } | Self::Contact { name } => name,
@@ -221,6 +240,14 @@ impl Message {
             result.extend(text);
         }
         result.chars().take(PREVIEW).collect()
+    }
+
+    pub fn head(&self) -> Head {
+        Head {
+            expires: self.extra.expires,
+            service: matches!(self.extra.kind, Kind::Service(_)),
+            counts: self.counts(),
+        }
     }
 
     /// Whether it adds one to the number of unread messages while it lies

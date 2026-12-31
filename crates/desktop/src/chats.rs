@@ -1,6 +1,7 @@
 mod bubbles;
 mod calls;
 mod chat_menu;
+pub(crate) mod content;
 mod details;
 pub(crate) use details::forget_filter;
 mod dialog_mute;
@@ -727,7 +728,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         );
                     }
                     painter.set_clip_rect(preview_clip);
-                    if hide.text {
+                    if hide.text || d.head.service && p.streamer.names() {
                         streamer::line(&painter, pos2(x, center.y + 12.), 0.66, p.muted);
                         continue;
                     }
@@ -986,9 +987,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         });
     if t.rows.is_empty() && !t.loading {
         let empty = if t.end {
-            "Нет доступных текстовых сообщений"
+            "Здесь пока нет сообщений"
         } else {
-            "В загруженной части истории нет текста"
+            "В загруженной части истории нет сообщений"
         };
         ui.label(RichText::new(empty).color(p.muted));
     }
@@ -1074,39 +1075,26 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 ui.painter()
                     .layout_no_wrap(suffix, FontId::proportional(11.5), colors.stamp);
             let space = stamp.size().x + 39.;
-            let label = match &message.document {
-                Some(file) => format!(
-                    "{} · {} Б · {}{}{}",
-                    file.name(),
-                    file.size(),
-                    if file.kind() == oblique_telegram::DocumentKind::Text {
-                        "Сохранить…"
-                    } else {
-                        "Посмотреть изображение"
-                    },
-                    if message.text.is_empty() { "" } else { "\n" },
-                    message.text
-                ),
-                None => message.text.clone(),
-            };
-            let galley = ui.painter().layout(
-                label,
-                FontId::proportional(15.),
-                colors.text,
-                (bubble_width - space).max(70.),
-            );
+            // A service line stands in the middle, without a bubble or a time.
+            let service = content::service(message);
+            let veiled = content::veiled(message, hide.text, &p);
+            let galley = content::layout(ui, message, colors, &p, bubble_width - space);
             let upper = edge;
             edge = markers.before(t.rows.get(index + 1), Some(message));
             let name = bubbles::name(ui, message, upper.joined, bubble_width - 26., &p);
             let name_size = name.as_ref().map_or(Vec2::ZERO, |n| n.size());
-            let size = vec2(
-                (galley.size().x + space)
-                    .max(name_size.x + 26.)
-                    .min(bubble_width),
-                (name_size.y + galley.size().y + 18.)
-                    .max(heights::BODY)
-                    .ceil(),
-            );
+            let size = if service {
+                galley.size() + content::PILL
+            } else {
+                vec2(
+                    (galley.size().x + space)
+                        .max(name_size.x + 26.)
+                        .min(bubble_width),
+                    (name_size.y + galley.size().y + 18.)
+                        .max(heights::BODY)
+                        .ceil(),
+                )
+            };
             // MawGram 005e8da8, Message::marginTop/marginBottom and chat.style.
             // The same inset positions the paint, hit rectangle and scroll row.
             let header = markers.show(ui, base + vec2(0., top), upper.title);
@@ -1147,7 +1135,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     t.restore = true;
                 }
             }
-            let x = if message.outgoing {
+            let x = if service {
+                base.x + (ui.available_width() - size.x) * 0.5
+            } else if message.outgoing {
                 base.x + ui.available_width() - size.x - 8.
             } else {
                 base.x + 7.
@@ -1173,7 +1163,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             }
             // A correcting pass can briefly expose a later message. Only
             // acknowledge rows once the requested position has settled.
-            if !message.outgoing && !t.restore {
+            if message.counts() && !t.restore {
                 last = Some(message.id);
             }
             let response = ui.interact(
@@ -1184,7 +1174,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             response.widget_info(|| {
                 // Every row names its author here, not only the first one.
                 let author = message.byline.author.as_ref();
-                let text = if hide.text {
+                let text = if veiled {
                     "Скрытое сообщение"
                 } else {
                     galley.text()
@@ -1288,7 +1278,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     link_id = Some(message.id);
                     ui.close();
                 }
-                if can_copy && !message.text.is_empty() && ui.button("Копировать").clicked()
+                if can_copy
+                    && content::free(message)
+                    && !message.text.is_empty()
+                    && ui.button("Копировать").clicked()
                 {
                     ui.ctx().copy_text(message.text.clone());
                     ui.close();
@@ -1298,6 +1291,17 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 && message.text_kind != oblique_telegram::TextKind::Poll
             {
                 clicked = Some((index, response));
+            }
+            if service {
+                content::pill(
+                    ui,
+                    bubble,
+                    galley,
+                    veiled,
+                    highlighted == Some(message.id.0),
+                    &p,
+                );
+                continue;
             }
             bubbles::shape(message, upper.joined, edge.joined, p.bubble_radius, theme).paint(
                 ui.painter(),
@@ -1311,7 +1315,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 painter.galley(origin, name, colors.text);
             }
             let origin = origin + vec2(0., name_size.y);
-            if hide.text {
+            if veiled {
                 streamer::lines(&painter, origin, &galley, colors.text);
             } else {
                 painter.galley(origin, galley, colors.text);

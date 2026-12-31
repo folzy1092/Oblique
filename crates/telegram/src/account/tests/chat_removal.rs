@@ -277,6 +277,7 @@ async fn a_channel_is_left_and_nothing_known_about_it_survives() {
             top_message: MessageId(1),
             read_inbox_max_id: MessageId(0),
             unread: 0,
+            head: Default::default(),
             unread_mark: Some(true),
             pinned: false,
             mute: DialogMute::Explicit(MuteSetting::Forever),

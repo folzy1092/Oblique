@@ -87,7 +87,7 @@ impl Targets {
             && let Event::Groups(groups) = event
             && groups
                 .iter()
-                .any(|(id, info)| *id == peer && info.hide_preview())
+                .any(|(id, info)| *id == peer && !info.may_copy())
         {
             self.consumed_edit = None;
         }

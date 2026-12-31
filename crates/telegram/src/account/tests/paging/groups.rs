@@ -176,6 +176,7 @@ fn a_later_page_takes_the_mute_away_and_never_gives_it_back() {
         read_inbox_max_id: MessageId(0),
         top_message: MessageId(1),
         unread: 0,
+        head: Default::default(),
         unread_mark: None,
         mute: crate::dialog_mute::DialogMute::Unknown,
         pinned: false,
@@ -223,6 +224,9 @@ fn a_later_page_takes_the_mute_away_and_never_gives_it_back() {
             assert!(loaded.watch(&[row(&first)]).is_none());
             assert!(loaded.restrict_page(peer, &[first.into()]).is_none());
             assert!(loaded.can_mute(peer));
+            // But the end of the access is one, although copying was closed.
+            assert!(loaded.watch(&[row(&left)]).is_some());
+            assert!(matches!(loaded.get(peer), Some(GroupInfo::Left)));
         }
         // The objects of a history page say the same.
         let mut loaded = crate::groups::Loaded::default();
@@ -309,7 +313,8 @@ async fn same_bare_id_keeps_user_group_and_forum_rights_separate() {
         dialogs[4].group.as_deref(),
         Some(GroupInfo::Partial)
     ));
-    assert!(dialogs[3].preview.is_empty() && dialogs[4].preview.is_empty());
+    // A protected group can be read, also in the list. An unclear one cannot.
+    assert!(!dialogs[3].preview.is_empty() && dialogs[4].preview.is_empty());
     let record = vault.load(account.id, Record::Session).unwrap().unwrap();
     let encoded = std::str::from_utf8(&record).unwrap();
     for value in [

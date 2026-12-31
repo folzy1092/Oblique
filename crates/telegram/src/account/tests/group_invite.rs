@@ -209,6 +209,7 @@ fn row(peer: PeerId, group: &e::Chat) -> crate::Dialog {
         top_message: MessageId(1),
         read_inbox_max_id: MessageId(1),
         unread: 0,
+        head: Default::default(),
         unread_mark: None,
         pinned: false,
         mute: crate::dialog_mute::DialogMute::Unknown,
