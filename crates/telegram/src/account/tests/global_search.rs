@@ -22,6 +22,10 @@ fn posted(channel_id: i64, id: i32) -> e::Message {
     at(t::PeerChannel { channel_id }, id, |_| ())
 }
 
+fn grouped(chat_id: i64, id: i32) -> e::Message {
+    at(t::PeerChat { chat_id }, id, |_| ())
+}
+
 fn channel(id: i64, change: impl FnOnce(&mut t::Channel)) -> e::Chat {
     let mut bare = vec![0; 8];
     bare.extend_from_slice(&id.to_le_bytes());
@@ -82,6 +86,16 @@ fn found(event: Event) -> (u64, Vec<crate::FoundMessage>, End) {
         } => (request, rows, end),
         _ => panic!("no answer of the search"),
     }
+}
+
+/// The numbers of the shown messages, and whether there were others.
+fn shown(events: &mut mpsc::Receiver<Event>) -> (Vec<i32>, bool) {
+    let mut told = std::iter::from_fn(|| events.try_recv().ok());
+    let answer = told.find_map(|event| match event {
+        Event::GlobalSearch { rows, hidden, .. } => Some((ids(&rows), hidden)),
+        _ => None,
+    });
+    answer.expect("an answer of the search")
 }
 
 fn ids(rows: &[crate::FoundMessage]) -> Vec<i32> {
@@ -352,6 +366,7 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
         // An answer which cannot be read is no error of the transport.
         Ok(vec![1, 2, 3]),
         Ok(own(60, Some(13))),
+        // Telegram does not take the place where the last page has ended.
         Err(Failure::Denied),
         Ok(own(70, Some(14))),
         // An answer which does not come would end the connection as well.
@@ -359,6 +374,7 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
         Ok(own(80, Some(15))),
         // Somebody else as the owner of this account.
         Ok(owned_by(9)),
+        Err(Failure::Denied),
         Ok(own(110, None)),
     ];
     let (tx, commands) = mpsc::channel(8);
@@ -416,7 +432,7 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
             (30, Ok((vec![], End::Partial))),
             (40, Ok((vec![], End::Complete))),
             (50, Err(Failure::Unsupported)),
-            (60, Err(Failure::Denied)),
+            (60, Ok((vec![], End::Partial))),
             (70, Err(Failure::Slow)),
             (80, Err(Failure::Unsupported)),
         ] {
@@ -426,6 +442,7 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
             assert_eq!(rows, [first]);
             assert_eq!(answer(Some(next)).await, second);
         }
+        assert_eq!(answer(None).await, Err(Failure::Denied));
         assert_eq!(answer(None).await, Ok((vec![110], End::Complete)));
     };
     tokio::select! {
@@ -443,6 +460,86 @@ fn gone(channel_id: i64) -> UpdatesLike {
         date: 6,
         seq: 0,
     }))
+}
+
+fn lost(events: &mut mpsc::Receiver<Event>) -> bool {
+    let mut told = std::iter::from_fn(|| events.try_recv().ok());
+    told.any(|event| {
+        matches!(event, Event::Groups(groups)
+            if matches!(&groups[..], [(peer, info)] if *peer == number(71) && info.lost(*peer)))
+    })
+}
+
+/// Telegram does not show this channel any more.
+fn closed() -> e::Chat {
+    channel(71, |c| {
+        (c.restricted, c.restriction_reason) = (true, Some(vec![]));
+    })
+}
+
+/// The direct messages of a channel are no ordinary group, and a reduced record
+/// says little. Only the search has brought these chats.
+#[tokio::test]
+async fn the_loss_of_a_found_chat_is_told_whatever_its_record_was() {
+    let records = || {
+        [
+            channel(71, |c| c.monoforum = true),
+            channel(71, |c| c.min = true),
+        ]
+    };
+    let one = |chat| (SEARCH, Ok(page(vec![posted(71, 9)], None, vec![chat])));
+    for record in records() {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut c = authorized_fixture(&a, scripted(vec![one(record)])).await;
+        c.command(ask(1, None, &Arc::new(()))).await.unwrap();
+        assert_eq!(shown(&mut events), (vec![9], false));
+        c.process(Input::Update(Box::new(gone(71)))).await.unwrap();
+        assert!(lost(&mut events), "by an update");
+    }
+    for record in records() {
+        // A later page can be the first to say it.
+        let script = scripted(vec![one(record), one(closed())]);
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut c = authorized_fixture(&a, script).await;
+        c.command(ask(1, None, &Arc::new(()))).await.unwrap();
+        assert!(!lost(&mut events));
+        c.command(ask(2, None, &Arc::new(()))).await.unwrap();
+        assert!(lost(&mut events), "by another answer");
+    }
+}
+
+/// Its reduced record in the answer does not say that it is closed.
+#[tokio::test]
+async fn a_chat_which_is_known_as_closed_gives_no_rows() {
+    let reduced = channel(71, |c| c.min = true);
+    let peer = t::PeerChannel { channel_id: 71 };
+    let script = scripted(vec![
+        list(peer.into(), closed()),
+        (SEARCH, Ok(page(vec![posted(71, 9)], None, vec![reduced]))),
+    ]);
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, script).await;
+    let archived = false;
+    c.command(Command::Dialogs { archived }).await.unwrap();
+    c.command(ask(1, None, &Arc::new(()))).await.unwrap();
+    assert_eq!(shown(&mut events), (vec![], true));
+}
+
+/// The list describes the group fully, and then its settings can be changed.
+#[tokio::test]
+async fn a_reduced_record_of_a_found_chat_does_not_hold_back_the_list() {
+    let peer = t::PeerChannel { channel_id: 71 };
+    let reduced = channel(71, |c| (c.min, c.noforwards) = (true, true));
+    let script = scripted(vec![
+        (SEARCH, Ok(page(vec![posted(71, 9)], None, vec![reduced]))),
+        list(peer.into(), channel(71, |_| ())),
+    ]);
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, script).await;
+    c.command(ask(1, None, &Arc::new(()))).await.unwrap();
+    let archived = false;
+    c.command(Command::Dialogs { archived }).await.unwrap();
+    assert!(c.groups.can_mute(number(71)));
 }
 
 #[tokio::test]
@@ -484,7 +581,7 @@ async fn revoked_retry_boundary_is_terminal_partial_without_rpc() {
     let news = Input::Update(Box::new(gone(71)));
     c.process(news).await.unwrap();
     assert!(matches!(events.try_recv(), Ok(Event::Groups(groups))
-        if matches!(&groups[..], [(peer, info)] if *peer == number(71) && info.lost())));
+        if matches!(&groups[..], [(peer, info)] if *peer == number(71) && info.lost(*peer))));
     c.command(ask(2, Some(next), &lease)).await.unwrap();
     let (_, rows, end) = found(events.try_recv().unwrap());
     assert!(rows.is_empty() && end == End::Partial);
@@ -497,6 +594,81 @@ async fn raw_transport_protocol_remains_an_account_failure() {
     let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, refused)])).await;
     let result = c.command(ask(1, None, &Arc::new(()))).await;
     assert_eq!(result, Err(Failure::Protocol));
+}
+
+/// An ordinary group, which has no access hash.
+fn group(id: i64, change: impl FnOnce(&mut t::Chat)) -> e::Chat {
+    let mut chat = t::Chat {
+        creator: false,
+        left: false,
+        deactivated: false,
+        call_active: false,
+        call_not_empty: false,
+        noforwards: false,
+        id,
+        title: "Поход".into(),
+        photo: e::ChatPhoto::Empty,
+        participants_count: 12,
+        date: 1,
+        version: 1,
+        migrated_to: None,
+        admin_rights: None,
+        default_banned_rights: None,
+    };
+    change(&mut chat);
+    chat.into()
+}
+
+/// The list with this chat alone.
+fn list(peer: e::Peer, chat: e::Chat) -> (u32, Result<Vec<u8>, RpcFailure>) {
+    let mut page = paging::slice(1..=1);
+    let e::Dialog::Dialog(dialog) = &mut page.dialogs[0] else {
+        unreachable!()
+    };
+    (dialog.peer, dialog.top_message) = (peer.clone(), 9);
+    page.messages = vec![at(peer, 9, |_| ())];
+    page.chats = vec![chat];
+    let page = e::messages::Dialogs::Slice(page).to_bytes();
+    (f::messages::GetDialogs::CONSTRUCTOR_ID, Ok(page))
+}
+
+/// Such a group stays in the list, where it can be opened, so its messages are
+/// found as well. Nothing is shown of one which has removed the account, but
+/// it can be named as the end of the page all the same.
+#[tokio::test]
+async fn the_search_goes_on_behind_a_group_which_the_account_is_not_in() {
+    let peer = || e::Peer::from(t::PeerChat { chat_id: 44 });
+    let left = group(44, |c| c.left = true);
+    let removed = t::ChatForbidden {
+        id: 44,
+        title: "Поход".into(),
+    };
+    for (chat, first) in [
+        (left, (vec![10, 9], false)),
+        (removed.into(), (vec![10], true)),
+    ] {
+        let rows = vec![private(5, 10), grouped(44, 9)];
+        let script = scripted(vec![
+            list(peer(), chat.clone()),
+            (SEARCH, Ok(page(rows, Some(7), vec![chat]))),
+            (SEARCH, Ok(page(vec![private(5, 8)], None, vec![]))),
+        ]);
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut c = authorized_fixture(&a, script).await;
+        let archived = false;
+        c.command(Command::Dialogs { archived }).await.unwrap();
+        assert!(c.groups.get(PeerId(-44)).is_some());
+        let lease = Arc::new(());
+        c.command(ask(1, None, &lease)).await.unwrap();
+        assert_eq!(shown(&mut events), first);
+        let next = Cursor {
+            rate: 7,
+            peer: PeerId(-44),
+            id: MessageId(9),
+        };
+        c.command(ask(2, Some(next), &lease)).await.unwrap();
+        assert_eq!(shown(&mut events), (vec![8], false));
+    }
 }
 
 /// Another person's message is deleted while its page is on the way. The window

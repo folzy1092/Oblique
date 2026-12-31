@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The search over all chats in the account worker.
 use super::Connected;
-use crate::{Event, Failure, GlobalSearchCursor, GroupInfo, global_search};
+use crate::{Event, Failure, GlobalSearchCursor, global_search};
 use std::{
     sync::Weak,
     time::{Instant, SystemTime},
@@ -18,8 +18,12 @@ impl Connected<'_> {
         archive: bool,
         ticket: &Weak<()>,
     ) -> Result<(), Failure> {
-        let last = after.and_then(|after| self.groups.get(after.peer));
-        let page = if last.is_some_and(GroupInfo::lost) {
+        // Without access the place in a channel cannot be named any more. A
+        // group has no such secret.
+        let last = after.map(|after| after.peer);
+        let last = last.filter(|last| last.0 < -1_000_000_000_000);
+        let lost = |last| self.groups.get(last).is_some_and(|group| group.lost(last));
+        let page = if last.is_some_and(lost) {
             Ok(global_search::Page::cut())
         } else {
             let names = &mut self.targets.names;
@@ -34,7 +38,7 @@ impl Connected<'_> {
             }
         };
         self.visits().await?;
-        let page = page.map_err(|error| match error {
+        let mut page = page.map_err(|error| match error {
             // A later command finds a dead connection. This one can be asked
             // for again.
             Failure::Timeout => Failure::Slow,
@@ -44,10 +48,15 @@ impl Connected<'_> {
             self.group_update(event, self.mutes.stamp(SystemTime::now(), Instant::now()))
                 .await?;
         }
+        // A reduced record in the answer does not say that the chat is closed.
+        let all = page.rows.len();
+        let groups = &self.groups;
+        page.rows
+            .retain(|row| !groups.unavailable(row.message.peer));
         self.account
             .emit(Event::GlobalSearch {
                 request,
-                hidden: page.hidden,
+                hidden: page.hidden || page.rows.len() < all,
                 rows: page.rows,
                 end: page.end,
                 count: page.count,

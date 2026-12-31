@@ -12,6 +12,7 @@ const SCOPE: Scope = Scope {
     generation: 1,
 };
 const CHANNEL: i64 = -1_000_000_000_077;
+const GROUP: i64 = -900_001;
 /// Long after every clock of a test machine.
 const LATER: i32 = i32::MAX - 60;
 
@@ -304,25 +305,26 @@ fn deleted_messages_leave_the_results_and_channels_count_for_themselves() {
 
 #[test]
 fn a_chat_which_is_lost_takes_its_rows_along() {
-    let left = |info: GroupInfo| Event::Groups(vec![(PeerId(CHANNEL), info.into())]);
-    let removed = |result| Event::ChatRemoved {
-        request: 1,
-        peer: PeerId(CHANNEL),
-        result,
-    };
-    for (event, stays) in [
-        (left(GroupInfo::Left), false),
-        (left(GroupInfo::Unavailable), false),
-        (left(GroupInfo::Migrated), true),
-        (removed(Ok(true)), false),
-        (removed(Ok(false)), true),
-        (removed(Err(Failure::Busy)), true),
+    // A left group stays in the list, where it can be read. A channel does not.
+    for (peer, info, stays) in [
+        (CHANNEL, GroupInfo::Left, false),
+        (CHANNEL, GroupInfo::Unavailable, false),
+        (CHANNEL, GroupInfo::Migrated, true),
+        (GROUP, GroupInfo::Left, true),
+        (GROUP, GroupInfo::Unavailable, false),
     ] {
-        let mut m = results();
-        m.ingest(SCOPE, event);
-        assert_eq!(keys(&m).contains(&(CHANNEL, 3)), stays);
-        assert_eq!(keys(&m)[..2], [(1, 3), (2, 7)]);
+        let mut m = model();
+        let request = search(&mut m, "чай");
+        let rows = vec![found(1, 3), found(peer, 3)];
+        answer(&mut m, request, rows, GlobalSearchEnd::Complete);
+        m.ingest(SCOPE, Event::Groups(vec![(PeerId(peer), info.into())]));
+        assert_eq!(keys(&m).contains(&(peer, 3)), stays);
+        assert_eq!(keys(&m)[0], (1, 3));
+        assert_eq!(m.global_search.hidden, !stays);
     }
+    let mut m = results();
+    m.forget_chat(PeerId(2));
+    assert_eq!(keys(&m), [(1, 3), (CHANNEL, 3)]);
 }
 
 #[test]
@@ -331,7 +333,7 @@ fn a_gap_takes_only_the_rows_of_its_chat_and_a_new_history_all_of_them() {
     let peer = Some(PeerId(CHANNEL));
     m.ingest(SCOPE, Event::HistoryReset { peer });
     assert_eq!(keys(&m), [(1, 3), (2, 7)]);
-    assert!(matches!(m.global_search.stage, Stage::Partial));
+    assert!(m.global_search.hidden, "nobody may think that this is all");
     m.ingest(SCOPE, Event::HistoryReset { peer: None });
     assert_eq!(keys(&m), []);
     assert!(matches!(m.global_search.stage, Stage::Outdated));
@@ -358,6 +360,22 @@ fn an_event_during_a_request_does_not_end_the_search() {
     assert_eq!(keys(&m), [(1, 3)]);
     m.ingest(SCOPE, Event::Deleted { peer: None, ids });
     assert_eq!(keys(&m), []);
+}
+
+/// The second page alone would look like everything there is.
+#[test]
+fn a_new_history_during_the_next_page_makes_the_search_out_of_date() {
+    let mut m = model();
+    let request = search(&mut m, "чай");
+    let end = GlobalSearchEnd::More(next(1, 3));
+    answer(&mut m, request, vec![found(1, 3)], end);
+    m.search_on();
+    let request = asked(&mut m).0;
+    m.ingest(SCOPE, Event::HistoryReset { peer: None });
+    let end = GlobalSearchEnd::Complete;
+    answer(&mut m, request, vec![found(2, 7)], end);
+    assert_eq!(keys(&m), []);
+    assert!(matches!(m.global_search.stage, Stage::Outdated));
 }
 
 #[test]

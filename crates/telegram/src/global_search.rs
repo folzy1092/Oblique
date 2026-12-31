@@ -4,7 +4,7 @@
 //! page is asked for by a person, and the window sends back where the last one
 //! ended, so nothing about a search is kept here.
 use crate::{
-    Failure, FoundMessage, GlobalSearchCursor, GlobalSearchEnd, GroupInfo, Kind, MessageId,
+    Failure, FoundMessage, GlobalSearchCursor, GlobalSearchEnd, Kind, MessageId,
     authors::Names,
     chats::{self, PrivateRestrictions},
     wire::Wire,
@@ -76,13 +76,16 @@ pub(crate) async fn page(
     };
     let answer = wire.invoke_apart(&request).await;
     request.q.zeroize();
-    let (messages, users, chats, rate, count) = match answer? {
-        e::messages::Messages::Messages(m) => (m.messages, m.users, m.chats, None, None),
-        e::messages::Messages::Slice(m) => {
+    let (messages, users, chats, rate, count) = match answer {
+        Ok(e::messages::Messages::Messages(m)) => (m.messages, m.users, m.chats, None, None),
+        Ok(e::messages::Messages::Slice(m)) => {
             let count = usize::try_from(m.count).ok().filter(|_| !m.inexact);
             (m.messages, m.users, m.chats, m.next_rate, count)
         }
-        _ => return Err(Failure::Unsupported),
+        Ok(_) => return Err(Failure::Unsupported),
+        // The words were good for the page before, so this is about its end.
+        Err(Failure::Denied) if after.is_some() => return Ok(Page::cut()),
+        Err(error) => return Err(error),
     };
     if messages.len() > PAGE {
         return Err(Failure::Unsupported);
@@ -96,7 +99,8 @@ pub(crate) async fn page(
     let rows = chats::rows(messages, names, known, owner).map_err(apart)?;
     let rows = rows.into_iter().filter_map(|message| {
         let chat = titles.get(&message.peer)?;
-        let lost = chat.group.as_deref().is_some_and(GroupInfo::lost);
+        let group = chat.group.as_deref();
+        let lost = group.is_some_and(|group| group.lost(message.peer));
         let once = matches!(message.extra.kind, Kind::Once { .. });
         (!lost && !once).then(|| FoundMessage {
             title: chat.title.clone(),

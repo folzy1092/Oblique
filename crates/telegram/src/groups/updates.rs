@@ -1,6 +1,6 @@
 //! Share immutable snapshots with the active view. An update for an unrelated
 //! peer must not expose its metadata or produce a separate UI notification.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use grammers_client::tl::enums as e;
@@ -12,7 +12,12 @@ use crate::session::{channel_id, chat_id};
 use crate::{Dialog, Event, PeerId};
 
 #[derive(Default)]
-pub(crate) struct Loaded(HashMap<PeerId, Arc<GroupInfo>>);
+pub(crate) struct Loaded(
+    HashMap<PeerId, Arc<GroupInfo>>,
+    /// Found chats without a full record. If one of them were kept above, the
+    /// list could not put a full one in its place.
+    HashSet<PeerId>,
+);
 
 fn changed_peer(update: &e::Update, owner: i64) -> Option<PeerId> {
     use e::Update::*;
@@ -111,15 +116,27 @@ impl Loaded {
     pub(crate) fn found(&mut self, chats: &[e::Chat]) -> Option<Event> {
         let mut changes = Vec::new();
         for chat in chats {
-            let (Some(peer), Some(next)) = (dialog_of(chat), snapshot(chat)) else {
+            let Some(peer) = dialog_of(chat) else {
                 continue;
             };
-            if let Some(current) = self.0.get_mut(&peer) {
-                if Self::tighten(current, &next) {
-                    changes.push((peer, current.clone()));
+            match (self.0.get_mut(&peer), snapshot(chat)) {
+                (Some(current), Some(next)) => {
+                    if Self::tighten(current, &next) {
+                        changes.push((peer, current.clone()));
+                    }
                 }
-            } else if matches!(next, GroupInfo::Active(_)) {
-                self.0.insert(peer, Arc::new(next));
+                (Some(_), None) => (),
+                (None, Some(next @ GroupInfo::Active(_))) => {
+                    self.0.insert(peer, Arc::new(next));
+                }
+                (None, Some(next)) if next.lost(peer) => {
+                    if self.1.remove(&peer) {
+                        changes.push((peer, Arc::new(next)));
+                    }
+                }
+                (None, _) => {
+                    self.1.insert(peer);
+                }
             }
         }
         (!changes.is_empty()).then_some(Event::Groups(changes))
@@ -194,7 +211,7 @@ impl Loaded {
     }
 
     pub(crate) fn changes(&mut self, batch: &UpdateAndPeers, owner: i64) -> Option<Event> {
-        if self.0.is_empty() {
+        if self.0.is_empty() && self.1.is_empty() {
             return None;
         }
         // Grammers can return chat objects even for skipped duplicate updates.
@@ -203,7 +220,7 @@ impl Loaded {
             .0
             .iter()
             .filter_map(|(u, _)| changed_peer(u, owner))
-            .filter(|peer| self.0.contains_key(peer))
+            .filter(|peer| self.0.contains_key(peer) || self.1.contains(peer))
             .map(|peer| (peer, None))
             .collect();
         if pending.is_empty() {
@@ -231,6 +248,10 @@ impl Loaded {
         for (peer, record) in pending {
             let mut next = record.unwrap_or(GroupInfo::Partial);
             let Some(previous) = self.0.get_mut(&peer) else {
+                if next.lost(peer) {
+                    self.1.remove(&peer);
+                    changes.push((peer, Arc::new(next)));
+                }
                 continue;
             };
             // Telegram often leaves the number out. MawGram keeps the last one.

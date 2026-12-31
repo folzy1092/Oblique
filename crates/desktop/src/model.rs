@@ -878,6 +878,10 @@ impl Model {
         peer: PeerId,
         info: std::sync::Arc<oblique_telegram::GroupInfo>,
     ) -> Option<usize> {
+        if info.lost(peer) {
+            // A found chat need not be in the list.
+            self.global_search.forget(peer);
+        }
         let index = *self.indices.get(&peer)?;
         self.dialogs[index].group.as_ref()?;
         let closes = matches!(*info, oblique_telegram::GroupInfo::Unavailable);

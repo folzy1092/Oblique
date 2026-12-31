@@ -225,6 +225,13 @@ impl Search {
         self.opening.take_if(|key| gone(*key));
     }
 
+    /// Nothing more of this chat can be shown.
+    pub(super) fn forget(&mut self, peer: PeerId) {
+        let before = self.rows.len();
+        self.remove(|(chat, _)| chat == peer);
+        self.hidden |= self.rows.len() < before;
+    }
+
     /// This channel does not show any more who writes.
     pub(super) fn hide_authors(&mut self, channel: PeerId) {
         for row in self.rows.iter_mut().filter(|row| row.key.0 == channel) {
@@ -258,28 +265,11 @@ impl Search {
     pub(super) fn follow(&mut self, event: &Event) {
         match event {
             Event::Message(m) | Event::RecoveredMessage(m) => self.put(None, m),
-            Event::Groups(chats) => {
-                for (peer, _) in chats.iter().filter(|(_, info)| info.lost()) {
-                    self.remove(|(chat, _)| chat == *peer);
-                }
-            }
-            Event::ChatRemoved {
-                peer,
-                result: Ok(true),
-                ..
-            } => self.remove(|(chat, _)| chat == *peer),
-            Event::HistoryReset { peer } => {
-                let before = self.rows.len();
-                self.remove(|(chat, _)| peer.is_none_or(|peer| peer == chat));
-                if self.rows.len() < before && !matches!(self.stage, Stage::Waits { .. }) {
-                    self.stage = match peer {
-                        None => Stage::Outdated,
-                        Some(_) => match std::mem::take(&mut self.stage) {
-                            Stage::Complete => Stage::Partial,
-                            stage => stage,
-                        },
-                    };
-                }
+            Event::HistoryReset { peer: Some(peer) } => self.forget(*peer),
+            Event::HistoryReset { peer: None } if !self.rows.is_empty() => {
+                self.remove(|_| true);
+                // A page on its way would only bring the rest.
+                self.stage = Stage::Outdated;
             }
             _ => (),
         }
