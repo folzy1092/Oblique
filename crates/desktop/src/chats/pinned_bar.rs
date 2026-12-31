@@ -29,7 +29,6 @@ pub(crate) fn current_key(
         || model.poll.is_some()
         || model.removal.is_some()
         || model.guard.pending.is_some()
-        || model.message_link.is_some()
     {
         return None;
     }
@@ -491,6 +490,43 @@ mod tests {
             .collect();
         out.textures_delta.clear();
         (demands, labels)
+    }
+
+    #[test]
+    fn awaiting_link_does_not_shift_the_closed_pin_header() {
+        let mut m = model();
+        let p = Theme::default().palette(false);
+        let ctx = egui::Context::default();
+        let mut bars = Bars::default();
+        let draw = |m: &Model, bars: &mut Bars| {
+            let mut height = 0.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(360., 480.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let start = ui.cursor().min.y;
+                    assert!(panel(ui, m, p, bars, Pane::Primary, true).is_empty());
+                    height = ui.cursor().min.y - start;
+                },
+            );
+            output.textures_delta.clear();
+            height
+        };
+        let before = draw(&m, &mut bars);
+        assert!(before > 0.0);
+        // Link request waits in the background, not in a modal. Do not shift
+        // history hit targets underneath the user's next click while waiting.
+        super::super::message_link::begin(&ctx, &mut m, PeerId(1), MessageId(2));
+        assert!(m.message_link.is_some());
+        assert_eq!(draw(&m, &mut bars), before);
+        super::super::message_link::cancel(&mut m);
+        assert_eq!(draw(&m, &mut bars), before);
     }
 
     #[test]
