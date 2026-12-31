@@ -62,6 +62,45 @@ fn modal_id() -> Id {
     Id::unique("oblique-photo-viewer-modal")
 }
 
+fn focus_expected_id() -> Id {
+    Id::unique("oblique-photo-viewer-return-expected")
+}
+
+fn focus_drawn_id() -> Id {
+    Id::unique("oblique-photo-viewer-return-drawn")
+}
+
+fn quiet_input(ctx: &Context) -> bool {
+    ctx.input(|i| {
+        !i.pointer.any_down()
+            && i.keys_down.is_empty()
+            && i.raw.events.iter().all(|e| {
+                matches!(
+                    e,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::MouseMoved(_)
+                        | egui::Event::PointerGone
+                )
+            })
+    })
+}
+
+/// The history must call this only after creating the current admitted,
+/// visibly painted photo row's response. A remembered response from an
+/// earlier egui pass cannot be proof that the opener still exists.
+pub(crate) fn note_opener(response: &egui::Response) {
+    if !response.visible() || !response.enabled() {
+        return;
+    }
+    let ctx = &response.ctx;
+    let current = (ctx.cumulative_pass_nr(), response.id);
+    ctx.data_mut(|d| {
+        if d.get_temp::<(u64, Id)>(focus_expected_id()) == Some(current) {
+            d.insert_temp(focus_drawn_id(), current);
+        }
+    });
+}
+
 /// A click offer has a lifetime of exactly one UI frame. Multiple offers
 /// in one pass are ambiguous and fail closed. No payload/texture is stored.
 pub(crate) fn offer(ctx: &Context, intent: Intent) {
@@ -177,6 +216,10 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub(crate) fn is_open(&self) -> bool {
+        self.viewer.is_open()
+    }
+
     /// Called only after regular Chats rendering for the same frame has
     /// reported the explicit intent. A visible current pane is mandatory.
     pub(crate) fn begin(
@@ -265,6 +308,14 @@ impl Session {
             }
             Outcome::Hidden => {
                 self.target = None;
+                if !quiet_input(ctx) {
+                    // A fresh user choice wins over deferred focus recovery.
+                    self.return_to = None;
+                }
+                if let Some(intent) = self.return_to {
+                    let expected = (ctx.cumulative_pass_nr(), intent.opener);
+                    ctx.data_mut(|d| d.insert_temp(focus_expected_id(), expected));
+                }
             }
             Outcome::Showing => {}
         }
@@ -287,6 +338,7 @@ impl Session {
         };
         if !allowed
             || !ctx.input(chats::active_window)
+            || !quiet_input(ctx)
             || !Intent::ordinary_modal_free(model)
             || egui::Popup::is_any_open(ctx)
             || intent.picture(model, streamer).is_none()
@@ -301,7 +353,10 @@ impl Session {
             return false;
         }
         self.return_to = None;
+        let expected = (ctx.cumulative_pass_nr(), intent.opener);
+        let drawn = ctx.data_mut(|d| d.get_temp::<(u64, Id)>(focus_drawn_id()));
         if layer.is_some()
+            || drawn != Some(expected)
             || !ctx
                 .read_response(intent.opener)
                 .is_some_and(|r| r.enabled() && r.visible())
@@ -399,6 +454,25 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_and_old_click_offers_are_rejected() {
+        let (_, intent) = fixture();
+        let ctx = Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if ui.ctx().current_pass_index() == 0 {
+                offer(ui.ctx(), intent);
+                offer(ui.ctx(), intent);
+                assert!(take_offer(ui.ctx()).is_none());
+                offer(ui.ctx(), intent);
+            }
+        });
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(take_offer(ui.ctx()).is_none());
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn a_valid_row_without_current_texture_cannot_open() {
         fn absent<'a>(
             _: &'a Model,
@@ -424,6 +498,6 @@ mod tests {
             },
         );
         output.textures_delta.clear();
-        assert!(!session.viewer.is_open());
+        assert!(!session.is_open());
     }
 }
