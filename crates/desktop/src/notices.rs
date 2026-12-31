@@ -535,6 +535,7 @@ impl Notices {
                     entry.rows.clear();
                 }
                 entry.rows.retain(|&id, _| id > chat.read.0);
+                entry.stale |= entry.protected != chat.protected;
                 entry.protected = chat.protected;
                 if entry.title.as_deref() != Some(chat.title) {
                     entry.stale |= entry.title.is_none();
@@ -572,7 +573,8 @@ impl Notices {
             }
             return;
         }
-        if self.summary.as_ref().is_some_and(|s| s.said == said) {
+        // Another break may bring as many as were read elsewhere meanwhile.
+        if !call.popup && self.summary.as_ref().is_some_and(|s| s.said == said) {
             return;
         }
         let key = match &self.summary {

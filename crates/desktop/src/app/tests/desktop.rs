@@ -8,6 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 use tg::{Event as Update, MessageId, News, PeerId};
 
 mod arrivals;
+mod away;
 mod connection;
 
 const PEER: PeerId = PeerId(1);

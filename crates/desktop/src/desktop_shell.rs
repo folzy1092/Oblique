@@ -51,6 +51,8 @@ pub enum Signal {
     /// Pressed a notification or threw it away: its key and its version.
     Pressed(u64, u64),
     Dismissed(u64, u64),
+    /// Locked or unlocked the computer itself.
+    Locked(bool),
 }
 
 /// Whether the program starts together with the system.
@@ -258,6 +260,7 @@ mod windows {
                 Event::Item(id) => LINES.iter().find(|(line, _)| *line == id).map(|(_, s)| *s),
                 Event::Pressed(key, turn) => Some(Signal::Pressed(key, turn)),
                 Event::Dismissed(key, turn) => Some(Signal::Dismissed(key, turn)),
+                Event::Locked(on) => Some(Signal::Locked(on)),
             };
             self.desktop.events().filter_map(signal).collect()
         }

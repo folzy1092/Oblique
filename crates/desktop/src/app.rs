@@ -615,8 +615,10 @@ impl App {
         let store = local.store.clone();
         let add = !self.settings.slots.contains(&prepared.settings.active);
         // Even a panic while joining must leave no authorized screen behind.
-        self.model
-            .ingest(self.model.scope, tg::Event::Auth(Auth::Offline));
+        self.model.forget_facts();
+        self.desk.submitted(&Command::Disconnect);
+        self.desk
+            .deliver(&mut self.model, tg::Event::Auth(Auth::Offline));
         self.go(Page::Login);
         let ticket = Arc::new(());
         let consent = Arc::downgrade(&ticket);
@@ -2187,6 +2189,7 @@ impl eframe::App for App {
         }
         self.lock_when_idle(ctx);
         self.follow_signals(ctx);
+        self.model.away = self.desk.screen_locked || !self.idle.attended();
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
         if self.close_to_tray(ctx) {

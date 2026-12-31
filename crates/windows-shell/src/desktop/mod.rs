@@ -23,6 +23,9 @@ use windows::Win32::System::Com::{
     CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows::Win32::UI::Shell::{
     ITaskbarList3, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
@@ -84,6 +87,8 @@ pub enum Event {
     Pressed(u64, u64),
     /// Or thrown away.
     Dismissed(u64, u64),
+    /// Windows itself was locked or unlocked, for example with Win+L.
+    Locked(bool),
 }
 
 /// Whether Windows shows the notifications of this program.
@@ -250,6 +255,7 @@ enum Note {
     Menu,
     Taskbar,
     Timer(usize),
+    Locked(bool),
 }
 
 thread_local! {
@@ -299,6 +305,11 @@ unsafe extern "system" fn procedure(
         WORK => (),
         wm::WM_CLOSE => note(window, Note::Close),
         wm::WM_TIMER => note(window, Note::Timer(wparam.0)),
+        wm::WM_WTSSESSION_CHANGE => match wparam.0 as u32 {
+            wm::WTS_SESSION_LOCK => note(window, Note::Locked(true)),
+            wm::WTS_SESSION_UNLOCK => note(window, Note::Locked(false)),
+            _ => (),
+        },
         _ if message != 0 && message == TASKBAR_CREATED.get() => note(window, Note::Taskbar),
         // SAFETY: the unchanged arguments of this very call.
         _ => return unsafe { wm::DefWindowProcW(window, message, wparam, lparam) },
@@ -343,7 +354,7 @@ impl Window {
         // SAFETY: the strings live through the calls, and Windows copies them.
         // `procedure` has the required signature and lives as long as the
         // process. A second registration of the class fails and changes nothing.
-        unsafe {
+        let window = unsafe {
             TASKBAR_CREATED.set(wm::RegisterWindowMessageW(w!("TaskbarCreated")));
             wm::RegisterClassW(&class);
             wm::CreateWindowExW(
@@ -361,7 +372,11 @@ impl Window {
                 None,
             )
             .map(Self)
-        }
+        }?;
+        // SAFETY: our window. It only gets one more message from now on. If
+        // Windows refuses, its lock screen stays unknown.
+        let _ = unsafe { WTSRegisterSessionNotification(window.0, NOTIFY_FOR_THIS_SESSION) };
+        Ok(window)
     }
 
     fn timer(&self, (id, wait): (usize, u32)) {
@@ -377,8 +392,12 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        // SAFETY: created by this thread and destroyed once.
-        let _ = unsafe { wm::DestroyWindow(self.0) };
+        // SAFETY: created by this thread and destroyed once. It hears of the
+        // session until then, and without a registration that is an error.
+        unsafe {
+            let _ = WTSUnRegisterSessionNotification(self.0);
+            let _ = wm::DestroyWindow(self.0);
+        }
     }
 }
 
@@ -530,6 +549,7 @@ impl State<'_> {
         match note {
             Note::Come => self.outbox.send(Event::Come),
             Note::Close => self.outbox.send(Event::Close),
+            Note::Locked(on) => self.outbox.send(Event::Locked(on)),
             Note::Icon => {
                 // A double click would open the window and hide it at once.
                 let double = Duration::from_millis(500);

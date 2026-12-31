@@ -402,6 +402,8 @@ pub struct Model {
     pub contacts: contacts::Contacts,
     /// The chats drawn in this frame.
     pub drawn: [Option<PeerId>; 2],
+    /// Nobody has touched the window for a while, so nothing is read there.
+    pub away: bool,
     pub profile: profile::Profiles,
     pub new_group: new_group::NewGroup,
     pub new_channel: new_channel::NewChannel,
@@ -489,6 +491,7 @@ impl Model {
             indices: HashMap::new(),
             contacts: contacts::Contacts::new(scope),
             drawn: [None; 2],
+            away: false,
             profile: Default::default(),
             new_group: Default::default(),
             new_channel: Default::default(),
