@@ -345,7 +345,7 @@ pub(crate) fn toolbar(ui: &mut Ui, model: &mut Model, p: Palette, pane: Pane, vi
 
 #[cfg(test)]
 pub(crate) fn toolbar_test_id(pane: Pane) -> egui::Id {
-    egui::Id::new(("pinned-bar-toolbar-test", pane.wire()))
+    egui::Id::unique(("pinned-bar-toolbar-test", pane.wire()))
 }
 
 /// Call in the actual visible pane after its heading, before history layout.
