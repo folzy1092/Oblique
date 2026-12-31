@@ -362,10 +362,15 @@ pub(crate) fn cancel_with_context(model: &mut Model, ctx: &Context) {
 pub(crate) fn privacy_lost(ctx: &Context) -> bool {
     ctx.input(|i| {
         !i.focused
+            || !i.raw.focused
+            || i.viewport().focused == Some(false)
             || i.viewport().visible() == Some(false)
             || i.viewport().minimized == Some(true)
             || i.raw
                 .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+            || i.events
                 .iter()
                 .any(|e| matches!(e, egui::Event::WindowFocused(false)))
     })
@@ -857,6 +862,65 @@ mod tests {
             |ui| assert!(privacy_lost(ui.ctx())),
         );
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn logic_only_focus_loss_revokes_lease_even_if_focus_recovers_before_paint() {
+        let mut model = model();
+        let v = view(&model);
+        assert!(model.global_search.open(v, true));
+        model.global_search.query_mut().push_str("private query");
+        for demand in model.global_search.start(v, true) {
+            dispatch(&mut model, Streamer::default(), demand);
+        }
+        let ticket = match model.commands.last() {
+            Some(Command::StartGlobalSearch { ticket, .. }) => ticket.clone(),
+            _ => panic!("missing leased worker command"),
+        };
+        let ctx = Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                ..Default::default()
+            },
+            |_| {},
+        );
+        output.textures_delta.clear();
+        assert_eq!(ticket.strong_count(), 1);
+
+        // eframe run_logic updates only the raw window metadata, leaving
+        // InputState.focused and events from the previous UI pass.
+        let _ = ctx.run_logic(
+            &egui::RawInput {
+                focused: false,
+                ..Default::default()
+            },
+            |ctx| {
+                assert!(ctx.input(|i| i.focused));
+                assert!(privacy_lost(ctx));
+                cancel_with_context(&mut model, ctx);
+            },
+        );
+        assert!(!model.global_search.is_open());
+        assert!(model.global_search.query().is_empty());
+        assert_eq!(ticket.strong_count(), 0);
+
+        let _ = ctx.run_logic(
+            &egui::RawInput {
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| {
+                assert!(!privacy_lost(ctx));
+                assert!(!model.global_search.is_open());
+            },
+        );
+        let mut raw = egui::RawInput {
+            focused: true,
+            ..Default::default()
+        };
+        raw.viewports.get_mut(&raw.viewport_id).unwrap().focused = Some(false);
+        let _ = ctx.run_logic(&raw, |ctx| assert!(privacy_lost(ctx)));
     }
 
     #[test]
