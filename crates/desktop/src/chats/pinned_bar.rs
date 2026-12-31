@@ -240,8 +240,16 @@ fn queue_all(model: &mut Model, demands: Vec<Demand>) {
 }
 
 pub(crate) fn close_all(model: &mut Model) {
-    let demands = model.pinned_bars.close_all();
-    queue_all(model, demands);
+    // Privacy/lock/account transitions must not append a network operation
+    // under a hidden shield. Dropping every strong view lease is the worker's
+    // cancellation authority. Explicit visible dismiss still sends ClosePins.
+    let _ = model.pinned_bars.close_all();
+    model.commands.retain(|command| {
+        !matches!(
+            command,
+            Command::ReadPins { .. } | Command::ClosePins { .. }
+        )
+    });
 }
 
 pub(crate) fn changed(model: &mut Model, peer: PeerId, id: MessageId) {
@@ -722,6 +730,25 @@ mod tests {
             assert_eq!(ticket.strong_count(), 0);
             assert!(current_key(&m, Streamer::default(), Pane::Primary, true).is_none());
         }
+    }
+
+    #[test]
+    fn privacy_close_revokes_pending_pin_and_preserves_unrelated_queue() {
+        let mut m = model();
+        m.commands.clear();
+        let key = current_key(&m, Streamer::default(), Pane::Primary, true).unwrap();
+        let demands = m.pinned_bars.auto_open(key, true);
+        let [Demand::Read { ticket, .. }] = demands.as_slice() else {
+            panic!("no auto read")
+        };
+        let weak = ticket.clone();
+        queue_all(&mut m, demands);
+        m.commands.push(Command::NotifyDefaults);
+        assert_eq!(weak.strong_count(), 1);
+        close_all(&mut m);
+        assert_eq!(weak.strong_count(), 0);
+        assert!(matches!(m.commands.as_slice(), [Command::NotifyDefaults]));
+        assert!(!m.pinned_bars.is_open(Pane::Primary));
     }
 
     #[test]
