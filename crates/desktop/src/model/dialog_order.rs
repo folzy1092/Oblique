@@ -7,7 +7,7 @@
 //! MawGram also counts the dates of cloud drafts and of the chats inside a
 //! community. Oblique receives neither, so only a chat with news is moved and
 //! all others stay in the order in which the server has listed them.
-use super::{MessageId, Model, PeerId};
+use super::{Dialog, MessageId, Model, PeerId};
 use oblique_telegram::folder_projection::DialogMetadata;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -20,7 +20,7 @@ struct Move {
     /// The later of two chats with the same date is above the other. Zero if
     /// nothing has happened in the chat itself.
     turn: u64,
-    /// What has given the chat its present place.
+    /// What has given the chat its present place, if only messages move it.
     from: Option<Activity>,
 }
 
@@ -32,38 +32,50 @@ pub(crate) struct Order {
     turn: u64,
     /// Chats which stand where their date and not a page has put them.
     placed: HashSet<PeerId>,
-    /// Chats whose last message Telegram has to name again.
+    /// Chats which Telegram has to describe again. Only its answer ends that:
+    /// after a gap a new message does not tell what has been missed.
     pub(crate) outdated: HashSet<PeerId>,
+    /// The last known order of the pins of both lists, the first on top.
+    pins: Vec<PeerId>,
     #[cfg(test)]
     pub(crate) runs: usize,
 }
 
 impl Order {
-    /// What a chat goes by after this news about its last message.
+    /// What a chat goes by after this news about its last message. `top` is
+    /// the last one of its row, zero without any.
     pub(crate) fn settle(
         &mut self,
         peer: PeerId,
         old: Option<Activity>,
         new: Option<Activity>,
+        top: Option<i32>,
     ) -> Option<Activity> {
         let Some(known) = old else {
             // The page which listed the chat has given it a place, but
             // something may have happened since.
-            if new.is_some() && self.outdated.remove(&peer) {
-                self.listed(peer);
+            match new {
+                Some((id, _)) if top.is_some_and(|top| id > top) => self.happened(peer, None),
+                Some(_) if self.outdated.contains(&peer) => self.listed(peer),
+                None if top.is_some_and(|top| top > 0) => {
+                    self.outdated.insert(peer);
+                }
+                _ => {}
             }
             return new;
         };
         let Some(new) = new else {
             self.outdated.insert(peer);
             // It came and went between two frames, so the chat has not moved.
-            let taken_back = self.moved.remove(&peer).and_then(|change| change.from);
+            let taken_back = self.moved.get(&peer).and_then(|change| change.from);
+            if taken_back.is_some() {
+                self.moved.remove(&peer);
+            }
             return taken_back.or(old);
         };
         // A message never gets another date. An older one is the last again
         // only after a deletion.
-        let doubted = self.outdated.remove(&peer);
-        if new == known || new.0 <= known.0 && !doubted {
+        if new == known || new.0 <= known.0 && !self.outdated.contains(&peer) {
             return old;
         }
         self.happened(peer, old);
@@ -72,9 +84,10 @@ impl Order {
 
     pub(crate) fn happened(&mut self, peer: PeerId, from: Option<Activity>) {
         self.turn += 1;
-        let change = self.moved.entry(peer).or_default();
-        change.turn = self.turn;
-        change.from = change.from.or(from);
+        let turn = self.turn;
+        let change = self.moved.entry(peer).or_insert(Move { turn, from });
+        change.turn = turn;
+        change.from.take_if(|_| from.is_none());
     }
 
     /// Its date may ask for another place although nothing has happened there.
@@ -96,6 +109,23 @@ impl Order {
         self.moved.remove(&peer);
         self.placed.remove(&peer);
         self.outdated.remove(&peer);
+        self.pins.retain(|p| *p != peer);
+    }
+
+    /// The newest pin is the first one, as in MawGram.
+    pub(super) fn pin(&mut self, peer: PeerId, pinned: bool) {
+        self.pins.retain(|p| *p != peer);
+        if pinned {
+            self.pins.insert(0, peer);
+        }
+        self.happened(peer, None);
+    }
+
+    /// The pins of one list from top to bottom.
+    pub(super) fn pins_listed(&mut self, listed: impl Iterator<Item = PeerId>) {
+        let listed: Vec<_> = listed.collect();
+        self.pins.retain(|peer| !listed.contains(peer));
+        self.pins.splice(0..0, listed);
     }
 
     pub(super) fn is_placed(&self, peer: PeerId) -> bool {
@@ -139,6 +169,13 @@ impl Model {
             self.folders.order.runs += 1;
         }
         let moved = std::mem::take(&mut self.folders.order.moved);
+        // Without a date its place is unknown. That is so until the facts about
+        // the first page have come.
+        let undated = moved.keys().copied();
+        let undated = undated.filter(|peer| self.indices.contains_key(peer));
+        let undated = undated.filter(|peer| self.folders.date(*peer).is_none());
+        let undated: Vec<_> = undated.collect();
+        self.folders.order.outdated.extend(undated);
         self.hold_view(|peer| moved.contains_key(&peer));
         let mut changed = self.folders.custom(self.scope);
         for archived in [false, true] {
@@ -224,9 +261,16 @@ impl Model {
 
     /// All pins of one list in the order which another device has given them.
     pub(super) fn pinned_in_order(&mut self, archived: bool, pins: &[PeerId]) {
-        let ranks: HashMap<_, _> = pins.iter().copied().zip(0..).collect();
+        let listed: HashSet<_> = pins.iter().copied().collect();
+        let rows = self.dialogs.iter();
+        let before = rows.filter(|row| row.pinned && row.archived == archived);
+        let before: Vec<_> = before.map(|row| row.peer).collect();
+        // The rows which are not pinned any more go by their dates, and those
+        // which are pinned now have another number.
+        self.hold_view(|peer| listed.contains(&peer) || before.contains(&peer));
+        self.folders.order.pins_listed(pins.iter().copied());
         for dialog in &mut self.dialogs {
-            let pinned = ranks.contains_key(&dialog.peer);
+            let pinned = listed.contains(&dialog.peer);
             if pinned {
                 dialog.archived = archived;
             } else if dialog.archived == archived && dialog.pinned {
@@ -236,8 +280,14 @@ impl Model {
             }
             dialog.pinned = pinned;
         }
+        self.arrange_pins();
+    }
+
+    pub(super) fn arrange_pins(&mut self) {
+        let ranks: HashMap<_, _> = self.folders.order.pins.iter().copied().zip(0..).collect();
+        let rank = |dialog: &Dialog| ranks.get(&dialog.peer).copied().filter(|_| dialog.pinned);
         self.dialogs
-            .sort_by_key(|dialog| ranks.get(&dialog.peer).copied().unwrap_or(usize::MAX));
+            .sort_by_key(|dialog| rank(dialog).unwrap_or(usize::MAX));
         self.reorder();
     }
 }

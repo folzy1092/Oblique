@@ -63,16 +63,27 @@ fn the_folders_are_read_once_after_the_first_chats_of_a_connection() {
 }
 
 #[test]
-fn a_refusal_also_delays_the_reading_of_lost_dates() {
+fn a_refusal_of_the_folders_does_not_hold_up_the_chats_nor_the_other_way_round() {
     let mut m = model();
     let start = Instant::now();
     let ticket = asked(&mut m, start).unwrap();
     m.folders.order.outdated.insert(PeerId(2));
     assert!(asked(&mut m, start).is_none());
     answer(&mut m, ticket, Err(Failure::Server));
-    for second in 0..60 {
-        assert!(asked(&mut m, start + Duration::from_secs(second)).is_none());
-    }
+    let chats = |m: &mut Model, second| {
+        m.commands.clear();
+        m.request_folders_at(start + Duration::from_secs(second));
+        match m.commands[..] {
+            [Command::FolderChats { ticket, .. }] => Some(ticket),
+            [] => None,
+            _ => panic!("the folders are not due yet"),
+        }
+    };
+    assert!(chats(&mut m, 0).is_none());
+    let ticket = chats(&mut m, 5).unwrap();
+    let result = Err(Failure::FloodWait(900));
+    m.ingest(SCOPE, Event::FolderChats { ticket, result });
+    assert!((6..60).all(|second| chats(&mut m, second).is_none()));
     assert!(asked(&mut m, start + Duration::from_secs(70)).is_some());
 }
 
@@ -135,6 +146,10 @@ mod open {
         MAX_DIALOGS, Rules, lab_folders, lab_ordered_folder,
     };
     use oblique_telegram::{GroupDetails, GroupInfo, GroupKind, NotifyDefaults};
+
+    mod random;
+    mod reading;
+    mod tabs;
 
     const PEOPLE: Rules = Rules {
         contacts: true,
@@ -318,8 +333,8 @@ mod open {
             let mut last = 100;
             let mut next = |m: &mut Model, more| {
                 m.commands.clear();
-                m.prefetch_dialogs(1);
-                m.prefetch_dialogs(1);
+                m.prefetch_dialogs(0..1);
+                m.prefetch_dialogs(0..1);
                 let [Command::FolderPage { archived }] = m.commands[..] else {
                     assert!(m.commands.is_empty());
                     return None;
@@ -358,12 +373,12 @@ mod open {
         open(&mut m, folder(PEOPLE), 2);
         m.filter = "Студия".into();
         m.edit_filter();
-        m.prefetch_dialogs(1);
+        m.prefetch_dialogs(0..1);
         assert!(m.commands.is_empty());
         m.filter.clear();
         m.edit_filter();
         m.pages[0] = DialogPage::Retry;
-        m.prefetch_dialogs(1);
+        m.prefetch_dialogs(0..1);
         assert!(m.commands.is_empty());
         m.request_folder_page();
         assert!(matches!(
@@ -398,16 +413,16 @@ mod open {
     }
 
     #[test]
-    fn many_uncertain_chats_take_turns_and_a_mute_is_no_reason_to_ask() {
+    fn many_uncertain_chats_take_turns_and_a_common_setting_is_no_reason_to_ask() {
         let mut m = people(3);
         for peer in 1_001..=1_150 {
             unsure(&mut m, peer);
         }
         let index = m.indices[&PeerId(3)];
         m.dialogs[index].mute = DialogMute::Explicit(MuteSetting::Forever);
-        // A setting does not come with the chat itself.
+        // That of the account does not come with the chat itself.
         let index = m.indices[&PeerId(1)];
-        m.dialogs[index].mute = DialogMute::Unknown;
+        m.dialogs[index].mute = DialogMute::Inherit;
         let audible = Rules {
             exclude_muted: true,
             ..PEOPLE
@@ -535,7 +550,7 @@ mod open {
         m.folder_action(Action::Refresh(SCOPE));
         open(&mut m, folder(PEOPLE), 2);
         assert_eq!(m.folders_due(), None);
-        m.prefetch_dialogs(1);
+        m.prefetch_dialogs(0..1);
         let (archived, error) = (false, Failure::Server);
         m.ingest(SCOPE, Event::DialogsFailed { archived, error });
         assert!(m.folders_due().is_some_and(|wait| wait <= minute));
@@ -777,7 +792,7 @@ mod open {
         answer_chats(&mut m, ticket, Ok((rows, vec![])));
         assert_eq!(numbers(&mut m), [901, 2, 902]);
         // Neither they nor the missing one are worth a page.
-        m.prefetch_dialogs(3);
+        m.prefetch_dialogs(0..3);
         assert!(m.commands.is_empty());
         assert!(asked_chats(&mut m, now).is_none());
         assert!(!m.folder_incomplete() && m.folder_page() == DialogPage::End);
@@ -785,7 +800,7 @@ mod open {
         assert!(!shown(&m).contains(&named[0]), "it stays in the archive");
         m.folder_action(Action::Choose(SCOPE, TabId::Folder(2)));
         assert!(asked_chats(&mut m, now + REVISIT * 1000).is_none());
-        // Other definitions may name it for another reason.
+        // Other definitions do not open the missing one.
         m.ingest(SCOPE, Event::FoldersInvalidated);
         let ticket = asked(&mut m, now).unwrap();
         let none = Rules::default();
@@ -794,10 +809,7 @@ mod open {
             ("Другая", &[PeerId(904)], none),
         ]);
         answer(&mut m, ticket, Ok(folders));
-        let (ticket, peers) = asked_chats(&mut m, now).unwrap();
-        assert_eq!(peers, [named[2]]);
-        answer_chats(&mut m, ticket, Ok(Default::default()));
-        assert!(asked_chats(&mut m, now).is_none());
+        assert!(asked_chats(&mut m, now).is_none() && !m.folder_incomplete());
         // Every folder has its own.
         m.folder_action(Action::Choose(SCOPE, TabId::Folder(3)));
         let (ticket, peers) = asked_chats(&mut m, now).unwrap();
@@ -837,10 +849,12 @@ mod open {
             assert!(asked_chats(&mut m, later).is_none());
         }
         assert!(!m.folder_incomplete());
-        // New definitions may name it because it is back.
+        // Neither do new definitions bring it back, but a message does.
         m.ingest(SCOPE, Event::FoldersInvalidated);
         let ticket = asked(&mut m, later).unwrap();
         answer(&mut m, ticket, Ok(folders()));
+        assert!(asked_chats(&mut m, later).is_none());
+        m.ingest(SCOPE, Event::Unlisted(vec![PeerId(1)]));
         let (ticket, peers) = asked_chats(&mut m, later).unwrap();
         assert_eq!(peers, [PeerId(1)]);
         let back = vec![row(PeerId(1), false)];
@@ -854,15 +868,19 @@ mod open {
         const CHANNEL: PeerId = PeerId(-1_000_000_000_050);
         const GROUP: PeerId = PeerId(-50);
         const PERSON: PeerId = PeerId(50);
-        for (peer, group, last, listed) in [
-            (PERSON, None, 5, true),
-            (PERSON, None, 0, false),
-            (CHANNEL, Some(GroupInfo::Left), 5, false),
-            (CHANNEL, Some(GroupInfo::Unavailable), 5, false),
-            (CHANNEL, Some(GroupInfo::Partial), 5, true),
-            (GROUP, Some(GroupInfo::Left), 5, true),
-            (GROUP, Some(GroupInfo::Left), 0, false),
-            (GROUP, Some(GroupInfo::Migrated), 5, false),
+        for (peer, group, last, pinned, listed) in [
+            (PERSON, None, 5, false, true),
+            (PERSON, None, 0, false, false),
+            (PERSON, None, 0, true, true),
+            (CHANNEL, Some(GroupInfo::Left), 5, false, false),
+            (CHANNEL, Some(GroupInfo::Left), 5, true, true),
+            (CHANNEL, Some(GroupInfo::Unavailable), 5, false, false),
+            (CHANNEL, Some(GroupInfo::Partial), 5, false, true),
+            (GROUP, Some(GroupInfo::Left), 5, false, true),
+            (GROUP, Some(GroupInfo::Left), 0, false, false),
+            (GROUP, Some(GroupInfo::Left), 0, true, true),
+            (GROUP, Some(GroupInfo::Migrated), 5, false, false),
+            (GROUP, Some(GroupInfo::Migrated), 5, true, false),
         ] {
             let mut m = people(2);
             open(&mut m, lab_ordered_folder(&[peer, PeerId(2)]), 2);
@@ -871,11 +889,12 @@ mod open {
             let named = Dialog {
                 group: group.map(Into::into),
                 top_message: MessageId(last),
+                pinned,
                 ..row(peer, false)
             };
             answer_chats(&mut m, ticket, Ok((vec![named], vec![fact(peer, 5)])));
             let expected = if listed { vec![peer.0, 2] } else { vec![2] };
-            assert_eq!(numbers(&mut m), expected, "{peer:?} {last}");
+            assert_eq!(numbers(&mut m), expected, "{peer:?} {last} {pinned}");
             assert_eq!(m.folders.date(peer).is_some(), listed);
             assert!(asked_chats(&mut m, now).is_none() && !m.folder_incomplete());
         }
@@ -983,7 +1002,7 @@ mod open {
                     // The clock of the plan does not follow this one.
                     let before = Instant::now();
                     answer_chats(&mut m, ticket, Err(Failure::FloodWait(1800)));
-                    if let Some(at) = &mut m.folders.plan.retry.0 {
+                    if let Some(at) = &mut m.folders.plan.chats.0 {
                         *at += now - before;
                     }
                 }
@@ -1013,7 +1032,7 @@ mod open {
         }
         open(&mut m, folder(audible), 2);
         // Another page would not fit.
-        m.prefetch_dialogs(1);
+        m.prefetch_dialogs(0..1);
         assert!(m.commands.is_empty());
         assert_eq!(m.folder_page(), DialogPage::End);
         assert!(says(&mut m, LIMITED) && !says(&mut m, EMPTY));
@@ -1047,7 +1066,7 @@ mod open {
         answer(&mut m, ticket, Ok(folder(PEOPLE)));
         m.commands.clear();
         m.folder_action(Action::Choose(SCOPE, TabId::All));
-        m.prefetch_dialogs(1);
+        m.prefetch_dialogs(0..1);
         assert!(matches!(
             m.commands[..],
             [Command::Dialogs { archived: false }]
@@ -1132,7 +1151,7 @@ mod open {
         let mut pause = Duration::from_secs(60);
         for error in [Failure::Timeout, Failure::Server, Failure::FloodWait(900)] {
             m.commands.clear();
-            m.prefetch_dialogs(1);
+            m.prefetch_dialogs(0..1);
             assert!(matches!(
                 m.commands[..],
                 [Command::FolderPage { archived: false }]
@@ -1148,7 +1167,7 @@ mod open {
             };
             assert!(at >= before + wait && at <= Instant::now() + wait);
             m.commands.clear();
-            m.prefetch_dialogs(1);
+            m.prefetch_dialogs(0..1);
             assert!(m.commands.is_empty());
             // The time has come.
             m.folders.plan.page.as_mut().unwrap().0 = Instant::now();
@@ -1181,7 +1200,7 @@ mod open {
         for connection in 0..5 {
             for step in 1..=10 {
                 m.commands.clear();
-                m.prefetch_dialogs(1);
+                m.prefetch_dialogs(0..1);
                 let read = m.commands.len();
                 pages += read;
                 if read == 0 || step == 10 {

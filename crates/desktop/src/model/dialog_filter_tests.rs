@@ -92,10 +92,10 @@ fn only_active_known_types_match_in_the_current_folder() {
             PeerId(-1_000_000_000_074)
         ]
     );
-    m.prefetch_dialogs(m.filtered.len());
+    m.prefetch_dialogs(0..m.filtered.len());
     m.set_dialog_filter(DialogFilter::Channels);
     assert_eq!(visible(&m), [NEWS]);
-    m.prefetch_dialogs(m.filtered.len());
+    m.prefetch_dialogs(0..m.filtered.len());
     m.ingest(
         m.scope,
         Event::Archived {

@@ -5,7 +5,7 @@
 //! Batches of chats for the folders (OB-FOLDERS-02) use the same request.
 use grammers_client::tl::{enums as e, functions as f, types as t};
 use grammers_session::Session;
-use grammers_session::types::PeerInfo;
+use grammers_session::types::{PeerAuth, PeerInfo};
 use grammers_session::updates::MessageBoxes;
 
 use crate::contacts::References;
@@ -56,13 +56,18 @@ pub(crate) async fn load(
         rows => rows?,
     };
     let dialog = rows.dialogs.pop().ok_or(Failure::Unsupported)?;
-    // Without a usable reference the chat could be shown but never read. An
-    // incomplete person brings none, so keep the one which has just worked.
+    keep_reference(wire, peer, reference.auth).await?;
+    Ok((dialog, rows.metadata))
+}
+
+/// Without a usable reference the chat could be shown but never read. An
+/// incomplete person brings none, so keep the one which has just worked.
+async fn keep_reference(wire: &Wire, peer: PeerId, auth: PeerAuth) -> Result<(), Failure> {
     match chats::resolve(wire, peer).await {
         Err(Failure::UnknownPeer) => {
             let person = PeerInfo::User {
                 id: peer.0,
-                auth: Some(reference.auth),
+                auth: Some(auth),
                 bot: None,
                 is_self: None,
             };
@@ -72,11 +77,12 @@ pub(crate) async fn load(
             known?;
         }
     }
-    Ok((dialog, rows.metadata))
+    Ok(())
 }
 
 /// The rows of several chats, as a page would bring them. A chat which nothing
-/// can address, or which Telegram leaves out, is missing.
+/// can address, which Telegram leaves out or of which it says something
+/// impossible is missing.
 pub(crate) async fn load_batch(
     wire: &Wire,
     named: &folder_projection::References,
@@ -84,9 +90,15 @@ pub(crate) async fn load_batch(
     boxes: &mut MessageBoxes,
 ) -> Result<(Vec<Dialog>, Vec<DialogMetadata>), Failure> {
     let mut peers = Vec::with_capacity(requested.len());
+    let mut borrowed = Vec::new();
     for peer in requested {
         let peer = match (chats::resolve(wire, *peer).await, named.get(peer)) {
-            (Err(Failure::UnknownPeer), Some(named)) => named.clone(),
+            (Err(Failure::UnknownPeer), Some(named)) => {
+                if let e::InputPeer::User(person) = named {
+                    borrowed.push((*peer, PeerAuth::from_hash(person.access_hash)));
+                }
+                named.clone()
+            }
             (Err(Failure::UnknownPeer), None) => continue,
             (known, _) => known?.into(),
         };
@@ -98,7 +110,14 @@ pub(crate) async fn load_batch(
     let e::messages::PeerDialogs::Dialogs(mut reply) =
         wire.invoke(&f::messages::GetPeerDialogs { peers }).await?;
     reply.dialogs.retain(|row| match row {
-        e::Dialog::Dialog(row) => chats::peer_id(&row.peer).is_ok_and(|p| requested.contains(&p)),
+        e::Dialog::Dialog(row) => {
+            let possible = row
+                .unread_count
+                .min(row.top_message)
+                .min(row.read_inbox_max_id)
+                >= 0;
+            possible && chats::peer_id(&row.peer).is_ok_and(|p| requested.contains(&p))
+        }
         _ => false,
     });
     let page = t::messages::Dialogs {
@@ -108,6 +127,11 @@ pub(crate) async fn load_batch(
         users: reply.users,
     };
     let rows = chats::project_dialogs(wire, None, true, page, boxes)?;
+    for (peer, auth) in borrowed {
+        if rows.dialogs.iter().any(|row| row.peer == peer) {
+            keep_reference(wire, peer, auth).await?;
+        }
+    }
     Ok((rows.dialogs, rows.metadata))
 }
 

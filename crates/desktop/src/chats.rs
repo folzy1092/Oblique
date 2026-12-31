@@ -638,7 +638,8 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let page = if custom { m.folder_page() } else { m.page() };
     if custom {
         m.folders.schedule_mute_refresh(ui.ctx(), m.folder_time());
-        crate::folder_view::hint(ui, m.folders.unknown, m.folder_limited());
+        let waits = m.folder_waits();
+        crate::folder_view::hint(ui, m.folders.unknown, m.folder_limited(), waits);
     }
     if m.split_pick {
         ui.colored_label(p.primary, "Выберите второй чат");
@@ -699,7 +700,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
             // Include the same loading or retry row as the offset limit.
             rows,
             |ui, range| {
-                m.prefetch_dialogs(range.end);
+                m.prefetch_dialogs(range.clone());
                 for row in range {
                     if row == n {
                         if page == DialogPage::Loading {
