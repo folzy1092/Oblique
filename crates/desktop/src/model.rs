@@ -868,14 +868,18 @@ impl Model {
         info: std::sync::Arc<oblique_telegram::GroupInfo>,
     ) -> Option<usize> {
         let index = *self.indices.get(&peer)?;
+        self.dialogs[index].group.as_ref()?;
+        let closes = matches!(*info, oblique_telegram::GroupInfo::Unavailable);
+        if closes && self.change.as_ref().is_some_and(|c| c.peer == peer) {
+            crate::actions::lost(self);
+        }
         let dialog = &mut self.dialogs[index];
-        dialog.group.as_ref()?;
         let included = self.dialog_filter.includes(dialog);
         let clear_preview = info.hide_preview() && !dialog.preview.is_empty();
         if clear_preview {
             dialog.preview.clear();
         }
-        if matches!(*info, oblique_telegram::GroupInfo::Unavailable) {
+        if closes {
             self.recent.reset(Some(peer));
             dialog.unread_mark = None;
             dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
@@ -897,9 +901,6 @@ impl Model {
             }
             if self.guard.pending.as_ref().is_some_and(|q| q.peer == peer) {
                 self.guard.pending = None;
-            }
-            if self.change.as_ref().is_some_and(|c| c.peer == peer) {
-                self.change = None;
             }
         }
         dialog.group = Some(profile::keep_size(dialog.group.as_deref(), info));
@@ -1122,6 +1123,7 @@ impl Model {
             invite::UNREAD,
             crate::actions::LOST,
             crate::actions::UNKNOWN,
+            crate::actions::GONE,
             crate::paste_guard::LOST,
             crate::chats::poll::VOTE_UNKNOWN,
             chat_menu::MARK_UNKNOWN,
@@ -1627,6 +1629,7 @@ impl Model {
         let recovered = matches!(&event, Event::RecoveredMessage(_));
         if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);
+            crate::actions::told(self, row);
         }
         match event {
             Event::PollViewed { request, result } => {

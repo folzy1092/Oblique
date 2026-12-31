@@ -112,7 +112,7 @@ impl Model {
             .as_ref()
             .is_some_and(|v| applies(v.peer) && deleted(&v.id))
         {
-            self.change = None;
+            crate::actions::lost(self);
         }
         // Only the server's total can contain a message which was never loaded
         // or delivered here. Before the lines below forget what they knew.

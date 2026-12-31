@@ -8,6 +8,7 @@ use oblique_telegram::{AccountId, Auth, Event as Reply, Failure, Scope, TextKind
 use std::collections::BTreeMap;
 
 mod any_order;
+mod correction;
 
 const PEER: PeerId = PeerId(2);
 const OTHER: PeerId = PeerId(3);
@@ -120,7 +121,10 @@ impl Stand {
     }
 
     fn click(&mut self, label: &str) {
-        let pos = self.find(label).expect(label);
+        self.press(self.find(label).expect(label));
+    }
+
+    fn press(&mut self, pos: Pos2) {
         for pressed in [true, false] {
             self.frame(vec![
                 Event::PointerMoved(pos),
