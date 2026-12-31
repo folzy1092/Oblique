@@ -194,7 +194,8 @@ pub(super) struct Recovery {
     gaps: BTreeMap<Stream, Gap>,
     held: usize,
     // Grammers forwards new socket rows unconditionally while fetching.
-    // For a promoted gap, let the authoritative pages supply those rows.
+    // For a promoted gap and after a lost connection, let the authoritative
+    // pages supply those rows. Else they come twice and before the missed ones.
     fetching: HashSet<Stream>,
     pub(super) denied: u8,
     pub(super) warned: bool,
@@ -412,8 +413,13 @@ impl Recovery {
         let sequenced = matches!(&input, UpdatesLike::Updates(e::Updates::Updates(u)) if u.seq > 0)
             || matches!(&input, UpdatesLike::Updates(e::Updates::Combined(u)) if u.seq_start > 0);
         self.observe(&input, now);
+        let closed = matches!(input, UpdatesLike::ConnectionClosed);
         let Ok(mut batch) = boxes.process_updates(input) else {
             self.missing_seq |= sequenced;
+            if closed && boxes.get_difference().is_some() {
+                self.clear(Stream::Common);
+                self.fetching.insert(Stream::Common);
+            }
             return Ok(None);
         };
         batch.0.retain(|(_, state)| {

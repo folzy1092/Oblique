@@ -535,9 +535,9 @@ impl Wire {
         }
     }
 
-    /// Packets already received, but not taken yet.
+    /// Packets already received, but not taken yet, and a gap not told yet.
     pub(crate) fn waiting(&self) -> usize {
-        self.updates.len()
+        self.updates.len() + usize::from(self.before_gap.is_some())
     }
 
     /// Whatever has been received so far is older than these people.

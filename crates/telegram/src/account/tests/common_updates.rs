@@ -430,52 +430,55 @@ async fn a_message_which_found_no_room_comes_with_the_missed_updates() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut c = authorized_fixture(&a, scripted(vec![])).await;
     let (tx, updates) = mpsc::channel(ROOM);
-    let script = scripted(vec![(
-        COMMON,
-        Ok(reply(false, vec![text(62).into()], vec![])),
-    )]);
+    let missed = vec![text(62).into(), text(63).into()];
+    let script = scripted(vec![(COMMON, Ok(reply(false, missed, vec![])))]);
     c.wire = Wire::fixture_with(c.wire.session.clone(), script, updates);
     let packet = |update: e::Update| {
         let date = state().date;
         UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort { update, date }))
     };
-    let (_keep, mut commands) = mpsc::channel(1);
-    let config = || packet(e::Update::Config);
+    let send = |update| tx.try_send(packet(update));
+    async fn take(c: &mut Connected<'_>) -> bool {
+        let update = c.wire.next().await.unwrap();
+        let closed = matches!(update, UpdatesLike::ConnectionClosed);
+        c.process(Input::Update(Box::new(update))).await.unwrap();
+        closed
+    }
     // Almost full, nothing is lost and nothing is asked for.
     for _ in 0..ROOM - 1 {
-        tx.try_send(config()).unwrap();
+        send(e::Update::Config).unwrap();
     }
     for _ in 0..ROOM - 1 {
-        let input = c.next(&mut commands, 0).await.unwrap();
-        c.process(input).await.unwrap();
+        assert!(!take(&mut c).await);
     }
     assert!(c.boxes.get_difference().is_none());
 
     for _ in 0..ROOM {
-        tx.try_send(config()).unwrap();
+        send(e::Update::Config).unwrap();
     }
-    assert!(tx.try_send(packet(new(62, 14))).is_err());
+    assert!(send(new(62, 14)).is_err());
     for _ in 0..ROOM {
-        let input = c.next(&mut commands, 0).await.unwrap();
-        c.process(input).await.unwrap();
+        assert!(!take(&mut c).await);
         assert!(c.boxes.get_difference().is_none());
+        // Nobody takes this state for the current one.
+        assert_ne!(c.wire.waiting(), 0);
     }
     // These have room again, and the gap is asked for all the same.
-    for _ in 0..3 {
-        tx.try_send(config()).unwrap();
-    }
-    let gap = c.next(&mut commands, 0).await.unwrap();
-    assert!(matches!(&gap, Input::Update(u) if matches!(**u, UpdatesLike::ConnectionClosed)));
-    c.process(gap).await.unwrap();
+    send(new(63, 15)).unwrap();
+    send(e::Update::Config).unwrap();
+    assert!(take(&mut c).await);
+    assert!(!take(&mut c).await);
+    assert!(
+        events.try_recv().is_err(),
+        "it would overtake the missed one"
+    );
     c.recover().await.unwrap();
-    assert!(matches!(events.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(62)));
-    // Once is enough.
-    for _ in 0..3 {
-        let input = c.next(&mut commands, 0).await.unwrap();
-        assert!(
-            !matches!(&input, Input::Update(u) if matches!(**u, UpdatesLike::ConnectionClosed))
-        );
-        c.process(input).await.unwrap();
+    for id in [62, 63] {
+        assert!(matches!(events.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(id)));
     }
+    assert!(events.try_recv().is_err());
+    // Once is enough.
+    assert!(!take(&mut c).await);
+    assert_eq!(c.wire.waiting(), 0);
     assert!(c.boxes.get_difference().is_none());
 }
