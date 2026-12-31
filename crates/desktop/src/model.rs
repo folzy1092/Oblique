@@ -913,6 +913,7 @@ impl Model {
         };
         self.folders.hold(&self.dialogs[index]);
         self.resume.cancel();
+        self.global_search.leave();
         if self.split_pick && self.primary.is_some() && self.primary != Some(peer) {
             self.secondary = Some(peer);
         } else {

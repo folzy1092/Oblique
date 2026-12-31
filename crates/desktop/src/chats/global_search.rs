@@ -61,6 +61,7 @@ fn status(search: &Search) -> Cow<'static, str> {
     let found = search.rows.len();
     match &search.stage {
         _ if search.too_long() => "Слишком длинный запрос. Сократите его.".into(),
+        _ if search.opens() => "Открываем чат…".into(),
         Stage::Idle => "Запрос уходит в Telegram только по Enter или кнопке «Найти».".into(),
         Stage::Waits { .. } => "Поиск…".into(),
         Stage::More(_) if found == 0 => "На этой странице нет доступных сообщений".into(),
@@ -117,7 +118,7 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Model, s: &Settings, p: &Palette) -> bo
             find = ui.add_enabled(search.ready(), button).clicked();
         });
         ui.horizontal_wrapped(|ui| {
-            if matches!(search.stage, Stage::Waits { .. }) {
+            if matches!(search.stage, Stage::Waits { .. }) || search.opens() {
                 ui.spinner();
             }
             ui.label(status(search));

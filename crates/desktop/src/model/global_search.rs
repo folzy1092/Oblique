@@ -66,6 +66,8 @@ pub(crate) struct Search {
     pub(crate) rows: Vec<Row>,
     pub(crate) chosen: Option<Key>,
     pub(crate) stage: Stage,
+    /// A chosen message whose chat is not in the list yet.
+    opening: Option<Key>,
 }
 
 /// Line breaks and tabs can be pasted into the field.
@@ -175,6 +177,20 @@ impl Search {
         Some(next)
     }
 
+    /// The chat which has to be read before its message can be shown.
+    pub(super) fn awaits(&self) -> Option<PeerId> {
+        self.opening.map(|(peer, _)| peer)
+    }
+
+    pub(crate) fn opens(&self) -> bool {
+        self.opening.is_some()
+    }
+
+    /// The person has gone somewhere else.
+    pub(super) fn leave(&mut self) {
+        self.opening = None;
+    }
+
     /// Only a found message has a title here. A row which is shown keeps its
     /// place, also when the next page brings it again.
     fn put(&mut self, title: Option<String>, message: &Message) {
@@ -202,6 +218,7 @@ impl Search {
 
     fn remove(&mut self, gone: impl Fn(Key) -> bool) {
         self.rows.retain(|row| !gone(row.key));
+        self.opening.take_if(|key| gone(*key));
     }
 
     /// The found messages whose time has come.
@@ -338,8 +355,32 @@ impl Model {
     /// Show a found message in its chat. Opening it marks nothing as read.
     pub(crate) fn open_found(&mut self, (peer, id): Key) {
         self.global_search.chosen = Some((peer, id));
-        crate::chat_keys::open_passive(self, peer);
-        self.find(peer, Find::Answered(id));
+        if self.dialog(peer).is_some() {
+            crate::chat_keys::open_passive(self, peer);
+            self.find(peer, Find::Answered(id));
+        } else {
+            // The folders read chats which no page has brought.
+            self.global_search.opening = Some((peer, id));
+        }
+    }
+
+    /// The answer about that chat has come.
+    pub(super) fn settle_found(&mut self, asked: &[PeerId], error: Option<Failure>) {
+        let Some(key) = self
+            .global_search
+            .opening
+            .filter(|key| asked.contains(&key.0))
+        else {
+            return;
+        };
+        self.global_search.opening = None;
+        if self.dialog(key.0).is_some() {
+            self.open_found(key);
+        } else {
+            self.warn(crate::errors::network(
+                error.unwrap_or(Failure::UnknownPeer),
+            ));
+        }
     }
 }
 

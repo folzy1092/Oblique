@@ -406,11 +406,19 @@ impl Model {
             }
             return;
         }
+        // A person waits for the chat of a found message, so it goes alone and
+        // no earlier refusal of another one stands in its way.
+        let found = self.global_search.awaits();
         // The list needs its chats even if the folders cannot be read.
-        if !plan.chats.ready(now) {
+        if found.is_none() && !plan.chats.ready(now) {
             return;
         }
-        let peers = self.next_chats(missing, now);
+        let peers = if let Some(peer) = found {
+            plan.settled.remove(&peer);
+            vec![peer]
+        } else {
+            self.next_chats(missing, now)
+        };
         if peers.is_empty() {
             return;
         }
@@ -560,6 +568,7 @@ impl Model {
         }
         let now = Instant::now();
         let error = result.as_ref().err().copied();
+        let asked = self.folders.plan.sent.clone();
         let before = std::mem::take(&mut self.folders.plan.before);
         // Chats in which something else has happened since the question.
         let mut again = Vec::new();
@@ -617,6 +626,7 @@ impl Model {
             }
         }
         self.folders.order.outdated.extend(again);
+        self.settle_found(&asked, error);
     }
 
     /// The answer about a chat which the list has already. Returns whether

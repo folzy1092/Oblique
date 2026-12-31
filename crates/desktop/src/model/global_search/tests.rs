@@ -2,9 +2,10 @@
 //! Synthetic chats and messages only.
 use super::*;
 use crate::model::fixture;
+use oblique_telegram::folder_projection::Ticket;
 use oblique_telegram::{AccountId, Author, Brief, Byline, Extra, GroupInfo, Once, Scope, TextKind};
 use std::sync::Weak;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SCOPE: Scope = Scope {
     account: AccountId(1),
@@ -401,6 +402,29 @@ fn the_keys_choose_a_row_and_stop_at_both_ends() {
     assert_eq!(search.step(true), None);
 }
 
+/// The request for the chat which stands in no page of the list.
+fn chat_asked(m: &mut Model) -> Ticket {
+    let now = Instant::now();
+    m.request_folders_at(now);
+    // The folders themselves are asked for first.
+    if let Some(&Command::Folders { ticket }) = m.commands.last() {
+        m.commands.pop();
+        let refused = Event::Folders {
+            ticket,
+            result: Err(Failure::Server),
+            metadata: vec![],
+        };
+        m.ingest(SCOPE, refused);
+        m.request_folders_at(now);
+    }
+    let ticket = match m.commands.last() {
+        Some(Command::FolderChats { ticket, peers }) if *peers == [PeerId(900_001)] => *ticket,
+        _ => panic!("this chat has not been asked for"),
+    };
+    m.commands.pop();
+    ticket
+}
+
 #[test]
 fn a_found_message_opens_its_chat_and_marks_nothing_as_read() {
     let mut m = results();
@@ -415,6 +439,54 @@ fn a_found_message_opens_its_chat_and_marks_nothing_as_read() {
         3,
         "the other results are still wanted"
     );
+}
+
+#[test]
+fn a_chat_which_no_page_has_brought_is_read_and_opened_at_the_message() {
+    let peer = PeerId(900_001);
+    let mut m = results();
+    m.open_found((peer, MessageId(35)));
+    assert_eq!(m.global_search.awaits(), Some(peer));
+    let ticket = chat_asked(&mut m);
+    let result = Ok((vec![fixture::contact_dialog(peer)], vec![]));
+    m.ingest(SCOPE, Event::FolderChats { ticket, result });
+    assert_eq!(m.primary, Some(peer));
+    let asks = |c: &Command| matches!(c, Command::SearchContext { around, .. } if around.0 == 35);
+    assert!(m.commands.iter().any(asks));
+    assert_eq!(m.global_search.awaits(), None);
+}
+
+#[test]
+fn a_found_chat_which_cannot_be_read_is_told_and_asked_for_only_by_a_person() {
+    let answers = [
+        (Ok((vec![], vec![])), "Чат недоступен"),
+        (Err(Failure::FloodWait(30)), "Telegram просит подождать"),
+    ];
+    for (result, words) in answers {
+        let mut m = results();
+        let before = m.primary;
+        m.open_found((PeerId(900_001), MessageId(35)));
+        let ticket = chat_asked(&mut m);
+        m.ingest(SCOPE, Event::FolderChats { ticket, result });
+        assert_eq!((m.primary, m.global_search.awaits()), (before, None));
+        assert!(m.notice.as_deref().unwrap_or_default().contains(words));
+        m.request_folders_at(Instant::now());
+        assert!(m.commands.is_empty());
+        // Neither the refusal nor its pause stands in the way of a new choice.
+        m.open_found((PeerId(900_001), MessageId(35)));
+        let ticket = chat_asked(&mut m);
+        let result = Ok((vec![fixture::contact_dialog(PeerId(900_001))], vec![]));
+        m.ingest(SCOPE, Event::FolderChats { ticket, result });
+        assert_eq!(m.primary, Some(PeerId(900_001)));
+    }
+}
+
+#[test]
+fn who_opens_another_chat_meanwhile_is_not_taken_away_from_it() {
+    let mut m = results();
+    m.open_found((PeerId(900_001), MessageId(35)));
+    m.open(PeerId(3));
+    assert_eq!(m.global_search.awaits(), None);
 }
 
 #[test]
