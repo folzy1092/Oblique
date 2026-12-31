@@ -81,6 +81,7 @@ fn list_preferences_keep_long_unread_counts_inside_the_badge_and_color_both_titl
         ..Default::default()
     };
     s.theme.shape = 0;
+    let mut pin_request = None;
     for enabled in [false, true, false] {
         s.theme.disable_number_rounding = enabled;
         s.theme.name_accent = enabled;
@@ -126,7 +127,25 @@ fn list_preferences_keep_long_unread_counts_inside_the_badge_and_color_both_titl
                 .any(|s| matches!(&s.shape, Shape::Rect(r)
             if r.fill == p.primary && r.rect.contains_rect(bounds)))
         );
-        assert!(m.commands.is_empty());
+        // The visible primary pane now requests its read-only pinned bar
+        // once. Changing list appearance must not create another request or
+        // queue any other operation, especially a read receipt.
+        let [
+            oblique_telegram::Command::ReadPins {
+                scope,
+                pane: 0,
+                request,
+                peer: PeerId(1),
+                ticket,
+            },
+        ] = m.commands.as_slice()
+        else {
+            panic!("expected only the current pane's automatic pin lookup");
+        };
+        assert_eq!(*scope, m.scope);
+        assert!(*request > 0);
+        assert_eq!(ticket.strong_count(), 1);
+        assert_eq!(*pin_request.get_or_insert(*request), *request);
         frame.drop_without_applying_deltas();
     }
 }
