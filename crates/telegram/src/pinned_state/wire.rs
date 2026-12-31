@@ -2,9 +2,12 @@
 //! OB-PIN-BAR-02: bounded TL adapter. No RPC, read marker or UI mutation.
 //! The actor must supply the actual current access and display policy at every
 //! call, capture the page request offset before awaiting, and invalidate on
-//! HistoryReset, logout, route change and rights loss.
+//! HistoryReset, logout, route change, changed restrictions and rights loss.
+//! Ordinary deletion IDs apply only within the authenticated ordinary message
+//! ID space; never apply them to channels. No newly pinned ID is shown without
+//! a fresh validated message projection.
 
-use super::{Key, Kind, MAX_PINS, Pins, Ticket, UpdateKind};
+use super::{Delta, Key, Kind, MAX_PINS, Pins, Ticket, UpdateKind};
 use crate::{
     Failure, PeerId, chats,
     content::Restriction,
@@ -51,24 +54,70 @@ pub(crate) fn request(
     })
 }
 
-pub(crate) fn update(pins: &mut Pins, current: Key, raw: &e::Update) -> Result<bool, Failure> {
-    let (peer, kind) = match raw {
+/// Apply only events already accepted by the actor's ordered update recovery
+/// for this account/generation. Recheck current display permission and policy.
+pub(crate) fn update(
+    pins: &mut Pins,
+    current: Key,
+    admitted: bool,
+    raw: &e::Update,
+) -> Result<bool, Failure> {
+    if pins.key != current {
+        return Ok(false);
+    }
+    if !admitted {
+        pins.revoke();
+        return Ok(false);
+    }
+    let (peer, kind, delta, ids) = match raw {
         e::Update::PinnedMessages(u) => {
             if matches!(u.peer, e::Peer::Channel(_)) {
                 return Err(Failure::Protocol);
             }
-            (chats::peer_id(&u.peer)?, UpdateKind::Ordinary)
+            (
+                Some(chats::peer_id(&u.peer)?),
+                UpdateKind::Ordinary,
+                if u.pinned { Delta::Pin } else { Delta::Unpin },
+                u.messages.as_slice(),
+            )
         }
         e::Update::PinnedChannelMessages(u) => (
-            channel_id(u.channel_id)
-                .and_then(|id| id.bot_api_dialog_id())
-                .map(PeerId)
-                .ok_or(Failure::Protocol)?,
+            Some(
+                channel_id(u.channel_id)
+                    .and_then(|id| id.bot_api_dialog_id())
+                    .map(PeerId)
+                    .ok_or(Failure::Protocol)?,
+            ),
             UpdateKind::Channel,
+            if u.pinned { Delta::Pin } else { Delta::Unpin },
+            u.messages.as_slice(),
+        ),
+        e::Update::DeleteMessages(u) => (
+            None,
+            UpdateKind::Ordinary,
+            Delta::Delete,
+            u.messages.as_slice(),
+        ),
+        e::Update::DeleteChannelMessages(u) => (
+            Some(
+                channel_id(u.channel_id)
+                    .and_then(|id| id.bot_api_dialog_id())
+                    .map(PeerId)
+                    .ok_or(Failure::Protocol)?,
+            ),
+            UpdateKind::Channel,
+            Delta::Delete,
+            u.messages.as_slice(),
         ),
         _ => return Ok(false),
     };
-    Ok(peer.0 == current.peer && pins.update(current, kind))
+    if peer.is_some_and(|p| p.0 != current.peer) || !pins.matches_kind(current, kind) {
+        return Ok(false);
+    }
+    if !pins.apply_delta(current, kind, delta, ids) {
+        return Err(Failure::Protocol);
+    }
+    Ok(true)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -128,6 +177,19 @@ impl Pages {
         result
     }
 
+    /// A transport/server error without a response does not itself revoke
+    /// prior admitted pins. Pass current policy, never infer rights from error.
+    pub(crate) fn fail(&self, pins: &mut Pins, current: Key, admitted: bool) -> bool {
+        if pins.pending != Some(self.ticket) {
+            return false;
+        }
+        if current != self.key || !admitted {
+            pins.revoke();
+            return false;
+        }
+        pins.fail(self.ticket)
+    }
+
     fn project(
         &self,
         response: &e::messages::Messages,
@@ -167,7 +229,7 @@ impl Pages {
         total: Option<usize>,
         full: bool,
     ) -> Result<Step, Failure> {
-        if rows.len() > PAGE || self.pages >= MAX_PAGES {
+        if pins.pending != Some(self.ticket) || rows.len() > PAGE || self.pages >= MAX_PAGES {
             return Err(Failure::Protocol);
         }
         let mut previous = if self.offset == 0 {
@@ -191,6 +253,13 @@ impl Pages {
         if total.is_some_and(|count| count < self.seen.len() + rows.len()) {
             return Err(Failure::Protocol);
         }
+        // A newly hidden row may still exist in the old displayed snapshot.
+        // Remove it immediately, including if a later page times out.
+        let hidden = rows
+            .iter()
+            .filter_map(|&(id, visible)| (!visible).then_some(id))
+            .collect();
+        pins.redact_pending(self.ticket, &hidden);
         self.pages += 1;
         self.seen.extend(page_ids);
         for &(id, visible) in rows {
@@ -259,8 +328,8 @@ mod tests {
                 pts_count: 1,
             })
         };
-        assert!(!update(&mut pins, key, &raw(43)).unwrap());
-        assert!(update(&mut pins, key, &raw(42)).unwrap());
+        assert!(!update(&mut pins, key, true, &raw(43)).unwrap());
+        assert!(update(&mut pins, key, true, &raw(42)).unwrap());
         assert!(p.add(&mut pins, &[(9, true)], Some(1), true).is_err());
         assert!(pins.shown(key, true).is_none());
     }
@@ -332,5 +401,89 @@ mod tests {
         let mut p = Pages::start(&mut pins, key, true).unwrap();
         assert!(p.add(&mut pins, &[(8, true)], Some(0), false).is_err());
         assert!(p.seen.is_empty());
+    }
+    #[test]
+    fn typed_deletion_unpin_and_unknown_new_pin_do_not_flash_bar() {
+        use grammers_client::tl::types as t;
+        let (mut pins, key) = state();
+        let initial = pins.begin(key, true).unwrap();
+        assert!(pins.finish(initial, &[9, 7, 5], true));
+        let mut pending = Pages::start(&mut pins, key, true).unwrap();
+        let deletion = e::Update::DeleteMessages(t::UpdateDeleteMessages {
+            messages: vec![7],
+            pts: 2,
+            pts_count: 1,
+        });
+        assert!(update(&mut pins, key, true, &deletion).unwrap());
+        assert!(
+            pending
+                .add(&mut pins, &[(9, true), (7, true)], Some(2), true)
+                .is_err()
+        );
+        assert_eq!(pins.shown(key, true).unwrap().ids(), &[9, 5]);
+        let raw = |pinned, id| {
+            e::Update::PinnedMessages(t::UpdatePinnedMessages {
+                pinned,
+                peer: e::Peer::User(t::PeerUser { user_id: 42 }),
+                messages: vec![id],
+                pts: 3,
+                pts_count: 1,
+            })
+        };
+        assert!(update(&mut pins, key, true, &raw(false, 9)).unwrap());
+        assert!(update(&mut pins, key, true, &raw(true, 11)).unwrap());
+        assert_eq!(pins.shown(key, true).unwrap().ids(), &[5]);
+        assert!(pins.needs_refresh());
+        let refreshed = Pages::start(&mut pins, key, true).unwrap();
+        assert!(refreshed.fail(&mut pins, key, true));
+        assert_eq!(pins.shown(key, true).unwrap().ids(), &[5]);
+        assert!(!update(&mut pins, key, false, &raw(true, 11)).unwrap());
+        assert!(pins.shown(key, true).is_none());
+    }
+
+    #[test]
+    fn ordinary_delete_cannot_remove_channel_pin_and_channel_delete_matches_peer() {
+        use grammers_client::tl::types as t;
+        let key = Key::new(1, 1, -1_000_000_000_004, Kind::Channel).unwrap();
+        let mut pins = Pins::new(key);
+        let first = pins.begin(key, true).unwrap();
+        assert!(pins.finish(first, &[9], true));
+        let ordinary = e::Update::DeleteMessages(t::UpdateDeleteMessages {
+            messages: vec![9],
+            pts: 2,
+            pts_count: 1,
+        });
+        assert!(!update(&mut pins, key, true, &ordinary).unwrap());
+        let channel = |channel_id| {
+            e::Update::DeleteChannelMessages(t::UpdateDeleteChannelMessages {
+                channel_id,
+                messages: vec![9],
+                pts: 3,
+                pts_count: 1,
+            })
+        };
+        assert!(!update(&mut pins, key, true, &channel(5)).unwrap());
+        assert_eq!(pins.shown(key, true).unwrap().ids(), &[9]);
+        assert!(update(&mut pins, key, true, &channel(4)).unwrap());
+        assert!(pins.shown(key, true).unwrap().ids().is_empty());
+    }
+
+    #[test]
+    fn hidden_old_row_removed_during_refresh_even_if_next_page_fails() {
+        let (mut pins, key) = state();
+        let old = pins.begin(key, true).unwrap();
+        assert!(pins.finish(old, &[9, 7], true));
+        let mut refresh = Pages::start(&mut pins, key, true).unwrap();
+        assert_eq!(pins.shown(key, true).unwrap().ids(), &[9, 7]);
+        assert_eq!(
+            refresh
+                .add(&mut pins, &[(9, false)], Some(2), false)
+                .unwrap(),
+            Step::Continue(9)
+        );
+        assert_eq!(pins.shown(key, true).unwrap().ids(), &[7]);
+        assert!(refresh.fail(&mut pins, key, true));
+        assert_eq!(pins.shown(key, true).unwrap().ids(), &[7]);
+        assert!(pins.needs_refresh());
     }
 }
