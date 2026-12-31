@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Direct-peer ordinary reaction mutation. UI chooses an absolute set; the
 //! wire preflight proves the current own selection before any write.
-use std::sync::Weak;
+use std::{sync::Weak, time::Duration};
 
 use grammers_client::tl::{Identifiable, enums as e, functions as f, types as t};
 use grammers_session::{
@@ -10,9 +10,9 @@ use grammers_session::{
 };
 
 use crate::{
-    Failure, MessageId, PeerId, chats, mute_change,
+    Failure, MessageId, PeerId, chats,
     reaction_counts::ORDINARY_REACTIONS,
-    wire::{RpcFailure, Wire},
+    wire::{CheckedReadError, RpcFailure, Wire},
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -148,6 +148,8 @@ fn eligible(raw: &t::Message, peer: PeerId, id: MessageId, owner: i64) -> bool {
         && raw.quick_reply_shortcut_id.is_none()
         && raw.schedule_repeat_period.is_none()
         && !chats::restricted(raw)
+        && !raw.media_unread && raw.report_delivery_until_date.is_none()
+        && !raw.entities.as_ref().is_some_and(|entities| entities.iter().any(|e| matches!(e, e::MessageEntity::Spoiler(_))))
         && raw.reply_to.is_none()
         && crate::actions::text_kind(raw).ordinary()
         && raw
@@ -157,38 +159,56 @@ fn eligible(raw: &t::Message, peer: PeerId, id: MessageId, owner: i64) -> bool {
 }
 
 /// Current data for the exact target. No peer cache changes, no body retention.
-fn fresh(
-    response: e::messages::Messages,
-    peer: PeerId,
-    id: MessageId,
-    owner: i64,
-) -> Result<Snapshot, Failure> {
-    let (mut rows, users) = match response {
-        e::messages::Messages::Messages(batch) => (batch.messages, batch.users),
-        e::messages::Messages::Slice(batch) => (batch.messages, batch.users),
-        _ => return Err(Failure::Changed),
-    };
-    if rows.len() != 1 || users.len() > 10_000 {
+fn direct_user(user: &t::User) -> Result<(), Failure> {
+    if user.min { return Err(Failure::Unconfirmed); }
+    if user.is_self || user.bot || user.deleted || user.restricted || user.restriction_reason.is_some()
+        || user.contact_require_premium || user.send_paid_messages_stars.is_some() {
+        return Err(Failure::Denied);
+    }
+    Ok(())
+}
+
+fn direct_rights(response: &e::users::UserFull, peer: PeerId) -> Result<(), Failure> {
+    let e::users::UserFull::Full(full) = response;
+    let e::UserFull::Full(info) = &full.full_user;
+    if info.id != peer.0 || full.users.len().saturating_add(full.chats.len()) > 10_000 {
+        return Err(Failure::Unconfirmed);
+    }
+    let mut matched = full.users.iter().filter(|u| u.id() == peer.0);
+    let Some(e::User::User(user)) = matched.next() else { return Err(Failure::Unconfirmed); };
+    if matched.next().is_some() { return Err(Failure::Unconfirmed); }
+    direct_user(user)?;
+    let e::PeerSettings::Settings(settings) = &info.settings;
+    if info.blocked || info.bot_info.is_some() || info.contact_require_premium
+        || info.noforwards_my_enabled || info.noforwards_peer_enabled || info.ttl_period.is_some()
+        || info.send_paid_messages_stars.is_some() || settings.charge_paid_message_stars.is_some() {
+        return Err(Failure::Denied);
+    }
+    Ok(())
+}
+
+fn fresh(response: e::messages::Messages, peer: PeerId, id: MessageId, owner: i64) -> Result<Snapshot, Failure> {
+    let e::messages::Messages::Messages(mut batch) = response else { return Err(Failure::Changed); };
+    if batch.messages.len() != 1 || batch.users.len().saturating_add(batch.chats.len()).saturating_add(batch.topics.len()) > 10_000 {
         return Err(Failure::Changed);
     }
-    let mut found = false;
-    for user in users {
-        if let e::User::User(user) = user
-            && user.id == peer.0
-        {
-            if found || user.min || user.bot || user.deleted {
-                return Err(Failure::Changed);
-            }
-            found = true;
-        }
+    let mut matched = batch.users.iter().filter(|u| u.id() == peer.0);
+    if let Some(user) = matched.next() {
+        if matched.next().is_some() { return Err(Failure::Unconfirmed); }
+        let e::User::User(user) = user else { return Err(Failure::Unconfirmed); };
+        direct_user(user)?;
     }
-    let Some(e::Message::Message(row)) = rows.pop() else {
-        return Err(Failure::Changed);
-    };
-    if !eligible(&row, peer, id, owner) {
-        return Err(Failure::Changed);
-    }
+    let Some(e::Message::Message(row)) = batch.messages.pop() else { return Err(Failure::Changed); };
+    if !eligible(&row, peer, id, owner) { return Err(Failure::Changed); }
     Ok(snapshot(row.reactions.as_ref()))
+}
+
+fn read_error(error: CheckedReadError) -> Failure {
+    match error {
+        CheckedReadError::Transport(error) => error,
+        CheckedReadError::Payload(Failure::Unsupported) => Failure::Unsupported,
+        CheckedReadError::Payload(_) => Failure::Unconfirmed,
+    }
 }
 
 fn request(peer: e::InputPeer, id: MessageId, intent: &Intent) -> f::messages::SendReaction {
@@ -309,23 +329,33 @@ async fn preflight(
     {
         return Err(Failure::Denied);
     }
-    let target = chats::resolve(wire, peer).await?;
-    if !live() || wire.waiting() != 0 {
-        return Err(Failure::Stale);
-    }
-    let response = mute_change::read(
-        wire,
-        &f::messages::GetMessages {
+    let active = || -> Result<(), Failure> {
+        if !live() || wire.waiting() != 0 || wire.session.owner()? != Some(owner) {
+            return Err(Failure::Stale);
+        }
+        Ok(())
+    };
+    wire.within(Duration::from_secs(12), async {
+        let target = chats::resolve(wire, peer).await?;
+        active()?;
+        if target.id.bot_api_dialog_id() != Some(peer.0) { return Err(Failure::Unconfirmed); }
+        let full = f::users::GetFullUser { id: target.into() };
+        let before = wire.checked_read_origin(&full).await.map_err(read_error)?;
+        tokio::task::yield_now().await;
+        active()?;
+        direct_rights(&before, peer)?;
+        let response = wire.checked_read_origin(&f::messages::GetMessages {
             id: vec![t::InputMessageId { id: id.0 }.into()],
-        },
-    )
-    .await?;
-    let snapshot = fresh(response, peer, id, owner)?;
-    tokio::task::yield_now().await;
-    if !live() || wire.waiting() != 0 || wire.session.owner()? != Some(owner) {
-        return Err(Failure::Stale);
-    }
-    Ok((target, owner, snapshot))
+        }).await.map_err(read_error)?;
+        let snapshot = fresh(response, peer, id, owner)?;
+        tokio::task::yield_now().await;
+        active()?;
+        let after = wire.checked_read_origin(&full).await.map_err(read_error)?;
+        tokio::task::yield_now().await;
+        active()?;
+        direct_rights(&after, peer)?;
+        Ok((target, owner, snapshot))
+    }).await
 }
 
 /// Explicit picker/read-back request. No read receipt is sent.

@@ -139,8 +139,12 @@ async fn reaction_actual_worker_put_and_lease_is_single_use() {
         &a,
         scripted(vec![
             (f::messages::GetHistory::CONSTRUCTOR_ID, Ok(rows())),
+            (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
             (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+            (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
+            (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
             (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+            (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
             (f::messages::SendReaction::CONSTRUCTOR_ID, Ok(answer())),
         ]),
     )
@@ -182,13 +186,19 @@ async fn reaction_unknown_result_cannot_retry_and_new_inspection_is_explicit() {
         &a,
         scripted(vec![
             (f::messages::GetHistory::CONSTRUCTOR_ID, Ok(rows())),
+            (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
             (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+            (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
+            (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
             (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+            (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
             (
                 f::messages::SendReaction::CONSTRUCTOR_ID,
                 Err(RpcFailure::Other(Failure::Timeout)),
             ),
+            (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
             (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+            (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
         ]),
     )
     .await;
@@ -235,7 +245,9 @@ async fn reaction_revoked_sharing_never_dispatches_even_with_current_lease() {
         &a,
         scripted(vec![
             (f::messages::GetHistory::CONSTRUCTOR_ID, Ok(rows())),
+            (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
             (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+            (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
         ]),
     )
     .await;
@@ -257,4 +269,104 @@ async fn reaction_revoked_sharing_never_dispatches_even_with_current_lease() {
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn reaction_final_fresh_rights_denial_never_writes_or_reuses_grant() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![
+        (f::messages::GetHistory::CONSTRUCTOR_ID, Ok(rows())),
+        (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
+        (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+        (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
+        (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(false))),
+        (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+        (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(documents::full(true))),
+    ])).await;
+    ready(&mut c, &mut events).await;
+    let lease = Arc::new(());
+    c.command(inspect(&lease, 2)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::ReactionOpened{result:Ok(_),..})));
+    c.command(react(&lease, 3)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Reacted{request:3,result:Err(Failure::Denied),..})));
+    c.command(react(&lease, 4)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Reacted{request:4,result:Err(Failure::Stale),..})));
+}
+
+#[tokio::test]
+async fn reaction_recovery_blocks_before_first_rpc() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![(f::messages::GetHistory::CONSTRUCTOR_ID, Ok(rows()))])).await;
+    ready(&mut c, &mut events).await;
+    c.recovery.missing_seq = true;
+    let lease = Arc::new(());
+    c.command(inspect(&lease, 2)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::ReactionOpened{request:2,result:Err(Failure::Stale),..})));
+}
+
+#[tokio::test]
+async fn reaction_inspection_backpressure_revalidates_lease_before_publish() {
+    use std::{cell::{Cell, RefCell}, collections::VecDeque, rc::Rc};
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let (tx, mut events) = mpsc::channel(2);
+    let a = Account { events: tx, ..a };
+    let finished = Rc::new(Cell::new(false));
+    let observed = finished.clone();
+    let steps = RefCell::new(VecDeque::from([
+        (f::messages::GetHistory::CONSTRUCTOR_ID, rows()),
+        (f::users::GetFullUser::CONSTRUCTOR_ID, documents::full(false)),
+        (f::messages::GetMessages::CONSTRUCTOR_ID, rows()),
+        (f::users::GetFullUser::CONSTRUCTOR_ID, documents::full(false)),
+    ]));
+    let rpc: Script = Box::new(move |bytes| {
+        let (expected, response) = steps.borrow_mut().pop_front().expect("unexpected RPC");
+        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), expected);
+        if steps.borrow().is_empty() { observed.set(true); }
+        Ok(response)
+    });
+    let mut c = authorized_fixture(&a, rpc).await;
+    ready(&mut c, &mut events).await;
+    a.events.try_send(Event::Auth(Auth::Authorized)).unwrap();
+    a.events.try_send(Event::Auth(Auth::Authorized)).unwrap();
+    let lease = Arc::new(());
+    let command = inspect(&lease, 2);
+    let release = async {
+        while !finished.get() { tokio::task::yield_now().await; }
+        // Let the response reach its blocked publication path.
+        for _ in 0..8 { tokio::task::yield_now().await; }
+        drop(lease);
+        assert!(matches!(events.recv().await, Some(Event::Auth(_))));
+        assert!(matches!(events.recv().await, Some(Event::Auth(_))));
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(c.command(command), release)
+    }).await.unwrap();
+    result.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::ReactionOpened{request:2,result:Err(Failure::Stale),..})));
+}
+
+#[tokio::test]
+async fn reaction_explicit_read_rejects_fresh_blocked_ttl_paid_and_duplicate_peer() {
+    for case in 0..4 {
+        let mut reply = e::users::UserFull::from_bytes(&documents::full(false)).unwrap();
+        let e::users::UserFull::Full(full) = &mut reply;
+        let e::UserFull::Full(info) = &mut full.full_user;
+        match case {
+            0 => info.blocked = true,
+            1 => info.ttl_period = Some(60),
+            2 => info.send_paid_messages_stars = Some(1),
+            _ => full.users.push(t::UserEmpty { id: DIRECT.0 }.into()),
+        }
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut c = authorized_fixture(&a, scripted(vec![
+            (f::messages::GetHistory::CONSTRUCTOR_ID, Ok(rows())),
+            (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(reply.to_bytes())),
+        ])).await;
+        ready(&mut c, &mut events).await;
+        let lease = Arc::new(());
+        c.command(inspect(&lease, 2)).await.unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::ReactionOpened{result:Err(Failure::Denied | Failure::Unconfirmed), ..})));
+        c.command(react(&lease, 3)).await.unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::Reacted{result:Err(Failure::Stale), ..})));
+    }
 }
