@@ -215,23 +215,52 @@ struct Grant {
 
 impl Watches {
     pub(crate) fn target(&self, peer: PeerId, id: MessageId) -> bool {
-        self.0.iter().find(|x| x.0 == peer).is_some_and(|entry| entry.1.contains_key(&id.0))
+        self.0
+            .iter()
+            .find(|x| x.0 == peer)
+            .is_some_and(|entry| entry.1.contains_key(&id.0))
     }
 
-    pub(crate) fn grant(&mut self, scope: crate::Scope, peer: PeerId, id: MessageId,
-                        ticket: std::sync::Weak<()>, snapshot: crate::ReactionSnapshot) {
+    pub(crate) fn grant(
+        &mut self,
+        scope: crate::Scope,
+        peer: PeerId,
+        id: MessageId,
+        ticket: std::sync::Weak<()>,
+        snapshot: crate::ReactionSnapshot,
+    ) {
         self.1 = (self.target(peer, id) && snapshot.editable && ticket.strong_count() > 0)
-            .then_some(Grant {scope, peer, id, ticket, snapshot});
+            .then_some(Grant {
+                scope,
+                peer,
+                id,
+                ticket,
+                snapshot,
+            });
     }
 
-    pub(crate) fn consume(&mut self, scope: crate::Scope, peer: PeerId, id: MessageId,
-                         ticket: &std::sync::Weak<()>, intent: &crate::ReactionIntent) -> bool {
-        self.1.take().is_some_and(|grant| grant.scope == scope && grant.peer == peer && grant.id == id
-            && ticket.strong_count() > 0 && grant.ticket.ptr_eq(ticket) && intent.matches(&grant.snapshot)
-            && self.target(peer, id))
+    pub(crate) fn consume(
+        &mut self,
+        scope: crate::Scope,
+        peer: PeerId,
+        id: MessageId,
+        ticket: &std::sync::Weak<()>,
+        intent: &crate::ReactionIntent,
+    ) -> bool {
+        self.1.take().is_some_and(|grant| {
+            grant.scope == scope
+                && grant.peer == peer
+                && grant.id == id
+                && ticket.strong_count() > 0
+                && grant.ticket.ptr_eq(ticket)
+                && intent.matches(&grant.snapshot)
+                && self.target(peer, id)
+        })
     }
 
-    pub(crate) fn revoke(&mut self) { self.1 = None; }
+    pub(crate) fn revoke(&mut self) {
+        self.1 = None;
+    }
 
     fn rows(&mut self, peer: PeerId) -> Option<&mut Rows> {
         self.0.iter_mut().find(|x| x.0 == peer).map(|x| &mut x.1)
@@ -239,7 +268,9 @@ impl Watches {
 
     fn remove(&mut self, index: usize, changes: &mut Changes) {
         let (peer, rows) = self.0.remove(index).unwrap();
-        if self.1.as_ref().is_some_and(|grant| grant.peer == peer) { self.revoke(); }
+        if self.1.as_ref().is_some_and(|grant| grant.peer == peer) {
+            self.revoke();
+        }
         for (id, row) in rows {
             if row.shown {
                 changes.set(peer, id, vec![]);
@@ -272,7 +303,13 @@ impl Watches {
     }
 
     pub(crate) fn deleted(&mut self, peer: Option<PeerId>, ids: &[i32]) {
-        if self.1.as_ref().is_some_and(|grant| peer.is_none_or(|p| p == grant.peer) && ids.contains(&grant.id.0)) { self.revoke(); }
+        if self
+            .1
+            .as_ref()
+            .is_some_and(|grant| peer.is_none_or(|p| p == grant.peer) && ids.contains(&grant.id.0))
+        {
+            self.revoke();
+        }
         for (watched, rows) in &mut self.0 {
             if peer.is_none_or(|p| p == *watched) {
                 for id in ids {
@@ -319,7 +356,13 @@ impl Watches {
     ) {
         let peer = message.peer;
         let id = message.id.0;
-        if self.1.as_ref().is_some_and(|grant| grant.peer == peer && grant.id.0 == id) { self.revoke(); }
+        if self
+            .1
+            .as_ref()
+            .is_some_and(|grant| grant.peer == peer && grant.id.0 == id)
+        {
+            self.revoke();
+        }
         let Some(rows) = self.rows(peer) else { return };
         let Some(values) =
             snapshot.filter(|_| message.text_kind.ordinary() && message.document.is_none())
@@ -370,7 +413,13 @@ impl Watches {
             return;
         };
         let peer = PeerId(user.user_id);
-        if self.1.as_ref().is_some_and(|grant| grant.peer == peer && grant.id.0 == update.msg_id) { self.revoke(); }
+        if self
+            .1
+            .as_ref()
+            .is_some_and(|grant| grant.peer == peer && grant.id.0 == update.msg_id)
+        {
+            self.revoke();
+        }
         let Some(row) = self
             .rows(peer)
             .and_then(|rows| rows.get_mut(&update.msg_id))

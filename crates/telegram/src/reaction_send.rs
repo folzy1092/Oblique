@@ -288,7 +288,11 @@ fn confirm(
 /// account-wide single in-flight fence; after unknown, deny another mutation
 /// until an explicit fresh read. Recheck that scope after ordered recovery.
 async fn preflight(
-    wire: &Wire, peer: PeerId, id: MessageId, ticket: &Weak<()>, current: &impl Fn() -> bool,
+    wire: &Wire,
+    peer: PeerId,
+    id: MessageId,
+    ticket: &Weak<()>,
+    current: &impl Fn() -> bool,
 ) -> Result<(grammers_session::types::PeerRef, i64, Snapshot), Failure> {
     let live = || ticket.strong_count() > 0 && current();
     if !live() || wire.waiting() != 0 {
@@ -326,16 +330,26 @@ async fn preflight(
 
 /// Explicit picker/read-back request. No read receipt is sent.
 pub(crate) async fn inspect(
-    wire: &Wire, peer: PeerId, id: MessageId, ticket: &Weak<()>, current: impl Fn() -> bool,
+    wire: &Wire,
+    peer: PeerId,
+    id: MessageId,
+    ticket: &Weak<()>,
+    current: impl Fn() -> bool,
 ) -> Result<Snapshot, Failure> {
     let (_, _, snapshot) = preflight(wire, peer, id, ticket, &current).await?;
     Ok(snapshot)
 }
 
 pub(crate) async fn send(
-    wire: &Wire, peer: PeerId, id: MessageId, intent: &Intent, ticket: &Weak<()>, current: impl Fn() -> bool,
+    wire: &Wire,
+    peer: PeerId,
+    id: MessageId,
+    intent: &Intent,
+    ticket: &Weak<()>,
+    current: impl Fn() -> bool,
 ) -> Result<Outcome, Failure> {
-    wire.limits.check(f::messages::SendReaction::CONSTRUCTOR_ID, None)?;
+    wire.limits
+        .check(f::messages::SendReaction::CONSTRUCTOR_ID, None)?;
     let (target, owner, snapshot) = preflight(wire, peer, id, ticket, &current).await?;
     let live = || ticket.strong_count() > 0 && current();
     if !intent.matches(&snapshot) {
