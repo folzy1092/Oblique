@@ -1964,9 +1964,9 @@ impl<'a> Connected<'a> {
         chats::impose_limits(&mut batch.0, &self.restrictions);
         self.global_search_restrictions(batch.0.iter().map(|(update, _)| update))
             .await?;
+        self.pins_recheck(owner).await?;
         self.pins_updates(batch.0.iter().map(|(update, _)| update)).await?;
         self.global_search_recheck(owner).await?;
-        self.pins_recheck(owner).await?;
         let mut counts = crate::reaction_counts::Changes::default();
         self.reactions
             .retain(|p| self.typing.allows(p.0), &mut counts);

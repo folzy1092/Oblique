@@ -92,6 +92,7 @@ impl Connected<'_> {
         self.pins_serial[index] = Some((scope, request));
         if !self.pins_peer_allowed(owner, peer, false) {
             self.pins_reset(Some(peer)).await?;
+            self.global_search_revoke_peer(peer).await?;
             self.account.emit(Event::Pins {
                 scope, pane, request, peer, ids: None, complete: false, needs_refresh: true,
             }).await?;
@@ -111,8 +112,9 @@ impl Connected<'_> {
         self.sharing().await?;
         // A refusal of current peer/row rights is also a revocation for the
         // other pane, even if its own previously validated snapshot survived.
-        if matches!(&result, Err(Failure::Denied | Failure::UnknownPeer | Failure::Changed | Failure::Unsupported | Failure::Protocol)) {
+        if matches!(&result, Err(Failure::Denied | Failure::UnknownPeer | Failure::Changed | Failure::Unsupported | Failure::Protocol | Failure::Revoked)) {
             self.pins_reset(Some(peer)).await?;
+            self.global_search_revoke_peer(peer).await?;
         }
 
         // Reserve space first, then yield and revalidate without another await

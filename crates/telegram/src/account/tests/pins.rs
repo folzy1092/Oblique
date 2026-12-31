@@ -16,8 +16,12 @@ fn read(ids: &[i32]) -> Vec<(u32, Result<Vec<u8>, RpcFailure>)> {
     vec![(USER, Ok(documents::full(false))), (SEARCH, Ok(page(ids))), (USER, Ok(documents::full(false)))]
 }
 fn snapshot(events: &mut mpsc::Receiver<Event>, pane: u8, request: u64, ids: Option<&[i32]>, complete: bool, refresh: bool) {
+    let event = loop {
+        let event = events.try_recv().expect("expected pinned snapshot");
+        if !matches!(&event, Event::Sharing(_)) { break event; }
+    };
     let Event::Pins { scope, pane: got_pane, request: got_request, peer, ids: got, complete: full, needs_refresh } =
-        events.try_recv().expect("expected pinned snapshot") else { panic!("unexpected pin event") };
+        event else { panic!("unexpected pin event") };
     assert_eq!((scope, got_pane, got_request, peer), (S, pane, request, PeerId(6)));
     assert_eq!(got, ids.map(|ids| ids.iter().copied().map(MessageId).collect()));
     assert_eq!((full, needs_refresh), (complete, refresh));
@@ -82,6 +86,26 @@ async fn pinned_final_rights_revocation_never_exposes_provisional_ids() {
     let lease = Arc::new(());
     assert_eq!(c.execute(open(0, 1, &lease)).await, Err(Failure::Denied));
     snapshot(&mut events, 0, 1, None, false, true);
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn pinned_fresh_closed_rights_revoke_both_panes() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut script = read(&[9]);
+    script.extend(read(&[7]));
+    script.extend([(USER, Ok(documents::full(false))), (SEARCH, Ok(page(&[8]))), (USER, Ok(documents::full(true)))]);
+    let mut c = authorized_fixture(&a, scripted(script)).await;
+    let left = Arc::new(());
+    let right = Arc::new(());
+    c.execute(open(0, 1, &left)).await.unwrap();
+    snapshot(&mut events, 0, 1, Some(&[9]), true, false);
+    c.execute(open(1, 1, &right)).await.unwrap();
+    snapshot(&mut events, 1, 1, Some(&[7]), true, false);
+    assert_eq!(c.execute(open(0, 2, &left)).await, Err(Failure::Denied));
+    snapshot(&mut events, 1, 1, None, false, true);
+    snapshot(&mut events, 0, 2, None, false, true);
+    assert!(!c.account.sharing.search_allowed(PeerId(6)));
     assert!(events.try_recv().is_err());
 }
 

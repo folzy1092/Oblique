@@ -185,8 +185,19 @@ impl Actor {
                 let e::UserFull::Full(info) = full.full_user;
                 let e::PeerSettings::Settings(settings) = &info.settings;
                 let mut matching = full.users.iter().filter(|u| u.id() == self.peer.0);
-                if full.users.len() > 10_000 || !matching.next().is_some_and(|u| allowed_user(u, self.peer))
-                    || matching.next().is_some() || info.id != self.peer.0 || info.blocked
+                let matched = matching.next();
+                let unique = matching.next().is_none();
+                // Publish a positively matched current closed sharing fact
+                // even when that fact itself refuses this pinned read. Do not
+                // grant open authority from an otherwise inadmissible user.
+                if full.users.len() <= 10_000 && unique && info.id == self.peer.0
+                    && matches!(matched, Some(e::User::User(u)) if !u.min)
+                    && (info.noforwards_my_enabled || info.noforwards_peer_enabled)
+                {
+                    wire.sharing.full(&info);
+                }
+                if full.users.len() > 10_000 || !matched.is_some_and(|u| allowed_user(u, self.peer))
+                    || !unique || info.id != self.peer.0 || info.blocked
                     || info.bot_info.is_some() || info.contact_require_premium
                     || info.noforwards_my_enabled || info.noforwards_peer_enabled
                     || info.ttl_period.is_some() || info.send_paid_messages_stars.is_some()
