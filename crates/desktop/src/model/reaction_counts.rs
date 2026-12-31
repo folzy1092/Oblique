@@ -143,6 +143,9 @@ mod tests {
             assert!(t.set_reaction_counts(ID, invalid));
             assert!(t.reaction_counts(ID).is_empty());
         }
+        t.rows[2].text_kind = TextKind::Formatted;
+        assert!(t.set_reaction_counts(ID, vec![("👍", 1)]));
+        assert!(t.set_reaction_counts(ID, vec![]));
         t.rows[2].text_kind = TextKind::Other;
         assert!(!t.set_reaction_counts(ID, vec![("👍", 1)]));
     }

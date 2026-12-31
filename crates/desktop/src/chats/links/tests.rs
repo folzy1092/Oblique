@@ -201,6 +201,8 @@ impl Stand {
 
 const SHOWN: &str = "https://example.org/shown";
 
+mod kinds;
+
 #[test]
 fn a_visible_address_opens_at_once_and_nothing_else_happens() {
     let mail = ("name@example.org", Some(Style::Email));

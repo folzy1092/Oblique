@@ -128,6 +128,24 @@ fn shared_links_follow_edits_deletes_restrictions_and_scope_changes() {
     assert!(!visible(&out) && position(&out, "Ссылки").is_none());
 }
 
+#[cfg(feature = "lab")]
+#[test]
+fn shared_links_do_not_name_a_site_below_a_spoiler() {
+    use oblique_telegram::{Mark, Marks, Style};
+    let ctx = Context::default();
+    let mut m = model(false);
+    let mut s = Settings::default();
+    let size = vec2(1440., 960.);
+    history(&mut m, FIRST);
+    let mut hidden = row(FIRST, 9);
+    let start = hidden.text.find("https").unwrap();
+    let cover = Mark::lab(start..hidden.text.len(), Style::Spoiler);
+    hidden.extra.marks = Marks::lab(vec![cover]);
+    m.ingest(m.scope, Network::Message(hidden));
+    let out = click(&ctx, &mut m, &mut s, size, "Ссылки");
+    assert!(position(&out, "example.invalid").is_none());
+}
+
 #[test]
 fn shared_links_pick_up_a_new_domain_in_an_old_non_matching_row() {
     let ctx = Context::default();
