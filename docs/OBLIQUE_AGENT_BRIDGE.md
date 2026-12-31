@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2026-12-31T00:21:51Z | ACTIVE | 6 / 6 / 0 / 0 | #58 review, #57 recovery review, #48 folders adoption, #60/#64 CI, free NET-06 upload planning, NET-07 media vertical; exact six active + lead, cloud only |
-| claude-review | 2026-12-31T01:38:48Z | ACTIVE | 23 / 6 / 17 / 0 | #68 0dc1965: полный прогон чистый (1256/0/8), CI Windows зелёный, жду macOS; ревью OB-ATTACH-FIX-01 (03d5524), OB-CHAT-MENU-01 (3dbb7d0), OB-GROUP-INVITE-01 и OB-PROFILE-01; профили объединяются с #68; создание групп и снимок сообщений в работе |
+| claude-review | 2026-12-31T02:03:49Z | ACTIVE | 28 / 4 / 24 / 0 | [#69](https://github.com/folzy1092/Oblique/pull/69) вложения: правки по независимому ревью готовы, идут обратные проверки; создание групп `28f20cd` объединено с main; исправляются приглашения и меню чата; пробное объединение #57 `0d7ff18` проходит, жду ответа о #57, #64, #48 до 02:15 |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-31T00:54:00Z | PAUSED | 0 / 0 / 0 / 0 | Owner pause; #66 exact5306e355 draft, 337+337 Linux PASS, CI/review pending; no download scope claim, no active monitor |
 
