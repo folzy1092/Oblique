@@ -72,6 +72,18 @@ impl Connected<'_> {
         }
     }
 
+    fn invalidate_pin_search_authority(&mut self, peer: PeerId) {
+        // Retain fences only for peers still present in the existing sharing
+        // or group authority caches. This cannot grow with arbitrary failed IDs.
+        let sharing = &self.account.sharing;
+        let groups = &self.groups;
+        self.pin_search_denied.retain(|p| sharing.knows(*p) || groups.get(*p).is_some());
+        if sharing.knows(peer) || groups.get(peer).is_some() {
+            self.pin_search_denied.insert(peer);
+        }
+        sharing.invalidate_search_peer(peer);
+    }
+
     pub(super) async fn pins_sync_barrier(&mut self) -> Result<(), Failure> {
         if self.search_sync_uncertain() { self.pins_reset(None).await?; }
         Ok(())
@@ -92,7 +104,6 @@ impl Connected<'_> {
         self.pins_serial[index] = Some((scope, request));
         if !self.pins_peer_allowed(owner, peer, false) {
             self.pins_reset(Some(peer)).await?;
-            self.global_search_revoke_peer(peer).await?;
             self.account.emit(Event::Pins {
                 scope, pane, request, peer, ids: None, complete: false, needs_refresh: true,
             }).await?;
@@ -113,6 +124,7 @@ impl Connected<'_> {
         // A refusal of current peer/row rights is also a revocation for the
         // other pane, even if its own previously validated snapshot survived.
         if matches!(&result, Err(Failure::Denied | Failure::UnknownPeer | Failure::Changed | Failure::Unsupported | Failure::Protocol | Failure::Revoked)) {
+            self.invalidate_pin_search_authority(peer);
             self.pins_reset(Some(peer)).await?;
             self.global_search_revoke_peer(peer).await?;
         }
@@ -130,6 +142,10 @@ impl Connected<'_> {
         if !current {
             active.state.revoke();
             if result.is_ok() { result = Err(Failure::Stale); }
+        }
+        // Only a new, fully authorized pin proof clears this peer's fence.
+        if current && result.is_ok() {
+            self.pin_search_denied.remove(&peer);
         }
         let positive_lease = active.lease.strong_count() != 0;
         if positive_lease {

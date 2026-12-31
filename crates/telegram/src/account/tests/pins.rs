@@ -121,8 +121,64 @@ async fn pinned_fresh_closed_rights_revoke_both_panes() {
         scope:S, search:1, request:1, status:crate::GlobalSearchStatus::Partial, hits,
     } if hits.is_empty()));
     snapshot(&mut events, 1, 1, None, false, true);
+    assert!(matches!(events.try_recv().unwrap(), Event::Sharing(rows)
+        if rows == vec![(PeerId(6), true)]));
     snapshot(&mut events, 0, 2, None, false, true);
     assert!(!c.account.sharing.search_allowed(PeerId(6)));
+    assert!(events.try_recv().is_err());
+}
+
+fn global_page(id: i32) -> Vec<u8> {
+    e::messages::Messages::Slice(t::messages::MessagesSlice {
+        inexact: false, count: 1, next_rate: None, offset_id_offset: None,
+        search_flood: None, messages: vec![text(id).into()], topics: vec![],
+        chats: vec![], users: vec![user(6, false)],
+    }).to_bytes()
+}
+
+#[tokio::test]
+async fn pinned_blocked_full_fences_future_global_until_fresh_authorized_proof() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let e::users::UserFull::Full(mut full) =
+        e::users::UserFull::from_boxed_bytes(&documents::full(false)).unwrap();
+    let e::UserFull::Full(info) = &mut full.full_user;
+    info.blocked = true; // Sharing itself remains open: no noforwards flag.
+    let blocked = e::users::UserFull::Full(full).to_bytes();
+    let search = f::messages::SearchGlobal::CONSTRUCTOR_ID;
+    let mut script = read(&[9]);
+    script.extend([(search, Ok(global_page(20))), (USER, Ok(blocked)), (search, Ok(global_page(20)))]);
+    script.extend(read(&[8]));
+    script.push((search, Ok(global_page(20))));
+    let mut c = authorized_fixture(&a, scripted(script)).await;
+    let lease = Arc::new(());
+    let global = Arc::new(());
+    let query = |search| Command::StartGlobalSearch {
+        scope:S, search, request:1, query:"fixture".into(), include_archive:false,
+        ticket: Arc::downgrade(&global),
+    };
+    c.execute(open(0, 1, &lease)).await.unwrap();
+    snapshot(&mut events, 0, 1, Some(&[9]), true, false);
+    c.execute(query(1)).await.unwrap();
+    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearch {
+        search:1, status:crate::GlobalSearchStatus::Complete, hits, ..
+    } if hits == vec![(PeerId(6), MessageId(20))]));
+    assert_eq!(c.execute(open(0, 2, &lease)).await, Err(Failure::Denied));
+    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearch {
+        search:1, status:crate::GlobalSearchStatus::Partial, hits, ..
+    } if hits.is_empty()));
+    snapshot(&mut events, 0, 2, None, false, true);
+    assert!(c.account.sharing.knows(PeerId(6)));
+    assert!(!c.account.sharing.search_allowed(PeerId(6)));
+    c.execute(query(2)).await.unwrap();
+    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearch {
+        search:2, status:crate::GlobalSearchStatus::Partial, hits, ..
+    } if hits.is_empty()));
+    c.execute(open(0, 3, &lease)).await.unwrap();
+    snapshot(&mut events, 0, 3, Some(&[8]), true, false);
+    c.execute(query(3)).await.unwrap();
+    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearch {
+        search:3, status:crate::GlobalSearchStatus::Complete, hits, ..
+    } if hits == vec![(PeerId(6), MessageId(20))]));
     assert!(events.try_recv().is_err());
 }
 

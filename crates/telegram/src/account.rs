@@ -121,6 +121,9 @@ struct Connected<'a> {
     global_search_serial: Option<(crate::Scope, u64)>,
     pins: [Option<pins::ActivePins>; 2],
     pins_serial: [Option<(crate::Scope, u64)>; 2],
+    // Exact peers whose previously known search authority failed a fresh
+    // pin rights check. Does not change normal history or sharing policy.
+    pin_search_denied: std::collections::HashSet<PeerId>,
     restrictions: chats::PrivateRestrictions,
     calls: crate::calls::Monitor,
     targets: Targets,
@@ -626,6 +629,7 @@ impl<'a> Connected<'a> {
             global_search_serial: None,
             pins: Default::default(),
             pins_serial: Default::default(),
+            pin_search_denied: Default::default(),
             restrictions: Default::default(),
             calls: Default::default(),
             targets: Targets::default(),
@@ -729,6 +733,7 @@ impl<'a> Connected<'a> {
             self.global_search_serial = None;
             self.pins = Default::default();
             self.pins_serial = Default::default();
+            self.pin_search_denied.clear();
             self.reads = ReadBarrier::default();
             self.targets = Targets::default();
             self.cursors = Default::default();

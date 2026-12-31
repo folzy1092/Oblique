@@ -140,6 +140,14 @@ impl Loaded {
                 .contains(&peer)
     }
 
+    /// A fresh hard refusal concerns only this peer. Preserve the ordinary
+    /// sharing state and ordering, but it no longer authorizes search hits.
+    pub(crate) fn invalidate_search_peer(&self, peer: PeerId) {
+        if let Some((_, _, current)) = self.known.borrow_mut().get_mut(&peer.0) {
+            *current = false;
+        }
+    }
+
     /// A reconnect or unresolved update gap loses search authority without
     /// changing the ordinary sharing projection or its chronological ordering.
     pub(crate) fn invalidate_search_freshness(&self) {
