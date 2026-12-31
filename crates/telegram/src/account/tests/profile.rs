@@ -94,7 +94,7 @@ fn channel(id: i64) -> t::Channel {
     channel
 }
 
-fn about_channel(id: i64) -> t::ChannelFull {
+pub(super) fn about_channel(id: i64) -> t::ChannelFull {
     let mut bare = vec![0; 8];
     bare.extend_from_slice(&id.to_le_bytes());
     bare.extend_from_slice(&"Новости стенда".to_owned().to_bytes());

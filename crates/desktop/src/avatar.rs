@@ -211,9 +211,13 @@ pub fn picture(
         angle = rotation.and_then(|rate| rate.request(ui)).unwrap_or(0.);
     }
     let aa = 1. / ui.ctx().pixels_per_point();
-    let place = (center, r);
-    ui.painter()
-        .add(fan(points, place, angle, aa, Color32::WHITE, Some(face)));
+    let mesh = fan(points, (center, r), angle, aa, Color32::WHITE, Some(face));
+    // A corner which has turned out of the picture has nothing to show.
+    let place = egui::Rect::from_center_size(center, Vec2::splat(2. * r + aa));
+    match angle == 0. {
+        true => ui.painter().add(mesh),
+        false => ui.painter_at(place).add(mesh),
+    };
 }
 
 #[cfg(test)]
@@ -308,6 +312,38 @@ mod tests {
 mod rotation_wakeups {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    /// Beside the picture its outermost points would be drawn as stripes.
+    #[test]
+    fn a_turned_shape_shows_nothing_beside_the_picture() {
+        let ctx = egui::Context::default();
+        let image = egui::ColorImage::filled([160, 160], Color32::RED);
+        let face = ctx.load_texture("face", image, Default::default());
+        let place = egui::Rect::from_center_size(pos2(100., 100.), Vec2::splat(40.));
+        let mut turned = 0;
+        for (kind, step) in (1..=8).flat_map(|kind| (0..16).map(move |step| (kind, step))) {
+            let input = egui::RawInput {
+                focused: true,
+                time: Some(1. + f64::from(step) / 2.),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let turns = Some(crate::theme::Cadence(60));
+                let place = (place.center(), place.width() / 2.);
+                picture(ui, place, kind, MAX_CORNERS, turns, &face);
+            });
+            out.textures_delta.clear();
+            let of = |shape: &egui::epaint::ClippedShape| match &shape.shape {
+                egui::Shape::Mesh(mesh) => Some((mesh.calc_bounds(), shape.clip_rect)),
+                _ => None,
+            };
+            let (bounds, clip) = out.shapes.iter().find_map(of).unwrap();
+            turned += usize::from(!place.expand(1.).contains_rect(bounds));
+            let seen = bounds.intersect(clip);
+            assert!(place.expand(1.).contains_rect(seen), "{kind} {step}");
+        }
+        assert!(turned > 0);
+    }
 
     #[test]
     fn visible_avatar_grid_has_one_shared_wakeup_and_hidden_grid_has_none() {
