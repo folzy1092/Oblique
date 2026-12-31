@@ -72,13 +72,13 @@ impl Connected<'_> {
         }
     }
 
-    fn invalidate_pin_search_authority(&mut self, peer: PeerId) {
+    pub(super) fn invalidate_pin_search_authority(&mut self, peer: PeerId) {
         // Retain fences only for peers still present in the existing sharing
         // or group authority caches. This cannot grow with arbitrary failed IDs.
         let sharing = &self.account.sharing;
         let groups = &self.groups;
-        self.pin_search_denied.retain(|p| sharing.knows(*p) || groups.get(*p).is_some());
-        if sharing.knows(peer) || groups.get(peer).is_some() {
+        self.pin_search_denied.retain(|p| sharing.has_peer_entry(*p) || groups.get(*p).is_some());
+        if sharing.has_peer_entry(peer) || groups.get(peer).is_some() {
             self.pin_search_denied.insert(peer);
         }
         sharing.invalidate_search_peer(peer);
