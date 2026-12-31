@@ -315,7 +315,8 @@ pub(crate) fn toolbar(ui: &mut Ui, model: &mut Model, p: Palette, pane: Pane, vi
     let visible = visible && !super::global_search::privacy_lost(ui.ctx());
     let key = current_key(model, p.streamer, pane, visible);
     #[cfg(test)]
-    ui.ctx().data_mut(|d| d.remove::<egui::Pos2>(toolbar_test_id(pane)));
+    ui.ctx()
+        .data_mut(|d| d.remove::<egui::Pos2>(toolbar_test_id(pane)));
     if let Some(key) = key {
         let open = model.pinned_bars.is_open(pane);
         let response = super::icon(ui, super::Glyph::Pin, "Закреплённые сообщения", open, p);

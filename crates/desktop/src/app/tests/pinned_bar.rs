@@ -121,7 +121,11 @@ fn streamer_revokes_closed_pin_entry_without_a_network_read() {
         lab.draw(vec![]);
     }
     let at = toolbar(&mut lab, Pane::Primary).unwrap();
-    lab.app.settings.theme.streamer.set(crate::streamer::MODE, true);
+    lab.app
+        .settings
+        .theme
+        .streamer
+        .set(crate::streamer::MODE, true);
     assert!(toolbar(&mut lab, Pane::Primary).is_none());
     click(&mut lab, at);
     assert!(!lab.app.model.pinned_bars.is_open(Pane::Primary));
