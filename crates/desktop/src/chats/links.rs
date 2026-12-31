@@ -61,22 +61,43 @@ pub(super) struct Link {
     pub unclear: bool,
 }
 
+/// A sign which ends an address for everybody who sees it.
+fn apart(c: char) -> bool {
+    matches!(c, '\u{1f000}'..='\u{1faff}' | '\u{2600}'..='\u{27bf}' | '\u{2b05}'..='\u{2b07}')
+        || "⭐⭕\u{20e3}•→،؛؟।，、：；！？（）「」『』【】《》".contains(c)
+}
+
 /// Whether nothing beside a link looks like a part of its address. The author
 /// can put the mark on a part of a longer one, or a space between the parts
 /// which nobody can see.
-fn stands_alone(before: &str, after: &str) -> bool {
+fn stands_alone(before: &str, words: &str, after: &str) -> bool {
     let gap = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{a0}');
-    let opens = |c: char| "([{<«„“‘\"':=–—".contains(c);
-    let closes = |c: char| ")]}>»“”’\"'.,:;!?…".contains(c);
     let word = before.rsplit(gap).next().unwrap_or_default();
-    let clear = word.is_empty() || word.ends_with(opens);
-    clear
-        && word.chars().all(|c| c.is_alphanumeric() || opens(c))
-        && after
-            .trim_start_matches(closes)
-            .chars()
-            .next()
-            .is_none_or(gap)
+    // The words can show the whole name of the site, from its scheme to the
+    // sign after it. Then nothing beside them changes where they seem to lead,
+    // unless they stand inside of another address.
+    let site = words.split_once("://").map(|(_, rest)| rest);
+    let begins = if site.is_some() {
+        let slash = |c: char| "/\\⁄∕⧸╱⟋〳／".contains(c);
+        let later = |c: char| "?#=&@%".contains(c);
+        !(word.contains(slash) || word.contains('.') && word.contains(later))
+    } else {
+        // A sign of an emoji which nobody sees by itself.
+        let joins = |c: char| matches!(c, '\u{fe0f}' | '\u{200d}');
+        let opens = |c: char| "([{<«„“\":".contains(c) || apart(c);
+        // They also stand inside of names.
+        let lone = |c: char| "'‘-–—=*".contains(c);
+        word.chars().all(|c| opens(c) || lone(c))
+            || word.trim_end_matches(joins).ends_with(opens)
+                && word
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || opens(c) || joins(c) || "-'’ʼ".contains(c))
+    };
+    let closes = |c: char| ")]}>»“”’\"'.,:;!?…".contains(c);
+    let next = after.trim_start_matches(closes).chars().next();
+    begins
+        && (site.is_some_and(|site| site.contains(['/', '?', '#']))
+            || next.is_none_or(|c| gap(c) || apart(c)))
 }
 
 impl Link {
@@ -90,7 +111,7 @@ impl Link {
         };
         let seen = !matches!(mark.style, Style::Hidden(_));
         let std::ops::Range { start, end } = mark.range();
-        let alone = stands_alone(&row.text[..start], &row.text[end..]);
+        let alone = stands_alone(&row.text[..start], words, &row.text[end..]);
         let clear = page
             .as_ref()
             .is_some_and(|page| !page.doubtful && alone && (seen || page.is(words)));

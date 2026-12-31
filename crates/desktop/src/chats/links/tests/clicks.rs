@@ -84,15 +84,9 @@ fn a_held_key_opens_one_page() {
     let mut s = Stand::new(vec![message(1, &[(SHOWN, Some(Style::Address))])]);
     s.focus(SHOWN);
     let mut opened = 0;
-    for repeat in 0..20 {
+    for _ in 0..20 {
         s.time += 1.;
-        s.draw(vec![Event::Key {
-            key: egui::Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: repeat > 0,
-            modifiers: Modifiers::NONE,
-        }]);
+        s.enter(true);
         opened += s.chosen().len();
     }
     assert_eq!(opened, 1);
@@ -174,4 +168,124 @@ fn the_hidden_address_appears_beside_the_pointer() {
     s.rest();
     let hint = s.text(SHOWN).expect("no hint");
     assert!((hint.top() - at.y).abs() < 60., "{hint:?} for {at:?}");
+}
+
+/// An honest link stands in square brackets here.
+#[test]
+fn only_a_neighbour_which_can_mislead_leads_to_a_question() {
+    let asks = |text: &str| {
+        let mut parts = vec![];
+        let mut rest = text;
+        while let Some((before, more)) = rest.split_once('[') {
+            let (link, after) = more.split_once(']').unwrap();
+            let mail = link.contains('@');
+            let style = if mail { Style::Email } else { Style::Address };
+            parts.push((before, None));
+            parts.push((link, Some(style)));
+            rest = after;
+        }
+        parts.push((rest, None));
+        parts.retain(|(text, _)| !text.is_empty());
+        let row = message(1, &parts);
+        let mut links = row.extra.marks.iter().map(|m| Link::of(&row, m).unwrap());
+        links.any(|link| link.unclear)
+    };
+    for text in [
+        "Ссылка:[https://example.org/a]",
+        "(см. [https://example.org/a]).",
+        "👉[https://example.org/a]",
+        "➡\u{fe0f}[example.org]",
+        "1\u{fe0f}\u{20e3}[https://example.org/a]",
+        "1.[https://example.org/a]",
+        "•[https://example.org/a]",
+        "- [example.org]",
+        "Сайт —[example.org]",
+        "Сайт.[https://example.org/a]",
+        "[https://example.org/a]🔥",
+        "[example.org]👍",
+        "[https://example.org/a]—смотрите",
+        "[https://example.org/a], [https://example.org/b]",
+        "«[example.org]», '[example.org]'",
+        "e-mail:[name@example.org]",
+        "Обʼєкт:[example.org]",
+        "ב-[https://example.org/a]",
+        "الرابط:[example.org]،",
+        "यहाँ देखें [https://example.org/a]।",
+        "ดูที่[https://example.org/a]ครับ",
+        "请看[https://example.org/a]，谢谢",
+        "网址：[example.org]，谢谢",
+        "詳細は[https://example.org/a]をご覧ください",
+        "링크:[https://example.org/a]입니다",
+    ] {
+        assert!(!asks(text), "{text}");
+    }
+    for text in [
+        "https://bank.ru/?u=[https://example.org/a]",
+        "https://bank.ru[https://example.org/a]",
+        "bank.ru?u=[https://example.org/a]",
+        "bank⧸[https://example.org/a]",
+        "[https://example.org]⧸a.bank.ru",
+        "[https://example.org]\u{200b}.bank.ru",
+        "[https://example.org]\u{2800}bank.ru",
+        "mercedes–[benz.example]",
+        "t—[online.example]",
+        "a=[b.example]",
+        "o'[neil.example]",
+        "bank.[example.org]",
+        "bank\u{fe0f}[example.org]",
+        "bank\u{2800}[example.org]",
+        "[example.org]—bank.ru",
+        "boss.[name@example.org]",
+    ] {
+        assert!(asks(text), "{text}");
+    }
+}
+
+#[test]
+fn a_name_which_loses_or_changes_letters_is_shown_first() {
+    for (words, address) in [
+        (
+            "https://bank.ru\u{ffa0}\u{ffa0}.example.org/",
+            "https://bank.ru.example.org/",
+        ),
+        ("https://ſacebook.com/login", "https://sacebook.com/login"),
+        ("https://www.paypaI.com/", "https://www.paypai.com/"),
+    ] {
+        for style in [Some(Style::Address), hidden(address)] {
+            let mut s = Stand::new(vec![message(1, &[(words, style)])]);
+            let at = s.part(1, words);
+            s.click(at);
+            assert!(s.chosen().is_empty(), "{words}");
+            assert!(s.m.links.question.is_some(), "{words}");
+        }
+    }
+}
+
+impl Stand {
+    fn enter(&mut self, pressed: bool) {
+        self.draw(vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+}
+
+/// A key which is held goes on pressing, also after the focus has come back.
+#[test]
+fn a_held_key_opens_no_spoiler() {
+    let mut s = Stand::new(vec![message(
+        1,
+        &[("Кто победил: ", None), ("Анна", Some(Style::Spoiler))],
+    )]);
+    let row = s.m.timelines[&PEER].rows[0].clone();
+    s.enter(true);
+    s.focus("Кто победил: Анна");
+    s.enter(true);
+    assert!(!s.m.links.uncovered(&row));
+    s.enter(false);
+    s.enter(true);
+    assert!(s.m.links.uncovered(&row));
 }
