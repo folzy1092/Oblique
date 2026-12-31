@@ -795,3 +795,120 @@ fn split_pick_revokes_inflight_quote_before_worker_finishes() {
     assert_eq!(ticket.strong_count(), 0);
     assert!(model.text_selection.blocked(peer));
 }
+
+#[test]
+fn actual_split_collapse_revokes_staged_secondary_but_not_primary() {
+    use oblique_telegram::{Command, Event, SendOptions};
+    let (mut model, primary, primary_id) = staged_quote_model();
+    let secondary = PeerId(2);
+    model.split_pick = true;
+    model.open(secondary);
+    crate::model::fixture::populate(&mut model, secondary, 5);
+    assert_eq!(model.secondary, Some(secondary));
+    model.commands.clear();
+    let submit = |model: &mut crate::model::Model, peer, target, random_id| {
+        model.request_send(peer);
+        let command = model.commands.pop().unwrap();
+        let (request, ticket) = match &command {
+            Command::SendQuote {
+                request, ticket, ..
+            } => (*request, ticket.clone()),
+            _ => panic!("typed quote expected"),
+        };
+        model.ingest(
+            model.scope,
+            Event::Pending {
+                request: Some(request),
+                peer,
+                random_id,
+                text: "response".into(),
+                reply_to: Some(target),
+                options: SendOptions::default(),
+            },
+        );
+        assert_eq!(ticket.strong_count(), 1);
+        assert!(!model.text_selection.has_pending(peer));
+        ticket
+    };
+    let primary_ticket = submit(&mut model, primary, primary_id, 31);
+    let ctx = Context::default();
+    let row = model
+        .timelines
+        .get_mut(&secondary)
+        .unwrap()
+        .rows
+        .back_mut()
+        .unwrap();
+    row.text = "A😀 quote".into();
+    let secondary_id = row.id;
+    let g = galley(&ctx, &row.text, 500.);
+    let mut state = std::mem::take(&mut model.text_selection);
+    {
+        let w = Witness::current(
+            &model,
+            Pane::Secondary,
+            secondary_id,
+            Some(PeerId(99)),
+            painted(&g),
+        )
+        .unwrap();
+        assert!(state.selection.begin_scalar(&w, 1));
+        assert!(state.selection.extend_scalar(&w, 3));
+        assert!(state.selection.release(&w));
+        assert!(state.stage(&w));
+    }
+    model.text_selection = state;
+    model.drafts.insert(secondary.0, "response".into());
+    let secondary_ticket = submit(&mut model, secondary, secondary_id, 32);
+    let mut settings = crate::profile::Settings::default();
+    let mut draw = |m: &mut crate::model::Model, width, time| {
+        let p = settings.theme.palette(false);
+        let mut out = ctx.run_ui(
+            RawInput {
+                focused: true,
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 760.))),
+                ..Default::default()
+            },
+            |ui| {
+                p.apply(ui);
+                super::super::render(ui, m, &mut settings, p, &mut Default::default());
+            },
+        );
+        out.textures_delta.clear();
+    };
+    draw(&mut model, 1500., 1.);
+    assert_eq!(primary_ticket.strong_count(), 1);
+    assert_eq!(secondary_ticket.strong_count(), 1);
+    draw(&mut model, 900., 2.);
+    assert_eq!(model.secondary, Some(secondary));
+    assert_eq!(primary_ticket.strong_count(), 1);
+    assert_eq!(secondary_ticket.strong_count(), 0);
+    assert!(model.pending.iter().any(|p| p.id == 32));
+    assert!(!model.text_selection.has_pending(secondary));
+}
+
+#[test]
+fn external_edit_modal_revokes_an_inflight_quote() {
+    use oblique_telegram::Command;
+    let (mut model, peer, _) = staged_quote_model();
+    model.request_send(peer);
+    let command = model.commands.pop().unwrap();
+    let ticket = match &command {
+        Command::SendQuote { ticket, .. } => ticket.clone(),
+        _ => panic!("typed quote expected"),
+    };
+    let editable = model.timelines[&peer]
+        .rows
+        .iter()
+        .find(|r| r.outgoing)
+        .unwrap();
+    model.change =
+        crate::actions::Change::new(model.scope, editable, crate::actions::Operation::Edit);
+    assert!(model.change.is_some());
+    let mut state = std::mem::take(&mut model.text_selection);
+    state.revalidate_model(&model);
+    model.text_selection = state;
+    assert_eq!(ticket.strong_count(), 0);
+    assert!(model.text_selection.blocked(peer));
+}

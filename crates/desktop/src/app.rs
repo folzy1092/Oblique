@@ -293,6 +293,9 @@ impl App {
     }
 
     fn sync_text_selection(&mut self, ctx: &egui::Context) {
+        self.model
+            .text_selection
+            .secondary_resize(ctx.content_rect().width());
         if self.photo_viewer_revoke
             || !self.photo_can_show(ctx)
             || self.photo_viewer.is_open()
@@ -465,6 +468,7 @@ impl App {
     }
     #[cfg(feature = "lab")]
     fn lab_select(&mut self, slot: u64) {
+        self.model.text_selection.revoke();
         if self.model.drafts_ready {
             let drafts = std::mem::take(&mut self.model.drafts);
             let view = std::mem::take(&mut self.model.resume.view);
@@ -518,6 +522,7 @@ impl App {
         self.go(Page::Chats);
     }
     fn switch(&mut self, ctx: &egui::Context, slot: u64) {
+        self.model.text_selection.revoke();
         if !self.settings.slots.contains(&slot) || self.job.is_some() || self.wizard.busy() {
             return;
         }
@@ -535,6 +540,7 @@ impl App {
         // Revoke an unfinished document transfer as soon as the user
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
+            self.model.text_selection.revoke();
             self.photo_viewer_revoke = true;
             crate::chats::global_search::cancel(&mut self.model);
             self.model.change = None;
@@ -2851,6 +2857,7 @@ impl eframe::App for App {
         crate::chats::poll::revoke(&mut self.model);
         self.ask_about_chats(&ctx);
         self.sync_inline_copy(&ctx);
+        self.sync_text_selection(&ctx);
         self.tell_drawn(&ctx);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
@@ -5214,6 +5221,65 @@ mod tests {
         assert_eq!(cold.app.settings.active, 1);
         assert!(!cold.app.settings.paste_guard);
         assert_eq!(std::fs::read(source).unwrap(), bytes);
+    }
+
+    #[test]
+    fn attempted_account_switch_revokes_quote_even_when_defer_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        for durable in [false, true] {
+            let mut lab = Lab::new(
+                crate::lab_dir(&dir)
+                    .unwrap()
+                    .join(if durable { "staged" } else { "waiting" }),
+                false,
+            );
+            lab.app.startup.lab = false;
+            lab.app.settings.slots = vec![1, 2];
+            let (model, peer, target) = crate::chats::text_selection::tests::staged_quote_model();
+            lab.app.model = model;
+            lab.app.go(Page::Chats);
+            lab.app.model.request_send(peer);
+            let command = lab.app.model.commands.pop().unwrap();
+            let (request, ticket) = match &command {
+                Command::SendQuote {
+                    request, ticket, ..
+                } => (*request, ticket.clone()),
+                _ => panic!("typed quote expected"),
+            };
+            if durable {
+                lab.app.model.ingest(
+                    lab.app.model.scope,
+                    tg::Event::Pending {
+                        request: Some(request),
+                        peer,
+                        random_id: 38,
+                        text: "response".into(),
+                        reply_to: Some(target),
+                        options: tg::SendOptions::default(),
+                    },
+                );
+                lab.app.save_error = true;
+            }
+            assert_eq!(ticket.strong_count(), 1);
+            let scope = lab.app.model.scope;
+            lab.app.switch(&lab.ctx, 2);
+            assert_eq!(ticket.strong_count(), 0);
+            assert_eq!(lab.app.model.scope, scope);
+            assert!(lab.app.pending.is_none());
+            if durable {
+                assert!(lab.app.model.pending.iter().any(|p| p.id == 38));
+                assert!(!lab.app.model.text_selection.has_pending(peer));
+            } else {
+                assert!(lab.app.model.text_selection.blocked(peer));
+                assert!(
+                    lab.app
+                        .model
+                        .notice
+                        .as_deref()
+                        .is_some_and(|s| s.contains("дождитесь подтверждения отправки"))
+                );
+            }
+        }
     }
 
     #[test]

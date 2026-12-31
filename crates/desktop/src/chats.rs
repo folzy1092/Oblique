@@ -2770,6 +2770,12 @@ pub fn render(
         return route;
     };
     let split = ui.available_width() >= 720.;
+    if m.secondary.is_some() && split {
+        m.text_selection
+            .secondary_painted(ui.ctx().content_rect().width());
+    } else {
+        m.text_selection.secondary_hidden();
+    }
     if active && m.online() {
         let direct = |peer: &PeerId| m.dialog(*peer).is_some_and(|d| d.group.is_none());
         let visible = m.primary.filter(direct);
@@ -2818,14 +2824,6 @@ pub fn render(
     poll::show(ui.ctx(), m, split, p.streamer);
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
-    }
-    if m.secondary.is_some() && !split {
-        // A physically absent split pane cannot keep a pending quote.
-        if m.secondary
-            .is_some_and(|peer| m.text_selection.has_pending(peer))
-        {
-            m.text_selection.revoke();
-        }
     }
     let mut text_state = std::mem::take(&mut m.text_selection);
     text_state.revalidate_model(m);

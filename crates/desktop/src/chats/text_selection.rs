@@ -652,6 +652,13 @@ fn flight_current(model: &crate::model::Model, key: RowKey) -> bool {
         || model.sync_delayed
         || model.global_search.is_open()
         || model.split_pick
+        || model.change.is_some()
+        || model.details.is_some()
+        || model.save_document.is_some()
+        || model.forward.is_some()
+        || model.shot.is_some()
+        || model.poll.is_some()
+        || model.removal.is_some()
         || model.waits_for(key.peer, key.message).is_some()
         || !super::may_copy(model, key.peer)
         || !model
@@ -685,6 +692,7 @@ pub(crate) struct State {
     stamps: std::collections::HashMap<PeerId, u64>,
     serial: u64,
     flights: std::collections::HashMap<u64, Flight>,
+    secondary_width: Option<f32>,
     seen: bool,
     primary_press: bool,
     press_owned: bool,
@@ -737,8 +745,47 @@ impl State {
             self.mark_revoked(q.key.peer);
         }
         self.revoke_flights(|_| true);
+        self.secondary_width = None;
         self.selection.clear();
         self.menu = None;
+    }
+    /// A physical pane collapse revokes only its own leases, including
+    /// acknowledged Pending sends which no longer have an editor preview.
+    pub(super) fn secondary_hidden(&mut self) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|q| q.key.pane == Pane::Secondary)
+            && let Some(q) = self.pending.take()
+        {
+            self.mark_revoked(q.key.peer);
+        }
+        self.revoke_flights(|key| key.pane == Pane::Secondary);
+        if self
+            .selection
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.key.pane == Pane::Secondary)
+        {
+            self.selection.clear();
+            self.menu = None;
+        }
+        self.secondary_width = None;
+    }
+    /// Logic can run before the next layout. Conservatively revoke a
+    /// secondary quote on a viewport shrink, then let the real pane layout
+    /// establish a new visible witness. Primary quote leases are unaffected.
+    pub(crate) fn secondary_resize(&mut self, width: f32) {
+        if self
+            .secondary_width
+            .is_some_and(|old| !width.is_finite() || width < old - 0.5)
+        {
+            self.secondary_hidden();
+        }
+    }
+    pub(super) fn secondary_painted(&mut self, width: f32) {
+        self.secondary_resize(width);
+        self.secondary_width = width.is_finite().then_some(width);
     }
     pub(crate) fn has_current_quote(&self, model: &crate::model::Model, peer: PeerId) -> bool {
         !self.blocked(peer)
