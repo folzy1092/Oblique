@@ -250,14 +250,29 @@ fn a_minimised_window_forgets_the_search() {
 
 #[test]
 fn undo_does_not_bring_back_the_words_of_a_closed_search() {
-    let (_dir, mut lab) = results();
-    lab.click("Закрыть");
-    lab.draw(vec![]);
-    assert!(!lab.app.model.global_search.is_open());
-    lab.click(BUTTON);
-    lab.draw(vec![]);
-    press(&mut lab, Key::Z, Modifiers::COMMAND);
-    assert!(typing(&lab) && lab.app.model.global_search.query.is_empty());
+    for closed in [false, true] {
+        let (_dir, mut lab) = results();
+        // The field remembers what has stood in it for a while.
+        for time in [100., 110.] {
+            lab.draw_input(RawInput {
+                time: Some(time),
+                ..Default::default()
+            });
+        }
+        if closed {
+            lab.click("Закрыть");
+            lab.draw(vec![]);
+            assert!(!lab.app.model.global_search.is_open());
+            lab.click(BUTTON);
+            lab.draw(vec![]);
+        } else {
+            press(&mut lab, Key::A, Modifiers::COMMAND);
+            plain(&mut lab, Key::Backspace);
+        }
+        assert!(typing(&lab) && lab.app.model.global_search.query.is_empty());
+        press(&mut lab, Key::Z, Modifiers::COMMAND);
+        assert_eq!(lab.app.model.global_search.query.is_empty(), closed);
+    }
 }
 
 #[test]
@@ -394,6 +409,8 @@ fn the_keys_of_the_chat_work_beside_the_results() {
     press(&mut lab, Key::F, Modifiers::COMMAND);
     lab.draw(vec![]);
     assert!(typing(&lab));
+    click_at(&mut lab, egui::pos2(900., 400.));
+    assert!(!typing(&lab));
     plain(&mut lab, Key::Escape);
     assert!(!lab.app.model.global_search.is_open());
 }

@@ -405,12 +405,15 @@ fn the_line_begins_shortly_before_the_found_word() {
 #[test]
 fn a_spoiler_stays_closed_in_the_results() {
     use oblique_telegram::{Mark, Marks, Style};
-    let mut row = message(1, 1, "тайна, а потом чай");
-    let hidden = Mark::lab(0.."тайна".len(), Style::Spoiler);
-    row.extra.marks = Marks::lab(vec![hidden]);
-    for query in ["чай", "тайна"] {
-        let shown = line(&row, query);
-        assert!(!shown.contains("тайна") && shown.contains("чай"));
+    // Near the beginning, and so far behind it that the line is cut.
+    for before in ["", "слово за словом, и ещё одно, а здесь "] {
+        let mut row = message(1, 1, &format!("{before}тайна и чай"));
+        let hidden = before.len()..before.len() + "тайна".len();
+        row.extra.marks = Marks::lab(vec![Mark::lab(hidden, Style::Spoiler)]);
+        for query in ["чай", "тайна"] {
+            assert!(!line(&row, query).contains("тайна"));
+        }
+        assert!(line(&row, "чай").ends_with(" и чай"));
     }
 }
 
@@ -458,6 +461,9 @@ fn a_found_message_opens_its_chat_and_marks_nothing_as_read() {
     assert!(m.timelines[&PeerId(2)].passive);
     let asks = |c: &Command| matches!(c, Command::SearchContext { peer: PeerId(2), around, .. } if around.0 == 7);
     assert!(m.commands.iter().any(asks));
+    // The second time nothing has to be asked for, and it is no reading either.
+    m.open_found((PeerId(2), MessageId(7)));
+    assert!(m.timelines[&PeerId(2)].passive);
     assert!(!m.commands.iter().any(|c| matches!(c, Command::Read { .. })));
     assert_eq!(
         m.global_search.rows.len(),
