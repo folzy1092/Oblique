@@ -103,8 +103,12 @@ pub struct AlbumState {
     scope: Scope,
     hidden: bool,
     entries: BTreeMap<i32, Entry>,
-    /// Certified adjacent pairs; at most MAX_ROWS - 1 current pairs.
-    adjacent: BTreeSet<(i32, i32)>,
+    /// Certified adjacent pairs and the revision that proved each pair.
+    /// At most MAX_ROWS - 1 current pairs.
+    adjacent: BTreeMap<(i32, i32), u64>,
+    /// An ambiguous peerless row cannot be assigned a barrier ID; no page at
+    /// or before this revision may create fresh continuity certificates.
+    continuity_fence: u64,
 }
 
 impl AlbumState {
@@ -116,7 +120,8 @@ impl AlbumState {
             scope,
             hidden: streamer,
             entries: BTreeMap::new(),
-            adjacent: BTreeSet::new(),
+            adjacent: BTreeMap::new(),
+            continuity_fence: 0,
         })
     }
 
@@ -196,8 +201,12 @@ impl AlbumState {
         // pair permanently, until a fresh complete page proves new adjacency.
         let current: Vec<_> = next.keys().copied().collect();
         let neighbours: BTreeSet<_> = current.windows(2).map(|p| (p[0], p[1])).collect();
-        let mut adjacent: BTreeSet<_> = self.adjacent.intersection(&neighbours).copied().collect();
-        if continuity == Continuity::CompletePage {
+        let mut adjacent: BTreeMap<_, _> = self
+            .adjacent
+            .iter()
+            .filter_map(|(&edge, &rev)| neighbours.contains(&edge).then_some((edge, rev)))
+            .collect();
+        if continuity == Continuity::CompletePage && revision > self.continuity_fence {
             let ids: Vec<_> = seen.into_iter().collect();
             for pair in ids.windows(2) {
                 let edge = (pair[0], pair[1]);
@@ -209,12 +218,29 @@ impl AlbumState {
                             .is_some_and(|e| !e.revoked && e.revision <= revision)
                     })
                 {
-                    adjacent.insert(edge);
+                    adjacent
+                        .entry(edge)
+                        .and_modify(|previous| *previous = (*previous).max(revision))
+                        .or_insert(revision);
                 }
             }
         }
         self.entries = next;
         self.adjacent = adjacent;
+        Ok(())
+    }
+
+    /// Fail closed on ambiguous coverage in this exact generation. Do not
+    /// guess the peer or invent a row ID. Older/delayed pages cannot recreate
+    /// certificates removed here; newer authoritative proof is preserved.
+    pub fn invalidate_continuity(&mut self, scope: Scope, revision: u64) -> Result<(), Error> {
+        self.check(scope)?;
+        if revision == 0 {
+            return Err(Error::InvalidPage);
+        }
+        self.continuity_fence = self.continuity_fence.max(revision);
+        self.adjacent
+            .retain(|_, proved| *proved > self.continuity_fence);
         Ok(())
     }
 
@@ -280,7 +306,7 @@ impl AlbumState {
                         *active != key
                             || ids
                                 .last()
-                                .is_none_or(|last| !self.adjacent.contains(&(*last, id)))
+                                .is_none_or(|last| !self.adjacent.contains_key(&(*last, id)))
                     }) {
                         flush(&mut run, &mut rows);
                     }
@@ -527,6 +553,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state.rows(S, 0).unwrap(), vec![album(&[1, 5, 9])]);
+    }
+
+    #[test]
+    fn ambiguity_revokes_older_proofs_without_destroying_newer_proof() {
+        let mut state = AlbumState::new(S, false).unwrap();
+        state
+            .page(S, 1, Continuity::CompletePage, &[photo(1), photo(9)])
+            .unwrap();
+        state
+            .page(S, 4, Continuity::CompletePage, &[photo(100), photo(103)])
+            .unwrap();
+        assert_eq!(
+            state.invalidate_continuity(Scope { generation: 2, ..S }, 2),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            state.rows(S, 0).unwrap(),
+            vec![album(&[1, 9]), album(&[100, 103])]
+        );
+        state.invalidate_continuity(S, 2).unwrap();
+        let separate = vec![Row::Single(1), Row::Single(9), album(&[100, 103])];
+        assert_eq!(state.rows(S, 0).unwrap(), separate);
+        state
+            .page(S, 1, Continuity::CompletePage, &[photo(1), photo(9)])
+            .unwrap();
+        state
+            .page(S, 2, Continuity::CompletePage, &[photo(1), photo(9)])
+            .unwrap();
+        assert_eq!(state.rows(S, 0).unwrap(), separate);
+        state
+            .page(S, 3, Continuity::CompletePage, &[photo(1), photo(9)])
+            .unwrap();
+        assert_eq!(
+            state.rows(S, 0).unwrap(),
+            vec![album(&[1, 9]), album(&[100, 103])]
+        );
+        state.invalidate_continuity(S, 1).unwrap();
+        assert_eq!(
+            state.rows(S, 0).unwrap(),
+            vec![album(&[1, 9]), album(&[100, 103])]
+        );
     }
 
     #[test]
