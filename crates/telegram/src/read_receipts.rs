@@ -36,10 +36,10 @@ impl Key {
         // Peer kind is supplied by the authoritative adapter. Signed Bot API
         // identifiers distinguish users, ordinary groups and channel spaces.
         let valid_peer = match kind {
-            PeerKind::User => peer > 0,
-            PeerKind::BasicGroup => (-999_999_999_999..0).contains(&peer),
+            PeerKind::User => (1..=0xff_ffff_ffff).contains(&peer),
+            PeerKind::BasicGroup => (-999_999_999_999..=-1).contains(&peer),
             PeerKind::Supergroup | PeerKind::Broadcast => {
-                peer < -1_000_000_000_000 && peer != i64::MIN
+                (-1_997_852_516_352..=-1_000_000_000_001).contains(&peer)
             }
         };
         (matches!(account, 1..=100) && generation != 0 && valid_peer).then_some(Self {
@@ -117,7 +117,7 @@ impl Receipt {
                 max > 0 && matches!(kind, PeerKind::Supergroup | PeerKind::Broadcast)
             }
         };
-        if ticket != self.ticket || !allowed {
+        if self.ticket.lifetime == 0 || ticket != self.ticket || !allowed {
             return Change::Rejected;
         }
         if self.max.is_some_and(|previous| max <= previous) {
@@ -132,7 +132,7 @@ impl Receipt {
     /// rows, and whenever the real display policy denies a read tick. The
     /// adapter is responsible for Saved Messages and other special chats.
     pub fn mark(&self, key: Key, message: i32, eligible: bool) -> Mark {
-        if key != self.ticket.key || !eligible || message <= 0 || key.kind == PeerKind::Broadcast {
+        if self.ticket.lifetime == 0 || key != self.ticket.key || !eligible || message <= 0 || key.kind == PeerKind::Broadcast {
             return Mark::Unknown;
         }
         match self.max {
@@ -140,6 +140,17 @@ impl Receipt {
             Some(_) => Mark::NotReached,
             None => Mark::Unknown,
         }
+    }
+
+    /// Drop all evidence and retire outstanding admissions when access or
+    /// authoritative peer kind changes. A zero lifetime permanently rejects
+    /// observations if allocation is exhausted.
+    pub fn revoke(&mut self) {
+        self.max = None;
+        self.ticket = ticket(self.ticket.key).unwrap_or(Ticket {
+            key: self.ticket.key,
+            lifetime: 0,
+        });
     }
 
     /// Replace the state on history invalidation, never recycle its ticket.
@@ -256,6 +267,18 @@ mod tests {
 
     #[test]
     fn invalid_scope_peer_kind_and_negative_watermark_are_rejected() {
+        for peer in [0, 0x100_0000_0000, i64::MAX] {
+            assert!(Key::new(1, 1, peer, PeerKind::User).is_none());
+        }
+        assert!(Key::new(1, 1, 0xff_ffff_ffff, PeerKind::User).is_some());
+        assert!(Key::new(1, 1, -999_999_999_999, PeerKind::BasicGroup).is_some());
+        assert!(Key::new(1, 1, -1_000_000_000_000, PeerKind::BasicGroup).is_none());
+        for peer in [-1_000_000_000_001, -1_997_852_516_352] {
+            assert!(Key::new(1, 1, peer, PeerKind::Supergroup).is_some());
+        }
+        for peer in [-1_000_000_000_000, -1_997_852_516_353, i64::MIN] {
+            assert!(Key::new(1, 1, peer, PeerKind::Supergroup).is_none());
+        }
         assert!(Key::new(0, 1, 42, PeerKind::User).is_none());
         assert!(Key::new(101, 1, 42, PeerKind::User).is_none());
         assert!(Key::new(1, 0, 42, PeerKind::User).is_none());
