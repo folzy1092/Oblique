@@ -243,6 +243,9 @@ pub const FOLDER_CHATS: usize = 100;
 /// The most messages of one `Command::Answered`.
 pub const ANSWERED: usize = 100;
 
+/// The most bytes of the words which the search over all chats takes.
+pub const GLOBAL_QUERY: usize = 512;
+
 /// This interface is for trusted native UI actions. Do not deserialize untrusted
 /// links, plugin input, or chat contents as commands.
 pub enum Command {
@@ -346,27 +349,13 @@ pub enum Command {
         before: Option<MessageId>,
         query: String,
     },
-    /// Explicit global search. The view owns one strong lease; dropping it
-    /// revokes this entire search. Search and request IDs increase per scope.
-    StartGlobalSearch {
-        scope: Scope,
-        search: u64,
+    /// One page of the search over all chats, asked for with Enter or a button.
+    /// Dropping the lease ends the wait for its answer.
+    GlobalSearch {
         request: u64,
         query: String,
-        include_archive: bool,
-        ticket: std::sync::Weak<()>,
-    },
-    ContinueGlobalSearch {
-        scope: Scope,
-        search: u64,
-        request: u64,
-        retry: bool,
-        ticket: std::sync::Weak<()>,
-    },
-    CancelGlobalSearch {
-        scope: Scope,
-        search: u64,
-        request: u64,
+        after: Option<GlobalSearchCursor>,
+        archive: bool,
         ticket: std::sync::Weak<()>,
     },
     /// A bounded, read-only window. Its rows must not advance the history cursor.
@@ -509,17 +498,28 @@ pub enum ChatRemoval {
     Delete,
 }
 
-/// Presentation state of one explicit global-message search lifetime.
+/// Where a page of the search over all chats has ended. Telegram wants all of
+/// it back for the next one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GlobalSearchStatus {
-    Idle,
-    Loading,
-    More,
+pub struct GlobalSearchCursor {
+    pub rate: i32,
+    pub peer: PeerId,
+    pub id: MessageId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobalSearchEnd {
+    More(GlobalSearchCursor),
     Complete,
+    /// There may be more messages, but no way leads to them.
     Partial,
-    Failed,
-    Retryable,
-    Cancelled,
+}
+
+/// A message of that search. Its chat need not be in the list.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FoundMessage {
+    pub title: String,
+    pub message: Message,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -723,22 +723,15 @@ pub enum Event {
         request: u64,
         error: Failure,
     },
-    /// IDs only. The view must separately revalidate a hit before showing
-    /// its content or navigating. Revocation updates use the same search and
-    /// latest request ID; they are not new requests.
+    /// The rows stand in the order of the answer. They are for reading only.
     GlobalSearch {
-        scope: Scope,
-        search: u64,
         request: u64,
-        status: GlobalSearchStatus,
-        hits: Vec<(PeerId, MessageId)>,
+        rows: Vec<FoundMessage>,
+        end: GlobalSearchEnd,
     },
     GlobalSearchFailed {
-        scope: Scope,
-        search: u64,
         request: u64,
         error: Failure,
-        retryable: bool,
     },
     /// The answer to one `Command::Answered`, with every message it asked for.
     /// None for one which is deleted or cannot be reached.
@@ -1252,9 +1245,6 @@ impl Telegram {
             || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::CreateChannel { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::InviteToGroup { scope: sent, .. } if *sent != scope)
-            || matches!(&command, Command::StartGlobalSearch { scope: sent, .. }
-                | Command::ContinueGlobalSearch { scope: sent, .. }
-                | Command::CancelGlobalSearch { scope: sent, .. } if *sent != scope)
         {
             return Err(Failure::Stale);
         }
@@ -1404,7 +1394,7 @@ pub enum FailureScope {
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
-    GlobalSearch(Scope, u64, u64),
+    GlobalSearch(u64),
     Answered(PeerId, u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
@@ -1448,13 +1438,7 @@ impl FailureScope {
                 request,
                 error,
             },
-            Self::GlobalSearch(scope, search, request) => Event::GlobalSearchFailed {
-                scope,
-                search,
-                request,
-                error,
-                retryable: false,
-            },
+            Self::GlobalSearch(request) => Event::GlobalSearchFailed { request, error },
             Self::Answered(peer, request) => Event::Answered {
                 request,
                 peer,
@@ -1633,24 +1617,7 @@ impl Command {
             Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
                 FailureScope::Search(peer, request)
             }
-            Self::StartGlobalSearch {
-                scope,
-                search,
-                request,
-                ..
-            }
-            | Self::ContinueGlobalSearch {
-                scope,
-                search,
-                request,
-                ..
-            }
-            | Self::CancelGlobalSearch {
-                scope,
-                search,
-                request,
-                ..
-            } => FailureScope::GlobalSearch(scope, search, request),
+            Self::GlobalSearch { request, .. } => FailureScope::GlobalSearch(request),
             Self::Answered { peer, request, .. } => FailureScope::Answered(peer, request),
             Self::Send { peer, request, .. } => FailureScope::Send(peer, request),
             Self::Read {
@@ -1694,35 +1661,17 @@ impl Command {
             Self::Search { query, before, .. } => {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
             }
-            Self::StartGlobalSearch {
-                scope,
-                search,
+            Self::GlobalSearch {
                 request,
                 query,
+                after,
                 ..
             } => {
-                global_search::Scope::new(scope.account.0, scope.generation).is_some()
-                    && *search > 0
-                    && *request > 0
-                    && query.len() <= 512
+                *request > 0
+                    && after.is_none_or(|after| after.id.0 > 0)
+                    && query.len() <= GLOBAL_QUERY
                     && !query.trim().is_empty()
                     && !query.chars().any(char::is_control)
-            }
-            Self::ContinueGlobalSearch {
-                scope,
-                search,
-                request,
-                ..
-            }
-            | Self::CancelGlobalSearch {
-                scope,
-                search,
-                request,
-                ..
-            } => {
-                global_search::Scope::new(scope.account.0, scope.generation).is_some()
-                    && *search > 0
-                    && *request > 0
             }
             Self::SearchContext { around, .. } => around.0 > 0,
             Self::Answered { request, peer, ids } => {
@@ -1832,7 +1781,7 @@ impl Drop for Command {
             | Self::SubmitCode(value)
             | Self::SubmitPassword(value)
             | Self::Search { query: value, .. }
-            | Self::StartGlobalSearch { query: value, .. }
+            | Self::GlobalSearch { query: value, .. }
             | Self::CheckEdit {
                 expected: value, ..
             }

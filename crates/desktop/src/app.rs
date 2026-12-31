@@ -300,7 +300,6 @@ impl App {
         }
         if page != Page::Chats {
             self.photo_viewer_revoke = true;
-            crate::chats::global_search::cancel(&mut self.model);
             self.model.previews = Default::default();
             self.model.typing.clear();
             self.model.profile.forget();
@@ -481,7 +480,6 @@ impl App {
         if !self.settings.slots.contains(&slot) || self.job.is_some() || self.wizard.busy() {
             return;
         }
-        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         #[cfg(feature = "lab")]
         if self.startup.lab {
             self.lab_select(slot);
@@ -495,7 +493,6 @@ impl App {
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
             self.photo_viewer_revoke = true;
-            crate::chats::global_search::cancel(&mut self.model);
             self.model.change = None;
             self.model.save_document = None;
             self.model.typing.clear();
@@ -718,7 +715,7 @@ impl App {
         self.repeat.zeroize();
         self.login_form = Default::default();
         self.model.qr = None;
-        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+        self.model.global_search.close();
         crate::actions::lock(&mut self.model);
         self.model.save_document = None;
         self.model.typing.clear();
@@ -829,7 +826,6 @@ impl App {
         });
     }
     fn lock_saved(&mut self, ctx: &egui::Context) {
-        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
@@ -1209,37 +1205,19 @@ impl App {
                     };
                     self.model.ingest(scope, answer);
                 }
-                Command::StartGlobalSearch {
-                    scope: sent,
-                    search,
+                Command::GlobalSearch {
                     request,
                     ref query,
-                    include_archive,
                     ref ticket,
-                } if self.model.offline_fixture && sent == scope && ticket.strong_count() > 0 => {
-                    let (status, hits) = crate::chats::global_search::fixture_hits(
-                        &self.model,
-                        query,
-                        include_archive,
-                    );
-                    self.model.ingest(
-                        scope,
-                        tg::Event::GlobalSearch {
-                            scope,
-                            search,
-                            request,
-                            status,
-                            hits,
-                        },
-                    );
+                    ..
+                } if self.model.offline_fixture && ticket.strong_count() > 0 => {
+                    let answer = tg::Event::GlobalSearch {
+                        request,
+                        rows: self.model.stand_found(query),
+                        end: tg::GlobalSearchEnd::Complete,
+                    };
+                    self.model.ingest(scope, answer);
                 }
-                Command::ContinueGlobalSearch { .. } if self.model.offline_fixture => {
-                    self.model.ingest(
-                        scope,
-                        command.failure_scope().failed(tg::Failure::Unsupported),
-                    );
-                }
-                Command::CancelGlobalSearch { .. } if self.model.offline_fixture => (),
                 Command::Search {
                     peer,
                     request,
@@ -1283,7 +1261,6 @@ impl App {
     }
 
     fn worker_lost(&mut self, ctx: &egui::Context, error: tg::Failure) {
-        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         // No more completions can arrive. Apply the offline transition before
         // exposing reconnect so cached rows, requests and consent are revoked.
         self.client = None;
@@ -1317,7 +1294,6 @@ impl App {
                         self.settings = prefs;
                         self.pass_exists = true;
                         self.reset_proxy_input();
-                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                         self.activate(self.settings.active);
                         self.start.opened();
                     }
@@ -1327,7 +1303,6 @@ impl App {
                         self.client = Some(client);
                     }
                     Ok(Completion::Switched(selection)) => {
-                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                         self.settings = selection.settings;
                         self.reset_slot(self.settings.active);
                         self.model
@@ -1439,9 +1414,6 @@ impl App {
                 self.diagnostics.received(event_number == 63);
                 self.login_form.observe(&event);
                 if let tg::Event::Auth(auth) = &event {
-                    if *auth != Auth::Authorized {
-                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
-                    }
                     // Refresh slot status without discarding a reorder in progress.
                     self.overview.refresh();
                     if self.model.auth == Auth::Authorized && *auth != Auth::Authorized {
@@ -1485,7 +1457,6 @@ impl App {
             );
             #[cfg(feature = "lab")]
             if self.startup.lab {
-                crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                 self.lab_drafts.clear();
                 self.settings.slots = profile
                     .map(|p| p.slots().iter().map(|&n| u64::from(n) + 1).collect())
@@ -2334,20 +2305,17 @@ impl eframe::App for App {
         {
             self.lock(ctx);
         }
-        crate::chats::global_search::scrub_retired_model(&mut self.model, ctx);
+        // A glance at another window leaves the search over all chats as it is.
+        // Before other eyes and in the tray nothing of it stays.
         if self.page != Page::Chats
             || self.settings.theme.streamer.on()
             || self.desk.screen_locked
-            || self.unseen(ctx)
-            || self.pending.is_some()
-            || self.protection.is_some()
-            || self.shield.is_some()
-            || self.joining
-            || self.photo_viewer.is_open()
-            || crate::chats::global_search::privacy_lost(ctx)
+            || self.desk.hidden
+            || ctx.input(|i| i.viewport().minimized == Some(true))
         {
-            crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+            self.model.global_search.close();
         }
+        crate::chats::global_search::tidy(ctx, &self.model);
         let account = if self.photo_viewer.is_open() {
             None
         } else {
@@ -2382,7 +2350,6 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        crate::chats::global_search::scrub_retired_model(&mut self.model, &ctx);
         crate::streamer::Streamer::cover(&ctx);
         self.model.drawn = [None; 2];
         self.model.loads.begin(&ctx);
@@ -2396,7 +2363,6 @@ impl eframe::App for App {
             Self::photo_texture,
         );
         if drawn.outcome != crate::photo_viewer_egui::Outcome::Hidden {
-            crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
             if let Some(keep) = drawn.keep.filter(|keep| keep.scope == self.model.scope) {
                 self.model
                     .loads
@@ -2635,17 +2601,13 @@ impl eframe::App for App {
                 None => (),
             }
             let allowed = self.photo_can_show(&ctx);
-            if self.photo_viewer.begin(
+            if !self.photo_viewer.begin(
                 &ctx,
                 &self.model,
                 self.settings.theme.streamer,
                 allowed,
                 Self::photo_texture,
             ) {
-                // A full photo modal hides the global-search list. Revoke
-                // its lease and editor before any subsequent worker poll.
-                crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
-            } else {
                 self.photo_viewer.restore_focus(
                     &ctx,
                     &self.model,
@@ -2746,6 +2708,7 @@ mod tests {
     mod dialog_order;
     mod enter;
     mod expiry;
+    mod global_search;
     mod idle_lock;
     mod invite;
     mod login;

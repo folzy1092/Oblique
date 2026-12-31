@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The search over all chats. Telegram answers with whole messages, whose chats
+//! need not be loaded here. The usual events keep the found rows current. They
+//! are for reading only: nothing of them can be copied or marked as read.
+use super::{Command, Event, Find, Message, MessageId, Model, PeerId, content::sooner};
+use oblique_telegram::{
+    Auth, Failure, FoundMessage, GLOBAL_QUERY, GlobalSearchCursor as Cursor, GlobalSearchEnd, Head,
+    Kind, Who,
+};
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+#[cfg(test)]
+mod tests;
+
+/// With 50 messages each. Whoever reads as far needs better words.
+const MAX_PAGES: u8 = 20;
+/// A word behind so many letters begins the line, with some of them before it.
+const NEAR: usize = 24;
+const BEFORE: usize = 12;
+const LINE: usize = 84;
+
+pub(crate) type Key = (PeerId, MessageId);
+
+/// What the panel shows of a message.
+pub(crate) struct Row {
+    pub key: Key,
+    pub title: String,
+    pub head: Head,
+    pub line: String,
+}
+
+#[derive(Default)]
+pub(crate) enum Stage {
+    #[default]
+    Idle,
+    /// Dropping the lease ends the wait of the worker too.
+    Waits {
+        request: u64,
+        after: Option<Cursor>,
+        _lease: Arc<()>,
+    },
+    More(Cursor),
+    Complete,
+    /// There may be more, but not for this search.
+    Partial,
+    /// `after` is where the page which did not come begins.
+    Failed {
+        error: Failure,
+        after: Option<Cursor>,
+    },
+    /// Nobody knows which of the found messages are still there.
+    Outdated,
+}
+
+#[derive(Default)]
+pub(crate) struct Search {
+    open: bool,
+    /// The field has to get the cursor.
+    pub(crate) focus: bool,
+    pub(crate) query: Zeroizing<String>,
+    /// The words which Telegram has got.
+    asked: Zeroizing<String>,
+    archive: bool,
+    pages: u8,
+    pub(crate) rows: Vec<Row>,
+    pub(crate) chosen: Option<Key>,
+    pub(crate) stage: Stage,
+}
+
+/// Line breaks and tabs can be pasted into the field.
+fn words(query: &str) -> Zeroizing<String> {
+    let mut words = Zeroizing::new(String::with_capacity(query.len()));
+    let parts = query.split(|c: char| c.is_whitespace() || c.is_control());
+    for part in parts.filter(|part| !part.is_empty()) {
+        if !words.is_empty() {
+            words.push(' ');
+        }
+        words.push_str(part);
+    }
+    words
+}
+
+/// How many letters stand before these words. Telegram also finds other forms
+/// of a word, which are not looked for here.
+fn place(text: &str, words: &str) -> Option<usize> {
+    let begins = |text: &str| {
+        let mut text = text.chars().flat_map(char::to_lowercase);
+        words.chars().all(|c| text.next() == Some(c))
+    };
+    let mut starts = text.char_indices().map(|(start, _)| start);
+    starts.position(|start| begins(&text[start..]))
+}
+
+/// The line of the list of chats, or the part of the text around the words.
+fn line(message: &Message, query: &str) -> String {
+    let text = message.uncovered();
+    let query = query.to_lowercase();
+    let longest = query.split(' ').max_by_key(|word| word.len());
+    let found = place(&text, &query).or_else(|| place(&text, longest?));
+    match found {
+        Some(at) if at > NEAR => {
+            let part = text.chars().skip(at - BEFORE).take(LINE);
+            std::iter::once('…').chain(part).collect()
+        }
+        _ => message.preview(),
+    }
+}
+
+/// These never stand among the results.
+fn closed(message: &Message) -> bool {
+    message.extra.scheduled || matches!(message.extra.kind, Kind::Once { .. })
+}
+
+impl Search {
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(crate) fn open(&mut self) {
+        (self.open, self.focus) = (true, true);
+    }
+
+    /// Nothing of the search stays in memory.
+    pub(crate) fn close(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Another query is being written, so the results are those of an old one.
+    pub(crate) fn edited(&mut self) {
+        let query = std::mem::take(&mut self.query);
+        let (open, focus) = (self.open, self.focus);
+        *self = Self {
+            open,
+            focus,
+            query,
+            ..Self::default()
+        };
+    }
+
+    pub(crate) fn too_long(&self) -> bool {
+        words(&self.query).len() > GLOBAL_QUERY
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        let words = words(&self.query);
+        !matches!(self.stage, Stage::Waits { .. })
+            && !words.is_empty()
+            && words.len() <= GLOBAL_QUERY
+    }
+
+    /// Whether the page which did not come can be asked for again.
+    pub(crate) fn can_retry(&self) -> bool {
+        use Failure::{Busy, FloodWait, Server, Slow};
+        matches!(
+            self.stage,
+            Stage::Failed {
+                error: Busy | FloodWait(_) | Server | Slow,
+                ..
+            }
+        )
+    }
+
+    /// Choose the next or the previous row. Returns its place.
+    pub(crate) fn step(&mut self, down: bool) -> Option<usize> {
+        let last = self.rows.len().checked_sub(1)?;
+        let now = self.rows.iter().position(|r| Some(r.key) == self.chosen);
+        let next = match (now, down) {
+            (None, true) => 0,
+            (None, false) => last,
+            (Some(now), true) => last.min(now + 1),
+            (Some(now), false) => now.saturating_sub(1),
+        };
+        self.chosen = Some(self.rows[next].key);
+        Some(next)
+    }
+
+    /// Only a found message has a title here. A row which is shown keeps its
+    /// place, also when the next page brings it again.
+    fn put(&mut self, title: Option<String>, message: &Message) {
+        let key = (message.peer, message.id);
+        let place = self.rows.iter().position(|row| row.key == key);
+        if closed(message) {
+            self.rows.retain(|row| row.key != key);
+        } else if let Some(place) = place {
+            let row = &mut self.rows[place];
+            let who = std::mem::replace(&mut row.head, message.head()).who;
+            // A short packet does not say who has written it.
+            if matches!(&row.head.who, Who::Person(name, _) if name.is_empty()) {
+                row.head.who = who;
+            }
+            row.line = line(message, &self.asked);
+        } else if let Some(title) = title {
+            self.rows.push(Row {
+                key,
+                title,
+                head: message.head(),
+                line: line(message, &self.asked),
+            });
+        }
+    }
+
+    fn remove(&mut self, gone: impl Fn(Key) -> bool) {
+        self.rows.retain(|row| !gone(row.key));
+    }
+
+    /// The found messages whose time has come.
+    pub(super) fn expired(&self, date: i32) -> impl Iterator<Item = Key> {
+        let due = move |row: &&Row| row.head.expires.is_some_and(|end| end <= date);
+        self.rows.iter().filter(due).map(|row| row.key)
+    }
+
+    pub(super) fn next_expiry(&self) -> Option<i32> {
+        self.rows
+            .iter()
+            .map(|row| row.head.expires)
+            .fold(None, sooner)
+    }
+
+    /// The events which change a loaded history change the found rows as well.
+    /// The worker tells an answer before everything that has happened since.
+    pub(super) fn follow(&mut self, event: &Event) {
+        match event {
+            Event::Message(m) | Event::RecoveredMessage(m) => self.put(None, m),
+            // Without a chat the numbers are those of the account, and channels
+            // count for themselves.
+            Event::Deleted { peer, ids } => self.remove(|(chat, id)| {
+                peer.map_or(chat.0 > -1_000_000_000_000, |peer| peer == chat) && ids.contains(&id)
+            }),
+            Event::Groups(chats) => {
+                for (peer, _) in chats.iter().filter(|(_, info)| info.lost()) {
+                    self.remove(|(chat, _)| chat == *peer);
+                }
+            }
+            Event::ChatRemoved {
+                peer,
+                result: Ok(true),
+                ..
+            } => self.remove(|(chat, _)| chat == *peer),
+            Event::HistoryReset { peer } => {
+                let before = self.rows.len();
+                self.remove(|(chat, _)| peer.is_none_or(|peer| peer == chat));
+                if self.rows.len() < before && !matches!(self.stage, Stage::Waits { .. }) {
+                    self.stage = match peer {
+                        None => Stage::Outdated,
+                        Some(_) => match std::mem::take(&mut self.stage) {
+                            Stage::Complete => Stage::Partial,
+                            stage => stage,
+                        },
+                    };
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+impl Model {
+    /// The words go to Telegram, so only Enter and the button lead here.
+    pub(crate) fn search_everywhere(&mut self) {
+        let search = &mut self.global_search;
+        if !search.open || !search.ready() {
+            return;
+        }
+        search.edited();
+        search.asked = words(&search.query);
+        search.archive = self.archived;
+        self.ask_everywhere(None);
+    }
+
+    /// The next page, or the one which did not come.
+    pub(crate) fn search_on(&mut self) {
+        match self.global_search.stage {
+            Stage::More(after) => self.ask_everywhere(Some(after)),
+            Stage::Failed { after, .. } if self.global_search.can_retry() => {
+                self.ask_everywhere(after);
+            }
+            _ => (),
+        }
+    }
+
+    fn ask_everywhere(&mut self, after: Option<Cursor>) {
+        if self.auth != Auth::Authorized {
+            return;
+        }
+        self.next_request += 1;
+        let request = self.next_request;
+        let search = &mut self.global_search;
+        let lease = Arc::new(());
+        self.commands.push(Command::GlobalSearch {
+            request,
+            query: search.asked.to_string(),
+            after,
+            archive: search.archive,
+            ticket: Arc::downgrade(&lease),
+        });
+        search.stage = Stage::Waits {
+            request,
+            after,
+            _lease: lease,
+        };
+    }
+
+    pub(super) fn found_everywhere(
+        &mut self,
+        request: u64,
+        found: Vec<FoundMessage>,
+        end: GlobalSearchEnd,
+    ) {
+        let search = &mut self.global_search;
+        if !matches!(search.stage, Stage::Waits { request: own, .. } if own == request) {
+            return;
+        }
+        for FoundMessage { title, message } in found {
+            search.put(Some(title), &message);
+        }
+        search.pages += 1;
+        search.stage = match end {
+            GlobalSearchEnd::More(next) if search.pages < MAX_PAGES => Stage::More(next),
+            GlobalSearchEnd::Complete => Stage::Complete,
+            _ => Stage::Partial,
+        };
+    }
+
+    pub(super) fn everywhere_failed(&mut self, request: u64, error: Failure) {
+        let search = &mut self.global_search;
+        if let Stage::Waits {
+            request: own,
+            after,
+            ..
+        } = search.stage
+            && own == request
+        {
+            search.stage = Stage::Failed { error, after };
+        }
+    }
+
+    /// Show a found message in its chat. Opening it marks nothing as read.
+    pub(crate) fn open_found(&mut self, (peer, id): Key) {
+        self.global_search.chosen = Some((peer, id));
+        crate::chat_keys::open_passive(self, peer);
+        self.find(peer, Find::Answered(id));
+    }
+}
+
+#[cfg(feature = "lab")]
+impl Model {
+    /// The stand has no Telegram, so it looks at what is loaded.
+    pub(crate) fn stand_found(&self, query: &str) -> Vec<FoundMessage> {
+        let query = query.to_lowercase();
+        let rows = self.timelines.values().flat_map(|t| &t.rows);
+        let rows = rows.filter(|row| place(&row.text, &query).is_some());
+        let mut found: Vec<_> = rows
+            .filter_map(|row| {
+                let title = self.dialog(row.peer)?.title.clone();
+                let message = row.clone();
+                Some(FoundMessage { title, message })
+            })
+            .collect();
+        found.sort_unstable_by_key(|FoundMessage { message, .. }| {
+            std::cmp::Reverse((message.date, message.peer.0, message.id.0))
+        });
+        found.truncate(50);
+        found
+    }
+}

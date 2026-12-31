@@ -456,12 +456,12 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
                     show_search(ctx, scope, peer, true);
                 }
             } else {
-                ctx.memory_mut(|mem| mem.request_focus(list));
+                focus_search(ctx, m);
             }
         }
         Action::List => {
             if !compact || m.primary.is_none() {
-                ctx.memory_mut(|mem| mem.request_focus(list));
+                focus_search(ctx, m);
             }
         }
         Action::Folder { archived } => {
@@ -474,7 +474,10 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
             nav.pane_action = Some(action)
         }
         Action::Dismiss => {
-            if focused(list) {
+            let query = crate::chats::global_search::query_id();
+            if m.global_search.is_open() && (m.primary.is_none() || focused(query)) {
+                m.global_search.close();
+            } else if focused(list) {
                 ctx.memory_mut(|mem| mem.surrender_focus(list));
             } else if let Some(peer) = editor
                 && focused(composer_id(scope, peer))
@@ -525,6 +528,15 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
         }
     }
     nav
+}
+
+/// The field above the list, or the one of the search which stands in its place.
+fn focus_search(ctx: &Context, m: &mut Model) {
+    if m.global_search.is_open() {
+        m.global_search.open();
+    } else {
+        ctx.memory_mut(|mem| mem.request_focus(list_id(m.scope)));
+    }
 }
 
 fn jump(m: &mut Model, action: Action, active: Option<PeerId>) -> Option<usize> {

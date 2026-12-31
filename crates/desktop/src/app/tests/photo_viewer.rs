@@ -397,39 +397,18 @@ fn photo_caption_keyboard_spoiler_remains_available_and_shift_enter_opens_photo(
 }
 
 #[test]
-fn opening_photo_revokes_hidden_global_search_lease_and_query() {
+fn a_photo_which_is_looked_at_leaves_the_search_over_all_chats_as_it_is() {
     let (_dir, mut lab) = fixture();
     let at = load_photo(&mut lab);
-    let view = crate::chats::global_search::view(&lab.app.model);
-    assert!(lab.app.model.global_search.open(view, true));
-    lab.app
-        .model
-        .global_search
-        .query_mut()
-        .push_str("synthetic private search");
-    let demands = lab.app.model.global_search.start(view, true);
-    let ticket = demands
-        .iter()
-        .find_map(|d| match d {
-            crate::chats::global_search::Demand::Start { ticket, .. } => Some(ticket.clone()),
-            _ => None,
-        })
-        .expect("leased global request");
-    for demand in demands {
-        crate::chats::global_search::dispatch(
-            &mut lab.app.model,
-            lab.app.settings.theme.streamer,
-            demand,
-        );
-    }
-    lab.draw(vec![]);
-    assert!(lab.app.model.global_search.is_open());
-    assert_eq!(ticket.strong_count(), 1);
+    lab.app.model.global_search.open();
+    *lab.app.model.global_search.query = "synthetic".into();
+    lab.app.model.search_everywhere();
     open(&mut lab, at);
-    assert!(!lab.app.model.global_search.is_open());
-    assert!(lab.app.model.global_search.query().is_empty());
-    assert_eq!(ticket.strong_count(), 0);
+    let out = lab.draw(vec![]);
+    let words = |s: &egui::epaint::ClippedShape| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "synthetic");
+    assert!(!out.shapes.iter().any(words), "the photo covers it");
     escape(&mut lab);
-    assert!(!lab.app.model.global_search.is_open());
+    assert!(lab.app.model.global_search.is_open());
+    assert_eq!(*lab.app.model.global_search.query, "synthetic");
     untouched(&lab);
 }

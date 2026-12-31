@@ -1,315 +1,265 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Synthetic account-worker tests; an unexpected RPC panics.
+//! Synthetic answers for the search over all chats. An unexpected RPC panics,
+//! so none of these searches marks anything as read.
 use super::*;
-use crate::GlobalSearchStatus as Status;
+use crate::{GlobalSearchCursor as Cursor, GlobalSearchEnd as End};
+use tokio::sync::oneshot;
 
 const SEARCH: u32 = f::messages::SearchGlobal::CONSTRUCTOR_ID;
-const S: Scope = Scope {
-    account: AccountId(2),
-    generation: 1,
-};
 
-fn row(peer: i64, id: i32) -> t::Message {
+fn at(peer: impl Into<e::Peer>, id: i32, change: impl FnOnce(&mut t::Message)) -> e::Message {
     let mut item = text(id);
-    item.peer_id = t::PeerUser { user_id: peer }.into();
-    item
+    item.peer_id = peer.into();
+    change(&mut item);
+    item.into()
 }
 
-fn reply(rows: Vec<e::Message>, rate: Option<i32>) -> Vec<u8> {
-    let count = rows.len() as i32;
+fn private(user_id: i64, id: i32) -> e::Message {
+    at(t::PeerUser { user_id }, id, |_| ())
+}
+
+fn posted(channel_id: i64, id: i32) -> e::Message {
+    at(t::PeerChannel { channel_id }, id, |_| ())
+}
+
+fn channel(id: i64, change: impl FnOnce(&mut t::Channel)) -> e::Chat {
+    let mut bare = vec![0; 8];
+    bare.extend_from_slice(&id.to_le_bytes());
+    bare.extend_from_slice(&format!("Канал {id}").to_bytes());
+    bare.extend_from_slice(&e::ChatPhoto::Empty.to_bytes());
+    bare.extend_from_slice(&1_i32.to_le_bytes());
+    let mut chat = t::Channel::from_bytes(&bare).unwrap();
+    chat.access_hash = Some(17);
+    chat.megagroup = true;
+    change(&mut chat);
+    chat.into()
+}
+
+fn number(channel: i64) -> PeerId {
+    PeerId(-1_000_000_000_000 - channel)
+}
+
+fn page(rows: Vec<e::Message>, next_rate: Option<i32>, chats: Vec<e::Chat>) -> Vec<u8> {
+    let people = (7..10).map(|id| user(id, false));
     e::messages::Messages::Slice(t::messages::MessagesSlice {
         inexact: false,
-        count,
-        next_rate: rate,
+        count: 1000,
+        next_rate,
         offset_id_offset: None,
         search_flood: None,
         messages: rows,
         topics: vec![],
-        chats: vec![],
-        users: vec![user(5, true), user(6, false)],
+        chats,
+        users: people.chain([user(5, true), user(6, false)]).collect(),
     })
     .to_bytes()
 }
 
-fn start(search: u64, request: u64, lease: &Arc<()>) -> Command {
-    Command::StartGlobalSearch {
-        scope: S,
-        search,
+fn ask(request: u64, after: Option<Cursor>, lease: &Arc<()>) -> Command {
+    Command::GlobalSearch {
         request,
-        query: "fixture".into(),
-        include_archive: false,
+        query: "слово".into(),
+        after,
+        archive: false,
         ticket: Arc::downgrade(lease),
     }
 }
 
-fn next(search: u64, request: u64, retry: bool, lease: &Arc<()>) -> Command {
-    Command::ContinueGlobalSearch {
-        scope: S,
-        search,
-        request,
-        retry,
-        ticket: Arc::downgrade(lease),
+fn found(event: Event) -> (u64, Vec<crate::FoundMessage>, End) {
+    match event {
+        Event::GlobalSearch { request, rows, end } => (request, rows, end),
+        _ => panic!("no answer of the search"),
     }
 }
 
-fn snapshot(
-    events: &mut mpsc::Receiver<Event>,
-    search: u64,
-    request: u64,
-    status: Status,
-    hits: &[(PeerId, MessageId)],
-) {
-    let Event::GlobalSearch {
-        scope,
-        search: observed,
-        request: req,
-        status: got,
-        hits: ids,
-    } = events.try_recv().unwrap()
-    else {
-        panic!("expected scoped global search snapshot")
+fn ids(rows: &[crate::FoundMessage]) -> Vec<i32> {
+    rows.iter().map(|row| row.message.id.0).collect()
+}
+
+/// None of the chats has been loaded or opened.
+#[tokio::test]
+async fn every_found_chat_gives_its_row_with_title_and_author() {
+    let mut people: Vec<_> = (7..10).map(|id| user(id, false)).collect();
+    for (person, name) in people.iter_mut().zip(["Анна", "Борис", "Робот"]) {
+        let e::User::User(person) = person else {
+            unreachable!()
+        };
+        person.first_name = Some(name.into());
+        person.bot = name == "Робот";
+        person.bot_info_version = person.bot.then_some(1);
+    }
+    let chats = vec![
+        channel(71, |_| ()),
+        channel(72, |c| (c.megagroup, c.broadcast) = (false, true)),
+        channel(73, |c| c.forum = true),
+        channel(74, |c| c.noforwards = true),
+    ];
+    let author = |m: &mut t::Message| m.from_id = Some(t::PeerUser { user_id: 7 }.into());
+    let rows = vec![
+        private(7, 107),
+        private(8, 108),
+        private(9, 109),
+        at(t::PeerChannel { channel_id: 71 }, 171, author),
+        posted(72, 172),
+        posted(73, 173),
+        posted(74, 174),
+    ];
+    let answer = e::messages::Messages::Messages(t::messages::Messages {
+        messages: rows,
+        topics: vec![],
+        chats,
+        users: people,
+    });
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, Ok(answer.to_bytes()))])).await;
+    c.command(ask(1, None, &Arc::new(()))).await.unwrap();
+    let mut answer = events.try_recv().unwrap();
+    while !matches!(answer, Event::GlobalSearch { .. }) {
+        answer = events.try_recv().unwrap();
+    }
+    let (request, rows, end) = found(answer);
+    assert_eq!((request, end), (1, End::Complete));
+    let titles: Vec<_> = rows.iter().map(|row| &*row.title).collect();
+    let expected = [
+        "Анна",
+        "Борис",
+        "Робот",
+        "Канал 71",
+        "Канал 72",
+        "Канал 73",
+        "Канал 74",
+    ];
+    assert_eq!(titles, expected);
+    assert_eq!(ids(&rows), [107, 108, 109, 171, 172, 173, 174]);
+    assert!(rows.iter().all(|row| row.message.text == "test"));
+    assert!(rows.iter().all(|row| row.message.date == 123));
+    let speaker = rows[3].message.byline.speaker.as_ref().unwrap();
+    assert_eq!(&*speaker.name, "Анна");
+}
+
+#[tokio::test]
+async fn rows_keep_their_marks_and_those_which_nobody_may_find_are_left_out() {
+    let me = || t::PeerUser { user_id: 5 };
+    let spoiler = t::MessageEntitySpoiler {
+        offset: 0,
+        length: 4,
     };
-    assert_eq!(scope, S);
-    assert_eq!((observed, req), (search, request));
-    assert_eq!(got, status);
-    assert_eq!(ids, hits);
-}
-
-#[tokio::test]
-async fn global_search_only_ids_current_rights_and_deletion_survive_late_page() {
-    let (a, mut events) = account(Arc::new(TestVault::default()));
-    let mut protected = row(5, 12);
-    protected.noforwards = true;
-    let first = reply(
-        vec![row(6, 11).into(), protected.into(), row(5, 10).into()],
-        Some(7),
-    );
-    let second = reply(vec![row(5, 10).into(), row(5, 9).into()], None);
-    let mut c = authorized_fixture(
-        &a,
-        scripted(vec![(SEARCH, Ok(first)), (SEARCH, Ok(second))]),
-    )
-    .await;
-    let lease = Arc::new(());
-    c.execute(start(1, 1, &lease)).await.unwrap();
-    // Peer 6 has no positively known direct sharing policy. Protected row 12
-    // also never admits. Saved Messages are positively known to this account.
-    snapshot(
-        &mut events,
-        1,
-        1,
-        Status::More,
-        &[(PeerId(5), MessageId(10))],
-    );
-    c.deleted(None, vec![10]).await.unwrap();
-    snapshot(&mut events, 1, 1, Status::More, &[]);
-    assert!(matches!(events.try_recv().unwrap(), Event::Deleted { .. }));
-    c.execute(next(1, 2, false, &lease)).await.unwrap();
-    snapshot(
-        &mut events,
-        1,
-        2,
-        Status::Partial,
-        &[(PeerId(5), MessageId(9))],
-    );
-    c.reset_history(None).await.unwrap();
-    snapshot(&mut events, 1, 2, Status::Cancelled, &[]);
-    assert!(matches!(
-        events.try_recv().unwrap(),
-        Event::HistoryReset { .. }
-    ));
-    assert_eq!(
-        c.execute(next(1, 3, false, &lease)).await,
-        Err(Failure::Stale)
-    );
-}
-
-#[tokio::test]
-async fn global_search_retry_requires_new_exact_request_and_same_lease() {
-    let (a, mut events) = account(Arc::new(TestVault::default()));
-    let response = reply(vec![row(5, 10).into()], None);
-    let mut c = authorized_fixture(
-        &a,
-        scripted(vec![
-            (SEARCH, Err(RpcFailure::Other(Failure::Timeout))),
-            (SEARCH, Ok(response)),
-        ]),
-    )
-    .await;
-    let lease = Arc::new(());
-    c.execute(start(1, 1, &lease)).await.unwrap();
-    snapshot(&mut events, 1, 1, Status::Retryable, &[]);
-    assert!(matches!(
-        events.try_recv().unwrap(),
-        Event::GlobalSearchFailed {
-            scope: S,
-            search: 1,
-            request: 1,
-            error: Failure::Timeout,
-            retryable: true
-        }
-    ));
-    let stranger = Arc::new(());
-    assert_eq!(
-        c.execute(next(1, 2, true, &stranger)).await,
-        Err(Failure::Stale)
-    );
-    assert_eq!(
-        c.execute(next(1, 1, true, &lease)).await,
-        Err(Failure::Stale)
-    );
-    c.execute(next(1, 2, false, &lease)).await.unwrap();
-    snapshot(&mut events, 1, 2, Status::Retryable, &[]);
-    c.execute(next(1, 3, true, &lease)).await.unwrap();
-    snapshot(
-        &mut events,
-        1,
-        3,
-        Status::Complete,
-        &[(PeerId(5), MessageId(10))],
-    );
-    assert_eq!(c.execute(start(1, 4, &lease)).await, Err(Failure::Stale));
-}
-
-#[tokio::test]
-async fn global_search_cancelled_screen_and_stale_scope_never_dispatch() {
-    let (a, mut events) = account(Arc::new(TestVault::default()));
-    let mut c = authorized_fixture(&a, scripted(vec![])).await;
-    let lease = Arc::new(());
-    let command = start(1, 1, &lease);
-    drop(lease);
-    assert_eq!(c.execute(command).await, Err(Failure::Stale));
-    assert!(events.try_recv().is_err());
-    let lease = Arc::new(());
-    let mut command = start(1, 1, &lease);
-    if let Command::StartGlobalSearch { scope, .. } = &mut command {
-        scope.account = AccountId(3);
-    }
-    assert_eq!(c.execute(command).await, Err(Failure::Stale));
-    assert!(events.try_recv().is_err());
-}
-
-fn sharing_line(closed: bool, id: i32) -> e::Message {
-    t::MessageService {
-        out: false,
-        mentioned: false,
-        media_unread: false,
-        reactions_are_possible: false,
-        silent: true,
-        post: false,
-        legacy: false,
-        id,
-        from_id: None,
-        peer_id: t::PeerUser { user_id: 6 }.into(),
-        saved_peer_id: None,
-        reply_to: None,
-        date: 123,
-        action: t::MessageActionNoForwardsToggle {
-            prev_value: !closed,
-            new_value: closed,
+    let once = t::MessageMediaPhoto {
+        spoiler: false,
+        live_photo: false,
+        photo: None,
+        ttl_seconds: Some(5),
+        video: None,
+    };
+    let rows = vec![
+        at(me(), 20, |m| m.noforwards = true),
+        at(me(), 19, |m| m.ttl_period = Some(60)),
+        at(me(), 18, |m| m.entities = Some(vec![spoiler.into()])),
+        at(me(), 17, |m| m.media = Some(once.into())),
+        at(me(), 16, |m| (m.out, m.from_scheduled) = (true, true)),
+        t::MessageEmpty {
+            id: 15,
+            peer_id: None,
         }
         .into(),
-        reactions: None,
-        ttl_period: None,
-    }
-    .into()
-}
-
-#[tokio::test]
-async fn global_search_private_sharing_revoke_removes_known_open_hit() {
+        // The account has left this group, and nobody describes that person.
+        posted(71, 14),
+        private(777, 13),
+        // A milder copy does not open a protected message.
+        at(me(), 20, |_| ()),
+    ];
+    let answer = page(rows, None, vec![channel(71, |c| c.left = true)]);
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    let response = reply(vec![row(6, 20).into()], None);
-    let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, Ok(response))])).await;
-    c.wire.sharing.rows(&[sharing_line(false, 1)]);
-    c.sharing().await.unwrap();
-    assert!(!c.account.sharing.search_allowed(PeerId(6)));
-    c.account.sharing.missed();
-    c.wire.sharing.rows(&[sharing_line(false, 2)]);
-    c.sharing().await.unwrap();
-    assert!(!c.account.sharing.search_allowed(PeerId(6)));
-    let live: e::Update = t::UpdateNewMessage {
-        message: sharing_line(false, 3),
-        pts: 3,
-        pts_count: 1,
-    }
-    .into();
-    c.account.sharing.changes([&live].into_iter(), true);
-    assert!(c.account.sharing.search_allowed(PeerId(6)));
-    let lease = Arc::new(());
-    c.execute(start(1, 1, &lease)).await.unwrap();
-    snapshot(
-        &mut events,
-        1,
-        1,
-        Status::Complete,
-        &[(PeerId(6), MessageId(20))],
-    );
-    c.wire.sharing.rows(&[sharing_line(true, 4)]);
-    c.sharing().await.unwrap();
-    snapshot(&mut events, 1, 1, Status::Partial, &[]);
-    assert!(matches!(events.try_recv().unwrap(), Event::Sharing(_)));
+    let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, Ok(answer))])).await;
+    c.command(ask(1, None, &Arc::new(()))).await.unwrap();
+    let (_, rows, _) = found(events.try_recv().unwrap());
+    assert_eq!(ids(&rows), [20, 19, 18, 20]);
+    assert!(rows[0].message.extra.protected && rows[3].message.extra.protected);
+    assert_eq!(rows[1].message.extra.expires, Some(183));
+    assert!(!rows[2].message.uncovered().contains("test"));
 }
 
+/// The last chat is in no loaded list. Its access hash comes with the answer.
 #[tokio::test]
-async fn global_search_reconnect_and_gap_require_fresh_peer_authority() {
+async fn the_next_page_begins_behind_the_last_message_of_an_unlisted_chat() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let requests = seen.clone();
+    let answers = RefCell::new(VecDeque::from([
+        page(
+            vec![private(5, 10), posted(77, 9)],
+            Some(7),
+            vec![channel(77, |_| ())],
+        ),
+        page(vec![private(5, 8)], None, vec![]),
+        page(vec![], None, vec![]),
+    ]));
+    let script: Script = Box::new(move |bytes| {
+        let request = f::messages::SearchGlobal::from_boxed_bytes(&bytes).unwrap();
+        requests.borrow_mut().push(request);
+        Ok(answers.borrow_mut().pop_front().unwrap())
+    });
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    let c = authorized_fixture(&a, scripted(vec![])).await;
-    let open: e::Update = t::UpdateNewMessage {
-        message: sharing_line(false, 1),
-        pts: 1,
-        pts_count: 1,
-    }
-    .into();
-    c.account.sharing.changes([&open].into_iter(), true);
-    assert!(c.account.sharing.search_allowed(PeerId(6)));
-    drop(c);
-    let response = reply(vec![row(6, 20).into()], None);
-    let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, Ok(response))])).await;
-    assert!(!c.account.sharing.search_allowed(PeerId(6)));
+    let mut c = authorized_fixture(&a, script).await;
     let lease = Arc::new(());
-    c.execute(start(1, 1, &lease)).await.unwrap();
-    snapshot(&mut events, 1, 1, Status::Partial, &[]);
-    c.account.sharing.changes([&open].into_iter(), true);
-    assert!(c.account.sharing.search_allowed(PeerId(6)));
-    c.recovery.missing_seq = true;
-    c.global_search_sync_barrier().await.unwrap();
-    snapshot(&mut events, 1, 1, Status::Cancelled, &[]);
-    assert!(!c.account.sharing.search_allowed(PeerId(6)));
-    assert_eq!(c.execute(start(2, 1, &lease)).await, Err(Failure::Busy));
-    c.recovery.missing_seq = false;
-    assert!(!c.account.sharing.search_allowed(PeerId(6)));
-    c.account.sharing.changes([&open].into_iter(), true);
-    assert!(c.account.sharing.search_allowed(PeerId(6)));
+    c.command(ask(1, None, &lease)).await.unwrap();
+    let (_, rows, end) = found(events.try_recv().unwrap());
+    assert_eq!(ids(&rows), [10, 9]);
+    let End::More(next) = end else {
+        panic!("another page follows")
+    };
+    let (peer, id) = (number(77), MessageId(9));
+    assert_eq!(next, Cursor { rate: 7, peer, id });
+    c.command(ask(2, Some(next), &lease)).await.unwrap();
+    let (request, rows, end) = found(events.try_recv().unwrap());
+    assert_eq!((request, ids(&rows), end), (2, vec![8], End::Complete));
+    let mut everywhere = ask(3, None, &lease);
+    if let Command::GlobalSearch { archive, .. } = &mut everywhere {
+        *archive = true;
+    }
+    c.command(everywhere).await.unwrap();
+
+    let seen = seen.borrow();
+    let words = seen.iter().all(|r| r.q == "слово" && r.limit == 50);
+    assert!(words && seen.iter().all(|r| (r.min_date, r.max_date) == (0, 0)));
+    assert_eq!(seen[0].folder_id, Some(0), "the archive is left out");
+    assert_eq!((seen[0].offset_rate, seen[0].offset_id), (0, 0));
+    assert!(matches!(seen[0].offset_peer, e::InputPeer::Empty));
+    assert_eq!((seen[1].offset_rate, seen[1].offset_id), (7, 9));
+    assert!(matches!(&seen[1].offset_peer, e::InputPeer::Channel(c)
+        if (c.channel_id, c.access_hash) == (77, 17)));
+    assert_eq!(seen[2].folder_id, None);
 }
 
-// Full account-loop regression for the pagination failures reported by
-// Claude's W3–W5b probes. No peer-cache learning, no real Telegram.
+/// The whole account loop, for pages which once took the account offline.
 #[tokio::test]
 async fn global_pagination_failures_do_not_disconnect_the_account() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     drop(authorized_fixture(&a, scripted(vec![])).await);
-    let unknown = reply(vec![row(5, 10).into(), row(777, 9).into()], Some(7));
-    let repeated = reply(vec![row(5, 20).into()], Some(8));
+    let own = |id, rate| page(vec![private(5, id)], rate, vec![]);
+    let nameless = t::MessageEmpty {
+        id: 40,
+        peer_id: None,
+    };
     let pages = vec![
-        unknown,
-        repeated.clone(),
-        repeated,
-        reply(vec![row(5, 30).into()], Some(9)),
-        reply(vec![], Some(10)),
-        reply(vec![row(5, 40).into()], Some(11)),
-        reply(
-            vec![
-                t::MessageEmpty {
-                    id: 40,
-                    peer_id: None,
-                }
-                .into(),
-            ],
-            None,
-        ),
-        reply(vec![row(5, 50).into()], Some(12)),
-        vec![1, 2, 3], // malformed payload, NOT a transport error
-        reply(vec![row(5, 60).into()], None),
+        // Nobody describes the last chat, so nothing can address it.
+        Ok(page(vec![private(5, 10), private(777, 9)], Some(7), vec![])),
+        // The same page twice.
+        Ok(own(20, Some(8))),
+        Ok(own(20, Some(8))),
+        // An empty page with a mark for another one.
+        Ok(own(30, Some(9))),
+        Ok(page(vec![], Some(10), vec![])),
+        Ok(own(40, Some(11))),
+        Ok(page(vec![nameless.into()], None, vec![])),
+        Ok(own(50, Some(12))),
+        // An answer which cannot be read is no error of the transport.
+        Ok(vec![1, 2, 3]),
+        Ok(own(60, Some(13))),
+        Err(Failure::Denied),
+        Ok(own(70, Some(14))),
+        // An answer which does not come would end the connection as well.
+        Err(Failure::Timeout),
+        Ok(own(80, None)),
     ];
     let (tx, commands) = mpsc::channel(8);
     let run = a.run_with_transport(commands, move |session, _, _| {
@@ -328,19 +278,10 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
                         .to_bytes())
                     }
                     SEARCH => {
-                        let request = f::messages::SearchGlobal::from_boxed_bytes(&bytes).unwrap();
-                        let n = answers.borrow().len();
-                        // The unknown continuation must never send a fabricated RPC.
-                        if matches!(n, 10 | 9 | 7 | 5 | 3 | 1) {
-                            assert_eq!((request.offset_rate, request.offset_id), (0, 0));
-                            assert!(matches!(request.offset_peer, e::InputPeer::Empty));
-                        }
-                        Ok(answers
-                            .borrow_mut()
-                            .pop_front()
-                            .expect("unexpected extra search"))
+                        let answer = answers.borrow_mut().pop_front();
+                        answer.expect("one search more").map_err(RpcFailure::Other)
                     }
-                    _ => panic!("unexpected RPC, no mark-read or other side effects"),
+                    _ => panic!("unexpected RPC"),
                 }
             }),
         )
@@ -350,67 +291,41 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
         for auth in [Auth::Offline, Auth::Authorized] {
             assert!(matches!(events.recv().await, Some(Event::Auth(actual)) if actual == auth));
         }
-        // Allow the existing initial difference to settle, not a new search retry.
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        while let Ok(event) = events.try_recv() {
-            assert!(!matches!(event, Event::Auth(Auth::Offline)));
-        }
-        async fn send(tx: &mpsc::Sender<Dispatch>, command: Command) {
-            tx.send(Dispatch {
+        let mut request = 0;
+        let mut answer = async |after| {
+            request += 1;
+            let lease = Arc::new(());
+            let dispatch = Dispatch {
                 observed: 1,
                 history_seen: 0,
-                command,
-            })
-            .await
-            .unwrap();
-        }
-        async fn scoped(events: &mut mpsc::Receiver<Event>) -> Event {
+                command: ask(request, after, &lease),
+            };
+            tx.send(dispatch).await.unwrap();
             loop {
-                let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
-                    .await
-                    .expect("foreground search result")
-                    .expect("worker alive");
-                assert!(
-                    !matches!(&event, Event::Auth(Auth::Offline)),
-                    "pagination disconnected"
-                );
-                if matches!(
-                    &event,
-                    Event::GlobalSearch { .. } | Event::GlobalSearchFailed { .. }
-                ) {
-                    return event;
+                match events.recv().await.expect("the worker runs") {
+                    Event::Auth(_) => panic!("a page has ended the connection"),
+                    Event::GlobalSearch { rows, end, .. } => break Ok((ids(&rows), end)),
+                    Event::GlobalSearchFailed { error, .. } => break Err(error),
+                    _ => (),
                 }
             }
-        }
-        fn check(event: Event, search: u64, request: u64, status: Status, ids: &[i32]) {
-            assert!(matches!(event, Event::GlobalSearch {
-                scope: S, search: got, request: req, status: actual, hits,
-            } if got == search && req == request && actual == status
-                && hits == ids.iter().map(|id| (PeerId(5), MessageId(*id))).collect::<Vec<_>>()));
-        }
-        let lease = Arc::new(());
-        for (search, id, status, remaining, failed) in [
-            (1, 10, Status::Partial, &[10][..], false),
-            (2, 20, Status::Partial, &[][..], false),
-            (3, 30, Status::Partial, &[30][..], false),
-            (4, 40, Status::Cancelled, &[][..], true),
-            (5, 50, Status::Failed, &[50][..], true),
+        };
+        for (first, second) in [
+            (10, Ok((vec![], End::Partial))),
+            (20, Ok((vec![20], End::Partial))),
+            (30, Ok((vec![], End::Partial))),
+            (40, Ok((vec![], End::Complete))),
+            (50, Err(Failure::Unsupported)),
+            (60, Err(Failure::Denied)),
+            (70, Err(Failure::Slow)),
         ] {
-            send(&tx, start(search, 1, &lease)).await;
-            check(scoped(&mut events).await, search, 1, Status::More, &[id]);
-            send(&tx, next(search, 2, false, &lease)).await;
-            check(scoped(&mut events).await, search, 2, status, remaining);
-            if failed {
-                assert!(
-                    matches!(scoped(&mut events).await, Event::GlobalSearchFailed {
-                    scope: S, search: got, request: 2, error: Failure::Protocol, retryable: false
-                } if got == search)
-                );
-            }
+            let Ok((rows, End::More(next))) = answer(None).await else {
+                panic!("another page follows")
+            };
+            assert_eq!(rows, [first]);
+            assert_eq!(answer(Some(next)).await, second);
         }
-        // Same authorized transport, no reconnection or replay, still usable.
-        send(&tx, start(6, 1, &lease)).await;
-        check(scoped(&mut events).await, 6, 1, Status::Complete, &[60]);
+        assert_eq!(answer(None).await, Ok((vec![80], End::Complete)));
     };
     tokio::select! {
         biased;
@@ -419,93 +334,169 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
     }
 }
 
+fn gone(channel_id: i64) -> UpdatesLike {
+    UpdatesLike::Updates(e::Updates::Updates(t::Updates {
+        updates: vec![t::UpdateChannel { channel_id }.into()],
+        users: vec![],
+        chats: vec![channel(channel_id, |c| c.left = true)],
+        date: 6,
+        seq: 0,
+    }))
+}
+
+/// Only the search has brought this group, and still the window hears that the
+/// account has left it.
 #[tokio::test]
 async fn revoked_retry_boundary_is_terminal_partial_without_rpc() {
+    let first = page(
+        vec![private(5, 10), posted(71, 9)],
+        Some(7),
+        vec![channel(71, |_| ())],
+    );
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    let mut c = authorized_fixture(
-        &a,
-        scripted(vec![
-            (SEARCH, Ok(reply(vec![row(5, 10).into()], Some(7)))),
-            (SEARCH, Err(RpcFailure::Other(Failure::Timeout))),
-        ]),
-    )
-    .await;
+    let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, Ok(first))])).await;
     let lease = Arc::new(());
-    c.execute(start(1, 1, &lease)).await.unwrap();
-    snapshot(
-        &mut events,
-        1,
-        1,
-        Status::More,
-        &[(PeerId(5), MessageId(10))],
-    );
-    c.execute(next(1, 2, false, &lease)).await.unwrap();
-    snapshot(
-        &mut events,
-        1,
-        2,
-        Status::Retryable,
-        &[(PeerId(5), MessageId(10))],
-    );
-    assert!(matches!(
-        events.try_recv().unwrap(),
-        Event::GlobalSearchFailed {
-            retryable: true,
-            ..
-        }
-    ));
-    c.global_search_revoke_peer(PeerId(5)).await.unwrap();
-    snapshot(&mut events, 1, 2, Status::Retryable, &[]);
-    c.execute(next(1, 3, true, &lease)).await.unwrap();
-    snapshot(&mut events, 1, 3, Status::Partial, &[]);
-    assert!(events.try_recv().is_err());
+    c.command(ask(1, None, &lease)).await.unwrap();
+    let (_, _, End::More(next)) = found(events.try_recv().unwrap()) else {
+        panic!("another page follows")
+    };
+    let news = Input::Update(Box::new(gone(71)));
+    c.process(news).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Groups(groups))
+        if matches!(&groups[..], [(peer, info)] if *peer == number(71) && info.lost())));
+    c.command(ask(2, Some(next), &lease)).await.unwrap();
+    let (_, rows, end) = found(events.try_recv().unwrap());
+    assert!(rows.is_empty() && end == End::Partial);
 }
 
 #[tokio::test]
 async fn raw_transport_protocol_remains_an_account_failure() {
     let (a, _events) = account(Arc::new(TestVault::default()));
-    let mut c = authorized_fixture(
-        &a,
-        scripted(vec![(SEARCH, Err(RpcFailure::Other(Failure::Protocol)))]),
-    )
-    .await;
-    let lease = Arc::new(());
-    assert_eq!(c.execute(start(1, 1, &lease)).await, Err(Failure::Protocol));
+    let refused = Err(RpcFailure::Other(Failure::Protocol));
+    let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, refused)])).await;
+    let result = c.command(ask(1, None, &Arc::new(()))).await;
+    assert_eq!(result, Err(Failure::Protocol));
 }
 
+/// Another person's message is deleted while its page is on the way. The window
+/// gets the page first, so the deletion finds the row.
 #[tokio::test]
-async fn global_denied_continuation_is_scoped_terminal_and_not_retryable() {
+async fn an_update_during_the_request_follows_the_answer() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    let mut c = authorized_fixture(
-        &a,
-        scripted(vec![
-            (SEARCH, Ok(reply(vec![row(5, 10).into()], Some(7)))),
-            (SEARCH, Err(RpcFailure::Other(Failure::Denied))),
-        ]),
-    )
-    .await;
-    let lease = Arc::new(());
-    c.execute(start(1, 1, &lease)).await.unwrap();
-    snapshot(
-        &mut events,
-        1,
-        1,
-        Status::More,
-        &[(PeerId(5), MessageId(10))],
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let (socket, updates) = mpsc::channel(8);
+    c.wire = Wire::fixture_with(
+        c.wire.session.clone(),
+        Box::new(move |_| {
+            let deletion = t::UpdateDeleteMessages {
+                messages: vec![10],
+                pts: state().pts + 1,
+                pts_count: 1,
+            };
+            let deletion = e::Updates::UpdateShort(t::UpdateShort {
+                update: deletion.into(),
+                date: 6,
+            });
+            socket.try_send(UpdatesLike::Updates(deletion)).unwrap();
+            Ok(page(vec![private(5, 10), private(5, 9)], None, vec![]))
+        }),
+        updates,
     );
-    c.execute(next(1, 2, false, &lease)).await.unwrap();
-    snapshot(&mut events, 1, 2, Status::Failed, &[]);
-    assert!(matches!(
-        events.try_recv().unwrap(),
-        Event::GlobalSearchFailed {
-            scope: S,
-            search: 1,
-            request: 2,
-            error: Failure::Denied,
-            retryable: false
-        }
-    ));
-    c.execute(next(1, 3, true, &lease)).await.unwrap();
-    snapshot(&mut events, 1, 3, Status::Failed, &[]);
+    c.command(ask(1, None, &Arc::new(()))).await.unwrap();
+    let (_, rows, _) = found(events.try_recv().unwrap());
+    assert_eq!(ids(&rows), [10, 9]);
+    let update = c.wire.next().await.unwrap();
+    c.process(Input::Update(Box::new(update))).await.unwrap();
+    assert!(
+        matches!(events.try_recv(), Ok(Event::Deleted { peer: None, ids })
+        if ids == [MessageId(10)])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_a_slow_search_frees_the_account_at_once() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let (started, waiting) = oneshot::channel();
+    c.wire = Wire::fixture_pending(c.wire.session.clone(), started);
+    // A search which is closed before its turn asks nothing.
+    let command = ask(1, None, &Arc::new(()));
+    assert_eq!(c.command(command).await, Err(Failure::Stale));
+    let lease = Arc::new(());
+    let work = c.command(ask(2, None, &lease));
+    tokio::pin!(work);
+    tokio::select! {
+        _ = &mut work => panic!("answered without an answer"),
+        _ = waiting => (),
+    }
+    let long = tokio::time::timeout(Duration::from_secs(5), &mut work).await;
+    assert!(long.is_err(), "an open search does wait");
+    drop(lease);
+    let freed = tokio::time::timeout(Duration::from_millis(100), work).await;
+    assert_eq!(freed, Ok(Err(Failure::Stale)));
     assert!(events.try_recv().is_err());
+}
+
+/// The packet which arrives together with the refusal must not hide it.
+#[tokio::test]
+async fn a_demanded_wait_is_told_and_kept() {
+    let vault = Arc::new(TestVault::default());
+    let (a, _events) = account(vault.clone());
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let (socket, updates) = mpsc::channel(1);
+    c.wire = Wire::fixture_with(
+        c.wire.session.clone(),
+        Box::new(move |_| {
+            socket.try_send(gone(900)).unwrap();
+            Err(RpcFailure::Other(Failure::FloodWait(300)))
+        }),
+        updates,
+    );
+    let lease = Arc::new(());
+    let result = c.command(ask(1, None, &lease)).await;
+    assert_eq!(result, Err(Failure::FloodWait(300)));
+    let kept = Outbox::open(vault, a.id).unwrap();
+    assert!(kept.limits().ready_at(SEARCH).is_some());
+    // Until then nothing is sent. The socket has no room for a second packet.
+    let again = c.command(ask(2, None, &lease)).await;
+    assert!(matches!(again, Err(Failure::FloodWait(1..=300))));
+}
+
+/// The server refuses the difference of one channel, which is tried again
+/// later, and the common updates have a gap as well.
+#[tokio::test]
+async fn neither_a_channel_in_trouble_nor_a_gap_stops_a_search() {
+    let refused = RpcFailure::Other(Failure::Server);
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let script = vec![
+        (
+            f::updates::GetChannelDifference::CONSTRUCTOR_ID,
+            Err(refused),
+        ),
+        (SEARCH, Ok(page(vec![private(5, 10)], None, vec![]))),
+    ];
+    let mut c = authorized_fixture(&a, scripted(script)).await;
+    let chat = PeerInfo::from(channel(42, |_| ()));
+    c.wire.session.cache_peer(chat).await.unwrap();
+    c.boxes.try_set_channel_state(42, 500);
+    let short = |update| {
+        let packet = t::UpdateShort { update, date: 6 };
+        Input::Update(Box::new(UpdatesLike::Updates(packet.into())))
+    };
+    let behind = t::UpdateChannelTooLong {
+        channel_id: 42,
+        pts: None,
+    };
+    c.process(short(behind.into())).await.unwrap();
+    c.sync().await.unwrap();
+    let after_a_gap = t::UpdateDeleteMessages {
+        messages: vec![1],
+        pts: state().pts + 5,
+        pts_count: 1,
+    };
+    c.process(short(after_a_gap.into())).await.unwrap();
+    while events.try_recv().is_ok() {}
+    c.command(ask(1, None, &Arc::new(()))).await.unwrap();
+    let (_, rows, _) = found(events.try_recv().unwrap());
+    assert_eq!(ids(&rows), [10]);
 }

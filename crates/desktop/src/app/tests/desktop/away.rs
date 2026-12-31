@@ -273,6 +273,22 @@ fn unlocking_windows_keeps_the_order_of_the_notifications() {
     assert_eq!(dates, [0, 1, 2].map(|more| Some(start + more)));
 }
 
+/// After a sleep both can come together.
+#[test]
+fn a_lock_of_the_system_ends_the_search_even_if_it_is_over_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = lab(&temp);
+    seen(&mut lab);
+    let stand = Stand::attach(&mut lab);
+    lab.app.model.global_search.open();
+    lab.draw(vec![]);
+    assert!(lab.app.model.global_search.is_open());
+    stand.send(Signal::Locked(true));
+    stand.send(Signal::Locked(false));
+    lab.draw(vec![]);
+    assert!(!lab.app.model.global_search.is_open());
+}
+
 /// A chat marked as unread whose mute setting ends.
 #[test]
 fn a_chat_marked_as_unread_counts_when_its_mute_ends() {

@@ -185,6 +185,8 @@ impl Model {
                 }
             }
         }
+        let found = self.global_search.expired(date);
+        gone.extend(found.map(|(peer, id)| (peer, vec![id])));
         if !gone.is_empty() {
             self.stale_passes = 2;
         }
@@ -194,7 +196,10 @@ impl Model {
         }
         let waiting = self.folders.plan.expire(date);
         let next = self.timelines.values().map(|t| t.next_expiry);
-        let next = next.fold(sooner(self.next_expiry, waiting), sooner)?;
+        let found = self.global_search.next_expiry();
+        let next = next
+            .chain([found, waiting])
+            .fold(self.next_expiry, sooner)?;
         let next = Duration::from_secs(next.try_into().unwrap_or(0));
         Some(next.saturating_sub(now))
     }

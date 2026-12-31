@@ -196,6 +196,11 @@ impl GroupInfo {
         !matches!(self, Self::Active(_))
     }
 
+    /// The account has left this group or may not see it any more.
+    pub fn lost(&self) -> bool {
+        matches!(self, Self::Unavailable | Self::Left)
+    }
+
     /// A protected group shows its messages, but nothing of them may leave it.
     pub fn may_copy(&self) -> bool {
         matches!(self, Self::Active(details) if !details.protected)

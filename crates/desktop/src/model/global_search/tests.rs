@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Synthetic chats and messages only.
+use super::*;
+use crate::model::fixture;
+use oblique_telegram::{AccountId, Author, Brief, Byline, Extra, GroupInfo, Once, Scope, TextKind};
+use std::sync::Weak;
+use std::time::Duration;
+
+const SCOPE: Scope = Scope {
+    account: AccountId(1),
+    generation: 1,
+};
+const CHANNEL: i64 = -1_000_000_000_077;
+/// Long after every clock of a test machine.
+const LATER: i32 = i32::MAX - 60;
+
+fn model() -> Model {
+    let mut m = Model::new(SCOPE);
+    fixture::load(&mut m, 3, 10);
+    m.ingest(SCOPE, Event::Auth(Auth::Authorized));
+    m.commands.clear();
+    m
+}
+
+fn message(peer: i64, id: i32, text: &str) -> Message {
+    Message {
+        peer: PeerId(peer),
+        id: MessageId(id),
+        text: text.into(),
+        text_kind: TextKind::Other,
+        outgoing: false,
+        date: 1_800_000_000 + id,
+        edited: false,
+        document: None,
+        byline: Byline::default(),
+        extra: Extra::default(),
+    }
+}
+
+fn found(peer: i64, id: i32) -> FoundMessage {
+    FoundMessage {
+        title: format!("Чат {peer}"),
+        message: message(peer, id, "зелёный чай"),
+    }
+}
+
+/// The only request for a search among the commands.
+fn asked(m: &mut Model) -> (u64, String, Option<Cursor>, Weak<()>) {
+    let commands = std::mem::take(&mut m.commands);
+    let mut asked = commands.iter().filter_map(|command| match command {
+        Command::GlobalSearch {
+            request,
+            query,
+            after,
+            ticket,
+            ..
+        } => Some((*request, query.clone(), *after, ticket.clone())),
+        _ => None,
+    });
+    let first = asked.next().expect("a search");
+    assert!(asked.next().is_none());
+    first
+}
+
+fn search(m: &mut Model, query: &str) -> u64 {
+    m.global_search.open();
+    *m.global_search.query = query.into();
+    m.global_search.edited();
+    m.search_everywhere();
+    asked(m).0
+}
+
+fn answer(m: &mut Model, request: u64, rows: Vec<FoundMessage>, end: GlobalSearchEnd) {
+    m.ingest(SCOPE, Event::GlobalSearch { request, rows, end });
+}
+
+fn keys(m: &Model) -> Vec<(i64, i32)> {
+    let rows = m.global_search.rows.iter();
+    rows.map(|row| (row.key.0.0, row.key.1.0)).collect()
+}
+
+fn next(peer: i64, id: i32) -> Cursor {
+    Cursor {
+        rate: 7,
+        peer: PeerId(peer),
+        id: MessageId(id),
+    }
+}
+
+/// Two messages of people, one of a channel.
+fn results() -> Model {
+    let mut m = model();
+    let request = search(&mut m, "чай");
+    let rows = vec![found(1, 3), found(2, 7), found(CHANNEL, 3)];
+    answer(&mut m, request, rows, GlobalSearchEnd::Complete);
+    m
+}
+
+#[test]
+fn ten_chats_of_which_one_is_loaded_give_ten_rows() {
+    let mut m = model();
+    let request = search(&mut m, "чай");
+    let rows = (1..=10).map(|n| found(n * 100, 1)).collect();
+    answer(&mut m, request, rows, GlobalSearchEnd::Complete);
+    assert_eq!(m.global_search.rows.len(), 10);
+    let row = &m.global_search.rows[9];
+    assert_eq!((&*row.title, &*row.line), ("Чат 1000", "зелёный чай"));
+    assert!(matches!(m.global_search.stage, Stage::Complete));
+}
+
+#[test]
+fn line_breaks_in_a_query_become_spaces_and_an_empty_one_is_not_sent() {
+    let mut m = model();
+    m.global_search.open();
+    *m.global_search.query = " \t\n".into();
+    m.search_everywhere();
+    assert!(m.commands.is_empty());
+    *m.global_search.query = " зелёный\r\n\tчай ".into();
+    m.search_everywhere();
+    assert_eq!(asked(&mut m).1, "зелёный чай");
+}
+
+#[test]
+fn a_query_which_is_too_long_is_not_sent() {
+    let mut m = model();
+    m.global_search.open();
+    *m.global_search.query = "ж".repeat(GLOBAL_QUERY / 2);
+    assert!(m.global_search.ready() && !m.global_search.too_long());
+    m.global_search.query.push('ж');
+    m.search_everywhere();
+    assert!(m.commands.is_empty() && m.global_search.too_long());
+}
+
+#[test]
+fn only_the_answer_to_the_last_request_is_shown() {
+    let mut m = model();
+    let first = search(&mut m, "чай");
+    let second = search(&mut m, "кофе");
+    answer(&mut m, first, vec![found(1, 3)], GlobalSearchEnd::Complete);
+    assert_eq!(keys(&m), []);
+    answer(&mut m, second, vec![found(2, 7)], GlobalSearchEnd::Complete);
+    // Nobody waits for it any more.
+    answer(&mut m, second, vec![found(1, 3)], GlobalSearchEnd::Complete);
+    assert_eq!(keys(&m), [(2, 7)]);
+}
+
+#[test]
+fn another_query_and_closing_end_the_wait_of_the_worker() {
+    let mut m = model();
+    m.global_search.open();
+    *m.global_search.query = "чай".into();
+    m.search_everywhere();
+    let first = asked(&mut m).3;
+    assert_eq!(first.strong_count(), 1);
+    m.global_search.query.push('!');
+    m.global_search.edited();
+    assert_eq!(first.strong_count(), 0);
+    m.search_everywhere();
+    let second = asked(&mut m).3;
+    m.global_search.close();
+    assert_eq!(second.strong_count(), 0);
+    assert!(m.global_search.query.is_empty() && !m.global_search.is_open());
+}
+
+#[test]
+fn the_next_page_begins_at_its_place_and_keeps_a_row_which_comes_again() {
+    let mut m = model();
+    let request = search(&mut m, "чай");
+    let place = next(2, 7);
+    let rows = vec![found(1, 3), found(2, 7)];
+    answer(&mut m, request, rows, GlobalSearchEnd::More(place));
+    // The words in the field are not the ones which have been sent.
+    *m.global_search.query = "кофе".into();
+    m.search_on();
+    let (request, query, after, _) = asked(&mut m);
+    assert_eq!((&*query, after), ("чай", Some(place)));
+    let rows = vec![found(2, 7), found(3, 1)];
+    answer(&mut m, request, rows, GlobalSearchEnd::Partial);
+    assert_eq!(keys(&m), [(1, 3), (2, 7), (3, 1)]);
+    m.search_on();
+    assert!(m.commands.is_empty(), "there is no other page");
+}
+
+#[test]
+fn a_page_which_did_not_come_can_be_asked_for_again_unless_it_is_refused() {
+    use Failure::{Busy, Changed, Denied, FloodWait, Protocol, Server, Slow, UnknownPeer};
+    let retry = [Busy, FloodWait(30), Server, Slow].map(|error| (error, true));
+    let refused = [Changed, Denied, Protocol, UnknownPeer].map(|error| (error, false));
+    for (error, again) in retry.into_iter().chain(refused) {
+        let mut m = model();
+        let request = search(&mut m, "чай");
+        let rows = vec![found(1, 3)];
+        answer(&mut m, request, rows, GlobalSearchEnd::More(next(1, 3)));
+        m.search_on();
+        let request = asked(&mut m).0;
+        m.ingest(SCOPE, Event::GlobalSearchFailed { request, error });
+        assert_eq!(keys(&m), [(1, 3)], "what was found stays");
+        assert!(m.global_search.ready(), "a new search is always possible");
+        m.search_on();
+        assert_eq!(m.commands.len(), usize::from(again), "{error:?}");
+        if again {
+            assert_eq!(asked(&mut m).2, Some(next(1, 3)));
+        }
+    }
+}
+
+#[test]
+fn a_search_does_not_go_on_for_ever() {
+    let mut m = model();
+    let mut request = search(&mut m, "чай");
+    for page in 1..=i32::from(MAX_PAGES) {
+        assert!(!matches!(m.global_search.stage, Stage::Partial));
+        let end = GlobalSearchEnd::More(next(1, page));
+        answer(&mut m, request, vec![found(1, page)], end);
+        m.search_on();
+        if page < i32::from(MAX_PAGES) {
+            request = asked(&mut m).0;
+        }
+    }
+    assert!(matches!(m.global_search.stage, Stage::Partial));
+    assert!(m.commands.is_empty());
+}
+
+#[test]
+fn an_edit_changes_a_found_row_and_adds_no_other() {
+    let mut m = results();
+    let mut edited = message(2, 7, "чёрный чай");
+    edited.edited = true;
+    m.ingest(SCOPE, Event::Message(edited));
+    m.ingest(SCOPE, Event::Message(message(2, 8, "чай")));
+    assert_eq!(keys(&m), [(1, 3), (2, 7), (CHANNEL, 3)]);
+    let row = &m.global_search.rows[1];
+    assert_eq!((&*row.title, &*row.line), ("Чат 2", "чёрный чай"));
+}
+
+#[test]
+fn a_short_packet_about_a_found_message_keeps_the_name_of_its_author() {
+    let mut m = model();
+    let request = search(&mut m, "чай");
+    let by = |name: &str| {
+        let mut row = message(-5, 4, "чай");
+        row.byline.brief = Brief::Speaker(name.len() as u16);
+        row.byline.speaker = Some(Author {
+            name: name.into(),
+            color: 0,
+        });
+        row
+    };
+    let rows = vec![FoundMessage {
+        title: "Поход".into(),
+        message: by("Анна"),
+    }];
+    answer(&mut m, request, rows, GlobalSearchEnd::Complete);
+    let shown = |m: &Model| m.global_search.rows[0].head.who.name().map(str::to_owned);
+    assert_eq!(shown(&m).as_deref(), Some("Анна"));
+    m.ingest(SCOPE, Event::Message(by("")));
+    assert_eq!(shown(&m).as_deref(), Some("Анна"));
+}
+
+#[test]
+fn deleted_messages_leave_the_results_and_channels_count_for_themselves() {
+    let mut m = results();
+    let ids = vec![MessageId(3)];
+    m.ingest(SCOPE, Event::Deleted { peer: None, ids });
+    assert_eq!(keys(&m), [(2, 7), (CHANNEL, 3)]);
+    let ids = vec![MessageId(3), MessageId(7)];
+    let peer = Some(PeerId(CHANNEL));
+    m.ingest(SCOPE, Event::Deleted { peer, ids });
+    assert_eq!(keys(&m), [(2, 7)]);
+}
+
+#[test]
+fn a_chat_which_is_lost_takes_its_rows_along() {
+    let left = |info: GroupInfo| Event::Groups(vec![(PeerId(CHANNEL), info.into())]);
+    let removed = |result| Event::ChatRemoved {
+        request: 1,
+        peer: PeerId(CHANNEL),
+        result,
+    };
+    for (event, stays) in [
+        (left(GroupInfo::Left), false),
+        (left(GroupInfo::Unavailable), false),
+        (left(GroupInfo::Migrated), true),
+        (removed(Ok(true)), false),
+        (removed(Ok(false)), true),
+        (removed(Err(Failure::Busy)), true),
+    ] {
+        let mut m = results();
+        m.ingest(SCOPE, event);
+        assert_eq!(keys(&m).contains(&(CHANNEL, 3)), stays);
+        assert_eq!(keys(&m)[..2], [(1, 3), (2, 7)]);
+    }
+}
+
+#[test]
+fn a_gap_takes_only_the_rows_of_its_chat_and_a_new_history_all_of_them() {
+    let mut m = results();
+    let peer = Some(PeerId(CHANNEL));
+    m.ingest(SCOPE, Event::HistoryReset { peer });
+    assert_eq!(keys(&m), [(1, 3), (2, 7)]);
+    assert!(matches!(m.global_search.stage, Stage::Partial));
+    m.ingest(SCOPE, Event::HistoryReset { peer: None });
+    assert_eq!(keys(&m), []);
+    assert!(matches!(m.global_search.stage, Stage::Outdated));
+    assert_eq!(*m.global_search.query, "чай", "it only has to be repeated");
+    m.search_everywhere();
+    assert_eq!(asked(&mut m).1, "чай");
+}
+
+#[test]
+fn an_event_during_a_request_does_not_end_the_search() {
+    let mut m = model();
+    let request = search(&mut m, "чай");
+    m.ingest(SCOPE, Event::Message(message(2, 8, "привет")));
+    m.ingest(SCOPE, Event::Sharing(vec![(PeerId(1), true)]));
+    m.ingest(SCOPE, Event::HistoryReset { peer: None });
+    answer(
+        &mut m,
+        request,
+        vec![found(1, 3)],
+        GlobalSearchEnd::Complete,
+    );
+    // What has happened since the answer comes behind it.
+    let ids = vec![MessageId(3)];
+    assert_eq!(keys(&m), [(1, 3)]);
+    m.ingest(SCOPE, Event::Deleted { peer: None, ids });
+    assert_eq!(keys(&m), []);
+}
+
+#[test]
+fn a_message_which_can_be_seen_once_is_no_result() {
+    let mut m = results();
+    let mut once = message(1, 3, "");
+    once.extra.kind = Kind::Once {
+        of: Once::Photo,
+        gone: false,
+    };
+    m.ingest(SCOPE, Event::Message(once));
+    assert_eq!(keys(&m), [(2, 7), (CHANNEL, 3)]);
+    let mut scheduled = message(2, 7, "чай");
+    scheduled.extra.scheduled = true;
+    m.ingest(SCOPE, Event::Message(scheduled));
+    assert_eq!(keys(&m), [(CHANNEL, 3)]);
+}
+
+#[test]
+fn a_found_message_with_a_timer_leaves_in_time() {
+    let mut m = model();
+    let request = search(&mut m, "чай");
+    let mut rows = vec![found(1, 3), found(2, 7), found(3, 1)];
+    rows[0].message.extra.expires = Some(1);
+    rows[1].message.extra.expires = Some(LATER);
+    answer(&mut m, request, rows, GlobalSearchEnd::Complete);
+    let wait = m.expire().expect("the second one has its time as well");
+    assert!(wait > Duration::ZERO);
+    assert_eq!(keys(&m), [(2, 7), (3, 1)]);
+}
+
+#[test]
+fn the_line_begins_shortly_before_the_found_word() {
+    const END: &str = "Чай уже готов";
+    let far = format!("{} {END}", "слово за слово ".repeat(10));
+    let shown = |text: &str, query: &str| line(&message(1, 1, text), query);
+    let last = |letters: usize| {
+        let before = far.chars().count() - letters;
+        format!("…{}", far.chars().skip(before).collect::<String>())
+    };
+    assert_eq!(shown(END, "чай"), END);
+    assert_eq!(shown(&far, "чай"), last(BEFORE + END.chars().count()));
+    // The words can stand apart, and Telegram knows other forms of them.
+    assert_eq!(
+        shown(&far, "готов чай"),
+        last(BEFORE + "готов".chars().count())
+    );
+    assert_eq!(shown(&far, "чаем"), message(1, 1, &far).preview());
+}
+
+#[cfg(feature = "lab")]
+#[test]
+fn a_spoiler_stays_closed_in_the_results() {
+    use oblique_telegram::{Mark, Marks, Style};
+    let mut row = message(1, 1, "тайна, а потом чай");
+    let hidden = Mark::lab(0.."тайна".len(), Style::Spoiler);
+    row.extra.marks = Marks::lab(vec![hidden]);
+    for query in ["чай", "тайна"] {
+        let shown = line(&row, query);
+        assert!(!shown.contains("тайна") && shown.contains("чай"));
+    }
+}
+
+#[test]
+fn the_keys_choose_a_row_and_stop_at_both_ends() {
+    let mut m = results();
+    let search = &mut m.global_search;
+    let steps = [true, true, true, true, false].map(|down| search.step(down));
+    assert_eq!(steps, [Some(0), Some(1), Some(2), Some(2), Some(1)]);
+    assert_eq!(search.chosen, Some((PeerId(2), MessageId(7))));
+    search.chosen = None;
+    assert_eq!(search.step(false), Some(2));
+    search.rows.clear();
+    assert_eq!(search.step(true), None);
+}
+
+#[test]
+fn a_found_message_opens_its_chat_and_marks_nothing_as_read() {
+    let mut m = results();
+    m.open_found((PeerId(2), MessageId(7)));
+    assert_eq!(m.primary, Some(PeerId(2)));
+    assert!(m.timelines[&PeerId(2)].passive);
+    let asks = |c: &Command| matches!(c, Command::SearchContext { peer: PeerId(2), around, .. } if around.0 == 7);
+    assert!(m.commands.iter().any(asks));
+    assert!(!m.commands.iter().any(|c| matches!(c, Command::Read { .. })));
+    assert_eq!(
+        m.global_search.rows.len(),
+        3,
+        "the other results are still wanted"
+    );
+}
+
+#[test]
+fn another_folder_and_the_end_of_the_connection_close_the_search() {
+    let mut m = results();
+    m.select_folder(true);
+    assert!(!m.global_search.is_open() && m.global_search.query.is_empty());
+    let mut m = results();
+    m.ingest(SCOPE, Event::Auth(Auth::Offline));
+    assert!(!m.global_search.is_open() && m.global_search.rows.is_empty());
+    // And right after the next one it can be used again.
+    m.ingest(SCOPE, Event::Auth(Auth::Authorized));
+    let request = search(&mut m, "чай");
+    answer(
+        &mut m,
+        request,
+        vec![found(1, 3)],
+        GlobalSearchEnd::Complete,
+    );
+    assert_eq!(keys(&m), [(1, 3)]);
+}

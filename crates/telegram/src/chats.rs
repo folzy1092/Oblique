@@ -246,15 +246,15 @@ pub(crate) async fn cache(
     Ok(())
 }
 
-struct Identity {
-    title: String,
-    group: Option<Arc<GroupInfo>>,
+pub(crate) struct Identity {
+    pub title: String,
+    pub group: Option<Arc<GroupInfo>>,
     kind: Kind,
     /// Own messages need nobody who reads them.
     seen: bool,
 }
 
-fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> {
+pub(crate) fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> {
     let mut result: HashMap<PeerId, Identity> = HashMap::with_capacity(users.len() + chats.len());
     for user in users {
         if let e::User::User(user) = user {
@@ -859,19 +859,30 @@ pub(crate) async fn answered(
     // A single old service line does not say whether the chat may be copied now,
     // so `wire.sharing` does not hear of it.
     messages.retain(|raw| row_key(raw).0.is_some_and(|p| peer_id(p) == Ok(peer)));
+    let rows = rows(messages, names, known, owner)?;
+    let mut found: HashMap<_, _> = rows.iter().map(|row| (row.id, row.answered())).collect();
+    let answers = ids.iter().map(|id| (*id, found.remove(id))).collect();
+    Ok((answers, chats))
+}
+
+/// Rows for reading only, of messages which stand in no open history.
+pub(crate) fn rows(
+    messages: Vec<e::Message>,
+    names: &Names,
+    known: &PrivateRestrictions,
+    owner: i64,
+) -> Result<Vec<Message>, Failure> {
+    // A milder duplicate cannot open a protected revision.
     let mut limits = Limits::default();
     for raw in &messages {
         limits.note(raw, known);
     }
-    let mut found = HashMap::with_capacity(messages.len());
+    let mut rows = Vec::with_capacity(messages.len());
     for mut raw in messages {
         limits.impose(&mut raw);
-        if let Some(row) = content::row(raw, None, names, owner)? {
-            found.insert(row.id, row.answered());
-        }
+        rows.extend(content::row(raw, None, names, owner)?);
     }
-    let answers = ids.iter().map(|id| (*id, found.remove(id))).collect();
-    Ok((answers, chats))
+    Ok(rows)
 }
 
 pub(crate) async fn read(wire: &Wire, peer: PeerId, through: MessageId) -> Result<(), Failure> {

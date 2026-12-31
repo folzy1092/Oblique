@@ -630,6 +630,12 @@ fn row_menu(ui: &mut Ui, m: &mut Model, peer: PeerId, now: Option<i64>, p: &Pale
 
 fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usize>) {
     ui.add_space(4.);
+    if m.split_pick {
+        ui.colored_label(p.primary, "Выберите второй чат");
+    }
+    if global_search::panel(ui, m, s, &p) {
+        return;
+    }
     Frame::new()
         .fill(p.high)
         .corner_radius(24)
@@ -643,15 +649,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                 filters::search(ui, m, p, search_id);
             });
         });
-    let mut searching = std::mem::take(&mut m.global_search);
-    let global = global_search::panel(ui, m, p, &mut searching);
-    m.global_search = searching;
-    for demand in global.demands {
-        global_search::dispatch(m, p.streamer, demand);
-    }
-    if global.shown {
-        return;
-    }
+    global_search::button(ui, m, &p);
     if let Some(action) =
         crate::folder_view::show(ui, &m.folders.book, m.scope, m.folders.plan.refused())
     {
@@ -664,9 +662,6 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
         m.folders.schedule_mute_refresh(ui.ctx(), m.folder_time());
         let waits = m.folder_waits();
         crate::folder_view::hint(ui, m.folders.unknown, m.folder_limited(), waits);
-    }
-    if m.split_pick {
-        ui.colored_label(p.primary, "Выберите второй чат");
     }
     if m.filtered.is_empty() && page != DialogPage::Loading {
         if let Some(text) = filters::empty(m) {
@@ -2424,18 +2419,7 @@ pub fn render(
     let compact = w < 790.;
     m.apply_dialog_order();
     m.prepare_folder_frame();
-    if compact && m.primary.is_some() {
-        global_search::cancel(m);
-    }
-    let (global_escape, cancel) = global_search::escape(ui.ctx(), &mut m.global_search);
-    if let Some(cancel) = cancel {
-        global_search::dispatch(m, p.streamer, cancel);
-    }
-    let keys = if global_escape || m.global_search.is_open() {
-        chat_keys::Navigation::default()
-    } else {
-        chat_keys::handle(ui.ctx(), m, compact)
-    };
+    let keys = chat_keys::handle(ui.ctx(), m, compact);
     let mut route = None;
     if s.quick && !compact {
         Panel::bottom("quick")

@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The search over all chats in the real window. Synthetic chats only.
+use super::*;
+use crate::model::global_search::Stage;
+use egui::{Key, Modifiers};
+use tg::{FoundMessage, GlobalSearchEnd as End, MessageId, PeerId};
+
+const BUTTON: &str = "Поиск по сообщениям";
+const CHAT: PeerId = PeerId(1);
+
+fn fixture() -> (tempfile::TempDir, Lab) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("everywhere"), false);
+    crate::model::fixture::load(&mut lab.app.model, 3, 10);
+    // The tests give the answers themselves.
+    lab.app.model.offline_fixture = false;
+    lab.app.go(Page::Chats);
+    lab.app.model.notice = None;
+    lab.draw(vec![]);
+    (dir, lab)
+}
+
+fn press(lab: &mut Lab, key: Key, modifiers: Modifiers) {
+    for pressed in [true, false] {
+        lab.draw(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        }]);
+    }
+}
+
+fn plain(lab: &mut Lab, key: Key) {
+    press(lab, key, Modifiers::NONE);
+}
+
+/// What a person does: the button, the words, Enter.
+fn ask(lab: &mut Lab, query: &str) {
+    lab.click(BUTTON);
+    lab.draw(vec![]);
+    lab.draw(vec![Event::Text(query.into())]);
+    plain(lab, Key::Enter);
+}
+
+fn waits(lab: &Lab) -> Option<u64> {
+    match lab.app.model.global_search.stage {
+        Stage::Waits { request, .. } => Some(request),
+        _ => None,
+    }
+}
+
+fn found(peer: i64, id: i32, text: &str) -> FoundMessage {
+    let m = Model::new(Scope {
+        account: AccountId(9),
+        generation: 1,
+    });
+    let mut message = {
+        let mut m = m;
+        crate::model::fixture::load(&mut m, 1, 1);
+        m.timelines[&CHAT].rows[0].clone()
+    };
+    (message.peer, message.id) = (PeerId(peer), MessageId(id));
+    (message.text, message.date) = (text.into(), 1_600_000_000 + id);
+    let title = format!("Найденный чат {peer}");
+    FoundMessage { title, message }
+}
+
+fn answer(lab: &mut Lab, rows: Vec<FoundMessage>, end: End) {
+    let request = waits(lab).expect("a request");
+    let scope = lab.app.model.scope;
+    let answer = tg::Event::GlobalSearch { request, rows, end };
+    lab.app.model.ingest(scope, answer);
+}
+
+fn results() -> (tempfile::TempDir, Lab) {
+    let (dir, mut lab) = fixture();
+    ask(&mut lab, "чай");
+    let rows = vec![
+        found(1, 3, "первый чай"),
+        found(2, 7, "второй чай"),
+        found(900_001, 5, "третий чай"),
+    ];
+    answer(&mut lab, rows, End::Complete);
+    lab.draw(vec![]);
+    (dir, lab)
+}
+
+fn labels(lab: &mut Lab) -> Vec<String> {
+    lab.draw(vec![]);
+    let shapes = lab.draw(vec![]).shapes;
+    let text = |s: egui::epaint::ClippedShape| match s.shape {
+        Shape::Text(t) => Some(t.galley.text().to_owned()),
+        _ => None,
+    };
+    shapes.into_iter().filter_map(text).collect()
+}
+
+fn says(lab: &mut Lab, words: &str) -> bool {
+    labels(lab).iter().any(|label| label.contains(words))
+}
+
+fn typing(lab: &Lab) -> bool {
+    let id = crate::chats::global_search::query_id();
+    lab.ctx.memory(|memory| memory.has_focus(id))
+}
+
+fn click_at(lab: &mut Lab, pos: Pos2) {
+    let button = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    lab.draw(vec![Event::PointerMoved(pos), button(true)]);
+    lab.draw(vec![button(false)]);
+    lab.draw(vec![]);
+}
+
+#[test]
+fn the_words_after_a_click_on_the_button_go_into_the_search_and_nowhere_else() {
+    let (_dir, mut lab) = fixture();
+    // The field of a chat which was opened with the mouse has the cursor.
+    lab.click("Елена");
+    lab.draw(vec![]);
+    let peer = lab.app.model.primary.unwrap();
+    lab.click(BUTTON);
+    lab.draw(vec![]);
+    lab.draw(vec![Event::Text("тайное слово".into())]);
+    assert_eq!(*lab.app.model.global_search.query, "тайное слово");
+    assert_eq!(lab.app.model.composer(peer), "");
+    lab.draw(vec![]);
+    assert!(
+        waits(&lab).is_none(),
+        "nothing is sent while somebody writes"
+    );
+    plain(&mut lab, Key::Enter);
+    assert!(waits(&lab).is_some() && typing(&lab));
+}
+
+#[test]
+fn the_button_sends_the_words_as_well_and_gives_the_cursor_back() {
+    let (_dir, mut lab) = fixture();
+    lab.click(BUTTON);
+    lab.draw(vec![]);
+    lab.draw(vec![Event::Text("чай".into())]);
+    lab.click("Найти");
+    lab.draw(vec![]);
+    assert!(waits(&lab).is_some() && typing(&lab));
+}
+
+#[test]
+fn a_found_row_shows_its_chat_its_text_and_its_date() {
+    let (_dir, mut lab) = results();
+    let labels = labels(&mut lab);
+    // The list knows its own chats better than the answer does.
+    let title = lab.app.model.dialog(PeerId(2)).unwrap().title.clone();
+    for text in [&*title, "Найденный чат 900001", "третий чай", "Найдено 3"]
+    {
+        assert!(labels.iter().any(|label| label == text), "{text}");
+    }
+    assert!(!labels.iter().any(|label| label == "Найденный чат 2"));
+    assert!(labels.iter().any(|label| label.ends_with(".09.2020")));
+}
+
+#[test]
+fn a_protected_row_can_be_read_but_not_taken_out_of_the_window() {
+    let (_dir, mut lab) = fixture();
+    ask(&mut lab, "чай");
+    let mut row = found(900_001, 5, "закрытый чай");
+    row.message.extra.protected = true;
+    answer(&mut lab, vec![row], End::Complete);
+    assert!(says(&mut lab, "закрытый чай"));
+    lab.click("закрытый чай");
+    let out = lab.draw(vec![Event::Key {
+        key: Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    }]);
+    assert!(out.platform_output.commands.is_empty());
+    let out = lab.draw(vec![Event::Copy]);
+    assert!(out.platform_output.commands.is_empty());
+}
+
+#[test]
+fn a_glance_at_another_window_keeps_the_results() {
+    let (_dir, mut lab) = results();
+    let mut covered = RawInput {
+        focused: false,
+        events: vec![Event::WindowFocused(false)],
+        ..Default::default()
+    };
+    let id = covered.viewport_id;
+    covered.viewports.get_mut(&id).unwrap().occluded = Some(true);
+    lab.draw_input(covered);
+    lab.draw(vec![Event::WindowFocused(true)]);
+    assert_eq!(lab.app.model.global_search.rows.len(), 3);
+    assert_eq!(*lab.app.model.global_search.query, "чай");
+}
+
+#[test]
+fn before_other_eyes_nothing_of_the_search_stays() {
+    type Step = fn(&mut Lab);
+    let steps: [(&str, Step); 6] = [
+        ("streamer", |lab| {
+            let mode = crate::streamer::MODE;
+            lab.app.settings.theme.streamer.set(mode, true);
+        }),
+        ("lock", |lab| {
+            let ctx = lab.ctx.clone();
+            lab.app.lock(&ctx);
+        }),
+        ("lock of the system", |lab| {
+            lab.app.desk.screen_locked = true
+        }),
+        ("tray", |lab| lab.app.desk.hidden = true),
+        ("another page", |lab| lab.app.go(Page::Settings)),
+        ("another account", |lab| {
+            let ctx = lab.ctx.clone();
+            lab.app.settings.slots = vec![1, 2];
+            lab.app.switch(&ctx, 2);
+        }),
+    ];
+    for (name, step) in steps {
+        let (_dir, mut lab) = results();
+        step(&mut lab);
+        let out = lab.draw(vec![]);
+        let search = &lab.app.model.global_search;
+        assert!(!search.is_open() && search.rows.is_empty(), "{name}");
+        assert!(search.query.is_empty(), "{name}");
+        let id = crate::chats::global_search::query_id();
+        assert!(TextEdit::load_state(&lab.ctx, id).is_none(), "{name}");
+        let seen = |s: &egui::epaint::ClippedShape| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("третий чай"));
+        assert!(!out.shapes.iter().any(seen), "{name}");
+    }
+}
+
+#[test]
+fn a_minimised_window_forgets_the_search() {
+    let (_dir, mut lab) = results();
+    let mut input = RawInput::default();
+    let id = input.viewport_id;
+    input.viewports.get_mut(&id).unwrap().minimized = Some(true);
+    lab.draw_input(input);
+    assert!(!lab.app.model.global_search.is_open());
+}
+
+#[test]
+fn undo_does_not_bring_back_the_words_of_a_closed_search() {
+    let (_dir, mut lab) = results();
+    lab.click("Закрыть");
+    lab.draw(vec![]);
+    assert!(!lab.app.model.global_search.is_open());
+    lab.click(BUTTON);
+    lab.draw(vec![]);
+    press(&mut lab, Key::Z, Modifiers::COMMAND);
+    assert!(typing(&lab) && lab.app.model.global_search.query.is_empty());
+}
+
+#[test]
+fn the_keys_open_one_result_after_the_other() {
+    let (_dir, mut lab) = results();
+    for (peer, id) in [(1, 3), (2, 7)] {
+        plain(&mut lab, Key::ArrowDown);
+        plain(&mut lab, Key::Enter);
+        lab.draw(vec![]);
+        let m = &lab.app.model;
+        assert_eq!(m.primary, Some(PeerId(peer)));
+        let shown = m.timelines[&PeerId(peer)].search.context;
+        assert_eq!(shown, Some(MessageId(id)));
+        assert!(typing(&lab), "the next result is one key away");
+    }
+    plain(&mut lab, Key::ArrowUp);
+    assert_eq!(
+        lab.app.model.global_search.chosen,
+        Some((CHAT, MessageId(3)))
+    );
+    assert_eq!(lab.app.model.global_search.rows.len(), 3);
+}
+
+#[test]
+fn a_held_enter_opens_and_asks_only_once() {
+    let (_dir, mut lab) = fixture();
+    lab.click(BUTTON);
+    lab.draw(vec![]);
+    lab.draw(vec![Event::Text("чай".into())]);
+    let mut held = || {
+        let key = Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        lab.draw(vec![key]);
+        let request = waits(&lab);
+        if request.is_some() {
+            answer(&mut lab, vec![], End::Complete);
+        }
+        request.is_some()
+    };
+    // Without a release in between egui knows the second one for a repeat.
+    assert_eq!([held(), held()], [true, false]);
+    assert!(typing(&lab));
+}
+
+#[test]
+fn enter_which_ends_the_composing_of_a_word_sends_nothing() {
+    let (_dir, mut lab) = fixture();
+    lab.click(BUTTON);
+    lab.draw(vec![]);
+    let enter = Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let word = egui::ImeEvent::Commit("чай".into());
+    lab.draw(vec![Event::Ime(word), enter]);
+    assert!(waits(&lab).is_none() && typing(&lab));
+}
+
+#[test]
+fn a_chosen_row_below_the_edge_comes_into_view() {
+    let (_dir, mut lab) = fixture();
+    ask(&mut lab, "чай");
+    let rows = (1..=40)
+        .map(|n| found(1, n, &format!("чай №{n}.")))
+        .collect();
+    answer(&mut lab, rows, End::Complete);
+    assert!(says(&mut lab, "чай №1.") && !says(&mut lab, "чай №40."));
+    plain(&mut lab, Key::ArrowUp);
+    assert!(says(&mut lab, "чай №40.") && !says(&mut lab, "чай №1."));
+}
+
+#[test]
+fn a_clicked_result_opens_its_chat_and_reads_nothing() {
+    for control in [true, false] {
+        let (_dir, mut lab) = fixture();
+        let two = PeerId(2);
+        lab.app.model.open(two);
+        crate::model::fixture::populate(&mut lab.app.model, two, 40);
+        lab.app.model.open(CHAT);
+        for dialog in &mut lab.app.model.dialogs {
+            dialog.unread = 5;
+        }
+        for timeline in lab.app.model.timelines.values_mut() {
+            timeline.passive = true;
+        }
+        if control {
+            lab.app.model.open(two);
+            lab.app.model.timelines.get_mut(&two).unwrap().passive = false;
+        } else {
+            ask(&mut lab, "чай");
+            let rows = vec![found(2, 39, "один чай"), found(2, 7, "другой чай")];
+            answer(&mut lab, rows, End::Complete);
+            lab.click("один чай");
+            assert_eq!(lab.app.model.global_search.rows.len(), 2);
+        }
+        for _ in 0..10 {
+            lab.draw(vec![]);
+        }
+        let m = &lab.app.model;
+        assert_eq!(m.primary, Some(two));
+        // Without a worker a receipt fails, which the model remembers.
+        let read = m.read_failed(two) || m.dialog(two).unwrap().unread != 5;
+        assert_eq!(read, control);
+    }
+}
+
+#[test]
+fn the_keys_of_the_chat_work_beside_the_results() {
+    let (_dir, mut lab) = results();
+    // Into the history, away from the field.
+    click_at(&mut lab, egui::pos2(900., 400.));
+    assert!(!typing(&lab));
+    press(&mut lab, Key::F, Modifiers::COMMAND);
+    let scope = lab.app.model.scope;
+    let open = |lab: &Lab| crate::chat_keys::search_open(&lab.ctx, scope, CHAT);
+    assert!(open(&lab));
+    // First everything in the chat is closed, then the chat, then the results.
+    plain(&mut lab, Key::Escape);
+    assert!(!open(&lab) && lab.app.model.global_search.is_open());
+    while lab.app.model.primary.is_some() {
+        assert!(lab.app.model.global_search.is_open());
+        plain(&mut lab, Key::Escape);
+    }
+    assert!(lab.app.model.global_search.is_open());
+    // Without a chat the key for a search leads to this one.
+    press(&mut lab, Key::F, Modifiers::COMMAND);
+    lab.draw(vec![]);
+    assert!(typing(&lab));
+    plain(&mut lab, Key::Escape);
+    assert!(!lab.app.model.global_search.is_open());
+}
+
+#[test]
+fn escape_in_the_field_closes_the_search_and_not_the_chat() {
+    let (_dir, mut lab) = results();
+    plain(&mut lab, Key::Escape);
+    assert!(!lab.app.model.global_search.is_open());
+    assert_eq!(lab.app.model.primary, Some(CHAT));
+}
+
+#[test]
+fn a_narrow_window_goes_back_from_the_chat_to_the_results() {
+    let (_dir, mut lab) = fixture();
+    lab.viewport = vec2(600., 800.);
+    lab.app.model.primary = None;
+    ask(&mut lab, "чай");
+    let rows = vec![found(1, 3, "первый чай"), found(2, 7, "второй чай")];
+    answer(&mut lab, rows, End::Complete);
+    lab.click("второй чай");
+    assert_eq!(lab.app.model.primary, Some(PeerId(2)));
+    assert!(!says(&mut lab, "первый чай"));
+    lab.app.model.primary = None;
+    assert!(says(&mut lab, "первый чай"));
+}
+
+#[test]
+fn the_panel_says_what_is_the_matter() {
+    let (_dir, mut lab) = fixture();
+    ask(&mut lab, &"ж".repeat(300));
+    assert!(waits(&lab).is_none());
+    assert!(says(&mut lab, "Слишком длинный запрос"));
+    let (_dir, mut lab) = fixture();
+    lab.click(BUTTON);
+    assert!(says(&mut lab, "только по Enter или кнопке «Найти»"));
+    lab.draw(vec![Event::Text("чай".into())]);
+    for (error, words) in [
+        (tg::Failure::FloodWait(30), "Telegram просит подождать"),
+        (tg::Failure::Slow, "Telegram отвечает слишком медленно"),
+    ] {
+        lab.click("Найти");
+        assert!(says(&mut lab, "Поиск…"));
+        let scope = lab.app.model.scope;
+        let request = waits(&lab).unwrap();
+        let failed = tg::Event::GlobalSearchFailed { request, error };
+        lab.app.model.ingest(scope, failed);
+        assert!(says(&mut lab, words) && says(&mut lab, "Повторить"));
+    }
+    lab.click("Повторить");
+    lab.draw(vec![]);
+    answer(&mut lab, vec![], End::Complete);
+    assert!(says(&mut lab, "Ничего не найдено"));
+}
+
+#[test]
+fn the_stand_answers_from_what_is_loaded() {
+    let (_dir, mut lab) = fixture();
+    lab.app.model.offline_fixture = true;
+    let row = lab.app.model.timelines[&CHAT].rows[0].clone();
+    let word = row.text.split_whitespace().next().unwrap().to_owned();
+    ask(&mut lab, &word);
+    lab.draw(vec![]);
+    let rows = &lab.app.model.global_search.rows;
+    assert!(rows.iter().any(|found| found.key == (CHAT, row.id)));
+}

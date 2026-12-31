@@ -49,15 +49,6 @@ pub(crate) enum FileRefusal {
     Elsewhere,
 }
 
-/// Keep payload validation separate from a raw transport failure. A bounded
-/// foreground read can reject its own response without declaring the account
-/// connection broken, but transport/auth failures retain their usual policy.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CheckedReadError {
-    Transport(Failure),
-    Payload(Failure),
-}
-
 impl From<RpcFailure> for Failure {
     fn from(value: RpcFailure) -> Self {
         match value {
@@ -592,23 +583,14 @@ impl Wire {
         Ok(decoded)
     }
 
-    pub(crate) async fn checked_read_origin<R: tl::RemoteCall + tl::Identifiable>(
+    /// For a request whose answer alone may be at fault. That says nothing
+    /// about the connection, which `Failure::Protocol` would end.
+    pub(crate) async fn invoke_apart<R: tl::RemoteCall + tl::Identifiable>(
         &self,
         request: &R,
-    ) -> Result<R::Return, CheckedReadError>
-    where
-        R::Return: tl::Serializable,
-    {
-        use tl::Serializable;
-        let body = self
-            .raw(request)
-            .await
-            .map_err(|error| CheckedReadError::Transport(error.into()))?;
-        let decoded: R::Return = decode(&body).map_err(CheckedReadError::Payload)?;
-        if Zeroizing::new(decoded.to_bytes()) != body {
-            return Err(CheckedReadError::Payload(Failure::Unsupported));
-        }
-        Ok(decoded)
+    ) -> Result<R::Return, Failure> {
+        let body = self.raw(request).await?;
+        decode(&body).map_err(|_| Failure::Unsupported)
     }
 
     async fn raw<R: tl::RemoteCall + tl::Identifiable>(

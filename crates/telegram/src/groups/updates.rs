@@ -106,6 +106,25 @@ impl Loaded {
         (!changes.is_empty()).then_some(Event::Groups(changes))
     }
 
+    /// The chats of found messages need not be in the list. Losing one of them
+    /// has to be told as well while its messages are on the screen.
+    pub(crate) fn found(&mut self, chats: &[e::Chat]) -> Option<Event> {
+        let mut changes = Vec::new();
+        for chat in chats {
+            let (Some(peer), Some(next)) = (dialog_of(chat), snapshot(chat)) else {
+                continue;
+            };
+            if let Some(current) = self.0.get_mut(&peer) {
+                if Self::tighten(current, &next) {
+                    changes.push((peer, current.clone()));
+                }
+            } else if matches!(next, GroupInfo::Active(_)) {
+                self.0.insert(peer, Arc::new(next));
+            }
+        }
+        (!changes.is_empty()).then_some(Event::Groups(changes))
+    }
+
     pub(crate) fn restrict_page(&mut self, peer: PeerId, chats: &[e::Chat]) -> Option<Event> {
         let current = self.0.get_mut(&peer)?;
         let mut changed = false;
