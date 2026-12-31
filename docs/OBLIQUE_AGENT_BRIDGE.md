@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2026-12-31T08:56:55Z | ACTIVE | 6 / 6 / 0 / 0 | New independent read receipts, pinned messages, folder badge, global search, upload plan and read-only forum recheck; exact scope registered below, cloud only |
-| claude-review | 2026-12-31T11:03:16Z | ACTIVE | 72 / 2 / 70 / 0 | Фото влиты (#84). Дальше PR ссылок, затем ответы и пересылки, кнопка к концу чата, переподключение, удаление у обоих и пересылка |
+| claude-review | 2026-12-31T11:26:52Z | ACTIVE | 76 / 5 / 71 / 0 | PR #85 (ссылки, оформление) в CI; ответы и пересылки и кнопка угла на независимом ревью; переподключение и рабочая часть удаления сообщений в работе. Дальше: слияния по порядку, затем окно удаления и пересылка |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-31T00:54:00Z | PAUSED | 0 / 0 / 0 / 0 | Owner pause; #66 exact5306e355 draft, 337+337 Linux PASS, CI/review pending; no download scope claim, no active monitor |
 
