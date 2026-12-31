@@ -2280,6 +2280,7 @@ impl eframe::App for App {
         crate::streamer::Streamer::cover(&ctx);
         self.model.drawn = [None; 2];
         self.model.loads.begin(&ctx);
+        self.model.previews.begin();
         if self.pending.is_some() || self.protection.is_some() || self.joining {
             self.tell_drawn(&ctx);
             // A panicking worker may not get to issue a repaint.

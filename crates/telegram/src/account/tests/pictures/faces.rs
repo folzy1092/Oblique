@@ -141,7 +141,10 @@ async fn the_window_hears_of_a_photograph_once_and_of_each_change() {
 }
 
 fn face(peer: PeerId, photo: i64, dc: i32) -> WantedPicture {
-    let picture = Picture::face(peer, photo, dc, None).unwrap();
+    named(peer, Picture::face((peer, None), photo, dc, None).unwrap())
+}
+
+fn named(peer: PeerId, picture: Arc<Picture>) -> WantedPicture {
     assert!(picture.is_face());
     let file = picture.file((60, 60)).unwrap();
     assert!(file.is_face());
@@ -223,4 +226,58 @@ async fn an_unknown_owner_and_another_data_centre_are_never_asked_for() {
     };
     let refusal = || Err(RpcFailure::File(FileRefusal::Expired));
     run(move |_| (10, refusal()), ui).await;
+}
+
+/// The session does not know them, and must not learn them from this list.
+#[tokio::test(start_paused = true)]
+async fn a_contact_without_a_chat_is_asked_for_by_the_list_itself() {
+    let ui = async move |w: &mut Window| {
+        w.submit(Command::Contacts { request: 1 });
+        let mut news = Vec::new();
+        while news.is_empty() {
+            if let Event::Faces(faces) = w.events.recv().await.unwrap() {
+                news = faces;
+            }
+        }
+        assert_eq!(numbers(&news), [(777, 1000), (778, 1001)]);
+        for (peer, picture) in news {
+            w.want(&[named(peer, picture.unwrap())]);
+            assert!(w.picture().await.1.is_ok());
+        }
+        let asked: Vec<_> = w.files().iter().map(place).collect();
+        let owner = |user_id, access_hash| {
+            let peer = t::InputPeerUser {
+                user_id,
+                access_hash,
+            };
+            peer.into()
+        };
+        assert!(
+            asked
+                == [
+                    (owner(777, 4242), 1000, false),
+                    (owner(778, 4343), 1001, false)
+                ]
+        );
+    };
+    let answer = |call: &[u8]| {
+        if method(call) != f::contacts::GetContacts::CONSTRUCTOR_ID {
+            return (10, good(call, 1000));
+        }
+        let hash = |hash| move |user: &mut t::User| user.access_hash = Some(hash);
+        let contact = |user_id| {
+            let contact = t::Contact {
+                user_id,
+                mutual: false,
+            };
+            contact.into()
+        };
+        let list = t::contacts::Contacts {
+            contacts: vec![contact(777), contact(778)],
+            saved_count: 2,
+            users: vec![person(777, 1000, hash(4242)), person(778, 1001, hash(4343))],
+        };
+        (0, Ok(e::contacts::Contacts::Contacts(list).to_bytes()))
+    };
+    run(answer, ui).await;
 }

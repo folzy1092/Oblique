@@ -2319,7 +2319,6 @@ pub fn render(
         });
         false
     });
-    m.previews.begin();
     m.guard.enabled = s.paste_guard;
     m.enter_sends = s.enter_sends;
     m.loads.by_hand = s.photos_by_hand;

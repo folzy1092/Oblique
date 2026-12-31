@@ -95,6 +95,7 @@ impl Stand {
         let mut out = self.ctx.run_ui(input, |ui| {
             p.apply(ui);
             self.m.loads.begin(ui.ctx());
+            self.m.previews.begin();
             chats::render(ui, &mut self.m, &mut self.s, p, &mut Default::default());
             self.wanted = self.m.loads.wanted(ui.ctx());
         });

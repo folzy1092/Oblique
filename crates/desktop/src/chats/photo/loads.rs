@@ -32,6 +32,8 @@ const RETRIES: [Duration; 3] = [
     Duration::from_secs(30),
     Duration::from_secs(120),
 ];
+/// Nobody can click on the small photograph of a person, so it goes on.
+const RARELY: Duration = Duration::from_secs(900);
 
 /// A message can show the photograph of a person as well, in another shape.
 type Key = (PhotoId, bool);
@@ -152,7 +154,11 @@ impl Photo {
     /// None if it is not tried by itself any more.
     fn retry(&self) -> Option<Instant> {
         match self.failed? {
-            (PictureFailure::Later, tries, at) => at.checked_add(*RETRIES.get(tries)?),
+            (PictureFailure::Later, tries, at) => {
+                let face = self.file.is_some_and(|file| file.is_face());
+                let pause = RETRIES.get(tries).copied();
+                at.checked_add(pause.or(face.then_some(RARELY))?)
+            }
             (PictureFailure::Wait(rest), _, at) => {
                 at.checked_add(Duration::from_secs(u64::from(rest.max(1))))
             }

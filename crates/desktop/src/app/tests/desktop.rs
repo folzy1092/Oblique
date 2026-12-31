@@ -122,6 +122,8 @@ fn an_unseen_window_loads_no_photographs() {
         let temp = tempfile::tempdir().unwrap();
         let mut lab = lab(&temp);
         lab.app.model.open(PEER);
+        // The small ones of the list have been seen for longer.
+        lab.app.model.faces.clear();
         seen(&mut lab);
         let mut message = incoming(next_id(&lab, PEER));
         let file = tg::PictureFile::lab(b'x', 800, 600, 1000);

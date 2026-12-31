@@ -1740,8 +1740,7 @@ impl Model {
                 }
             }
             Event::Faces(news) => {
-                let listed = |peer: PeerId| self.indices.contains_key(&peer);
-                self.faces.told(news, listed);
+                self.faces.told(news);
             }
             Event::Sounds(news) => {
                 for (whose, sound) in news {
@@ -2402,6 +2401,11 @@ pub mod fixture {
     }
     pub fn load_at(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId) {
         load_rows(model, dialogs, messages, peer, false);
+    }
+
+    #[cfg(all(test, feature = "lab"))]
+    pub fn face(peer: PeerId) -> Option<std::sync::Arc<oblique_telegram::Picture>> {
+        content::stand::face(peer)
     }
 
     // Imported fixture views refer to numbered users. Only the standalone

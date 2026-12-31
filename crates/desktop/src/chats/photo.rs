@@ -89,7 +89,7 @@ struct Preview {
 }
 
 impl Previews {
-    /// Once before the chats are drawn.
+    /// Once before anything is drawn.
     pub fn begin(&mut self) {
         self.0
             .retain(|_, preview| std::mem::take(&mut preview.shown));

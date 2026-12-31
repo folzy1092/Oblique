@@ -1790,13 +1790,17 @@ impl<'a> Connected<'a> {
         }
         self.account.vault.erase(self.account.id, Record::Session)?;
         self.account.vault.erase(self.account.id, Record::Outbox)?;
-        Ok(())
+        match self.account.faces.sign_out() {
+            Some(event) => self.account.emit(event).await,
+            None => Ok(()),
+        }
     }
 
     /// The peers of new rows enter the session, and the rows are kept current.
     async fn listed(&mut self, dialogs: &mut [crate::Dialog]) -> Result<(), Failure> {
         let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
         self.presence.watch(dialogs, self.wire.session.owner()?);
+        self.wire.faces.list(dialogs.iter().map(|d| d.peer));
         self.visits().await?;
         self.flush().await?;
         self.mutes.watch(dialogs, stamp);
