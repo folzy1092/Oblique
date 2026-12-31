@@ -49,6 +49,8 @@ pub struct Answered {
     /// None for a service line, which names people itself. The name is empty
     /// if the server did not describe the author.
     pub author: Option<Author>,
+    /// Who has written the words first, if the message is a copy itself.
+    pub origin: Option<Author>,
     pub outgoing: bool,
     /// Never more than one line.
     pub line: Box<str>,
@@ -84,7 +86,17 @@ impl Headers {
 
 impl Answered {
     pub fn heap_bytes(&self) -> usize {
-        self.line.len() + self.author.as_ref().map_or(0, |a| a.name.len())
+        let names = self.author.iter().chain(&self.origin);
+        self.line.len() + names.map(|author| author.name.len()).sum::<usize>()
+    }
+
+    /// For an answer which is a copy as well: a forwarded conversation keeps
+    /// the names of the people who had it. MawGram, Reply::sender.
+    pub fn credit_origin(&mut self) {
+        if let Some(origin) = self.origin.take() {
+            self.author = Some(origin).filter(|author| !author.name.is_empty());
+            self.outgoing = false;
+        }
     }
 }
 
@@ -111,6 +123,7 @@ impl Message {
         });
         Answered {
             author,
+            origin: self.extra.above.as_ref().and_then(|a| a.forward.clone()),
             outgoing: self.outgoing,
             line: line(&self.preview()),
             people: kind.names_people(),
@@ -163,7 +176,10 @@ fn reply(m: &t::Message, names: &Names) -> Option<Reply> {
         f.from_id.is_some() || f.from_name.as_deref().is_some_and(|name| !name.is_empty())
     });
     let other = |peer: &e::Peer| *peer != m.peer_id;
-    let external = named || header.reply_to_peer_id.as_ref().is_some_and(other);
+    let away = header.reply_to_peer_id.as_ref().is_some_and(other);
+    // An answer across topics names the author, but its number still belongs
+    // to this chat.
+    let external = named || away;
     if id.is_none() && !external {
         return None;
     }
@@ -178,7 +194,7 @@ fn reply(m: &t::Message, names: &Names) -> Option<Reply> {
         line(&marks.covered(text))
     });
     let to = match id {
-        Some(id) if !external && !header.reply_to_scheduled && !header.reply_to_ephemeral => {
+        Some(id) if !away && !header.reply_to_scheduled && !header.reply_to_ephemeral => {
             Target::Here(MessageId(id))
         }
         // Nobody can ask for these two by such a number.
@@ -210,6 +226,7 @@ fn elsewhere(author: Option<Author>, kind: Kind) -> Target {
     };
     Target::Elsewhere(Answered {
         author,
+        origin: None,
         outgoing: false,
         line: text,
         people: kind.names_people(),

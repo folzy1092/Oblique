@@ -834,8 +834,9 @@ pub(crate) async fn answered(
     wire.keep_statuses(&users);
     names.learn(&users, &chats);
     // Outside of channels the numbers belong to the account, not to the chat.
+    // A single old service line does not say whether the chat may be copied now,
+    // so `wire.sharing` does not hear of it.
     messages.retain(|raw| row_key(raw).0.is_some_and(|p| peer_id(p) == Ok(peer)));
-    wire.sharing.rows(&messages);
     let mut limits = Limits::default();
     for raw in &messages {
         limits.note(raw, known);

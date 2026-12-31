@@ -165,7 +165,13 @@ pub(super) fn lay(
     });
     let reply = above.reply.as_ref().map(|reply| {
         let (to, mut words) = match &reply.to {
-            Target::Here(id) => (Some(*id), view.original(t.original(*id))),
+            Target::Here(id) => {
+                let mut original = t.original(*id);
+                if let (Some(_), Original::Found(answered)) = (&above.forward, &mut original) {
+                    answered.credit_origin();
+                }
+                (Some(*id), view.original(original))
+            }
             Target::Elsewhere(answered) => (None, view.answered(answered.clone(), "")),
         };
         let width = width - INDENT;

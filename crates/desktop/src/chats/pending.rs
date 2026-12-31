@@ -60,7 +60,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
         )
         .show(ui, |ui| {
             if let Some(submitted) = preparing {
-                let mut status = format!("Подготовка…{}", answer(submitted.reply));
+                let mut status = "Подготовка…".to_owned();
                 if follows {
                     status.push_str(" Следующее уйдёт сразу за ним.");
                 }
@@ -70,6 +70,8 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                     status.push_str("  ");
                     status.push_str(hide.text(&short_line(text, 36)));
                 }
+                // The own words tell two answers apart, so they come first.
+                status.push_str(&answer(submitted.reply));
                 ui.add(
                     Label::new(RichText::new(status).color(p.muted))
                         .truncate()
@@ -110,9 +112,9 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                             ui.add(
                                 Label::new(
                                     RichText::new(format!(
-                                        "{time}{status}{}  {}",
-                                        answer(item.reply_to),
-                                        hide.text(&short_line(&item.text, 36))
+                                        "{time}{status}  {}{}",
+                                        hide.text(&short_line(&item.text, 36)),
+                                        answer(item.reply_to)
                                     ))
                                     .color(p.muted),
                                 )

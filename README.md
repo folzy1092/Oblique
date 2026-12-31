@@ -268,12 +268,15 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 ответили. Если отправитель выделил цитату, вместо строки видна она, не длиннее
 двух строк. Щелчок по этому месту или клавиша Enter показывает само сообщение
 и ненадолго выделяет его. Если оно ещё не загружено, Oblique найдёт его
-вместе с соседними и покажет их над перепиской. Удалённое сообщение так
+вместе с соседними и покажет их над перепиской, но пока только словами,
+без фотографий. Открытый поиск при этом не закрывается. Удалённое сообщение так
 и называется. То же место есть у вашего ответа сразу после отправки,
 а над полем ввода видно, на что вы отвечаете.
 
 Для незагруженных сообщений Oblique сам запрашивает у Telegram строку, но
 только для ответов на экране. Если запрос не удался, он повторит его позже.
+В пересланном разговоре над ответом стоит имя того, кто написал эти слова,
+а не того, кто их переслал.
 Сообщение из другого чата или историю отсюда открыть нельзя: видно только
 то, что пришло вместе с ответом. Ответить с цитатой пока нельзя.
 
@@ -813,8 +816,10 @@ so a message with a card of another site than its text can only be read.
 An answer shows the name and one line of the message it answers above its text,
 or the part which the sender has quoted, in at most two lines. A click there, or
 Enter, shows that message and marks it for a moment. If it is not loaded yet,
-Oblique finds it with its neighbours and shows them above the conversation. A
-deleted message is called so. Your own answer has the same place right after
+Oblique finds it with its neighbours and shows them above the conversation, in
+words only and without photos. An open search stays open. A deleted message is
+called so. In a forwarded conversation an answer names the first author of the
+words, not the person who forwarded them. Your own answer has the same place right after
 sending, and the line above the message field says what you are answering. For
 messages which are not loaded, Oblique asks Telegram for that line by itself, but
 only for the answers on the screen, and tries again later if this fails. A

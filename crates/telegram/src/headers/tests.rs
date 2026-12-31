@@ -394,3 +394,49 @@ fn a_fresh_answer_points_to_its_message() {
     assert_eq!(row.extra.answers(), Some(MessageId(3)));
     assert!(row.extra.heap_bytes() > size);
 }
+
+/// The answer lies in one topic of a forum and the answered message in another
+/// one. The header names the author, but the number belongs to this group.
+#[test]
+fn an_answer_across_topics_of_one_group_can_be_followed() {
+    for same in [None, Some(supergroup(9))] {
+        for text in [None, Some("слова ответа")] {
+            let m = answer(supergroup(9), |r| {
+                r.forum_topic = true;
+                r.reply_to_top_id = Some(50);
+                r.reply_to_msg_id = Some(3);
+                r.reply_to_peer_id = same.clone();
+                r.reply_from = from(|f| f.from_id = Some(user(7)));
+                r.quote_text = text.map(String::from);
+            });
+            let reply = reply(&m).unwrap();
+            assert!(matches!(reply.to, Target::Here(MessageId(3))));
+            assert_eq!(reply.quote.as_deref(), text);
+        }
+    }
+}
+
+/// MawGram, Reply::sender: above a copied answer stands the first author.
+#[test]
+fn a_copied_answer_can_name_the_author_of_the_words() {
+    for hidden in [false, true] {
+        let mut first = forwarded(user(6), |f| {
+            if hidden {
+                f.from_name = Some("Скрытый".into());
+            } else {
+                f.from_id = Some(user(7));
+            }
+        });
+        first.message = "слова Петра".into();
+        let mut shown = row(&first).answered();
+        let forwarder = name(&shown).map(str::to_owned);
+        shown.credit_origin();
+        let author = if hidden {
+            "Скрытый"
+        } else {
+            "Пётр Ильин"
+        };
+        assert_eq!(name(&shown), Some(author));
+        assert_ne!(forwarder.as_deref(), Some(author));
+    }
+}

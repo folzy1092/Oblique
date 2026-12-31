@@ -1064,12 +1064,23 @@ fn show_row(
     id: MessageId,
 ) {
     t.passive = true;
-    t.reset_search();
+    t.leave_context();
     t.begin_at(id);
-    chat_keys::show_search(ctx, scope, peer, false);
     let end = ctx.input(|i| i.time) + 2.0;
     ctx.data_mut(|d| d.insert_temp(found_row(scope, peer), (id.0, end)));
     ctx.request_repaint();
+}
+
+fn header_click() -> egui::Id {
+    egui::Id::unique("history-header-click")
+}
+
+/// A click on a header can move the history. The second click of the same
+/// gesture would then hit whatever is under the pointer now.
+fn header_echo(ui: &Ui) -> bool {
+    let now = ui.input(|i| i.time);
+    ui.data(|d| d.get_temp::<f64>(header_click()))
+        .is_some_and(|at| now - at < ui.options(|o| o.input_options.max_double_click_delay))
 }
 
 fn found_row(scope: Scope, peer: PeerId) -> egui::Id {
@@ -1138,6 +1149,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
+    let now = ui.input(|i| i.time);
+    let echo = header_echo(ui);
     let mut jump = None;
     if chat_keys::search_open(ui.ctx(), m.scope, peer) || t.search.answered() {
         t.passive = true;
@@ -1169,8 +1182,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     // Never insert sparse server results into the continuous history or
     // acknowledge unseen messages.
-    let now = ui.input(|i| i.time);
     if let Some(id) = jump {
+        t.reset_search();
+        chat_keys::show_search(ui.ctx(), m.scope, peer, false);
         show_row(ui.ctx(), t, m.scope, peer, id);
     }
     let highlighted = ui
@@ -1205,12 +1219,6 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut snapshot = None;
     let mut answered = None;
     let mut wanted = Vec::new();
-    // A click on a header can move the history. The second click of the same
-    // gesture would then hit whatever is under the pointer now.
-    let header_click = egui::Id::unique("history-header-click");
-    let echo = ui
-        .data(|d| d.get_temp::<f64>(header_click))
-        .is_some_and(|at| now - at < ui.options(|o| o.input_options.max_double_click_delay));
     let chosen = |response: &egui::Response| {
         response.clicked() && !(echo && response.interact_pointer_pos().is_some())
     };
@@ -1464,7 +1472,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 let header = ui.interact(link.rect, id, sense);
                 header.widget_info(|| egui::WidgetInfo::labeled(role, true, link.label));
                 if chosen(&header) && !menu {
-                    ui.data_mut(|d| d.insert_temp(header_click, now));
+                    ui.data_mut(|d| d.insert_temp(header_click(), now));
                     answered = link.to;
                 }
                 match link.to {
@@ -1758,6 +1766,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         show_answered(ui.ctx(), m, peer, id);
     }
     wanted.extend(m.replies.get(&peer));
+    wanted.extend(m.send_requested.get(&peer).and_then(|sent| sent.reply));
+    let waiting = m.pending.iter().filter(|item| item.peer == peer);
+    wanted.extend(waiting.filter_map(|item| item.reply_to));
     if let Some(wait) = m.want_answered(peer, wanted.into_iter()) {
         ui.ctx().request_repaint_after(wait);
     }

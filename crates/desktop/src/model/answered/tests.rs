@@ -356,10 +356,18 @@ fn an_answered_message_is_shown_without_a_search() {
     assert!(search.answered());
     assert_eq!(search.context, Some(MessageId(7)));
     assert_eq!(search.neighbors[0].id, MessageId(7));
-    // A change of the message closes what is no longer true.
+    // Somebody reads it, so an edit renews it. A deletion closes it.
     m.ingest(m.scope, Event::Message(message(7, "Другое")));
     let search = &m.timelines[&CHAT].search;
+    assert!(search.answered() && search.neighbors[0].text == "Другое");
+    let deleted = Event::Deleted {
+        peer: Some(CHAT),
+        ids: vec![MessageId(7)],
+    };
+    m.ingest(m.scope, deleted);
+    let search = &m.timelines[&CHAT].search;
     assert!(!search.answered() && search.context.is_none());
+    assert_eq!(m.notice.take().as_deref(), Some(GONE));
 
     // The server does not show it, so the header has to say the same.
     m.find(CHAT, Find::Answered(MessageId(5)));
@@ -387,6 +395,7 @@ fn a_message_of_another_chat_is_never_asked_for() {
     let mut row = message(50, "Ответ");
     let to = Target::Elsewhere(Answered {
         author: None,
+        origin: None,
         outgoing: false,
         line: "Сообщение из другого чата".into(),
         people: false,

@@ -243,3 +243,40 @@ fn the_lines_say_which_of_the_two_happened() {
         "Копировать и пересылать по-прежнему запрещено"
     );
 }
+
+/// An answer on the screen names a service line from another time. What it says
+/// about copying was true then, and nobody knows whether it still is.
+#[tokio::test]
+async fn an_old_answered_line_says_nothing_about_copying() {
+    let rows = f::messages::GetHistory::CONSTRUCTOR_ID;
+    let get = f::messages::GetMessages::CONSTRUCTOR_ID;
+    for closed in [false, true] {
+        let mut answer = text(250);
+        let mut header = t::MessageReplyHeader::from_bytes(&[0; 4]).unwrap();
+        header.reply_to_msg_id = Some(20);
+        answer.reply_to = Some(header.into());
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let script = scripted(vec![
+            (rows, Ok(page(vec![answer.into()], vec![]))),
+            (get, Ok(page(vec![toggle(20, !closed).into()], vec![]))),
+        ]);
+        let mut c = authorized_fixture(&a, script).await;
+        if closed {
+            c.process(incoming(vec![new(toggle(100, true), 11)], vec![]))
+                .await
+                .unwrap();
+            assert_eq!(told(&mut events), [Some(true), None]);
+            c.reset_history(None).await.unwrap();
+        }
+        c.command(history(None)).await.unwrap();
+        assert_eq!(told(&mut events), [None]);
+        c.command(Command::Answered {
+            request: 9,
+            peer: PEER,
+            ids: vec![MessageId(20)],
+        })
+        .await
+        .unwrap();
+        assert_eq!(told(&mut events), []);
+    }
+}

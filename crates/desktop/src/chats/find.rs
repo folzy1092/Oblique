@@ -148,7 +148,11 @@ pub(super) fn panel(
                 }
             });
     });
-    if back {
+    if super::header_echo(ui) {
+        return None;
+    }
+    // An answered message can stand in front of the results of a search.
+    if back || close && answered && t.search.shown {
         t.leave_context();
         return None;
     }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Send choices belong to a draft in this account generation. Neither these
 //! choices nor a confirmation are part of the persisted view.
-use super::{Auth, HashMap, MessageId, Model, PeerId, SendOptions};
+use super::{Auth, HashMap, MessageId, Model, PeerId, SendOptions, answered::Original};
 use std::collections::HashSet;
 
 #[derive(Default)]
@@ -171,14 +171,14 @@ impl Model {
             Review::Options => "Проверьте параметры черновика и подтвердите выбор.",
             Review::Reply => {
                 if let Some(id) = self.replies.get(&peer) {
-                    if self
-                        .timelines
-                        .get(&peer)
-                        .is_some_and(|t| t.rows.binary_search_by_key(&id.0, |row| row.id.0).is_ok())
-                    {
-                        return true;
+                    // Whatever the strip above the field can show.
+                    match self.timelines.get(&peer).map(|t| t.original(*id)) {
+                        Some(Original::Found(_)) => return true,
+                        Some(Original::Gone) => {
+                            "Исходное сообщение удалено. Выберите другой ответ или отмените ответ."
+                        }
+                        _ => "Исходное сообщение ещё загружается. Подождите или отмените ответ.",
                     }
-                    "Исходное сообщение не найдено. Загрузите историю, выберите другой ответ или отмените ответ."
                 } else {
                     "Исходное сообщение не выбрано. Укажите его или нажмите «Продолжить без ответа»."
                 }

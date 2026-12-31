@@ -60,6 +60,7 @@ fn elsewhere(id: i32) -> Message {
     let mut row = message(id, &format!("Ответ {id}"));
     let answered = Answered {
         author: Some(person("Вера", 5)),
+        origin: None,
         outgoing: false,
         line: "Фотография".into(),
         people: false,
@@ -665,7 +666,7 @@ fn a_message_on_its_way_says_what_it_answers() {
     };
     x.m.ingest(x.m.scope, pending);
     x.rest();
-    let line = "Ожидает подтверждения · ответ на «Анна: Вопрос»  Уже иду";
+    let line = "Ожидает подтверждения  Уже иду · ответ на «Анна: Вопрос»";
     assert!(x.text(line).is_some());
     let sent = Network::Sent {
         peer: PEER,
@@ -712,3 +713,5 @@ fn the_mode_for_streamers_covers_names_and_lines() {
     x.rest();
     assert_eq!(x.heights(), heights);
 }
+
+mod clicks;

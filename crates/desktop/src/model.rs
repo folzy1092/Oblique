@@ -218,6 +218,9 @@ impl Timeline {
         }
         // A history page can reveal an edit to a previously unloaded hit.
         // Never offer a jump from stale text to a different revision.
+        for row in &incoming {
+            self.renew_shown(row);
+        }
         self.remove_matches(|hit| {
             incoming
                 .binary_search_by_key(&hit.id.0, |row| row.id.0)
@@ -2105,7 +2108,8 @@ impl Model {
                 self.update_preview(&m);
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
                     t.renew_answered(&m);
-                    t.remove_matches(|r| r.id == m.id);
+                    t.renew_shown(&m);
+                    t.remove_matches(|r| r.id == m.id && *r != m);
                     t.live(m);
                 }
             }

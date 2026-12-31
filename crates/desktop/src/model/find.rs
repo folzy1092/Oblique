@@ -61,15 +61,27 @@ impl Timeline {
         }
     }
 
-    pub(super) fn remove_matches(&mut self, changed: impl Fn(&Message) -> bool) {
+    /// A person reads the answered message, so its new words take the place of
+    /// the old ones.
+    pub(super) fn renew_shown(&mut self, row: &Message) {
+        if self.search.answered
+            && let Some(old) = self.search.neighbors.iter_mut().find(|r| r.id == row.id)
+        {
+            old.clone_from(row);
+        }
+    }
+
+    /// Returns whether an answered message is no longer shown for that.
+    pub(super) fn remove_matches(&mut self, changed: impl Fn(&Message) -> bool) -> bool {
         self.results.retain(|r| !changed(r));
         self.search.neighbors.retain(|r| !changed(r));
         if self.search.answered {
             let shown = |id| self.search.neighbors.iter().any(|r| r.id == id);
-            if !self.search.context.is_some_and(shown) {
+            let gone = !self.search.context.is_some_and(shown);
+            if gone {
                 self.leave_context();
             }
-            return;
+            return gone;
         }
         let target = self.search.context.or_else(|| {
             match self.search.pending.map(|x| x.1).or(self.search.retry) {
@@ -81,7 +93,9 @@ impl Timeline {
             self.leave_context();
             self.search.unavailable = true;
         }
+        false
     }
+
     /// Returns the answered message which this page had to show and does not.
     pub(super) fn search_page(
         &mut self,
@@ -108,9 +122,10 @@ impl Timeline {
                 self.search.offsets.pop();
             }
             Find::Answered(id) => {
-                if !messages.iter().any(|row| row.id == id) {
+                let Some(row) = messages.iter().find(|row| row.id == id) else {
                     return Some(id);
-                }
+                };
+                self.note_answered(id, Some(row.answered()));
                 messages.reverse();
                 self.search.neighbors = messages;
                 self.search.context = Some(id);
@@ -160,6 +175,20 @@ impl Model {
         // A click on a header says what the person wants to see now.
         let answered = matches!(intent, Find::Answered(_));
         if !answered && (t.finding || t.query.trim().is_empty()) {
+            return;
+        }
+        // It is on its way. Another request would throw that answer away.
+        if t.search
+            .pending
+            .is_some_and(|(_, pending)| answered && pending == intent)
+        {
+            return;
+        }
+        if let Find::Answered(id) = intent
+            && t.search.answered
+            && t.search.context == Some(id)
+        {
+            t.search.center = true;
             return;
         }
         let request = self.next_request + 1;
