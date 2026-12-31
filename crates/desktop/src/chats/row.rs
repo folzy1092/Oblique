@@ -2,7 +2,7 @@
 //! What a message takes in the history, before anything of it is painted.
 use super::{
     Palette, above, bubbles, content, links, markers, message_clock, photo, portraits,
-    reaction_counts, rich_text,
+    reaction_counts, rich_text, ticks,
 };
 use crate::{heights, model::Timeline};
 use eframe::egui::{FontId, Galley, Rect, Ui, Vec2, vec2};
@@ -19,6 +19,8 @@ pub(super) struct Rows<'a> {
     pub title: &'a str,
     pub width: f32,
     pub bubble_width: f32,
+    /// `Model::reached`.
+    pub reached: MessageId,
     pub markers: markers::Markers<'a>,
     pub palette: Palette,
     pub links: &'a links::Links,
@@ -48,6 +50,8 @@ pub(super) struct Row {
     /// From its upper left corner.
     pub picture: Option<Rect>,
     pub stamp: Arc<Galley>,
+    /// `ticks::of`.
+    pub ticks: Option<bool>,
     /// The bubble or the line, below the heading and the gap.
     pub size: Vec2,
     pub inset: f32,
@@ -82,7 +86,9 @@ impl Rows<'_> {
         let stamp = ui
             .painter()
             .layout_no_wrap(suffix, FontId::proportional(11.5), colors.stamp);
-        let space = stamp.size().x + 39.;
+        let ticks = ticks::of(message, self.peer, self.reached);
+        let wide = stamp.size().x + ticks.map_or(0., |_| ticks::ROOM);
+        let space = wide + 39.;
         let room = self.width - portraits::left(message) - portraits::RIGHT;
         let bubble_width = self.bubble_width.min(room.max(150.));
         let service = content::service(message);
@@ -121,7 +127,7 @@ impl Rows<'_> {
             };
             let headed = name.is_some() || message.extra.above.is_some();
             let bubble = (caption > 0. || headed).then_some(wide);
-            let area = photo::area(shown.size(), bubble_width, stamp.size().x, bubble);
+            let area = photo::area(shown.size(), bubble_width, wide, bubble);
             header = above(area.x);
             let place = photo::place(message, area, below(&header), caption);
             (text_top, picture) = (place.text, Some(place.picture));
@@ -164,6 +170,7 @@ impl Rows<'_> {
             text_top,
             picture,
             stamp,
+            ticks,
             size,
             inset,
             reactions,

@@ -306,6 +306,12 @@ Oblique сначала покажет адрес и спросит. Другие
 стоит имя автора, а перед вашим сообщением слово «Вы». Режим стримера
 скрывает имя вместе с текстом.
 
+Рядом со временем вашего сообщения стоит одна галочка, если Telegram его
+получил, и две, если его прочитали. То же видно в списке чатов, когда последнее
+сообщение ваше. В группе хватает одного читателя, а кто именно прочитал,
+пока не показывается. В «Избранном» и в чате с ботом всегда стоят две
+галочки. У публикаций канала их нет.
+
 Фотография занимает в чате своё место с верными пропорциями и показывает
 размытый предпросмотр, который приходит вместе с сообщением. Затем
 загружается сама фотография, но только та, что видна на экране. Если снять
@@ -865,8 +871,11 @@ incoming, a place in the unread count. A video, voice message, sticker, file,
 location, contact, link or poll shows the name of its kind, its length or name,
 and its caption. The line in the list also shows when the message has come: the
 time today, the weekday within a week, otherwise the date. In a group the name of
-the author stands before the text, and **Вы** before your own message. None of
-these kinds is downloaded or opened yet, except for the
+the author stands before the text, and **Вы** before your own message. One tick
+beside the time of your message says that Telegram has it, and two that somebody
+has read it, in the chat and in the list. Who has read it in a group is not shown
+yet. Saved Messages and chats with bots always have two, and the posts of a
+channel have none. None of these kinds is downloaded or opened yet, except for the
 ordinary polls and small files that already worked. A photo takes its place in
 the right proportions and shows the blurred preview that comes inside the
 message. Then the photo itself is loaded, but only while it is on the screen.

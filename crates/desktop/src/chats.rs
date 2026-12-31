@@ -30,6 +30,7 @@ mod reaction_counts;
 pub(crate) mod removal;
 mod rich_text;
 mod row;
+mod ticks;
 pub(crate) use row::Look;
 pub(crate) mod schedule;
 pub(crate) mod shot;
@@ -822,12 +823,24 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         continue;
                     }
                     let mut preview_clip = painter.clip_rect();
+                    // The durable map can still hold the submitted revision.
+                    // Only the next composition belongs in the draft preview.
+                    let preparing = m.awaiting_submission(d.peer);
+                    let draft = m.saved_composer(d.peer).filter(|text| !text.is_empty());
+                    let message = !preparing && !m.guard.transient(d.peer) && draft.is_none();
                     // Without a line the message itself is not known.
                     let end = pos2(r.right() - 10., center.y - 10.);
                     let end = if d.preview.is_empty() {
                         end.x
                     } else {
-                        times.paint(&painter, end, &d.head, &p)
+                        let end = times.paint(&painter, end, &d.head, &p);
+                        match ticks::last(m, d).filter(|_| message) {
+                            Some(read) => {
+                                ticks::paint(&painter, pos2(end, center.y - 10.), read, p.muted);
+                                end - ticks::ROOM
+                            }
+                            None => end,
+                        }
                     };
                     let mut upper = preview_clip;
                     upper.max.x = end;
@@ -866,10 +879,6 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         streamer::line(&painter, pos2(x, center.y + 12.), 0.66, p.muted);
                         continue;
                     }
-                    // The durable map can still hold the submitted revision.
-                    // Only the next composition belongs in the draft preview.
-                    let preparing = m.awaiting_submission(d.peer);
-                    let draft = m.saved_composer(d.peer).filter(|text| !text.is_empty());
                     let preview = if preparing {
                         Cow::Borrowed("Подготовка…")
                     } else if m.guard.transient(d.peer) {
@@ -878,7 +887,6 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         preview_line(draft.unwrap_or(&d.preview), draft.is_some())
                     };
                     let mut line = pos2(x, center.y + 12.);
-                    let message = !preparing && !m.guard.transient(d.peer) && draft.is_none();
                     if message && !d.preview.is_empty() && !p.streamer.names() {
                         line = when::paint_name(&painter, line, &d.head, &p);
                     }
@@ -1196,6 +1204,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     {
         m.request_history(peer);
     }
+    let reached = m.reached(peer);
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
@@ -1299,6 +1308,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         title: &title,
         width,
         bubble_width,
+        reached,
         markers: markers::Markers {
             complete: t.end,
             unread: first_unread,
@@ -1395,6 +1405,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 text_top,
                 picture,
                 stamp,
+                ticks,
                 size,
                 inset,
                 reactions,
@@ -1506,6 +1517,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 };
                 let text = match origin.origin(message) {
                     Some((name, before)) => format!("{before}{name}\n{text}"),
+                    None => text,
+                };
+                let text = match ticks {
+                    Some(true) => format!("{text}. Прочитано"),
+                    Some(false) => format!("{text}. Отправлено"),
                     None => text,
                 };
                 let text = match (state.word, state.hint) {
@@ -1817,7 +1833,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 // The time covers the picture only when somebody looks for it.
                 let last = index + 1 == n && own;
                 if photo::ends(message) && (last || hovered) {
-                    photo::paint_stamp(&painter, rect, stamp.clone(), p.edited_icon);
+                    photo::paint_stamp(&painter, rect, (stamp.clone(), ticks), p.edited_icon);
                 }
             } else {
                 shape.paint(ui.painter(), bubble, colors, highlight);
@@ -1837,7 +1853,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if !photo::ends(message) {
                 let mut stamp_palette = p;
                 stamp_palette.muted = colors.stamp;
-                indicators::paint_stamp(ui, bubble, stamp, stamp_palette);
+                indicators::paint_stamp(ui, bubble, (stamp, ticks), stamp_palette);
             }
         }
         ui.set_height(t.heights.top(n));

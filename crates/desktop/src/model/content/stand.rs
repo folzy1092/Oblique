@@ -192,6 +192,11 @@ pub(in crate::model) fn written(row: &mut Dialog, clock: &ServerClock) {
         9 => Who::You,
         _ => Who::Nobody,
     };
+    // Nobody has read the first of these two.
+    if let ahead @ 0..=1 = 9 - row.peer.0 {
+        row.head.outgoing = true;
+        row.head.id = Some(MessageId(row.top_message.0 - 3 + ahead as i32));
+    }
 }
 
 fn named(row: &mut Message, name: &str, color: u8) {

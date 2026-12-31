@@ -250,6 +250,8 @@ struct Identity {
     title: String,
     group: Option<Arc<GroupInfo>>,
     kind: Kind,
+    /// Own messages need nobody who reads them.
+    seen: bool,
 }
 
 fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> {
@@ -286,6 +288,7 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
                     title: label,
                     group: None,
                     kind,
+                    seen: user.is_self || user.bot && !user.support,
                 },
             );
         }
@@ -327,6 +330,7 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
                 title: label,
                 group,
                 kind,
+                seen: false,
             },
         );
     }
@@ -553,7 +557,14 @@ pub(crate) fn project_dialogs(
         wire.sounds.learn(whose, &dialog.notify_settings);
         let mention =
             (dialog.unread_mentions_count >= 0).then_some(dialog.unread_mentions_count > 0);
-        let Some(Identity { title, group, kind }) = titles.remove(&peer) else {
+        wire.seen.learn(peer, dialog.read_outbox_max_id)?;
+        let Some(Identity {
+            title,
+            group,
+            kind,
+            seen,
+        }) = titles.remove(&peer)
+        else {
             // Keep the first row and pagination anchors. Conflicting copies
             // invalidate only the corresponding hint in this folder's page.
             if let Some(row) = result.iter_mut().find(|row| row.peer == peer) {
@@ -581,6 +592,9 @@ pub(crate) fn project_dialogs(
             && pts > 0
         {
             boxes.try_set_channel_state(c.channel_id, pts);
+        }
+        if seen {
+            wire.seen.always(peer);
         }
         folder_metadata.push(DialogMetadata {
             peer,

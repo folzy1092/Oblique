@@ -418,6 +418,8 @@ pub struct Model {
     pub(crate) previews: crate::chats::photo::Previews,
     pub(crate) loads: crate::chats::photo::Loads,
     pub(crate) faces: crate::chats::faces::Faces,
+    /// How far others have read the own messages.
+    pub(crate) reached: HashMap<PeerId, MessageId>,
     pub(crate) links: crate::chats::links::Links,
     /// Private chats whose messages may only be read, by `Event::Sharing`.
     pub(crate) closed_sharing: HashSet<PeerId>,
@@ -514,6 +516,7 @@ impl Model {
             previews: Default::default(),
             loads: Default::default(),
             faces: Default::default(),
+            reached: Default::default(),
             links: Default::default(),
             closed_sharing: HashSet::new(),
             sounds: HashMap::new(),
@@ -1497,6 +1500,7 @@ impl Model {
     pub(crate) fn forget_account_facts(&mut self) {
         self.forget_facts();
         self.closed_sharing.clear();
+        self.reached.clear();
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1741,6 +1745,12 @@ impl Model {
             }
             Event::Faces(news) => {
                 self.faces.told(news);
+            }
+            Event::Seen(news) => {
+                for (peer, through) in news {
+                    let reached = self.reached.entry(peer).or_insert(through);
+                    reached.0 = reached.0.max(through.0);
+                }
             }
             Event::Sounds(news) => {
                 for (whose, sound) in news {
@@ -2420,6 +2430,11 @@ pub mod fixture {
         let faces = peers.map(|peer| (peer, content::stand::face(peer)));
         let faces = faces.collect();
         model.ingest(model.scope, Event::Faces(faces));
+        // Somebody has read all but the last lines of each chat.
+        let peers = model.dialogs.iter().map(|d| (d.peer, d.top_message.0 - 3));
+        let seen = peers.map(|(peer, id)| (peer, MessageId(id.max(0))));
+        let seen = seen.collect();
+        model.ingest(model.scope, Event::Seen(seen));
     }
 
     fn load_rows(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId, demo: bool) {

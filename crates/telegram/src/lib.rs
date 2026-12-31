@@ -64,6 +64,7 @@ pub mod profile;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 pub use server_clock::ServerClock;
+mod seen;
 mod server_clock;
 mod session;
 mod sharing;
@@ -783,6 +784,9 @@ pub enum Event {
         through: MessageId,
         error: Failure,
     },
+    /// How far others have read the own messages. It never goes back, whatever
+    /// the order in which these arrive.
+    Seen(Vec<(PeerId, MessageId)>),
     /// Authoritative inbox update, including reads on another device.
     Inbox {
         peer: PeerId,

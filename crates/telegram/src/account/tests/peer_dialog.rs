@@ -432,6 +432,7 @@ async fn only_the_owner_may_carry_the_owners_flag() {
     let (a, mut rx) = account(Arc::new(TestVault::default()));
     let mut c = authorized_fixture(&a, scripted(vec![reply(own)])).await;
     c.command(find(5)).await.unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Event::Seen(_))));
     assert_eq!(found(&mut rx).peer, PeerId(5));
 }
 

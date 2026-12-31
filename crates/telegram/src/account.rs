@@ -1771,7 +1771,8 @@ impl<'a> Connected<'a> {
         let sharing = self.account.sharing.answer(&self.wire.sharing);
         let sounds = self.account.sounds.answer(&self.wire.sounds);
         let faces = self.account.faces.answer(&self.wire.faces);
-        for event in sharing.into_iter().chain(sounds).chain(faces) {
+        let seen = self.wire.seen.answer();
+        for event in sharing.into_iter().chain(sounds).chain(faces).chain(seen) {
             self.account.emit(event).await?;
         }
         Ok(())
@@ -1947,6 +1948,16 @@ impl<'a> Connected<'a> {
                     self.channel_inbox(u).await?;
                     continue;
                 }
+                ReadHistoryOutbox(u) => {
+                    self.wire.seen.learn(chats::peer_id(&u.peer)?, u.max_id)?;
+                    continue;
+                }
+                ReadChannelOutbox(u) => {
+                    self.wire
+                        .seen
+                        .learn(channel_peer(u.channel_id)?, u.max_id)?;
+                    continue;
+                }
                 DialogPinned(u) => {
                     if let e::DialogPeer::Peer(dialog) = u.peer {
                         self.account
@@ -2059,6 +2070,9 @@ impl<'a> Connected<'a> {
         for event in counts.events(false) {
             self.account.emit(event).await?;
         }
+        if let Some(event) = self.wire.seen.answer() {
+            self.account.emit(event).await?;
+        }
         self.name_unlisted().await?;
         // After the messages, because this already knows which of them are
         // deleted again. Their chats must not move up.
@@ -2073,11 +2087,8 @@ impl<'a> Connected<'a> {
         &self,
         read: grammers_client::tl::types::UpdateReadChannelInbox,
     ) -> Result<(), Failure> {
-        let peer = channel_id(read.channel_id)
-            .and_then(Id::bot_api_dialog_id)
-            .ok_or(Failure::Protocol)?;
-        self.inbox(PeerId(peer), read.max_id, read.still_unread_count)
-            .await
+        let peer = channel_peer(read.channel_id)?;
+        self.inbox(peer, read.max_id, read.still_unread_count).await
     }
 
     async fn inbox(&self, peer: PeerId, max_id: i32, unread: i32) -> Result<(), Failure> {
@@ -2298,6 +2309,7 @@ impl<'a> Connected<'a> {
                             self.next_difference = Instant::now() + Duration::from_millis(250);
                             return Ok(());
                         }
+                        self.wire.seen.learn(peer, dialog.read_outbox_max_id)?;
                         self.reset_history(Some(peer)).await?;
                         self.inboxes.reset(channel, pts);
                         self.inbox(peer, dialog.read_inbox_max_id, dialog.unread_count)
@@ -2349,6 +2361,11 @@ impl<'a> Connected<'a> {
         )
         .await
     }
+}
+
+fn channel_peer(id: i64) -> Result<PeerId, Failure> {
+    let id = channel_id(id).and_then(Id::bot_api_dialog_id);
+    id.map(PeerId).ok_or(Failure::Protocol)
 }
 
 #[cfg(test)]

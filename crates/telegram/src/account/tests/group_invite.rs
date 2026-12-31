@@ -951,7 +951,7 @@ fn dispatch(observed: u64, command: Command) -> Dispatch {
 async fn next(events: &mut mpsc::Receiver<Event>) -> Event {
     loop {
         match events.recv().await.unwrap() {
-            Event::Dialogs { .. } => (),
+            Event::Dialogs { .. } | Event::Seen(_) => (),
             event => return event,
         }
     }

@@ -1032,6 +1032,7 @@ mod preflight;
 mod profile;
 mod qr_time;
 mod reaction_counts;
+mod receipts;
 mod recovery_backoff;
 mod recovery_isolation;
 mod sent_author;
