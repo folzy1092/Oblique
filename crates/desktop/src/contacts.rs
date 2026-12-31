@@ -8,6 +8,7 @@ use crate::{
 use eframe::egui::{self, Align2, FontId, Key, ScrollArea, Sense, Ui, pos2, vec2};
 use oblique_telegram::PeerId;
 
+pub mod invite;
 #[cfg(feature = "lab")]
 pub mod lab;
 pub mod new_group;
@@ -36,6 +37,9 @@ pub enum Choice {
 
 pub fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
     m.open_contacts();
+    if m.invite.step() != crate::model::invite::Step::Closed {
+        return invite::show(ui, m, p);
+    }
     if m.new_group.step() != Step::Closed {
         return new_group::show(ui, m, p);
     }

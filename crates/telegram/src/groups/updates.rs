@@ -30,6 +30,12 @@ fn changed_peer(update: &e::Update, owner: i64) -> Option<PeerId> {
     id.bot_api_dialog_id().map(PeerId)
 }
 
+/// None for a number which no chat can have.
+fn dialog_of(chat: &e::Chat) -> Option<PeerId> {
+    let id = crate::session::checked_id(&PeerInfo::from(chat))?;
+    id.bot_api_dialog_id().map(PeerId)
+}
+
 fn snapshot(chat: &e::Chat) -> Option<GroupInfo> {
     let next = GroupInfo::project(chat);
     // An incidental min object does not invalidate a full record unless it
@@ -44,6 +50,16 @@ fn snapshot(chat: &e::Chat) -> Option<GroupInfo> {
 }
 
 impl Loaded {
+    /// The details told a newer size. Without it, a return to the size of the
+    /// chat list would not look like a change.
+    pub(crate) fn counted(&mut self, peer: PeerId, size: u32) {
+        if let Some(info) = self.0.get_mut(&peer)
+            && let GroupInfo::Active(details) = Arc::make_mut(info)
+        {
+            details.members = Some(size);
+        }
+    }
+
     // A page can carry fresher restrictions than the original dialog. It
     // cannot grant a role, restore access or turn protection off. Nor can it
     // bring `can_mute` back, only take it away. An incomplete object says
@@ -88,7 +104,7 @@ impl Loaded {
         let current = self.0.get_mut(&peer)?;
         let mut changed = false;
         for chat in chats {
-            if PeerInfo::from(chat).id().bot_api_dialog_id() != Some(peer.0) {
+            if dialog_of(chat) != Some(peer) {
                 continue;
             }
             if let Some(next) = snapshot(chat) {
@@ -96,6 +112,32 @@ impl Loaded {
             }
         }
         changed.then(|| Event::Groups(vec![(peer, current.clone())]))
+    }
+
+    pub(crate) fn get(&self, peer: PeerId) -> Option<&GroupInfo> {
+        self.0.get(&peer).map(Arc::as_ref)
+    }
+
+    /// People of this account's own request have joined. Without a new total
+    /// from Telegram, those it has named are added to the last one.
+    pub(crate) fn joined(
+        &mut self,
+        peer: PeerId,
+        joined: crate::group_invite::Joined,
+    ) -> Option<Event> {
+        let current = self.0.get_mut(&peer)?;
+        let GroupInfo::Active(details) = current.as_ref() else {
+            return None;
+        };
+        let counted = |known: u32| known.checked_add(joined.people);
+        let members = joined.total.or_else(|| details.members.and_then(counted));
+        if members == details.members {
+            return None;
+        }
+        if let GroupInfo::Active(details) = Arc::make_mut(current) {
+            details.members = members;
+        }
+        Some(Event::Groups(vec![(peer, current.clone())]))
     }
 
     /// What a direct answer of the server says about one chat right now.
@@ -143,7 +185,7 @@ impl Loaded {
             return None;
         }
         for chat in &batch.2 {
-            let Some(peer) = PeerInfo::from(chat).id().bot_api_dialog_id().map(PeerId) else {
+            let Some(peer) = dialog_of(chat) else {
                 continue;
             };
             let Some(record) = pending.get_mut(&peer) else {
@@ -162,10 +204,16 @@ impl Loaded {
         }
         let mut changes = Vec::new();
         for (peer, record) in pending {
-            let next = record.unwrap_or(GroupInfo::Partial);
+            let mut next = record.unwrap_or(GroupInfo::Partial);
             let Some(previous) = self.0.get_mut(&peer) else {
                 continue;
             };
+            // Telegram often leaves the number out. MawGram keeps the last one.
+            if let (GroupInfo::Active(next), GroupInfo::Active(known)) =
+                (&mut next, previous.as_ref())
+            {
+                next.members = next.members.or(known.members);
+            }
             if **previous == next
                 || (matches!(next, GroupInfo::Partial)
                     && !matches!(previous.as_ref(), GroupInfo::Active(_)))

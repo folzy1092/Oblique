@@ -112,6 +112,7 @@ impl Model {
         }
         self.capture_view();
         crate::chats::forward::revoke(self);
+        crate::chats::shot::revoke(self);
         let mut requested = false;
         for p in [self.primary, self.secondary].into_iter().flatten() {
             if affected(p) && !self.group_unavailable(p) {
@@ -119,7 +120,7 @@ impl Model {
                 requested = true;
             }
         }
-        self.warn(if requested {
+        self.fail_notice(if requested {
             "Часть обновлений пропущена. Загружаем историю заново."
         } else {
             "Часть обновлений пропущена. История обновится при открытии чата."

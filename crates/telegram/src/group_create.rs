@@ -27,7 +27,7 @@ pub const MAX_GROUP_PEOPLE: usize = 199;
 pub const MAX_GROUP_TITLE: usize = 128;
 
 /// Creating a chat brings a few service updates and the chosen people.
-const MAX_UPDATES: usize = 1000;
+pub(crate) const MAX_UPDATES: usize = 1000;
 
 /// What became of one request.
 pub enum GroupCreation {
@@ -157,7 +157,7 @@ pub(crate) async fn send(
         .ok_or(Failure::Unconfirmed)
 }
 
-async fn reference(
+pub(crate) async fn reference(
     wire: &Wire,
     contacts: &References,
     peer: PeerId,
@@ -170,7 +170,7 @@ async fn reference(
 
 /// A lost connection or an inner server error does not tell whether the group
 /// was created. `Timeout` renews the connection, and with it the chat list.
-fn after_sending(error: Failure) -> Failure {
+pub(crate) fn after_sending(error: Failure) -> Failure {
     match error {
         Failure::Protocol => Failure::Unconfirmed,
         Failure::Offline | Failure::Proxy | Failure::Server | Failure::Vault(_) => Failure::Timeout,
@@ -289,7 +289,7 @@ fn defaults() -> t::PeerNotifySettings {
 }
 
 /// In the order of the choice. People nobody has chosen are not mentioned.
-fn missing(people: &[PeerId], invitees: Vec<e::MissingInvitee>) -> Vec<NotAdded> {
+pub(crate) fn missing(people: &[PeerId], invitees: Vec<e::MissingInvitee>) -> Vec<NotAdded> {
     people
         .iter()
         .filter_map(|peer| {

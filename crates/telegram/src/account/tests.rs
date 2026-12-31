@@ -432,6 +432,7 @@ async fn qr_authorization_to_dialog_history_and_restart() {
     assert_eq!(list[0].unread, 1);
     assert_eq!(list[0].top_message, MessageId(43));
     assert_eq!(list[0].read_inbox_max_id, MessageId(42));
+    account.shown.send_replace([Some(list[0].peer), None]);
     c.command(Command::History {
         request: 1,
         peer: list[0].peer,
@@ -439,6 +440,7 @@ async fn qr_authorization_to_dialog_history_and_restart() {
     })
     .await
     .unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Presence(_))));
     assert!(matches!(
         events.try_recv(),
         Ok(Event::Deleted { peer: Some(PeerId(6)), ids })
@@ -1012,6 +1014,7 @@ mod empty_channel;
 mod encrypted;
 mod forward;
 mod group_create;
+mod group_invite;
 mod history_cursor;
 mod mutations;
 mod mute;
@@ -1023,6 +1026,7 @@ mod peer_dialog;
 mod people;
 mod polls;
 mod preflight;
+mod profile;
 mod qr_time;
 mod reaction_counts;
 mod recovery_backoff;

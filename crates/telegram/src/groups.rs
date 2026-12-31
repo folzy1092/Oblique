@@ -107,6 +107,11 @@ pub enum GroupAction {
     SendReactions,
 }
 
+/// A chat without members cannot be on the screen, so zero is no answer either.
+pub(crate) fn members(count: i32) -> Option<u32> {
+    u32::try_from(count).ok().filter(|n| *n > 0)
+}
+
 fn actions<const N: usize>(flags: [(bool, GroupAction); N]) -> Box<[GroupAction]> {
     flags
         .into_iter()
@@ -287,7 +292,7 @@ impl GroupInfo {
         };
         Self::Active(GroupDetails {
             kind,
-            members: members.and_then(|count| u32::try_from(count).ok()),
+            members: members.and_then(self::members),
             role,
             protected,
             admin,

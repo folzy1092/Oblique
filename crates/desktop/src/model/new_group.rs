@@ -86,14 +86,16 @@ pub struct NewGroup {
     step: Step,
     /// Changes whenever other buttons appear, even in the same place.
     turn: u64,
-    focus: Option<Focus>,
-    chosen: Vec<Person>,
+    pub(super) focus: Option<Focus>,
+    pub(super) chosen: Vec<Person>,
     pub title: Zeroizing<String>,
-    trouble: Option<Trouble>,
+    pub(super) trouble: Option<Trouble>,
     /// How many chosen people have left the contact list.
-    gone: usize,
+    pub(super) gone: usize,
     /// The choice has changed by itself since it was last drawn.
-    unseen: bool,
+    pub(super) unseen: bool,
+    /// People who may be in the chosen existing group already.
+    pub(super) doubt: Vec<PeerId>,
     /// The answer waits in the open step and has not been drawn yet.
     unread: bool,
     sending: Option<Sending>,
@@ -105,7 +107,7 @@ pub struct NewGroup {
     /// One for each group, the oldest first.
     reports: VecDeque<Report>,
     /// The opened group which gets the keyboard back after its report.
-    returning: Option<PeerId>,
+    pub(super) returning: Option<PeerId>,
 }
 
 // The stage and counts only. Neither names nor identifiers.
@@ -131,6 +133,10 @@ impl NewGroup {
 
     pub fn is_chosen(&self, peer: PeerId) -> bool {
         self.chosen.iter().any(|person| person.peer == peer)
+    }
+
+    pub fn in_doubt(&self, peer: PeerId) -> bool {
+        self.doubt.contains(&peer)
     }
 
     pub fn busy(&self) -> bool {
@@ -255,20 +261,23 @@ impl NewGroup {
     }
 
     /// People who are no longer contacts leave the choice, visibly.
-    fn prune(&mut self, names: &HashMap<PeerId, &str>) {
+    pub(super) fn prune(&mut self, names: &HashMap<PeerId, &str>) {
         if self.busy() {
             return;
         }
         let before = self.chosen.len();
+        let mut renamed = false;
         self.chosen.retain_mut(|person| {
             let Some(name) = names.get(&person.peer) else {
                 return false;
             };
             if **name != **person.name {
                 person.name = Zeroizing::new((*name).to_owned());
+                renamed = true;
             }
             true
         });
+        self.unseen |= renamed;
         let gone = before - self.chosen.len();
         if gone > 0 {
             self.gone += gone;
@@ -545,6 +554,7 @@ impl Model {
     /// this account, if anything.
     pub fn last_advice(&mut self) -> Option<String> {
         self.drop_group();
+        self.drop_invite();
         let advice = self.with_advice(String::new());
         (!advice.is_empty()).then(|| advice.trim_start().to_owned())
     }
@@ -579,7 +589,7 @@ fn named(chosen: &[Person], missing: Vec<NotAdded>) -> Vec<(Zeroizing<String>, N
 pub fn explain(trouble: Trouble) -> String {
     match trouble {
         Trouble::Full => format!(
-            "За один раз можно выбрать не больше {MAX_GROUP_PEOPLE} человек. Остальных можно добавить позже в другом приложении Telegram."
+            "За один раз можно выбрать не больше {MAX_GROUP_PEOPLE} человек. Остальных можно добавить позже."
         ),
         Trouble::NoName => "Введите название группы.".into(),
         Trouble::Unreachable => "Группа не создана. К отмеченным людям сейчас нельзя обратиться. Уберите их из выбора или обновите контакты.".into(),

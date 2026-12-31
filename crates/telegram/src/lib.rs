@@ -16,6 +16,7 @@ pub mod dialog_mute;
 mod documents;
 mod forward;
 mod group_create;
+mod group_invite;
 mod groups;
 mod mute;
 mod mute_change;
@@ -26,6 +27,7 @@ pub use documents::{Document, DocumentKind};
 pub use group_create::{
     GroupCreation, MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, NewGroup, NotAdded, group_title,
 };
+pub use group_invite::{GroupInvitation, InviteRefusal, Invited, SHOWN_MESSAGES, invite_portion};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
@@ -38,6 +40,7 @@ pub mod people_search;
 mod poll_state;
 mod polls;
 pub use polls::PollView;
+pub mod profile;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 pub use server_clock::ServerClock;
@@ -61,7 +64,7 @@ use std::time::SystemTime;
 use once_cell as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Oblique-local slot, 1 through 100. Never a Telegram user identifier.
@@ -233,6 +236,12 @@ pub enum Command {
     Contacts {
         request: u64,
     },
+    /// Read the details of one chat once, while its details are on the screen.
+    Profile {
+        request: u64,
+        peer: PeerId,
+        ticket: std::sync::Weak<()>,
+    },
     /// Find somebody by an exact public name, or add or remove one contact.
     Person {
         request: u64,
@@ -251,6 +260,18 @@ pub enum Command {
         scope: Scope,
         people: Vec<PeerId>,
         title: String,
+        ticket: std::sync::Weak<()>,
+    },
+    /// One request of an explicitly confirmed addition: one person for an
+    /// ordinary group, up to 100 for a supergroup. The same ticket covers every
+    /// request of one confirmation, and revoking it stops those not sent yet.
+    InviteToGroup {
+        request: u64,
+        scope: Scope,
+        group: PeerId,
+        people: Vec<PeerId>,
+        /// Show the last messages of an ordinary group to the new member.
+        history: bool,
         ticket: std::sync::Weak<()>,
     },
     History {
@@ -438,6 +459,14 @@ pub enum Event {
         request: u64,
         error: Failure,
     },
+    Profile {
+        request: u64,
+        peer: PeerId,
+        result: Result<Box<profile::Profile>, Failure>,
+    },
+    /// Latest visits of people in the private chats on the screen, see
+    /// `Telegram::show`. Presentation only.
+    Presence(Vec<(PeerId, profile::Presence)>),
     /// The only answer to this request about a person.
     Person {
         request: u64,
@@ -456,6 +485,11 @@ pub enum Event {
     GroupCreation {
         request: u64,
         outcome: GroupCreation,
+    },
+    /// The only answer to one request which adds people to a group.
+    GroupInvitation {
+        request: u64,
+        outcome: GroupInvitation,
     },
     /// Presentation only. Never changes notification delivery or send options.
     DialogMute {
@@ -831,6 +865,7 @@ pub struct Telegram {
     observed: u64,
     history_seen: u64,
     login: account::LoginControl,
+    shown: Arc<watch::Sender<profile::Shown>>,
     clock: ServerClock,
     cancelling: AtomicUsize,
     events: mpsc::Receiver<Event>,
@@ -891,6 +926,7 @@ impl Telegram {
         let mut actor = account::Account::new(scope.account, vault, credentials, network, outgoing);
         actor.wake = Some(wake.clone());
         let login = actor.login.clone();
+        let shown = actor.shown.clone();
         let clock = actor.clock.clone();
         let worker = std::thread::Builder::new()
             .name("oblique-telegram".into())
@@ -920,6 +956,7 @@ impl Telegram {
             observed: 0,
             history_seen: 0,
             login,
+            shown,
             clock,
             cancelling: AtomicUsize::new(0),
             events,
@@ -932,6 +969,19 @@ impl Telegram {
         self.scope
     }
 
+    /// The chats on the screen. Only their visits are reported from now on.
+    pub fn show(&self, scope: Scope, chats: [Option<PeerId>; 2]) {
+        if scope == self.scope {
+            self.shown
+                .send_if_modified(|shown| std::mem::replace(shown, chats) != chats);
+        }
+    }
+
+    #[cfg(feature = "lab")]
+    pub fn shown(&self) -> [Option<PeerId>; 2] {
+        *self.shown.borrow()
+    }
+
     pub fn submit(&self, scope: Scope, command: Command) -> Result<(), Failure> {
         if scope != self.scope {
             return Err(Failure::Stale);
@@ -939,6 +989,7 @@ impl Telegram {
         if matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
             || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::InviteToGroup { scope: sent, .. } if *sent != scope)
         {
             return Err(Failure::Stale);
         }
@@ -1059,8 +1110,10 @@ pub enum FailureScope {
     UnreadMark(u64, PeerId),
     Removal(u64, PeerId),
     Contacts(u64),
+    Profile(PeerId, u64),
     PeerDialog(u64),
     GroupCreation(u64),
+    GroupInvitation(u64),
     Person(u64),
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
@@ -1121,10 +1174,19 @@ impl FailureScope {
                 result: Err(error),
             },
             Self::Contacts(request) => Event::ContactsFailed { request, error },
+            Self::Profile(peer, request) => Event::Profile {
+                request,
+                peer,
+                result: Err(error),
+            },
             Self::PeerDialog(request) => Event::PeerDialogFailed { request, error },
             Self::GroupCreation(request) => Event::GroupCreation {
                 request,
                 outcome: GroupCreation::failed(error),
+            },
+            Self::GroupInvitation(request) => Event::GroupInvitation {
+                request,
+                outcome: GroupInvitation::failed(error),
             },
             Self::Person(request) => Event::Person {
                 request,
@@ -1154,8 +1216,10 @@ impl Command {
             Self::MarkUnread { request, peer, .. } => FailureScope::UnreadMark(request, peer),
             Self::RemoveChat { request, peer, .. } => FailureScope::Removal(request, peer),
             Self::Contacts { request } => FailureScope::Contacts(request),
+            Self::Profile { peer, request, .. } => FailureScope::Profile(peer, request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
             Self::CreateGroup { request, .. } => FailureScope::GroupCreation(request),
+            Self::InviteToGroup { request, .. } => FailureScope::GroupInvitation(request),
             Self::Person { request, .. } => FailureScope::Person(request),
             Self::Retry(_)
             | Self::Abort(_)
@@ -1202,6 +1266,13 @@ impl Command {
                 title,
                 ..
             } => *request > 0 && group_create::valid(people, title),
+            Self::InviteToGroup {
+                request,
+                group,
+                people,
+                history,
+                ..
+            } => *request > 0 && group_invite::valid(*group, people, *history),
             Self::Person { request, ask } => *request > 0 && ask.valid(),
             Self::SubmitPassword(pass) => (1..=1024).contains(&pass.len()),
             Self::Search { query, before, .. } => {
@@ -1232,6 +1303,7 @@ impl Command {
                     && *destination != source.peer
                     && shot::valid(std::slice::from_ref(source))
             }
+            Self::Profile { request, peer, .. } => *request > 0 && peer.0 != 0,
             Self::CheckShot { rows, request, .. } => *request > 0 && shot::valid(rows),
             Self::OpenPoll {
                 request, peer, id, ..

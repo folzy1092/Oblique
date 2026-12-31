@@ -6,7 +6,7 @@ use grammers_client::tl::{Identifiable, enums as e, functions as f};
 use grammers_session::Session;
 use grammers_session::types::{PeerId as Id, UpdateState};
 use grammers_session::updates::{MessageBoxes, PrematureEndReason, UpdateAndPeers, UpdatesLike};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
 use crate::actions::{self, Targets};
@@ -36,6 +36,7 @@ pub(crate) struct Account {
     // Restoring a socket for the same session preserves its unresolved gap.
     common_retry: std::cell::Cell<Option<CommonRetry>>,
     pub(crate) login: LoginControl,
+    pub(crate) shown: Arc<watch::Sender<crate::profile::Shown>>,
     pub(crate) clock: crate::ServerClock,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -97,6 +98,7 @@ struct Connected<'a> {
     notify_defaults: crate::notify_defaults::Loaded,
     unread_marks: crate::unread_mark::Loaded,
     typing: crate::typing::Ingress,
+    presence: crate::profile::Loaded,
     reactions: crate::reaction_counts::Watches,
     poll_watch: Option<(i64, std::sync::Weak<()>)>,
     restrictions: chats::PrivateRestrictions,
@@ -109,10 +111,19 @@ struct Connected<'a> {
     recovery: recovery::Recovery,
 }
 
+/// A wait is still owed after the connection is gone.
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        self.late_waits();
+    }
+}
+
 enum Input {
     Command(Command),
     Stale(crate::FailureScope),
     Update(Box<UpdatesLike>),
+    /// Other chats are on the screen now.
+    Shown,
     Deadline,
 }
 
@@ -132,6 +143,7 @@ impl Account {
             events,
             common_retry: Default::default(),
             login: LoginControl::new(),
+            shown: Default::default(),
             clock: Default::default(),
             wake: None,
         }
@@ -473,6 +485,7 @@ impl<'a> Connected<'a> {
             notify_defaults: Default::default(),
             unread_marks: Default::default(),
             typing: Default::default(),
+            presence: crate::profile::Loaded::new(&account.shown),
             reactions: Default::default(),
             poll_watch: None,
             restrictions: Default::default(),
@@ -547,6 +560,7 @@ impl<'a> Connected<'a> {
                 }
             }).ok_or(Failure::Stopped),
             received = self.wire.next() => received.map(|x| Input::Update(Box::new(x))),
+            Ok(()) = self.presence.shown.changed() => Ok(Input::Shown),
             _ = wait_until(deadline) => Ok(Input::Deadline),
         }
     }
@@ -562,6 +576,7 @@ impl<'a> Connected<'a> {
             self.notify_defaults = Default::default();
             self.unread_marks = Default::default();
             self.typing = Default::default();
+            self.presence = crate::profile::Loaded::new(&self.account.shown);
             self.reactions = Default::default();
             self.restrictions = Default::default();
             self.calls = Default::default();
@@ -640,6 +655,7 @@ impl<'a> Connected<'a> {
     }
 
     async fn process(&mut self, input: Input) -> Result<(), Failure> {
+        self.late_waits();
         match input {
             Input::Command(cmd) => self.command(cmd).await,
             Input::Stale(scope) => {
@@ -655,11 +671,13 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Edit(..)
                     | crate::FailureScope::History(..)
                     | crate::FailureScope::Contacts(..)
+                    | crate::FailureScope::Profile(..)
                     | crate::FailureScope::Mute(..)
                     | crate::FailureScope::UnreadMark(..)
                     | crate::FailureScope::Removal(..)
                     | crate::FailureScope::PeerDialog(..)
                     | crate::FailureScope::GroupCreation(..)
+                    | crate::FailureScope::GroupInvitation(..)
                     | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
@@ -667,11 +685,20 @@ impl<'a> Connected<'a> {
                     _ => Ok(()),
                 }
             }
-            Input::Update(update) if self.auth == Auth::Authorized => self.update(update).await,
+            Input::Update(update) if self.auth == Auth::Authorized => {
+                self.presence.live = self.presence.arrived(&update);
+                let done = self.update(update).await;
+                self.presence.live = None;
+                done
+            }
             Input::Update(update) if self.auth == Auth::Qr && auth::refresh_requested(&update) => {
                 self.renew_qr().await
             }
             Input::Update(_) => Ok(()),
+            Input::Shown => match self.presence.unseen() {
+                Some(event) => self.account.emit(event).await,
+                None => Ok(()),
+            },
             Input::Deadline if self.auth == Auth::Qr => self.renew_qr().await,
             Input::Deadline => self.sync().await,
         }
@@ -707,12 +734,31 @@ impl<'a> Connected<'a> {
     }
 
     fn scoped_wait(&mut self, seconds: u32, destination: Option<PeerId>) -> Result<(), Failure> {
-        if let Some((method, peer)) = self.wire.take_wait(destination) {
-            let persisted = self.outbox.defer_rpc(method, peer, seconds);
-            self.wire.limits = self.outbox.limits().clone();
-            persisted?;
+        match self.wire.take_wait(destination) {
+            Some((method, peer)) => self.defer_rpc(method, peer, seconds),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// Nobody waits for these answers any more, so a full disk must not take
+    /// the account offline here. The limit in memory holds anyway.
+    fn late_waits(&mut self) {
+        while let Some((method, seconds)) = self.wire.late_wait() {
+            if seconds > 0 {
+                let _ = self.defer_rpc(method, None, seconds);
+            }
+        }
+    }
+
+    fn defer_rpc(
+        &mut self,
+        method: u32,
+        peer: Option<PeerId>,
+        seconds: u32,
+    ) -> Result<(), Failure> {
+        let persisted = self.outbox.defer_rpc(method, peer, seconds);
+        self.wire.limits = self.outbox.limits().clone();
+        persisted
     }
 
     async fn command(&mut self, command: Command) -> Result<(), Failure> {
@@ -816,6 +862,8 @@ impl<'a> Connected<'a> {
                 let (mut dialogs, next) =
                     chats::dialogs(&self.wire, archived, cursor, &mut self.boxes).await?;
                 let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
+                self.presence.watch(&dialogs, self.wire.session.owner()?);
+                self.visits().await?;
                 if cursor != Cursor::End {
                     self.dirty = true;
                     self.flush().await?;
@@ -861,6 +909,10 @@ impl<'a> Connected<'a> {
                 // Groups event has already invalidated the pane and cursor.
                 if self.groups.unavailable(peer) {
                     return Ok(());
+                }
+                // Before the messages, which can take much longer.
+                if let Some(presence) = self.presence.unseen() {
+                    self.account.emit(presence).await?;
                 }
                 let page = self
                     .history(peer, chats::PageRequest::History(before))
@@ -933,6 +985,28 @@ impl<'a> Connected<'a> {
                 ) => Event::ContactsFailed { request, error },
                 Err(error) => return Err(error),
             },
+            Command::Profile { peer, .. } if self.groups.unavailable(peer) => {
+                return Err(Failure::UnknownPeer);
+            }
+            Command::Profile {
+                request,
+                peer,
+                ref ticket,
+            } => {
+                let answer = crate::profile::read(&self.wire, peer, request, ticket).await;
+                self.visits().await?;
+                let answer = answer?;
+                if let Event::Profile {
+                    result: Ok(profile),
+                    ..
+                } = &answer
+                    && let crate::profile::Subject::Room(room) = &profile.subject
+                    && let Some(size) = room.members
+                {
+                    self.groups.counted(peer, size);
+                }
+                answer
+            }
             Command::Person { request, ref ask } => {
                 let answer = crate::people_search::answer(&self.wire, &mut self.contacts, ask);
                 Event::Person {
@@ -977,6 +1051,32 @@ impl<'a> Connected<'a> {
                     self.unread_marks.watch(row, stamp);
                 }
                 Event::GroupCreation { request, outcome }
+            }
+            Command::InviteToGroup {
+                request,
+                scope,
+                group,
+                ref people,
+                history,
+                ref ticket,
+            } => {
+                if scope.account != self.account.id {
+                    return Err(Failure::Stale);
+                }
+                let known = self.groups.get(group);
+                let order = crate::group_invite::Order {
+                    group,
+                    people,
+                    history,
+                    ticket,
+                };
+                let (outcome, joined) =
+                    crate::group_invite::send(&self.wire, &self.contacts, known, order).await?;
+                if let Some(event) = self.groups.joined(group, joined) {
+                    let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
+                    self.group_update(event, stamp).await?;
+                }
+                Event::GroupInvitation { request, outcome }
             }
             Command::Forward {
                 request,
@@ -1231,6 +1331,7 @@ impl<'a> Connected<'a> {
             request,
         )
         .await;
+        self.visits().await?;
         // Any page can invalidate other watches, even when the response
         // fails validation or the bounded peer filter saturates.
         let mut denied = crate::reaction_counts::Changes::default();
@@ -1255,6 +1356,15 @@ impl<'a> Connected<'a> {
             page.reactions = None;
         }
         Ok(page)
+    }
+
+    /// Collect the people from an answer before anything else is awaited.
+    async fn visits(&mut self) -> Result<(), Failure> {
+        let (people, waiting) = self.wire.statuses.take();
+        match self.presence.answer(people, waiting) {
+            Some(event) => self.account.emit(event).await,
+            None => Ok(()),
+        }
     }
 
     async fn logout(&mut self) -> Result<(), Failure> {
@@ -1313,6 +1423,9 @@ impl<'a> Connected<'a> {
             self.account.emit(event).await?;
         }
         for event in self.unread_marks.changes(&batch, stamp) {
+            self.account.emit(event).await?;
+        }
+        if let Some(event) = self.presence.changes(&batch, self.wire.waiting()) {
             self.account.emit(event).await?;
         }
         // A live packet can contain conflicting projections of the same

@@ -1,7 +1,9 @@
 //! One details view, docked when space allows and modal in a narrow window or
-//! split chat. Drawing the details of a person asks for the contact list once
-//! per connection and queues no other command. The only action opens the window
-//! which adds or removes a contact.
+//! split chat. Its own commands only read: the details of this chat, see
+//! profile.rs, and the contact list once per connection for a person. The only
+//! other actions open the window which adds or removes a contact, or the page
+//! for adding people to a group.
+mod profile;
 mod shared;
 pub(crate) use shared::dismiss as forget_filter;
 
@@ -12,6 +14,7 @@ use eframe::egui::{self, Align, Frame, Layout, RichText, ScrollArea, Sense, Ui, 
 use oblique_telegram::{
     Auth, GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits, PeerId,
 };
+use std::time::Duration;
 
 fn action_label(action: GroupAction) -> &'static str {
     use GroupAction::*;
@@ -67,18 +70,10 @@ fn summary(info: &GroupDetails) -> String {
     let Some(n) = info.members else {
         return kind.into();
     };
-    let forms = if info.kind == Broadcast {
-        ["подписчик", "подписчика", "подписчиков"]
-    } else {
-        ["участник", "участника", "участников"]
-    };
-    let form = match (n % 100, n % 10) {
-        (11..=14, _) => 2,
-        (_, 1) => 0,
-        (_, 2..=4) => 1,
-        _ => 2,
-    };
-    format!("{kind} · {n} {}", forms[form])
+    format!(
+        "{kind} · {}",
+        super::presence::members(info.kind == Broadcast, n)
+    )
 }
 
 fn card(ui: &mut Ui, p: Palette, contents: impl FnOnce(&mut Ui)) {
@@ -146,6 +141,10 @@ fn permissions(ui: &mut Ui, p: Palette, info: &GroupDetails) {
 }
 
 fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) -> bool {
+    if let Some(wait) = m.open_profile(peer, ui.input(|i| i.time)) {
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f64(wait));
+    }
     let Some(d) = m.dialog(peer) else { return true };
     let close = ui
         .allocate_ui_with_layout(
@@ -157,7 +156,9 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
     let group = d.group.as_deref();
     let hide = p.streamer.elsewhere(peer, group);
     let mut jump = None;
+    let mut again = false;
     let mut contact = None;
+    let mut invite = false;
     ScrollArea::vertical()
         .id_salt(("details", m.scope, peer))
         .auto_shrink([false, true])
@@ -197,6 +198,9 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                         }
                     }
                 }
+                if group.is_none() {
+                    profile::visit(ui, m, p, peer);
+                }
                 if d.archived || d.pinned || group.is_none() {
                     ui.colored_label(
                         p.muted,
@@ -218,8 +222,13 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 }
             });
             ui.add_space(16.);
+            again = profile::show(ui, m, p, peer, hide);
             if group.is_none() && peer.0 > 0 {
                 contact = crate::contacts::window::chat_button(ui, m, p, peer);
+                ui.add_space(8.);
+            }
+            if let Some(label) = m.invite_label(peer) {
+                invite = p.action(ui, label, false).clicked();
                 ui.add_space(8.);
             }
             // File names and links come from the hidden messages.
@@ -246,8 +255,15 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 });
             }
         });
+    if again {
+        m.request_profile(peer);
+    }
     if let Some(wish) = contact {
         crate::contacts::window::fulfil(m, peer, wish);
+    }
+    if invite {
+        m.invite.ask(peer);
+        return modal;
     }
     if let Some(id) = jump {
         shared::jump(ui.ctx(), m, peer, id);
@@ -263,7 +279,8 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) -> boo
     content(ui, m, p, peer, false)
 }
 
-pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool) {
+/// `panel` tells whether the side panel shows the details of this chat too.
+pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool, panel: bool) {
     let returning = egui::Id::unique("details-return-focus");
     let Some((peer, opener)) = m.details.take() else {
         // One frame later: until then the closed window still keeps the focus
@@ -284,6 +301,9 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
         || m.guard.pending.is_some()
         || !(m.primary == Some(peer) || (split && m.secondary == Some(peer)))
     {
+        if !panel {
+            m.profile.close();
+        }
         shared::dismiss(ctx);
         return;
     }
@@ -297,11 +317,16 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
                 .inner_margin(14),
         )
         .show(ctx, |ui| {
+            // A modal does not inherit the chat screen's style.
+            p.apply(ui);
             ui.set_width((size.x - 64.).clamp(210., 340.));
             ui.set_max_height((size.y - 64.).clamp(140., 680.));
             content(ui, m, p, peer, true)
         });
     if result.inner || result.should_close() {
+        if !panel {
+            m.profile.close();
+        }
         shared::dismiss(ctx);
         ctx.data_mut(|d| d.insert_temp(returning, Some(opener)));
         ctx.request_repaint();

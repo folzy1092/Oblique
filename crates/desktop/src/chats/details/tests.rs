@@ -1,4 +1,5 @@
 mod browsing;
+mod profile;
 
 use super::*;
 use crate::{chats, profile::Settings, theme::Mode};
@@ -89,9 +90,12 @@ fn draw(
     events: Vec<Event>,
 ) -> FullOutput {
     let output = draw_with_actions(ctx, m, s, size, events);
-    // The details of a person need the contact list, once per connection.
-    m.commands
-        .retain(|c| !matches!(c, oblique_telegram::Command::Contacts { .. }));
+    // The details of a person need the contact list, once per connection. The
+    // one request for the details themselves is tested in profile/tests.rs.
+    m.commands.retain(|command| {
+        use oblique_telegram::Command::{Contacts, Profile};
+        !matches!(command, Contacts { .. } | Profile { .. })
+    });
     assert!(m.commands.is_empty());
     output
 }
@@ -103,19 +107,26 @@ fn draw_with_actions(
     size: Vec2,
     events: Vec<Event>,
 ) -> FullOutput {
-    let mut output = ctx.run_ui(
-        egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-            focused: true,
-            events,
-            ..Default::default()
-        },
-        |ui| {
-            let p = s.theme.palette(false);
-            p.apply(ui);
-            chats::render(ui, m, s, p, &mut Default::default());
-        },
-    );
+    let input = egui::RawInput {
+        events,
+        ..Default::default()
+    };
+    draw_input(ctx, m, s, size, input)
+}
+
+fn draw_input(
+    ctx: &Context,
+    m: &mut Model,
+    s: &mut Settings,
+    size: Vec2,
+    mut input: egui::RawInput,
+) -> FullOutput {
+    input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
+    let mut output = ctx.run_ui(input, |ui| {
+        let p = s.theme.palette(false);
+        p.apply(ui);
+        chats::render(ui, m, s, p, &mut Default::default());
+    });
     output.textures_delta.clear();
     output
 }

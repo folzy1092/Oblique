@@ -125,6 +125,9 @@ pub struct TextMask {
     pub width: u32,
     pub height: u32,
     pub coverage: Vec<u8>,
+    /// The pixels of glyphs with colors of their own, such as color emoji.
+    /// They lie above the coverage. Empty if the text has no such glyph.
+    pub own: Vec<Color>,
 }
 
 /// A trusted local font backend, not a plugin or network callback. It must
@@ -297,12 +300,18 @@ fn mask(
         return Err(ShotError::Limit);
     }
     let mask = font.rasterize(text, role, max_width, max_height)?;
+    let pixels = u64::from(mask.width) * u64::from(mask.height);
+    let visible = if mask.own.is_empty() {
+        mask.coverage.iter().any(|&a| a != 0)
+    } else {
+        mask.own.len() as u64 == pixels && mask.own.iter().any(|color| color[3] != 0)
+    };
     if mask.width == 0
         || mask.height == 0
         || mask.width > max_width
         || mask.height > max_height
-        || mask.coverage.len() as u64 != u64::from(mask.width) * u64::from(mask.height)
-        || !mask.coverage.iter().any(|&a| a != 0)
+        || mask.coverage.len() as u64 != pixels
+        || !visible
     {
         return Err(ShotError::InvalidMask);
     }
@@ -574,8 +583,11 @@ fn rounded_rect(image: &mut Preview, x: u32, y: u32, width: u32, height: u32, co
 fn paint_text(image: &mut Preview, x: u32, y: u32, text: &TextMask, color: Color) {
     for dy in 0..text.height {
         for dx in 0..text.width {
-            let coverage = text.coverage[(dy * text.width + dx) as usize];
-            blend_pixel(image, x + dx, y + dy, color, coverage);
+            let at = (dy * text.width + dx) as usize;
+            blend_pixel(image, x + dx, y + dy, color, text.coverage[at]);
+            if let Some(&own) = text.own.get(at) {
+                blend_pixel(image, x + dx, y + dy, own, 255);
+            }
         }
     }
 }
@@ -620,6 +632,7 @@ fn pencil() -> TextMask {
         width: PENCIL_SIZE,
         height: PENCIL_SIZE,
         coverage,
+        own: Vec::new(),
     }
 }
 

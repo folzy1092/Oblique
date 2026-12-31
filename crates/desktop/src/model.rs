@@ -19,8 +19,10 @@ pub(crate) mod dialog_search;
 mod draft_versions;
 mod history;
 mod history_reset;
+pub(crate) mod invite;
 pub(crate) mod new_group;
 mod paired_drafts;
+pub(crate) mod profile;
 mod reaction_counts;
 mod reconnect;
 mod retention;
@@ -365,7 +367,11 @@ pub struct Model {
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
     pub contacts: contacts::Contacts,
+    /// The chats drawn in this frame.
+    pub drawn: [Option<PeerId>; 2],
+    pub profile: profile::Profiles,
     pub new_group: new_group::NewGroup,
+    pub invite: invite::Invite,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -432,7 +438,10 @@ impl Model {
             dialogs: vec![],
             indices: HashMap::new(),
             contacts: contacts::Contacts::new(scope),
+            drawn: [None; 2],
+            profile: Default::default(),
             new_group: Default::default(),
+            invite: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -770,10 +779,20 @@ impl Model {
     fn fail_action(&mut self, message: impl Into<String>) {
         self.connection_failure = None;
         crate::chats::forward::cancel(self);
-        self.shot = None;
+        crate::chats::shot::cancel(self);
         let mut message = message.into();
         if let Some(left) = crate::attachment::abandon(self) {
             message = format!("{message} {left}");
+        }
+        self.fail_notice(message);
+    }
+    /// The same failure often follows the event that has lost a copy.
+    fn fail_notice(&mut self, message: impl Into<String>) {
+        let mut message = message.into();
+        let lost = crate::chats::shot::NOT_COPIED;
+        if self.notice.as_deref().is_some_and(|s| s.contains(lost)) {
+            message.push(' ');
+            message.push_str(lost);
         }
         self.warn(message);
     }
@@ -805,7 +824,7 @@ impl Model {
         self.error &= !rest.is_empty();
         self.notice = (!rest.is_empty()).then_some(rest);
     }
-    const DOUBTS: [&str; 12] = [
+    const DOUBTS: [&str; 13] = [
         crate::chats::forward::UNCERTAIN,
         crate::chats::removal::LEAVE_UNKNOWN,
         crate::chats::removal::DELETE_UNKNOWN,
@@ -815,6 +834,7 @@ impl Model {
         crate::chats::removal::NOT_LEFT,
         new_group::UNCERTAIN,
         new_group::NOT_CREATED,
+        invite::UNCERTAIN,
         contacts::people::UNCERTAIN,
         crate::attachment::DROPPED,
         crate::attachment::UNKNOWN,
@@ -824,7 +844,14 @@ impl Model {
     }
     fn with_advice(&self, mut message: String) -> String {
         let shown = self.notice.as_deref().unwrap_or_default();
-        let settled = [new_group::CREATED, new_group::PARTLY, new_group::NO_ROOM];
+        let settled = [
+            new_group::CREATED,
+            new_group::PARTLY,
+            new_group::NO_ROOM,
+            invite::PARTIAL,
+            invite::ADDED,
+            invite::UNREAD,
+        ];
         for advice in Self::DOUBTS.into_iter().chain(settled) {
             if shown.contains(advice) && !message.contains(advice) {
                 message.push(' ');
@@ -1256,11 +1283,11 @@ impl Model {
                     crate::chats::forward::cancel(self);
                     crate::chats::removal::cancel(self);
                     crate::chats::poll::cancel(self);
-                    self.shot = None;
+                    crate::chats::shot::cancel(self);
                     if let Some(left) = crate::attachment::abandon(self)
                         && auth == Auth::Offline
                     {
-                        self.warn(left);
+                        self.fail_notice(left);
                     }
                     self.typing.clear();
                     self.incoming_call = None;
@@ -1287,7 +1314,9 @@ impl Model {
                 } else {
                     self.pages = Default::default();
                     self.suspend_contacts();
+                    self.profile.suspend();
                     self.suspend_group(auth);
+                    self.suspend_invite(auth);
                     self.change = None;
                     self.details = None;
                     self.guard = Default::default();
@@ -1358,8 +1387,10 @@ impl Model {
             Event::Contacts { request, contacts } => {
                 self.contacts_loaded(request, &contacts);
                 self.refresh_group();
+                self.refresh_invite();
             }
             Event::GroupCreation { request, outcome } => self.group_creation(request, outcome),
+            Event::GroupInvitation { request, outcome } => self.group_invitation(request, outcome),
             Event::DialogsFailed { archived, error } => {
                 let page = &mut self.pages[usize::from(archived)];
                 if *page == DialogPage::Loading {
@@ -1373,9 +1404,11 @@ impl Model {
             }
             // Offline has dropped the timelines. A late background page or
             // read receipt must not replace a failed action's warning.
-            Event::HistoryFailed { error, .. } | Event::ReadFailed { error, .. }
-                if self.auth == Auth::Offline =>
-            {
+            Event::HistoryFailed { error, .. }
+            | Event::ReadFailed { error, .. }
+            | Event::Profile {
+                result: Err(error), ..
+            } if self.auth == Auth::Offline => {
                 self.late_page_failure(error);
             }
             // A fatal failure may follow the worker's offline transition.
@@ -1414,6 +1447,12 @@ impl Model {
             Event::PeerDialog { request, dialog } => self.found_dialog(request, dialog),
             Event::PeerDialogFailed { request, error } => self.lookup_failed(request, error),
             _ if self.auth != Auth::Authorized => (),
+            Event::Presence(changes) => return self.profile.told(changes),
+            Event::Profile {
+                request,
+                peer,
+                result,
+            } => return self.profile_answered(peer, request, result),
             Event::EditChecked { peer, id, request } => {
                 crate::actions::edit_checked(self, peer, id, request)
             }
@@ -1559,7 +1598,7 @@ impl Model {
                             self.change = None;
                         }
                     }
-                    dialog.group = Some(info);
+                    dialog.group = Some(profile::keep_size(dialog.group.as_deref(), info));
                     if dialog.archived == self.archived
                         && (included != self.dialog_filter.includes(dialog)
                             || (clear_preview && !self.filter_lower.is_empty()))
@@ -1908,6 +1947,16 @@ pub mod fixture {
             missing,
         }))
     }
+    /// Everyone joins but the nameless contact, whose settings forbid it.
+    #[cfg(feature = "lab")]
+    pub fn invitation(people: &[PeerId]) -> oblique_telegram::GroupInvitation {
+        use oblique_telegram::{GroupInvitation, InviteRefusal, Invited};
+        let told = |&peer: &PeerId| match peer.0 {
+            900_002 => (peer, Invited::Missed(InviteRefusal::Privacy)),
+            _ => (peer, Invited::Added),
+        };
+        GroupInvitation::Answered(people.iter().map(told).collect())
+    }
     pub fn load_at(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId) {
         load_rows(model, dialogs, messages, peer, false);
     }
@@ -2183,6 +2232,11 @@ mod tests {
                     request: 2,
                     through: MessageId(3),
                     error,
+                },
+                Event::Profile {
+                    request: 4,
+                    peer: PeerId(1),
+                    result: Err(error),
                 },
                 Event::DialogsFailed {
                     archived: false,
