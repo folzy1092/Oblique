@@ -297,7 +297,7 @@ fn only_the_refusal_of_the_open_picture_reaches_it_and_offers_a_retry() {
     click(&ctx, &mut m, "Отмена");
     assert!(m.save_document.is_none());
     click(&ctx, &mut m, "Пейзаж.png");
-    let (second, ..) = asked(&mut m);
+    let (second, _, slow) = asked(&mut m);
     assert!(first != second && old.strong_count() == 0);
     refused(&mut m, first, Failure::Stale);
     assert!(m.notice.is_none() && shows(&ctx, &mut m, "Проверяем изображение"));
@@ -308,6 +308,8 @@ fn only_the_refusal_of_the_open_picture_reaches_it_and_offers_a_retry() {
     click(&ctx, &mut m, "Повторить");
     let (third, document, ticket) = asked(&mut m);
     assert!(third > second && ticket.strong_count() == 1);
+    // Whatever is left of the slow request must not arrive any more.
+    assert_eq!(slow.strong_count(), 0);
     refused(&mut m, second, Failure::Slow);
     fixture::deliver(&mut m, &document, &ticket);
     let stage = &m.save_document.as_ref().unwrap().stage;
@@ -407,7 +409,8 @@ fn a_text_file_is_saved_and_a_refusal_ends_only_this_save() {
     let (_dir, root) = folder();
     let path = root.join("Отчёт.txt");
     let ctx = Context::default();
-    for refusal in [Some(Failure::Slow), Some(Failure::Denied), None] {
+    let refusals = [Failure::Slow, Failure::Timeout, Failure::Denied].map(Some);
+    for refusal in refusals.into_iter().chain([None]) {
         let mut m = model();
         chosen(&ctx, &mut m, path.clone());
         until(&ctx, &mut m, |m| !m.commands.is_empty());
@@ -418,7 +421,10 @@ fn a_text_file_is_saved_and_a_refusal_ends_only_this_save() {
         if let Some(error) = refusal {
             refused(&mut m, request, error);
             assert!(m.error && m.save_document.is_none() && ticket.strong_count() == 0);
-            assert!(m.notice.unwrap().starts_with(UNSAVED));
+            let notice = m.notice.unwrap();
+            assert!(notice.starts_with(UNSAVED));
+            // The general text for a timeout warns about a change.
+            assert!(!notice.contains("Проверьте результат"), "{notice}");
             continue;
         }
         received(&mut m, document, ticket, Zeroizing::new(b"text".to_vec()));
