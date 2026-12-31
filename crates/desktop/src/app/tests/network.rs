@@ -335,6 +335,15 @@ fn the_worker_knows_which_chats_are_on_the_screen() {
         lab.draw(vec![]);
         assert_eq!(lab.app.client.as_ref().unwrap().shown(), expected);
     }
+    // No room for the second one.
+    lab.app.model.secondary = one;
+    lab.viewport = vec2(500., 700.);
+    lab.draw(vec![]);
+    assert_eq!(lab.app.client.as_ref().unwrap().shown(), [two, None]);
+    // The lock could not be saved: only «Данные скрыты» is drawn.
+    lab.app.shield = Some(AfterSave::Lock);
+    lab.draw(vec![]);
+    assert_eq!(lab.app.client.as_ref().unwrap().shown(), [None, None]);
     lab.app.client.take().unwrap().shutdown().unwrap();
     lab.app.local.take().unwrap().finish();
 }

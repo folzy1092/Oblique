@@ -489,9 +489,10 @@ async fn closed(ticket: &Weak<()>) {
     }
 }
 
-/// Failures which concern only this answer stay inside it. A wait limit is
-/// recorded by the account worker, and a lost connection is not this chat's.
-/// Closing the details frees the worker without waiting for the answer.
+/// Failures stay inside the answer, except for the end of the session. A wait
+/// limit is recorded by the account worker. The details ask on their own, so
+/// their trouble must not take the account offline: a later command finds a
+/// dead connection. Closing them frees the worker without the answer.
 pub(crate) async fn read(
     wire: &Wire,
     peer: PeerId,
@@ -506,7 +507,9 @@ pub(crate) async fn read(
         _ = closed(ticket) => Err(Failure::Stale),
     };
     let result = match result {
-        Err(error @ (Failure::Timeout | Failure::Server)) => Err(error),
+        Err(error @ (Failure::Timeout | Failure::Server | Failure::Offline | Failure::Proxy)) => {
+            Err(error)
+        }
         other => Ok(other?),
     };
     Ok(Event::Profile {

@@ -681,6 +681,79 @@ async fn a_wait_demanded_in_a_late_answer_is_respected() {
     ));
 }
 
+/// Nobody waits for that answer, so neither a full disk nor the end of the
+/// connection may turn it into trouble.
+#[tokio::test]
+async fn a_late_wait_outlives_the_connection_and_a_full_disk() {
+    for full_disk in [false, true] {
+        let vault = Arc::new(TestVault::default());
+        let (a, _rx) = account(vault.clone());
+        let mut c = known(&a, vec![]).await;
+        let (holder, answer) = oneshot::channel();
+        c.wire = slow(
+            c.wire.session.clone(),
+            vec![(f::users::GetFullUser::CONSTRUCTOR_ID, answer)],
+        );
+        let open = Arc::new(());
+        let work = c.command(request(PERSON, &open));
+        let close = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(open);
+        };
+        assert_eq!(tokio::join!(work, close).0, Err(Failure::Stale));
+        let wait = Err(RpcFailure::Other(Failure::FloodWait(900)));
+        holder.send(wait).unwrap();
+        tokio::task::yield_now().await;
+        let open = Arc::new(());
+        if full_disk {
+            vault.reject.store(true, Ordering::Relaxed);
+            // Any later input, here only a chat which has been closed.
+            let other = Input::Command(request(PERSON, &Arc::new(())));
+            assert_eq!(c.process(other).await, Err(Failure::Stale));
+        } else {
+            drop(c);
+            c = known(&a, vec![]).await;
+        }
+        assert!(matches!(
+            c.command(request(PERSON, &open)).await,
+            Err(Failure::FloodWait(_))
+        ));
+    }
+}
+
+/// The size of the chat list is news again after the details said another.
+#[tokio::test]
+async fn a_member_count_which_returns_to_the_listed_one_is_reported() {
+    let (a, _rx) = account(Arc::new(TestVault::default()));
+    let sized = |count| {
+        let mut chat = channel(74);
+        chat.participants_count = Some(count);
+        e::Chat::from(chat)
+    };
+    let mut full = about_channel(74);
+    full.participants_count = Some(125);
+    let mut c = known(&a, vec![channel_reply(full.into(), vec![sized(120)])]).await;
+    let mut dialog = row(CHANNEL.0);
+    dialog.group = Some(Arc::new(crate::GroupInfo::project(&sized(120))));
+    assert!(c.groups.watch(&[dialog]).is_none());
+    let live = |chats| {
+        let state = grammers_session::updates::State {
+            date: NOW,
+            seq: 0,
+            message_box: None,
+        };
+        let update = t::UpdateChannel { channel_id: 74 }.into();
+        (vec![(update, state)], vec![], chats)
+    };
+    // The number of another chat may be impossible.
+    let mut strange = channel(74);
+    strange.id = -1;
+    let same = live(vec![strange.into(), sized(120)]);
+    assert!(c.groups.changes(&same, 5).is_none());
+    c.command(request(CHANNEL, &Arc::new(()))).await.unwrap();
+    assert!(c.groups.changes(&same, 5).is_some());
+}
+
 /// Details and the checks before forwarding use the same method, so a wait
 /// after the one holds back the other, also after a restart.
 #[tokio::test]
@@ -796,6 +869,8 @@ async fn no_refusal_costs_the_connection() {
         Failure::Denied,
         Failure::Timeout,
         Failure::Server,
+        Failure::Offline,
+        Failure::Proxy,
         Failure::FloodWait(30),
         // Still waiting: the server is not asked again.
         Failure::FloodWait(30),
@@ -817,7 +892,7 @@ async fn no_refusal_costs_the_connection() {
             ),
             (f::users::GetFullUser::CONSTRUCTOR_ID, Ok(true.to_bytes())),
         ];
-        script.extend(failures[..4].iter().map(|&failure| {
+        script.extend(failures[..6].iter().map(|&failure| {
             (
                 f::users::GetFullUser::CONSTRUCTOR_ID,
                 Err(RpcFailure::Other(failure)),

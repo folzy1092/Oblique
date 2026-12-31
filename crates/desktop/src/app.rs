@@ -640,6 +640,12 @@ impl App {
         }
         ctx.request_repaint();
     }
+    /// Only visits of people on the screen may wake the window.
+    fn tell_drawn(&self) {
+        if let Some(client) = &self.client {
+            client.show(self.model.scope, self.model.drawn);
+        }
+    }
     fn shield_ui(&mut self, ui: &mut Ui, action: AfterSave) {
         egui::CentralPanel::default().show(ui,|ui| {
             ui.vertical_centered(|ui| {
@@ -1967,7 +1973,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         crate::streamer::Streamer::cover(&ctx);
+        self.model.drawn = [None; 2];
         if self.pending.is_some() || self.protection.is_some() || self.joining {
+            self.tell_drawn();
             // A panicking worker may not get to issue a repaint.
             ctx.request_repaint_after(Duration::from_millis(150));
             egui::CentralPanel::default().show(ui, |ui| {
@@ -1976,6 +1984,7 @@ impl eframe::App for App {
             return;
         }
         if let Some(action) = self.shield {
+            self.tell_drawn();
             self.shield_ui(ui, action);
             return;
         }
@@ -2222,13 +2231,7 @@ impl eframe::App for App {
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.model.request_notify_defaults();
-        if let Some(client) = &self.client {
-            let shown = match self.page {
-                Page::Chats => [self.model.primary, self.model.secondary],
-                _ => [None; 2],
-            };
-            client.show(self.model.scope, shown);
-        }
+        self.tell_drawn();
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);

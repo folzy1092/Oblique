@@ -354,6 +354,8 @@ pub struct Model {
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
     pub contacts: contacts::Contacts,
+    /// The chats drawn in this frame.
+    pub drawn: [Option<PeerId>; 2],
     pub profile: profile::Profiles,
     pub filter: String,
     filter_lower: String,
@@ -417,6 +419,7 @@ impl Model {
             dialogs: vec![],
             indices: HashMap::new(),
             contacts: contacts::Contacts::new(scope),
+            drawn: [None; 2],
             profile: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),

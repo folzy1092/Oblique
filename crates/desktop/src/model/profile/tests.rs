@@ -20,7 +20,11 @@ fn model() -> Model {
 
 /// Draw the details until the pause before a request is over.
 fn stay(m: &mut Model, peer: PeerId) {
-    for now in [0., PAUSE] {
+    stay_from(m, peer, 0.);
+}
+
+fn stay_from(m: &mut Model, peer: PeerId, start: f64) {
+    for now in [start, start + PAUSE] {
         m.open_profile(peer, now);
     }
 }
@@ -307,26 +311,26 @@ fn a_quick_return_shows_the_same_answer_and_then_it_is_forgotten() {
 fn a_recent_answer_leaves_memory_in_time() {
     let mut m = model();
     m.primary = Some(HERE);
-    let recent = |m: &mut Model| {
-        stay(m, HERE);
+    let recent = |m: &mut Model, start: f64| {
+        stay_from(m, HERE, start);
         let (request, _) = asked(m, HERE);
         m.ingest(SCOPE, answer(HERE, request, Ok(person(HERE))));
-        m.open_profile(HERE, 1.);
+        m.open_profile(HERE, start + 1.);
         m.profile.close();
         assert!(!m.profile.recent.is_empty());
     };
-    recent(&mut m);
+    recent(&mut m, 0.);
     assert_eq!(m.settle_profile(true, 2.), Some(REUSE - 1.));
     assert_eq!(m.settle_profile(true, 1. + REUSE), None);
     assert!(m.profile.recent.is_empty());
-    recent(&mut m);
+    recent(&mut m, 20.);
     m.profile.forget();
     assert!(m.profile.recent.is_empty());
     // Access was lost while another chat was open.
-    recent(&mut m);
+    recent(&mut m, 40.);
     let index = m.indices[&HERE];
     m.dialogs[index].group = Some(GroupInfo::Unavailable.into());
-    m.open_profile(HERE, 2.);
+    m.open_profile(HERE, 42.);
     assert!(m.profile.recent.is_empty() && !ready(&m, HERE));
 }
 
@@ -382,4 +386,38 @@ fn the_newest_size_wins_and_a_missing_one_changes_nothing() {
         assert_eq!(size(&m), Some(expected[1]));
         old = request;
     }
+}
+
+/// The answers come after the chats have been left again.
+#[test]
+fn going_to_and_fro_with_a_slow_server_does_not_repeat_the_requests() {
+    let mut m = model();
+    let mut asked = vec![];
+    let mut now = 0.;
+    for visit in 0..20 {
+        let peer = [HERE, THERE][visit % 2];
+        for _ in 0..14 {
+            m.open_profile(peer, now);
+            now += 0.05;
+        }
+        for command in std::mem::take(&mut m.commands) {
+            let Command::Profile { request, peer, .. } = command else {
+                panic!("expected only requests for details")
+            };
+            asked.push((peer, now));
+            // The worker is free again as soon as the chat is left.
+            m.profile.close();
+            m.ingest(SCOPE, answer(peer, request, Err(Failure::Stale)));
+        }
+    }
+    for peer in [HERE, THERE] {
+        let times: Vec<_> = asked.iter().filter(|a| a.0 == peer).map(|a| a.1).collect();
+        assert!(times.len() >= 2 && times.is_sorted_by(|a, b| b - a > REUSE - 0.8));
+    }
+    // A new connection may ask at once.
+    m.ingest(SCOPE, Event::Auth(Auth::Offline));
+    m.ingest(SCOPE, Event::Auth(Auth::Authorized));
+    m.commands.clear();
+    stay_from(&mut m, HERE, now);
+    self::asked(&mut m, HERE);
 }

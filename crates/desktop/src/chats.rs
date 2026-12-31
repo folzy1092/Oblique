@@ -1381,6 +1381,7 @@ fn pane(
 ) -> Option<Route> {
     let p = style.palette;
     let mut route = None;
+    m.drawn[usize::from(secondary)] = Some(peer);
     let title = m.dialog(peer).map(|d| {
         let hide = p.streamer.elsewhere(peer, d.group.as_deref());
         hide.name(&d.title).to_owned()

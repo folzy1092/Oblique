@@ -143,8 +143,12 @@ impl Drop for Call {
         let (method, late) = (self.method, self.late.clone());
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                if let Err(RpcFailure::Other(Failure::FloodWait(seconds))) = reply.await {
-                    let _ = late.send((method, seconds, Instant::now()));
+                match reply.await {
+                    Err(RpcFailure::Other(Failure::FloodWait(seconds))) => {
+                        let _ = late.send((method, seconds, Instant::now()));
+                    }
+                    Ok(body) => drop(Zeroizing::new(body)),
+                    Err(_) => (),
                 }
             });
         }

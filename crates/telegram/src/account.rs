@@ -110,6 +110,13 @@ struct Connected<'a> {
     recovery: recovery::Recovery,
 }
 
+/// A wait is still owed after the connection is gone.
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        self.late_waits();
+    }
+}
+
 enum Input {
     Command(Command),
     Stale(crate::FailureScope),
@@ -625,11 +632,7 @@ impl<'a> Connected<'a> {
     }
 
     async fn process(&mut self, input: Input) -> Result<(), Failure> {
-        while let Some((method, seconds)) = self.wire.late_wait() {
-            if seconds > 0 {
-                self.defer_rpc(method, None, seconds)?;
-            }
-        }
+        self.late_waits();
         match input {
             Input::Command(cmd) => self.command(cmd).await,
             Input::Stale(scope) => {
@@ -693,6 +696,16 @@ impl<'a> Connected<'a> {
         match self.wire.take_wait(destination) {
             Some((method, peer)) => self.defer_rpc(method, peer, seconds),
             None => Ok(()),
+        }
+    }
+
+    /// Nobody waits for these answers any more, so a full disk must not take
+    /// the account offline here. The limit in memory holds anyway.
+    fn late_waits(&mut self) {
+        while let Some((method, seconds)) = self.wire.late_wait() {
+            if seconds > 0 {
+                let _ = self.defer_rpc(method, None, seconds);
+            }
         }
     }
 
@@ -941,7 +954,17 @@ impl<'a> Connected<'a> {
             } => {
                 let answer = crate::profile::read(&self.wire, peer, request, ticket).await;
                 self.visits().await?;
-                answer?
+                let answer = answer?;
+                if let Event::Profile {
+                    result: Ok(profile),
+                    ..
+                } = &answer
+                    && let crate::profile::Subject::Room(room) = &profile.subject
+                    && let Some(size) = room.members
+                {
+                    self.groups.counted(peer, size);
+                }
+                answer
             }
             Command::Person { request, ref ask } => {
                 let answer = crate::people_search::answer(&self.wire, &mut self.contacts, ask);

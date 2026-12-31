@@ -28,6 +28,9 @@ pub struct Profiles {
     unanswered: Option<u64>,
     shown: Option<Details>,
     recent: Vec<Details>,
+    /// When each chat was last asked about on its own. A slow answer may come
+    /// after the chat has been left, and must not be asked for on every return.
+    asked: Vec<(PeerId, f64)>,
 }
 
 pub struct Details {
@@ -105,6 +108,7 @@ impl Profiles {
     pub(super) fn suspend(&mut self) {
         self.forget();
         self.unanswered = None;
+        self.asked = Vec::new();
         self.presence = HashMap::new();
     }
 }
@@ -129,11 +133,14 @@ impl Model {
         }
         if profiles.details(peer).is_none() {
             profiles.close();
+            profiles.asked.retain(|(_, at)| at + REUSE > now);
+            let asked = profiles.asked.iter().find(|(asked, _)| *asked == peer);
+            let next = asked.map_or(now, |(_, at)| at + REUSE).max(now + PAUSE);
             let known = |details: &Details| details.peer == peer && details.fresh(now);
             profiles.shown = Some(match profiles.recent.iter().position(known) {
                 Some(index) => profiles.recent.swap_remove(index),
                 None => Details {
-                    pending: Some(Pending::Planned(now + PAUSE)),
+                    pending: Some(Pending::Planned(next)),
                     ..Details::new(peer)
                 },
             });
@@ -144,7 +151,11 @@ impl Model {
                 details.until.get_or_insert(now + REUSE);
             }
             Some(Pending::Planned(at)) if at > now => return Some(at - now),
-            Some(Pending::Planned(_)) => self.send_profile(),
+            Some(Pending::Planned(_)) => {
+                if self.send_profile() {
+                    self.profile.asked.push((peer, now));
+                }
+            }
             Some(Pending::Sent { .. }) => (),
         }
         None
@@ -163,24 +174,28 @@ impl Model {
         }
     }
 
-    fn send_profile(&mut self) {
+    /// False if the worker still has an earlier request.
+    fn send_profile(&mut self) -> bool {
         let profiles = &mut self.profile;
-        if let Some(details) = &mut profiles.shown
-            && profiles.unanswered.is_none()
-        {
-            profiles.issued += 1;
-            profiles.unanswered = Some(profiles.issued);
-            let ticket = Arc::new(());
-            self.commands.push(Command::Profile {
-                request: profiles.issued,
-                peer: details.peer,
-                ticket: Arc::downgrade(&ticket),
-            });
-            details.pending = Some(Pending::Sent {
-                request: profiles.issued,
-                _ticket: ticket,
-            });
+        let Some(details) = &mut profiles.shown else {
+            return false;
+        };
+        if profiles.unanswered.is_some() {
+            return false;
         }
+        profiles.issued += 1;
+        profiles.unanswered = Some(profiles.issued);
+        let ticket = Arc::new(());
+        self.commands.push(Command::Profile {
+            request: profiles.issued,
+            peer: details.peer,
+            ticket: Arc::downgrade(&ticket),
+        });
+        details.pending = Some(Pending::Sent {
+            request: profiles.issued,
+            _ticket: ticket,
+        });
+        true
     }
 
     pub(super) fn profile_answered(
