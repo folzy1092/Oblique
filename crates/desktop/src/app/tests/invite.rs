@@ -545,7 +545,7 @@ fn switching_the_account_revokes_at_once_and_loses_no_result() {
     lab.app.switch(&ctx, 7);
     assert!(ticket.strong_count() == 0 && lab.app.pending.is_none());
     let notice = |lab: &Lab| lab.app.model.notice.clone().unwrap_or_default();
-    assert!(notice(&lab).contains("Дождитесь ответа Telegram"));
+    assert!(notice(&lab).contains("дождитесь ответа Telegram"));
     let reason = Invited::Missed(InviteRefusal::Privacy);
     let told = vec![(PeerId(900_001), reason)];
     answer(&mut lab, GroupInvitation::Answered(told));

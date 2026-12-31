@@ -40,6 +40,9 @@ pub(crate) fn begin(ctx: &egui::Context, m: &mut Model, peer: PeerId, id: Messag
         }
         return;
     }
+    if m.waits_for(peer, id).is_some() {
+        return;
+    }
     let ticket = Arc::new(());
     let request = m.copy_link(peer, id, Arc::downgrade(&ticket));
     m.message_link = Some(PendingLink {
@@ -56,9 +59,15 @@ pub(crate) fn cancel(m: &mut Model) {
 
 /// The clipboard may already hold something from the other window.
 pub(crate) fn interrupt(m: &mut Model) {
-    if m.message_link.take().is_some() {
-        m.warn("Ссылка не скопирована: действие прервано до ответа Telegram.");
+    if let Some(told) = cut_off(m) {
+        m.warn(told);
     }
+}
+
+/// Returns what the person has to know about it.
+pub(crate) fn cut_off(m: &mut Model) -> Option<&'static str> {
+    let pending = m.message_link.take();
+    pending.map(|_| "Ссылка не скопирована: действие прервано до ответа Telegram.")
 }
 
 /// Another window or Escape takes the press back, even if this window has the

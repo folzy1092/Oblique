@@ -27,6 +27,7 @@ use crate::{
 mod channel_updates;
 mod chat_removal;
 mod common_updates;
+mod global_search;
 mod login;
 mod recovery;
 pub(crate) use login::LoginControl;
@@ -47,6 +48,7 @@ pub(crate) struct Account {
     pub(crate) sharing: crate::sharing::Loaded,
     faces: crate::faces::Loaded,
     sounds: crate::sounds::Loaded,
+    signed: crate::authors::Signed,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -116,6 +118,8 @@ struct Connected<'a> {
     presence: crate::profile::Loaded,
     reactions: crate::reaction_counts::Watches,
     poll_watch: Option<(i64, std::sync::Weak<()>)>,
+    global_search: Option<global_search::ActiveGlobalSearch>,
+    global_search_serial: Option<(crate::Scope, u64)>,
     restrictions: chats::PrivateRestrictions,
     calls: crate::calls::Monitor,
     targets: Targets,
@@ -167,6 +171,7 @@ impl Account {
             sharing: Default::default(),
             faces: Default::default(),
             sounds: Default::default(),
+            signed: Default::default(),
             wake: None,
         }
     }
@@ -266,6 +271,8 @@ impl Account {
         // Connections in a row which have broken soon.
         let mut broken = 0u32;
         let mut issued = 0u64;
+        // The window was told that the connection comes back by itself.
+        let mut repairing = false;
         let mut lane = Lane::new(&self.wanted, self.events.clone(), self.wake.clone());
         self.emit(Event::Auth(Auth::Offline)).await?;
         loop {
@@ -339,6 +346,7 @@ impl Account {
                         }
                         Err(Failure::Revoked) => {
                             rejected = true;
+                            repairing = false;
                             self.emit(Event::Auth(Auth::RestoreRejected)).await?;
                             Err(Failure::Revoked)
                         }
@@ -348,6 +356,7 @@ impl Account {
                 Ok(Input::Command(Command::Reauthorize)) if live.is_none() && rejected => {
                     rejected = false;
                     refused = false;
+                    repairing = false;
                     attempts = 0;
                     repairs = Repairs::default();
                     reconnect = None;
@@ -365,6 +374,7 @@ impl Account {
                 Ok(Input::Command(Command::Disconnect)) if self.login.finish().is_ok() => {
                     rejected = false;
                     refused = false;
+                    repairing = false;
                     reconnect = None;
                     attempts = 0;
                     repairs = Repairs::default();
@@ -397,6 +407,8 @@ impl Account {
                         Err(Failure::State)
                     }
                 }
+                // Whatever a request holds is boxed. Unoptimised code copies the
+                // future of this loop from frame to frame.
                 Ok(input) => match live.as_mut() {
                     Some(c) if c.auth != Auth::Authorized => {
                         in_flight = matches!(
@@ -408,9 +420,9 @@ impl Account {
                                     | Command::SubmitPassword(_)
                             )
                         ) || c.auth == Auth::Qr;
-                        self.login.interruptible(c.process(input)).await
+                        self.login.interruptible(Box::pin(c.process(input))).await
                     }
-                    Some(c) => lane.beside(c.process(input)).await,
+                    Some(c) => lane.beside(Box::pin(c.process(input))).await,
                     None => {
                         // This was rejected locally, without a connection
                         // attempt. Keep the existing retry deadline.
@@ -425,6 +437,7 @@ impl Account {
             // one Authorized before processing the next queued command.
             if !was_authorized && live.as_ref().is_some_and(|c| c.auth == Auth::Authorized) {
                 issued = issued.checked_add(1).ok_or(Failure::Stopped)?;
+                repairing = false;
                 repairs.online(Instant::now());
             }
             if self.login.cancelled()
@@ -437,6 +450,7 @@ impl Account {
                 restore_wait = wait.and_then(wait_over).or(restore_wait);
                 attempts = 0;
                 reconnect = None;
+                repairing = false;
                 continue;
             }
             if let Err(failure) = result {
@@ -530,7 +544,12 @@ impl Account {
                     // The window learns what follows together with the failure.
                     self.tell(Link::offline(reconnect, restore_wait, left, refused));
                 }
-                if lost {
+                if lost && authorized && reconnect.is_some() {
+                    repairing = true;
+                    self.emit(Event::Repairing).await?;
+                } else if lost || repairing && live.is_none() && reconnect.is_none() {
+                    // Nothing more happens by itself.
+                    repairing = false;
                     self.emit(Event::Auth(Auth::Offline)).await?;
                 }
                 if unconfirmed {
@@ -591,6 +610,7 @@ fn passing(error: Failure) -> bool {
 impl<'a> Connected<'a> {
     fn new(account: &'a Account, mut wire: Wire, outbox: Outbox) -> Self {
         wire.limits = outbox.limits().clone();
+        account.sharing.invalidate_search_freshness();
         Self {
             account,
             wire,
@@ -617,6 +637,8 @@ impl<'a> Connected<'a> {
             presence: crate::profile::Loaded::new(&account.shown),
             reactions: Default::default(),
             poll_watch: None,
+            global_search: None,
+            global_search_serial: None,
             restrictions: Default::default(),
             calls: Default::default(),
             targets: Targets::default(),
@@ -716,6 +738,8 @@ impl<'a> Connected<'a> {
 
     async fn transition(&mut self, state: Auth) -> Result<(), Failure> {
         if state != Auth::Authorized {
+            self.global_search = None;
+            self.global_search_serial = None;
             self.reads = ReadBarrier::default();
             self.targets = Targets::default();
             self.cursors = Default::default();
@@ -739,6 +763,7 @@ impl<'a> Connected<'a> {
             self.account.sharing.clear();
             self.account.faces.clear();
             self.account.sounds.clear();
+            self.account.signed.clear();
         }
         if state != Auth::Code {
             self.challenge = None;
@@ -761,6 +786,7 @@ impl<'a> Connected<'a> {
     }
 
     async fn authorize(&mut self, proof: Proof) -> Result<(), Failure> {
+        self.account.sharing.invalidate_search_freshness();
         self.verifying_login = !matches!(proof, Proof::Restore);
         self.account.login.check()?;
         let (owner, premium) = auth::verify(&self.wire, proof, &self.account.login).await?;
@@ -844,6 +870,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::GroupInvitation(..)
                     | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..)
+                    | crate::FailureScope::GlobalSearch(..)
                     | crate::FailureScope::Answered(..)
                     | crate::FailureScope::Folders(..)
                     | crate::FailureScope::FolderChats(..) => {
@@ -925,7 +952,9 @@ impl<'a> Connected<'a> {
         }
         chats::check_socket_update(&update, &mut self.restrictions)?;
         channel_updates::socket(&self.boxes, &mut update, &mut self.inboxes)?;
-        if let Some(batch) = self.recovery.process(&mut self.boxes, *update)? {
+        let batch = self.recovery.process(&mut self.boxes, *update)?;
+        self.global_search_sync_barrier().await?;
+        if let Some(batch) = batch {
             self.batch(batch, observed, stamp, None, Default::default())
                 .await?;
         }
@@ -1275,6 +1304,39 @@ impl<'a> Connected<'a> {
                     messages,
                 }
             }
+            Command::StartGlobalSearch {
+                scope,
+                search,
+                request,
+                ref query,
+                include_archive,
+                ref ticket,
+            } => {
+                return self
+                    .start_global_search(scope, search, request, query, include_archive, ticket)
+                    .await;
+            }
+            Command::ContinueGlobalSearch {
+                scope,
+                search,
+                request,
+                retry,
+                ref ticket,
+            } => {
+                return self
+                    .continue_global_search(scope, search, request, retry, ticket)
+                    .await;
+            }
+            Command::CancelGlobalSearch {
+                scope,
+                search,
+                request,
+                ref ticket,
+            } => {
+                return self
+                    .cancel_global_search(scope, search, request, ticket)
+                    .await;
+            }
             Command::SearchContext {
                 peer,
                 request,
@@ -1593,11 +1655,17 @@ impl<'a> Connected<'a> {
                 peer,
                 removal,
                 ref ticket,
-            } => Event::ChatRemoved {
-                request,
-                peer,
-                result: Ok(self.remove_chat(peer, removal, ticket).await?),
-            },
+            } => {
+                let removed = self.remove_chat(peer, removal, ticket).await?;
+                if removed {
+                    self.global_search_revoke_peer(peer).await?;
+                }
+                Event::ChatRemoved {
+                    request,
+                    peer,
+                    result: Ok(removed),
+                }
+            }
             Command::Archive { peer, archived } => {
                 actions::archive(&self.wire, peer, archived).await?
             }
@@ -1769,9 +1837,18 @@ impl<'a> Connected<'a> {
 
     async fn sharing(&mut self) -> Result<(), Failure> {
         let sharing = self.account.sharing.answer(&self.wire.sharing);
+        self.global_search_sync_barrier().await?;
         let sounds = self.account.sounds.answer(&self.wire.sounds);
         let faces = self.account.faces.answer(&self.wire.faces);
-        for event in sharing.into_iter().chain(sounds).chain(faces) {
+        let seen = self.wire.seen.answer();
+        let unsigned = self.account.signed.answer(&mut self.targets.names);
+        if self.global_search.is_some() {
+            let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+            self.global_search_recheck(owner).await?;
+        }
+        let news = sharing.into_iter().chain(sounds).chain(faces);
+        for event in news.chain(seen).chain(unsigned) {
+            self.global_search_peer_event(&event).await?;
             self.account.emit(event).await?;
         }
         Ok(())
@@ -1816,6 +1893,7 @@ impl<'a> Connected<'a> {
         event: Event,
         stamp: crate::mute::Stamp,
     ) -> Result<(), Failure> {
+        self.global_search_peer_event(&event).await?;
         self.mutes.groups(&event, stamp);
         self.targets.edit_permissions(&event);
         self.unread_marks.groups(&event, stamp);
@@ -1837,7 +1915,9 @@ impl<'a> Connected<'a> {
         self.typing.inspect(users, observed.map(|(date, _)| date));
         chats::cache(&self.wire, users, chats).await?;
         self.targets.names.learn(users, chats);
-        if let Some(event) = self.account.faces.answer(&self.wire.faces) {
+        let faces = self.account.faces.answer(&self.wire.faces);
+        let unsigned = self.account.signed.answer(&mut self.targets.names);
+        for event in faces.into_iter().chain(unsigned) {
             self.account.emit(event).await?;
         }
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
@@ -1873,7 +1953,14 @@ impl<'a> Connected<'a> {
             self.account.emit(event).await?;
         }
         let lines = batch.0.iter().map(|(update, _)| update);
-        if let Some(event) = self.account.sharing.changes(lines.clone()) {
+        if let Some(event) = self.account.sharing.changes(
+            lines.clone(),
+            observed.is_some()
+                && recovered.is_none()
+                && self.wire.waiting() == 0
+                && !self.search_sync_uncertain(),
+        ) {
+            self.global_search_peer_event(&event).await?;
             self.account.emit(event).await?;
         }
         if let Some(event) = self.account.sounds.changes(lines.clone()) {
@@ -1883,6 +1970,9 @@ impl<'a> Connected<'a> {
             self.account.emit(Event::Elsewhere(date)).await?;
         }
         chats::impose_limits(&mut batch.0, &self.restrictions);
+        self.global_search_restrictions(batch.0.iter().map(|(update, _)| update))
+            .await?;
+        self.global_search_recheck(owner).await?;
         let mut counts = crate::reaction_counts::Changes::default();
         self.reactions
             .retain(|p| self.typing.allows(p.0), &mut counts);
@@ -1945,6 +2035,16 @@ impl<'a> Connected<'a> {
                 }
                 ReadChannelInbox(u) => {
                     self.channel_inbox(u).await?;
+                    continue;
+                }
+                ReadHistoryOutbox(u) => {
+                    self.wire.seen.learn(chats::peer_id(&u.peer)?, u.max_id)?;
+                    continue;
+                }
+                ReadChannelOutbox(u) => {
+                    self.wire
+                        .seen
+                        .learn(channel_peer(u.channel_id)?, u.max_id)?;
                     continue;
                 }
                 DialogPinned(u) => {
@@ -2059,6 +2159,9 @@ impl<'a> Connected<'a> {
         for event in counts.events(false) {
             self.account.emit(event).await?;
         }
+        if let Some(event) = self.wire.seen.answer() {
+            self.account.emit(event).await?;
+        }
         self.name_unlisted().await?;
         // After the messages, because this already knows which of them are
         // deleted again. Their chats must not move up.
@@ -2073,11 +2176,8 @@ impl<'a> Connected<'a> {
         &self,
         read: grammers_client::tl::types::UpdateReadChannelInbox,
     ) -> Result<(), Failure> {
-        let peer = channel_id(read.channel_id)
-            .and_then(Id::bot_api_dialog_id)
-            .ok_or(Failure::Protocol)?;
-        self.inbox(PeerId(peer), read.max_id, read.still_unread_count)
-            .await
+        let peer = channel_peer(read.channel_id)?;
+        self.inbox(peer, read.max_id, read.still_unread_count).await
     }
 
     async fn inbox(&self, peer: PeerId, max_id: i32, unread: i32) -> Result<(), Failure> {
@@ -2102,6 +2202,7 @@ impl<'a> Connected<'a> {
         if messages.len() > 10_000 || messages.iter().any(|id| *id <= 0) {
             return Err(Failure::Protocol);
         }
+        self.global_search_deleted(peer, &messages).await?;
         self.targets.deleted(peer, &messages);
         self.reactions.deleted(peer, &messages);
         self.account
@@ -2168,6 +2269,7 @@ impl<'a> Connected<'a> {
     }
 
     async fn reset_history(&mut self, peer: Option<PeerId>) -> Result<(), Failure> {
+        self.global_search_reset().await?;
         self.reads.reset(peer)?;
         self.targets.reset_history(peer);
         self.folder_metadata.history_reset(peer);
@@ -2183,6 +2285,7 @@ impl<'a> Connected<'a> {
 
     async fn recover(&mut self) -> Result<(), Failure> {
         self.recovery.defer_early(&mut self.boxes, Instant::now());
+        self.global_search_sync_barrier().await?;
         let mut recovered = None;
         let incoming;
         let mut batch = if let Some(request) = self.boxes.get_difference()
@@ -2298,6 +2401,7 @@ impl<'a> Connected<'a> {
                             self.next_difference = Instant::now() + Duration::from_millis(250);
                             return Ok(());
                         }
+                        self.wire.seen.learn(peer, dialog.read_outbox_max_id)?;
                         self.reset_history(Some(peer)).await?;
                         self.inboxes.reset(channel, pts);
                         self.inbox(peer, dialog.read_inbox_max_id, dialog.unread_count)
@@ -2349,6 +2453,11 @@ impl<'a> Connected<'a> {
         )
         .await
     }
+}
+
+fn channel_peer(id: i64) -> Result<PeerId, Failure> {
+    let id = channel_id(id).and_then(Id::bot_api_dialog_id);
+    id.map(PeerId).ok_or(Failure::Protocol)
 }
 
 #[cfg(test)]

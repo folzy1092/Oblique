@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Who a history row belongs to and how its bubble ends. MawGram 005e8da8,
-//! Element::computeIsAttachToPrevious, Message::hasFromName and
+//! Element::computeIsAttachToPrevious, Message::hasFromName, hasFromPhoto and
 //! Message::countMessageRounding. For drawing only: nothing here can address
 //! a request, and a forwarded message's hidden origin is never looked up.
-use crate::{Author, Brief, Byline, MessageId, PeerId, RowEnd, chats::peer_id};
+use crate::{Author, Brief, Byline, MessageId, PeerId, Portrait, RowEnd, chats::peer_id};
 use grammers_client::tl::{enums as e, types as t};
 use grammers_session::updates::UpdatesLike;
 use std::{
-    collections::{HashMap, hash_map::DefaultHasher},
+    cell::RefCell,
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::Arc,
 };
@@ -30,6 +31,34 @@ pub(crate) struct Names {
     /// The people of packets with a service message. It can wait in the message
     /// box until a later packet, which describes others.
     packets: HashMap<(PeerId, i32), Arc<[Named]>>,
+    /// What the latest answers say about channels, until the account worker
+    /// collects it: whether they show who writes.
+    channels: HashMap<PeerId, bool>,
+}
+
+/// The channels which have shown who writes their posts. The window can hold
+/// such posts longer than a connection, so this outlives the names.
+#[derive(Default)]
+pub(crate) struct Signed(RefCell<HashSet<PeerId>>);
+
+impl Signed {
+    /// Those which have stopped.
+    pub(crate) fn answer(&self, names: &mut Names) -> Option<crate::Event> {
+        let mut signed = self.0.borrow_mut();
+        let mut stopped = vec![];
+        for (channel, shows) in std::mem::take(&mut names.channels) {
+            if shows {
+                signed.insert(channel);
+            } else if signed.remove(&channel) {
+                stopped.push((channel, names.who(Some(channel), None)));
+            }
+        }
+        (!stopped.is_empty()).then_some(crate::Event::Unsigned(stopped))
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.take();
+    }
 }
 
 /// A person and the name.
@@ -94,6 +123,14 @@ impl Names {
             };
             if let Some(id) = chat_id(chat) {
                 self.add(id, title, "", color, profiles);
+                let broadcast = match chat {
+                    e::Chat::Channel(c) => c.broadcast,
+                    e::Chat::ChannelForbidden(c) => c.broadcast,
+                    _ => false,
+                };
+                if broadcast {
+                    self.channels.insert(id, profiles);
+                }
             }
         }
     }
@@ -338,6 +375,20 @@ impl Names {
             foreign.is_some_and(|f| !(f.imported && origin == Some(peer)))
         };
         let speaker = self.who(sender, hidden);
+        // Message::hasFromPhoto.
+        let beside = if m.post {
+            !hiding
+        } else if peer.0 == VERIFY_CODES || foreign.is_some() && [owner, REPLIES].contains(&peer.0)
+        {
+            !outgoing
+        } else {
+            guest || !m.out && !direct
+        };
+        let portrait = match sender {
+            _ if !beside => Portrait::None,
+            Some(id) => Portrait::Of(id),
+            None => Portrait::Hidden,
+        };
         // HistoryItem::toPreview. A chat with one person needs no name.
         let mixed = [owner, VERIFY_CODES].contains(&peer.0) && foreign.is_some();
         let brief = if hiding || direct && !guest && !mixed {
@@ -367,6 +418,8 @@ impl Names {
             group,
             author: shown.then(|| speaker.clone()),
             speaker: Some(speaker),
+            portrait,
+            own: (m.out != outgoing).then_some(outgoing),
             brief,
             end: end(m),
         }

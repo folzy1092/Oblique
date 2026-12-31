@@ -192,6 +192,11 @@ pub(in crate::model) fn written(row: &mut Dialog, clock: &ServerClock) {
         9 => Who::You,
         _ => Who::Nobody,
     };
+    // Nobody has read the first of these two.
+    if let ahead @ 0..=1 = 9 - row.peer.0 {
+        row.head.outgoing = true;
+        row.head.id = Some(MessageId(row.top_message.0 - 3 + ahead as i32));
+    }
 }
 
 fn named(row: &mut Message, name: &str, color: u8) {
@@ -200,6 +205,8 @@ fn named(row: &mut Message, name: &str, color: u8) {
         author: author(name, color),
         speaker: author(name, color),
         group: 10 + u64::from(color),
+        // Some of them have a photograph.
+        portrait: oblique_telegram::Portrait::Of(PeerId(1000 + i64::from(color))),
         ..Default::default()
     };
 }

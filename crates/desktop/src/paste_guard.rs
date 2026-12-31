@@ -17,6 +17,9 @@ pub(crate) const LOST: &str = "Oblique заблокировался, и набр
 /// The same loss on the way to the import.
 pub(crate) const CLOSED: &str = "Соединение закрыто, и набранный текст с возможным паролем или ключом не сохранился. Такой текст хранится только в памяти.";
 
+/// The question went together with the focus of the window.
+pub(crate) const NOT_SENT: &str = "Сообщение не отправлено: вы переключились на другое окно до подтверждения. Текст остался в поле ввода.";
+
 /// Everything else in the composers has been saved by now.
 pub(crate) fn lock(m: &mut Model) {
     if m.guard.has_transient() {

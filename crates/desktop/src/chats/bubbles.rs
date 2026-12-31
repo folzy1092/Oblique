@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bubble corners and groups of one author. MawGram 005e8da8, Message::countMessageRounding,
 //! Element::computeIsAttachToPrevious, and Ui::PaintBubble.
+use super::portraits;
 use crate::theme::{Bubble, Mode, Palette, Theme};
 use eframe::egui::{
     Color32, CornerRadius, FontId, Galley, Mesh, Painter, Rect, Stroke, StrokeKind, Ui,
@@ -17,7 +18,7 @@ pub(super) fn can_join(previous: &Message, row: &Message) -> bool {
         && previous.byline.group == row.byline.group
         && previous.byline.end != RowEnd::Buttons
         && previous.peer == row.peer
-        && previous.outgoing == row.outgoing
+        && portraits::own(previous) == portraits::own(row)
         && previous.id.0 > 0
         && previous.id.0 < row.id.0
         && previous.date > 0
@@ -38,7 +39,7 @@ pub(super) fn name(
         return None;
     }
     // A message can be outgoing and still speak as a channel.
-    let ink = if row.outgoing {
+    let ink = if portraits::own(row) {
         palette.outgoing.text
     } else {
         palette.names[usize::from(author.color) % palette.names.len()]
@@ -68,7 +69,8 @@ pub(super) fn shape(
     theme: Theme,
 ) -> Shape {
     let mut corners = CornerRadius::same(radius);
-    let (top, bottom) = if row.outgoing {
+    let own = portraits::own(row);
+    let (top, bottom) = if own {
         (&mut corners.ne, &mut corners.se)
     } else {
         (&mut corners.nw, &mut corners.sw)
@@ -91,7 +93,7 @@ pub(super) fn shape(
     Shape {
         corners,
         pointed,
-        outgoing: row.outgoing,
+        outgoing: own,
     }
 }
 

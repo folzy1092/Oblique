@@ -35,7 +35,10 @@ impl Screen {
     fn new() -> Self {
         Self {
             ctx: Context::default(),
-            loads: Loads::default(),
+            loads: Loads {
+                still: Some(Instant::now()),
+                ..Default::default()
+            },
             states: vec![],
             sizes: vec![],
         }

@@ -11,7 +11,7 @@ use crate::{
     streamer::Streamer,
 };
 use eframe::egui::{self, Context, Id, TextureHandle};
-use oblique_telegram::{Auth, Kind, Message, MessageId, PeerId, PhotoId, Picture, Scope};
+use oblique_telegram::{Kind, Message, MessageId, PeerId, PhotoId, Picture, Scope};
 use std::sync::Arc;
 
 /// Identity/timing only. Capture these from the actual painted row, never
@@ -73,13 +73,12 @@ pub(crate) fn take_offer(ctx: &Context) -> Option<Intent> {
 impl Intent {
     fn picture<'a>(&self, model: &'a Model, streamer: Streamer) -> Option<&'a Arc<Picture>> {
         if model.scope != self.scope
-            || model.auth != Auth::Authorized
             || [model.primary, model.secondary] != self.panes
             || !self.panes.contains(&Some(self.peer))
             || self.message.0 <= 0
             || model.group_unavailable(self.peer)
             || model.removing(self.peer)
-            || !chats::may_copy(model, self.peer)
+            || !chats::could_copy(model, self.peer)
         {
             return None;
         }
@@ -117,6 +116,7 @@ impl Intent {
         let picture = self.picture(model, streamer)?.clone();
         let size = photo_viewer_egui::detail(viewer, ctx)?;
         let row = (self.peer, self.message);
+        model.loads.waits = model.waits_for(self.peer, self.message);
         model.loads.enlarge(ctx, row, &picture, size)
     }
 

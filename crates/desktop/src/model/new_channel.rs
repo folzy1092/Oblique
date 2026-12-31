@@ -20,8 +20,8 @@ pub const CREATED: &str =
     "Канал создан. Он частный. Ссылку-приглашение Oblique не создаёт и людей в канал не добавляет.";
 pub const NO_ROOM: &str = "Канал создан, но в списке чатов нет места для него.";
 
-/// Another account cannot be opened before the answer.
-pub const WAIT: &str = "Дождитесь ответа о создании канала и выберите аккаунт ещё раз.";
+/// Said to whoever wants another account or the import before the answer.
+pub const WAIT: &str = "Сначала дождитесь ответа о создании канала.";
 
 /// As for a group: everything that a notice may say about a channel.
 const NEWS: [&str; 4] = [UNCERTAIN, NOT_CREATED, CREATED, NO_ROOM];

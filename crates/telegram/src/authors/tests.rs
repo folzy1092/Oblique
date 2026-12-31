@@ -657,3 +657,150 @@ fn a_new_first_name_counts_even_if_the_whole_name_stays() {
         assert_eq!(row(&names, &m).brief, Brief::Speaker(bytes));
     }
 }
+
+#[test]
+fn the_photograph_beside_a_message_is_that_of_whoever_it_belongs_to() {
+    let mut names = Names::default();
+    let of = |id| Portrait::Of(peer_id(&id).unwrap());
+    let group = || -> e::Peer { t::PeerChat { chat_id: 34 }.into() };
+    let mut from = |peer: e::Peer, sender, change: &dyn Fn(&mut t::Message)| {
+        names.learn(&[], &[channel(12, "Канал", true).into()]);
+        let mut m = text(peer);
+        m.from_id = sender;
+        change(&mut m);
+        row(&names, &m).portrait
+    };
+    let forward = |change: &dyn Fn(&mut t::MessageFwdHeader)| {
+        let mut forward = header();
+        change(&mut forward);
+        Some(forward.into())
+    };
+    for chat in [group(), supergroup(9)] {
+        let theirs = from(chat.clone(), Some(user(6)), &|_| ());
+        assert_eq!(theirs, of(user(6)));
+        // Also if this account writes as the group.
+        for sender in [Some(user(OWNER)), Some(supergroup(9))] {
+            let own = from(chat.clone(), sender, &|m| m.out = true);
+            assert_eq!(own, Portrait::None);
+        }
+        // Whoever forwards it, and not who wrote it first.
+        let shared = from(chat, Some(user(6)), &|m| {
+            m.fwd_from = forward(&|f| f.from_id = Some(user(7)));
+        });
+        assert_eq!(shared, of(user(6)));
+    }
+    let anonymous = from(supergroup(9), None, &|_| ());
+    assert_eq!(anonymous, of(supergroup(9)));
+    let imported = |name: Option<&'static str>, id: Option<e::Peer>| {
+        move |m: &mut t::Message| {
+            let mut forward = header();
+            forward.imported = true;
+            forward.from_name = name.map(str::to_owned);
+            forward.from_id = id.clone();
+            m.fwd_from = Some(forward.into());
+        }
+    };
+    let old = from(supergroup(9), Some(user(6)), &imported(None, Some(user(7))));
+    assert_eq!(old, of(user(7)));
+    let old = from(supergroup(9), Some(user(6)), &imported(Some("Скрыт"), None));
+    assert_eq!(old, Portrait::Hidden);
+
+    // A chat with one person needs none, only a bot which was called there.
+    assert_eq!(from(user(6), Some(user(6)), &|_| ()), Portrait::None);
+    let guest = from(user(6), Some(user(77)), &|m| {
+        m.guestchat_via_from = Some(user(6));
+    });
+    assert_eq!(guest, of(user(77)));
+
+    // A post, if its channel shows who wrote it.
+    let post = |m: &mut t::Message| m.post = true;
+    assert_eq!(from(supergroup(9), Some(user(6)), &post), Portrait::None);
+    assert_eq!(from(supergroup(12), Some(user(6)), &post), of(user(6)));
+
+    // Among the saved ones only what others have written.
+    let note = |m: &mut t::Message| m.out = true;
+    assert_eq!(from(user(OWNER), None, &note), Portrait::None);
+    for (id, name, portrait) in [
+        (Some(user(6)), None, of(user(6))),
+        (None, Some("Скрыт"), Portrait::Hidden),
+        (Some(user(OWNER)), None, Portrait::None),
+    ] {
+        let saved = from(user(OWNER), None, &|m| {
+            m.out = true;
+            m.fwd_from = forward(&|f| {
+                f.from_id = id.clone();
+                f.from_name = name.map(str::to_owned);
+            });
+        });
+        assert_eq!(saved, portrait);
+    }
+    for chat in [REPLIES, VERIFY_CODES] {
+        let answer = from(user(chat), Some(user(chat)), &|m| {
+            m.fwd_from = forward(&|f| f.from_id = Some(user(6)));
+        });
+        assert_eq!(answer, of(user(6)));
+    }
+    let code = from(user(VERIFY_CODES), Some(user(VERIFY_CODES)), &|_| ());
+    assert_eq!(code, of(user(VERIFY_CODES)));
+}
+
+/// The server marks these as outgoing too, but `Message::hasOutLayout` is false.
+#[test]
+fn some_messages_stand_on_the_other_side_than_telegram_says() {
+    let mut names = Names::default();
+    names.learn(&[], &[channel(12, "Канал", true).into()]);
+    let own = |peer: e::Peer, from: Option<e::Peer>, change: &dyn Fn(&mut t::Message)| {
+        let mut m = text(peer);
+        (m.out, m.from_id) = (true, from);
+        change(&mut m);
+        row(&names, &m).own
+    };
+    for chat in [user(6), supergroup(9), user(OWNER)] {
+        assert_eq!(own(chat, Some(user(OWNER)), &|_| ()), None);
+    }
+    // With and without the profiles of the authors.
+    for chat in [supergroup(9), supergroup(12)] {
+        let post = own(chat, Some(user(OWNER)), &|m| m.post = true);
+        assert_eq!(post, Some(false));
+    }
+    for (writer, expected) in [(user(6), Some(false)), (user(OWNER), None)] {
+        let saved = own(user(OWNER), None, &|m| {
+            let mut forward = header();
+            forward.from_id = Some(writer.clone());
+            m.fwd_from = Some(forward.into());
+        });
+        assert_eq!(saved, expected);
+    }
+    // One of somebody else is no outgoing one at all.
+    let foreign = own(supergroup(9), Some(user(6)), &|m| m.out = false);
+    assert_eq!(foreign, None);
+    let note = own(user(OWNER), Some(user(OWNER)), &|m| m.out = false);
+    assert_eq!(note, Some(true));
+}
+
+#[test]
+fn a_channel_which_stops_showing_its_authors_is_told_once() {
+    let signed = Signed::default();
+    let told = |names: &mut Names, records: &[bool]| {
+        for profiles in records {
+            names.learn(&[], &[channel(12, "Канал", *profiles).into()]);
+        }
+        let Some(crate::Event::Unsigned(news)) = signed.answer(names) else {
+            return false;
+        };
+        let news: Vec<_> = news.iter().map(|(_, channel)| &*channel.name).collect();
+        assert_eq!(news, ["Канал"]);
+        true
+    };
+    let names = &mut Names::default();
+    // Nothing of one which has never shown them has to go.
+    assert!(!told(names, &[false]));
+    assert!(!told(names, &[true]));
+    assert!(told(names, &[false]));
+    assert!(!told(names, &[false]));
+    // Only the last word counts.
+    assert!(!told(names, &[true, false, true]));
+    // The posts stay in the window while the connection is made again.
+    let names = &mut Names::default();
+    assert!(told(names, &[false]));
+}

@@ -216,6 +216,32 @@ fn more_detail_comes_with_the_zoom_and_goes_with_the_view() {
 }
 
 #[test]
+fn a_break_of_the_connection_leaves_the_photograph_open_and_asks_for_nothing() {
+    let (_dir, mut lab) = opened(photo(2, 9001, WHOLE), vec2(700., 600.));
+    let needed = shown(&mut lab)[0].0.width() as usize;
+    until(&mut lab, "the view stays blurred", |lab| {
+        (shown(lab)[0].1 >= needed).then_some(())
+    });
+    let files = lab.app.model.loads.answered();
+    tell(&mut lab, WireEvent::Repairing);
+    let at = shown(&mut lab)[0].0.center();
+    lab.draw(vec![Event::PointerMoved(at), Event::Zoom(2.)]);
+    rest(&mut lab);
+    assert!(lab.app.photo_viewer.is_open());
+    assert_eq!(lab.app.model.loads.answered(), files);
+    assert!(lab.app.model.commands.is_empty());
+    // Nobody knows yet whether the message is still the same.
+    tell(&mut lab, WireEvent::Auth(tg::Auth::Authorized));
+    rest(&mut lab);
+    assert!(lab.app.photo_viewer.is_open());
+    assert_eq!(lab.app.model.loads.answered(), files);
+    // A sign-out is no break.
+    tell(&mut lab, WireEvent::Auth(tg::Auth::Login));
+    lab.draw(vec![]);
+    assert!(!lab.app.photo_viewer.is_open());
+}
+
+#[test]
 fn a_photograph_which_may_not_be_opened_is_not_fetched_for_a_click() {
     for case in ["timer", "protected", "closed chat", "by hand", "plain"] {
         let mut row = photo(2, 9001, WHOLE);

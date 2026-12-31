@@ -56,6 +56,15 @@ impl Page {
             _ => self,
         }
     }
+
+    /// The chats wait for the worker to repair the connection.
+    fn after_break(self) -> Self {
+        match self {
+            // These can do nothing without it.
+            Self::Contacts | Self::SignOut => Self::Chats,
+            _ => self,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,7 +280,7 @@ impl App {
     }
     fn photo_can_show(&self, ctx: &egui::Context) -> bool {
         self.page == Page::Chats
-            && self.model.auth == Auth::Authorized
+            && self.model.shows_chats()
             && !self.desk.screen_locked
             && !self.unseen(ctx)
             && self.pending.is_none()
@@ -293,6 +302,7 @@ impl App {
         }
         if page != Page::Chats {
             self.photo_viewer_revoke = true;
+            crate::chats::global_search::cancel(&mut self.model);
             self.model.previews = Default::default();
             self.model.typing.clear();
             self.model.profile.forget();
@@ -323,7 +333,7 @@ impl App {
         {
             return;
         }
-        let page = if self.model.auth == Auth::Authorized {
+        let page = if self.model.shows_chats() {
             Page::Chats
         } else if self.local.is_some() {
             Page::Login
@@ -473,6 +483,7 @@ impl App {
         if !self.settings.slots.contains(&slot) || self.job.is_some() || self.wizard.busy() {
             return;
         }
+        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         #[cfg(feature = "lab")]
         if self.startup.lab {
             self.lab_select(slot);
@@ -486,6 +497,7 @@ impl App {
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
             self.photo_viewer_revoke = true;
+            crate::chats::global_search::cancel(&mut self.model);
             self.model.change = None;
             self.model.save_document = None;
             self.model.typing.clear();
@@ -507,11 +519,7 @@ impl App {
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
         if action.leaves() && !self.model.send_requested.is_empty() {
-            self.model.fail(if action == AfterSave::Import {
-                "Дождитесь подтверждения отправки и откройте перенос ещё раз."
-            } else {
-                "Дождитесь подтверждения отправки и выберите аккаунт ещё раз."
-            });
+            self.model.fail("Сначала дождитесь подтверждения отправки.");
             return;
         }
         // The answer would find neither its account nor its screen.
@@ -708,6 +716,7 @@ impl App {
         self.repeat.zeroize();
         self.login_form = Default::default();
         self.model.qr = None;
+        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         crate::actions::lock(&mut self.model);
         self.model.save_document = None;
         self.model.typing.clear();
@@ -776,21 +785,38 @@ impl App {
         }
         ctx.request_repaint();
     }
-    /// Only visits of people on the screen may wake the window.
-    /// The photographs on the screen are loaded, and no others.
-    fn tell_drawn(&mut self, ctx: &egui::Context) {
-        let pictures = if self.unseen(ctx) {
+    /// What the worker may ask Telegram about because it is on the screen.
+    fn on_screen(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> ([Option<tg::PeerId>; 2], Vec<tg::WantedPicture>) {
+        let mut pictures = if self.unseen(ctx) {
             Vec::new()
         } else {
             self.model.loads.wanted(ctx)
         };
+        // Without a connection nothing, and the next one is asked anew.
+        if self.model.held.is_some() {
+            return Default::default();
+        }
+        // An old address of a file may be refused, so its message comes first.
+        // That of a face does not grow old.
+        let model = &self.model;
+        pictures.retain(|p| p.file.is_face() || model.confirmed(p.peer, p.message));
+        let told = |peer: &tg::PeerId| !model.untold.contains(peer);
+        (model.drawn.map(|peer| peer.filter(told)), pictures)
+    }
+    /// Only visits of people on the screen may wake the window.
+    /// The photographs on the screen are loaded, and no others.
+    fn tell_drawn(&mut self, ctx: &egui::Context) {
+        let (drawn, pictures) = self.on_screen(ctx);
         #[cfg(feature = "lab")]
         if self.startup.lab && !pictures.is_empty() {
             self.model.stand_loads(&pictures);
             ctx.request_repaint();
         }
         if let Some(client) = &self.client {
-            client.show(self.model.scope, self.model.drawn);
+            client.show(self.model.scope, drawn);
             client.want(self.model.scope, pictures);
         }
     }
@@ -841,6 +867,7 @@ impl App {
         });
     }
     fn lock_saved(&mut self, ctx: &egui::Context) {
+        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
@@ -868,6 +895,22 @@ impl App {
         });
     }
     fn submit(&mut self, command: Command) {
+        // Every command of the chats comes through here. While they are only
+        // held on the screen none may wait anywhere for the next connection.
+        if self.model.held.is_some()
+            && !matches!(
+                command,
+                Command::Connect | Command::Disconnect | Command::CancelLogin
+            )
+        {
+            let refused = command.failure_scope().failed(tg::Failure::Offline);
+            self.desk.deliver(&mut self.model, refused);
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.start.let_through += 1;
+        }
         #[cfg(feature = "lab")]
         if self.startup.lab {
             let scope = self.model.scope;
@@ -1220,6 +1263,37 @@ impl App {
                     };
                     self.model.ingest(scope, answer);
                 }
+                Command::StartGlobalSearch {
+                    scope: sent,
+                    search,
+                    request,
+                    ref query,
+                    include_archive,
+                    ref ticket,
+                } if self.model.offline_fixture && sent == scope && ticket.strong_count() > 0 => {
+                    let (status, hits) = crate::chats::global_search::fixture_hits(
+                        &self.model,
+                        query,
+                        include_archive,
+                    );
+                    self.model.ingest(
+                        scope,
+                        tg::Event::GlobalSearch {
+                            scope,
+                            search,
+                            request,
+                            status,
+                            hits,
+                        },
+                    );
+                }
+                Command::ContinueGlobalSearch { .. } if self.model.offline_fixture => {
+                    self.model.ingest(
+                        scope,
+                        command.failure_scope().failed(tg::Failure::Unsupported),
+                    );
+                }
+                Command::CancelGlobalSearch { .. } if self.model.offline_fixture => (),
                 Command::Search {
                     peer,
                     request,
@@ -1263,6 +1337,7 @@ impl App {
     }
 
     fn worker_lost(&mut self, ctx: &egui::Context, error: tg::Failure) {
+        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         // No more completions can arrive. Apply the offline transition before
         // exposing reconnect so cached rows, requests and consent are revoked.
         self.client = None;
@@ -1270,13 +1345,52 @@ impl App {
         self.model.forget_facts();
         self.player = Default::default();
         self.login_form = Default::default();
-        self.entry.zeroize();
         forget_inputs(ctx);
-        let offline = tg::Event::Auth(Auth::Offline);
-        self.desk.deliver(&mut self.model, offline);
-        self.overview.refresh();
-        self.page = self.page.after_auth(Auth::Offline);
+        self.change_auth(ctx, Auth::Offline);
         self.desk.deliver(&mut self.model, tg::Event::Failed(error));
+    }
+
+    fn receive(&mut self, ctx: &egui::Context, event: tg::Event) {
+        let event = match event {
+            // Without chats there is nothing to keep.
+            tg::Event::Repairing if !self.model.shows_chats() => tg::Event::Auth(Auth::Offline),
+            event => event,
+        };
+        self.login_form.observe(&event);
+        match event {
+            tg::Event::Auth(auth) => self.change_auth(ctx, auth),
+            tg::Event::Repairing => self.keep_chats(),
+            event => self.desk.deliver(&mut self.model, event),
+        }
+    }
+
+    /// Whatever ends the chats goes through here, so that nothing of them
+    /// stays beside an empty page.
+    fn change_auth(&mut self, ctx: &egui::Context, auth: Auth) {
+        if auth != Auth::Authorized {
+            crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+        }
+        // Refresh slot status without discarding a reorder in progress.
+        self.overview.refresh();
+        if self.model.shows_chats() && auth != Auth::Authorized {
+            self.player = Default::default();
+            forget_inputs(ctx);
+        }
+        self.entry.zeroize();
+        self.page = self.page.after_auth(auth);
+        self.desk.deliver(&mut self.model, tg::Event::Auth(auth));
+    }
+
+    /// The worker repairs the connection by itself. Whoever writes, reads or
+    /// listens to music goes on.
+    fn keep_chats(&mut self) {
+        let signing_out = self.desk.signs_out();
+        self.overview.refresh();
+        self.page = self.page.after_break();
+        self.desk.deliver(&mut self.model, tg::Event::Repairing);
+        if signing_out {
+            self.model.warn(start::NOT_SIGNED_OUT);
+        }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -1296,6 +1410,7 @@ impl App {
                         self.settings = prefs;
                         self.pass_exists = true;
                         self.reset_proxy_input();
+                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                         self.activate(self.settings.active);
                         self.start.opened();
                     }
@@ -1305,6 +1420,7 @@ impl App {
                         self.client = Some(client);
                     }
                     Ok(Completion::Switched(selection)) => {
+                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                         self.settings = selection.settings;
                         self.reset_slot(self.settings.active);
                         self.model
@@ -1404,31 +1520,23 @@ impl App {
             if self.model.auth == Auth::Qr {
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
-            for event_number in 0..64 {
-                let event = match client.poll_scoped(self.model.scope) {
-                    Ok(Some(e)) => e,
-                    Ok(None) => break,
-                    Err(e) => {
-                        self.worker_lost(ctx, e);
-                        break;
-                    }
-                };
-                self.diagnostics.received(event_number == 63);
-                self.login_form.observe(&event);
-                if let tg::Event::Auth(auth) = &event {
-                    // Refresh slot status without discarding a reorder in progress.
-                    self.overview.refresh();
-                    if self.model.auth == Auth::Authorized && *auth != Auth::Authorized {
-                        self.player = Default::default();
-                        forget_inputs(ctx);
-                    }
-                    self.entry.zeroize();
-                    self.page = self.page.after_auth(*auth);
+        }
+        for event_number in 0..64 {
+            let Some(client) = &mut self.client else {
+                break;
+            };
+            let event = match client.poll_scoped(self.model.scope) {
+                Ok(Some(e)) => e,
+                Ok(None) => break,
+                Err(e) => {
+                    self.worker_lost(ctx, e);
+                    break;
                 }
-                self.desk.deliver(&mut self.model, event);
-                if event_number == 63 {
-                    ctx.request_repaint();
-                }
+            };
+            self.diagnostics.received(event_number == 63);
+            self.receive(ctx, event);
+            if event_number == 63 {
+                ctx.request_repaint();
             }
         }
         // Auth transitions can redirect to Login or Chats without going
@@ -1459,6 +1567,7 @@ impl App {
             );
             #[cfg(feature = "lab")]
             if self.startup.lab {
+                crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                 self.lab_drafts.clear();
                 self.settings.slots = profile
                     .map(|p| p.slots().iter().map(|&n| u64::from(n) + 1).collect())
@@ -1804,13 +1913,20 @@ impl App {
         if self.local.is_some() && p.action(ui, "Заблокировать", false).clicked() {
             self.lock(ui.ctx());
         }
-        if self.client.is_some() && self.model.auth == Auth::Authorized {
+        if self.client.is_some() && self.model.shows_chats() {
+            let held = self.model.held.is_some();
             if p.action(ui, "Отключиться от сети", false).clicked() {
-                crate::chats::removal::withdraw(&mut self.model);
-                self.start.hold();
-                self.submit(Command::Disconnect);
+                if held && self.job.is_none() {
+                    // The worker answers only between two attempts.
+                    self.stop_connection(ui.ctx());
+                } else {
+                    crate::chats::removal::withdraw(&mut self.model);
+                    self.start.hold();
+                    self.submit(Command::Disconnect);
+                }
                 self.back();
-            } else if p.action(ui, "Завершить этот сеанс…", false).clicked() {
+            } else if !held && p.action(ui, "Завершить этот сеанс…", false).clicked()
+            {
                 self.go(Page::SignOut);
             }
         }
@@ -2307,6 +2423,20 @@ impl eframe::App for App {
         {
             self.lock(ctx);
         }
+        crate::chats::global_search::scrub_retired_model(&mut self.model, ctx);
+        if self.page != Page::Chats
+            || self.settings.theme.streamer.on()
+            || self.desk.screen_locked
+            || self.unseen(ctx)
+            || self.pending.is_some()
+            || self.protection.is_some()
+            || self.shield.is_some()
+            || self.joining
+            || self.photo_viewer.is_open()
+            || crate::chats::global_search::privacy_lost(ctx)
+        {
+            crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+        }
         let account = if self.photo_viewer.is_open() {
             None
         } else {
@@ -2341,6 +2471,7 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        crate::chats::global_search::scrub_retired_model(&mut self.model, &ctx);
         crate::streamer::Streamer::cover(&ctx);
         self.model.drawn = [None; 2];
         self.model.loads.begin(&ctx);
@@ -2350,6 +2481,7 @@ impl eframe::App for App {
             self.photo_viewer
                 .draw(&ctx, &mut self.model, self.settings.theme.streamer, allowed);
         if outcome != crate::photo_viewer_egui::Outcome::Hidden {
+            crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
             self.model.typing.clear();
             if outcome == crate::photo_viewer_egui::Outcome::Showing {
                 self.end_frame(&ctx, true);
@@ -2503,6 +2635,7 @@ impl eframe::App for App {
         if self.page != Page::Chats {
             self.model.tell_invite();
         }
+        self.leave_wait_to_page();
         if let Some(notice) = self.model.notice.clone().or_else(|| {
             (self.save_error || self.read_error).then(|| "Хранилище недоступно.".to_owned())
         }) {
@@ -2560,7 +2693,13 @@ impl eframe::App for App {
                     }
                 });
         }
-        if self.page == Page::Chats && self.model.auth == Auth::Authorized {
+        let chats = self.page == Page::Chats && self.model.shows_chats();
+        if chats {
+            self.line_link();
+        } else {
+            self.model.line.begin_frame();
+        }
+        if chats {
             let action = chats::render(
                 ui,
                 &mut self.model,
@@ -2568,6 +2707,7 @@ impl eframe::App for App {
                 p,
                 &mut self.wallpaper,
             );
+            self.line_pressed(&ctx);
             crate::actions::confirm(&ctx, &mut self.model, p);
             crate::chats::removal::show(&ctx, &mut self.model, p);
             crate::chats::links::show(&ctx, &mut self.model, p);
@@ -2581,18 +2721,24 @@ impl eframe::App for App {
             match action {
                 Some(chats::Route::Player) => self.go(Page::Player),
                 Some(chats::Route::Accounts) => self.go(Page::Accounts),
+                // They are asked for, so without a connection the page is bare.
+                Some(chats::Route::Contacts) if self.model.held.is_some() => {
+                    self.model.not_yet(crate::model::held::Waits::Connection);
+                }
                 Some(chats::Route::Contacts) => self.go(Page::Contacts),
                 Some(chats::Route::Settings) => self.go(Page::Settings),
                 Some(chats::Route::Save) => self.dirty(&ctx),
                 None => (),
             }
             let allowed = self.photo_can_show(&ctx);
-            if !self.photo_viewer.begin(
-                &ctx,
-                &mut self.model,
-                self.settings.theme.streamer,
-                allowed,
-            ) {
+            if self
+                .photo_viewer
+                .begin(&ctx, &mut self.model, self.settings.theme.streamer, allowed)
+            {
+                // A full photo modal hides the global-search list. Revoke
+                // its lease and editor before any subsequent worker poll.
+                crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
+            } else {
                 self.photo_viewer.restore_focus(
                     &ctx,
                     &self.model,
@@ -2679,6 +2825,7 @@ mod tests {
     mod dialog_order;
     mod enter;
     mod expiry;
+    mod held;
     mod idle_lock;
     mod invite;
     mod login;
