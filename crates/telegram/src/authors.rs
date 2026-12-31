@@ -59,6 +59,11 @@ impl Names {
         if self.known.len() + new > LIMIT {
             self.known.clear();
         }
+        self.meet(users, chats);
+    }
+
+    /// Someone for whom there is no room is left out, and nobody else goes.
+    pub(crate) fn meet(&mut self, users: &[e::User], chats: &[e::Chat]) {
         for user in users {
             let e::User::User(user) = user else { continue };
             // Any other number could take the place of a group or a channel.
@@ -133,6 +138,27 @@ impl Names {
             };
             self.known.insert(id, known);
         }
+    }
+
+    /// A short packet describes nobody. If it is from a stranger, or forwards
+    /// something of one, only the difference tells the name (api_updates.cpp).
+    pub(crate) fn strange(&self, packet: &UpdatesLike) -> bool {
+        let UpdatesLike::Updates(packet) = packet else {
+            return false;
+        };
+        let (from, forward) = match packet {
+            e::Updates::UpdateShortChatMessage(m) => {
+                (person(m.from_id).filter(|_| !m.out), &m.fwd_from)
+            }
+            e::Updates::UpdateShortMessage(m) => (None, &m.fwd_from),
+            _ => return false,
+        };
+        let origin = forward.as_ref().and_then(|header| {
+            let e::MessageFwdHeader::Header(header) = header;
+            header.from_id.as_ref().and_then(|id| peer_id(id).ok())
+        });
+        let mut people = from.into_iter().chain(origin);
+        people.any(|id| !self.known.contains_key(&id))
     }
 
     /// Before the message box, which can hold the packet back.

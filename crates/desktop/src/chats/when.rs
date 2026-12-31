@@ -61,7 +61,7 @@ pub(super) fn paint_name(painter: &Painter, left: Pos2, head: &Head, p: &Palette
         Align2::LEFT_CENTER,
         format!("{name}: "),
         font,
-        p.primary,
+        p.list_accent,
     );
     pos2(place.right(), left.y)
 }

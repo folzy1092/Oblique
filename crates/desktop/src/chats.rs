@@ -884,7 +884,11 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         Align2::LEFT_CENTER,
                         preview,
                         FontId::proportional(14.),
-                        if draft.is_some() { p.primary } else { p.muted },
+                        if draft.is_some() {
+                            p.list_accent
+                        } else {
+                            p.muted
+                        },
                     );
                 }
             },

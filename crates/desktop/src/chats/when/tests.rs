@@ -8,7 +8,9 @@ use crate::{
     streamer::{MODE, NAMES},
 };
 use eframe::egui::{Context, RawInput, Rect, Shape, vec2};
-use oblique_telegram::{AccountId, MessageId, PeerId, Scope, Who};
+use oblique_telegram::{
+    AccountId, Author, Brief, Byline, Event, Message, MessageId, PeerId, Scope, Who,
+};
 
 /// 12 January 2027, a Tuesday, 09:00 in Moscow.
 const NOW: i64 = 1_799_733_600;
@@ -165,4 +167,105 @@ fn a_number_of_new_messages_takes_the_place_of_the_pin() {
     dialog(&mut m).unread = 7;
     let row = draw(&mut m, &settings);
     assert!(row.pins.is_empty() && row.text("7").is_some());
+}
+
+fn byline(name: &str, brief: Brief) -> Byline {
+    let author = Author {
+        name: name.into(),
+        color: 1,
+    };
+    Byline {
+        group: 77,
+        author: Some(author.clone()),
+        speaker: Some(author),
+        brief,
+        ..Default::default()
+    }
+}
+
+/// The answer to a send comes in two parts: the number, then the date.
+#[test]
+fn the_answer_to_a_send_completes_the_line() {
+    for loaded in [false, true] {
+        let mut m = model();
+        if loaded {
+            m.open(PEER);
+            fixture::populate(&mut m, PEER, 5);
+        }
+        let (scope, id) = (m.scope, MessageId(6));
+        let pending = Event::Pending {
+            reply_to: None,
+            options: Default::default(),
+            request: None,
+            peer: PEER,
+            random_id: 9,
+            text: "Уже иду".into(),
+        };
+        let sent = Event::Sent {
+            peer: PEER,
+            random_id: 9,
+            id,
+        };
+        let dated = |id| Event::SentAt {
+            peer: PEER,
+            id,
+            date: 1_599_994_800,
+            byline: byline("Я Сам", Brief::You),
+            marks: Default::default(),
+        };
+        m.ingest(scope, pending);
+        m.ingest(scope, sent);
+        m.ingest(scope, dated(id));
+        let row = draw(&mut m, &Settings::default());
+        assert!(row.text("13.09.2020").is_some() && row.text("Вы: ").is_some());
+        assert!(row.text("Уже иду").is_some());
+        // It says nothing about any other message.
+        dialog(&mut m).head.date = 0;
+        m.ingest(scope, dated(MessageId(5)));
+        assert_eq!(dialog(&mut m).head.date, 0);
+    }
+}
+
+/// A new message in the group.
+fn line() -> Message {
+    let mut other = model();
+    other.open(PEER);
+    fixture::populate(&mut other, PEER, 5);
+    let mut line = other.timelines[&PEER].rows.back().unwrap().clone();
+    (line.id, line.outgoing, line.text) = (MessageId(900), false, "Раз".into());
+    line
+}
+
+/// Such an edit has come without its people.
+#[test]
+fn an_edit_which_describes_nobody_keeps_the_name() {
+    for loaded in [false, true] {
+        let mut m = model();
+        let scope = m.scope;
+        if loaded {
+            m.open(PEER);
+            fixture::populate(&mut m, PEER, 5);
+        }
+        let mut last = line();
+        last.byline = byline(
+            "Анна Мария Петрова",
+            Brief::Speaker("Анна Мария".len() as u16),
+        );
+        m.ingest(scope, Event::Message(last.clone()));
+        let settings = Settings::default();
+        assert!(draw(&mut m, &settings).text("Анна Мария: ").is_some());
+        (last.text, last.edited) = ("Два".into(), true);
+        last.byline = byline("", Brief::Speaker(0));
+        m.ingest(scope, Event::Message(last.clone()));
+        let row = draw(&mut m, &settings);
+        assert!(row.text("Анна Мария: ").is_some() && row.text("Два").is_some());
+        if loaded {
+            let row = m.timelines[&PEER].rows.back().unwrap();
+            assert_eq!(row.head().who.name(), Some("Анна Мария"));
+        }
+        // Another message can be from anybody.
+        last.id = MessageId(901);
+        m.ingest(scope, Event::Message(last));
+        assert!(draw(&mut m, &settings).text("Анна Мария: ").is_none());
+    }
 }

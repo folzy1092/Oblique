@@ -917,6 +917,9 @@ impl<'a> Connected<'a> {
         let observed = self.typing.observed(&update, now, wall);
         let stamp = self.mutes.stamp(wall, now).live(&update);
         self.targets.names.arrived(&update);
+        if self.targets.names.strange(&update) {
+            *update = UpdatesLike::Updates(e::Updates::TooLong);
+        }
         chats::check_socket_update(&update, &mut self.restrictions)?;
         channel_updates::socket(&self.boxes, &mut update, &mut self.inboxes)?;
         if let Some(batch) = self.recovery.process(&mut self.boxes, *update)? {
@@ -1098,7 +1101,9 @@ impl<'a> Connected<'a> {
                     chats::PAGE
                 };
                 let boxes = &mut self.boxes;
-                let page = chats::dialogs_with_metadata(&self.wire, archived, limit, cursor, boxes);
+                let names = &mut self.targets.names;
+                let page =
+                    chats::dialogs_with_metadata(&self.wire, archived, limit, cursor, boxes, names);
                 let page = if unasked {
                     let page = tokio::time::timeout(crate::notify_defaults::PATIENCE, page);
                     page.await.unwrap_or(Err(Failure::Timeout))

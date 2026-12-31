@@ -62,6 +62,14 @@ pub enum Who {
 }
 
 impl Who {
+    pub fn of(byline: &crate::Byline) -> Self {
+        match (byline.brief, &byline.speaker) {
+            (Brief::You, _) => Who::You,
+            (Brief::Speaker(first), Some(author)) => Who::Person(author.name.clone(), first),
+            _ => Who::Nobody,
+        }
+    }
+
     pub fn name(&self) -> Option<&str> {
         match self {
             Self::Nobody => None,
@@ -341,11 +349,7 @@ impl Message {
             people: self.extra.kind.names_people(),
             counts: self.counts(),
             date: self.date,
-            who: match (self.byline.brief, &self.byline.speaker) {
-                (Brief::You, _) => Who::You,
-                (Brief::Speaker(first), Some(author)) => Who::Person(author.name.clone(), first),
-                _ => Who::Nobody,
-            },
+            who: Who::of(&self.byline),
         }
     }
 
