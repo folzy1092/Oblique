@@ -301,6 +301,10 @@ impl App {
             || crate::chats::global_search::privacy_lost(ctx)
         {
             self.model.text_selection.revoke();
+        } else {
+            let mut state = std::mem::take(&mut self.model.text_selection);
+            state.revalidate_model(&self.model);
+            self.model.text_selection = state;
         }
     }
 
@@ -1086,6 +1090,18 @@ impl App {
                         through,
                     },
                 ),
+                Command::SendQuote { request, peer, .. } => {
+                    // This demonstration has no authoritative Telegram quote
+                    // preflight. Never fabricate a sent quote in a live window.
+                    self.model.ingest(
+                        scope,
+                        tg::Event::SendFailed {
+                            peer,
+                            request,
+                            error: tg::Failure::Unsupported,
+                        },
+                    );
+                }
                 Command::Send {
                     options,
                     peer,
@@ -2474,6 +2490,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(wait);
         }
         self.sync_inline_copy(ctx);
+        self.sync_text_selection(ctx);
         self.model.previews.tidy();
         if self.model.stale_passes > 0 {
             // egui forgets the text of a row at the start of the second pass

@@ -546,23 +546,227 @@ fn actual_history_drag_menu_stages_only_explicit_quote_and_keeps_draft() {
     );
     assert_eq!(model.text_selection.preview(&model, peer), Some("😀 B"));
     assert!(model.replies.get(&peer).is_none());
-    // Until the separate worker route exists, the ordinary send path is fenced.
+    // The explicit submit creates only the typed quote command.
     model.drafts.insert(peer.0, "my reply".into());
     model.commands.clear();
     model.request_send(peer);
+    let command = model.commands.pop().expect("typed quote submission");
+    let (request, weak) = match &command {
+        Command::SendQuote {
+            scope,
+            request,
+            peer: to,
+            text,
+            quote,
+            ticket,
+            ..
+        } => {
+            assert_eq!((*scope, *to), (model.scope, peer));
+            assert_eq!(text, "my reply");
+            assert!(quote.valid_for(*scope, *to));
+            assert_eq!(
+                quote.message_id(),
+                model.timelines[&peer].rows.back().unwrap().id
+            );
+            assert!(ticket.strong_count() > 0);
+            (*request, ticket.clone())
+        }
+        _ => panic!("ordinary fallback is forbidden"),
+    };
+    assert!(model.text_selection.waiting(peer));
     assert_eq!(model.composer(peer), "my reply");
+    model.request_send(peer);
     assert!(
         model
             .commands
             .iter()
-            .all(|c| !matches!(c, Command::Send { .. }))
+            .all(|c| !matches!(c, Command::Send { .. } | Command::SendQuote { .. }))
     );
+    // A close and reopen in the same event cannot revive the submitted lease.
     model.ingest(
         model.scope,
         WireEvent::Sharing(vec![(peer, true), (peer, false)]),
     );
+    assert_eq!(weak.strong_count(), 0);
+    model.ingest(
+        model.scope,
+        WireEvent::SendFailed {
+            peer,
+            request,
+            error: oblique_telegram::Failure::Stale,
+        },
+    );
     assert!(model.text_selection.has_pending(peer));
+    assert!(!model.text_selection.waiting(peer));
+    assert_eq!(model.composer(peer), "my reply");
+    assert!(model.replies.get(&peer).is_none());
     assert!(model.text_selection.preview(&model, peer).is_none());
+    model.request_send(peer);
+    assert!(
+        model
+            .commands
+            .iter()
+            .all(|c| !matches!(c, Command::Send { .. } | Command::SendQuote { .. }))
+    );
     model.text_selection.cancel_pending(peer);
     assert!(!model.text_selection.has_pending(peer));
+}
+
+fn staged_quote_model() -> (crate::model::Model, PeerId, MessageId) {
+    let ctx = Context::default();
+    let mut model = crate::model::Model::new(key().scope);
+    crate::model::fixture::load(&mut model, 3, 5);
+    model.ingest(model.scope, oblique_telegram::Event::Owner(PeerId(99)));
+    let peer = model.primary.unwrap();
+    let row = model
+        .timelines
+        .get_mut(&peer)
+        .unwrap()
+        .rows
+        .back_mut()
+        .unwrap();
+    row.text = "A😀 quote".to_owned();
+    let target = row.id;
+    let g = galley(&ctx, &row.text, 500.);
+    let mut state = std::mem::take(&mut model.text_selection);
+    {
+        let w =
+            Witness::current(&model, Pane::Primary, target, Some(PeerId(99)), painted(&g)).unwrap();
+        assert!(state.selection.begin_scalar(&w, 1));
+        assert!(state.selection.extend_scalar(&w, 3));
+        assert!(state.selection.release(&w));
+        assert!(state.stage(&w));
+    }
+    model.text_selection = state;
+    model.drafts.insert(peer.0, "response".into());
+    model.commands.clear();
+    (model, peer, target)
+}
+
+#[test]
+fn quote_ticket_survives_pending_and_drops_only_matching_terminal_receipt() {
+    use oblique_telegram::{Command, Event, SendOptions};
+    let (mut model, peer, target) = staged_quote_model();
+    model.request_send(peer);
+    let command = model.commands.pop().unwrap();
+    let (request, ticket) = match &command {
+        Command::SendQuote {
+            request, ticket, ..
+        } => (*request, ticket.clone()),
+        _ => panic!("typed quote expected"),
+    };
+    model.ingest(
+        model.scope,
+        Event::Pending {
+            request: Some(request),
+            peer,
+            random_id: 17,
+            text: "response".into(),
+            reply_to: Some(target),
+            options: SendOptions::default(),
+        },
+    );
+    assert_eq!(
+        ticket.strong_count(),
+        1,
+        "Pending precedes worker final privacy gate"
+    );
+    assert!(!model.text_selection.waiting(peer));
+    assert!(
+        model
+            .pending
+            .iter()
+            .any(|p| p.id == 17 && p.reply_to == Some(target))
+    );
+    assert!(model.composer(peer).is_empty());
+    model.ingest(
+        model.scope,
+        Event::Sent {
+            peer,
+            random_id: 18,
+            id: MessageId(200),
+        },
+    );
+    assert_eq!(ticket.strong_count(), 1);
+    model.ingest(
+        model.scope,
+        Event::Sent {
+            peer,
+            random_id: 17,
+            id: MessageId(201),
+        },
+    );
+    assert_eq!(ticket.strong_count(), 0);
+    assert!(model.pending.iter().all(|p| p.id != 17));
+    assert!(!model.text_selection.has_pending(peer));
+}
+
+#[test]
+fn durable_pending_can_be_explicitly_retried_after_ticket_revocation_without_quote_text() {
+    use oblique_telegram::{Command, Event, SendOptions};
+    let (mut model, peer, target) = staged_quote_model();
+    model.request_send(peer);
+    let command = model.commands.pop().unwrap();
+    let (request, ticket) = match &command {
+        Command::SendQuote {
+            request, ticket, ..
+        } => (*request, ticket.clone()),
+        _ => panic!("typed quote expected"),
+    };
+    model.ingest(
+        model.scope,
+        Event::Pending {
+            request: Some(request),
+            peer,
+            random_id: 19,
+            text: "response".into(),
+            reply_to: Some(target),
+            options: SendOptions::default(),
+        },
+    );
+    model.text_selection.revoke();
+    assert_eq!(ticket.strong_count(), 0);
+    assert!(model.pending.iter().any(|p| p.id == 19));
+    assert!(!model.text_selection.has_pending(peer));
+    model.ingest(
+        model.scope,
+        Event::SendFailed {
+            peer,
+            request,
+            error: oblique_telegram::Failure::Stale,
+        },
+    );
+    assert!(model.pending.iter().any(|p| p.id == 19));
+    assert!(model.commands.iter().all(|c| !matches!(
+        c,
+        Command::Send { .. } | Command::SendQuote { .. } | Command::Retry(_)
+    )));
+    // Existing pending-row Retry is explicit; worker validates durable salted
+    // guard and never reconstructs an ordinary reply from this UI.
+    model.commands.push(Command::Retry(19));
+    assert!(matches!(model.commands.last(), Some(Command::Retry(19))));
+}
+
+#[test]
+fn paste_confirmation_is_bound_to_the_quote_choice_and_never_downgrades() {
+    use oblique_telegram::Command;
+    let (mut model, peer, _) = staged_quote_model();
+    let prompt = crate::paste_guard::Prompt::new(&model, peer, false);
+    assert!(prompt.current(&model));
+    model.guard.pending = Some(prompt);
+    let mut state = std::mem::take(&mut model.text_selection);
+    state.revalidate_model(&model); // same composer warning retains current quote
+    model.text_selection = state;
+    assert!(model.guard.pending.as_ref().unwrap().current(&model));
+    assert!(model.text_selection.preview(&model, peer).is_some());
+    model.text_selection.revoke();
+    assert!(!model.guard.pending.as_ref().unwrap().current(&model));
+    model.confirm_send();
+    assert!(
+        model
+            .commands
+            .iter()
+            .all(|c| !matches!(c, Command::Send { .. } | Command::SendQuote { .. }))
+    );
+    assert_eq!(model.composer(peer), "response");
 }

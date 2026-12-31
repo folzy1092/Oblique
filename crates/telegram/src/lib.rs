@@ -63,6 +63,7 @@ mod poll_state;
 mod polls;
 pub use polls::PollView;
 pub mod profile;
+pub mod quote_reply_state;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 pub use server_clock::ServerClock;
@@ -436,6 +437,18 @@ pub enum Command {
         options: SendOptions,
         /// Supplied by the native composer only. Never persisted in the journal.
         draft: Option<(oblique_store::DraftMark, oblique_store::PruneDrafts)>,
+    },
+    /// One explicit same-chat ordinary quote send. The source witness is
+    /// ephemeral; only a salted metadata guard may enter the outbox.
+    SendQuote {
+        scope: Scope,
+        request: u64,
+        peer: PeerId,
+        text: String,
+        quote: quote_reply_state::Request,
+        options: SendOptions,
+        draft: Option<(oblique_store::DraftMark, oblique_store::PruneDrafts)>,
+        ticket: std::sync::Weak<()>,
     },
     /// Read the original revision after an unsuccessful edit. No replacement
     /// text or write is part of this request.
@@ -1255,7 +1268,8 @@ impl Telegram {
         if scope != self.scope {
             return Err(Failure::Stale);
         }
-        if matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
+        if matches!(&command, Command::SendQuote { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
             || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::CreateChannel { scope: sent, .. } if *sent != scope)
@@ -1660,7 +1674,9 @@ impl Command {
                 ..
             } => FailureScope::GlobalSearch(scope, search, request),
             Self::Answered { peer, request, .. } => FailureScope::Answered(peer, request),
-            Self::Send { peer, request, .. } => FailureScope::Send(peer, request),
+            Self::Send { peer, request, .. } | Self::SendQuote { peer, request, .. } => {
+                FailureScope::Send(peer, request)
+            }
             Self::Read {
                 peer,
                 request,
@@ -1786,6 +1802,23 @@ impl Command {
                 indices,
                 ..
             } => *request > 0 && view.valid_selection(indices),
+            Self::SendQuote {
+                scope,
+                request,
+                peer,
+                text,
+                quote,
+                options,
+                ticket,
+                ..
+            } => {
+                options.check_schedule()?;
+                *request > 0
+                    && options.schedule_date.is_none()
+                    && valid_text(text)
+                    && ticket.strong_count() > 0
+                    && quote.valid_for(*scope, *peer)
+            }
             Self::Send {
                 text,
                 reply_to,
@@ -1848,7 +1881,8 @@ impl Drop for Command {
                 expected: value, ..
             }
             | Self::CreateGroup { title: value, .. }
-            | Self::Send { text: value, .. } => value.zeroize(),
+            | Self::Send { text: value, .. }
+            | Self::SendQuote { text: value, .. } => value.zeroize(),
             Self::Edit { expected, text, .. } => {
                 expected.zeroize();
                 text.zeroize();

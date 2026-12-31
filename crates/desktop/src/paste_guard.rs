@@ -60,6 +60,7 @@ pub struct Prompt {
     scope: Scope,
     pub peer: PeerId,
     reply: Option<MessageId>,
+    quote_stamp: Option<u64>,
     text: Zeroizing<String>,
 }
 
@@ -71,6 +72,7 @@ impl Prompt {
             force_silent,
             peer,
             reply: m.replies.get(&peer).copied(),
+            quote_stamp: m.text_selection.prompt_stamp(peer),
             text: Zeroizing::new(m.composer(peer).to_owned()),
         }
     }
@@ -89,6 +91,7 @@ impl Prompt {
             && m.auth == Auth::Authorized
             && m.primary != Some(self.peer)
             && m.secondary != Some(self.peer)
+            && self.quote_stamp == m.text_selection.prompt_stamp(self.peer)
             && self.text.as_str() == m.composer(self.peer)
     }
 
@@ -97,6 +100,7 @@ impl Prompt {
         self.scope == m.scope
             && self.selected == m.send_options(self.peer)
             && self.reply == m.replies.get(&self.peer).copied()
+            && self.quote_stamp == m.text_selection.prompt_stamp(self.peer)
             && self.text.as_str() == m.composer(self.peer)
             && m.auth == Auth::Authorized
             && m.change.is_none()

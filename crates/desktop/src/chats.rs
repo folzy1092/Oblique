@@ -2339,12 +2339,19 @@ fn pane(
         .frame(frame)
         .show(ui, |ui| {
             let top = ui.available_rect_before_wrap().top();
-            if m.text_selection.has_pending(peer) {
-                let line = m
-                    .text_selection
-                    .preview(m, peer)
-                    .map(|text| format!("Цитата · {}", crate::model::short_line(text, 120)))
-                    .unwrap_or_else(|| "Цитата больше недоступна".to_owned());
+            if m.text_selection.has_pending(peer) || m.text_selection.waiting(peer) {
+                let line = if m.text_selection.cancelling(peer) {
+                    "Отмена цитаты…".to_owned()
+                } else if m.text_selection.waiting(peer) {
+                    "Проверка цитаты…".to_owned()
+                } else {
+                    m.text_selection
+                        .preview(m, peer)
+                        .map(|text| format!("Цитата · {}", crate::model::short_line(text, 120)))
+                        .unwrap_or_else(|| {
+                            "Цитата больше недоступна. Выберите заново или отмените.".to_owned()
+                        })
+                };
                 let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
                 ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Отменить").clicked() {
@@ -2506,16 +2513,20 @@ fn pane(
                     } else {
                         "Отправить"
                     };
-                    let quote_pending = m.text_selection.has_pending(peer);
+                    let quote_blocked = m.text_selection.blocked(peer);
+                    let quote_schedule = m.text_selection.has_pending(peer)
+                        && m.send_options(peer).schedule_date.is_some();
                     let send = ui
-                        .add_enabled_ui(!quote_pending, |ui| {
+                        .add_enabled_ui(!quote_blocked && !quote_schedule, |ui| {
                             icon(ui, Glyph::Send, action, false, p)
                         })
                         .inner;
-                    if quote_pending {
+                    if quote_blocked {
                         send.on_disabled_hover_text(
-                            "Отправка цитат пока недоступна. Текст останется в поле.",
+                            "Цитата проверяется или отменена. Текст останется в поле.",
                         );
+                    } else if quote_schedule {
+                        send.on_disabled_hover_text("Цитаты не поддерживают отложенную отправку.");
                     } else if send.clicked() {
                         m.request_send(peer);
                     }
@@ -2611,7 +2622,7 @@ pub fn render(
     {
         text_state.revoke();
     }
-    text_state.revalidate_pending(m);
+    text_state.revalidate_model(m);
     text_state.begin_frame(ui.ctx());
     m.text_selection = text_state;
     m.line.begin_frame();
@@ -2815,7 +2826,7 @@ pub fn render(
         }
     }
     let mut text_state = std::mem::take(&mut m.text_selection);
-    text_state.revalidate_pending(m);
+    text_state.revalidate_model(m);
     text_state.finish_frame(ui.ctx());
     m.text_selection = text_state;
     route

@@ -2,6 +2,7 @@
 //! the session cache. Counts, names and peer references come from Telegram.
 use std::collections::HashMap;
 use std::sync::Arc;
+use zeroize::Zeroize;
 
 use grammers_client::tl::{self, enums as e, functions as f, types as t};
 use grammers_session::Session;
@@ -934,44 +935,70 @@ fn reply(id: MessageId) -> e::InputReplyTo {
     .into()
 }
 
+// A pending RPC owns the outgoing body and perhaps a third-party quote.
+// Clear both on success, error or cancellation of the future.
+struct SendRequest(f::messages::SendMessage);
+impl Drop for SendRequest {
+    fn drop(&mut self) {
+        self.0.message.zeroize();
+        if let Some(e::InputReplyTo::Message(reply)) = &mut self.0.reply_to
+            && let Some(text) = &mut reply.quote_text
+        {
+            text.zeroize();
+        }
+    }
+}
+
 /// Returns the confirmed ID, and the date and author if the reply has them.
 pub(crate) async fn send(
     wire: &Wire,
     item: &Intent,
     names: &mut crate::authors::Names,
+    prepared: Option<crate::quote_reply_state::submit::Prepared>,
 ) -> Result<(MessageId, Option<Sent>), Failure> {
-    let reference = resolve(wire, item.peer).await?;
+    let (reference, reply_to) = match (item.quote_guard, prepared) {
+        (None, None) => (resolve(wire, item.peer).await?, item.reply_to.map(reply)),
+        (Some(guard), Some(prepared)) => {
+            let id = item.reply_to.ok_or(Failure::Changed)?;
+            if wire.waiting() != 0 {
+                return Err(Failure::Stale);
+            }
+            let (reference, quote) = prepared.into_reply(item.peer, id, guard)?;
+            (reference, Some(quote))
+        }
+        _ => return Err(Failure::Changed), // never silently downgrade a quote
+    };
     // The intent may have waited for a connection, a UI slot or an explicit retry.
     item.options.check_schedule()?;
-    let response = wire
-        .invoke(&f::messages::SendMessage {
-            no_webpage: item.options.no_webpage,
-            silent: item.options.silent,
-            background: false,
-            clear_draft: false,
-            noforwards: false,
-            update_stickersets_order: false,
-            invert_media: false,
-            allow_paid_floodskip: false,
-            peer: reference.into(),
-            reply_to: item.reply_to.map(reply),
-            // Telegram drops the outer space and counts the places of the links
-            // in what is left. The transport repeats a short answer with the
-            // text of this request. As in MawGram, apiwrap.cpp.
-            message: item.text.trim().to_owned(),
-            random_id: item.random_id,
-            reply_markup: None,
-            entities: None,
-            schedule_date: item.options.schedule_date,
-            schedule_repeat_period: None,
-            send_as: None,
-            quick_reply_shortcut: None,
-            effect: None,
-            allow_paid_stars: None,
-            suggested_post: None,
-            rich_message: None,
-        })
-        .await?;
+    let request = SendRequest(f::messages::SendMessage {
+        no_webpage: item.options.no_webpage,
+        silent: item.options.silent,
+        background: false,
+        clear_draft: false,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        allow_paid_floodskip: false,
+        peer: reference.into(),
+        reply_to,
+        // Telegram drops the outer space and counts the places of the links
+        // in what is left. The transport repeats a short answer with the
+        // text of this request. As in MawGram, apiwrap.cpp.
+        message: item.text.trim().to_owned(),
+        random_id: item.random_id,
+        reply_markup: None,
+        entities: None,
+        schedule_date: item.options.schedule_date,
+        schedule_repeat_period: None,
+        send_as: None,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_stars: None,
+        suggested_post: None,
+        rich_message: None,
+    });
+    let response = wire.invoke(&request.0).await?;
+    drop(request);
     let id = acknowledgement(&response, item.random_id)?;
     // The server has accepted the message. Nothing below may turn that into
     // a failure, which would leave the intent waiting for another attempt.

@@ -81,6 +81,7 @@ fn ordinary(row: &Message) -> bool {
         && !row.extra.protected
         && row.extra.expires.is_none()
         && !row.extra.scheduled
+        && row.extra.inline.is_none()
         && !row.extra.marks.has_spoiler()
         && row.extra.marks.fit(&row.text)
         && !row.text.is_empty()
@@ -126,6 +127,15 @@ impl PaneAuthority {
         known_owner: Option<PeerId>,
         pass: u64,
     ) -> Option<Self> {
+        Self::with_guard(model, pane, known_owner, pass, false)
+    }
+    fn with_guard(
+        model: &crate::model::Model,
+        pane: Pane,
+        known_owner: Option<PeerId>,
+        pass: u64,
+        own_guard: bool,
+    ) -> Option<Self> {
         if !model.online()
             || model.sync_delayed
             || model.global_search.is_open()
@@ -137,7 +147,7 @@ impl PaneAuthority {
             || model.shot.is_some()
             || model.poll.is_some()
             || model.removal.is_some()
-            || model.guard.pending.is_some()
+            || (!own_guard && model.guard.pending.is_some())
         {
             return None;
         }
@@ -592,7 +602,11 @@ impl PendingQuote {
         if self.key.peer() != peer {
             return None;
         }
-        let authority = PaneAuthority::current(model, self.key.pane, model.owner_peer(), 0)?;
+        // A paste warning for this exact composer must not discard the quote
+        // before its separately stamped confirmation is evaluated.
+        let own_guard = model.guard.pending.as_ref().is_some_and(|p| p.peer == peer);
+        let authority =
+            PaneAuthority::with_guard(model, self.key.pane, model.owner_peer(), 0, own_guard)?;
         if !authority.quote_allowed
             || authority.scope != self.key.scope()
             || authority.peer != self.key.peer()
@@ -617,6 +631,47 @@ impl PendingQuote {
     }
 }
 
+struct Flight {
+    key: RowKey,
+    ticket: Option<Arc<()>>,
+    random_id: Option<i64>,
+    revoked_stamp: Option<u64>,
+}
+pub(crate) struct Prepared {
+    pub quote: oblique_telegram::quote_reply_state::Request,
+    pub ticket: Weak<()>,
+}
+fn flight_current(model: &crate::model::Model, key: RowKey) -> bool {
+    let pane = match key.pane {
+        Pane::Primary => model.primary,
+        Pane::Secondary => model.secondary,
+    };
+    if model.scope != key.scope
+        || pane != Some(key.peer)
+        || !model.online()
+        || model.sync_delayed
+        || model.waits_for(key.peer, key.message).is_some()
+        || !super::may_copy(model, key.peer)
+        || !model
+            .owner_peer()
+            .is_some_and(|owner| owner.0 > 0 && owner != key.peer)
+        || key.peer.0 <= 0
+        || !model.dialog(key.peer).is_some_and(|d| d.group.is_none())
+    {
+        return false;
+    }
+    let Some(t) = model.timelines.get(&key.peer) else {
+        return false;
+    };
+    t.history_epoch == key.history_epoch
+        && t.shared_revision.checked_add(1) == Some(key.revision)
+        && t.rows
+            .binary_search_by_key(&key.message.0, |row| row.id.0)
+            .ok()
+            .and_then(|i| t.rows.get(i))
+            .is_some_and(ordinary)
+}
+
 /// One local gesture and one explicitly staged quote, both transient. The
 /// quote body is stored only after the person chooses the quote action, is
 /// zeroized on cancellation, and is never part of a persistent draft.
@@ -624,7 +679,10 @@ impl PendingQuote {
 pub(crate) struct State {
     selection: Selection,
     pending: Option<PendingQuote>,
-    revoked: std::collections::HashSet<PeerId>,
+    revoked: std::collections::HashMap<PeerId, u64>,
+    stamps: std::collections::HashMap<PeerId, u64>,
+    serial: u64,
+    flights: std::collections::HashMap<u64, Flight>,
     seen: bool,
     primary_press: bool,
     press_owned: bool,
@@ -634,33 +692,122 @@ pub(crate) struct State {
     gesture: bool,
 }
 impl State {
+    fn changed(&mut self, peer: PeerId) -> u64 {
+        self.serial = self.serial.wrapping_add(1).max(1);
+        self.stamps.insert(peer, self.serial);
+        self.serial
+    }
+    pub(crate) fn prompt_stamp(&self, peer: PeerId) -> Option<u64> {
+        self.stamps.get(&peer).copied()
+    }
+    fn mark_revoked(&mut self, peer: PeerId) -> u64 {
+        if let Some(stamp) = self.revoked.get(&peer) {
+            return *stamp;
+        }
+        let stamp = self.changed(peer);
+        self.revoked.insert(peer, stamp);
+        stamp
+    }
+    fn revoke_flights(&mut self, mut affected: impl FnMut(RowKey) -> bool) {
+        let requests: Vec<_> = self
+            .flights
+            .iter()
+            .filter_map(|(&request, f)| (f.ticket.is_some() && affected(f.key)).then_some(request))
+            .collect();
+        for request in requests {
+            let Some(flight) = self.flights.get_mut(&request) else {
+                continue;
+            };
+            flight.ticket = None;
+            let unstaged = flight.random_id.is_none();
+            let peer = flight.key.peer;
+            if unstaged {
+                let stamp = self.mark_revoked(peer);
+                if let Some(flight) = self.flights.get_mut(&request) {
+                    flight.revoked_stamp = Some(stamp);
+                }
+            }
+        }
+    }
+
     pub(crate) fn revoke(&mut self) {
         if let Some(q) = self.pending.take() {
-            self.revoked.insert(q.key.peer);
+            self.mark_revoked(q.key.peer);
         }
+        self.revoke_flights(|_| true);
         self.selection.clear();
         self.menu = None;
     }
     pub(crate) fn has_pending(&self, peer: PeerId) -> bool {
-        self.revoked.contains(&peer) || self.pending.as_ref().is_some_and(|q| q.key.peer == peer)
+        self.revoked.contains_key(&peer)
+            || self.pending.as_ref().is_some_and(|q| q.key.peer == peer)
+    }
+    pub(crate) fn waiting(&self, peer: PeerId) -> bool {
+        self.flights
+            .values()
+            .any(|f| f.key.peer == peer && f.random_id.is_none())
+    }
+    pub(super) fn cancelling(&self, peer: PeerId) -> bool {
+        self.flights
+            .values()
+            .any(|f| f.key.peer == peer && f.random_id.is_none() && f.ticket.is_none())
+    }
+    pub(crate) fn blocked(&self, peer: PeerId) -> bool {
+        self.revoked.contains_key(&peer) || self.waiting(peer)
     }
     pub(crate) fn before_event(&mut self, event: &oblique_telegram::Event) {
+        use oblique_telegram::Event;
         self.selection.before_event(event);
         if self
             .pending
             .as_ref()
             .is_some_and(|q| event_revokes(q.key, event))
+            && let Some(q) = self.pending.take()
         {
-            if let Some(q) = self.pending.take() {
-                self.revoked.insert(q.key.peer);
+            self.mark_revoked(q.key.peer);
+        }
+        self.revoke_flights(|key| event_revokes(key, event));
+        match event {
+            Event::SendFailed { peer, request, .. } => {
+                if self
+                    .flights
+                    .get(request)
+                    .is_some_and(|f| f.key.peer == *peer)
+                    && let Some(flight) = self.flights.remove(request)
+                    && flight.random_id.is_none()
+                {
+                    // Nothing durable was acknowledged. A new explicit quote
+                    // choice (or explicit cancellation) is required.
+                    self.mark_revoked(*peer);
+                }
             }
+            Event::Sent {
+                peer, random_id, ..
+            } => self
+                .flights
+                .retain(|_, f| !(f.key.peer == *peer && f.random_id == Some(*random_id))),
+            Event::Aborted(id) => self.flights.retain(|_, f| f.random_id != Some(*id)),
+            Event::Repairing => self.flights.clear(),
+            Event::Auth(auth) if *auth != oblique_telegram::Auth::Authorized => {
+                self.flights.clear()
+            }
+            _ => (),
         }
     }
     pub(super) fn cancel_pending(&mut self, peer: PeerId) {
-        if self.pending.as_ref().is_some_and(|q| q.key.peer == peer) {
+        if self.waiting(peer) {
+            // Cancellation is only a local revocation before dispatch.
+            // If Pending already crossed, the ordinary outbox owns it.
+            self.revoke_flights(|key| key.peer == peer);
+            return;
+        }
+        let had_pending = self.pending.as_ref().is_some_and(|q| q.key.peer == peer);
+        if had_pending {
             self.pending = None;
         }
-        self.revoked.remove(&peer);
+        if self.revoked.remove(&peer).is_some() || had_pending {
+            self.changed(peer);
+        }
     }
     pub(super) fn escape(&mut self, ctx: &egui::Context) -> bool {
         if self.selection.drag.is_none() && self.pending.is_none() {
@@ -674,11 +821,102 @@ impl State {
                 self.selection.clear();
             } else if let Some(q) = self.pending.take() {
                 self.revoked.remove(&q.key.peer);
+                self.changed(q.key.peer);
             }
             return true;
         }
         false
     }
+
+    /// Build the typed command only after explicit composer submit. No queued
+    /// ordinary send can inherit or drop this quote intent.
+    pub(crate) fn invalidate_pending(&mut self, peer: PeerId) {
+        if self.pending.as_ref().is_some_and(|q| q.key.peer == peer) {
+            self.pending = None;
+            self.mark_revoked(peer);
+        }
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        model: &crate::model::Model,
+        peer: PeerId,
+        request: u64,
+    ) -> Result<Prepared, oblique_telegram::Failure> {
+        use oblique_telegram::{Failure, quote_reply_state as quote};
+        if self.blocked(peer) || self.flights.contains_key(&request) {
+            return Err(Failure::Stale);
+        }
+        let pending = self
+            .pending
+            .as_ref()
+            .filter(|q| q.key.peer == peer)
+            .ok_or(Failure::Stale)?;
+        pending.current(model, peer).ok_or(Failure::Changed)?;
+        let key = pending.key;
+        let timeline = model.timelines.get(&peer).ok_or(Failure::Changed)?;
+        let index = timeline
+            .rows
+            .binary_search_by_key(&key.message.0, |row| row.id.0)
+            .map_err(|_| Failure::Changed)?;
+        let row = timeline.rows.get(index).ok_or(Failure::Changed)?;
+        let quote = quote::Request::new(
+            quote::Context {
+                scope: key.scope,
+                peer,
+                row_revision: key.revision,
+                admitted: true,
+            },
+            row,
+            pending.bytes.clone(),
+        )
+        .map_err(|_| Failure::Changed)?;
+        let strong = Arc::new(());
+        let ticket = Arc::downgrade(&strong);
+        self.pending = None; // Drop the UI-owned selected text.
+        self.changed(peer);
+        self.flights.insert(
+            request,
+            Flight {
+                key,
+                ticket: Some(strong),
+                random_id: None,
+                revoked_stamp: None,
+            },
+        );
+        Ok(Prepared { quote, ticket })
+    }
+
+    /// Called only after Model validates the matching request/draft/options.
+    /// Pending is the durable staging receipt, NOT the final network send:
+    /// keep the strong ticket until Sent/SendFailed/explicit revocation.
+    pub(crate) fn staged(
+        &mut self,
+        peer: PeerId,
+        request: u64,
+        random_id: i64,
+        target: Option<MessageId>,
+    ) -> bool {
+        let Some(flight) = self.flights.get_mut(&request) else {
+            return true;
+        };
+        if flight.key.peer != peer
+            || target != Some(flight.key.message)
+            || random_id == 0
+            || flight.random_id.is_some()
+        {
+            self.revoke_flights(|key| key.peer == peer);
+            return false;
+        }
+        flight.random_id = Some(random_id);
+        let stamp = flight.revoked_stamp;
+        if stamp.is_some() && self.revoked.get(&peer).copied() == stamp {
+            self.revoked.remove(&peer);
+            self.changed(peer);
+        }
+        true
+    }
+
     pub(super) fn begin_frame(&mut self, ctx: &egui::Context) {
         self.seen = false;
         self.press_owned = false;
@@ -707,16 +945,17 @@ impl State {
     ) -> Option<&'a str> {
         self.pending.as_ref()?.current(model, peer)
     }
-    pub(super) fn revalidate_pending(&mut self, model: &crate::model::Model) {
+    pub(crate) fn revalidate_model(&mut self, model: &crate::model::Model) {
         if self
             .pending
             .as_ref()
             .is_some_and(|q| q.current(model, q.key.peer).is_none())
         {
             if let Some(q) = self.pending.take() {
-                self.revoked.insert(q.key.peer);
+                self.mark_revoked(q.key.peer);
             }
         }
+        self.revoke_flights(|key| !flight_current(model, key));
     }
     /// Current history row only. The caller passes the existing response's
     /// hit identity, never registers an overlapping selectable label.
@@ -828,10 +1067,11 @@ impl State {
         };
         if let Some(old) = self.pending.take() {
             if old.key.peer != quote.key.peer {
-                self.revoked.insert(old.key.peer);
+                self.mark_revoked(old.key.peer);
             }
         }
         self.revoked.remove(&quote.key.peer);
+        self.changed(quote.key.peer);
         self.pending = Some(PendingQuote::new(quote));
         self.menu = None;
         true

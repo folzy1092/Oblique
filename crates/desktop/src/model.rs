@@ -1255,12 +1255,19 @@ impl Model {
     }
 
     fn begin_send(&mut self, peer: PeerId, force_silent: bool) {
-        if self.text_selection.has_pending(peer) {
-            // The quote-specific worker/outbox route is not installed yet.
-            // Never silently send the typed draft as an ordinary message.
+        if self.text_selection.blocked(peer) {
             self.warn(
-                "Цитата пока недоступна для отправки. Отмените цитату или сохраните черновик.",
+                "Цитата отменена или ещё проверяется. Выберите цитату заново либо отмените её.",
             );
+            return;
+        }
+        let quoting = self.text_selection.has_pending(peer);
+        if quoting
+            && (self.send_options(peer).schedule_date.is_some()
+                || self.send_requested.contains_key(&peer)
+                || self.pair_is_being_saved(peer))
+        {
+            self.warn("Для цитаты отключите отложенную отправку и дождитесь сохранения предыдущего сообщения.");
             return;
         }
         self.refuse_send(peer);
@@ -1274,7 +1281,7 @@ impl Model {
         {
             return;
         }
-        if self.send_later(peer, force_silent)
+        if (!quoting && self.send_later(peer, force_silent))
             || !self.pair_allows_send(peer)
             || !self.check_restored_send(peer)
         {
@@ -1296,9 +1303,9 @@ impl Model {
         }
     }
     fn enqueue_send(&mut self, peer: PeerId, force_silent: bool) {
-        if self.text_selection.has_pending(peer) {
+        if self.text_selection.blocked(peer) {
             self.warn(
-                "Цитата пока недоступна для отправки. Отмените цитату или сохраните черновик.",
+                "Цитата отменена или ещё проверяется. Выберите цитату заново либо отмените её.",
             );
             return;
         }
@@ -1317,16 +1324,44 @@ impl Model {
             silent: force_silent || selected.silent,
             ..selected
         };
+        let request = self.next_request + 1;
+        let quote = if self.text_selection.has_pending(peer) {
+            if options.schedule_date.is_some() || self.send_requested.contains_key(&peer) {
+                self.warn(
+                    "Для цитаты отключите отложенную отправку и дождитесь предыдущего сообщения.",
+                );
+                return;
+            }
+            let mut state = std::mem::take(&mut self.text_selection);
+            let prepared = state.prepare(self, peer, request);
+            if prepared.is_err() {
+                state.invalidate_pending(peer);
+            }
+            self.text_selection = state;
+            match prepared {
+                Ok(quote) => Some(quote),
+                Err(error) => {
+                    self.network_error(error);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let text = self.composer(peer).to_owned();
         self.next_sends.forget(peer);
         self.made_up(peer);
-        self.next_request += 1;
-        let request = self.next_request;
-        let reply_to = self.replies.get(&peer).copied();
+        self.next_request = request;
+        // An unsuccessful quote must never restore a normal reply target.
+        let reply_to = if quote.is_some() {
+            None
+        } else {
+            self.replies.get(&peer).copied()
+        };
         // A volatile edit can cover an unrelated safe draft. Only a
         // persistent submission can retire a durable draft and its cursor.
         let persistent = !self.guard.transient(peer);
-        if selected != SendOptions::default() || reply_to.is_some() {
+        if selected != SendOptions::default() || reply_to.is_some() || quote.is_some() {
             self.cover_choices(peer);
         }
         let draft = persistent.then(|| {
@@ -1343,7 +1378,7 @@ impl Model {
                 request,
                 text: text.clone(),
                 reply: reply_to,
-                was_reply: reply_to.is_some(),
+                was_reply: reply_to.is_some() || quote.is_some(),
                 restored_reply: self.reconnect.take_review(peer),
                 preedit: Default::default(),
                 replaced: false,
@@ -1354,13 +1389,25 @@ impl Model {
         // handoff. From this point on the editor owns a new composition.
         self.replies.remove(&peer);
         self.send_options.remove(&peer);
-        self.commands.push(Command::Send {
-            options,
-            request,
-            peer,
-            text,
-            reply_to,
-            draft,
+        self.commands.push(match quote {
+            Some(quote) => Command::SendQuote {
+                scope: self.scope,
+                options,
+                request,
+                peer,
+                text,
+                quote: quote.quote,
+                ticket: quote.ticket,
+                draft,
+            },
+            None => Command::Send {
+                options,
+                request,
+                peer,
+                text,
+                reply_to,
+                draft,
+            },
         });
     }
     pub(crate) fn awaiting_submission(&self, peer: PeerId) -> bool {
@@ -1532,6 +1579,12 @@ impl Model {
             if submitted.request != request
                 || submitted.text != text
                 || submitted.options != options
+            {
+                return;
+            }
+            if !self
+                .text_selection
+                .staged(peer, request, random_id, reply_to)
             {
                 return;
             }
