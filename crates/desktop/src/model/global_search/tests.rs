@@ -192,9 +192,11 @@ fn the_next_page_begins_at_its_place_and_keeps_a_row_which_comes_again() {
 
 #[test]
 fn a_page_which_did_not_come_can_be_asked_for_again_unless_it_is_refused() {
-    use Failure::{Busy, Changed, Denied, FloodWait, Protocol, Server, Slow, UnknownPeer};
+    use Failure::*;
     let retry = [Busy, FloodWait(30), Server, Slow].map(|error| (error, true));
-    let refused = [Changed, Denied, Protocol, UnknownPeer].map(|error| (error, false));
+    // Unsupported is an answer which nobody can read.
+    let refused = [Changed, Denied, Protocol, UnknownPeer, Unsupported];
+    let refused = refused.map(|error| (error, false));
     for (error, again) in retry.into_iter().chain(refused) {
         let mut m = model();
         let request = search(&mut m, "чай");
@@ -217,17 +219,36 @@ fn a_page_which_did_not_come_can_be_asked_for_again_unless_it_is_refused() {
 fn a_search_does_not_go_on_for_ever() {
     let mut m = model();
     let mut request = search(&mut m, "чай");
-    for page in 1..=i32::from(MAX_PAGES) {
+    let last = MAX_PAGES as i32;
+    for page in 1..=last {
         assert!(!matches!(m.global_search.stage, Stage::Partial));
         let end = GlobalSearchEnd::More(next(1, page));
         answer(&mut m, request, vec![found(1, page)], end);
         m.search_on();
-        if page < i32::from(MAX_PAGES) {
+        if page < last {
             request = asked(&mut m).0;
         }
     }
     assert!(matches!(m.global_search.stage, Stage::Partial));
     assert!(m.commands.is_empty());
+}
+
+/// The worker sees only that a page ends where it has begun.
+#[test]
+fn pages_which_lead_in_a_circle_end_the_search() {
+    let mut m = model();
+    let mut request = search(&mut m, "чай");
+    for (id, ends) in [(3, false), (2, false), (3, true)] {
+        let end = GlobalSearchEnd::More(next(1, id));
+        answer(&mut m, request, vec![found(1, id)], end);
+        assert_eq!(matches!(m.global_search.stage, Stage::Partial), ends);
+        m.search_on();
+        if !ends {
+            request = asked(&mut m).0;
+        }
+    }
+    assert!(m.commands.is_empty());
+    assert_eq!(keys(&m), [(1, 3), (1, 2)], "each row stands here once");
 }
 
 #[test]

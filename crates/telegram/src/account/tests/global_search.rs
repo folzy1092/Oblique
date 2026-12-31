@@ -351,6 +351,17 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
         id: 40,
         peer_id: None,
     };
+    let nameless_group = vec![t::ChatEmpty { id: 44 }.into()];
+    let gone_channel = t::ChannelForbidden {
+        broadcast: true,
+        megagroup: false,
+        monoforum: false,
+        id: 78,
+        access_hash: 17,
+        title: "Канал 78".into(),
+        until_date: None,
+    };
+    let gone_channel = vec![gone_channel.into()];
     let pages = vec![
         // Nobody describes the last chat, so nothing can address it.
         Ok(page(vec![private(5, 10), private(777, 9)], Some(7), vec![])),
@@ -374,6 +385,23 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
         Ok(own(80, Some(15))),
         // Somebody else as the owner of this account.
         Ok(owned_by(9)),
+        // The last group has not even a name, but its number is enough.
+        Ok(page(
+            vec![private(5, 90), grouped(44, 9)],
+            Some(16),
+            nameless_group,
+        )),
+        Ok(own(91, None)),
+        // The last channel is gone.
+        Ok(page(
+            vec![private(5, 100), posted(78, 9)],
+            Some(17),
+            gone_channel,
+        )),
+        Err(Failure::Denied),
+        Ok(own(101, Some(18))),
+        // A message of a chat which cannot be.
+        Ok(page(vec![posted(i64::MIN, 9)], None, vec![])),
         Err(Failure::Denied),
         // There are no words in the query.
         Err(Failure::Input),
@@ -437,6 +465,9 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
             (60, Ok((vec![], End::Partial))),
             (70, Err(Failure::Slow)),
             (80, Err(Failure::Unsupported)),
+            (90, Ok((vec![91], End::Complete))),
+            (100, Ok((vec![], End::Partial))),
+            (101, Err(Failure::Unsupported)),
         ] {
             let Ok((rows, End::More(next))) = answer(None).await else {
                 panic!("another page follows")
@@ -580,7 +611,7 @@ async fn a_found_chat_can_be_addressed_by_the_next_connection() {
 }
 
 /// Only the search has brought this channel, and still the window hears that the
-/// account has left it.
+/// account has left it. The page which did not come cannot be repeated then.
 #[tokio::test]
 async fn revoked_retry_boundary_is_terminal_partial_without_rpc() {
     let first = page(
@@ -589,17 +620,21 @@ async fn revoked_retry_boundary_is_terminal_partial_without_rpc() {
         vec![channel(71, |_| ())],
     );
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, Ok(first))])).await;
+    let slow = Err(RpcFailure::Other(Failure::Timeout));
+    let script = scripted(vec![(SEARCH, Ok(first)), (SEARCH, slow)]);
+    let mut c = authorized_fixture(&a, script).await;
     let lease = Arc::new(());
     c.command(ask(1, None, &lease)).await.unwrap();
     let (_, _, End::More(next)) = found(events.try_recv().unwrap()) else {
         panic!("another page follows")
     };
+    let asked = c.command(ask(2, Some(next), &lease)).await;
+    assert_eq!(asked, Err(Failure::Slow), "it can be asked for again");
     let news = Input::Update(Box::new(gone(71)));
     c.process(news).await.unwrap();
     assert!(matches!(events.try_recv(), Ok(Event::Groups(groups))
         if matches!(&groups[..], [(peer, info)] if *peer == number(71) && info.lost(*peer))));
-    c.command(ask(2, Some(next), &lease)).await.unwrap();
+    c.command(ask(3, Some(next), &lease)).await.unwrap();
     let (_, rows, end) = found(events.try_recv().unwrap());
     assert!(rows.is_empty() && end == End::Partial);
 }

@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 mod tests;
 
 /// With 50 messages each. Whoever reads as far needs better words.
-const MAX_PAGES: u8 = 20;
+const MAX_PAGES: usize = 20;
 /// A word behind so many letters begins the line, with some of them before it.
 const NEAR: usize = 24;
 const BEFORE: usize = 12;
@@ -62,7 +62,8 @@ pub(crate) struct Search {
     /// The words which Telegram has got.
     asked: Zeroizing<String>,
     archive: bool,
-    pages: u8,
+    /// Where the pages have ended. A place which comes again leads in a circle.
+    ends: Vec<Cursor>,
     pub(crate) rows: Vec<Row>,
     /// Telegram has found more than what stands here.
     pub(crate) hidden: bool,
@@ -364,11 +365,15 @@ impl Model {
         for FoundMessage { title, message } in found {
             search.put(Some(title), &message);
         }
-        search.pages += 1;
         search.hidden |= hidden;
         search.count = count;
         search.stage = match end {
-            GlobalSearchEnd::More(next) if search.pages < MAX_PAGES => Stage::More(next),
+            GlobalSearchEnd::More(next)
+                if search.ends.len() + 1 < MAX_PAGES && !search.ends.contains(&next) =>
+            {
+                search.ends.push(next);
+                Stage::More(next)
+            }
             GlobalSearchEnd::Complete => Stage::Complete,
             _ => Stage::Partial,
         };
