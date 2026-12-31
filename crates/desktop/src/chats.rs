@@ -1,6 +1,7 @@
 mod bubbles;
 mod calls;
 mod chat_menu;
+pub(crate) mod content;
 mod details;
 pub(crate) use details::forget_filter;
 mod dialog_mute;
@@ -490,6 +491,130 @@ fn dialog_labels_preserve_character_limits_and_newlines() {
     assert!(matches!(preview_line(&plain, false), Cow::Borrowed(_)));
 }
 
+/// The response pointer position may be replaced by a later PointerMoved
+/// in this batch. Accept only the actual single release for the intended button.
+fn unique_release_position(events: &[egui::Event], button: egui::PointerButton) -> Option<Pos2> {
+    let mut releases = events.iter().filter_map(|event| match event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed: false,
+            ..
+        } => Some((*button, *pos)),
+        _ => None,
+    });
+    let (actual, pos) = releases.next()?;
+    (actual == button && releases.next().is_none()).then_some(pos)
+}
+
+fn pointer_in_current_rect(response: &egui::Response, pos: Pos2) -> bool {
+    let pos = response
+        .ctx
+        .layer_transform_from_global(response.layer_id)
+        .map_or(pos, |transform| transform * pos);
+    response.interact_rect.contains(pos)
+}
+
+fn pointer_released_here(response: &egui::Response, button: egui::PointerButton) -> bool {
+    response
+        .ctx
+        .input(|input| unique_release_position(&input.raw.events, button))
+        .is_some_and(|pos| pointer_in_current_rect(response, pos))
+}
+
+fn secondary_released_here(response: &egui::Response) -> bool {
+    if response.long_touched() {
+        // Genuine touch-hold is a distinct egui action with no release yet.
+        // Its press origin and current position must both remain in this row.
+        let (origin, current, released) = response.ctx.input(|input| {
+            (
+                input.pointer.press_origin(),
+                input.pointer.interact_pos(),
+                input.raw.events.iter().any(|event| {
+                    matches!(event, egui::Event::PointerButton { pressed: false, .. })
+                }),
+            )
+        });
+        !released
+            && origin.is_some_and(|pos| pointer_in_current_rect(response, pos))
+            && current.is_some_and(|pos| pointer_in_current_rect(response, pos))
+    } else {
+        response.clicked_by(egui::PointerButton::Secondary)
+            && pointer_released_here(response, egui::PointerButton::Secondary)
+    }
+}
+
+/// What was chosen in the menu of a chat.
+#[derive(Default)]
+struct RowMenu {
+    mute: Option<(PeerId, oblique_telegram::MuteChange)>,
+    choice: Option<(PeerId, chat_menu::Choice)>,
+    /// To be opened beside the other chat, and whether the pointer chose that.
+    alongside: Option<(PeerId, bool)>,
+}
+
+fn row_menu(ui: &mut Ui, m: &mut Model, peer: PeerId, now: Option<i64>, p: &Palette) -> RowMenu {
+    let mut chosen = RowMenu::default();
+    let custom = m.folders.custom(m.scope);
+    let Some(d) = m.dialog(peer) else {
+        return chosen;
+    };
+    let (pinned, archived) = (d.pinned, d.archived);
+    let notifies = m.mute_state(d, now);
+    let muting = m.muting.contains_key(&peer);
+    let items = chat_menu::Items::of(m, d);
+    let opened = items.opened(ui);
+    let item = |ui: &mut Ui, label: &str| {
+        ui.add_enabled(items.free(), egui::Button::new(label))
+            .clicked()
+    };
+    if item(
+        ui,
+        match (custom, pinned) {
+            (true, true) => "Открепить в общем списке",
+            (true, false) => "Закрепить в общем списке",
+            (false, true) => "Открепить",
+            (false, false) => "Закрепить",
+        },
+    ) {
+        m.commands.push(Command::PinDialog {
+            peer,
+            pinned: !pinned,
+        });
+        ui.close();
+    }
+    if item(
+        ui,
+        if archived {
+            "Вернуть из архива"
+        } else {
+            "В архив"
+        },
+    ) {
+        m.commands.push(Command::Archive {
+            peer,
+            archived: !archived,
+        });
+        ui.close();
+    }
+    if let Some(change) = mute_menu::show(ui, notifies, muting, items.free(), now) {
+        chosen.mute = Some((peer, change));
+    }
+    if let Some(picked) = opened.mark(ui, items) {
+        chosen.choice = Some((peer, picked));
+    }
+    let alongside = ui.button("Открыть рядом");
+    if alongside.clicked() {
+        m.split_pick = true;
+        chosen.alongside = Some((peer, alongside.clicked_by(egui::PointerButton::Primary)));
+        ui.close();
+    }
+    if let Some(picked) = opened.removal(ui, items, p) {
+        chosen.choice = Some((peer, picked));
+    }
+    chosen
+}
+
 fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usize>) {
     ui.add_space(4.);
     Frame::new()
@@ -505,14 +630,29 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                 filters::search(ui, m, p, search_id);
             });
         });
+    if let Some(action) =
+        crate::folder_view::show(ui, &m.folders.book, m.scope, m.folders.plan.refused())
+    {
+        m.folder_action(action);
+    }
+    let custom = m.folders.custom(m.scope);
+    // A folder also takes chats from the archive.
+    let page = if custom { m.folder_page() } else { m.page() };
+    if custom {
+        m.folders.schedule_mute_refresh(ui.ctx(), m.folder_time());
+        let waits = m.folder_waits();
+        crate::folder_view::hint(ui, m.folders.unknown, m.folder_limited(), waits);
+    }
     if m.split_pick {
         ui.colored_label(p.primary, "Выберите второй чат");
     }
-    if m.filtered.is_empty() && m.page() != DialogPage::Loading {
+    if m.filtered.is_empty() && page != DialogPage::Loading {
         if let Some(text) = filters::empty(m) {
             ui.label(text);
-        } else if m.page() == DialogPage::End {
-            ui.label(if m.archived {
+        } else if page == DialogPage::End && !(custom && m.folder_incomplete()) {
+            ui.label(if custom {
+                "В этой папке нет чатов"
+            } else if m.archived {
                 "В архиве нет чатов"
             } else {
                 "Диалоги не найдены"
@@ -525,10 +665,20 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let visible = ui.available_height().max(height);
     let mut picked = None;
     let (mut mute, mut choice) = (None, None);
+    let mut menu: Option<(PeerId, egui::Popup<'static>)> = None;
     let n = m.filtered.len();
     let mut mutes = dialog_mute::Badges::new(&m.clock);
-    let rows = n + usize::from(m.page() != DialogPage::End);
-    let salt = ("dialogs", m.scope, m.archived, m.dialog_filter());
+    let rows = n + usize::from(page != DialogPage::End);
+    let salt = crate::folder_view::ScrollSalt {
+        scope: m.scope,
+        archived: m.archived,
+        filter: m.dialog_filter(),
+        custom: m
+            .folders
+            .book
+            .selected(m.scope)
+            .filter(|id| matches!(id, oblique_telegram::folder_projection::TabId::Folder(_))),
+    };
     let mut dialogs_scroll_area = ScrollArea::vertical();
     if let Some(row) = reveal {
         let top = row as f32 * stride;
@@ -552,24 +702,29 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
             // Include the same loading or retry row as the offset limit.
             rows,
             |ui, range| {
-                m.prefetch_dialogs(range.end);
+                m.prefetch_dialogs(range.clone());
                 for row in range {
                     if row == n {
-                        if m.page() == DialogPage::Loading {
+                        if page == DialogPage::Loading {
                             ui.spinner();
                         } else {
-                            let label = if m.page() == DialogPage::Retry {
+                            let label = if page == DialogPage::Retry {
                                 "Повторить загрузку"
                             } else {
                                 "Ещё диалоги"
                             };
                             if p.action(ui, label, false).clicked() {
-                                m.request_dialogs();
+                                if custom {
+                                    m.request_folder_page();
+                                } else {
+                                    m.request_dialogs();
+                                }
                             }
                         }
                         continue;
                     }
                     let d = &m.dialogs[m.filtered[row]];
+                    let pinned = m.custom_folder_pinned(d.peer);
                     let selected = Some(d.peer) == m.primary || Some(d.peer) == m.secondary;
                     let hide = p.streamer.list(d.peer, d.group.as_deref());
                     let (_, r) = ui.allocate_space(vec2(ui.available_width(), height));
@@ -587,66 +742,26 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                             },
                         )
                     });
-                    if response.clicked() {
-                        picked = Some((d.peer, response.clicked_by(egui::PointerButton::Primary)));
+                    // egui resolves pointer clicks using the preceding frame's
+                    // rectangles. A promotion/filter/archive update may move this
+                    // peer before the current release is rendered. Keep keyboard
+                    // and accessibility activation separate from pointer hit tests.
+                    let pointer = response.clicked_by(egui::PointerButton::Primary);
+                    if response.clicked()
+                        && (!pointer
+                            || pointer_released_here(&response, egui::PointerButton::Primary))
+                    {
+                        picked = Some((d.peer, pointer));
                     }
-                    let now = mutes.now();
-                    let notifies = m.mute_state(d, now);
-                    let muting = m.muting.contains_key(&d.peer);
-                    let items = chat_menu::Items::of(m, d);
-                    response.context_menu(|ui| {
-                        let opened = items.opened(ui);
-                        let item = |ui: &mut Ui, label: &str| {
-                            ui.add_enabled(items.free(), egui::Button::new(label))
-                                .clicked()
-                        };
-                        if item(
-                            ui,
-                            if d.pinned {
-                                "Открепить"
-                            } else {
-                                "Закрепить"
-                            },
-                        ) {
-                            m.commands.push(Command::PinDialog {
-                                peer: d.peer,
-                                pinned: !d.pinned,
-                            });
-                            ui.close();
-                        }
-                        if item(
-                            ui,
-                            if d.archived {
-                                "Вернуть из архива"
-                            } else {
-                                "В архив"
-                            },
-                        ) {
-                            m.commands.push(Command::Archive {
-                                peer: d.peer,
-                                archived: !d.archived,
-                            });
-                            ui.close();
-                        }
-                        if let Some(change) =
-                            mute_menu::show(ui, notifies, muting, items.free(), now)
-                        {
-                            mute = Some((d.peer, change));
-                        }
-                        if let Some(picked) = opened.mark(ui, items) {
-                            choice = Some((d.peer, picked));
-                        }
-                        let alongside = ui.button("Открыть рядом");
-                        if alongside.clicked() {
-                            m.split_pick = true;
-                            picked =
-                                Some((d.peer, alongside.clicked_by(egui::PointerButton::Primary)));
-                            ui.close();
-                        }
-                        if let Some(picked) = opened.removal(ui, items, &p) {
-                            choice = Some((d.peer, picked));
-                        }
-                    });
+                    let popup = egui::Popup::default_response_id(&response);
+                    if response.secondary_clicked() && !secondary_released_here(&response) {
+                        // Do not open or retain a menu for the old row rectangle.
+                        egui::Popup::close_id(ui.ctx(), popup);
+                    } else if response.secondary_clicked()
+                        || menu.is_none() && egui::Popup::is_id_open(ui.ctx(), popup)
+                    {
+                        menu = Some((d.peer, egui::Popup::context_menu(&response)));
+                    }
                     if selected || response.hovered() || response.has_focus() {
                         ui.painter().rect_filled(
                             r,
@@ -694,7 +809,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         streamer::line(&painter, pos2(x, center.y + 12.), 0.66, p.muted);
                         continue;
                     }
-                    if d.pinned {
+                    if pinned {
                         ui.painter().circle_filled(
                             pos2(r.right() - 19., center.y - 11.),
                             3.,
@@ -707,7 +822,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                             .now()
                             .and_then(|now| m.dialog_muted_until(d.peer, now))
                     {
-                        mutes.paint(ui, &response, d.pinned, p.muted, until, &mut painter);
+                        mutes.paint(ui, &response, pinned, p.muted, until, &mut painter);
                     }
                     if let Some(label) =
                         crate::model::unread_label(d, s.theme.disable_number_rounding)
@@ -728,7 +843,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         );
                     }
                     painter.set_clip_rect(preview_clip);
-                    if hide.text {
+                    if hide.text || d.head.people && p.streamer.names() {
                         streamer::line(&painter, pos2(x, center.y + 12.), 0.66, p.muted);
                         continue;
                     }
@@ -753,6 +868,33 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                 }
             },
         );
+    let menu = menu.or_else(|| {
+        // Its chat has moved out of the view. The menu stays where it is.
+        let peer = m.row_menu.filter(|peer| m.dialog(*peer).is_some())?;
+        let popup = chat_keys::row_id(m.scope, peer).with("popup");
+        let menu = egui::Popup::new(
+            popup,
+            ui.ctx().clone(),
+            egui::PopupAnchor::PointerFixed,
+            ui.layer_id(),
+        );
+        let menu = menu
+            .kind(egui::PopupKind::Menu)
+            .layout(egui::Layout::top_down_justified(egui::Align::Min))
+            .style(egui::containers::menu::menu_style)
+            .open_memory(None);
+        Some((peer, menu))
+    });
+    m.row_menu = None;
+    if let Some((peer, popup)) = menu {
+        let now = mutes.now();
+        let shown = popup.show(|ui| row_menu(ui, m, peer, now, &p));
+        if let Some(shown) = shown {
+            m.row_menu = Some(peer);
+            (mute, choice) = (shown.inner.mute, shown.inner.choice);
+            picked = shown.inner.alongside.or(picked);
+        }
+    }
     mutes.schedule(ui.ctx());
     // Capture the next frame's position, including input processed after painting.
     m.capture_dialog_anchor(scroll.state.clamped_offset().y, stride);
@@ -904,6 +1046,7 @@ pub(crate) fn may_copy(m: &Model, peer: PeerId) -> bool {
         && (m.primary == Some(peer) || m.secondary == Some(peer))
         && m.dialog(peer)
             .is_some_and(|d| d.peer == peer && markers::may_copy(peer, d.group.as_deref()))
+        && !m.closed_sharing.contains(&peer)
 }
 
 fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::theme::Theme) {
@@ -985,9 +1128,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         });
     if t.rows.is_empty() && !t.loading {
         let empty = if t.end {
-            "Нет доступных текстовых сообщений"
+            "Здесь пока нет сообщений"
         } else {
-            "В загруженной части истории нет текста"
+            "В загруженной части истории нет сообщений"
         };
         ui.label(RichText::new(empty).color(p.muted));
     }
@@ -1051,7 +1194,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         let zone = jiff::tz::TimeZone::system();
         let markers = markers::Markers {
             complete: t.end,
-            read,
+            unread: read.and_then(|read| markers::first_unread(&t.rows, read, t.end)),
             zone: &zone,
             palette: p,
         };
@@ -1077,39 +1220,26 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 ui.painter()
                     .layout_no_wrap(suffix, FontId::proportional(11.5), colors.stamp);
             let space = stamp.size().x + 39.;
-            let label = match &message.document {
-                Some(file) => format!(
-                    "{} · {} Б · {}{}{}",
-                    file.name(),
-                    file.size(),
-                    if file.kind() == oblique_telegram::DocumentKind::Text {
-                        "Сохранить…"
-                    } else {
-                        "Посмотреть изображение"
-                    },
-                    if message.text.is_empty() { "" } else { "\n" },
-                    message.text
-                ),
-                None => message.text.clone(),
-            };
-            let galley = ui.painter().layout(
-                label,
-                FontId::proportional(15.),
-                colors.text,
-                (bubble_width - space).max(70.),
-            );
+            // A service line stands in the middle, without a bubble or a time.
+            let service = content::service(message);
+            let veiled = content::veiled(message, hide.text, &p);
+            let galley = content::layout(ui, message, colors, &p, bubble_width - space);
             let upper = edge;
             edge = markers.before(t.rows.get(index + 1), Some(message));
             let name = bubbles::name(ui, message, upper.joined, bubble_width - 26., &p);
             let name_size = name.as_ref().map_or(Vec2::ZERO, |n| n.size());
-            let size = vec2(
-                (galley.size().x + space)
-                    .max(name_size.x + 26.)
-                    .min(bubble_width),
-                (name_size.y + galley.size().y + 18.)
-                    .max(heights::BODY)
-                    .ceil(),
-            );
+            let size = if service {
+                galley.size() + content::PILL
+            } else {
+                vec2(
+                    (galley.size().x + space)
+                        .max(name_size.x + 26.)
+                        .min(bubble_width),
+                    (name_size.y + galley.size().y + 18.)
+                        .max(heights::BODY)
+                        .ceil(),
+                )
+            };
             // MawGram 005e8da8, Message::marginTop/marginBottom and chat.style.
             // The same inset positions the paint, hit rectangle and scroll row.
             let header = markers.show(ui, base + vec2(0., top), upper.title);
@@ -1150,7 +1280,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     t.restore = true;
                 }
             }
-            let x = if message.outgoing {
+            let x = if service {
+                base.x + (ui.available_width() - size.x) * 0.5
+            } else if message.outgoing {
                 base.x + ui.available_width() - size.x - 8.
             } else {
                 base.x + 7.
@@ -1176,7 +1308,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             }
             // A correcting pass can briefly expose a later message. Only
             // acknowledge rows once the requested position has settled.
-            if !message.outgoing && !t.restore {
+            if message.counts() && !t.restore {
                 last = Some(message.id);
             }
             let response = ui.interact(
@@ -1187,7 +1319,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             response.widget_info(|| {
                 // Every row names its author here, not only the first one.
                 let author = message.byline.author.as_ref();
-                let text = if hide.text {
+                let text = if veiled {
                     "Скрытое сообщение"
                 } else {
                     galley.text()
@@ -1291,7 +1423,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     link_id = Some(message.id);
                     ui.close();
                 }
-                if can_copy && !message.text.is_empty() && ui.button("Копировать").clicked()
+                if can_copy
+                    && content::free(message)
+                    && !message.text.is_empty()
+                    && ui.button("Копировать").clicked()
                 {
                     ui.ctx().copy_text(message.text.clone());
                     ui.close();
@@ -1301,6 +1436,17 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 && message.text_kind != oblique_telegram::TextKind::Poll
             {
                 clicked = Some((index, response));
+            }
+            if service {
+                content::pill(
+                    ui,
+                    bubble,
+                    galley,
+                    veiled,
+                    highlighted == Some(message.id.0),
+                    &p,
+                );
+                continue;
             }
             bubbles::shape(message, upper.joined, edge.joined, p.bubble_radius, theme).paint(
                 ui.painter(),
@@ -1314,7 +1460,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 painter.galley(origin, name, colors.text);
             }
             let origin = origin + vec2(0., name_size.y);
-            if hide.text {
+            if veiled {
                 streamer::lines(&painter, origin, &galley, colors.text);
             } else {
                 painter.galley(origin, galley, colors.text);
@@ -1363,6 +1509,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         && ui.ctx().input(active_window)
     {
         m.request_read(peer, id, retry);
+    }
+    if ui.ctx().input(active_window) {
+        m.read_missing(peer, retry);
     }
     if let Some(file) = save {
         crate::attachment::choose(ui.ctx(), m, file);
@@ -1800,6 +1949,8 @@ pub fn render(
     crate::attachment::status(ui, m);
     let w = ui.available_width();
     let compact = w < 790.;
+    m.apply_dialog_order();
+    m.prepare_folder_frame();
     let keys = chat_keys::handle(ui.ctx(), m, compact);
     let mut route = None;
     if s.quick && !compact {
@@ -1830,20 +1981,30 @@ pub fn render(
                                     .take(2)
                                     .collect()
                             };
+                            let fill = if Some(d.peer) == m.primary {
+                                p.selected
+                            } else {
+                                p.panel
+                            };
+                            let id = egui::Id::unique(("quick-chat", m.scope, d.peer));
+                            let scope = egui::UiBuilder::new().scope_id(id);
+                            let button = Button::new(title).corner_radius(15).fill(fill);
                             let response = ui
-                                .add(Button::new(title).corner_radius(15).fill(
-                                    if Some(d.peer) == m.primary {
-                                        p.selected
-                                    } else {
-                                        p.panel
-                                    },
-                                ))
+                                .scope_builder(scope, |ui| ui.add(button))
+                                .inner
                                 .on_hover_text(hide.name(&d.title));
+                            // Hit testing used last frame's rectangles. A live
+                            // reorder can also happen on the release frame.
                             if response.clicked() {
-                                pick = Some((
-                                    d.peer,
-                                    response.clicked_by(egui::PointerButton::Primary),
-                                ));
+                                let pointer = response.clicked_by(egui::PointerButton::Primary);
+                                if !pointer
+                                    || pointer_released_here(
+                                        &response,
+                                        egui::PointerButton::Primary,
+                                    )
+                                {
+                                    pick = Some((d.peer, pointer));
+                                }
                             }
                         }
                     });

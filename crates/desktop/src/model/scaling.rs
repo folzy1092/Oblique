@@ -23,6 +23,7 @@ fn message(peer: PeerId, id: i32) -> Message {
         outgoing: id % 4 == 0,
         text_kind: oblique_telegram::TextKind::Plain,
         edited: false,
+        extra: Default::default(),
     }
 }
 
@@ -170,7 +171,9 @@ fn scoped_and_peerless_deletes_preserve_channels_and_title_matches() {
     m.ingest(m.scope, delete(None));
     assert!(m.change.is_none());
     assert_eq!(m.filtered, [0, 2]);
-    assert!(m.dialog(one).unwrap().preview.is_empty());
+    // The last message which is left does not match the filter.
+    let last = m.timelines[&one].rows.back().unwrap().preview();
+    assert_eq!(m.dialog(one).unwrap().preview, last);
     assert!(!m.dialog(channel).unwrap().preview.is_empty());
     assert_eq!(m.replies.len(), 1);
     assert_eq!(m.replies[&channel], MessageId(2));

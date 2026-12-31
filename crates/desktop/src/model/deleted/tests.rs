@@ -117,7 +117,20 @@ fn deletion_keeps_the_unknown_part_of_the_server_count() {
         },
     );
     assert_eq!(m.dialog(PEER).unwrap().unread, 2);
-    assert!(read_receipts(&mut m).is_empty());
+    // No row stands for them. The receipt ends at the newest known message, so
+    // one that is still on its way stays unread.
+    assert_eq!(read_receipts(&mut m), [6]);
+    let request = m.reads[&PEER].request;
+    m.ingest(m.scope, Event::Message(incoming(9)));
+    m.ingest(
+        m.scope,
+        Event::Read {
+            peer: PEER,
+            request,
+            through: MessageId(6),
+        },
+    );
+    assert_eq!(m.dialog(PEER).unwrap().unread, 1);
 }
 
 #[test]

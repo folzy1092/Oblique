@@ -52,6 +52,7 @@ pub(super) fn handle(m: &mut Model, peer: PeerId, index: usize, response: &Respo
         || row.text_kind != TextKind::Plain
         || row.document.is_some()
         || row.text.is_empty()
+        || !super::content::free(row)
     {
         return;
     }

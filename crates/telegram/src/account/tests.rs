@@ -441,17 +441,12 @@ async fn qr_authorization_to_dialog_history_and_restart() {
     .await
     .unwrap();
     assert!(matches!(events.try_recv(), Ok(Event::Presence(_))));
-    assert!(matches!(
-        events.try_recv(),
-        Ok(Event::Deleted { peer: Some(PeerId(6)), ids })
-            if ids == [MessageId(40), MessageId(41)]
-    ));
     let Event::History { messages, .. } = events.try_recv().unwrap() else {
         panic!()
     };
     assert_eq!(
         messages.iter().map(|m| m.id.0).collect::<Vec<_>>(),
-        [42, 43]
+        [40, 41, 42, 43]
     );
     drop(c);
     let mut restored = fixture(
@@ -1003,6 +998,7 @@ async fn slot_cannot_show_drafts_to_a_different_owner_after_logout() {
 
 mod calls;
 mod cancel;
+mod channel_create;
 mod channel_recovery;
 mod channel_updates;
 mod chat_removal;
@@ -1012,6 +1008,8 @@ mod contacts;
 mod documents;
 mod empty_channel;
 mod encrypted;
+mod every_message;
+mod folders;
 mod forward;
 mod group_create;
 mod group_invite;

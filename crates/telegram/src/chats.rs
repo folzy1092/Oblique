@@ -6,15 +6,20 @@ use std::sync::Arc;
 use grammers_client::tl::{self, enums as e, functions as f, types as t};
 use grammers_session::Session;
 use grammers_session::types::{PeerId as Id, PeerInfo, PeerKind, PeerRef};
-use grammers_session::updates::{MessageBoxes, UpdatesLike};
+use grammers_session::updates::{MessageBoxes, State, UpdatesLike};
 
 use crate::actions::Targets;
+use crate::authors::Names;
+use crate::content::{self, Restriction};
+use crate::folder_projection::{DialogMetadata, Kind};
 use crate::outbox::Intent;
 use crate::session::{channel_id, chat_id};
 use crate::wire::Wire;
 use crate::{Dialog, Failure, GroupInfo, Message, MessageId, PeerId};
 
-const PAGE: i32 = 50;
+pub(crate) const PAGE: i32 = 50;
+/// A page which nobody waits for.
+pub(crate) const FOLDER_PAGE: i32 = 100;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Cursor {
@@ -85,9 +90,10 @@ pub(crate) fn check_update_peers(updates: &[e::Update]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Only keys and sequence numbers, never message bodies. The message box may
-/// hold updates across packets until an earlier missing sequence is restored.
-pub(crate) type PrivateRestrictions = HashMap<(i64, i32), i32>;
+/// Only keys, limits and sequence numbers, never message bodies. The message
+/// box may hold updates across packets until an earlier missing sequence is
+/// restored.
+pub(crate) type PrivateRestrictions = HashMap<(i64, i32), (i32, Restriction)>;
 
 pub(crate) fn check_socket_update(
     update: &UpdatesLike,
@@ -112,8 +118,9 @@ pub(crate) fn check_socket_update(
         if let Some((peer, m, pts)) = direct_message(update)
             && restricted(m)
         {
-            let through = restrictions.entry((peer, m.id)).or_default();
+            let (through, limits) = restrictions.entry((peer, m.id)).or_default();
             *through = (*through).max(pts);
+            limits.join(Restriction::of(m));
             if restrictions.len() > 40_000 {
                 // Never evict a pending restriction to accept fresh input.
                 return Err(Failure::Protocol);
@@ -121,6 +128,65 @@ pub(crate) fn check_socket_update(
         }
     }
     Ok(())
+}
+
+/// Give every copy of a message the limits of the strictest one, here or still
+/// waiting in the message box. Before anything reads the batch: the UI may
+/// render between two events.
+pub(crate) fn impose_limits(updates: &mut [(e::Update, State)], known: &PrivateRestrictions) {
+    let mut limits = Limits::default();
+    for (update, _) in &mut *updates {
+        if let Some(raw) = message_of(update) {
+            limits.note(raw, known);
+        }
+    }
+    for (update, _) in updates {
+        if let Some(raw) = message_of(update) {
+            limits.impose(raw);
+        }
+    }
+}
+
+fn message_of(update: &mut e::Update) -> Option<&mut e::Message> {
+    match update {
+        e::Update::NewMessage(u) => Some(&mut u.message),
+        e::Update::EditMessage(u) => Some(&mut u.message),
+        e::Update::NewChannelMessage(u) => Some(&mut u.message),
+        e::Update::EditChannelMessage(u) => Some(&mut u.message),
+        _ => None,
+    }
+}
+
+/// The joined limits of all copies of each message in one answer or packet.
+#[derive(Default)]
+struct Limits(HashMap<(PeerId, i32), Restriction>);
+
+impl Limits {
+    fn key(raw: &e::Message) -> Option<(PeerId, i32)> {
+        let (peer, id) = row_key(raw);
+        Some((peer_id(peer?).ok()?, id))
+    }
+
+    /// `known` are the limits of private messages that still wait for an
+    /// earlier update.
+    fn note(&mut self, raw: &e::Message, known: &PrivateRestrictions) {
+        let Some((peer, id)) = Self::key(raw) else {
+            return;
+        };
+        let mut limits = Restriction::of_any(raw);
+        if let Some((_, waiting)) = known.get(&(peer.0, id)) {
+            limits.join(*waiting);
+        }
+        if limits.any() {
+            self.0.entry((peer, id)).or_default().join(limits);
+        }
+    }
+
+    fn impose(&self, raw: &mut e::Message) {
+        if let Some(limits) = Self::key(raw).and_then(|key| self.0.get(&key)) {
+            limits.impose(raw);
+        }
+    }
 }
 
 pub(crate) fn direct_message(update: &e::Update) -> Option<(i64, &t::Message, i32)> {
@@ -181,12 +247,23 @@ pub(crate) async fn cache(
 struct Identity {
     title: String,
     group: Option<Arc<GroupInfo>>,
+    kind: Kind,
 }
 
 fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> {
-    let mut result = HashMap::with_capacity(users.len() + chats.len());
+    let mut result: HashMap<PeerId, Identity> = HashMap::with_capacity(users.len() + chats.len());
     for user in users {
         if let e::User::User(user) = user {
+            let mut kind = if user.min {
+                Kind::Unknown
+            } else {
+                Kind::user(Some(user.bot), Some(user.contact))
+            };
+            if let Some(previous) = result.get(&PeerId(user.id))
+                && previous.kind != kind
+            {
+                kind = Kind::Unknown;
+            }
             let name = [
                 user.first_name.unwrap_or_default(),
                 user.last_name.unwrap_or_default(),
@@ -206,6 +283,7 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
                 Identity {
                     title: label,
                     group: None,
+                    kind,
                 },
             );
         }
@@ -224,59 +302,61 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
             continue;
         }
         let group = Some(Arc::new(info));
-        let label = match chat {
+        let channel = |broadcast| {
+            if broadcast {
+                Kind::Channel
+            } else {
+                Kind::Group
+            }
+        };
+        // Unlike the details, the type stays after leaving.
+        let (label, kind) = match chat {
             e::Chat::Empty(_) => continue,
-            e::Chat::Chat(c) => c.title,
-            e::Chat::Forbidden(c) => c.title,
-            e::Chat::Channel(c) => c.title,
-            e::Chat::ChannelForbidden(c) => c.title,
-            e::Chat::Community(c) => c.title,
-            e::Chat::CommunityForbidden(c) => c.title,
+            e::Chat::Chat(c) => (c.title, Kind::Group),
+            e::Chat::Forbidden(c) => (c.title, Kind::Group),
+            e::Chat::Channel(c) => (c.title, channel(c.broadcast)),
+            e::Chat::ChannelForbidden(c) => (c.title, channel(c.broadcast)),
+            e::Chat::Community(c) => (c.title, Kind::Community),
+            e::Chat::CommunityForbidden(c) => (c.title, Kind::Community),
         };
         result.insert(
             PeerId(id),
             Identity {
                 title: label,
                 group,
+                kind,
             },
         );
     }
     result
 }
 
-/// The text-only projection must never leak restricted, expiring or paid
-/// content to a view which cannot enforce the corresponding restrictions.
+/// The strict check behind every action on a text. Not every row that is shown
+/// passes it: a protected or an expiring one is only for reading.
 pub(crate) fn visible(message: &t::Message) -> bool {
-    (!message.message.is_empty() && message.message.len() <= 64 * 1024 && !restricted(message))
-        || crate::polls::row_marker(message)
+    !message.message.is_empty() && message.message.len() <= 64 * 1024 && !restricted(message)
 }
 
 pub(crate) fn restricted(message: &t::Message) -> bool {
-    message.noforwards
-        || message.ttl_period.is_some()
-        || message.restriction_reason.is_some()
-        || match &message.media {
-            Some(e::MessageMedia::Photo(photo)) => photo.ttl_seconds.is_some(),
-            Some(e::MessageMedia::Document(file)) => file.ttl_seconds.is_some(),
-            Some(e::MessageMedia::PaidMedia(_) | e::MessageMedia::Story(_)) => true,
-            _ => false,
-        }
+    Restriction::of(message).any()
 }
 
+/// A row for every message except a deleted one. A kind without a text of its
+/// own, a protected message and an expiring one say so in `extra`.
 pub(crate) fn project(
     raw: e::Message,
     document: Option<crate::Document>,
 ) -> Result<Option<Message>, Failure> {
-    let e::Message::Message(message) = raw else {
-        return Ok(None);
+    let message = match raw {
+        e::Message::Message(m) => m,
+        e::Message::Service(m) => return content::project_service(&m).map(Some),
+        e::Message::Empty(_) => return Ok(None),
     };
-    if document.is_none() && !visible(&message) {
-        return Ok(None);
-    }
     if message.id <= 0 || message.date < 0 {
         return Err(Failure::Protocol);
     }
     let poll = crate::polls::row_marker(&message);
+    let (extra, shows_text) = content::extra(&message);
     Ok(Some(Message {
         peer: peer_id(&message.peer_id)?,
         id: MessageId(message.id),
@@ -289,27 +369,44 @@ pub(crate) fn project(
         },
         text: if poll {
             "Опрос · Открыть".into()
-        } else {
+        } else if shows_text {
             message.message
+        } else {
+            String::new()
         },
         document,
         outgoing: message.out,
         date: message.date,
         edited: message.edit_date.is_some() && !message.edit_hide,
         byline: Default::default(),
+        extra,
     }))
 }
 
+// Existing page-level tests retain the original two-field contract. The
+// production worker consumes the same projection plus folder metadata.
+#[cfg(test)]
 pub(crate) async fn dialogs(
     wire: &Wire,
     archived: bool,
     cursor: Cursor,
     boxes: &mut MessageBoxes,
 ) -> Result<(Vec<Dialog>, Cursor), Failure> {
+    let (rows, next, _) = dialogs_with_metadata(wire, archived, PAGE, cursor, boxes).await?;
+    Ok((rows, next))
+}
+
+pub(crate) async fn dialogs_with_metadata(
+    wire: &Wire,
+    archived: bool,
+    limit: i32,
+    cursor: Cursor,
+    boxes: &mut MessageBoxes,
+) -> Result<(Vec<Dialog>, Cursor, Vec<DialogMetadata>), Failure> {
     let (offset_peer, offset_id, offset_date) = match cursor {
         Cursor::Start | Cursor::Unpinned => (e::InputPeer::Empty, 0, 0),
         Cursor::After { peer, id, date } => (peer.into(), id, date),
-        Cursor::End => return Ok((Vec::new(), Cursor::End)),
+        Cursor::End => return Ok((Vec::new(), Cursor::End, Vec::new())),
     };
     let folder = i32::from(archived);
     let reply = wire
@@ -319,7 +416,7 @@ pub(crate) async fn dialogs(
             offset_peer,
             offset_id,
             offset_date,
-            limit: PAGE,
+            limit,
             hash: 0,
         })
         .await?;
@@ -337,7 +434,11 @@ pub(crate) async fn dialogs(
         chats,
         users,
     };
-    let (result, anchors) = project_dialogs(wire, archived, last, page, boxes)?;
+    let Projected {
+        dialogs: result,
+        anchors,
+        metadata,
+    } = project_dialogs(wire, Some(archived), last, page, boxes)?;
     let mut next = if !last && cursor == Cursor::Start {
         Cursor::Unpinned
     } else {
@@ -357,22 +458,28 @@ pub(crate) async fn dialogs(
         }
         break;
     }
-    Ok((result, next))
+    Ok((result, next, metadata))
 }
 
 /// The peer, last message and date a following page can continue from.
 type Anchor = (PeerId, i32, i32);
 
-/// The rows of one reply in this folder. A page that is not the last also gets
-/// the continuation points of its unpinned rows.
+pub(crate) struct Projected {
+    pub(crate) dialogs: Vec<Dialog>,
+    anchors: Vec<Anchor>,
+    pub(crate) metadata: Vec<DialogMetadata>,
+}
+
+/// The rows of one reply in this folder, or in the one which each row names. A
+/// page that is not the last also gets the continuation points of its unpinned
+/// rows.
 pub(crate) fn project_dialogs(
     wire: &Wire,
-    archived: bool,
+    folder: Option<bool>,
     last: bool,
     page: t::messages::Dialogs,
     boxes: &mut MessageBoxes,
-) -> Result<(Vec<Dialog>, Vec<Anchor>), Failure> {
-    let folder = i32::from(archived);
+) -> Result<Projected, Failure> {
     let t::messages::Dialogs {
         dialogs,
         messages,
@@ -385,24 +492,30 @@ pub(crate) fn project_dialogs(
     let peers = peer_infos(&users, &chats)?;
     wire.session.validate_peers(&peers)?;
     wire.keep_statuses(&users);
+    let owner = wire.session.owner()?.unwrap_or_default();
+    let mut people = Names::default();
+    people.learn(&users, &chats);
     let mut titles = names(users, chats);
     let mut latest = HashMap::new();
-    for message in messages {
-        let (key, date, preview) = match message {
-            e::Message::Message(m) => {
-                let preview = if visible(&m) {
-                    m.message.chars().take(256).collect()
-                } else {
-                    String::new()
-                };
-                ((peer_id(&m.peer_id)?, m.id), m.date, preview)
-            }
-            e::Message::Service(m) => ((peer_id(&m.peer_id)?, m.id), m.date, String::new()),
-            _ => continue,
+    wire.sharing.rows(&messages);
+    let mut limits = Limits::default();
+    for message in &messages {
+        limits.note(message, &HashMap::new());
+    }
+    for mut message in messages {
+        limits.impose(&mut message);
+        let (key, date) = match &message {
+            e::Message::Message(m) => ((peer_id(&m.peer_id)?, m.id), m.date),
+            e::Message::Service(m) => ((peer_id(&m.peer_id)?, m.id), m.date),
+            e::Message::Empty(_) => continue,
         };
-        latest.insert(key, (date, preview));
+        // A malformed last message costs its line, not the whole list.
+        let row = content::row(message, None, &people, owner).ok().flatten();
+        let line = row.map(|row| (row.preview(), row.head()));
+        latest.insert(key, (date, line.unwrap_or_default()));
     }
     let mut result: Vec<Dialog> = Vec::with_capacity(dialogs.len());
+    let mut folder_metadata: Vec<DialogMetadata> = Vec::with_capacity(dialogs.len());
     let mut anchors = Vec::new();
     for dialog in dialogs {
         let e::Dialog::Dialog(dialog) = dialog else {
@@ -410,21 +523,26 @@ pub(crate) fn project_dialogs(
         };
         // Telegram can omit the folder on folder-scoped replies. An explicit
         // different folder must never become this list's continuation point.
-        if dialog.folder_id.is_some_and(|id| id != folder) {
-            continue;
-        }
+        let archived = match (folder, dialog.folder_id) {
+            (Some(asked), id) if id.is_none_or(|id| id == i32::from(asked)) => asked,
+            (None, None | Some(0)) => false,
+            (None, Some(1)) => true,
+            _ => continue,
+        };
         if dialog.top_message < 0 || dialog.read_inbox_max_id < 0 {
             return Err(Failure::Protocol);
         }
         let peer = peer_id(&dialog.peer)?;
-        let (date, preview) = latest
+        let (date, (preview, head)) = latest
             .remove(&(peer, dialog.top_message))
             .unwrap_or_default();
         if !last && !dialog.pinned && dialog.top_message > 0 && date > 0 {
             anchors.push((peer, dialog.top_message, date));
         }
         let mute = crate::mute::project(&dialog.notify_settings);
-        let Some(Identity { title, group }) = titles.remove(&peer) else {
+        let mention =
+            (dialog.unread_mentions_count >= 0).then_some(dialog.unread_mentions_count > 0);
+        let Some(Identity { title, group, kind }) = titles.remove(&peer) else {
             // Keep the first row and pagination anchors. Conflicting copies
             // invalidate only the corresponding hint in this folder's page.
             if let Some(row) = result.iter_mut().find(|row| row.peer == peer) {
@@ -434,6 +552,17 @@ pub(crate) fn project_dialogs(
                 if row.unread_mark != Some(dialog.unread_mark) {
                     row.unread_mark = None;
                 }
+                if let Some(meta) = folder_metadata.iter_mut().find(|meta| meta.peer == peer) {
+                    if meta.has_unread_mention != mention {
+                        meta.has_unread_mention = None;
+                    }
+                    if meta
+                        .activity
+                        .is_some_and(|(id, _)| id != dialog.top_message)
+                    {
+                        meta.activity = None;
+                    }
+                }
             }
             continue;
         };
@@ -442,9 +571,16 @@ pub(crate) fn project_dialogs(
         {
             boxes.try_set_channel_state(c.channel_id, pts);
         }
+        folder_metadata.push(DialogMetadata {
+            peer,
+            kind,
+            has_unread_mention: mention,
+            activity: (dialog.top_message > 0 && date > 0).then_some((dialog.top_message, date)),
+        });
         result.push(Dialog {
             peer,
             title,
+            head,
             preview: if group.as_deref().is_some_and(GroupInfo::hide_preview) {
                 String::new()
             } else {
@@ -465,7 +601,11 @@ pub(crate) fn project_dialogs(
     // or an unrelated dialog in a folder-scoped response.
     wire.session
         .cache_dialogs(peers, result.iter().map(|d| d.peer))?;
-    Ok((result, anchors))
+    Ok(Projected {
+        dialogs: result,
+        anchors,
+        metadata: folder_metadata,
+    })
 }
 
 pub(crate) enum PageRequest {
@@ -481,7 +621,6 @@ pub(crate) struct HistoryPage {
     pub next: Option<MessageId>,
     pub messages: Vec<Message>,
     pub reactions: Option<crate::reaction_counts::Page>,
-    pub revoked: Vec<i32>,
     pub chats: Vec<e::Chat>,
 }
 
@@ -489,6 +628,7 @@ pub(crate) async fn history(
     wire: &Wire,
     targets: &mut Targets,
     hints: &mut crate::typing::Ingress,
+    known: &PrivateRestrictions,
     peer: PeerId,
     page: PageRequest,
 ) -> Result<HistoryPage, Failure> {
@@ -580,15 +720,15 @@ pub(crate) async fn history(
     cache(wire, &users, &chats).await?;
     wire.keep_statuses(&users);
     targets.names.learn(&users, &chats);
-    // Keep only aggregate snapshots until the normal projection, revocation
-    // and deduplication steps determine which rows actually reach the UI.
+    // Keep only aggregate snapshots until the normal projection and
+    // deduplication steps determine which rows actually reach the UI.
     let reactions = if regular && peer.0 > 0 && peer.0 != owner && hints.allows(peer.0) {
         crate::reaction_counts::Page::collect(&wire.session, peer, &messages, owner).await
     } else {
         None
     };
-    // History and search both advance by raw IDs, including omitted media,
-    // service messages and protected rows. A context window never paginates.
+    // History and search both advance by raw IDs, including messages without
+    // a row. A context window never paginates.
     let len = messages.len() as i32;
     // Projection can remove every row. Only a complete, unshifted empty
     // response proves that the previous head no longer exists.
@@ -614,8 +754,12 @@ pub(crate) async fn history(
     };
     let mut next: Option<MessageId> = None;
     let mut result = Vec::with_capacity(messages.len());
-    let mut revoked = Vec::new();
-    for raw in messages {
+    // A milder duplicate cannot open a protected revision.
+    let mut limits = Limits::default();
+    for raw in &messages {
+        limits.note(raw, known);
+    }
+    for mut raw in messages {
         let (source, id) = row_key(&raw);
         if let Some(source) = source
             && peer_id(source)? != peer
@@ -625,29 +769,14 @@ pub(crate) async fn history(
         if more && id > 0 && (offset_id == 0 || id < offset_id) && next.is_none_or(|n| id < n.0) {
             next = Some(MessageId(id));
         }
-        if let e::Message::Message(m) = &raw
-            && restricted(m)
-            && m.id > 0
-        {
-            revoked.push(m.id);
-            continue;
-        }
+        wire.sharing.rows(std::slice::from_ref(&raw));
+        limits.impose(&mut raw);
         targets.observe(&raw, owner)?;
         let document = targets.documents.get(&raw, wire.session.home_dc_id()?);
-        let byline = targets.names.byline(&raw, owner);
-        if let Some(mut message) = project(raw, document)? {
-            message.byline = byline;
-            result.push(message);
-        }
+        result.extend(content::row(raw, document, &targets.names, owner)?);
     }
     result.sort_unstable_by_key(|m| m.id.0);
     result.dedup_by_key(|m| m.id);
-    if !revoked.is_empty() {
-        // A conflicting duplicate cannot restore a protected revision.
-        revoked.sort_unstable();
-        revoked.dedup();
-        result.retain(|m| revoked.binary_search(&m.id.0).is_err());
-    }
     if !window && offset_id != 0 {
         result.retain(|row| row.id.0 < offset_id);
     }
@@ -659,7 +788,6 @@ pub(crate) async fn history(
         next,
         messages: result,
         reactions,
-        revoked,
         chats,
     })
 }

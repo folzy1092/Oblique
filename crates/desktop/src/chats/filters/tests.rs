@@ -2,7 +2,7 @@
 use super::*;
 use crate::model::fixture;
 use egui::{Context, Event, FullOutput, Key, Modifiers, PointerButton, RawInput};
-use oblique_telegram::{AccountId, Command, Scope};
+use oblique_telegram::{AccountId, Command, MessageId, Scope};
 
 fn model(n: usize) -> Model {
     let mut m = Model::new(Scope {
@@ -64,6 +64,347 @@ fn key(key: Key) -> Vec<Event> {
             physical_key: None,
         })
         .into()
+}
+
+#[test]
+fn quick_chat_reorder_between_press_and_release_does_not_open_either_peer() {
+    use oblique_telegram::{Event as Update, MessageId};
+    for (repaint_before_release, later_move) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let ctx = Context::default();
+        let mut m = model(3);
+        m.dialogs[1].title = "Чат 2".into();
+        m.dialogs[2].title = "Чат 3".into();
+        // Keep both labels out of the ordinary list.
+        m.set_dialog_filter(DialogFilter::Pinned);
+        let frame = |m: &mut Model, events| draw(&ctx, m, vec2(1080., 680.), events);
+        frame(&mut m, vec![]);
+        let initial = frame(&mut m, vec![]);
+        let pos = label(&initial, "Чат 2").center();
+        let moved_to = label(&initial, "Чат 3").center();
+        let click = |pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        frame(&mut m, click(true));
+        let mut row = m.timelines[&PeerId(1)].rows[0].clone();
+        row.peer = PeerId(3);
+        row.id = MessageId(7);
+        row.edited = false;
+        row.outgoing = false;
+        m.ingest(m.scope, Update::Message(row));
+        if repaint_before_release {
+            frame(&mut m, vec![]);
+        }
+        let mut release = click(false);
+        if later_move {
+            release.push(Event::PointerMoved(moved_to));
+        }
+        let out = frame(&mut m, release);
+        assert!(label(&out, "Чат 3").contains(pos));
+        assert!(label(&out, "Чат 2").contains(moved_to));
+        assert_eq!(m.primary, Some(PeerId(1)));
+        assert!(m.commands.is_empty());
+
+        frame(&mut m, click(true));
+        frame(&mut m, click(false));
+        assert_eq!(m.primary, Some(PeerId(3)));
+    }
+}
+
+/// A peer-specific ID is necessary, but not sufficient: the previous frame
+/// may still deliver its pointer release after the current row has moved.
+#[test]
+fn ordinary_row_release_after_same_frame_change_never_targets_old_coordinates() {
+    use oblique_telegram::{Event as Update, MessageId};
+    #[derive(Clone, Copy)]
+    enum Change {
+        Promote,
+        Archive,
+        Filter,
+    }
+    for (change, button, repaint, split, later_move) in [
+        (Change::Promote, PointerButton::Primary, false, false, false),
+        (Change::Promote, PointerButton::Primary, true, true, false),
+        (
+            Change::Promote,
+            PointerButton::Secondary,
+            false,
+            false,
+            false,
+        ),
+        (Change::Promote, PointerButton::Primary, false, false, true),
+        (
+            Change::Promote,
+            PointerButton::Secondary,
+            false,
+            false,
+            true,
+        ),
+        (Change::Archive, PointerButton::Primary, false, false, false),
+        (
+            Change::Archive,
+            PointerButton::Secondary,
+            false,
+            true,
+            false,
+        ),
+        (Change::Filter, PointerButton::Primary, false, false, false),
+        (
+            Change::Filter,
+            PointerButton::Secondary,
+            false,
+            false,
+            false,
+        ),
+    ] {
+        let ctx = Context::default();
+        let mut m = model(4);
+        if split {
+            m.split_pick = true;
+            chat_keys::open_passive(&mut m, PeerId(4));
+            fixture::populate(&mut m, PeerId(4), 6);
+        }
+        m.commands.clear();
+        let original = (m.primary, m.secondary);
+        let peer = PeerId(2);
+        m.dialogs[1].title = "Order A".into();
+        m.dialogs[2].title = "Order B".into();
+        let id = chat_keys::row_id(m.scope, peer);
+        let frame = |m: &mut Model, events| draw(&ctx, m, vec2(1440., 840.), events);
+        frame(&mut m, vec![]);
+        let initial = frame(&mut m, vec![]);
+        let pos = ctx
+            .read_response(id)
+            .expect("ordinary row visible")
+            .interact_rect
+            .center();
+        let moved_to = ctx
+            .read_response(chat_keys::row_id(m.scope, PeerId(3)))
+            .unwrap()
+            .interact_rect
+            .center();
+        let painted_y = |frame: &FullOutput, title: &str| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|s| {
+                    let egui::Shape::Text(t) = &s.shape else {
+                        return None;
+                    };
+                    let r = crate::text_layout_bounds(t);
+                    (t.galley.text() == title
+                        && (r.center().y - pos.y).abs() < 150.
+                        && s.clip_rect.expand(1.).contains_rect(r))
+                    .then_some(r.center().y)
+                })
+                .expect("ordinary list title painted")
+        };
+        let old_y = painted_y(&initial, "Order A");
+        let moved_y = painted_y(&initial, "Order B");
+        assert!(old_y < moved_y);
+        let click = |pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        frame(&mut m, click(true));
+        match change {
+            Change::Promote => {
+                let mut row = m.timelines[&PeerId(1)].rows[0].clone();
+                row.peer = PeerId(3);
+                row.id = MessageId(7);
+                row.date = 100;
+                row.edited = false;
+                row.outgoing = false;
+                m.ingest(m.scope, Update::Message(row));
+            }
+            Change::Archive => m.ingest(
+                m.scope,
+                Update::Archived {
+                    peer,
+                    archived: true,
+                },
+            ),
+            Change::Filter => m.set_dialog_filter(DialogFilter::Pinned),
+        }
+        if repaint {
+            frame(&mut m, vec![]);
+        }
+        let mut release = click(false);
+        if later_move {
+            release.push(Event::PointerMoved(moved_to));
+        }
+        let out = frame(&mut m, release);
+        assert_eq!((m.primary, m.secondary), original);
+        assert!(!Popup::is_any_open(&ctx));
+        assert!(m.commands.is_empty());
+        assert!(m.timelines.values().all(|t| t.passive));
+        if let Change::Promote = change {
+            assert!(m.indices[&PeerId(3)] < m.indices[&peer]);
+            // read_response outside a pass can still expose preceding-pass
+            // hit geometry. Assert the positions actually painted this pass.
+            assert!((painted_y(&out, "Order A") - moved_y).abs() < 1.);
+            assert!((painted_y(&out, "Order B") - old_y).abs() < 1.);
+            frame(&mut m, vec![]);
+            let new = ctx.read_response(id).unwrap().interact_rect;
+            assert!(!new.contains(pos) && new.contains(moved_to));
+            // A subsequent explicit click on the moved row is still valid.
+            let pos = new.center();
+            for pressed in [true, false] {
+                frame(
+                    &mut m,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Secondary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            frame(&mut m, vec![]);
+            assert!(Popup::is_any_open(&ctx));
+            assert_eq!((m.primary, m.secondary), original);
+            assert!(m.commands.is_empty());
+        }
+    }
+}
+
+#[test]
+fn raw_release_position_ignores_later_move_and_rejects_ambiguous_buttons() {
+    let old = pos2(20., 30.);
+    let new = pos2(20., 100.);
+    let release = |button| Event::PointerButton {
+        pos: old,
+        button,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    };
+    for button in [PointerButton::Primary, PointerButton::Secondary] {
+        let events = [release(button), Event::PointerMoved(new)];
+        assert_eq!(unique_release_position(&events, button), Some(old));
+        assert_eq!(
+            unique_release_position(&[release(button), release(button)], button),
+            None
+        );
+        assert_eq!(
+            unique_release_position(&[Event::PointerMoved(new)], button),
+            None
+        );
+    }
+    let both = [
+        release(PointerButton::Primary),
+        release(PointerButton::Secondary),
+    ];
+    assert_eq!(unique_release_position(&both, PointerButton::Primary), None);
+    assert_eq!(
+        unique_release_position(&both, PointerButton::Secondary),
+        None
+    );
+}
+
+#[test]
+fn genuine_touch_hold_opens_only_the_current_row() {
+    use oblique_telegram::{Event as Update, MessageId};
+    for promote in [false, true] {
+        let ctx = Context::default();
+        let mut m = model(3);
+        let frame = |m: &mut Model, time, events| {
+            let mut s = Settings::default();
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 680.))),
+                    focused: true,
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let p = s.theme.palette(false);
+                    p.apply(ui);
+                    render(ui, m, &mut s, p, &mut Default::default());
+                },
+            );
+            out.textures_delta.clear();
+            // See `draw`. The panel beside the chat reads the details itself.
+            m.commands
+                .retain(|c| !matches!(c, Command::Contacts { .. } | Command::Profile { .. }));
+        };
+        frame(&mut m, 0., vec![]);
+        frame(&mut m, 0.1, vec![]);
+        let id = chat_keys::row_id(m.scope, PeerId(2));
+        let pos = ctx.read_response(id).unwrap().interact_rect.center();
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+        frame(
+            &mut m,
+            0.2,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                touch(egui::TouchPhase::Start),
+            ],
+        );
+        if promote {
+            let mut row = m.timelines[&PeerId(1)].rows[0].clone();
+            row.peer = PeerId(3);
+            row.id = MessageId(7);
+            row.date = 100;
+            row.edited = false;
+            row.outgoing = false;
+            m.ingest(m.scope, Update::Message(row));
+        }
+        frame(&mut m, 1.2, vec![touch(egui::TouchPhase::Move)]);
+        assert_eq!(Popup::is_any_open(&ctx), !promote);
+        assert_eq!(m.primary, Some(PeerId(1)));
+        assert!(m.commands.is_empty());
+        assert!(m.timelines[&PeerId(1)].passive);
+    }
+}
+
+#[test]
+fn ordinary_row_keyboard_activation_remains_passive() {
+    let ctx = Context::default();
+    let mut m = model(3);
+    let peer = PeerId(2);
+    chat_keys::open_passive(&mut m, peer);
+    fixture::populate(&mut m, peer, 6);
+    chat_keys::open_passive(&mut m, PeerId(1));
+    m.commands.clear();
+    let frame = |m: &mut Model, events| draw(&ctx, m, vec2(1440., 840.), events);
+    frame(&mut m, vec![]);
+    ctx.memory_mut(|mem| mem.request_focus(chat_keys::row_id(m.scope, peer)));
+    frame(&mut m, key(Key::Enter));
+    assert_eq!(m.primary, Some(peer));
+    assert!(m.timelines[&peer].passive);
+    assert!(m.commands.is_empty());
 }
 
 #[test]
@@ -362,4 +703,192 @@ fn unread_filter_stays_at_top_when_an_earlier_dialog_gains_an_unread_message() {
     frame(&mut m);
     assert_eq!(label(&frame(&mut m), "Студия").top(), start);
     assert!(m.commands.is_empty());
+}
+
+/// Somebody writes in another chat, which goes above all the others.
+fn message(m: &mut Model, peer: i64) {
+    let mut row = m.timelines[&PeerId(1)].rows[0].clone();
+    row.peer = PeerId(peer);
+    row.id = MessageId(7_000);
+    row.date = 950_000;
+    row.edited = false;
+    row.outgoing = false;
+    m.ingest(m.scope, oblique_telegram::Event::Message(row));
+}
+
+fn rest(ctx: &Context, m: &mut Model, size: Vec2) -> FullOutput {
+    for _ in 0..6 {
+        draw(ctx, m, size, vec![]);
+    }
+    draw(ctx, m, size, vec![])
+}
+
+fn click(pos: Pos2, button: PointerButton, pressed: bool) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(pos),
+        Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        },
+    ]
+}
+
+fn places(frame: &FullOutput, text: &str) -> Vec<Rect> {
+    let place = |s: &egui::epaint::ClippedShape| {
+        let egui::Shape::Text(t) = &s.shape else {
+            return None;
+        };
+        let r = crate::text_layout_bounds(t);
+        (t.galley.text() == text && s.clip_rect.expand(1.).contains_rect(r)).then_some(r)
+    };
+    frame.shapes.iter().filter_map(place).collect()
+}
+
+fn shown(frame: &FullOutput, text: &str) -> Option<Rect> {
+    places(frame, text).first().copied()
+}
+
+#[test]
+fn a_message_during_the_choice_does_not_change_the_recipient_of_a_forward() {
+    let size = vec2(1200., 800.);
+    for keyboard in [false, true] {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut m = model(6);
+        for d in &mut m.dialogs {
+            (d.group, d.pinned, d.archived) = (None, false, false);
+            d.title = format!("Собеседник {}", d.peer.0);
+        }
+        rest(&ctx, &mut m, size);
+        crate::chats::forward::begin(&mut m, PeerId(1), MessageId(6));
+        let frame = rest(&ctx, &mut m, size);
+        let wanted = "3 · Собеседник 3";
+        let at = shown(&frame, wanted).unwrap().center();
+        if keyboard {
+            let focused = |frame: &FullOutput| {
+                let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+                let focus = tree.nodes.iter().find(|(id, _)| *id == tree.focus);
+                focus.and_then(|(_, node)| node.label().map(str::to_owned))
+            };
+            let mut frame = frame;
+            for _ in 0..40 {
+                if focused(&frame).as_deref() == Some(wanted) {
+                    break;
+                }
+                draw(&ctx, &mut m, size, key(Key::Tab));
+                frame = rest(&ctx, &mut m, size);
+            }
+            assert_eq!(focused(&frame).as_deref(), Some(wanted));
+        } else {
+            draw(&ctx, &mut m, size, click(at, PointerButton::Primary, true));
+        }
+        message(&mut m, 5);
+        // One above can no longer be chosen, so the others move up.
+        m.dialogs
+            .iter_mut()
+            .find(|d| d.peer == PeerId(2))
+            .unwrap()
+            .title
+            .clear();
+        if keyboard {
+            draw(&ctx, &mut m, size, key(Key::Enter));
+        } else {
+            draw(&ctx, &mut m, size, click(at, PointerButton::Primary, false));
+        }
+        let frame = rest(&ctx, &mut m, size);
+        assert_eq!(m.dialogs[0].peer, PeerId(5), "the list itself has moved");
+        assert!(shown(&frame, "ID 3").is_some(), "keyboard {keyboard}");
+        // A chat which has come since goes below those which were there.
+        let mut late = m.dialogs[0].clone();
+        (late.peer, late.title) = (PeerId(40), "Новый собеседник".into());
+        let last = m.dialogs.len();
+        m.dialogs.insert(0, late);
+        for (i, d) in m.dialogs.iter().enumerate() {
+            m.indices.insert(d.peer, i);
+        }
+        assert_eq!(m.dialogs.len(), last + 1);
+        let back = shown(&frame, "Назад").unwrap().center();
+        for pressed in [true, false] {
+            draw(
+                &ctx,
+                &mut m,
+                size,
+                click(back, PointerButton::Primary, pressed),
+            );
+        }
+        let frame = rest(&ctx, &mut m, size);
+        let top = |text: &str| shown(&frame, text).unwrap().top();
+        assert!(top("5 · Собеседник 5") > top("3 · Собеседник 3"));
+        assert!(top("40 · Новый собеседник") > top("6 · Собеседник 6"));
+    }
+}
+
+#[test]
+fn the_menu_of_a_chat_stays_open_when_its_row_moves_out_of_the_view() {
+    let size = vec2(1200., 800.);
+    let ctx = Context::default();
+    let mut m = model(60);
+    for d in &mut m.dialogs {
+        (d.pinned, d.archived) = (false, false);
+        d.title = format!("Собеседник {}", d.peer.0);
+    }
+    m.refilter();
+    rest(&ctx, &mut m, size);
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0., -30. * 68.),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    let over = vec![Event::PointerMoved(pos2(200., 400.)), wheel];
+    draw(&ctx, &mut m, size, over);
+    // The wheel scrolls smoothly for a while.
+    for _ in 0..9 {
+        rest(&ctx, &mut m, size);
+    }
+    let frame = rest(&ctx, &mut m, size);
+    let (peer, at) = (20..50)
+        .find_map(|peer| {
+            let row = shown(&frame, &format!("Собеседник {peer}"))?;
+            (row.top() > 200.).then_some((peer, row.center()))
+        })
+        .unwrap();
+    for pressed in [true, false] {
+        draw(
+            &ctx,
+            &mut m,
+            size,
+            click(at, PointerButton::Secondary, pressed),
+        );
+    }
+    let frame = rest(&ctx, &mut m, size);
+    let before = shown(&frame, "В архив").unwrap();
+    let open = m.primary;
+    m.commands.clear();
+    message(&mut m, peer);
+    let frame = rest(&ctx, &mut m, size);
+    assert_eq!(m.dialogs[0].peer, PeerId(peer));
+    // Its name is only in the bar of the first ten chats now.
+    let names = places(&frame, &format!("Собеседник {peer}"));
+    assert!(names.iter().all(|name| name.top() > 700.));
+    assert_eq!(shown(&frame, "В архив"), Some(before), "the same place");
+    let at = before.center();
+    for pressed in [true, false] {
+        draw(
+            &ctx,
+            &mut m,
+            size,
+            click(at, PointerButton::Primary, pressed),
+        );
+    }
+    assert!(matches!(
+        m.commands[..],
+        [Command::Archive { peer: chat, archived: true }] if chat == PeerId(peer)
+    ));
+    assert_eq!(m.primary, open, "no row below the menu was pressed");
+    let frame = rest(&ctx, &mut m, size);
+    assert!(shown(&frame, "Открыть рядом").is_none() && !Popup::is_any_open(&ctx));
 }

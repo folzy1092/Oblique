@@ -198,6 +198,31 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 с именем чата. Изменить профиль, посмотреть его фотографии и список
 участников пока нельзя.
 
+## Фотографии, стикеры и другие сообщения без текста
+
+У каждого сообщения есть строка в чате и в списке чатов, и каждое входящее
+входит в число непрочитанных. Для фотографии, видео, голосового сообщения,
+стикера, файла, места, контакта, ссылки или опроса это название вида,
+длительность или имя, а ниже подпись. Сами вложения пока не загружаются и не открываются.
+Обычные опросы и небольшие файлы, которые можно было открыть раньше,
+работают как прежде.
+
+События чата, например новый участник, другое название или закреплённое
+сообщение, стоят короткой строкой посередине. Звонок показан сообщением
+с результатом и длительностью. Редкие события называются «Служебное
+сообщение». Исчезающие фото и видео, платные публикации, истории
+и сообщения с ограничением доступа обозначены только нейтральной строкой.
+
+Защищённое сообщение можно прочитать, но нельзя скопировать, переслать
+или добавить на снимок. То же касается всего личного чата, если вы или
+собеседник запретили копировать и пересылать сообщения. Oblique узнаёт
+об этом из события в чате и из подробностей о собеседнике. До этого
+запрещает сам Telegram: он отклоняет пересылку, снимок и загрузку файла.
+
+Сообщение с автоудалением исчезает из окна и из памяти Oblique в свой срок
+по часам Telegram, а пока они неизвестны, по часам компьютера. В автономном
+стенде примеры есть в чате «Поход выходного дня».
+
 ## Счётчики реакций
 
 У обычных текстовых сообщений в личных чатах Oblique показывает доступные
@@ -216,12 +241,39 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 «Закреплённые». Выберите фильтр и введите часть названия чата или
 видимого текста последнего сообщения. Поиск ограничен загруженными
 чатами в текущей папке. Чтобы расширить выборку, нажмите «Ещё диалоги»
-в конце списка, если кнопка доступна.
+в конце списка, если кнопка доступна. Чат, до которого список ещё не дошёл,
+появится в нём сам, когда туда придёт новое сообщение или чат закрепят.
 
 Точка вместо числа означает, что чат вручную отметили непрочитанным,
 а новых сообщений нет. Такой чат попадает в фильтр «Непрочитанные».
 Если есть новые сообщения, вместо точки отображается их количество.
 В автономном стенде пример с точкой есть у диалога «Кирилл».
+
+## Папки
+
+Папки Telegram появляются вкладками над списком чатов, в том же порядке, что и
+в Telegram, а без Premium вкладка «Все чаты» всегда первая. Загружать их
+отдельно не нужно. Если папок нет, вкладок тоже нет.
+Когда папку изменили на другом устройстве, вкладки обновятся сами. Закреплённые
+в папке чаты стоят первыми, поиск и фильтр над списком действуют внутри
+открытой папки. Полоса вкладок прокручивается колесом мыши. С клавиатуры
+вкладку выбирают клавишей Tab и открывают клавишей Enter.
+
+Чаты, которые добавлены в папку по одному, Oblique читает сразу. Остальные
+берутся из загруженного списка, поэтому при открытой папке Oblique догружает его
+страницами, а архив только тогда, когда он нужен папке. После сбоя он делает
+паузу, кнопка под списком продолжает без неё. Папка собирается не больше чем
+из 10 000 чатов. Об этом и о чатах, о которых пока не хватает сведений, сказано
+под вкладками, и о таких чатах Oblique спросит снова. Если Telegram не ответил
+о части чатов, которые в папке названы, под вкладками будет сказано и это.
+
+Открытый чат остаётся в папке непрочитанных, пока его не закрыли. После отказа
+Telegram Oblique сам читает папки ещё не больше двух раз. Если они уже известны,
+рядом с вкладками затем появляется кнопка «Повторить», а если нет, она видна
+сразу.
+
+Создавать и менять папки, переходить между ними сочетаниями клавиш и видеть
+на вкладке число непрочитанных пока нельзя.
 
 ## Контакты
 
@@ -262,8 +314,17 @@ Telegram кого-то не добавил, Oblique покажет имена, �
 повторно. Пока ответа нет, сменить аккаунт нельзя. Если заблокировать профиль,
 результат будет показан после разблокировки. Выбор и название хранятся только
 в памяти до блокировки, выхода или смены аккаунта. Таймер автоудаления из
-настроек Telegram новой группе не передаётся. Фото, ссылки-приглашения,
-супергруппы и каналы пока недоступны.
+настроек Telegram новой группе не передаётся. Фото, ссылки-приглашения и
+супергруппы пока недоступны.
+
+Кнопка «Новый канал» рядом создаёт частный канал. Введите название до
+128 символов и, если хотите, описание до 255 символов, затем нажмите «Создать».
+После подтверждения Telegram канал появится в списке чатов и откроется.
+Ссылку-приглашение Oblique не создаёт и людей в канал не добавляет. Фото,
+публичное имя и ссылку можно задать в другом приложении Telegram. После отказа
+название и описание сохраняются для новой попытки. Если ответа нет, канал мог
+быть создан: переподключитесь и проверьте список чатов. Повтор, смена аккаунта,
+блокировка и хранение черновика устроены так же, как у новой группы.
 
 ### Как добавить людей в группу
 
@@ -555,6 +616,21 @@ and rollback. Use `--lab` for the chat fixture and F1–F4 to change styles.
 Distribution builds reject lab flags. Standard builds run with
 `cargo run --locked -p oblique`.
 
+Telegram folders are tabs above the chat list, in the order Telegram keeps them,
+but without Premium the tab with all chats is always the first. They load by
+themselves and follow changes made on another device. Chats pinned in a folder
+come first, and the search and the filter above the list work inside the open
+folder. The ordinary wheel turns the strip, Tab reaches a tab and Enter opens
+it. Chats added to a folder one by one are read at once. For the others an open
+folder loads more pages of the chat list, and those of the archive only if the
+folder needs them. It is made of 10,000 chats at most. A line below the tabs
+says so, and also when some chats cannot be sorted yet or Telegram has not
+answered about some which the folder names. An open chat stays in a folder of
+unread chats until it is closed. After a refusal Oblique reads the folders at
+most two more times, then a button beside the tabs does. Folders cannot be
+created or edited here yet, and there are no unread counters on the tabs and no
+shortcuts between them.
+
 The address book button in the side rail lists this account's Telegram
 contacts, with a search by name. The details of a private chat load this list as
 well. Choosing a contact opens its chat. If the
@@ -588,10 +664,35 @@ Oblique asks for these once a chat stays open for a moment and again on
 and calls missing values unknown. Profile editing, photos and member lists are
 not available.
 
+**Новый канал** on the same page creates a private channel from a title of up to
+128 characters and an optional description of up to 255. One press of
+**Создать** sends one request. The confirmed channel appears in the chat list and
+opens. Oblique creates no invite link and adds nobody to it. A photo, a public
+name and a link can be set in another Telegram app. A refusal keeps both texts for
+another attempt. Without an answer the channel may exist, so Oblique calls the
+result unknown and never repeats the request by itself: reconnect and check the
+chat list first. The texts stay in memory only, until you lock the profile, sign
+out or change the account, which has to wait for a running request.
+
+Every message has a row in the chat, a line in the chat list and, if it is
+incoming, a place in the unread count. A photo, video, voice message, sticker,
+file, location, contact, link or poll shows the name of its kind, its length or
+name, and its caption. Nothing of it is downloaded or opened yet, except for the
+ordinary polls and small files that already worked. Service events stand in the
+middle as one short line, and rare ones are only called **Служебное сообщение**.
+One-time media, paid media, stories and restricted messages stay a neutral line.
+A protected message can be read, but not copied, forwarded or put into a
+snapshot. The same holds for a whole private chat in which you or the other
+person has forbidden it. Oblique learns this from the event in the chat and from
+the details of the person. A message with an auto-delete timer leaves the window
+and the memory of Oblique in time, by Telegram's clock, or by the clock of the
+computer until Telegram's is known.
+
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded
 dialogs. Use **Ещё диалоги** at the end of the list when available to
-load another page.
+load another page. A chat which the list has not reached yet appears in it by
+itself when a new message arrives there or the chat is pinned.
 
 **Блокировать автоматически** in Settings locks the profile after 1 minute,
 5 minutes, 1 hour or 5 hours without input in this window. It is off until

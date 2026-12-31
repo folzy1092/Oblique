@@ -109,10 +109,10 @@ async fn interleaved_folders_pins_and_retries_keep_their_own_offsets() {
                     unreachable!()
                 };
                 other.folder_id = Some(0);
-                let e::Message::Message(protected) = &mut page.messages[1] else {
+                let e::Message::Message(hidden) = &mut page.messages[1] else {
                     unreachable!()
                 };
-                protected.noforwards = true;
+                hidden.restriction_reason = Some(vec![]);
                 page
             }
             2 | 5 => {
@@ -169,7 +169,7 @@ async fn interleaved_folders_pins_and_retries_keep_their_own_offsets() {
         if len == 1 {
             assert!(dialogs[0].pinned);
         } else if archived && more {
-            assert!(dialogs[1].preview.is_empty());
+            assert_eq!(dialogs[1].preview, "Сообщение недоступно");
         }
     }
     assert_eq!(calls.get(), 6);
@@ -268,7 +268,7 @@ async fn search_pages_encode_offsets_and_context_without_read_receipts() {
     let mut c = authorized_fixture(&a, script).await;
     let peer = PeerId(6);
     for (request, before, expected_next, count) in [
-        (1, None, Some(MessageId(51)), 49),
+        (1, None, Some(MessageId(51)), 50),
         (2, Some(MessageId(51)), None, 2),
     ] {
         c.command(Command::Search {
@@ -291,7 +291,7 @@ async fn search_pages_encode_offsets_and_context_without_read_receipts() {
     .await
     .unwrap();
     assert!(
-        matches!(events.try_recv(),Ok(Event::Search{request:3,peer:p,next:None,messages}) if p==peer && messages.len()==20 && messages[10].id==MessageId(49))
+        matches!(events.try_recv(),Ok(Event::Search{request:3,peer:p,next:None,messages}) if p==peer && messages.len()==21 && messages[10].id==MessageId(49))
     );
     assert!(matches!(
         c.command(Command::SearchContext {

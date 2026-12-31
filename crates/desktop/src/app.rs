@@ -274,11 +274,14 @@ impl App {
         self.overview = Default::default();
         self.model.contacts.leave();
         self.model.leave_group();
+        self.model.leave_channel();
         self.model.invite.leave();
         self.page = page;
     }
     fn back(&mut self) {
-        if self.page == Page::Contacts && (self.model.invite_back() || self.model.group_back()) {
+        if self.page == Page::Contacts
+            && (self.model.invite_back() || self.model.group_back() || self.model.channel_back())
+        {
             return;
         }
         let page = if self.model.auth == Auth::Authorized {
@@ -394,6 +397,8 @@ impl App {
             );
             crate::attachment::fixture::install(&mut self.model, peer);
         }
+        // The fixture is authorized without the event of a real sign-in.
+        self.model.folders.book.activate(self.model.scope);
         let restored = self.lab_drafts.remove(&slot);
         if let Some(v) = view {
             if let Some(t) = self.model.timelines.get_mut(&peer) {
@@ -443,6 +448,7 @@ impl App {
             crate::chats::poll::cancel(&mut self.model);
             crate::chats::message_link::cancel(&mut self.model);
             self.model.revoke_group();
+            self.model.revoke_channel();
             self.model.invite.stop();
         }
         // The answer is told to the account which has asked for it.
@@ -463,6 +469,12 @@ impl App {
         if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_)) && self.model.new_group.busy()
         {
             self.model.fail(crate::model::new_group::WAIT);
+            return;
+        }
+        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
+            && self.model.new_channel.busy()
+        {
+            self.model.fail(crate::model::new_channel::WAIT);
             return;
         }
         // Nor must the next account take the place of an unread result.
@@ -808,6 +820,23 @@ impl App {
                 } => {
                     crate::attachment::fixture::deliver(&mut self.model, document, ticket);
                 }
+                Command::Folders { ticket } => {
+                    let (folders, metadata) = crate::folder_view::fixture(&self.model.dialogs);
+                    let result = Ok(folders);
+                    self.model.ingest(
+                        scope,
+                        tg::Event::Folders {
+                            ticket,
+                            result,
+                            metadata,
+                        },
+                    );
+                }
+                Command::FolderChats { ticket, .. } => {
+                    let result = Ok(Default::default());
+                    self.model
+                        .ingest(scope, tg::Event::FolderChats { ticket, result });
+                }
                 Command::NotifyDefaults => self.model.ingest(
                     scope,
                     tg::Event::NotifyDefaults(tg::NotifyDefaults {
@@ -855,6 +884,16 @@ impl App {
                     let outcome = crate::model::fixture::group(request, title, people);
                     self.model
                         .ingest(scope, tg::Event::GroupCreation { request, outcome });
+                }
+                Command::CreateChannel {
+                    request,
+                    ref title,
+                    ref ticket,
+                    ..
+                } if ticket.strong_count() > 0 => {
+                    let outcome = crate::model::fixture::channel(request, title);
+                    self.model
+                        .ingest(scope, tg::Event::ChannelCreation { request, outcome });
                 }
                 Command::InviteToGroup {
                     request,
@@ -2070,6 +2109,7 @@ impl App {
                     {
                         self.model.drop_group();
                         crate::chats::removal::withdraw(&mut self.model);
+                        self.model.drop_channel();
                         self.model.drop_invite();
                         self.submit(Command::Logout);
                         self.back();
@@ -2118,11 +2158,23 @@ impl eframe::App for App {
         }
         let account = self.account_key(ctx);
         self.poll(ctx);
+        // Before anything of the new events is drawn.
+        if let Some(wait) = self.model.expire() {
+            ctx.request_repaint_after(wait);
+        }
+        if self.model.stale_passes > 0 {
+            // egui forgets the text of a row at the start of the second pass
+            // without it. A hidden window has no pass unless it asks for one.
+            self.model.stale_passes -= 1;
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+        }
         if let Some(account) = account {
             account.apply(self, ctx);
         }
         self.connect_by_itself(ctx);
         self.submit_invites();
+        crate::contacts::tidy(ctx, &mut self.model);
         // An unlocked or imported profile may have brought its own choice.
         self.settings.theme.streamer.protect(ctx);
     }
@@ -2397,6 +2449,10 @@ impl eframe::App for App {
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.model.request_notify_defaults();
+        self.model.request_folders();
+        if let Some(wait) = self.model.folders_due() {
+            ctx.request_repaint_after(wait);
+        }
         self.tell_drawn();
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
@@ -2439,12 +2495,16 @@ mod tests {
     mod chat_details;
     mod chat_removal;
     mod contacts;
+    mod dialog_order;
     mod enter;
+    mod expiry;
     mod idle_lock;
     mod invite;
     mod login;
     mod migration_layout;
     mod network;
+    mod new_channel;
+    mod new_forms;
     mod new_group;
     mod notify_defaults;
     mod start;

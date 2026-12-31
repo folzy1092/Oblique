@@ -112,6 +112,7 @@ impl Stand {
         let request = self.take_request();
         let messages = (first..=last).map(|id| Message {
             byline: Default::default(),
+            extra: Default::default(),
             peer: PEER,
             id: MessageId(id),
             outgoing: false,

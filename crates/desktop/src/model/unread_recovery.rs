@@ -47,7 +47,7 @@ impl Recent {
         )
     }
 
-    fn unassigned(&self, peer: PeerId) -> bool {
+    pub(super) fn unassigned(&self, peer: PeerId) -> bool {
         matches!(self.rows.get(&(peer.0, 0)), Some(Delivery::UnassignedInbox))
     }
 
@@ -63,10 +63,16 @@ impl Recent {
         matches!(self.rows.get(&(peer.0, id.0)), Some(Delivery::Removed))
     }
 
+    /// Whether the row is known to have a unit of the count, or none.
+    pub(super) fn known(&self, peer: PeerId, id: MessageId) -> bool {
+        let row = self.rows.get(&(peer.0, id.0));
+        row.is_some_and(|row| !matches!(row, Delivery::Expired))
+    }
+
     // A visible edit can restore the projection of a previously revoked row.
     // Neither that edit nor a row excluded by Inbox has an unread unit.
     pub(super) fn countable(&self, row: &Message) -> bool {
-        !row.outgoing
+        row.counts()
             && !matches!(
                 self.rows.get(&(row.peer.0, row.id.0)),
                 Some(Delivery::Removed | Delivery::Seen(_))
@@ -127,6 +133,13 @@ impl Recent {
         }
     }
 
+    /// The count of a row has a head: what comes after that is not in it.
+    pub(super) fn headed(&mut self, peer: PeerId) {
+        if let Some(slot) = self.rows.get_mut(&(peer.0, 0)) {
+            *slot = Delivery::Expired;
+        }
+    }
+
     pub(super) fn reset(&mut self, peer: Option<PeerId>) {
         if let Some(peer) = peer {
             for (_, row) in self.rows.range_mut((peer.0, i32::MIN)..=(peer.0, i32::MAX)) {
@@ -160,7 +173,7 @@ impl Model {
                 break;
             }
             let key = (peer.0, row.id.0);
-            if !row.outgoing && matches!(self.recent.rows.get(&key), None | Some(Delivery::Expired))
+            if row.counts() && matches!(self.recent.rows.get(&key), None | Some(Delivery::Expired))
             {
                 self.recent.record(key, Delivery::Incoming(row.id.0));
                 missing -= 1;
@@ -175,7 +188,7 @@ impl Model {
         };
         let dialog = &self.dialogs[index];
         let id = message.id.0;
-        if message.outgoing
+        if !self.adds_unread(message)
             || id <= dialog.read_inbox_max_id.0
             || id <= 0
             || !matches!(
@@ -300,6 +313,7 @@ pub(super) mod tests {
             date: id,
             document: None,
             byline: Default::default(),
+            extra: Default::default(),
         }
     }
 

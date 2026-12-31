@@ -191,8 +191,14 @@ impl GroupInfo {
         }
     }
 
+    /// What the account may not read now has no line in the chat list either.
     pub fn hide_preview(&self) -> bool {
-        !matches!(self, Self::Active(details) if !details.protected)
+        !matches!(self, Self::Active(_))
+    }
+
+    /// A protected group shows its messages, but nothing of them may leave it.
+    pub fn may_copy(&self) -> bool {
+        matches!(self, Self::Active(details) if !details.protected)
     }
 
     pub(crate) fn project(chat: &e::Chat) -> Self {

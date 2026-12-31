@@ -1,7 +1,7 @@
 //! Inactive chats share a soft budget for message slots and text buffers.
 //! Only an older prefix can be fetched again with History { before }. Keep
 //! the anchor, the preceding row used for markers, and every newer message.
-use super::{Message, MessageId, Model, PeerId, Timeline};
+use super::{Message, MessageId, Model, PeerId, Timeline, content};
 use std::ops::Range;
 
 #[cfg(test)]
@@ -19,7 +19,7 @@ impl Timeline {
     pub(super) fn drain_rows(&mut self, range: Range<usize>) {
         for row in self.rows.drain(range) {
             self.reactions.remove(&row.id);
-            self.text_bytes -= row.text.capacity();
+            self.text_bytes -= content::row_bytes(&row);
         }
         // A bulk delete can leave an empty multi-megabyte queue. Leave
         // growth space and avoid reallocating on individual deletions.

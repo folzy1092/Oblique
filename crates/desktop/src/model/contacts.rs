@@ -285,7 +285,10 @@ impl Model {
 
     pub(super) fn found_dialog(&mut self, request: u64, dialog: Dialog) {
         if let Some(peer) = self.settle_lookup(request) {
-            if dialog.peer == peer && self.insert_found(dialog) {
+            if dialog.peer == peer {
+                self.insert_found(vec![dialog]);
+            }
+            if self.indices.contains_key(&peer) {
                 self.contacts.ready = Some(peer);
             } else {
                 self.contacts.refused = Some((peer, Failure::Unsupported));
@@ -341,18 +344,32 @@ impl Model {
     }
 
     /// Neither the page state nor the server's offsets change here.
-    fn insert_found(&mut self, dialog: Dialog) -> bool {
-        // A row from a page may already have received live updates.
-        if self.indices.contains_key(&dialog.peer) {
-            return true;
+    pub(super) fn insert_found(&mut self, found: Vec<Dialog>) {
+        let known = self.dialogs.len();
+        let mut pinned = false;
+        for mut dialog in found {
+            // A row from a page may already have received live updates.
+            if self.indices.contains_key(&dialog.peer) || self.dialogs.len() >= MAX_DIALOGS {
+                continue;
+            }
+            self.revoke_unavailable(&mut dialog);
+            self.contacts.apart.insert(dialog.peer);
+            self.folders.order.listed(dialog.peer);
+            self.watch_preview(dialog.head.expires);
+            pinned |= dialog.pinned;
+            self.indices.insert(dialog.peer, self.dialogs.len());
+            self.dialogs.push(dialog);
         }
-        if self.dialogs.len() >= MAX_DIALOGS {
-            return false;
+        if pinned {
+            self.arrange_pins();
+        } else if self.dialogs.len() > known {
+            self.reorder();
         }
-        self.contacts.apart.insert(dialog.peer);
-        self.dialogs.push(dialog);
-        self.reorder();
-        true
+    }
+
+    /// Whether a page has put this chat where it stands.
+    pub(super) fn paged(&self, peer: PeerId) -> bool {
+        !self.contacts.apart.contains(&peer) && !self.folders.order.is_placed(peer)
     }
 
     /// Take the waiting rows of this folder out before its next page. The
@@ -369,7 +386,8 @@ impl Model {
                     return false;
                 }
                 if !row.pinned {
-                    return true;
+                    // Its date may have given it a place already.
+                    return !self.folders.order.is_placed(row.peer);
                 }
                 // The pins have numbers, so this one stays unless the page
                 // itself brings their order. Listed otherwise, it waits no more.

@@ -57,6 +57,7 @@ fn dialog(peer: PeerId, title: &str, group: Option<GroupInfo>) -> Dialog {
         top_message: MessageId(70),
         read_inbox_max_id: MessageId(60),
         unread: 0,
+        head: Default::default(),
         unread_mark: Some(false),
         pinned: false,
         mute: oblique_telegram::dialog_mute::DialogMute::Unknown,

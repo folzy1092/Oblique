@@ -123,9 +123,8 @@ async fn page_follows_history_and_keeps_only_final_plain_rows_without_conflicts(
     )
     .await;
     load(&mut c).await;
-    assert!(matches!(rx.try_recv(),Ok(Event::Deleted{ids,..}) if ids==[MessageId(2)]));
     assert!(
-        matches!(rx.try_recv(),Ok(Event::History{peer:DIRECT,messages,..}) if messages.len()==5)
+        matches!(rx.try_recv(),Ok(Event::History{peer:DIRECT,messages,..}) if messages.len()==6 && messages[1].extra.protected)
     );
     let Ok(Event::PageReactionCounts { peer: DIRECT, rows }) = rx.try_recv() else {
         panic!()
@@ -427,7 +426,7 @@ async fn retained_rows_are_bounded_and_eviction_clears_old_counts() {
 }
 
 #[tokio::test]
-async fn protected_live_duplicate_wins_in_both_orders_without_exposing_text_or_counts() {
+async fn protected_live_duplicate_wins_in_both_orders_without_a_free_text_or_counts() {
     for (protected_first, step) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
         let (a, mut rx) = account(Arc::new(TestVault::default()));
         let mut c = authorized_fixture(&a, scripted(vec![history(vec![])])).await;
@@ -450,9 +449,12 @@ async fn protected_live_duplicate_wins_in_both_orders_without_exposing_text_or_c
             })
             .collect();
         c.process(incoming(current(), copies)).await.unwrap();
-        assert!(
-            matches!(rx.try_recv(), Ok(Event::Deleted { peer: Some(DIRECT), ids }) if ids == [MessageId(42)])
-        );
+        // The message box drops the second copy at an equal position.
+        for _ in 0..=step {
+            assert!(
+                matches!(rx.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(42) && m.extra.protected)
+            );
+        }
         assert!(rx.try_recv().is_err());
     }
 }
@@ -491,7 +493,7 @@ async fn private_restrictions_survive_pending_gaps_and_expire_at_checkpoint() {
             }
             c.flush().await.unwrap();
             assert!(rx.try_recv().is_err());
-            assert_eq!(c.restrictions.get(&(DIRECT.0, 42)), Some(&12));
+            assert!(matches!(c.restrictions.get(&(DIRECT.0, 42)), Some((12, _))));
             let bridge = t::UpdateNewMessage {
                 message: text(41).into(),
                 pts: 11,
@@ -499,9 +501,11 @@ async fn private_restrictions_survive_pending_gaps_and_expire_at_checkpoint() {
             };
             c.process(incoming(now, vec![bridge.into()])).await.unwrap();
             assert!(
-                matches!(rx.try_recv(), Ok(Event::Deleted { peer: Some(DIRECT), ids }) if ids == [MessageId(42)])
+                matches!(rx.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(41) && !m.extra.protected)
             );
-            assert!(matches!(rx.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(41)));
+            assert!(
+                matches!(rx.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(42) && m.extra.protected)
+            );
             assert!(rx.try_recv().is_err());
             c.flush().await.unwrap();
             assert!(c.restrictions.is_empty());

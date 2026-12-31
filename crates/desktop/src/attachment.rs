@@ -65,6 +65,7 @@ impl Save {
                     .binary_search_by_key(&id.0, |row| row.id.0)
                     .is_ok_and(|i| {
                         t.rows[i].peer == peer
+                            && crate::chats::content::free(&t.rows[i])
                             && t.rows[i].document.as_ref() == Some(&self.document)
                     })
             })

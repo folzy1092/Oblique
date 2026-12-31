@@ -65,7 +65,13 @@ impl Loaded {
     // bring `can_mute` back, only take it away. An incomplete object says
     // nothing about the kind of the group.
     fn tighten(current: &mut Arc<GroupInfo>, next: &GroupInfo) -> bool {
-        let hidden = !current.hide_preview() && next.hide_preview();
+        let hidden = if current.may_copy() {
+            !next.may_copy()
+        } else {
+            // An incomplete object adds nothing to what is protected already.
+            let partial = matches!(next, GroupInfo::Partial);
+            !current.hide_preview() && next.hide_preview() && !partial
+        };
         let fixed = current.can_mute() && !next.can_mute() && !matches!(next, GroupInfo::Partial);
         if matches!(next, GroupInfo::Unavailable) && **current != *next {
             *current = Arc::new(GroupInfo::Unavailable);

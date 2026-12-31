@@ -150,8 +150,9 @@ impl Model {
             self.commands
                 .push(t.begin_history(peer, &mut self.next_history_request));
         }
-        if let Some((head, visible)) = snapshot {
-            self.refresh_preview(peer, head, visible);
+        match snapshot {
+            Some((head, visible)) => self.refresh_preview(peer, head, visible),
+            None => self.renew_preview(peer),
         }
     }
 }
@@ -193,6 +194,7 @@ mod tests {
             text: format!("text {id}"),
             document: None,
             text_kind: oblique_telegram::TextKind::Plain,
+            extra: Default::default(),
         }
     }
 
@@ -375,7 +377,7 @@ mod tests {
             };
             (
                 find("Предыдущие сообщения"),
-                find("В загруженной части истории нет текста"),
+                find("В загруженной части истории нет сообщений"),
                 find("text 330"),
             )
         };

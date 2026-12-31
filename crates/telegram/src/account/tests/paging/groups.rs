@@ -47,7 +47,7 @@ fn limits() -> t::ChatBannedRights {
 }
 
 #[tokio::test]
-async fn protected_pages_revoke_copy_and_conflicting_rows_before_history_or_search() {
+async fn protected_pages_close_copying_before_history_and_protect_conflicting_rows() {
     let id = 73;
     let peer = PeerId(-id);
     let dialog_page = |protected| {
@@ -136,12 +136,8 @@ async fn protected_pages_revoke_copy_and_conflicting_rows_before_history_or_sear
             assert!(matches!(events.try_recv(), Ok(Event::Dialogs { .. })));
         }
         assert!(
-            matches!(events.try_recv(), Ok(Event::Deleted { peer: Some(p), ids })
-            if p == peer && ids == [MessageId(1)])
-        );
-        assert!(
             matches!(events.try_recv(), Ok(Event::History { messages, .. })
-            if messages.len() == 1 && messages[0].id == MessageId(2))
+            if messages.iter().map(|m| (m.id.0, m.extra.protected)).eq([(1, true), (2, false)]))
         );
         c.command(Command::Search {
             peer,
@@ -156,10 +152,6 @@ async fn protected_pages_revoke_copy_and_conflicting_rows_before_history_or_sear
         };
         assert!(matches!(changes.as_slice(), [(p, detail)]
             if *p == peer && matches!(detail.as_ref(), GroupInfo::Unavailable)));
-        assert!(
-            matches!(events.try_recv(), Ok(Event::Deleted { peer: Some(p), ids })
-            if p == peer && ids == [MessageId(1)])
-        );
         assert!(
             matches!(events.try_recv(), Ok(Event::Search { messages, .. }) if messages.is_empty())
         );
@@ -184,6 +176,7 @@ fn a_later_page_takes_the_mute_away_and_never_gives_it_back() {
         read_inbox_max_id: MessageId(0),
         top_message: MessageId(1),
         unread: 0,
+        head: Default::default(),
         unread_mark: None,
         mute: crate::dialog_mute::DialogMute::Unknown,
         pinned: false,
@@ -231,6 +224,17 @@ fn a_later_page_takes_the_mute_away_and_never_gives_it_back() {
             assert!(loaded.watch(&[row(&first)]).is_none());
             assert!(loaded.restrict_page(peer, &[first.into()]).is_none());
             assert!(loaded.can_mute(peer));
+            // But the end of the access is one, although copying was closed.
+            assert!(loaded.watch(&[row(&left)]).is_some());
+            assert!(matches!(loaded.get(peer), Some(GroupInfo::Left)));
+            // It is told as well for a group which could not be muted before.
+            let mut loaded = crate::groups::Loaded::default();
+            let mut first = forum.clone();
+            first.noforwards = true;
+            loaded.watch(&[row(&first)]);
+            assert!(!loaded.can_mute(peer));
+            assert!(loaded.watch(&[row(&left)]).is_some());
+            assert!(matches!(loaded.get(peer), Some(GroupInfo::Left)));
         }
         // The objects of a history page say the same.
         let mut loaded = crate::groups::Loaded::default();
@@ -317,7 +321,8 @@ async fn same_bare_id_keeps_user_group_and_forum_rights_separate() {
         dialogs[4].group.as_deref(),
         Some(GroupInfo::Partial)
     ));
-    assert!(dialogs[3].preview.is_empty() && dialogs[4].preview.is_empty());
+    // A protected group can be read, also in the list. An unclear one cannot.
+    assert!(!dialogs[3].preview.is_empty() && dialogs[4].preview.is_empty());
     let record = vault.load(account.id, Record::Session).unwrap().unwrap();
     let encoded = std::str::from_utf8(&record).unwrap();
     for value in [

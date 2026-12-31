@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! A person can forbid that anything leaves the private chat. The messages of
+//! such a chat need not carry the mark themselves.
+use super::*;
+use crate::sharing::Loaded;
+
+fn toggle(id: i32, new_value: bool) -> t::MessageService {
+    let change = t::MessageActionNoForwardsToggle {
+        prev_value: !new_value,
+        new_value,
+    };
+    let mut m = service(change.into());
+    (m.id, m.peer_id) = (id, peer());
+    m
+}
+
+/// What the window hears about the chat, and the rows in between.
+fn told(events: &mut mpsc::Receiver<Event>) -> Vec<Option<bool>> {
+    let mut told = vec![];
+    while let Ok(event) = events.try_recv() {
+        match event {
+            Event::Sharing(news) => {
+                assert!(news.len() == 1 && news[0].0 == PEER);
+                told.push(Some(news[0].1));
+            }
+            Event::Message(_) | Event::History { .. } => told.push(None),
+            _ => (),
+        }
+    }
+    told
+}
+
+fn history(before: Option<i32>) -> Command {
+    Command::History {
+        request: 1,
+        peer: PEER,
+        before: before.map(MessageId),
+    }
+}
+
+#[tokio::test]
+async fn a_live_line_closes_the_chat_before_the_next_row_and_opens_it_again() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let packet = vec![new(toggle(43, true), 11), new(text(44), 12)];
+    c.process(incoming(packet, vec![])).await.unwrap();
+    assert_eq!(told(&mut events), [Some(true), None, None]);
+    // The same state again is no news, also after a new connection.
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    c.process(incoming(vec![new(toggle(45, true), 11)], vec![]))
+        .await
+        .unwrap();
+    assert_eq!(told(&mut events), [None]);
+    c.process(incoming(vec![new(toggle(46, false), 12)], vec![]))
+        .await
+        .unwrap();
+    assert_eq!(told(&mut events), [Some(false), None]);
+    // Another chat of the same number is not about this person.
+    let mut group = toggle(47, true);
+    group.peer_id = t::PeerChat { chat_id: 6 }.into();
+    c.process(incoming(vec![new(group, 13)], vec![]))
+        .await
+        .unwrap();
+    assert_eq!(told(&mut events), [None]);
+}
+
+#[tokio::test]
+async fn the_full_record_of_a_person_closes_the_chat_before_its_history() {
+    let user = f::users::GetFullUser::CONSTRUCTOR_ID;
+    let rows = f::messages::GetHistory::CONSTRUCTOR_ID;
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![
+            (user, Ok(documents::full(true))),
+            // An older line of the history cannot say otherwise.
+            (rows, Ok(page(vec![toggle(42, false).into()], vec![]))),
+            (user, Ok(documents::full(false))),
+            (rows, Ok(page(vec![toggle(42, true).into()], vec![]))),
+        ]),
+    )
+    .await;
+    let ticket = Arc::new(());
+    for closed in [true, false] {
+        c.command(Command::Profile {
+            request: 7,
+            peer: PEER,
+            ticket: Arc::downgrade(&ticket),
+        })
+        .await
+        .unwrap();
+        c.command(history(None)).await.unwrap();
+        assert_eq!(told(&mut events), [Some(closed), None]);
+    }
+}
+
+#[tokio::test]
+async fn the_newest_line_of_the_loaded_history_decides_until_lines_are_missed() {
+    let rows = f::messages::GetHistory::CONSTRUCTOR_ID;
+    let lines = |list: &[(i32, bool)]| {
+        let lines = list.iter().map(|(id, closed)| toggle(*id, *closed).into());
+        Ok(page(lines.collect(), vec![]))
+    };
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![
+            (rows, lines(&[(30, true), (20, false)])),
+            (rows, lines(&[(19, false)])),
+            (rows, lines(&[(40, false)])),
+        ]),
+    )
+    .await;
+    c.command(history(None)).await.unwrap();
+    assert_eq!(told(&mut events), [Some(true), None]);
+    c.command(history(Some(20))).await.unwrap();
+    assert_eq!(told(&mut events), [None]);
+    // The gap could hide the line which opened the chat.
+    c.wire.sharing.full(&closed());
+    c.sharing().await.unwrap();
+    c.reset_history(None).await.unwrap();
+    c.command(history(None)).await.unwrap();
+    assert_eq!(told(&mut events), [Some(false), None]);
+}
+
+#[tokio::test]
+async fn either_person_closes_the_chat_and_each_answer_can_say_it() {
+    let user = f::users::GetFullUser::CONSTRUCTOR_ID;
+    for own in [false, true] {
+        let mut info = closed();
+        (info.noforwards_my_enabled, info.noforwards_peer_enabled) = (own, !own);
+        let reply = t::users::UserFull {
+            full_user: info.into(),
+            chats: vec![],
+            users: vec![person(6, "Анна")],
+        };
+        let reply = e::users::UserFull::Full(reply).to_bytes();
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut c = authorized_fixture(&a, scripted(vec![(user, Ok(reply))])).await;
+        let card = Command::Person {
+            request: 1,
+            ask: crate::people_search::Ask::Card(PEER),
+        };
+        c.command(card).await.unwrap();
+        assert_eq!(told(&mut events), [Some(true)]);
+    }
+    // The last message of a chat in the list.
+    let mut list = paging::slice(1..=1);
+    let e::Dialog::Dialog(dialog) = &list.dialogs[0] else {
+        unreachable!()
+    };
+    let mut line = toggle(dialog.top_message, true);
+    line.peer_id = dialog.peer.clone();
+    let chat = chats::peer_id(&dialog.peer).unwrap();
+    list.messages = vec![line.into()];
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let script = vec![(
+        f::messages::GetDialogs::CONSTRUCTOR_ID,
+        Ok(e::messages::Dialogs::Slice(list).to_bytes()),
+    )];
+    let mut c = authorized_fixture(&a, scripted(script)).await;
+    c.command(Command::Dialogs { archived: false })
+        .await
+        .unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Sharing(news)) if news == [(chat, true)]));
+    assert!(matches!(events.try_recv(), Ok(Event::Dialogs { .. })));
+}
+
+fn closed() -> t::UserFull {
+    let e::users::UserFull::Full(full) =
+        e::users::UserFull::from_bytes(&documents::full(true)).unwrap();
+    let e::UserFull::Full(user) = full.full_user;
+    user
+}
+
+#[tokio::test]
+async fn the_next_person_who_signs_in_starts_without_these_facts() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    c.process(incoming(vec![new(toggle(43, true), 11)], vec![]))
+        .await
+        .unwrap();
+    assert_eq!(told(&mut events), [Some(true), None]);
+    c.transition(Auth::Login).await.unwrap();
+    c.auth = Auth::Authorized;
+    c.process(incoming(vec![new(toggle(44, true), 12)], vec![]))
+        .await
+        .unwrap();
+    assert_eq!(told(&mut events), [Some(true), None]);
+}
+
+#[test]
+fn a_chat_beyond_the_limit_is_still_closed() {
+    let known = Loaded::default();
+    let line = |person: i64, closed: bool| {
+        let mut m = toggle(1, closed);
+        m.peer_id = t::PeerUser { user_id: person }.into();
+        new(m, 1)
+    };
+    let many: Vec<_> = (1..=40_001).map(|id| line(id, true)).collect();
+    let Some(Event::Sharing(news)) = known.changes(many.iter()) else {
+        panic!("nothing was told")
+    };
+    assert_eq!(news.len(), 40_001);
+    assert!(news.iter().all(|(_, closed)| *closed));
+    // It is not remembered, so nothing opens it by mistake.
+    assert!(known.changes([line(40_001, false)].iter()).is_none());
+    assert!(known.changes([line(40_000, false)].iter()).is_some());
+}
+
+#[test]
+fn the_lines_say_which_of_the_two_happened() {
+    let mut names = Names::default();
+    names.learn(&[person(6, "Анна")], &[]);
+    let line = |prev_value, new_value, names: &Names| {
+        let change = t::MessageActionNoForwardsToggle {
+            prev_value,
+            new_value,
+        };
+        let mut m = service(change.into());
+        (m.from_id, m.peer_id) = (None, peer());
+        said(&m, names)
+    };
+    let nobody = Names::default();
+    assert_eq!(
+        line(false, true, &names),
+        "Анна запрещает копировать и пересылать"
+    );
+    assert_eq!(
+        line(false, true, &nobody),
+        "Копировать и пересылать запрещено"
+    );
+    assert_eq!(
+        line(true, false, &names),
+        "Анна разрешает копировать и пересылать"
+    );
+    assert_eq!(
+        line(true, false, &nobody),
+        "Копировать и пересылать разрешено"
+    );
+    assert_eq!(
+        line(true, true, &names),
+        "Копировать и пересылать по-прежнему запрещено"
+    );
+}

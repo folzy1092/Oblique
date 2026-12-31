@@ -11,6 +11,7 @@ fn model() -> Model {
     m.drafts_ready = true;
     let dialogs = (1..=15)
         .map(|id| Dialog {
+            head: Default::default(),
             unread_mark: None,
             mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
             group: None,
@@ -48,6 +49,7 @@ fn row(peer: PeerId, id: i32, bytes: usize) -> Message {
         edited: false,
         date: id,
         document: None,
+        extra: Default::default(),
     }
 }
 
