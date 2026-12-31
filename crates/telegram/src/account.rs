@@ -257,7 +257,17 @@ impl Account {
         self.run_with_transport(commands, Wire::open).await
     }
 
-    async fn run_with_transport(
+    /// The caller/test harness must hold a pointer to the worker, not a
+    /// second inline copy of its largest transport/command suspension state.
+    fn run_with_transport(
+        self,
+        commands: mpsc::Receiver<Dispatch>,
+        start: impl FnMut(Arc<AccountSession>, i32, Network) -> Wire,
+    ) -> impl Future<Output = Result<(), Failure>> {
+        Box::pin(self.run_transport_loop(commands, start))
+    }
+
+    async fn run_transport_loop(
         self,
         mut commands: mpsc::Receiver<Dispatch>,
         mut start: impl FnMut(Arc<AccountSession>, i32, Network) -> Wire,
@@ -339,7 +349,7 @@ impl Account {
                     if std::mem::take(&mut rejected) {
                         self.emit(Event::Auth(Auth::Offline)).await?;
                     }
-                    match self.connect(&mut start).await {
+                    match Box::pin(self.connect(&mut start)).await {
                         Ok(connection) => {
                             live = Some(connection);
                             Ok(())
@@ -360,7 +370,7 @@ impl Account {
                     reconnect = None;
                     self.tell(Link::Working);
                     self.emit(Event::Auth(Auth::Offline)).await?;
-                    match self.open(true, &mut start).await {
+                    match Box::pin(self.open(true, &mut start)).await {
                         Ok(connection) => {
                             live = Some(connection);
                             Ok(())
@@ -415,9 +425,11 @@ impl Account {
                                     | Command::SubmitPassword(_)
                             )
                         ) || c.auth == Auth::Qr;
-                        self.login.interruptible(c.process(input)).await
+                        // Both generic racing helpers otherwise keep the entire
+                        // process future inline while polling their other branch.
+                        self.login.interruptible(Box::pin(c.process(input))).await
                     }
-                    Some(c) => lane.beside(c.process(input)).await,
+                    Some(c) => lane.beside(Box::pin(c.process(input))).await,
                     None => {
                         // This was rejected locally, without a connection
                         // attempt. Keep the existing retry deadline.
@@ -995,7 +1007,7 @@ impl<'a> Connected<'a> {
             self.outbox.check_wait()?;
         }
         if self.auth != Auth::Authorized {
-            return self.execute(command).await;
+            return Box::pin(self.execute(command)).await;
         }
         // Reject locally before staging a new draft or resolving a forward.
         let send = f::messages::SendMessage::CONSTRUCTOR_ID;
@@ -1013,7 +1025,9 @@ impl<'a> Connected<'a> {
         if let Some((method, peer)) = outbound {
             self.wire.limits.check(method, Some(peer))?;
         }
-        let result = self.execute(command).await;
+        // A command's largest branch must not enlarge the common actor
+        // frame and each caller which races that frame against another future.
+        let result = Box::pin(self.execute(command)).await;
         // A refusal is what the caller has to hear first.
         let told = self.sharing().await;
         let result = result.and(told);
