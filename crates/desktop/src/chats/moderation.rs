@@ -1,0 +1,737 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Isolated owner-only basic-group moderation panel. The integration caller
+//! must rederive Target from the actually drawn pane, authorized account,
+//! current group rights, ordered recovery, focus and privacy on every event
+//! (including logic-only events). Never infer admission from the roster.
+use eframe::egui;
+use oblique_telegram::{
+    Failure, PeerId, Scope,
+    moderation::{
+        MemberRole, ModerationConsent, ModerationOutcome, ModerationTicket, ModerationView,
+    },
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Target {
+    pub scope: Scope,
+    pub peer: PeerId,
+    pub secondary: bool,
+    /// Caller-owned visibility generation; changed on any loss of admission.
+    pub epoch: u64,
+}
+
+pub(crate) enum Action<V = ModerationView> {
+    Open {
+        request: u64,
+        target: Target,
+        ticket: ModerationTicket,
+    },
+    Remove {
+        request: u64,
+        target: Target,
+        view: V,
+        index: usize,
+        ticket: ModerationTicket,
+    },
+}
+
+pub(crate) trait Roster: Clone {
+    fn scope(&self) -> Scope;
+    fn peer(&self) -> PeerId;
+    fn title(&self) -> &str;
+    fn members(&self) -> impl Iterator<Item = (&str, MemberRole)>;
+    fn username(&self, index: usize) -> Option<&str>;
+    fn identity(&self, index: usize) -> Option<String>;
+    fn can_remove(&self, index: usize) -> bool;
+    fn uncertain(&self, index: usize) -> bool;
+}
+
+impl Roster for ModerationView {
+    fn scope(&self) -> Scope {
+        self.scope()
+    }
+    fn peer(&self) -> PeerId {
+        self.peer()
+    }
+    fn title(&self) -> &str {
+        self.title()
+    }
+    fn members(&self) -> impl Iterator<Item = (&str, MemberRole)> {
+        self.members()
+    }
+    fn username(&self, index: usize) -> Option<&str> {
+        self.username(index)
+    }
+    fn identity(&self, index: usize) -> Option<String> {
+        self.action_identity(index)
+    }
+    fn can_remove(&self, index: usize) -> bool {
+        self.can_remove(index)
+    }
+    fn uncertain(&self, index: usize) -> bool {
+        self.uncertain(index)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Notice {
+    Unavailable,
+    Changed,
+    RateLimited,
+    Unknown,
+    Accepted,
+    ConfirmedAbsent,
+}
+impl Notice {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Unavailable => "Не удалось подтвердить доступ к участникам.",
+            Self::Changed => "Список или права изменились. Проверьте участников заново.",
+            Self::RateLimited => "Telegram ограничил запросы. Проверьте участников позже.",
+            Self::Unknown => {
+                "Результат удаления неизвестен. Не повторяйте действие, пока не проверите список."
+            }
+            Self::Accepted => "Telegram принял удаление, но новый состав группы не подтверждён.",
+            Self::ConfirmedAbsent => "Участник удалён из группы.",
+        }
+    }
+}
+
+enum State<V> {
+    Loading {
+        request: u64,
+        _consent: ModerationConsent,
+    },
+    Ready(V),
+    Asking {
+        view: V,
+        index: usize,
+        armed: bool,
+    },
+    Removing {
+        request: u64,
+        _consent: ModerationConsent,
+    },
+    Finished(Notice),
+}
+
+pub(crate) struct Panel<V = ModerationView> {
+    target: Target,
+    state: State<V>,
+}
+impl<V: Roster> Panel<V> {
+    pub(crate) fn begin(target: Target, request: u64) -> (Self, Action<V>) {
+        let consent = ModerationConsent::default();
+        let ticket = consent.ticket();
+        (
+            Self {
+                target,
+                state: State::Loading {
+                    request,
+                    _consent: consent,
+                },
+            },
+            Action::Open {
+                request,
+                target,
+                ticket,
+            },
+        )
+    }
+    /// Drop the entire panel (including the roster and pending consent) on
+    /// any mismatch; report a generic uncertainty without retaining identity.
+    pub(crate) fn revoke(panel: &mut Option<Self>, current: Option<Target>) -> Option<Notice> {
+        if panel.as_ref().is_some_and(|p| Some(p.target) != current) {
+            return panel.take().and_then(Self::close);
+        }
+        None
+    }
+    pub(crate) fn close(self) -> Option<Notice> {
+        matches!(self.state, State::Removing { .. }).then_some(Notice::Unknown)
+    }
+    pub(crate) fn target(&self) -> Target {
+        self.target
+    }
+    pub(crate) fn opened(
+        &mut self,
+        current: Option<Target>,
+        request: u64,
+        result: Result<V, Failure>,
+    ) {
+        if Some(self.target) != current
+            || !matches!(self.state, State::Loading { request: r, .. } if r == request)
+        {
+            return;
+        }
+        self.state = match result {
+            Ok(view) if view.scope() == self.target.scope && view.peer() == self.target.peer => {
+                State::Ready(view)
+            }
+            Err(Failure::FloodWait(_)) => State::Finished(Notice::RateLimited),
+            _ => State::Finished(Notice::Unavailable),
+        };
+    }
+    fn ask(&mut self, current: Option<Target>, index: usize) {
+        if Some(self.target) != current {
+            return;
+        }
+        let State::Ready(view) = &self.state else {
+            return;
+        };
+        if !view.can_remove(index) || view.identity(index).is_none() {
+            return;
+        }
+        self.state = State::Asking {
+            view: view.clone(),
+            index,
+            armed: false,
+        };
+    }
+    fn back(&mut self) {
+        if let State::Asking { view, .. } = &self.state {
+            self.state = State::Ready(view.clone());
+        }
+    }
+    fn confirm(&mut self, current: Option<Target>, request: u64) -> Option<Action<V>> {
+        if Some(self.target) != current {
+            return None;
+        }
+        let State::Asking {
+            view,
+            index,
+            armed: true,
+        } = &self.state
+        else {
+            return None;
+        };
+        if !view.can_remove(*index) || view.identity(*index).is_none() {
+            return None;
+        }
+        let consent = ModerationConsent::default();
+        let action = Action::Remove {
+            request,
+            target: self.target,
+            view: view.clone(),
+            index: *index,
+            ticket: consent.ticket(),
+        };
+        self.state = State::Removing {
+            request,
+            _consent: consent,
+        };
+        Some(action)
+    }
+    fn finished_inner(
+        &mut self,
+        current: Option<Target>,
+        request: u64,
+        result: Result<bool, Failure>,
+    ) {
+        if Some(self.target) != current
+            || !matches!(self.state, State::Removing { request: r, .. } if r == request)
+        {
+            return;
+        }
+        // A successful RPC with an absent refresh is not a failed/unknown RPC.
+        // Never retain an old roster or imply success from a local edit.
+        self.state = State::Finished(match result {
+            Ok(true) => Notice::ConfirmedAbsent,
+            Ok(false) => Notice::Accepted,
+            Err(Failure::Changed | Failure::Stale | Failure::Denied) => Notice::Changed,
+            Err(Failure::FloodWait(_)) => Notice::RateLimited,
+            Err(_) => Notice::Unknown,
+        });
+    }
+    fn refresh(&mut self, current: Option<Target>, request: u64) -> Option<Action<V>> {
+        if Some(self.target) != current || !matches!(self.state, State::Finished(_)) {
+            return None;
+        }
+        let consent = ModerationConsent::default();
+        let ticket = consent.ticket();
+        self.state = State::Loading {
+            request,
+            _consent: consent,
+        };
+        Some(Action::Open {
+            request,
+            target: self.target,
+            ticket,
+        })
+    }
+}
+impl Panel<ModerationView> {
+    pub(crate) fn finished(
+        &mut self,
+        current: Option<Target>,
+        request: u64,
+        result: Result<ModerationOutcome, Failure>,
+    ) {
+        self.finished_inner(current, request, result.map(|r| r.confirmed_absent));
+    }
+}
+
+enum Click {
+    None,
+    Ask(usize),
+    Back,
+    Confirm,
+    Refresh,
+    Close,
+}
+
+/// Invoke before the underlying chat UI consumes input. The caller must fence
+/// pointer/keyboard events for the modal frame and revoke on ordered chat
+/// changes/privacy loss before passing any response into this panel.
+pub(crate) fn show<V: Roster>(
+    ctx: &egui::Context,
+    panel: &mut Option<Panel<V>>,
+    current: Option<Target>,
+    next_request: impl FnOnce() -> u64,
+) -> (Option<Action<V>>, Option<Notice>) {
+    if let Some(notice) = Panel::revoke(panel, current) {
+        return (None, Some(notice));
+    }
+    let Some(p) = panel.as_mut() else {
+        return (None, None);
+    };
+    let (active, neutral, escape, repeated) = ctx.input(|i| {
+        (
+            i.focused
+                && i.viewport().visible() != Some(false)
+                && i.viewport().focused != Some(false)
+                && i.viewport().minimized != Some(true)
+                && !i.viewport().close_requested()
+                && !i
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::WindowFocused(false))),
+            !i.pointer.any_down()
+                && !i.key_down(egui::Key::Enter)
+                && !i.key_down(egui::Key::Space)
+                && !i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::PointerButton { .. }
+                            | egui::Event::Key {
+                                key: egui::Key::Enter | egui::Key::Space,
+                                ..
+                            }
+                    )
+                }),
+            i.key_pressed(egui::Key::Escape),
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Enter | egui::Key::Space,
+                        pressed: true,
+                        repeat: true,
+                        ..
+                    }
+                )
+            }),
+        )
+    });
+    if !active || escape {
+        return (None, panel.take().and_then(Panel::close));
+    }
+    let mut click = Click::None;
+    let dialog = egui::Modal::new(egui::Id::unique((
+        "moderation",
+        p.target.scope,
+        p.target.peer,
+        p.target.secondary,
+        p.target.epoch,
+    )))
+    .show(ctx, |ui| {
+        ui.set_width((ctx.content_rect().width() - 70.).clamp(240., 460.));
+        let height = (ctx.content_rect().height() - 260.).clamp(65., 350.);
+        match &mut p.state {
+            State::Loading { .. } => {
+                ui.heading("Участники группы");
+                ui.spinner();
+                ui.label("Проверяем состав и права…");
+            }
+            State::Ready(view) => {
+                ui.heading("Участники группы");
+                ui.add(egui::Label::new(view.title()).wrap().selectable(false));
+                ui.weak("Удаление доступно владельцу обычной группы.");
+                egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .show(ui, |ui| {
+                        for (index, (name, role)) in view.members().enumerate() {
+                            ui.push_id(index, |ui| {
+                                ui.add(egui::Label::new(name).wrap().selectable(false));
+                                let role = match role {
+                                    MemberRole::Owner => "Владелец",
+                                    MemberRole::Admin => "Администратор",
+                                    MemberRole::Member => "Участник",
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.weak(role);
+                                    if let Some(username) = view.username(index) {
+                                        ui.label(format!("@{username}"));
+                                    }
+                                    if view.uncertain(index) {
+                                        ui.weak("Результат предыдущего удаления неизвестен");
+                                    } else if view.can_remove(index)
+                                        && ui.button("Удалить из группы…").clicked()
+                                        && !repeated
+                                    {
+                                        click = Click::Ask(index);
+                                    }
+                                });
+                                ui.separator();
+                            });
+                        }
+                    });
+            }
+            State::Asking { view, index, armed } => {
+                ui.heading("Удалить участника из группы?");
+                ui.add(egui::Label::new(view.title()).wrap().selectable(false));
+                if let Some(identity) = view.identity(*index) {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(identity).strong())
+                            .wrap()
+                            .selectable(false),
+                    );
+                    ui.label("Участник потеряет доступ к группе. Историю сообщений не удаляем.");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Назад").clicked() {
+                            click = Click::Back;
+                        }
+                        if ui
+                            .add_enabled(
+                                *armed && view.can_remove(*index),
+                                egui::Button::new("Удалить участника"),
+                            )
+                            .clicked()
+                            && !repeated
+                        {
+                            click = Click::Confirm;
+                        }
+                    });
+                } else {
+                    ui.label("Личность участника не подтверждена.");
+                }
+                if neutral {
+                    *armed = true;
+                }
+            }
+            State::Removing { .. } => {
+                ui.heading("Удаляем участника…");
+                ui.spinner();
+                ui.weak("Закрытие окна не отменит уже отправленный запрос.");
+            }
+            State::Finished(notice) => {
+                ui.heading("Участники группы");
+                ui.label(notice.text());
+                if ui.button("Проверить список").clicked() && !repeated {
+                    click = Click::Refresh;
+                }
+            }
+        }
+        if ui.button("Закрыть").clicked() {
+            click = Click::Close;
+        }
+    });
+    if dialog.should_close() || matches!(click, Click::Close) {
+        return (None, panel.take().and_then(Panel::close));
+    }
+    let action = match click {
+        Click::Ask(index) => {
+            p.ask(current, index);
+            None
+        }
+        Click::Back => {
+            p.back();
+            None
+        }
+        Click::Confirm => p.confirm(current, next_request()),
+        Click::Refresh => p.refresh(current, next_request()),
+        _ => None,
+    };
+    (action, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oblique_telegram::AccountId;
+    #[derive(Clone)]
+    struct View {
+        target: Target,
+        eligible: bool,
+    }
+    impl Roster for View {
+        fn scope(&self) -> Scope {
+            self.target.scope
+        }
+        fn peer(&self) -> PeerId {
+            self.target.peer
+        }
+        fn title(&self) -> &str {
+            "Synthetic group"
+        }
+        fn members(&self) -> impl Iterator<Item = (&str, MemberRole)> {
+            [("Owner", MemberRole::Owner), ("Member", MemberRole::Member)].into_iter()
+        }
+        fn username(&self, index: usize) -> Option<&str> {
+            (index == 1).then_some("member")
+        }
+        fn identity(&self, index: usize) -> Option<String> {
+            self.username(index).map(|u| format!("@{u}"))
+        }
+        fn can_remove(&self, index: usize) -> bool {
+            index == 1 && self.eligible
+        }
+        fn uncertain(&self, _: usize) -> bool {
+            false
+        }
+    }
+    fn target() -> Target {
+        Target {
+            scope: Scope {
+                account: AccountId(1),
+                generation: 1,
+            },
+            peer: PeerId(-2),
+            secondary: false,
+            epoch: 1,
+        }
+    }
+    fn ready() -> Panel<View> {
+        let t = target();
+        let (mut p, a) = Panel::begin(t, 1);
+        assert!(matches!(a, Action::Open { request: 1, target, .. } if target == t));
+        p.opened(
+            Some(t),
+            1,
+            Ok(View {
+                target: t,
+                eligible: true,
+            }),
+        );
+        p
+    }
+    #[test]
+    fn exact_confirmation_one_shot_no_automatic_mutation() {
+        let t = target();
+        let mut p = ready();
+        p.ask(Some(t), 0);
+        assert!(matches!(p.state, State::Ready(_)));
+        p.ask(Some(t), 1);
+        assert!(p.confirm(Some(t), 2).is_none());
+        let State::Asking { armed, .. } = &mut p.state else {
+            panic!()
+        };
+        *armed = true;
+        assert!(
+            matches!(p.confirm(Some(t), 2), Some(Action::Remove { request: 2, target, index: 1, .. }) if target == t)
+        );
+        assert!(p.confirm(Some(t), 3).is_none());
+        p.finished_inner(Some(t), 2, Err(Failure::Unconfirmed));
+        assert!(matches!(p.state, State::Finished(Notice::Unknown)));
+        assert!(matches!(
+            p.refresh(Some(t), 3),
+            Some(Action::Open { request: 3, .. })
+        ));
+        assert!(p.confirm(Some(t), 4).is_none());
+    }
+    #[test]
+    fn stale_receipts_and_privacy_loss_drop_view() {
+        let t = target();
+        let mut p = ready();
+        p.ask(Some(t), 1);
+        let State::Asking { armed, .. } = &mut p.state else {
+            panic!()
+        };
+        *armed = true;
+        assert!(p.confirm(Some(Target { epoch: 2, ..t }), 2).is_none());
+        let mut p = Some(p);
+        assert_eq!(Panel::revoke(&mut p, None), None);
+        assert!(p.is_none());
+        let (mut p, _) = Panel::<View>::begin(t, 5);
+        p.opened(
+            Some(t),
+            4,
+            Ok(View {
+                target: t,
+                eligible: true,
+            }),
+        );
+        assert!(matches!(p.state, State::Loading { .. }));
+        p.opened(
+            Some(t),
+            5,
+            Ok(View {
+                target: Target {
+                    peer: PeerId(-3),
+                    ..t
+                },
+                eligible: true,
+            }),
+        );
+        assert!(matches!(p.state, State::Finished(Notice::Unavailable)));
+    }
+    #[test]
+    fn accepted_but_refresh_failed_never_claims_absence() {
+        let t = target();
+        let mut p = ready();
+        p.ask(Some(t), 1);
+        let State::Asking { armed, .. } = &mut p.state else {
+            panic!()
+        };
+        *armed = true;
+        let _ = p.confirm(Some(t), 2).unwrap();
+        p.finished_inner(Some(t), 99, Ok(true));
+        assert!(matches!(p.state, State::Removing { .. }));
+        p.finished_inner(Some(t), 2, Ok(false));
+        assert!(matches!(p.state, State::Finished(Notice::Accepted)));
+        let mut p = ready();
+        p.ask(Some(t), 1);
+        let State::Asking { armed, .. } = &mut p.state else {
+            panic!()
+        };
+        *armed = true;
+        let _ = p.confirm(Some(t), 2).unwrap();
+        assert_eq!(p.close(), Some(Notice::Unknown));
+    }
+    #[test]
+    fn actual_modal_pointer_confirmation_and_sticky_focus_loss() {
+        let t = target();
+        let ctx = egui::Context::default();
+        let mut panel = Some(ready());
+        let mut actions = Vec::new();
+        let mut notices = Vec::new();
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640., 600.),
+                    )),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let (action, notice) = show(ui.ctx(), &mut panel, Some(t), || 2);
+                    actions.extend(action);
+                    notices.extend(notice);
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        fn center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("actual visible button label")
+        }
+        let _ = frame(vec![]);
+        let pos = center(&frame(vec![]), "Удалить из группы…");
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(vec![egui::Event::PointerMoved(pos), press(pos, true)]);
+        let _ = frame(vec![press(pos, false)]);
+        let _ = frame(vec![]);
+        let confirm = center(&frame(vec![]), "Удалить участника");
+        let _ = frame(vec![
+            egui::Event::PointerMoved(confirm),
+            press(confirm, true),
+        ]);
+        let _ = frame(vec![press(confirm, false)]);
+        let _ = frame(vec![
+            egui::Event::WindowFocused(false),
+            egui::Event::WindowFocused(true),
+        ]);
+        drop(frame);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Remove { index: 1, .. }]
+        ));
+        assert_eq!(notices, [Notice::Unknown]);
+        assert!(panel.is_none());
+    }
+    #[test]
+    fn caller_revocation_is_exact_and_clears_confirmation_or_pending() {
+        let t = target();
+        let mut p = Some(ready());
+        p.as_mut().unwrap().ask(Some(t), 1);
+        // Unrelated history reset: caller's current target remains exactly t.
+        assert_eq!(Panel::revoke(&mut p, Some(t)), None);
+        assert!(p.is_some());
+        // Streamer or affected reset: the caller cannot certify this pane.
+        assert_eq!(Panel::revoke(&mut p, None), None);
+        assert!(p.is_none());
+        let mut p = ready();
+        p.ask(Some(t), 1);
+        let State::Asking { armed, .. } = &mut p.state else {
+            panic!()
+        };
+        *armed = true;
+        let _ = p.confirm(Some(t), 2).unwrap();
+        let mut p = Some(p);
+        assert_eq!(
+            Panel::revoke(&mut p, Some(Target { epoch: 2, ..t })),
+            Some(Notice::Unknown)
+        );
+        assert!(p.is_none());
+    }
+    #[test]
+    fn raw_unfocused_viewport_escape_close_revoke_confirmation() {
+        let t = target();
+        for case in 0..4 {
+            let ctx = egui::Context::default();
+            let mut p = ready();
+            p.ask(Some(t), 1);
+            let mut panel = Some(p);
+            let mut input = egui::RawInput {
+                focused: true,
+                ..Default::default()
+            };
+            match case {
+                0 => input.focused = false,
+                1 => {
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .focused = Some(false)
+                }
+                2 => input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .events
+                    .push(egui::ViewportEvent::Close),
+                _ => input.events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }),
+            }
+            let mut output = ctx.run_ui(input, |ui| {
+                let (action, notice) = show(ui.ctx(), &mut panel, Some(t), || 2);
+                assert!(action.is_none());
+                assert!(notice.is_none());
+            });
+            output.textures_delta.clear();
+            assert!(panel.is_none());
+        }
+    }
+}
