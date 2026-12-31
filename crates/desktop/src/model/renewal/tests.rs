@@ -7,6 +7,8 @@ use eframe::egui::{self, Event, Pos2, Rect, Shape, pos2, vec2};
 use oblique_telegram::{AccountId, Auth, Event as Reply, Failure, Scope, TextKind};
 use std::collections::BTreeMap;
 
+mod any_order;
+
 const PEER: PeerId = PeerId(2);
 const OTHER: PeerId = PeerId(3);
 const PAGE: usize = 50;

@@ -56,6 +56,15 @@ impl Page {
             _ => self,
         }
     }
+
+    /// The chats wait for the worker to repair the connection.
+    fn after_break(self) -> Self {
+        match self {
+            // These can do nothing without it.
+            Self::Contacts | Self::SignOut => Self::Chats,
+            _ => self,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1243,13 +1252,49 @@ impl App {
         self.model.forget_facts();
         self.player = Default::default();
         self.login_form = Default::default();
-        self.entry.zeroize();
         forget_inputs(ctx);
-        let offline = tg::Event::Auth(Auth::Offline);
-        self.desk.deliver(&mut self.model, offline);
-        self.overview.refresh();
-        self.page = self.page.after_auth(Auth::Offline);
+        self.change_auth(ctx, Auth::Offline);
         self.desk.deliver(&mut self.model, tg::Event::Failed(error));
+    }
+
+    fn receive(&mut self, ctx: &egui::Context, event: tg::Event) {
+        let event = match event {
+            // Without chats there is nothing to keep.
+            tg::Event::Repairing if !self.model.shows_chats() => tg::Event::Auth(Auth::Offline),
+            event => event,
+        };
+        self.login_form.observe(&event);
+        match event {
+            tg::Event::Auth(auth) => self.change_auth(ctx, auth),
+            tg::Event::Repairing => self.keep_chats(),
+            event => self.desk.deliver(&mut self.model, event),
+        }
+    }
+
+    /// Whatever ends the chats goes through here, so that nothing of them
+    /// stays beside an empty page.
+    fn change_auth(&mut self, ctx: &egui::Context, auth: Auth) {
+        // Refresh slot status without discarding a reorder in progress.
+        self.overview.refresh();
+        if self.model.shows_chats() && auth != Auth::Authorized {
+            self.player = Default::default();
+            forget_inputs(ctx);
+        }
+        self.entry.zeroize();
+        self.page = self.page.after_auth(auth);
+        self.desk.deliver(&mut self.model, tg::Event::Auth(auth));
+    }
+
+    /// The worker repairs the connection by itself. Whoever writes, reads or
+    /// listens to music goes on.
+    fn keep_chats(&mut self) {
+        let signing_out = self.desk.signs_out();
+        self.overview.refresh();
+        self.page = self.page.after_break();
+        self.desk.deliver(&mut self.model, tg::Event::Repairing);
+        if signing_out {
+            self.model.warn(start::NOT_SIGNED_OUT);
+        }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -1375,33 +1420,23 @@ impl App {
             if self.model.auth == Auth::Qr {
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
-            for event_number in 0..64 {
-                let event = match client.poll_scoped(self.model.scope) {
-                    // Not told apart yet: both clear the chats.
-                    Ok(Some(tg::Event::Repairing)) => tg::Event::Auth(Auth::Offline),
-                    Ok(Some(e)) => e,
-                    Ok(None) => break,
-                    Err(e) => {
-                        self.worker_lost(ctx, e);
-                        break;
-                    }
-                };
-                self.diagnostics.received(event_number == 63);
-                self.login_form.observe(&event);
-                if let tg::Event::Auth(auth) = &event {
-                    // Refresh slot status without discarding a reorder in progress.
-                    self.overview.refresh();
-                    if self.model.shows_chats() && *auth != Auth::Authorized {
-                        self.player = Default::default();
-                        forget_inputs(ctx);
-                    }
-                    self.entry.zeroize();
-                    self.page = self.page.after_auth(*auth);
+        }
+        for event_number in 0..64 {
+            let Some(client) = &mut self.client else {
+                break;
+            };
+            let event = match client.poll_scoped(self.model.scope) {
+                Ok(Some(e)) => e,
+                Ok(None) => break,
+                Err(e) => {
+                    self.worker_lost(ctx, e);
+                    break;
                 }
-                self.desk.deliver(&mut self.model, event);
-                if event_number == 63 {
-                    ctx.request_repaint();
-                }
+            };
+            self.diagnostics.received(event_number == 63);
+            self.receive(ctx, event);
+            if event_number == 63 {
+                ctx.request_repaint();
             }
         }
         // Auth transitions can redirect to Login or Chats without going
@@ -1777,13 +1812,20 @@ impl App {
         if self.local.is_some() && p.action(ui, "Заблокировать", false).clicked() {
             self.lock(ui.ctx());
         }
-        if self.client.is_some() && self.model.auth == Auth::Authorized {
+        if self.client.is_some() && self.model.shows_chats() {
+            let held = self.model.held.is_some();
             if p.action(ui, "Отключиться от сети", false).clicked() {
-                crate::chats::removal::withdraw(&mut self.model);
-                self.start.hold();
-                self.submit(Command::Disconnect);
+                if held && self.job.is_none() {
+                    // The worker answers only between two attempts.
+                    self.stop_connection(ui.ctx());
+                } else {
+                    crate::chats::removal::withdraw(&mut self.model);
+                    self.start.hold();
+                    self.submit(Command::Disconnect);
+                }
                 self.back();
-            } else if p.action(ui, "Завершить этот сеанс…", false).clicked() {
+            } else if !held && p.action(ui, "Завершить этот сеанс…", false).clicked()
+            {
                 self.go(Page::SignOut);
             }
         }
@@ -2502,6 +2544,7 @@ impl eframe::App for App {
                 p,
                 &mut self.wallpaper,
             );
+            self.connection_line(&ctx, p);
             crate::actions::confirm(&ctx, &mut self.model, p);
             crate::chats::removal::show(&ctx, &mut self.model, p);
             crate::chats::links::show(&ctx, &mut self.model, p);

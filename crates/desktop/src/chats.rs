@@ -622,6 +622,7 @@ fn row_menu(ui: &mut Ui, m: &mut Model, peer: PeerId, now: Option<i64>, p: &Pale
 }
 
 fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usize>) {
+    m.line_at(ui.max_rect());
     ui.add_space(4.);
     Frame::new()
         .fill(p.high)
@@ -2068,6 +2069,9 @@ fn pane(
     egui::CentralPanel::default()
         .frame(Frame::new().fill(p.surface).inner_margin(6))
         .show(ui, |ui| {
+            if !secondary {
+                m.line_at(ui.max_rect());
+            }
             // Pass a disabled effect to release any cached textures and stop
             // the frame clock while keeping the user's saved choice intact.
             let wallpaper = if s.theme.atmospheric_background() {
@@ -2133,6 +2137,9 @@ pub fn render(
         false
     });
     m.previews.begin();
+    if let Some(held) = &mut m.held {
+        held.place = None;
+    }
     m.guard.enabled = s.paste_guard;
     m.enter_sends = s.enter_sends;
     m.loads.by_hand = s.photos_by_hand;

@@ -72,6 +72,12 @@ impl FolderState {
         self.order = Order::default();
     }
 
+    /// Only the requests end. What is on the screen stays there.
+    pub(crate) fn interrupt(&mut self, scope: Scope) {
+        self.book.interrupt(scope);
+        self.plan.disconnected();
+    }
+
     /// A chat is being opened.
     pub fn hold(&mut self, dialog: &Dialog) {
         let known = self.metadata.get(&dialog.peer);

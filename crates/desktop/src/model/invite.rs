@@ -536,7 +536,7 @@ impl Model {
 
     /// Another page is open. Its line leads to the names, once.
     pub fn tell_invite(&mut self) {
-        if self.auth != Auth::Authorized || self.invite.step != Step::Closed {
+        if !self.shows_chats() || self.invite.step != Step::Closed {
             return;
         }
         let mut news = false;
@@ -561,7 +561,7 @@ impl Model {
     /// Why the account cannot be changed yet. The answer to the last request
     /// comes within the time limit of the worker.
     pub fn invite_unsettled(&self) -> Option<&'static str> {
-        if self.auth != Auth::Authorized {
+        if !self.shows_chats() {
             None
         } else if self.invite.running.is_some() {
             Some(WAIT)

@@ -384,7 +384,7 @@ pub struct Model {
     pub auth: Auth,
     /// The chats are on the screen while the worker repairs the connection,
     /// since this moment. Only with `Auth::Offline`.
-    pub(crate) held: Option<Instant>,
+    pub(crate) held: Option<held::Held>,
     /// Chats from the last connection which this one has not described yet.
     /// What is known about them may be out of date.
     pub(crate) untold: HashSet<PeerId>,
@@ -1201,6 +1201,7 @@ impl Model {
     }
 
     fn begin_send(&mut self, peer: PeerId, force_silent: bool) {
+        self.refuse_send(peer);
         if self.auth != Auth::Authorized
             || self.group_unavailable(peer)
             || !self.drafts_ready
@@ -1494,6 +1495,9 @@ impl Model {
     }
 
     pub(crate) fn network_error(&mut self, error: oblique_telegram::Failure) {
+        if self.line_says(error) {
+            return;
+        }
         self.connection_failure = None;
         self.warn(crate::errors::network(error));
     }
@@ -1524,6 +1528,9 @@ impl Model {
 
     fn worker_failure(&mut self, error: oblique_telegram::Failure) {
         use oblique_telegram::Failure;
+        if self.line_says(error) {
+            return;
+        }
         if self.auth == Auth::Offline
             && matches!(
                 error,
@@ -1569,7 +1576,9 @@ impl Model {
                 crate::chats::poll::finished(self, request, result)
             }
             Event::PollChanged { poll } => crate::chats::poll::changed(self, poll),
-            // Not told apart yet: both clear the chats.
+            Event::Repairing if self.held.is_some() => (),
+            Event::Repairing if self.online() => self.freeze(),
+            // There are no chats to keep.
             Event::Repairing => return self.ingest(scope, Event::Auth(Auth::Offline)),
             Event::Auth(auth) => {
                 if auth == Auth::Login {
@@ -1635,6 +1644,7 @@ impl Model {
                         self.folders.plan = Default::default();
                     }
                     self.suspend_contacts();
+                    self.contacts.paged_anew();
                     self.profile.suspend();
                     self.suspend_group(auth);
                     self.suspend_channel(auth);

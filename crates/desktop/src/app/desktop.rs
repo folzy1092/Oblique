@@ -94,6 +94,11 @@ impl Desk {
         }
     }
 
+    /// A sign-out is on its way.
+    pub(super) fn signs_out(&self) -> bool {
+        self.parting == Some(Parting::SignOut)
+    }
+
     /// Another account, or this one opened again.
     fn enter(&mut self, model: &Model) {
         if self.scope.replace(model.scope) != Some(model.scope) {
@@ -240,7 +245,7 @@ pub(super) fn server_time(model: &Model) -> UnixTime {
             .duration_since(SystemTime::UNIX_EPOCH)
             .ok()
     };
-    let now = model.clock.now().or_else(local).unwrap_or_default();
+    let now = model.server_now().or_else(local).unwrap_or_default();
     let seconds = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
     UnixTime::new(seconds).expect("not negative")
 }

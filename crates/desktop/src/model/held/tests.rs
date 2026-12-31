@@ -4,6 +4,7 @@ use crate::model::fixture;
 use oblique_telegram::AccountId;
 use oblique_telegram::folder_projection::{Rules, TabId, lab_folders};
 
+mod freeze;
 mod list;
 
 const A: PeerId = PeerId(1);

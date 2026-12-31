@@ -27,6 +27,12 @@ impl NextSends {
         word.then(|| format!("{sent}\n{rest}"))
     }
 
+    /// Whether somebody still counts on one of them.
+    pub(super) fn promised(&self, m: &Model) -> bool {
+        let same = |next: &NextSend| next.prompt.unchanged(m) || next.prompt.left(m);
+        self.0.values().any(same)
+    }
+
     pub(super) fn forget(&mut self, peer: PeerId) {
         self.0.remove(&peer);
     }

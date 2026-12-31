@@ -474,3 +474,68 @@ fn a_lock_tells_what_happens_to_a_correction() {
         assert_eq!(told(m), None);
     }
 }
+
+/// Telegram describes the chat again and then its messages.
+fn renewed(m: &mut Model) {
+    let rows = m.timelines[&A].rows.iter().cloned().collect();
+    let row = m.dialog(A).unwrap().clone();
+    m.ingest(m.scope, Event::Auth(Auth::Authorized));
+    m.commands.clear();
+    let page = Event::Dialogs {
+        archived: false,
+        dialogs: vec![row],
+        more: false,
+    };
+    m.ingest(m.scope, page);
+    m.settle_renewal(A);
+    let history = |c: &Command| match c {
+        Command::History {
+            peer: A, request, ..
+        } => Some(*request),
+        _ => None,
+    };
+    let request = m.commands.iter().find_map(history).expect("a page");
+    m.commands.clear();
+    let page = Event::History {
+        peer: A,
+        request,
+        head: None,
+        next: None,
+        messages: rows,
+    };
+    m.ingest(m.scope, page);
+    m.settle_renewal(A);
+    m.commands.clear();
+}
+
+#[test]
+fn a_typed_correction_survives_the_break() {
+    for saving in [false, true] {
+        let ctx = Context::default();
+        let mut m = editing();
+        if saving {
+            click(&ctx, &mut m, SAVE);
+            m.commands.clear();
+        }
+        m.ingest(m.scope, Event::Repairing);
+        draw(&ctx, &mut m, vec![], "");
+        let typed = |m: &Model| m.change.as_ref().and_then(|c| c.replacement.clone());
+        assert_eq!(typed(&m).as_deref(), Some("Новый текст"));
+        // What was on its way may still arrive, so it is checked first.
+        let button = if saving { CHECK } else { SAVE };
+        assert_eq!(m.change.as_ref().unwrap().unconfirmed_write, saving);
+        assert_eq!(
+            draw(&ctx, &mut m, vec![], LATE_WRITE).is_some(),
+            saving,
+            "{saving}"
+        );
+        click(&ctx, &mut m, button);
+        assert!(m.commands.is_empty());
+        m.ingest(m.scope, Event::Failed(Failure::Offline));
+        renewed(&mut m);
+        assert_eq!(typed(&m).as_deref(), Some("Новый текст"));
+        click(&ctx, &mut m, button);
+        assert_eq!(m.commands.len(), 1);
+        assert_eq!(matches!(m.commands[0], Command::CheckEdit { .. }), saving);
+    }
+}

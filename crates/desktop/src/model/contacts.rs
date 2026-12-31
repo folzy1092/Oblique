@@ -179,7 +179,6 @@ impl Contacts {
         self.lookup = None;
         self.ready = None;
         self.refused = None;
-        self.apart = HashSet::new();
         self.people.revoke();
     }
 

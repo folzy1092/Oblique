@@ -4,6 +4,8 @@ use super::*;
 use crate::streamer::{EVERYWHERE, MODE};
 use tg::{MessageId, PeerId};
 
+mod repair;
+
 const CHAT: PeerId = PeerId(2);
 
 fn stand(temp: &tempfile::TempDir) -> Lab {
@@ -266,6 +268,8 @@ fn enter_without_a_connection_keeps_the_text_and_adds_no_line() {
     };
     seen(&mut lab, vec![enter(true)]);
     seen(&mut lab, vec![enter(false)]);
+    let answer = "Не отправлено: нет соединения. Текст остался в поле.";
+    assert!(seen(&mut lab, vec![]).iter().any(|text| text == answer));
     seen(&mut lab, vec![Event::Text("!".into())]);
     let m = &lab.app.model;
     // The editor still has the focus, and the key was not taken for a line.
@@ -291,10 +295,10 @@ fn held_chats_are_drawn_like_live_ones_and_the_mode_for_streamers_hides_them() {
     seen(&mut lab, vec![]);
     let held = seen(&mut lab, vec![]);
     assert_eq!(lab.app.page, Page::Chats);
-    for (live, held) in live.iter().zip(&held) {
-        assert_eq!(live, held);
-    }
-    assert_eq!(live.len(), held.len());
+    // Only nobody is told to be online any more.
+    let visit = |text: &&String| !text.starts_with("был(а)");
+    let live: Vec<_> = live.iter().filter(visit).collect();
+    assert_eq!(live, held.iter().collect::<Vec<_>>());
     let bits = u32::from(crate::streamer::Streamer::default());
     lab.app.settings.theme.streamer = (bits | MODE | EVERYWHERE).into();
     seen(&mut lab, vec![]);

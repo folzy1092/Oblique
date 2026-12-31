@@ -138,7 +138,7 @@ impl Model {
         // Until the server has named its time, this computer has to do. A wrong
         // clock can hide a message until the history is read again.
         let local = || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-        let now = self.clock.now().or_else(|| local().ok())?;
+        let now = self.server_now().or_else(|| local().ok())?;
         let date = i32::try_from(now.as_secs()).unwrap_or(i32::MAX);
         let due = |next: Option<i32>| next.is_some_and(|next| next <= date);
 

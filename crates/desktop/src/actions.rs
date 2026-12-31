@@ -213,6 +213,23 @@ pub(crate) fn edit_failed(
     change.fresh = true;
 }
 
+/// The connection is being repaired. What was typed stays, and whatever was on
+/// its way has to be checked before another attempt.
+pub(crate) fn interrupt(m: &mut Model) {
+    let Some(change) = &mut m.change else { return };
+    let saving = matches!(change.state, EditState::Saving(_));
+    if change.pending().is_some() {
+        change.unconfirmed_write |= saving;
+        change.state = EditState::Rejected(if saving {
+            Failure::Unconfirmed
+        } else {
+            Failure::Offline
+        });
+        change.confirmed = false;
+        change.fresh = true;
+    }
+}
+
 /// The window goes with its text. A lock must not take either in silence.
 pub(crate) fn lock(m: &mut Model) {
     let Some(change) = m.change.take() else {
