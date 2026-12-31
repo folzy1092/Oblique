@@ -562,6 +562,20 @@ async fn the_answer_says_how_many_messages_there_are_if_telegram_knows() {
     }
 }
 
+/// The rows can outlive the connection, and so has the way to their chats.
+#[tokio::test]
+async fn a_found_chat_can_be_addressed_by_the_next_connection() {
+    let answer = page(vec![posted(77, 9)], None, vec![channel(77, |_| ())]);
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, Ok(answer))])).await;
+    c.command(ask(1, None, &Arc::new(()))).await.unwrap();
+    // What the next tick of the account does.
+    c.flush().await.unwrap();
+    drop(c);
+    let c = fixture(&a, scripted(vec![]));
+    assert!(chats::resolve(&c.wire, number(77)).await.is_ok());
+}
+
 /// Only the search has brought this channel, and still the window hears that the
 /// account has left it.
 #[tokio::test]

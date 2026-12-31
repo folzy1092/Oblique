@@ -44,6 +44,8 @@ impl Connected<'_> {
             Failure::Timeout => Failure::Slow,
             error => error,
         })?;
+        // The found chats can be opened after a break as well.
+        self.dirty = true;
         if let Some(event) = self.groups.found(&page.chats) {
             self.group_update(event, self.mutes.stamp(SystemTime::now(), Instant::now()))
                 .await?;
