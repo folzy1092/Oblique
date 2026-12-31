@@ -2,7 +2,7 @@
 //! a second check against Telegram before attempting the write.
 use crate::{
     chats::indicators,
-    model::{Model, held::OFFLINE, renewal::UNTOLD},
+    model::{Model, held::Waits},
     theme::Palette,
 };
 use eframe::egui::{self, Button, TextEdit};
@@ -123,8 +123,7 @@ impl Change {
 
     pub(crate) fn command(&mut self, model: &mut Model) -> Option<Command> {
         if self.pending().is_some()
-            || !model.online()
-            || !model.confirmed(self.peer, self.id)
+            || model.waits_for(self.peer, self.id).is_some()
             || !self.current(model)
         {
             return None;
@@ -413,19 +412,10 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
             } else {
                 "Удалить у меня"
             };
-            let why = match (m.online(), m.confirmed(change.peer, change.id)) {
-                (false, _) => Some(OFFLINE),
-                (true, false) => Some(UNTOLD),
-                (true, true) => None,
-            };
-            let ready = why.is_none() && (rejected || valid);
+            let waits = m.waits_for(change.peer, change.id);
+            let ready = waits.is_none() && (rejected || valid);
             let button = ui.add_enabled(ready, Button::new(action));
-            ok = if let Some(why) = why {
-                button.on_disabled_hover_text(why);
-                false
-            } else {
-                button.clicked()
-            };
+            ok = Waits::over(waits, button).clicked();
         });
     });
     if ok || cancel || (change.pending().is_none() && result.should_close()) {

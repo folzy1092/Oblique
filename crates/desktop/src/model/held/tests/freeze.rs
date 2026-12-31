@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What ends at the break, and what stays as the person has left it.
-use super::super::CUT_OFF;
+use super::super::{CUT_OFF, NOT_YET};
 use super::*;
+use crate::model::chat_menu::MARK_UNKNOWN;
 use oblique_telegram::profile::Presence;
 
 fn text(m: &mut Model, peer: PeerId, text: &str) {
@@ -20,7 +21,7 @@ fn send(m: &mut Model, peer: PeerId) -> u64 {
     }
 }
 
-fn message(peer: PeerId, id: i32) -> Message {
+pub(super) fn message(peer: PeerId, id: i32) -> Message {
     Message {
         byline: Default::default(),
         extra: Default::default(),
@@ -185,7 +186,12 @@ fn each_unfinished_action_ends_at_the_break_and_its_late_answer_changes_nothing(
         assert!(!m.folders.book.loading(m.scope));
         assert!(m.timelines.values().all(|t| !t.loading && !t.finding));
         assert!(m.profile.details(A).is_none());
-        assert!(m.notice.is_none(), "{:?}", m.notice);
+        // What may have been done is told once, and nothing is repeated.
+        let told = m.notice.as_deref().unwrap();
+        assert_eq!(
+            told,
+            format!("{} {}", crate::model::MUTE_UNKNOWN, MARK_UNKNOWN)
+        );
     };
     ended(&m);
     // Each of them is refused, and no answer of theirs is taken any more.
@@ -305,6 +311,46 @@ fn open_details_stay_and_are_read_again_after_their_chat_was_told() {
     };
     tell(&mut m, page);
     assert!(read(&mut m).is_some() && shown(&m) == (true, true));
+}
+
+#[test]
+fn a_link_which_was_asked_for_ends_with_a_word() {
+    let mut m = setup();
+    m.offline_fixture = false;
+    crate::chats::message_link::begin(&Default::default(), &mut m, A, MessageId(5));
+    let command = m.commands.pop().expect("a request");
+    text(&mut m, A, "Привет");
+    send(&mut m, A);
+    m.hold();
+    tell(&mut m, command.failure_scope().failed(Failure::Offline));
+    // The message which was cut off is told beside it.
+    let notice = m.notice.as_deref().unwrap();
+    assert!(
+        notice.starts_with(CUT_OFF) && notice.contains("Ссылка не скопирована"),
+        "{notice}"
+    );
+}
+
+#[test]
+fn nothing_is_sent_to_a_chat_before_it_is_described_again() {
+    let mut m = setup();
+    let dialogs = vec![m.dialog(A).unwrap().clone()];
+    m.hold();
+    tell(&mut m, Event::Auth(Auth::Authorized));
+    m.commands.clear();
+    text(&mut m, A, "Привет");
+    m.request_send(A);
+    assert!(m.send_requested.is_empty() && m.commands.is_empty());
+    assert_eq!(m.composer(A), "Привет");
+    assert_eq!(m.notice.as_deref(), Some(NOT_YET));
+    let page = Event::Dialogs {
+        archived: false,
+        dialogs,
+        more: true,
+    };
+    tell(&mut m, page);
+    m.commands.clear();
+    send(&mut m, A);
 }
 
 #[test]

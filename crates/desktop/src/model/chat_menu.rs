@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the menu of one chat changes in the list (OB-CHAT-MENU-01).
 use super::{
-    Auth, Command, Dialog, DialogFilter, Message, MessageId, Model, PeerId, Reading, has_unread,
+    Command, Dialog, DialogFilter, Message, MessageId, Model, PeerId, Reading, has_unread,
 };
 use oblique_telegram::Failure;
 use std::collections::HashSet;
 use zeroize::Zeroize;
+
+/// Told when it is not known whether Telegram has changed the mark.
+pub(super) const MARK_UNKNOWN: &str = "Telegram не подтвердил отметку. Выберите её ещё раз.";
 
 impl Model {
     /// Whether this is the account's own chat, once the account is known.
@@ -73,11 +76,10 @@ impl Model {
         let start = t.rows.partition_point(|row| row.id.0 <= read);
         let top = dialog.top_message;
         if dialog.unread > 0
-            && self.auth == Auth::Authorized
+            && self.waits(peer).is_none()
             && !t.passive
             && !t.loading
             && t.renewal.is_none()
-            && !self.untold.contains(&peer)
             && !t.refreshing_head
             && whole
             && !t.rows.range(start..).any(Message::counts)
@@ -158,7 +160,7 @@ impl Model {
         match result {
             Ok(marked) => self.unread_marked(peer, Some(marked)),
             Err(Failure::Unconfirmed) => {
-                self.warn("Telegram не подтвердил отметку. Выберите её ещё раз.");
+                self.warn(MARK_UNKNOWN);
                 self.unread_marked(peer, None);
             }
             Err(error) => self.network_error(error),

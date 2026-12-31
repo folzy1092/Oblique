@@ -2,7 +2,7 @@
 //! Older messages come while the person scrolls up. Nothing else asks for
 //! them: neither a page which has just arrived nor an idle pane near the top.
 use super::Palette;
-use crate::model::{Timeline, held::OFFLINE};
+use crate::model::{Timeline, held::Waits};
 use eframe::egui::{self, Align, Layout, Rect, Sense, Ui, UiBuilder, scroll_area, vec2};
 
 /// The reference asks for the next page three screens before the first row.
@@ -28,20 +28,11 @@ impl Older {
     }
 }
 
-/// Why nothing older can be asked at the moment.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Waits {
-    No,
-    /// The connection is back, but it has not described the chat yet.
-    Chat,
-    Connection,
-}
-
 /// The way for the keyboard and after a failure. True asks for a page.
-pub(super) fn row(ui: &mut Ui, t: &mut Timeline, p: Palette, waits: Waits) -> bool {
-    let renew = t.older.failed && (t.renewal.is_some() || waits == Waits::Chat);
+pub(super) fn row(ui: &mut Ui, t: &mut Timeline, p: Palette, waits: Option<Waits>) -> bool {
+    let renew = t.older.failed && (t.renewal.is_some() || waits == Some(Waits::Chat));
     // Rows of the last connection show no other row while they are renewed.
-    let loading = t.loading || waits == Waits::Chat && t.rows.is_empty() && !t.older.failed;
+    let loading = t.loading || waits == Some(Waits::Chat) && t.rows.is_empty() && !t.older.failed;
     if t.end && !loading && !renew && !t.older.row {
         return false;
     }
@@ -66,9 +57,9 @@ pub(super) fn row(ui: &mut Ui, t: &mut Timeline, p: Palette, waits: Waits) -> bo
         "Предыдущие сообщения"
     };
     let button = egui::Button::new(label).small();
-    ui.add_enabled(waits != Waits::Connection, button)
-        .on_disabled_hover_text(OFFLINE)
-        .clicked()
+    // Until the chat is described only the button after a failure does something.
+    let ready = waits.is_none() || renew && waits == Some(Waits::Chat);
+    Waits::over(waits, ui.add_enabled(ready, button)).clicked()
 }
 
 /// The history takes the wheel for itself, so ask before it is shown. The

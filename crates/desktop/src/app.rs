@@ -2582,7 +2582,9 @@ impl eframe::App for App {
                 Some(chats::Route::Player) => self.go(Page::Player),
                 Some(chats::Route::Accounts) => self.go(Page::Accounts),
                 // They are asked for, so without a connection the page is bare.
-                Some(chats::Route::Contacts) if self.model.held.is_some() => (),
+                Some(chats::Route::Contacts) if self.model.held.is_some() => {
+                    self.model.not_yet(crate::model::held::Waits::Connection);
+                }
                 Some(chats::Route::Contacts) => self.go(Page::Contacts),
                 Some(chats::Route::Settings) => self.go(Page::Settings),
                 Some(chats::Route::Save) => self.dirty(&ctx),

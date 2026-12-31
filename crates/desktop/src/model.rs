@@ -311,6 +311,10 @@ fn keep_names(row: &mut Byline, old: Byline) {
     }
 }
 
+/// Told when it is not known whether Telegram has changed the setting.
+const MUTE_UNKNOWN: &str =
+    "Telegram не подтвердил изменение уведомлений. Выберите нужное в меню чата ещё раз.";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DialogPage {
     #[default]
@@ -1119,6 +1123,10 @@ impl Model {
             crate::actions::LOST,
             crate::actions::UNKNOWN,
             crate::paste_guard::LOST,
+            crate::chats::poll::VOTE_UNKNOWN,
+            chat_menu::MARK_UNKNOWN,
+            held::CUT_OFF,
+            MUTE_UNKNOWN,
         ];
         for advice in Self::DOUBTS.into_iter().chain(settled) {
             if shown.contains(advice) && !message.contains(advice) {
@@ -1230,9 +1238,10 @@ impl Model {
     }
 
     fn begin_send(&mut self, peer: PeerId, force_silent: bool) {
-        self.refuse_send(peer);
-        if self.auth != Auth::Authorized
-            || self.group_unavailable(peer)
+        if let Some(waits) = self.waits(peer) {
+            return self.refuse_send(peer, waits);
+        }
+        if self.group_unavailable(peer)
             || !self.drafts_ready
             || self.change.is_some()
             || self.guard.pending.is_some()
@@ -1350,10 +1359,9 @@ impl Model {
     // Only the focused view calls this, with its last visible incoming row.
     // A failure blocks automatic retries, even as the scroll position changes.
     pub fn request_read(&mut self, peer: PeerId, through: MessageId, retry: bool) {
-        if self.auth != Auth::Authorized
+        if self.waits(peer).is_some()
             || (self.primary != Some(peer) && self.secondary != Some(peer))
             // It would also cover the messages of a hole.
-            || self.untold.contains(&peer)
             || self
                 .timelines
                 .get(&peer)
@@ -1824,6 +1832,13 @@ impl Model {
                 self.marking.remove(&peer);
                 self.network_error(error);
             }
+            // What the break has cut off was told in that moment.
+            Event::MessageLink {
+                result: Err(error), ..
+            }
+            | Event::Person {
+                result: Err(error), ..
+            } if self.held.is_some() => self.network_error(error),
             Event::MessageLink {
                 result: Err(error), ..
             } if self.auth == Auth::Offline => crate::chats::message_link::failed(self, error),
@@ -2123,10 +2138,7 @@ impl Model {
                 let mute = match result {
                     Ok(mute) => mute,
                     Err(Failure::Unconfirmed) => {
-                        self.warn(
-                            "Telegram не подтвердил изменение уведомлений. \
-                             Выберите нужное в меню чата ещё раз.",
-                        );
+                        self.warn(MUTE_UNKNOWN);
                         oblique_telegram::dialog_mute::DialogMute::Unknown
                     }
                     Err(error) => return self.network_error(error),

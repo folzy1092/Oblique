@@ -3,15 +3,59 @@
 //! (OB-RECONNECT-VIEW-01). `auth` is `Offline` all that time, so everything
 //! which asks for `Authorized` stays closed. Only what the person reads or
 //! writes for themselves asks for `shows_chats` instead.
-use super::{Auth, DialogPage, Model, PeerId};
+use super::{Auth, DialogPage, MessageId, Model, PeerId};
+use eframe::egui::Response;
 use oblique_telegram::Failure;
 use std::time::{Duration, Instant};
 
 /// Shown over what waits for the connection.
 pub(crate) const OFFLINE: &str = "Нет соединения";
+
+/// Why Telegram cannot be asked for something at the moment. Each control and
+/// each command of a person follows `Model::waits` or `Model::waits_for`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Waits {
+    Connection,
+    /// The connection is back, but it has not described the chat yet.
+    Chat,
+    /// Nor this message of an open chat.
+    Message,
+}
+
+impl Waits {
+    /// Shown over the control.
+    pub(crate) fn words(self) -> &'static str {
+        match self {
+            Self::Connection => OFFLINE,
+            Self::Chat => "Чат ещё не обновлён",
+            Self::Message => "Сообщение ещё не обновлено",
+        }
+    }
+
+    /// The answer to a press where nothing shows that it is closed.
+    fn answer(self) -> &'static str {
+        match self {
+            Self::Connection => "Нет соединения. Повторите, когда оно вернётся.",
+            Self::Chat => "Чат ещё не обновлён. Повторите чуть позже.",
+            Self::Message => "Сообщение ещё не обновлено. Повторите чуть позже.",
+        }
+    }
+
+    /// The control says why it is closed.
+    pub(crate) fn over(waits: Option<Self>, control: Response) -> Response {
+        match waits {
+            Some(waits) => control.on_disabled_hover_text(waits.words()),
+            None => control,
+        }
+    }
+}
+
 /// Told once, when the break has cut off a message on its way to the worker.
 pub(crate) const CUT_OFF: &str =
     "Сообщение не отправлено: нет соединения. Текст остался в поле ввода.";
+/// Told when somebody sends before the connection has described the chat.
+pub(crate) const NOT_YET: &str =
+    "Сообщение не отправлено: чат ещё не обновлён. Текст остался в поле ввода.";
 /// How long the answer to a press for sending stays on the screen.
 const REFUSED: Duration = Duration::from_secs(4);
 
@@ -48,6 +92,28 @@ impl Model {
         self.online() || self.held.is_some()
     }
 
+    /// Before this connection has described a chat, the worker knows neither
+    /// its address nor what is forbidden there, and the row can be out of date.
+    pub(crate) fn waits(&self, peer: PeerId) -> Option<Waits> {
+        if !self.online() {
+            Some(Waits::Connection)
+        } else {
+            self.untold.contains(&peer).then_some(Waits::Chat)
+        }
+    }
+
+    /// The same for one message of an open chat. During the break it can have
+    /// been changed or deleted.
+    pub(crate) fn waits_for(&self, peer: PeerId, id: MessageId) -> Option<Waits> {
+        let message = || (!self.confirmed(peer, id)).then_some(Waits::Message);
+        self.waits(peer).or_else(message)
+    }
+
+    /// Somebody has asked for something which has to wait. Nothing repeats it.
+    pub(crate) fn not_yet(&mut self, waits: Waits) {
+        self.warn(waits.answer());
+    }
+
     /// Together with `freeze` the only way to another state of the account.
     /// None of these holds the chats, so nobody can forget to let them go.
     pub(super) fn set_auth(&mut self, auth: Auth) {
@@ -70,21 +136,23 @@ impl Model {
         // again after the return. It refuses everything else.
         self.settle_consumed(None);
         let cut_off = std::mem::take(&mut self.send_requested);
-        let told = waiting || !cut_off.is_empty();
+        // Whatever else ends without an answer. All of it is told at once.
+        let ended = [
+            (waiting || !cut_off.is_empty()).then_some(CUT_OFF),
+            (!self.muting.is_empty()).then_some(super::MUTE_UNKNOWN),
+            (!self.marking.is_empty()).then_some(super::chat_menu::MARK_UNKNOWN),
+            crate::chats::poll::interrupt(self),
+            crate::chats::message_link::cut_off(self),
+        ];
         for (peer, submitted) in cut_off {
             self.restore_submission(peer, submitted);
         }
         self.suspend_pairs(Auth::Offline);
         self.forget_next_sends();
-        if told {
-            self.fail_notice(CUT_OFF);
-        }
 
         // Each of them tells what it leaves in doubt.
         crate::chats::forward::cancel(self);
         crate::chats::removal::cancel(self);
-        crate::chats::poll::cancel(self);
-        crate::chats::message_link::cancel(self);
         crate::chats::shot::cancel(self);
         if let Some(left) = crate::attachment::abandon(self) {
             self.fail_notice(left);
@@ -94,6 +162,10 @@ impl Model {
         self.suspend_group(Auth::Offline);
         self.suspend_channel(Auth::Offline);
         self.suspend_invite(Auth::Offline);
+        let ended: Vec<_> = ended.into_iter().flatten().collect();
+        if !ended.is_empty() {
+            self.fail_notice(ended.join(" "));
+        }
 
         self.links.pause();
         self.profile.pause();
@@ -118,11 +190,15 @@ impl Model {
         self.commands = Vec::new();
     }
 
-    /// Somebody wants to send while there is no connection. The text stays.
-    pub(super) fn refuse_send(&mut self, peer: PeerId) {
-        let empty = self.composer(peer).trim().is_empty();
-        if let Some(held) = self.held.as_mut().filter(|_| !empty) {
+    /// Somebody wants to send and cannot yet. The text stays.
+    pub(super) fn refuse_send(&mut self, peer: PeerId, waits: Waits) {
+        if self.composer(peer).trim().is_empty() {
+            return;
+        }
+        if let Some(held) = &mut self.held {
             held.refused = Some(Instant::now());
+        } else if waits == Waits::Chat {
+            self.warn(NOT_YET);
         }
     }
 

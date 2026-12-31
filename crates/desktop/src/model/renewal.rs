@@ -6,8 +6,6 @@
 use super::{Command, Message, MessageId, Model, PeerId, Timeline, content};
 use std::time::{Duration, Instant};
 
-/// Why nothing can be done with a message which nobody has told again.
-pub(crate) const UNTOLD: &str = "Сообщение ещё не обновлено";
 /// How many pages are asked without the person.
 const PAGES: u8 = 8;
 /// A shorter break mostly has nothing to tell.
@@ -171,7 +169,7 @@ impl Model {
     /// the next page. The person can scroll meanwhile, so each frame looks.
     /// Returns whether the view has to be drawn again.
     pub(crate) fn settle_renewal(&mut self, peer: PeerId) -> bool {
-        if !self.online() || self.untold.contains(&peer) || !self.is_open(peer) {
+        if self.waits(peer).is_some() || !self.is_open(peer) {
             return false;
         }
         let Some(t) = self.timelines.get_mut(&peer) else {

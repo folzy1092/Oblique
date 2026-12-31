@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A result page and a read-only context window never enter the read interval.
-use super::{Auth, Command, Message, MessageId, Model, PeerId, Timeline};
+use super::{Command, Message, MessageId, Model, PeerId, Timeline};
 use oblique_telegram::Failure;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -194,10 +194,11 @@ impl Timeline {
 
 impl Model {
     pub(crate) fn find(&mut self, peer: PeerId, intent: Find) {
-        if self.auth != Auth::Authorized
-            || (self.primary != Some(peer) && self.secondary != Some(peer))
+        if let Some(waits) = self.waits(peer) {
+            return self.not_yet(waits);
+        }
+        if (self.primary != Some(peer) && self.secondary != Some(peer))
             || self.group_unavailable(peer)
-            || self.untold.contains(&peer)
         {
             return;
         }
@@ -366,7 +367,7 @@ mod tests {
             account: AccountId(2),
             generation: 8,
         });
-        m.auth = Auth::Authorized;
+        m.auth = crate::model::Auth::Authorized;
         m.primary = Some(PEER);
         let t = m.timelines.entry(PEER).or_default();
         t.query = "ТЕКСТ".into();

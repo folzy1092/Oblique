@@ -149,7 +149,7 @@ impl Model {
         peer: PeerId,
         ids: impl Iterator<Item = MessageId>,
     ) -> Option<Duration> {
-        if !self.online() || self.untold.contains(&peer) || self.group_unavailable(peer) {
+        if self.waits(peer).is_some() || self.group_unavailable(peer) {
             return None;
         }
         let t = self.timelines.get_mut(&peer)?;

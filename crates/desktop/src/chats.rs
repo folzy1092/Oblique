@@ -40,8 +40,12 @@ mod when;
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
 use crate::heights;
-use crate::model::renewal::{self, UNTOLD};
-use crate::model::{DialogPage, Model, answered::Original, held::OFFLINE, text_prefix};
+use crate::model::{
+    DialogPage, Model,
+    answered::Original,
+    held::{OFFLINE, Waits},
+    renewal, text_prefix,
+};
 use crate::profile::Settings;
 use crate::streamer;
 use crate::theme::{Hover, Palette};
@@ -576,10 +580,7 @@ fn row_menu(ui: &mut Ui, m: &mut Model, peer: PeerId, now: Option<i64>, p: &Pale
     let muting = m.muting.contains_key(&peer);
     let items = chat_menu::Items::of(m, d);
     let opened = items.opened(ui);
-    let item = |ui: &mut Ui, label: &str| {
-        ui.add_enabled(items.free(), egui::Button::new(label))
-            .clicked()
-    };
+    let item = |ui: &mut Ui, label: &str| items.item(ui, true, label).clicked();
     if item(
         ui,
         match (custom, pinned) {
@@ -609,7 +610,7 @@ fn row_menu(ui: &mut Ui, m: &mut Model, peer: PeerId, now: Option<i64>, p: &Pale
         });
         ui.close();
     }
-    if let Some(change) = mute_menu::show(ui, notifies, muting, items.free(), now) {
+    if let Some(change) = mute_menu::show(ui, notifies, muting, items, now) {
         chosen.mute = Some((peer, change));
     }
     if let Some(picked) = opened.mark(ui, items) {
@@ -1184,8 +1185,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     let dialog = m.dialog(peer);
     let can_copy = may_copy(m, peer);
-    let online = m.online();
-    let untold = m.untold.contains(&peer);
+    let waits = m.waits(peer);
     let direct = can_copy && peer.0 > 0 && dialog.is_some_and(|d| d.group.is_none());
     let hide = p
         .streamer
@@ -1198,11 +1198,6 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let count = unread.and_then(|d| crate::model::unread_label(d, theme.disable_number_rounding));
     let title = person(m, peer);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
-    let waits = match (online, untold) {
-        (false, _) => older::Waits::Connection,
-        (true, true) => older::Waits::Chat,
-        (true, false) => older::Waits::No,
-    };
     if m.timelines
         .get_mut(&peer)
         .is_some_and(|t| older::row(ui, t, p, waits))
@@ -1262,8 +1257,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     if t.rows.is_empty() && !t.loading {
         let empty = match waits {
             _ if t.end => "Здесь пока нет сообщений",
-            older::Waits::Connection => "Сообщения загрузятся, когда вернётся соединение.",
-            older::Waits::Chat if !t.older.failed => "",
+            Some(Waits::Connection) => "Сообщения загрузятся, когда вернётся соединение.",
+            Some(_) if t.older.failed => "Telegram пока не показывает этот чат.",
+            Some(_) => "",
             _ => "В загруженной части истории нет сообщений",
         };
         if !empty.is_empty() {
@@ -1670,31 +1666,32 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     link_press = Some((message.id, Some(index)));
                 }
                 const VEILED: &str = "Сообщения этого чата скрыты режимом стримера.";
-                // It can have been changed or deleted during a break.
-                let known = !untold && t.confirmed(message.id);
-                let ready = online && known;
-                let why = if online { UNTOLD } else { OFFLINE };
+                // As `Model::waits_for`.
+                let old = (!t.confirmed(message.id)).then_some(Waits::Message);
+                let waits = waits.or(old);
+                let ready = waits.is_none();
+                let veil = |button: egui::Response| match hide.text {
+                    true => button.on_disabled_hover_text(VEILED),
+                    false => Waits::over(waits, button),
+                };
                 if let Some(file) = &message.document
-                    && ui
-                        .add_enabled(
-                            ready && !hide.text,
-                            Button::new(if file.kind() == oblique_telegram::DocumentKind::Text {
-                                "Сохранить текстовый файл…"
-                            } else {
-                                "Посмотреть изображение"
-                            }),
-                        )
-                        .on_disabled_hover_text(if hide.text { VEILED } else { why })
-                        .clicked()
+                    && veil(ui.add_enabled(
+                        ready && !hide.text,
+                        Button::new(if file.kind() == oblique_telegram::DocumentKind::Text {
+                            "Сохранить текстовый файл…"
+                        } else {
+                            "Посмотреть изображение"
+                        }),
+                    ))
+                    .clicked()
                 {
                     save = Some(file.clone());
                     ui.close();
                 }
                 // A reply can also be chosen while there is no connection. It is
                 // checked before the text goes out.
-                if ui
-                    .add_enabled(known || !online, Button::new("Ответить"))
-                    .on_disabled_hover_text(UNTOLD)
+                let may_reply = ready || waits == Some(Waits::Connection);
+                if Waits::over(waits, ui.add_enabled(may_reply, Button::new("Ответить")))
                     .clicked()
                 {
                     reply = Some(message.id);
@@ -1702,9 +1699,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 }
                 // Telegram has to do these, so they wait for the connection.
                 let act = |ui: &mut Ui, label: &str| {
-                    ui.add_enabled(ready, Button::new(label))
-                        .on_disabled_hover_text(why)
-                        .clicked()
+                    Waits::over(waits, ui.add_enabled(ready, Button::new(label))).clicked()
                 };
                 if Change::eligible(message, Operation::Edit) && act(ui, "Изменить…") {
                     let op = if can_copy {
@@ -1726,10 +1721,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 }
                 if can_copy
                     && shot::candidate(message)
-                    && ui
-                        .add_enabled(ready && !hide.text, Button::new("Снимок сообщения…"))
-                        .on_disabled_hover_text(if hide.text { VEILED } else { why })
-                        .clicked()
+                    && veil(ui.add_enabled(
+                        ready && !hide.text,
+                        Button::new("Снимок сообщения…"),
+                    ))
+                    .clicked()
                 {
                     snapshot = Some(message.id);
                     ui.close();
@@ -2265,7 +2261,10 @@ fn pane(
                                     .map(|range| range.primary.index.0);
                                 m.draft_changed |= m.resume.view.set_cursor(peer, index);
                             }
-                            if response.changed() && m.online() && ui.input(active_window) {
+                            if response.changed()
+                                && m.waits(peer).is_none()
+                                && ui.input(active_window)
+                            {
                                 let id = ui.scope_id().with(("typing", m.scope, peer));
                                 let now = ui.input(|i| i.time);
                                 if ui.data(|d| d.get_temp::<f64>(id).is_none_or(|t| now - t > 4.)) {

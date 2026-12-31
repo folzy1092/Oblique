@@ -38,6 +38,7 @@ fn eligible(m: &Model, d: &Dialog, source: PeerId) -> bool {
         && d.peer != source
         && d.group.is_none()
         && !d.title.trim().is_empty()
+        && m.waits(d.peer).is_none()
         // The message would open the chat again right after its deletion.
         && !m.removing(d.peer)
 }

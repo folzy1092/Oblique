@@ -7,7 +7,7 @@ use crate::{model::Model, streamer::Hide, theme::Palette};
 use eframe::egui::{self, Button, Context, Id, Key, PointerButton, Response, RichText};
 use oblique_telegram::contact_projection::blank;
 use oblique_telegram::{
-    Auth, ChatRemoval, Command, Dialog, Failure, GroupInfo, GroupKind, GroupRole, PeerId, Scope,
+    ChatRemoval, Command, Dialog, Failure, GroupInfo, GroupKind, GroupRole, PeerId, Scope,
 };
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -128,7 +128,7 @@ pub(super) enum Offer {
 /// Nothing at all while it is not certain what the action would do.
 pub(super) fn offer(m: &Model, d: &Dialog) -> Option<Offer> {
     // The question has to say whether a draft is lost too.
-    if m.auth != Auth::Authorized || !m.drafts_ready {
+    if m.waits(d.peer).is_some() || !m.drafts_ready {
         return None;
     }
     let Some(group) = d.group.as_deref() else {
@@ -175,7 +175,6 @@ impl Removal {
     /// The chat is still the one that the question names.
     fn current(&self, m: &Model) -> bool {
         self.scope == m.scope
-            && m.auth == Auth::Authorized
             && m.dialog(self.peer).is_some_and(|d| {
                 d.title == *self.title && offer(m, d) == Some(Offer::Ask(self.kind))
             })

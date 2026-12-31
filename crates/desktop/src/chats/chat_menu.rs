@@ -2,8 +2,12 @@
 //! The unread mark and the end of one chat in its menu (OB-CHAT-MENU-01).
 //! MawGram 005e8da8, window/window_peer_menu.cpp.
 use super::{mute_menu, removal};
-use crate::{model::Model, theme::Palette, unread_badge};
-use eframe::egui::{Button, RichText, Ui};
+use crate::{
+    model::{Model, held::Waits},
+    theme::Palette,
+    unread_badge,
+};
+use eframe::egui::{Button, IntoAtoms, Response, RichText, Ui};
 use oblique_telegram::{Dialog, MessageId, PeerId};
 use removal::{Kind, Offer};
 
@@ -22,8 +26,8 @@ pub(super) struct Items {
     /// Whether the chat could be marked as read, and as unread.
     can: [bool; 2],
     marking: bool,
-    /// Without a connection the menu is only there to be read.
-    online: bool,
+    /// Until then the menu is only there to be read.
+    waits: Option<Waits>,
     removal: Option<Offer>,
     /// Set while an answer about some chat is on its way. True for this chat.
     removing: Option<bool>,
@@ -53,7 +57,7 @@ impl Items {
             mark: markable(!unread).then_some(mark),
             can: [markable(false) && m.can_read(d), markable(true)],
             marking: m.marking(d.peer),
-            online: m.online(),
+            waits: m.waits(d.peer),
             removal: removal::offer(m, d),
             removing: m.removal.as_ref().map(|r| r.pending(d.peer)),
         }
@@ -65,7 +69,17 @@ impl Items {
 
     /// Pins, mutes and marks would reach the chat after its end.
     pub(super) fn free(self) -> bool {
-        self.online && self.removing != Some(true)
+        self.waits.is_none() && self.removing != Some(true)
+    }
+
+    pub(super) fn item<'a>(
+        self,
+        ui: &mut Ui,
+        allowed: bool,
+        label: impl IntoAtoms<'a>,
+    ) -> Response {
+        let button = ui.add_enabled(allowed && self.free(), Button::new(label));
+        Waits::over(self.waits, button)
     }
 
     pub(super) fn mark(self, ui: &mut Ui, now: Self) -> Option<Choice> {
@@ -79,8 +93,7 @@ impl Items {
         } else {
             label
         };
-        let allowed = allowed && !now.marking && now.free();
-        ui.add_enabled(allowed, Button::new(label))
+        now.item(ui, allowed && !now.marking, label)
             .clicked()
             .then(|| {
                 ui.close();
@@ -99,8 +112,8 @@ impl Items {
             Some(true) => RichText::new(kind.working()),
             _ => RichText::new(kind.item()).color(p.danger),
         };
-        let allowed = now.online && now.removal == Some(offer) && now.removing.is_none();
-        let button = ui.add_enabled(allowed, Button::new(label));
+        let allowed = now.removal == Some(offer) && now.removing.is_none();
+        let button = now.item(ui, allowed, label);
         button.clicked().then(|| {
             ui.close();
             Choice::Remove(kind)
