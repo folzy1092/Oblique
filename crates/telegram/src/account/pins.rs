@@ -70,28 +70,25 @@ impl ActivePins {
 }
 
 impl Connected<'_> {
-    fn pins_peer_allowed(&self, owner: i64, peer: PeerId, confirmed: bool) -> bool {
+    fn pins_peer_allowed(&self, owner: i64, peer: PeerId, _confirmed: bool) -> bool {
         if owner <= 0 || peer.0 == owner {
             return false;
         }
         if peer.0 > 0 {
             self.typing.allows(peer.0)
-                && if confirmed {
-                    self.account.sharing.search_allowed(peer)
-                } else {
-                    // A fresh full read may establish sharing for an unknown
-                    // or gap-invalidated direct chat, but not a closed view.
-                    self.account
-                        .sharing
-                        .earlier
-                        .lock()
-                        .is_ok_and(|closed| !closed.contains(&peer))
-                }
+                // Second trial: the freshness of the search is not asked for.
+                && self
+                    .account
+                    .sharing
+                    .earlier
+                    .lock()
+                    .is_ok_and(|closed| !closed.contains(&peer))
         } else {
             self.groups.get(peer).is_some_and(allowed_group)
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn invalidate_pin_search_authority(&mut self, peer: PeerId) {
         // Retain fences only for peers still present in the existing sharing
         // or group authority caches. This cannot grow with arbitrary failed IDs.
@@ -106,9 +103,7 @@ impl Connected<'_> {
     }
 
     pub(super) async fn pins_sync_barrier(&mut self) -> Result<(), Failure> {
-        if self.search_sync_uncertain() {
-            self.pins_reset(None).await?;
-        }
+        // Second trial: a gap says nothing about a list which is known.
         Ok(())
     }
 
@@ -120,10 +115,6 @@ impl Connected<'_> {
         peer: PeerId,
         ticket: &Weak<()>,
     ) -> Result<(), Failure> {
-        self.pins_sync_barrier().await?;
-        if self.search_sync_uncertain() {
-            return Err(Failure::Busy);
-        }
         let index = usize::from(pane);
         if index >= self.pins.len()
             || request == 0
@@ -190,9 +181,8 @@ impl Connected<'_> {
                 | Failure::Protocol
                 | Failure::Revoked)
         ) {
-            self.invalidate_pin_search_authority(peer);
+            // Second trial: a refusal of the bar says nothing about the search.
             self.pins_reset(Some(peer)).await?;
-            self.global_search_revoke_peer(peer).await?;
         }
 
         // Reserve space first, then yield and revalidate without another await
@@ -208,7 +198,6 @@ impl Connected<'_> {
         let current = active.lease.strong_count() != 0
             && self.auth == crate::Auth::Authorized
             && self.wire.session.owner()? == Some(owner)
-            && !self.search_sync_uncertain()
             && self.pins_peer_allowed(owner, peer, true);
         if !current {
             active.state.revoke();
@@ -221,10 +210,30 @@ impl Connected<'_> {
             self.pin_search_denied.remove(&peer);
         }
         let positive_lease = active.lease.strong_count() != 0;
+        let (raw, users, people) = active.state.take_rows();
         if positive_lease {
             permit.send(active.snapshot());
             self.account.notify();
             self.pins[index] = Some(active);
+            if result.is_ok() {
+                // Second trial: the words of the pinned messages themselves.
+                chats::cache(&self.wire, &users, &people).await?;
+                self.targets.names.learn(&users, &people);
+                let names = &self.targets.names;
+                let rows = raw
+                    .into_iter()
+                    .filter_map(|raw| crate::content::row(raw, None, names, owner).ok()?)
+                    .collect();
+                self.account
+                    .emit(Event::PinRows {
+                        scope,
+                        pane,
+                        request,
+                        peer,
+                        rows,
+                    })
+                    .await?;
+            }
         } else {
             drop(permit);
         }

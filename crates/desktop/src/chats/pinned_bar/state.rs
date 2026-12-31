@@ -119,6 +119,7 @@ struct Active {
     lease: Option<Arc<()>>,
     phase: Phase,
     snapshot: Option<Snapshot>,
+    rows: Vec<oblique_telegram::Message>,
     selected: usize,
     error: Option<Failure>,
     secondary_width: Option<f32>,
@@ -136,6 +137,7 @@ impl Active {
 
     fn unknown(&mut self, phase: Phase, error: Option<Failure>) {
         self.snapshot = None;
+        self.rows.clear();
         self.selected = 0;
         self.phase = phase;
         self.error = error;
@@ -219,6 +221,7 @@ impl Bars {
             lease: Some(lease),
             phase: Phase::Loading,
             snapshot: None,
+            rows: Vec::new(),
             selected: 0,
             error: None,
             secondary_width: None,
@@ -255,6 +258,26 @@ impl Bars {
         } else {
             None
         }
+    }
+
+    pub(crate) fn rows(
+        &mut self,
+        scope: Scope,
+        pane: u8,
+        request: u64,
+        peer: PeerId,
+        rows: Vec<oblique_telegram::Message>,
+    ) {
+        if let Some(pane) = Pane::from_wire(pane)
+            && let Some(a) = self.panes[pane.index()].as_mut()
+            && a.matches(scope, pane, request, peer)
+        {
+            a.rows = rows;
+        }
+    }
+
+    pub(crate) fn row(&self, key: Key, id: MessageId) -> Option<&oblique_telegram::Message> {
+        self.active(key)?.rows.iter().find(|row| row.id == id)
     }
 
     pub(crate) fn contains(&self, scope: Scope, peer: PeerId, message: MessageId) -> bool {
@@ -321,10 +344,11 @@ impl Bars {
         let mut commands = Vec::new();
         for a in self.panes.iter_mut().flatten() {
             let matches = peer.map_or(a.key.peer.0 > -1_000_000_000_000, |peer| peer == a.key.peer);
-            let affected = a.phase == Phase::Loading
-                || a.snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.ids.iter().any(|id| ids.contains(id)));
+            // Second trial: what the worker reads after a deletion is newer.
+            let affected = a
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.ids.iter().any(|id| ids.contains(id)));
             if a.key.scope == scope && matches && affected && !ids.is_empty() {
                 commands.extend(a.stop_lease());
                 a.unknown(Phase::NeedsRefresh, None);

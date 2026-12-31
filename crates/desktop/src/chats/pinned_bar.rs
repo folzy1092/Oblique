@@ -117,12 +117,17 @@ fn preview(model: &Model, streamer: Streamer, key: Key, message: MessageId) -> O
         .binary_search_by_key(&message.0, |row| row.id.0)
         .ok()?;
     let row = timeline.rows.get(index)?;
+    if row.id != message {
+        return None;
+    }
+    words(row, key)
+}
+
+fn words(row: &oblique_telegram::Message, key: Key) -> Option<String> {
     if row.peer != key.peer
-        || row.id != message
         || row.extra.protected
         || row.extra.expires.is_some()
         || row.extra.scheduled
-        || row.extra.marks.has_spoiler()
         || matches!(row.extra.kind, Kind::Once { .. } | Kind::Service(_))
     {
         return None;
@@ -399,7 +404,14 @@ pub(crate) fn panel(
         shown.error,
     );
     let id = shown.ids.and_then(|ids| ids.get(selected)).copied();
-    let current_preview = id.and_then(|id| preview(model, p.streamer, key, id));
+    let current_preview = id.and_then(|id| {
+        // The copy of the history is the newer one, and it may be stricter.
+        if unloaded(model, key, id) {
+            words(bars.row(key, id)?, key)
+        } else {
+            preview(model, p.streamer, key, id)
+        }
+    });
 
     let mut close = false;
     let mut refresh = false;

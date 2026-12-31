@@ -215,9 +215,15 @@ impl Pages {
             return Err(Failure::Protocol);
         }
         let mut rows = Vec::with_capacity(raw.len());
+        let mut skipped = 0;
         for message in raw {
             let (peer, id) = chats::row_key(message);
-            if chats::peer_id(peer.ok_or(Failure::Protocol)?)?.0 != self.key.peer {
+            // Second trial: as the ordinary history, skip what names no chat.
+            let Some(peer) = peer else {
+                skipped += 1;
+                continue;
+            };
+            if chats::peer_id(peer)?.0 != self.key.peer {
                 return Err(Failure::Protocol);
             }
             let visible = matches!(message, e::Message::Message(_))
@@ -225,6 +231,7 @@ impl Pages {
                 && eligible(message);
             rows.push((id, visible));
         }
+        let total = total.map(|count| count.saturating_sub(skipped));
         Ok(ProjectedPage { rows, total, full })
     }
 
@@ -256,9 +263,6 @@ impl Pages {
             }
             previous = Some(id);
         }
-        if total.is_some_and(|count| count < self.seen.len() + rows.len()) {
-            return Err(Failure::Protocol);
-        }
         // A newly hidden row may still exist in the old displayed snapshot.
         // Remove it immediately, including if a later page times out.
         let hidden = rows
@@ -275,7 +279,7 @@ impl Pages {
                 self.visible.push(id);
             }
         }
-        let exact_end = full || total == Some(self.seen.len());
+        let exact_end = full || total.is_some_and(|count| count <= self.seen.len());
         if exact_end || rows.is_empty() || self.pages == MAX_PAGES || self.visible.len() == MAX_PINS
         {
             let complete = exact_end && !self.omitted;

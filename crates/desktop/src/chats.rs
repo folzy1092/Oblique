@@ -1373,6 +1373,24 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         t.restore &= t.loading;
         None
     };
+    // Second trial: what grows in the heading must not push the text away.
+    let edge = ui.available_rect_before_wrap().min.y;
+    let place = egui::Id::unique(("history-edge", m.scope, peer));
+    let old = ui.data_mut(|d| {
+        let old = d.get_temp::<f32>(place);
+        d.insert_temp(place, edge);
+        old
+    });
+    let shift = if let Some(old) = old
+        && (edge - old).abs() > 0.5
+        && !t.at_bottom
+        && let Some((_, offset)) = t.anchor
+        && let Some(index) = t.anchor_index()
+    {
+        Some(shift.unwrap_or(t.heights.top(index) + offset) + edge - old)
+    } else {
+        shift
+    };
     if let Some(offset) = shift {
         // The area still remembers the shorter history. It would take the
         // new offset for a pull past the end and let the text spring back.

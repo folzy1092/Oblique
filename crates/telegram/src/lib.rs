@@ -769,6 +769,14 @@ pub enum Event {
         peer: PeerId,
         error: Failure,
     },
+    /// Second trial. The messages themselves, right after their `Pins`.
+    PinRows {
+        scope: Scope,
+        pane: u8,
+        request: u64,
+        peer: PeerId,
+        rows: Vec<Message>,
+    },
     /// The answer to one `Command::Answered`, with every message it asked for.
     /// None for one which is deleted or cannot be reached.
     Answered {

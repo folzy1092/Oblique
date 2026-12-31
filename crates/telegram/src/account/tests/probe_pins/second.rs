@@ -344,3 +344,34 @@ async fn g9_an_odd_answer_and_the_search_over_all_chats() {
     c.command(search).await.unwrap();
     println!("G9 search {:?}", drain(&mut events));
 }
+
+/// T2. Only for the second trial: the words of the pinned messages come with
+/// the answer; what is protected or has a timer does not.
+#[tokio::test]
+async fn t2_the_words_come_with_the_answer() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let answers = Box::new(move |bytes: Vec<u8>| match op(&bytes) {
+        USER => Ok(documents::full(false)),
+        SEARCH => {
+            let mut closed = text(8);
+            closed.noforwards = true;
+            let mut timed = text(7);
+            timed.ttl_period = Some(86_400);
+            let all = vec![text(9).into(), closed.into(), timed.into(), text(5).into()];
+            Ok(slice(all, 4, vec![user(6, false), user(5, true)]))
+        }
+        other => panic!("unexpected {other}"),
+    });
+    let mut c = authorized_fixture(&a, answers).await;
+    let lease = Arc::new(());
+    c.command(read(6, 1, &lease)).await.unwrap();
+    let mut heard = vec![];
+    while let Ok(event) = events.try_recv() {
+        if let Event::PinRows { rows, .. } = &event {
+            heard = rows.iter().map(|r| (r.id.0, r.text.clone())).collect();
+        }
+        println!("T2 {}", say(&event));
+    }
+    println!("T2 rows {heard:?}");
+    assert_eq!(heard.iter().map(|r| r.0).collect::<Vec<_>>(), [9, 5]);
+}

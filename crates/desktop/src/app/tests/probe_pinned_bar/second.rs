@@ -123,6 +123,95 @@ fn l2_the_line_of_the_search() {
     println!("L2 the line of the search: {name} moves by {after:?}");
 }
 
+/// V7. Only for the trial repairs. After the press the person looks at the
+/// neighbours of the old message. Is the bar still there, and does the second
+/// press lead to the next one? A message with a spoiler has no way even then.
+#[test]
+fn v7_the_bar_after_the_jump() {
+    let (_dir, mut lab) = fixture(101..=140);
+    let request = open(&mut lab);
+    hear(&mut lab, request, Some(&[50, 5]), true, false);
+    let Some(go) = in_bar(&mut lab, "Перейти") else {
+        println!("V7 no way");
+        return;
+    };
+    for around in [50, 5] {
+        PROBE_CONTEXT.set(Some(0));
+        press(&mut lab, go);
+        let request = PROBE_CONTEXT.take().unwrap();
+        println!("V7 asked for the neighbours of {around}: {}, {:?}", request != 0, bar(&mut lab));
+        let near = rows(&lab.app.model, around - 4..=around + 10);
+        let scope = lab.app.model.scope;
+        lab.app.model.ingest(
+            scope,
+            WireEvent::Search {
+                peer: CHAT,
+                request,
+                next: None,
+                messages: near,
+            },
+        );
+        let row = at(&mut lab, &format!("строка {around}"));
+        println!("V7 row {around} at {row:?}, {:?}", bar(&mut lab));
+        assert!(row.is_some());
+        if let Some(next) = in_bar(&mut lab, "Далее") {
+            press(&mut lab, next);
+        }
+    }
+}
+
+/// V8. The old pinned message is gone, but the bar still names it.
+#[test]
+fn v8_a_jump_to_a_message_which_is_gone() {
+    let (_dir, mut lab) = fixture(101..=140);
+    let request = open(&mut lab);
+    hear(&mut lab, request, Some(&[5]), true, false);
+    let Some(go) = in_bar(&mut lab, "Перейти") else {
+        println!("V8 no way");
+        return;
+    };
+    PROBE_CONTEXT.set(Some(0));
+    press(&mut lab, go);
+    let request = PROBE_CONTEXT.take().unwrap();
+    let near = rows(&lab.app.model, 6..=15);
+    let scope = lab.app.model.scope;
+    lab.app.model.ingest(
+        scope,
+        WireEvent::Search {
+            peer: CHAT,
+            request,
+            next: None,
+            messages: near,
+        },
+    );
+    println!("V8 {:?}, notice {:?}", bar(&mut lab), lab.app.model.notice);
+}
+
+/// T3. Only for the second trial: an old message has its words, and the press
+/// asks for its neighbours.
+#[test]
+fn t3_the_words_of_an_older_message() {
+    let (_dir, mut lab) = fixture(101..=140);
+    let request = open(&mut lab);
+    hear(&mut lab, request, Some(&[50, 5]), true, false);
+    let mut old = rows(&lab.app.model, 5..=5);
+    old.extend(rows(&lab.app.model, 50..=50));
+    let scope = lab.app.model.scope;
+    lab.app.model.ingest(
+        scope,
+        WireEvent::PinRows {
+            scope,
+            pane: 0,
+            request,
+            peer: CHAT,
+            rows: old,
+        },
+    );
+    let said = bar(&mut lab);
+    println!("T3 {said:?}");
+    assert!(said.iter().any(|l| l == "строка 50") && said.iter().any(|l| l == "Перейти"));
+}
+
 /// V9. A message of ANOTHER private chat is deleted while the pins are on
 /// their way. The worker is not asked; this is the window alone. And the words
 /// for the press right after the connection (G3).

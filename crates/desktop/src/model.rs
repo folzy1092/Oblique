@@ -2065,6 +2065,13 @@ impl Model {
                     needs_refresh,
                 },
             ),
+            Event::PinRows {
+                scope,
+                pane,
+                request,
+                peer,
+                rows,
+            } => self.pinned_bars.rows(scope, pane, request, peer, rows),
             Event::PinsFailed {
                 scope,
                 pane,

@@ -26,7 +26,10 @@ pub(crate) struct Actor {
     owner: i64,
     ticket: Weak<()>,
     pins: Pins,
+    rows: Rows,
 }
+
+type Rows = (Vec<e::Message>, Vec<e::User>, Vec<e::Chat>);
 
 pub(crate) fn key(scope: Scope, peer: PeerId) -> Option<Key> {
     let kind = if peer.0 > 0 {
@@ -149,6 +152,7 @@ impl Actor {
             owner,
             ticket,
             pins: Pins::new(key(scope, peer)?),
+            rows: Default::default(),
         })
     }
 
@@ -176,6 +180,23 @@ impl Actor {
     async fn gate(&self, wire: &Wire, current: Scope, admitted: bool) -> Result<(), Failure> {
         tokio::task::yield_now().await;
         self.observed(current, admitted, wire.session.owner()?, wire.waiting())
+    }
+
+    pub(crate) fn take_rows(&mut self) -> Rows {
+        std::mem::take(&mut self.rows)
+    }
+
+    fn keep(&mut self, response: e::messages::Messages, known: &chats::PrivateRestrictions) {
+        let (messages, users, chats) = match response {
+            e::messages::Messages::Messages(m) => (m.messages, m.users, m.chats),
+            e::messages::Messages::Slice(m) => (m.messages, m.users, m.chats),
+            e::messages::Messages::ChannelMessages(m) => (m.messages, m.users, m.chats),
+            e::messages::Messages::NotModified(_) => return,
+        };
+        let shown = messages.into_iter().filter(|raw| visible(raw, known));
+        self.rows.0.extend(shown);
+        self.rows.1.extend(users);
+        self.rows.2.extend(chats);
     }
 
     pub(crate) fn revoke(&mut self) {
@@ -416,6 +437,7 @@ impl Actor {
                 return Err(error);
             }
         };
+        self.rows = Default::default();
         let key = self.pins.key;
         let mut pages = Pages::start(&mut self.pins, key, true).ok_or(Failure::Stale)?;
         let mut offset = 0;
@@ -428,9 +450,11 @@ impl Actor {
                 page_rights(&response, self.peer, key.kind)?;
                 // Accept the validated page before another await, so any
                 // newly hidden row is removed from the previous snapshot now.
-                pages.accept(&mut self.pins, key, true, offset, &response, |raw| {
+                let step = pages.accept(&mut self.pins, key, true, offset, &response, |raw| {
                     visible(raw, known)
-                })
+                })?;
+                self.keep(response, known);
+                Ok(step)
             }
             .await;
             match result {
