@@ -55,13 +55,7 @@ pub(super) fn current_keyboard(row: &Message, peer: PeerId, allowed: bool) -> Op
 
 fn description(effect: &Effect) -> String {
     match effect {
-        Effect::WebLink { target, redacted } => {
-            if *redacted {
-                format!("Домен: {target}\nЧасть адреса скрыта")
-            } else {
-                format!("Домен: {target}")
-            }
-        }
+        Effect::WebLink { target, .. } => format!("Суффикс домена: {target}\nПолный адрес скрыт"),
         Effect::HiddenLink => "Ссылка скрыта: нестандартный или чувствительный адрес".into(),
         Effect::CallbackCommand(command) => format!("Запрос боту: {command}"),
         Effect::HiddenCallback => "Запрос боту: значение скрыто".into(),
@@ -258,10 +252,10 @@ mod tests {
         );
         assert_eq!(
             description(&Effect::WebLink {
-                target: "https://example.test".into(),
+                target: "example.test".into(),
                 redacted: true
             }),
-            "Домен: https://example.test\nЧасть адреса скрыта"
+            "Суффикс домена: example.test\nПолный адрес скрыт"
         );
     }
 
@@ -336,7 +330,7 @@ mod tests {
         let mut tooltip = false;
         for _ in 0..3 {
             let got = draw(&mut m, &mut settings, vec![], true);
-            tooltip |= got.iter().any(|(t, _)| t.contains("https://example.test"));
+            tooltip |= got.iter().any(|(t, _)| t.contains("example.test"));
         }
         assert!(tooltip, "real hover reveals destination");
         assert!(
@@ -395,11 +389,7 @@ mod tests {
             vec![Event::WindowFocused(false)],
             false,
         );
-        assert!(
-            !labels
-                .iter()
-                .any(|(t, _)| t.contains("https://example.test"))
-        );
+        assert!(!labels.iter().any(|(t, _)| t.contains("example.test")));
         settings.theme.streamer.set(crate::streamer::MODE, true);
         let labels = draw(
             &mut m,
@@ -410,7 +400,7 @@ mod tests {
         assert!(
             !labels
                 .iter()
-                .any(|(t, _)| t == "Открыть" || t.contains("https://example.test"))
+                .any(|(t, _)| t == "Открыть" || t.contains("example.test"))
         );
         settings.theme.streamer.set(crate::streamer::MODE, false);
         let index = m.dialogs.iter().position(|d| d.peer == peer).unwrap();
@@ -433,7 +423,7 @@ mod tests {
         assert!(
             !labels
                 .iter()
-                .any(|(t, _)| t == "Открыть" || t.contains("https://example.test"))
+                .any(|(t, _)| t == "Открыть" || t.contains("example.test"))
         );
         m.dialogs[index].group = None;
         let row = m
@@ -450,7 +440,7 @@ mod tests {
         assert!(
             !labels
                 .iter()
-                .any(|(t, _)| t == "Открыть" || t.contains("https://example.test"))
+                .any(|(t, _)| t == "Открыть" || t.contains("example.test"))
         );
         assert_ne!(target, MessageId(0));
     }

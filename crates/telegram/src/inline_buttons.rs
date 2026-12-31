@@ -26,7 +26,7 @@ impl Keyboard {
                     Button {
                         label: "Открыть".into(),
                         effect: Effect::WebLink {
-                            target: "https://example.test".into(),
+                            target: "example.test".into(),
                             redacted: true,
                         },
                     },
@@ -228,7 +228,7 @@ fn link(value: &str) -> Effect {
         return Effect::HiddenLink;
     }
     let target = format!(
-        "{scheme}://{}.{}",
+        "{}.{}",
         tail[0].to_ascii_lowercase(),
         tail[1].to_ascii_lowercase()
     );
@@ -387,16 +387,19 @@ mod tests {
     #[test]
     fn ordinary_destinations_are_bounded_and_redacted() {
         assert!(
-            matches!(link("https://example.test"),Effect::WebLink{target,redacted:false} if &*target=="https://example.test")
+            matches!(link("https://example.test"),Effect::WebLink{target,redacted:false} if &*target=="example.test")
         );
         assert!(
-            matches!(link("https://example.test?token=private#hidden"),Effect::WebLink{target,redacted:true} if &*target=="https://example.test")
+            matches!(link("https://example.test?token=private#hidden"),Effect::WebLink{target,redacted:true} if &*target=="example.test")
         );
         assert!(
-            matches!(link("https://example.test/login/secret"),Effect::WebLink{target,redacted:true} if &*target=="https://example.test")
+            matches!(link("https://example.test/login/secret"),Effect::WebLink{target,redacted:true} if &*target=="example.test")
         );
         assert!(
-            matches!(link("https://example.test/a%40b"),Effect::WebLink{target,redacted:true} if &*target=="https://example.test")
+            matches!(link("https://example.test/a%40b"),Effect::WebLink{target,redacted:true} if &*target=="example.test")
+        );
+        assert!(
+            matches!(link("https://example.co.uk/private"),Effect::WebLink{target,redacted:true} if &*target=="co.uk")
         );
         for invite in [
             "https://t.me/+Alpha",
@@ -405,9 +408,9 @@ mod tests {
             "https://privatealpha.example.test/",
         ] {
             let expected = if invite.contains("t.me") {
-                "https://t.me"
+                "t.me"
             } else {
-                "https://example.test"
+                "example.test"
             };
             assert!(
                 matches!(link(invite),Effect::WebLink{target,redacted:true} if &*target==expected)
