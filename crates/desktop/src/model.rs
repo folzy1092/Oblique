@@ -291,6 +291,9 @@ fn keep_names(row: &mut Byline, old: Byline) {
         return;
     }
     let unnamed = |author: &Option<Author>| author.as_ref().is_some_and(|a| a.name.is_empty());
+    if unnamed(&row.speaker) && old.speaker.is_some() {
+        row.brief = old.brief;
+    }
     for (name, old) in [
         (&mut row.author, old.author),
         (&mut row.speaker, old.speaker),
@@ -2231,6 +2234,14 @@ impl Model {
                 if self.dialog(peer).is_some_and(|d| d.top_message == id) {
                     self.arrived(peer, id, date);
                 }
+                if let Some(&index) = self.indices.get(&peer)
+                    && let head = &mut self.dialogs[index].head
+                    && head.id == Some(id)
+                    && head.date == 0
+                {
+                    head.date = date;
+                    head.who = oblique_telegram::Who::of(&byline);
+                }
                 // Complete only the row that `Sent` created. A projection that
                 // came first has its own date and may include an edit.
                 if let Some(t) = self.timelines.get_mut(&peer)
@@ -2424,6 +2435,8 @@ pub mod fixture {
             "Саша и Лена тоже придут.",
             "Тогда до встречи!",
         ];
+        #[cfg(feature = "lab")]
+        let clock = model.clock.clone();
         let (archive, inbox): (Vec<_>, Vec<_>) = (0..dialogs)
             .map(|i| Dialog {
                 head: Default::default(),
@@ -2452,6 +2465,8 @@ pub mod fixture {
             .map(|mut row| {
                 use oblique_telegram::{GroupDetails, GroupInfo, GroupKind, GroupRole};
                 if demo {
+                    #[cfg(feature = "lab")]
+                    content::stand::written(&mut row, &clock);
                     let kind = match row.peer.0 {
                         3 => GroupKind::Group,
                         5 => GroupKind::Supergroup,

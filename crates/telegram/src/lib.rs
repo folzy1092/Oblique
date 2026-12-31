@@ -31,7 +31,7 @@ mod notify_defaults;
 pub use calls::IncomingCall;
 pub use channel_create::{ChannelCreation, ChannelRefusal, MAX_CHANNEL_ABOUT, channel_about};
 pub use contacts::Contact;
-pub use content::{Extra, Head, Kind, Once};
+pub use content::{Extra, Head, Kind, Once, Who};
 pub use delivery::{Delivery, News};
 pub use documents::{Document, DocumentKind};
 pub use entities::{Mark, Marks, Style};
@@ -920,7 +920,20 @@ pub struct Byline {
     /// The same author for the header of an answer, which names everybody.
     /// None if Telegram has not described the message.
     pub speaker: Option<Author>,
+    pub brief: Brief,
     pub end: RowEnd,
+}
+
+/// Who stands before the line of a message in the chat list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Brief {
+    /// The chat itself says who writes, or the post hides it.
+    #[default]
+    Nobody,
+    You,
+    /// The speaker, with so many bytes of the name. That is the first name of
+    /// a person.
+    Speaker(u16),
 }
 
 /// Closed set of errors. Raw RPC messages, OS errors and exception contents

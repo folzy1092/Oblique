@@ -396,7 +396,8 @@ pub(crate) async fn dialogs(
     cursor: Cursor,
     boxes: &mut MessageBoxes,
 ) -> Result<(Vec<Dialog>, Cursor), Failure> {
-    let (rows, next, _) = dialogs_with_metadata(wire, archived, PAGE, cursor, boxes).await?;
+    let names = &mut Names::default();
+    let (rows, next, _) = dialogs_with_metadata(wire, archived, PAGE, cursor, boxes, names).await?;
     Ok((rows, next))
 }
 
@@ -406,6 +407,7 @@ pub(crate) async fn dialogs_with_metadata(
     limit: i32,
     cursor: Cursor,
     boxes: &mut MessageBoxes,
+    known: &mut Names,
 ) -> Result<(Vec<Dialog>, Cursor, Vec<DialogMetadata>), Failure> {
     let (offset_peer, offset_id, offset_date) = match cursor {
         Cursor::Start | Cursor::Unpinned => (e::InputPeer::Empty, 0, 0),
@@ -432,6 +434,7 @@ pub(crate) async fn dialogs_with_metadata(
         }
         _ => return Err(Failure::Protocol),
     };
+    known.meet(&users, &chats);
     let page = t::messages::Dialogs {
         dialogs,
         messages,

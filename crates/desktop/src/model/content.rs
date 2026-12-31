@@ -106,12 +106,20 @@ impl Model {
     }
 
     /// Show this message in the list.
-    pub(super) fn describe(&mut self, index: usize, preview: String, head: Head) {
+    pub(super) fn describe(&mut self, index: usize, preview: String, mut head: Head) {
+        use oblique_telegram::Who;
         let dialog = &mut self.dialogs[index];
+        if head.id.is_some()
+            && head.id == dialog.head.id
+            && matches!(&head.who, Who::Person(name, _) if name.is_empty())
+        {
+            head.who = dialog.head.who.clone();
+        }
         let hidden = dialog.group.as_deref().is_some_and(GroupInfo::hide_preview);
         dialog.preview = if hidden { String::new() } else { preview };
+        let expires = head.expires;
         dialog.head = head;
-        self.watch_preview(head.expires);
+        self.watch_preview(expires);
     }
 
     /// An answer can bring a stricter copy of the message in the list.
