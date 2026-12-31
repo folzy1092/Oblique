@@ -472,8 +472,8 @@ async fn shared_ticket_revoked_while_ui_queue_is_full_never_emits_positive_page(
 async fn shared_contradictory_same_id_user_empty_is_scoped() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let consent = Arc::new(());
-    let e::users::UserFull::Full(mut full) =
-        e::users::UserFull::from_boxed_bytes(&documents::full(false)).unwrap();
+    let encoded = documents::full(false);
+    let mut full = t::users::UserFull::from_bytes(&encoded[4..]).unwrap();
     full.users.push(t::UserEmpty { id: 6 }.into());
     let mut c = authorized_fixture(
         &a,
