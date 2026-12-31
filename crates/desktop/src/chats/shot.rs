@@ -390,8 +390,10 @@ pub(super) fn show(
     let Some(mut shot) = m.shot.take() else {
         return false;
     };
+    let group = m.dialog(shot.peer).and_then(|d| d.group.as_deref());
     if !ctx.input(active_window)
         || !shot.current(m)
+        || p.streamer.elsewhere(shot.peer, group).text
         || (!split && m.secondary == Some(shot.peer))
         || ctx.input(|i| i.key_pressed(egui::Key::Escape))
     {

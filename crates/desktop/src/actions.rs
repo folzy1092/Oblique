@@ -236,8 +236,12 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
         } else {
             "Удалить у себя?"
         });
-        if let Some(chat) = m.dialog(change.peer) {
-            let title = crate::model::short_line(&chat.title, 60);
+        let chat = m.dialog(change.peer);
+        let hide = p
+            .streamer
+            .elsewhere(change.peer, chat.and_then(|d| d.group.as_deref()));
+        if let Some(chat) = chat {
+            let title = crate::model::short_line(hide.name(&chat.title), 60);
             ui.label(format!("Аккаунт №{} · {title}", change.scope.account.0));
         }
         let warning_top = ui.cursor().top();
@@ -292,7 +296,7 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
                 .max_height(preview_height)
                 .show(ui, |ui| {
                     let preview = crate::model::text_prefix(&change.expected, 128);
-                    ui.add(egui::Label::new(preview).selectable(false));
+                    ui.add(egui::Label::new(hide.text(preview)).selectable(false));
                 });
         }
         if change.operation == Operation::Replace {
