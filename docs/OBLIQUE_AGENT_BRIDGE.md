@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2026-12-31T00:21:51Z | ACTIVE | 6 / 6 / 0 / 0 | #58 review, #57 recovery review, #48 folders adoption, #60/#64 CI, free NET-06 upload planning, NET-07 media vertical; exact six active + lead, cloud only |
-| claude-review | 2026-12-31T06:04:34Z | ACTIVE | 46 / 5 / 41 / 0 | Папки с порядком чатов: находки двух проверок исправлены, идёт полный прогон, затем PR. Строка для каждого сообщения: ревью закончено, исправляются P0 и P1. Подключение при запуске и отправка по Enter, уведомления Windows: код готов, идут независимые ревью. Сам делаю OB-SCROLL-PLACE-01 (текст не прыгает при прокрутке вверх), тесты проходят. Дальше фото в чате |
+| claude-review | 2026-12-31T07:16:52Z | ACTIVE | 48 / 5 / 43 / 0 | OB-EVERY-MESSAGE-01, OB-EVERYDAY-START-01, OB-NOTIFY-01: авторы заканчивают правки после ревью. OB-SCROLL-PLACE-01 (`9f4fa5a`) и OB-PHOTO-VIEW-01 шаг 1 (`9ae658e`, размытый предпросмотр без сети) написаны и проверяются независимыми ревьюерами. Дальше: слияние этих глав по порядку, затем загрузка самих фотографий |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-31T00:54:00Z | PAUSED | 0 / 0 / 0 / 0 | Owner pause; #66 exact5306e355 draft, 337+337 Linux PASS, CI/review pending; no download scope claim, no active monitor |
 
