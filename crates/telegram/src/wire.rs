@@ -29,6 +29,8 @@ pub(crate) enum RpcFailure {
     SlowMode(u32),
     /// Why people were not added. Only for the two requests which add them.
     Invite(crate::InviteRefusal),
+    /// Why there is no new channel. Only for the request which creates one.
+    Channel(crate::ChannelRefusal),
     NotModified,
     Other(Failure),
 }
@@ -38,10 +40,21 @@ impl From<RpcFailure> for Failure {
         match value {
             RpcFailure::Migrate(_) | RpcFailure::Password => Self::Protocol,
             RpcFailure::SlowMode(seconds) => Self::FloodWait(seconds),
-            RpcFailure::Invite(_) => Self::Denied,
+            RpcFailure::Invite(_) | RpcFailure::Channel(_) => Self::Denied,
             RpcFailure::NotModified => Self::Denied,
             RpcFailure::Other(err) => err,
         }
+    }
+}
+
+/// A few requests learn the reason of a refusal. All others get a closed error.
+fn failure(err: InvocationError, proxy: bool, method: u32) -> RpcFailure {
+    if let Some(reason) = crate::group_invite::refusal(method, &err) {
+        RpcFailure::Invite(reason)
+    } else if let Some(reason) = crate::channel_create::refusal(method, &err) {
+        RpcFailure::Channel(reason)
+    } else {
+        redact(err, proxy, Some(method))
     }
 }
 
@@ -67,6 +80,8 @@ fn redact(err: InvocationError, proxy: bool, method: Option<u32>) -> RpcFailure 
         Rpc(e) if e.is("SLOWMODE_WAIT") => {
             return RpcFailure::SlowMode(e.value.unwrap_or(60).max(1));
         }
+        // The account is frozen. Waiting does not help.
+        Rpc(e) if e.is("FROZEN_METHOD_INVALID") => Failure::Denied,
         Rpc(e) if e.code == 420 || e.is("FLOOD_WAIT") => {
             Failure::FloodWait(e.value.unwrap_or(60).max(1))
         }
@@ -391,12 +406,7 @@ impl Wire {
                     timeout(RPC_TIMEOUT, handle.raw_invoke_in_dc(dc, request))
                         .await
                         .map_err(|_| RpcFailure::Other(Failure::Timeout))?
-                        .map_err(|err| {
-                            crate::group_invite::refusal(R::CONSTRUCTOR_ID, &err).map_or_else(
-                                || redact(err, proxy, Some(R::CONSTRUCTOR_ID)),
-                                RpcFailure::Invite,
-                            )
-                        })
+                        .map_err(|err| failure(err, proxy, R::CONSTRUCTOR_ID))
                 })
             }
             #[cfg(test)]
@@ -624,6 +634,64 @@ mod tests {
             ),
             RpcFailure::Other(Failure::Denied)
         );
+    }
+
+    #[test]
+    fn only_the_request_for_a_channel_learns_why_there_is_none() {
+        use crate::ChannelRefusal::*;
+        use tl::Identifiable;
+        use tl::functions::{channels, messages, updates};
+        let refused = |method, code, name: &str| {
+            let error = RpcError {
+                code,
+                name: name.to_owned(),
+                value: None,
+                caused_by: None,
+            };
+            failure(InvocationError::Rpc(error), false, method)
+        };
+        let create = channels::CreateChannel::CONSTRUCTOR_ID;
+        for (code, name, reason) in [
+            (400, "CHANNELS_TOO_MUCH", TooMany),
+            (403, "USER_RESTRICTED", Restricted),
+            (406, "USER_RESTRICTED", Restricted),
+            (400, "NO_CHAT_TITLE", Title),
+            (400, "CHAT_TITLE_EMPTY", Title),
+            (400, "CHAT_ABOUT_TOO_LONG", About),
+        ] {
+            let result = refused(create, code, name);
+            assert_eq!(result, RpcFailure::Channel(reason), "{name}");
+            assert_eq!(Failure::from(result), Failure::Denied);
+            for other in [
+                messages::CreateChat::CONSTRUCTOR_ID,
+                messages::AddChatUser::CONSTRUCTOR_ID,
+                channels::InviteToChannel::CONSTRUCTOR_ID,
+                channels::EditTitle::CONSTRUCTOR_ID,
+                updates::GetChannelDifference::CONSTRUCTOR_ID,
+            ] {
+                let expected = RpcFailure::Other(Failure::Denied);
+                assert_eq!(refused(other, code, name), expected, "{name}");
+            }
+            // An inner error does not tell that there is no channel.
+            let expected = RpcFailure::Other(Failure::Server);
+            assert_eq!(refused(create, 500, name), expected, "{name}");
+        }
+        for (name, reason) in [
+            ("SOMETHING_NEW", RpcFailure::Other(Failure::Denied)),
+            ("FLOOD_WAIT", RpcFailure::Other(Failure::FloodWait(60))),
+        ] {
+            assert_eq!(refused(create, 400, name), reason);
+        }
+        // A frozen account cannot wait until it may.
+        for (name, reason) in [
+            ("FROZEN_METHOD_INVALID", Failure::Denied),
+            ("SOMETHING_NEW", Failure::FloodWait(60)),
+        ] {
+            let expected = RpcFailure::Other(reason);
+            assert_eq!(refused(create, 420, name), expected, "{name}");
+        }
+        let invite = refused(messages::AddChatUser::CONSTRUCTOR_ID, 400, "USER_KICKED");
+        assert_eq!(invite, RpcFailure::Invite(crate::InviteRefusal::Removed));
     }
 
     #[test]

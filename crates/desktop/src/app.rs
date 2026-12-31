@@ -267,11 +267,14 @@ impl App {
         self.overview = Default::default();
         self.model.contacts.leave();
         self.model.leave_group();
+        self.model.leave_channel();
         self.model.invite.leave();
         self.page = page;
     }
     fn back(&mut self) {
-        if self.page == Page::Contacts && (self.model.invite_back() || self.model.group_back()) {
+        if self.page == Page::Contacts
+            && (self.model.invite_back() || self.model.group_back() || self.model.channel_back())
+        {
             return;
         }
         let page = if self.model.auth == Auth::Authorized {
@@ -436,6 +439,7 @@ impl App {
             crate::chats::poll::cancel(&mut self.model);
             crate::chats::message_link::cancel(&mut self.model);
             self.model.revoke_group();
+            self.model.revoke_channel();
             self.model.invite.stop();
         }
         // The answer is told to the account which has asked for it.
@@ -456,6 +460,12 @@ impl App {
         if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_)) && self.model.new_group.busy()
         {
             self.model.fail(crate::model::new_group::WAIT);
+            return;
+        }
+        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
+            && self.model.new_channel.busy()
+        {
+            self.model.fail(crate::model::new_channel::WAIT);
             return;
         }
         // Nor must the next account take the place of an unread result.
@@ -866,6 +876,16 @@ impl App {
                     let outcome = crate::model::fixture::group(request, title, people);
                     self.model
                         .ingest(scope, tg::Event::GroupCreation { request, outcome });
+                }
+                Command::CreateChannel {
+                    request,
+                    ref title,
+                    ref ticket,
+                    ..
+                } if ticket.strong_count() > 0 => {
+                    let outcome = crate::model::fixture::channel(request, title);
+                    self.model
+                        .ingest(scope, tg::Event::ChannelCreation { request, outcome });
                 }
                 Command::InviteToGroup {
                     request,
@@ -2073,6 +2093,7 @@ impl App {
                     {
                         self.model.drop_group();
                         crate::chats::removal::withdraw(&mut self.model);
+                        self.model.drop_channel();
                         self.model.drop_invite();
                         self.submit(Command::Logout);
                         self.back();
@@ -2124,6 +2145,7 @@ impl eframe::App for App {
             account.apply(self, ctx);
         }
         self.submit_invites();
+        crate::contacts::tidy(ctx, &mut self.model);
         // An unlocked or imported profile may have brought its own choice.
         self.settings.theme.streamer.protect(ctx);
     }
@@ -2443,6 +2465,8 @@ mod tests {
     mod login;
     mod migration_layout;
     mod network;
+    mod new_channel;
+    mod new_forms;
     mod new_group;
     mod notify_defaults;
     mod streamer;

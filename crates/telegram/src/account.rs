@@ -678,6 +678,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Removal(..)
                     | crate::FailureScope::PeerDialog(..)
                     | crate::FailureScope::GroupCreation(..)
+                    | crate::FailureScope::ChannelCreation(..)
                     | crate::FailureScope::GroupInvitation(..)
                     | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..) => {
@@ -791,6 +792,18 @@ impl<'a> Connected<'a> {
             self.scoped_wait(seconds, outbound.map(|(_, peer)| peer))?;
         }
         result
+    }
+
+    /// Later updates apply to this row as to one from a page. The record is
+    /// saved by the next flush: no error may follow a confirmed creation and
+    /// hide it.
+    fn watch_created(&mut self, dialog: &mut crate::Dialog) {
+        self.dirty = true;
+        let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
+        let row = std::slice::from_mut(dialog);
+        self.groups.watch(row);
+        self.mutes.watch(row, stamp);
+        self.unread_marks.watch(row, stamp);
     }
 
     async fn execute(&mut self, mut command: Command) -> Result<(), Failure> {
@@ -1041,17 +1054,28 @@ impl<'a> Connected<'a> {
                     crate::group_create::send(&self.wire, &self.contacts, people, title, ticket)
                         .await?;
                 if let crate::GroupCreation::Created(group) = &mut outcome {
-                    // Later updates apply to this row as to one from a page. The
-                    // record is saved by the next flush: no error may follow a
-                    // confirmed creation and hide it.
-                    self.dirty = true;
-                    let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
-                    let row = std::slice::from_mut(&mut group.dialog);
-                    self.groups.watch(row);
-                    self.mutes.watch(row, stamp);
-                    self.unread_marks.watch(row, stamp);
+                    self.watch_created(&mut group.dialog);
                 }
                 Event::GroupCreation { request, outcome }
+            }
+            Command::CreateChannel {
+                request,
+                scope,
+                ref mut title,
+                ref mut about,
+                ref ticket,
+            } => {
+                if scope.account != self.account.id {
+                    return Err(Failure::Stale);
+                }
+                let (title, about) = (std::mem::take(title), std::mem::take(about));
+                let mut outcome =
+                    crate::channel_create::send(&self.wire, &mut self.boxes, title, about, ticket)
+                        .await?;
+                if let crate::ChannelCreation::Created(dialog) = &mut outcome {
+                    self.watch_created(dialog);
+                }
+                Event::ChannelCreation { request, outcome }
             }
             Command::InviteToGroup {
                 request,
