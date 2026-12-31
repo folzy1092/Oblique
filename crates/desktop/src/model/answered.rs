@@ -63,6 +63,11 @@ impl Answers {
     }
 
     fn put(&mut self, id: MessageId, answered: Result<Answered, Gone>) {
+        // A deleted number never comes back. The answer to an older question can
+        // still describe the message, or say only that it is missing.
+        if let Some(Err(Gone::Removed)) = self.known.get(&id) {
+            return;
+        }
         self.stale.remove(&id);
         if self.known.insert(id, answered).is_some() {
             return;

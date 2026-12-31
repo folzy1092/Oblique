@@ -253,6 +253,23 @@ fn edits_and_deletions_reach_the_header() {
     assert!(m.asked().is_empty());
 }
 
+/// The question was on its way when the message was deleted.
+#[test]
+fn a_late_answer_does_not_bring_a_deleted_message_back() {
+    for late in [None, Some(message(7, "Было"))] {
+        let mut m = model(vec![answer(50, 7)]);
+        let request = m.ask(7);
+        let deleted = Event::Deleted {
+            peer: Some(CHAT),
+            ids: vec![MessageId(7)],
+        };
+        m.ingest(m.scope, deleted);
+        m.tell(request, Ok(vec![(7, late)]));
+        let original = m.timelines[&CHAT].original(MessageId(7));
+        assert!(matches!(original, Original::Gone(Gone::Removed)));
+    }
+}
+
 #[test]
 fn a_line_does_not_outlive_its_disappearing_message() {
     let mut m = model(vec![answer(50, 7)]);
