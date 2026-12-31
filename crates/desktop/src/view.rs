@@ -701,6 +701,9 @@ mod tests {
                 },
             );
             frame.textures_delta.clear();
+            // The details of a person ask for the contact list on their own.
+            m.commands
+                .retain(|command| !matches!(command, Command::Contacts { .. }));
             m.capture_view();
         }
     }
