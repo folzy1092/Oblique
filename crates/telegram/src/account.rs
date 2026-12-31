@@ -48,6 +48,7 @@ pub(crate) struct Account {
     pub(crate) sharing: crate::sharing::Loaded,
     faces: crate::faces::Loaded,
     sounds: crate::sounds::Loaded,
+    signed: crate::authors::Signed,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -170,6 +171,7 @@ impl Account {
             sharing: Default::default(),
             faces: Default::default(),
             sounds: Default::default(),
+            signed: Default::default(),
             wake: None,
         }
     }
@@ -747,6 +749,7 @@ impl<'a> Connected<'a> {
             self.account.sharing.clear();
             self.account.faces.clear();
             self.account.sounds.clear();
+            self.account.signed.clear();
         }
         if state != Auth::Code {
             self.challenge = None;
@@ -1824,11 +1827,13 @@ impl<'a> Connected<'a> {
         let sounds = self.account.sounds.answer(&self.wire.sounds);
         let faces = self.account.faces.answer(&self.wire.faces);
         let seen = self.wire.seen.answer();
+        let unsigned = self.account.signed.answer(&mut self.targets.names);
         if self.global_search.is_some() {
             let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
             self.global_search_recheck(owner).await?;
         }
-        for event in sharing.into_iter().chain(sounds).chain(faces).chain(seen) {
+        let news = sharing.into_iter().chain(sounds).chain(faces);
+        for event in news.chain(seen).chain(unsigned) {
             self.global_search_peer_event(&event).await?;
             self.account.emit(event).await?;
         }
@@ -1896,7 +1901,9 @@ impl<'a> Connected<'a> {
         self.typing.inspect(users, observed.map(|(date, _)| date));
         chats::cache(&self.wire, users, chats).await?;
         self.targets.names.learn(users, chats);
-        if let Some(event) = self.account.faces.answer(&self.wire.faces) {
+        let faces = self.account.faces.answer(&self.wire.faces);
+        let unsigned = self.account.signed.answer(&mut self.targets.names);
+        for event in faces.into_iter().chain(unsigned) {
             self.account.emit(event).await?;
         }
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;

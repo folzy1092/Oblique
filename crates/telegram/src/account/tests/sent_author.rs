@@ -193,3 +193,51 @@ async fn a_recovered_edit_keeps_the_author_in_a_group() {
     assert!(first.byline.author.is_some());
     assert_eq!(first.byline.group, second.byline.group);
 }
+
+/// A channel which stops showing who writes is told with the very packet that
+/// says it, also by a later connection of the same account.
+#[tokio::test]
+async fn the_window_learns_when_a_channel_hides_its_authors() {
+    let packet = |profiles| {
+        let channel = crate::authors::tests::channel(12, "Канал", profiles);
+        let updates = t::Updates {
+            updates: vec![],
+            users: vec![],
+            chats: vec![channel.into()],
+            date: 21,
+            seq: 0,
+        };
+        let bytes = e::Updates::Updates(updates).to_bytes();
+        Input::Update(Box::new(UpdatesLike::from_bytes(&bytes).unwrap()))
+    };
+    let hidden = |events: &mut mpsc::Receiver<Event>| {
+        let mut channels = vec![];
+        while let Ok(event) = events.try_recv() {
+            if let Event::Unsigned(news) = event {
+                channels.extend(news.into_iter().map(|(id, author)| (id.0, author.name)));
+            }
+        }
+        channels
+    };
+    let id = Id::channel(12).unwrap().bot_api_dialog_id().unwrap();
+    let expected = [(id, "Канал".into())];
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    c.process(packet(true)).await.unwrap();
+    assert_eq!(hidden(&mut events), []);
+    c.process(packet(false)).await.unwrap();
+    assert_eq!(hidden(&mut events), expected);
+    c.process(packet(false)).await.unwrap();
+    c.process(packet(true)).await.unwrap();
+    assert_eq!(hidden(&mut events), []);
+    drop(c);
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    c.process(packet(false)).await.unwrap();
+    assert_eq!(hidden(&mut events), expected);
+    // Another person can sign in after this.
+    c.process(packet(true)).await.unwrap();
+    c.transition(Auth::Login).await.unwrap();
+    c.auth = Auth::Authorized;
+    c.process(packet(false)).await.unwrap();
+    assert_eq!(hidden(&mut events), []);
+}
