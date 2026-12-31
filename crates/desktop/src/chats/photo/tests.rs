@@ -160,7 +160,7 @@ impl Stand {
 }
 
 fn clock(row: &Message) -> String {
-    super::super::message_clock(row.date, false, false, &jiff::tz::TimeZone::system())
+    super::super::message_clock(row.date, false, false, &jiff::tz::TimeZone::UTC)
 }
 
 #[test]

@@ -110,6 +110,7 @@ pub(in crate::chats) enum Action {
 #[derive(Clone, Copy, Default)]
 pub(in crate::chats) struct State {
     pub action: Option<Action>,
+    pub viewer_ready: bool,
     pub word: Option<&'static str>,
     pub hint: Option<&'static str>,
 }
@@ -176,6 +177,7 @@ impl Photo {
     ) -> State {
         let of = |action, word, hint| State {
             action: Some(action),
+            viewer_ready: false,
             word: Some(word),
             hint: Some(hint),
         };
@@ -366,7 +368,13 @@ impl Loads {
         let covered = picture.spoiler && !open;
         photo.plain = !covered || photo.plain && photo.frame == frame;
         (photo.frame, photo.drawn) = (frame, now);
-        let state = photo.state((covered, open), by_hand, crowded, now);
+        let mut state = photo.state((covered, open), by_hand, crowded, now);
+        state.viewer_ready = !covered
+            && photo.sharp()
+            && photo
+                .picture
+                .upgrade()
+                .is_some_and(|p| Arc::ptr_eq(&p, picture));
         let texture = photo.texture.as_ref().filter(|_| !covered);
         (texture.map(|(_, texture)| texture), state)
     }
@@ -388,6 +396,51 @@ impl Loads {
         }
         // The click is the look, however short the row has been there.
         photo.since = photo.since.checked_sub(LOOK).unwrap_or(photo.since);
+    }
+
+    /// Existing sharp texture for exactly this visible/authorized message.
+    /// The caller checks scope, row and policy before calling; neither this
+    /// accessor nor a viewer keep-alive creates network demand.
+    pub(crate) fn viewer_texture(
+        &self,
+        row: (PeerId, MessageId),
+        picture: &Arc<Picture>,
+    ) -> Option<&TextureHandle> {
+        let photo = self.photos.get(&key(picture))?;
+        if !photo.sharp()
+            || !photo
+                .picture
+                .upgrade()
+                .is_some_and(|p| Arc::ptr_eq(&p, picture))
+            || (picture.spoiler && !photo.open.contains(&row))
+        {
+            return None;
+        }
+        photo.texture.as_ref().map(|(_, handle)| handle)
+    }
+
+    pub(crate) fn touch_viewer(
+        &mut self,
+        row: (PeerId, MessageId),
+        id: PhotoId,
+        texture: eframe::egui::TextureId,
+    ) {
+        let now = self.clock();
+        if let Some(photo) = self.photos.get_mut(&(id, false))
+            && photo.sharp()
+            && photo
+                .picture
+                .upgrade()
+                .is_some_and(|picture| !picture.spoiler || photo.open.contains(&row))
+            && photo
+                .texture
+                .as_ref()
+                .is_some_and(|(_, handle)| handle.id() == texture)
+        {
+            // Keep the admitted cache entry while viewed. Do not mark the
+            // history row as drawn or schedule a file request.
+            photo.drawn = now;
+        }
     }
 
     /// Hidden by the streamer mode. Not even a texture stays, unless another
