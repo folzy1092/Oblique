@@ -277,7 +277,7 @@ impl Model {
     }
 
     /// A break as the worker tells it.
-    #[cfg(all(test, feature = "lab"))]
+    #[cfg(test)]
     pub(crate) fn hold(&mut self) {
         assert!(self.online());
         self.ingest(self.scope, oblique_telegram::Event::Repairing);
