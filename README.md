@@ -249,7 +249,13 @@ Oblique этот файл не откроют. **Экспортировать н
 по двойному щелчку. На обычном тексте в доступном чате можно открыть ответ,
 скопировать текст, начать правку своего сообщения или выбрать адресата
 для пересылки. Отправку нужно подтвердить отдельно. Реакции и правка
-входящих сообщений при таком выборе остаются отключёнными. Число сохранённых параметров в мастере может превышать
+входящих сообщений при таком выборе остаются отключёнными.
+
+В меню сообщения супергруппы есть пункт «Копировать ссылку на сообщение»,
+в канале — «Копировать ссылку на публикацию». Oblique сообщает, публичная
+ли ссылка. С Ctrl, а на Mac с Command, копируется ссылка только для участников.
+
+Число сохранённых параметров в мастере может превышать
 число видимых изменений. Откат восстанавливает предыдущую версию локального
 импорта. Чтобы вернуться, закройте Oblique и откройте
 прежнее приложение. Не удаляйте профили, если мастер просит проверить
@@ -444,6 +450,10 @@ text opens either a recipient picker with a separate forward confirmation
 or an image preview of up to eight adjacent messages. Clipboard copy
 requires another access check. Select a small PNG or JPEG document to
 preview it in memory. In `--lab`, delivery is simulated locally.
+
+**Копировать ссылку на сообщение** in a supergroup, or **Копировать ссылку на
+публикацию** in a channel, copies the link to a message and says whether it is
+public. Hold Ctrl, or Command on macOS, to copy the link for members only.
 
 The optional Cmd+1…9 (macOS) or Ctrl+1…9 (Windows) shortcuts follow
 the displayed account order. They are local to the foreground window.

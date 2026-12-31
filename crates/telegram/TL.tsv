@@ -457,7 +457,7 @@ layer	kind	symbol	id	consumer
 233	rpc	channels.editLocation	58e63f6d	binding only
 233	rpc	channels.editPhoto	f12e57c9	binding only
 233	rpc	channels.editTitle	566decd0	binding only
-233	rpc	channels.exportMessageLink	e63fadeb	binding only
+233	rpc	channels.exportMessageLink	e63fadeb	message_link.rs
 233	rpc	channels.getAdminLog	33ddf480	binding only
 233	rpc	channels.getAdminedPublicChannels	f8b036af	binding only
 233	rpc	channels.getChannelRecommendations	25a71742	binding only
