@@ -2,7 +2,7 @@
 //! Local, one-row selection for an explicit quote reply.
 //! This core owns no text, clipboard, RPC, read marker or persistent state.
 //! The caller supplies a newly painted row and the current model each pass.
-use eframe::egui::{Galley, Pos2, Rect, pos2, text::CharIndex};
+use eframe::egui::{self, Galley, Id, Pos2, Rect, pos2, text::CharIndex};
 use oblique_telegram::{
     GroupAction, GroupInfo, GroupKind, Kind, Message, MessageId, PeerId, Scope,
 };
@@ -11,6 +11,7 @@ use std::{
     sync::{Arc, Weak},
 };
 use unicode_segmentation::UnicodeSegmentation;
+use zeroize::Zeroizing;
 
 pub(super) const MAX_QUOTE_UTF16: usize = 1024;
 // Ordinary Telegram messages are bounded; refuse anomalous projections before
@@ -127,6 +128,7 @@ impl PaneAuthority {
     ) -> Option<Self> {
         if !model.online()
             || model.sync_delayed
+            || model.global_search.is_open()
             || model.split_pick
             || model.change.is_some()
             || model.details.is_some()
@@ -144,7 +146,8 @@ impl PaneAuthority {
             Pane::Secondary => model.secondary?,
         };
         let dialog = model.dialog(peer)?;
-        if !super::may_copy(model, peer)
+        if model.awaiting_submission(peer)
+            || !super::may_copy(model, peer)
             || model.waits(peer).is_some()
             || !allowed_chat(peer, dialog.group.as_deref())
         {
@@ -203,6 +206,7 @@ pub(super) struct Witness<'a> {
     quote_allowed: bool,
 }
 impl<'a> Witness<'a> {
+    #[cfg(test)]
     pub(super) fn current(
         model: &'a crate::model::Model,
         pane: Pane,
@@ -258,16 +262,13 @@ impl<'a> Witness<'a> {
     /// The whole highlighted range must still be physically inside the
     /// current text clip. A scroll/reflow which clips any selected line
     /// revokes rather than allowing a hidden quote.
-    fn shows(&self, bytes: &Range<usize>) -> bool {
-        let Some(prefix) = self.row.text.get(..bytes.start) else {
-            return false;
-        };
-        let Some(value) = self.row.text.get(bytes.clone()) else {
-            return false;
-        };
+    fn rects(&self, bytes: &Range<usize>) -> Option<Vec<Rect>> {
+        let prefix = self.row.text.get(..bytes.start)?;
+        let value = self.row.text.get(bytes.clone())?;
         let start = prefix.chars().count();
         let end = start + value.chars().count();
         let mut at = 0;
+        let mut rects = Vec::new();
         for row in &self.galley.rows {
             let count = row.char_count_including_newline().0;
             let limit = at + count;
@@ -282,12 +283,19 @@ impl<'a> Witness<'a> {
                 )
                 .translate(self.geometry.origin.to_vec2());
                 if !self.geometry.clip.contains_rect(rect) {
-                    return false;
+                    return None;
+                }
+                if rect.is_positive() {
+                    rects.push(rect);
                 }
             }
             at = limit;
         }
-        end <= at && at == self.row.text.chars().count()
+        (end <= at && at == self.row.text.chars().count()).then_some(rects)
+    }
+
+    fn shows(&self, bytes: &Range<usize>) -> bool {
+        self.rects(bytes).is_some()
     }
 }
 
@@ -403,39 +411,11 @@ impl Selection {
     /// Call before each scoped worker event, not just once after a batch.
     /// A later reopening or replacement must not resurrect a revoked selection.
     pub(super) fn before_event(&mut self, event: &oblique_telegram::Event) {
-        use oblique_telegram::Event;
         let Some(drag) = &self.drag else {
             return;
         };
         let key = drag.key;
-        let revoke = match event {
-            Event::Repairing | Event::SyncDelayed(true) => true,
-            Event::Auth(auth) => *auth != oblique_telegram::Auth::Authorized,
-            Event::Sharing(rows) => rows
-                .iter()
-                .any(|(peer, closed)| *peer == key.peer && *closed),
-            Event::Groups(rows) => rows
-                .iter()
-                .any(|(peer, info)| *peer == key.peer && !allowed_chat(*peer, Some(info))),
-            Event::HistoryReset { peer } => peer.is_none_or(|peer| peer == key.peer),
-            Event::Deleted { peer, ids } => {
-                peer.is_none_or(|peer| peer == key.peer) && ids.contains(&key.message)
-            }
-            Event::Message(row) | Event::RecoveredMessage(row) => {
-                row.peer == key.peer && row.id == key.message
-            }
-            Event::History { peer, messages, .. } => {
-                *peer == key.peer && messages.iter().any(|row| row.id == key.message)
-            }
-            Event::ChatRemoved { peer, .. } => *peer == key.peer,
-            Event::PeerDialog { dialog, .. } => {
-                dialog.peer == key.peer && !allowed_chat(key.peer, dialog.group.as_deref())
-            }
-            Event::Dialogs { dialogs, .. } => dialogs
-                .iter()
-                .any(|d| d.peer == key.peer && !allowed_chat(key.peer, d.group.as_deref())),
-            _ => false,
-        };
+        let revoke = event_revokes(key, event);
         if revoke {
             self.clear();
         }
@@ -555,6 +535,316 @@ impl Selection {
             length_utf16,
         })
     }
+}
+
+// Keep the event fence common to an active gesture and a staged explicit quote.
+fn event_revokes(key: RowKey, event: &oblique_telegram::Event) -> bool {
+    use oblique_telegram::Event;
+    match event {
+        Event::Repairing | Event::SyncDelayed(true) | Event::Owner(_) => true,
+        Event::Auth(auth) => *auth != oblique_telegram::Auth::Authorized,
+        Event::Sharing(rows) => rows
+            .iter()
+            .any(|(peer, closed)| *peer == key.peer && *closed),
+        Event::Groups(rows) => rows
+            .iter()
+            .any(|(peer, info)| *peer == key.peer && !allowed_chat(*peer, Some(info))),
+        Event::HistoryReset { peer } => peer.is_none_or(|peer| peer == key.peer),
+        Event::Deleted { peer, ids } => {
+            peer.is_none_or(|peer| peer == key.peer) && ids.contains(&key.message)
+        }
+        Event::Message(row) | Event::RecoveredMessage(row) => {
+            row.peer == key.peer && row.id == key.message
+        }
+        Event::History { peer, messages, .. } => {
+            *peer == key.peer && messages.iter().any(|row| row.id == key.message)
+        }
+        Event::ChatRemoved { peer, .. } => *peer == key.peer,
+        Event::PeerDialog { dialog, .. } => {
+            dialog.peer == key.peer && !allowed_chat(key.peer, dialog.group.as_deref())
+        }
+        Event::Dialogs { dialogs, .. } => dialogs
+            .iter()
+            .any(|d| d.peer == key.peer && !allowed_chat(key.peer, d.group.as_deref())),
+        _ => false,
+    }
+}
+
+struct PendingQuote {
+    key: RowKey,
+    bytes: Range<usize>,
+    text: Zeroizing<String>,
+    offset_utf16: i32,
+    length_utf16: i32,
+}
+impl PendingQuote {
+    fn new(quote: Quote<'_>) -> Self {
+        Self {
+            key: quote.key,
+            bytes: quote.bytes,
+            text: Zeroizing::new(quote.text.to_owned()),
+            offset_utf16: quote.offset_utf16,
+            length_utf16: quote.length_utf16,
+        }
+    }
+
+    fn current<'a>(&self, model: &'a crate::model::Model, peer: PeerId) -> Option<&'a str> {
+        if self.key.peer() != peer {
+            return None;
+        }
+        let authority = PaneAuthority::current(model, self.key.pane, model.owner_peer(), 0)?;
+        if !authority.quote_allowed
+            || authority.scope != self.key.scope()
+            || authority.peer != self.key.peer()
+            || authority.history_epoch != self.key.history_epoch
+            || authority.revision != self.key.revision()
+            || model.waits_for(peer, self.key.message()).is_some()
+        {
+            return None;
+        }
+        let timeline = model.timelines.get(&peer)?;
+        let index = timeline
+            .rows
+            .binary_search_by_key(&self.key.message().0, |row| row.id.0)
+            .ok()?;
+        let row = timeline.rows.get(index)?;
+        if !ordinary(row) {
+            return None;
+        }
+        let (text, offset, length) = selected(&row.text, self.bytes.clone())?;
+        (text == self.text.as_str() && offset == self.offset_utf16 && length == self.length_utf16)
+            .then_some(text)
+    }
+}
+
+/// One local gesture and one explicitly staged quote, both transient. The
+/// quote body is stored only after the person chooses the quote action, is
+/// zeroized on cancellation, and is never part of a persistent draft.
+#[derive(Default)]
+pub(crate) struct State {
+    selection: Selection,
+    pending: Option<PendingQuote>,
+    revoked: std::collections::HashSet<PeerId>,
+    seen: bool,
+    primary_press: bool,
+    press_owned: bool,
+    menu: Option<Id>,
+    // Retain the input fence even if a drag leaves or loses its row, until
+    // the release has been consumed. Never carry it to another gesture.
+    gesture: bool,
+}
+impl State {
+    pub(crate) fn revoke(&mut self) {
+        if let Some(q) = self.pending.take() {
+            self.revoked.insert(q.key.peer);
+        }
+        self.selection.clear();
+        self.menu = None;
+    }
+    pub(crate) fn has_pending(&self, peer: PeerId) -> bool {
+        self.revoked.contains(&peer) || self.pending.as_ref().is_some_and(|q| q.key.peer == peer)
+    }
+    pub(crate) fn before_event(&mut self, event: &oblique_telegram::Event) {
+        self.selection.before_event(event);
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|q| event_revokes(q.key, event))
+        {
+            if let Some(q) = self.pending.take() {
+                self.revoked.insert(q.key.peer);
+            }
+        }
+    }
+    pub(super) fn cancel_pending(&mut self, peer: PeerId) {
+        if self.pending.as_ref().is_some_and(|q| q.key.peer == peer) {
+            self.pending = None;
+        }
+        self.revoked.remove(&peer);
+    }
+    pub(super) fn escape(&mut self, ctx: &egui::Context) -> bool {
+        if self.selection.drag.is_none() && self.pending.is_none() {
+            return false;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if let Some(menu) = self.menu.take() {
+                egui::Popup::close_id(ctx, menu);
+            }
+            if self.selection.drag.is_some() {
+                self.selection.clear();
+            } else if let Some(q) = self.pending.take() {
+                self.revoked.remove(&q.key.peer);
+            }
+            return true;
+        }
+        false
+    }
+    pub(super) fn begin_frame(&mut self, ctx: &egui::Context) {
+        self.seen = false;
+        self.press_owned = false;
+        self.primary_press = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+        if self.primary_press {
+            self.gesture = false;
+        }
+    }
+    pub(super) fn finish_frame(&mut self, ctx: &egui::Context) {
+        let owned_menu = self.menu.is_some_and(|id| egui::Popup::is_id_open(ctx, id));
+        if !self.seen
+            || self.primary_press && !self.press_owned && !owned_menu
+            || egui::Popup::is_any_open(ctx) && !owned_menu
+        {
+            self.selection.clear();
+            self.menu = None;
+        }
+        if !ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary)) {
+            self.gesture = false;
+        }
+    }
+    pub(super) fn preview<'a>(
+        &self,
+        model: &'a crate::model::Model,
+        peer: PeerId,
+    ) -> Option<&'a str> {
+        self.pending.as_ref()?.current(model, peer)
+    }
+    pub(super) fn revalidate_pending(&mut self, model: &crate::model::Model) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|q| q.current(model, q.key.peer).is_none())
+        {
+            if let Some(q) = self.pending.take() {
+                self.revoked.insert(q.key.peer);
+            }
+        }
+    }
+    /// Current history row only. The caller passes the existing response's
+    /// hit identity, never registers an overlapping selectable label.
+    pub(super) fn row(
+        &mut self,
+        witness: &Witness<'_>,
+        response: &egui::Response,
+        over_interactive_text: bool,
+    ) -> RowInput {
+        let ctx = &response.ctx;
+        let id = response.id.with("popup");
+        let target = self
+            .selection
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.key == witness.key);
+        if target {
+            self.selection.reconcile(Some(witness));
+            self.seen = self.selection.drag.is_some();
+            self.menu = self.seen.then_some(id);
+        }
+        let (pressed, down, released, pos, press_origin) = ctx.input(|i| {
+            (
+                i.pointer.button_pressed(egui::PointerButton::Primary),
+                i.pointer.button_down(egui::PointerButton::Primary),
+                i.pointer.button_released(egui::PointerButton::Primary),
+                i.pointer.interact_pos(),
+                i.pointer.press_origin(),
+            )
+        });
+        let menu = egui::Popup::is_any_open(ctx);
+        let mut owns = false;
+        if pressed
+            && !menu
+            && !over_interactive_text
+            && response.contains_pointer()
+            && let Some(at) = press_origin
+            && self.selection.begin(witness, at)
+        {
+            self.gesture = true;
+            self.press_owned = true;
+            self.seen = true;
+            self.menu = Some(id);
+            owns = true;
+        }
+        let same = self
+            .selection
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.current(witness) && !d.released);
+        if self.gesture && same && (down || released) {
+            owns = true;
+            if let Some(point) = pos {
+                let valid = self.selection.extend(witness, point);
+                if released {
+                    if valid && self.selection.release(witness) {
+                        self.seen = true;
+                        self.menu = Some(id);
+                    } else if response.clicked_by(egui::PointerButton::Primary)
+                        && !response.dragged_by(egui::PointerButton::Primary)
+                    {
+                        // An ordinary click was never a nonempty selection.
+                        // Preserve the original message click/double click.
+                        if !response.drag_stopped_by(egui::PointerButton::Primary) {
+                            owns = false;
+                            self.gesture = false;
+                        }
+                    }
+                }
+            } else {
+                self.selection.clear();
+            }
+        }
+        let highlight = if self
+            .selection
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.key == witness.key)
+        {
+            self.selection
+                .highlight(witness)
+                .and_then(|bytes| witness.rects(&bytes))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let selected = self
+            .selection
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.current(witness) && d.released)
+            && !highlight.is_empty();
+        let quote_menu_input = selected
+            && (egui::Popup::is_id_open(ctx, id)
+                || ctx.input(|i| {
+                    i.pointer.button_pressed(egui::PointerButton::Secondary)
+                        || i.pointer.button_released(egui::PointerButton::Secondary)
+                }) && response.contains_pointer());
+        RowInput {
+            owns: owns || self.gesture && !pressed && released || quote_menu_input,
+            highlight,
+            quote_ready: selected && witness.quote_allowed,
+        }
+    }
+
+    pub(super) fn stage(&mut self, witness: &Witness<'_>) -> bool {
+        let Some(quote) = self.selection.take_quote(witness) else {
+            return false;
+        };
+        if let Some(old) = self.pending.take() {
+            if old.key.peer != quote.key.peer {
+                self.revoked.insert(old.key.peer);
+            }
+        }
+        self.revoked.remove(&quote.key.peer);
+        self.pending = Some(PendingQuote::new(quote));
+        self.menu = None;
+        true
+    }
+    pub(super) fn gesture(&self) -> bool {
+        self.gesture
+    }
+}
+
+pub(super) struct RowInput {
+    pub owns: bool,
+    pub highlight: Vec<Rect>,
+    pub quote_ready: bool,
 }
 
 #[cfg(test)]

@@ -465,6 +465,7 @@ pub struct Model {
     pub new_channel: new_channel::NewChannel,
     pub invite: invite::Invite,
     pub(crate) global_search: crate::chats::global_search::Search,
+    pub(crate) text_selection: crate::chats::text_selection::State,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -564,6 +565,7 @@ impl Model {
             new_channel: Default::default(),
             invite: Default::default(),
             global_search: Default::default(),
+            text_selection: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -1239,6 +1241,11 @@ impl Model {
         }
     }
 
+    /// Telegram's authoritative own peer for direct quote eligibility.
+    pub(crate) fn owner_peer(&self) -> Option<PeerId> {
+        self.notify_defaults.owner
+    }
+
     pub fn request_send(&mut self, peer: PeerId) {
         self.begin_send(peer, false);
     }
@@ -1248,6 +1255,14 @@ impl Model {
     }
 
     fn begin_send(&mut self, peer: PeerId, force_silent: bool) {
+        if self.text_selection.has_pending(peer) {
+            // The quote-specific worker/outbox route is not installed yet.
+            // Never silently send the typed draft as an ordinary message.
+            self.warn(
+                "Цитата пока недоступна для отправки. Отмените цитату или сохраните черновик.",
+            );
+            return;
+        }
         self.refuse_send(peer);
         if self.offline().is_some()
             || self.group_unavailable(peer)
@@ -1281,6 +1296,12 @@ impl Model {
         }
     }
     fn enqueue_send(&mut self, peer: PeerId, force_silent: bool) {
+        if self.text_selection.has_pending(peer) {
+            self.warn(
+                "Цитата пока недоступна для отправки. Отмените цитату или сохраните черновик.",
+            );
+            return;
+        }
         // The message would open the chat again right after its deletion.
         if self.removing(peer) {
             self.warn("Дождитесь ответа о чате, прежде чем писать в него.");
@@ -1634,6 +1655,7 @@ impl Model {
         if self.scope != scope {
             return;
         }
+        self.text_selection.before_event(&event);
         let recovered = matches!(&event, Event::RecoveredMessage(_));
         if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);

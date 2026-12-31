@@ -413,3 +413,156 @@ fn pane_authority_is_pass_and_revision_scoped_and_quote_needs_known_other_person
     assert!(selection.highlight(&group).is_some());
     assert!(selection.take_quote(&group).is_none());
 }
+
+#[test]
+fn actual_history_drag_menu_stages_only_explicit_quote_and_keeps_draft() {
+    use eframe::egui::{Event, Modifiers, OutputCommand, PointerButton, Shape};
+    use oblique_telegram::{Command, Event as WireEvent};
+    let ctx = Context::default();
+    let mut model = crate::model::Model::new(key().scope);
+    crate::model::fixture::load(&mut model, 3, 5);
+    model.ingest(model.scope, WireEvent::Owner(PeerId(99)));
+    let peer = model.primary.unwrap();
+    let text = "A😀 B current quote";
+    let target = model
+        .timelines
+        .get_mut(&peer)
+        .unwrap()
+        .rows
+        .back_mut()
+        .unwrap();
+    target.text = text.to_owned();
+    target.text_kind = TextKind::Plain;
+    target.extra = Extra::default();
+    model.timelines.get_mut(&peer).unwrap().passive = true;
+    let mut settings = crate::profile::Settings::default();
+    let mut time = 0.;
+    let mut draw = |m: &mut crate::model::Model, events: Vec<Event>| {
+        time += 0.05;
+        let p = settings.theme.palette(false);
+        let mut out = ctx.run_ui(
+            RawInput {
+                focused: true,
+                time: Some(time),
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1500., 760.))),
+                ..Default::default()
+            },
+            |ui| {
+                p.apply(ui);
+                super::super::render(ui, m, &mut settings, p, &mut Default::default());
+            },
+        );
+        assert!(
+            out.platform_output
+                .commands
+                .iter()
+                .all(|c| !matches!(c, OutputCommand::CopyText(_)))
+        );
+        let labels: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.pos,
+                    t.galley.clone(),
+                    s.clip_rect,
+                )),
+                _ => None,
+            })
+            .collect();
+        out.textures_delta.clear();
+        labels
+    };
+    let mut labels = Vec::new();
+    for _ in 0..3 {
+        labels = draw(&mut model, vec![]);
+    }
+    let (_, origin, g, _) = labels
+        .iter()
+        .find(|(t, ..)| t == text)
+        .expect("actual ordinary body");
+    let start = *origin + g.pos_from_cursor(CCursor::new(1)).center().to_vec2();
+    let end = *origin + g.pos_from_cursor(CCursor::new(4)).center().to_vec2();
+    let middle = *origin + g.pos_from_cursor(CCursor::new(2)).center().to_vec2();
+    let event = |button, pressed, pos| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    model.commands.clear();
+    let _ = draw(
+        &mut model,
+        vec![
+            Event::PointerMoved(start),
+            event(PointerButton::Primary, true, start),
+        ],
+    );
+    let _ = draw(&mut model, vec![Event::PointerMoved(end)]);
+    let _ = draw(&mut model, vec![event(PointerButton::Primary, false, end)]);
+    assert!(!model.text_selection.has_pending(peer));
+    assert!(
+        model.timelines[&peer].passive,
+        "selection must not activate read"
+    );
+    assert!(model.commands.iter().all(|c| !matches!(
+        c,
+        Command::Read { .. } | Command::Typing(_) | Command::Send { .. }
+    )));
+    let _ = draw(
+        &mut model,
+        vec![
+            Event::PointerMoved(middle),
+            event(PointerButton::Secondary, true, middle),
+        ],
+    );
+    let _ = draw(
+        &mut model,
+        vec![event(PointerButton::Secondary, false, middle)],
+    );
+    let labels = draw(&mut model, vec![]);
+    let (_, origin, g, _) = labels
+        .iter()
+        .find(|(t, ..)| t == "Ответить с цитатой")
+        .expect("actual context menu action");
+    let choice = *origin + g.size() * 0.5;
+    let _ = draw(
+        &mut model,
+        vec![
+            Event::PointerMoved(choice),
+            event(PointerButton::Primary, true, choice),
+        ],
+    );
+    let _ = draw(
+        &mut model,
+        vec![event(PointerButton::Primary, false, choice)],
+    );
+    assert!(model.text_selection.has_pending(peer));
+    assert!(
+        model.timelines[&peer].passive,
+        "quote menu must not activate read"
+    );
+    assert_eq!(model.text_selection.preview(&model, peer), Some("😀 B"));
+    assert!(model.replies.get(&peer).is_none());
+    // Until the separate worker route exists, the ordinary send path is fenced.
+    model.drafts.insert(peer.0, "my reply".into());
+    model.commands.clear();
+    model.request_send(peer);
+    assert_eq!(model.composer(peer), "my reply");
+    assert!(
+        model
+            .commands
+            .iter()
+            .all(|c| !matches!(c, Command::Send { .. }))
+    );
+    model.ingest(
+        model.scope,
+        WireEvent::Sharing(vec![(peer, true), (peer, false)]),
+    );
+    assert!(model.text_selection.has_pending(peer));
+    assert!(model.text_selection.preview(&model, peer).is_none());
+    model.text_selection.cancel_pending(peer);
+    assert!(!model.text_selection.has_pending(peer));
+}

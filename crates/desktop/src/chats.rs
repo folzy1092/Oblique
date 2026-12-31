@@ -18,6 +18,12 @@ pub(crate) mod global_search;
 #[cfg(test)]
 mod inactive;
 pub(crate) mod indicators;
+mod inline_buttons;
+#[cfg(all(test, feature = "lab"))]
+pub(crate) use inline_buttons::inline_copy_pending;
+pub(crate) use inline_buttons::{
+    inline_copy_before_event, inline_copy_modal_free, reconcile_inline_copy, revoke_inline_copy,
+};
 pub(crate) mod links;
 mod markers;
 pub(crate) mod message_link;
@@ -32,8 +38,7 @@ mod reaction_counts;
 pub(crate) mod removal;
 mod rich_text;
 mod row;
-#[cfg(test)]
-mod text_selection;
+pub(crate) mod text_selection;
 mod ticks;
 pub(crate) use row::Look;
 pub(crate) mod schedule;
@@ -1211,6 +1216,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let hide = p
         .streamer
         .elsewhere(peer, dialog.and_then(|d| d.group.as_deref()));
+    // Inline keyboard inspection is local presentation, never an action.
+    let inline_inspect = inline_copy_modal_free(m);
+    let inline_secondary = m.primary != Some(peer) && m.secondary == Some(peer);
+    let inline_allowed = waits.is_none()
+        && (m.primary == Some(peer) || m.secondary == Some(peer))
+        && !p.streamer.on()
+        && !hide.name
+        && !hide.text
+        && can_copy
+        && dialog.is_some_and(|d| inline_buttons::allowed_chat(peer, d.group.as_deref()));
     // A public link names the chat.
     let link = (!hide.name && !hide.text)
         .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
@@ -1226,6 +1241,17 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         m.request_history(peer);
     }
     let reached = m.reached(peer);
+    let quote_pane = if m.primary == Some(peer) {
+        text_selection::Pane::Primary
+    } else {
+        text_selection::Pane::Secondary
+    };
+    let quote_authority = text_selection::PaneAuthority::current(
+        m,
+        quote_pane,
+        m.owner_peer(),
+        ui.ctx().cumulative_pass_nr(),
+    );
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
@@ -1290,6 +1316,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     let mut last = None;
     let mut reply = None;
+    let mut quote_staged = false;
+    let mut selection_owned = m.text_selection.gesture();
     let mut clicked = None;
     let mut press = None;
     // Such a click only closes it.
@@ -1340,6 +1368,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let rows = row::Rows {
         peer,
         reactions: direct,
+        inline_allowed,
         hide_text: hide.text,
         title: &title,
         width,
@@ -1458,6 +1487,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 size,
                 inset,
                 reactions,
+                inline,
                 height,
             } = rows.lay(ui, t, index, upper);
             if let Some(heading) = heading {
@@ -1503,6 +1533,21 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     activate_history = false;
                 }
             }
+            if let Some(strip) = &inline {
+                let origin = bubble.left_bottom() + vec2(0., reactions.as_ref().map_or(0., |r| r.height));
+                let keyboard = inline_buttons::current_keyboard(message, peer,
+                    inline_allowed && !veiled && t.waits_for(waits, message.id).is_none());
+                let inspect = !global_search::privacy_lost(ui.ctx()) && inline_inspect;
+                strip.paint(ui, keyboard, inline_buttons::Placement {
+                    origin,
+                    visible,
+                    id: ui.scope_id().with(("inline-button", m.scope, peer, t.history_epoch, message.id)),
+                    identity: inline_buttons::Identity {scope:m.scope,peer,secondary:inline_secondary,epoch:t.history_epoch,message:message.id},
+                }, p, inspect);
+                if activate_history && keyboard.is_some() && strip.pressed(ui, origin, visible) {
+                    activate_history = false;
+                }
+            }
             // Overscan participates in measurement only. The paint clip can
             // extend past the actual viewport, especially on a first frame.
             if !bubble.intersect(visible).is_positive() {
@@ -1526,10 +1571,27 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     (sharp, state) = m.loads.draw(ui.ctx(), row, picture, rect.size());
                 }
             }
+            let words = !service && (picture.is_none() || !message.text.is_empty());
+            let origin = bubble.min + vec2(13., text_top);
+            let row_id = ui.scope_id().with(("message", m.scope, peer, message.id));
+            let quote_witness = quote_authority.as_ref().and_then(|authority| authority.witness(
+                t, message.id,
+                text_selection::Painted {
+                    galley: &text.galley,
+                    gate: text_selection::FrameGate {
+                        focused: !global_search::privacy_lost(ui.ctx()),
+                        visible: words && !veiled,
+                        unobscured: !menu || egui::Popup::is_id_open(ui.ctx(), row_id.with("popup")),
+                        streamer: p.streamer.on(),
+                    },
+                    geometry: text_selection::Geometry { origin, clip: visible },
+                    pass: ui.ctx().cumulative_pass_nr(),
+                },
+            ));
             let response = ui.interact(
                 bubble,
-                ui.scope_id().with(("message", m.scope, peer, message.id)),
-                Sense::click(),
+                row_id,
+                if quote_witness.is_some() { Sense::click_and_drag() } else { Sense::click() },
             );
             let photo_ready = place.is_some_and(|rect| rect.intersect(visible).is_positive())
                 && state.viewer_ready
@@ -1546,6 +1608,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             // Preserve Enter on a caption's own interactive text. Shift+Enter
             // deliberately selects the separate photo action from that row.
             let photo_key = photo_ready
+                && !m.text_selection.gesture()
                 && !menu
                 && response.has_focus()
                 && ui.input(|i| i.events.iter().any(|e| matches!(e,
@@ -1619,7 +1682,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 };
                 let header = ui.interact(link.rect, id, sense);
                 header.widget_info(|| egui::WidgetInfo::labeled(role, true, link.label));
-                if chosen(&header) && !menu {
+                if chosen(&header) && !menu && !m.text_selection.gesture() {
                     moved_by_click(ui, Series::Header);
                     answered = link.to.map(|to| (message.id, to));
                 }
@@ -1629,13 +1692,27 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 }
             });
             let hovered = response.hovered() || header.as_ref().is_some_and(|h| h.hovered());
-            let words = !service && (picture.is_none() || !message.text.is_empty());
-            let origin = bubble.min + vec2(13., text_top);
             let spot_at = |at: Option<egui::Pos2>| {
                 let at = at.filter(|_| words && !veiled)?;
                 text.spot(at - origin)
             };
             let spot = spot_at(response.hover_pos());
+            let was_gesture = m.text_selection.gesture();
+            let pressed_spot = spot_at(ui.input(|i| i.pointer.press_origin()));
+            let quote_input = quote_witness.as_ref().map(|witness| m.text_selection.row(witness, &response, pressed_spot.is_some()));
+            let quote_owns = quote_input.as_ref().is_some_and(|input| input.owns) || m.text_selection.gesture();
+            if quote_owns {
+                selection_owned = true;
+                activate_history = false;
+            } else if was_gesture && response.clicked_by(egui::PointerButton::Primary) {
+                selection_owned = false;
+                activate_history |= t.passive;
+            }
+            let chosen = |response: &egui::Response| !quote_owns && chosen(response);
+            if quote_witness.as_ref().is_some_and(|w| response.hover_pos().is_some_and(|pos| w.cursor_at(pos).is_some()))
+                && spot.is_none() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+            }
             if spot.is_some() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -1761,6 +1838,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     .clicked()
                 {
                     save = Some(file.clone());
+                    ui.close();
+                }
+                if quote_input.as_ref().is_some_and(|input| input.quote_ready)
+                    && ui.button("Ответить с цитатой").clicked()
+                    && let Some(witness) = &quote_witness
+                    && m.text_selection.stage(witness)
+                {
+                    quote_staged = true;
+                    selection_owned = true;
+                    activate_history = false;
                     ui.close();
                 }
                 // A reply can also be chosen while there is no connection. It is
@@ -1909,6 +1996,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if words && veiled {
                 streamer::lines(&painter, origin, &text.galley, colors.text);
             } else if words {
+                if let Some(input) = &quote_input {
+                    for rect in &input.highlight {
+                        painter.rect_filled(*rect, 1., p.primary.gamma_multiply(0.28));
+                    }
+                }
                 text.paint(&painter, origin, colors, spot);
             }
             if !photo::ends(message) {
@@ -1919,7 +2011,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         }
         ui.set_height(t.heights.top(n));
     });
-    if activate_history {
+    if activate_history && !selection_owned {
         t.activate_history();
     }
     // Record the position after egui handles scrolling and bottom stickiness.
@@ -1985,7 +2077,13 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     if older {
         m.request_history(peer);
     }
-    if let Some(id) = reply {
+    if quote_staged {
+        m.replies.remove(&peer);
+        ui.ctx()
+            .memory_mut(|mem| mem.request_focus(chat_keys::composer_id(m.scope, peer)));
+        ui.ctx().request_repaint();
+    } else if let Some(id) = reply {
+        m.text_selection.cancel_pending(peer);
         m.replies.insert(peer, id);
     }
     if let Some(way) = answered {
@@ -2022,12 +2120,13 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         double_click::handle(m, peer, index, &response, theme);
     }
     if let Some(id) = last
+        && !selection_owned
         && !m.away
         && ui.ctx().input(active_window)
     {
         m.request_read(peer, id, retry);
     }
-    if !m.away && ui.ctx().input(active_window) {
+    if !selection_owned && !m.away && ui.ctx().input(active_window) {
         m.read_missing(peer, retry);
     }
     if let Some(file) = save {
@@ -2240,7 +2339,26 @@ fn pane(
         .frame(frame)
         .show(ui, |ui| {
             let top = ui.available_rect_before_wrap().top();
-            if let Some(line) = m
+            if m.text_selection.has_pending(peer) {
+                let line = m
+                    .text_selection
+                    .preview(m, peer)
+                    .map(|text| format!("Цитата · {}", crate::model::short_line(text, 120)))
+                    .unwrap_or_else(|| "Цитата больше недоступна".to_owned());
+                let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+                ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Отменить").clicked() {
+                        m.text_selection.cancel_pending(peer);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(line).color(p.text))
+                                .truncate()
+                                .selectable(false),
+                        );
+                    });
+                });
+            } else if let Some(line) = m
                 .replies
                 .get(&peer)
                 .and_then(|id| reply_line(m, peer, *id, &p))
@@ -2388,7 +2506,17 @@ fn pane(
                     } else {
                         "Отправить"
                     };
-                    if icon(ui, Glyph::Send, action, false, p).clicked() {
+                    let quote_pending = m.text_selection.has_pending(peer);
+                    let send = ui
+                        .add_enabled_ui(!quote_pending, |ui| {
+                            icon(ui, Glyph::Send, action, false, p)
+                        })
+                        .inner;
+                    if quote_pending {
+                        send.on_disabled_hover_text(
+                            "Отправка цитат пока недоступна. Текст останется в поле.",
+                        );
+                    } else if send.clicked() {
                         m.request_send(peer);
                     }
                 });
@@ -2443,6 +2571,16 @@ pub fn render(
     p: Palette,
     wallpaper: &mut oblique_wallpaper::Wallpaper,
 ) -> Option<Route> {
+    // App resets drawn panes before this pass; the actual current pane is
+    // measured below. App logic separately requires the prior drawn pane.
+    reconcile_inline_copy(ui.ctx(), m, false);
+    let _inline_copy_frame = inline_buttons::CopyFrame::begin(
+        ui.ctx(),
+        m.auth == oblique_telegram::Auth::Authorized
+            && !p.streamer.on()
+            && !global_search::privacy_lost(ui.ctx())
+            && inline_copy_modal_free(m),
+    );
     // The editor can keep its widget focus after the window loses focus.
     // Discard late clipboard deliveries before shortcut handling and either
     // split pane. Space and Enter can also activate a focused button.
@@ -2465,6 +2603,17 @@ pub fn render(
         });
         false
     });
+    let mut text_state = std::mem::take(&mut m.text_selection);
+    if !active
+        || p.streamer.on()
+        || m.global_search.is_open()
+        || global_search::privacy_lost(ui.ctx())
+    {
+        text_state.revoke();
+    }
+    text_state.revalidate_pending(m);
+    text_state.begin_frame(ui.ctx());
+    m.text_selection = text_state;
     m.line.begin_frame();
     m.guard.enabled = s.paste_guard;
     m.enter_sends = s.enter_sends;
@@ -2499,7 +2648,9 @@ pub fn render(
     if let Some(cancel) = cancel {
         global_search::dispatch(m, p.streamer, cancel);
     }
-    let keys = if global_escape || m.global_search.is_open() {
+    let quote_escape =
+        !global_escape && !m.global_search.is_open() && m.text_selection.escape(ui.ctx());
+    let keys = if global_escape || quote_escape || m.global_search.is_open() {
         chat_keys::Navigation::default()
     } else {
         chat_keys::handle(ui.ctx(), m, compact)
@@ -2601,6 +2752,8 @@ pub fn render(
                     ui.label(RichText::new("Выберите чат").color(p.muted).size(17.));
                 });
             });
+        m.text_selection.revoke();
+        m.text_selection.finish_frame(ui.ctx());
         return route;
     };
     let split = ui.available_width() >= 720.;
@@ -2653,6 +2806,18 @@ pub fn render(
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
     }
+    if m.secondary.is_some() && !split {
+        // A physically absent split pane cannot keep a pending quote.
+        if m.secondary
+            .is_some_and(|peer| m.text_selection.has_pending(peer))
+        {
+            m.text_selection.revoke();
+        }
+    }
+    let mut text_state = std::mem::take(&mut m.text_selection);
+    text_state.revalidate_pending(m);
+    text_state.finish_frame(ui.ctx());
+    m.text_selection = text_state;
     route
 }
 
