@@ -119,11 +119,20 @@ fn a_covered_window_forgets_the_laid_out_text_and_then_rests() {
 }
 
 #[test]
-fn a_new_worker_starts_without_the_chats_closed_by_the_last_one() {
+fn a_closed_chat_stays_closed_until_a_new_worker_says_that_it_is_open() {
     let (_dir, mut lab) = stand();
-    let news = vec![(PEER, true)];
-    let scope = lab.app.model.scope;
-    lab.app.model.ingest(scope, tg::Event::Sharing(news));
+    let told = |lab: &mut Lab, closed| {
+        let news = tg::Event::Sharing(vec![(PEER, closed)]);
+        lab.app.model.ingest(lab.app.model.scope, news);
+    };
+    told(&mut lab, true);
     lab.app.worker_lost(&lab.ctx.clone(), tg::Failure::Stopped);
+    assert!(lab.app.model.closed_sharing.contains(&PEER));
+    told(&mut lab, false);
+    assert!(lab.app.model.closed_sharing.is_empty());
+    // It belongs to the account.
+    told(&mut lab, true);
+    let login = tg::Event::Auth(tg::Auth::Login);
+    lab.app.model.ingest(lab.app.model.scope, login);
     assert!(lab.app.model.closed_sharing.is_empty());
 }

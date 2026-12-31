@@ -277,6 +277,13 @@ Oblique сначала покажет адрес и спросит. Другие
 только для ответов на экране. Если запрос не удался, он повторит его позже.
 В пересланном разговоре над ответом стоит имя того, кто написал эти слова,
 а не того, кто их переслал.
+
+После такого перехода в углу чата появляется круглая кнопка: она возвращает
+к ответу, причём чат встаёт так же, как стоял. Из цепочки ответов можно
+вернуться по шагам. Если возвращаться некуда, та же кнопка ведёт к первому
+непрочитанному сообщению, а затем к последнему, и показывает число
+непрочитанных. С клавишей Ctrl она сразу ведёт вниз. До кнопки можно дойти
+клавишей Tab.
 Сообщение из другого чата или историю отсюда открыть нельзя: видно только
 то, что пришло вместе с ответом. Ответить с цитатой пока нельзя.
 
@@ -320,9 +327,10 @@ Oblique хранит загруженные фотографии только в
 Защищённое сообщение можно прочитать, но нельзя скопировать, переслать
 или добавить на снимок. То же касается всего личного чата, если вы или
 собеседник запретили копировать и пересылать сообщения. Oblique узнаёт
-об этом из события в чате и из подробностей о собеседнике. До этого текст
-в таком чате ещё можно скопировать, а перед пересылкой, снимком и загрузкой
-файла Oblique каждый раз спрашивает Telegram.
+об этом из события в чате, а если его нет среди загруженных сообщений, сам
+спрашивает Telegram сразу после открытия чата. Пока ответ не пришёл, текст
+ещё можно скопировать. Перед пересылкой, снимком и загрузкой файла Oblique
+спрашивает Telegram каждый раз.
 
 Сообщение с автоудалением исчезает из окна и из памяти Oblique в свой срок
 по часам Telegram, а пока они неизвестны, по часам компьютера. В автономном
@@ -820,7 +828,11 @@ Enter, shows that message and marks it for a moment. If it is not loaded yet,
 Oblique finds it with its neighbours and shows them above the conversation, in
 words only and without photos. An open search stays open. A deleted message is
 called so. In a forwarded conversation an answer names the first author of the
-words, not the person who forwarded them. Your own answer has the same place right after
+words, not the person who forwarded them. After such a jump a round button in the
+corner leads back to the answer, and the chat stands as it did. A chain of answers
+is walked back step by step. Without a way back the same button leads to the first
+unread message, then to the last one, and shows the number of unread messages.
+With Ctrl it leads down at once. Your own answer has the same place right after
 sending, and the line above the message field says what you are answering. For
 messages which are not loaded, Oblique asks Telegram for that line by itself, but
 only for the answers on the screen, and tries again later if this fails. A
@@ -847,8 +859,9 @@ middle as one short line, and rare ones are only called **Служебное с�
 One-time media, paid media, stories and restricted messages stay a neutral line.
 A protected message can be read, but not copied, forwarded or put into a
 snapshot. The same holds for a whole private chat in which you or the other
-person has forbidden it. Oblique learns this from the event in the chat and from
-the details of the person. Until then a text can still be copied there, while
+person has forbidden it. Oblique learns this from the event in the chat, or asks
+Telegram by itself right after the chat is opened. Until the answer comes a text
+can still be copied there, while
 forwarding, a snapshot and a file download ask Telegram each time. A message
 with an auto-delete timer leaves the window and the memory of Oblique in time,
 by Telegram's clock, or by the clock of the computer until Telegram's is known.

@@ -790,6 +790,49 @@ fn a_message_left_behind_in_its_chat_is_told() {
     assert_eq!(s.m.stored_composer(PEER), "два");
 }
 
+fn focus_field(s: &mut Stand, peer: PeerId) {
+    let id = composer_id(s.m.scope, peer);
+    s.ctx.memory_mut(|mem| mem.request_focus(id));
+    s.draw(vec![]);
+}
+
+/// The warning says that the text is still in its field.
+#[test]
+fn the_warning_goes_when_no_text_is_left_behind_any_more() {
+    let other = PeerId(2);
+    let left = || {
+        let mut s = stand(true, "");
+        for n in 2..=3 {
+            s.m.timelines.entry(PeerId(n)).or_default().passive = true;
+        }
+        s.two();
+        click_chat(&mut s, other, false);
+        s.staged("раз");
+        s.draw(vec![]);
+        assert!(s.m.notice.is_some());
+        s
+    };
+    // The person takes it back.
+    let mut s = left();
+    click_chat(&mut s, PEER, false);
+    focus_field(&mut s, PEER);
+    s.draw(vec![press(Key::A, CTRL)]);
+    s.draw(vec![text("Д")]);
+    assert!(s.m.notice.is_some());
+    s.draw(vec![press(Key::Backspace, Modifiers::NONE)]);
+    assert_eq!((s.m.composer(PEER), &s.m.notice), ("", &None));
+
+    // Two chats, and one of them is settled.
+    let mut s = left();
+    s.m.next_sends.lab_left(PeerId(3));
+    focus_field(&mut s, other);
+    s.m.update_composer(&s.ctx.clone(), PEER, String::new());
+    assert!(s.m.notice.is_some());
+    s.m.update_composer(&s.ctx.clone(), PeerId(3), "а".into());
+    s.m.update_composer(&s.ctx.clone(), PeerId(3), String::new());
+    assert!(s.m.notice.is_none());
+}
+
 /// Silent first, then an impatient Enter for the same text.
 #[test]
 fn an_impatient_enter_keeps_a_silent_press_silent() {
@@ -966,4 +1009,24 @@ fn the_warning_goes_when_the_message_has_been_sent() {
         s.m.notice.is_none(),
         "the message is there, and the screen denies it"
     );
+}
+
+#[test]
+fn the_warning_stays_when_another_chat_sends() {
+    let mut s = stand(true, "");
+    let other = PeerId(2);
+    s.m.timelines.entry(other).or_default().passive = true;
+    s.two();
+    click_chat(&mut s, other, false);
+    s.staged("раз");
+    s.draw(vec![]);
+    let warning = s.m.notice.clone();
+    assert!(warning.is_some());
+    let id = composer_id(s.m.scope, other);
+    s.ctx.memory_mut(|mem| mem.request_focus(id));
+    s.draw(vec![]);
+    s.type_and_send("привет");
+    s.draw(vec![]);
+    assert_eq!(s.m.composer(PEER), "два");
+    assert_eq!(s.m.notice, warning);
 }

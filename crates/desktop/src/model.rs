@@ -147,6 +147,8 @@ pub struct Timeline {
     history_request: u64,
     history_followups: u8,
     pub(crate) older: crate::chats::older::Older,
+    /// The answers from which the person has gone up to other messages.
+    pub(crate) returns: crate::chats::corner::Returns,
     pub end: bool,
     pub passive: bool,
     pub restore_cursor: Option<usize>,
@@ -1178,7 +1180,7 @@ impl Model {
         };
         let text = self.composer(peer).to_owned();
         self.next_sends.forget(peer);
-        self.drop_advice(next_send::LEFT);
+        self.made_up(peer);
         self.next_request += 1;
         let request = self.next_request;
         let reply_to = self.replies.get(&peer).copied();
@@ -1235,6 +1237,9 @@ impl Model {
             // The first persistent text stays in drafts until staging. Its
             // identity is independent of the bytes typed into the next field.
             submitted.replaced = !submitted.persistent || self.resume.view.second(peer).is_some();
+        }
+        if self.composer(peer).trim().is_empty() {
+            self.made_up(peer);
         }
     }
     pub fn read_failed(&self, peer: PeerId) -> bool {
@@ -1477,9 +1482,15 @@ impl Model {
     }
 
     /// What a worker tells only when it changes. Another worker begins anew.
+    /// A chat which was closed for sharing stays so until it says otherwise.
     pub(crate) fn forget_facts(&mut self) {
-        self.closed_sharing.clear();
         self.sounds.clear();
+    }
+
+    /// Another account begins, or nobody is signed in.
+    pub(crate) fn forget_account_facts(&mut self) {
+        self.forget_facts();
+        self.closed_sharing.clear();
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1498,7 +1509,7 @@ impl Model {
             Event::Auth(auth) => {
                 if auth == Auth::Login {
                     // The worker forgets them too. They outlive a connection.
-                    self.forget_facts();
+                    self.forget_account_facts();
                 }
                 if auth != Auth::Authorized {
                     self.sync_delayed = false;

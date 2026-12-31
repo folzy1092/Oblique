@@ -44,7 +44,7 @@ pub(crate) struct Account {
     pub(crate) wanted: Arc<watch::Sender<Vec<crate::WantedPicture>>>,
     pub(crate) link: Arc<watch::Sender<Link>>,
     pub(crate) clock: crate::ServerClock,
-    sharing: crate::sharing::Loaded,
+    pub(crate) sharing: crate::sharing::Loaded,
     sounds: crate::sounds::Loaded,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -138,6 +138,8 @@ enum Input {
     Update(Box<UpdatesLike>),
     /// Other chats are on the screen now.
     Shown,
+    /// Time to read the full record of this person.
+    Record(PeerId),
     Deadline,
 }
 
@@ -672,6 +674,11 @@ impl<'a> Connected<'a> {
         } else {
             self.refresh
         };
+        let record = self.unread_record().filter(|_| commands.is_empty());
+        let record = async {
+            wait_until(record.map(|(_, at)| at)).await;
+            record.map(|(peer, _)| peer)
+        };
         let later = &mut self.later;
         let command = async {
             loop {
@@ -700,6 +707,7 @@ impl<'a> Connected<'a> {
             }).ok_or(Failure::Stopped),
             received = self.wire.next() => received.map(|x| Input::Update(Box::new(x))),
             Ok(()) = self.presence.shown.changed() => Ok(Input::Shown),
+            Some(peer) = record => Ok(Input::Record(peer)),
             _ = wait_until(deadline) => Ok(Input::Deadline),
         }
     }
@@ -855,8 +863,42 @@ impl<'a> Connected<'a> {
                 Some(event) => self.account.emit(event).await,
                 None => Ok(()),
             },
+            Input::Record(peer) => self.record(peer).await,
             Input::Deadline if self.auth == Auth::Qr => self.renew_qr().await,
             Input::Deadline => self.sync().await,
+        }
+    }
+
+    /// Whether an open private chat may be copied stands only in the full
+    /// record of the person, and nobody has read that yet.
+    fn unread_record(&self) -> Option<(PeerId, Instant)> {
+        if self.auth != Auth::Authorized || self.outbox.check_wait().is_err() {
+            return None;
+        }
+        let owner = self.wire.session.owner().ok()?;
+        let known = |peer: PeerId| Some(peer.0) == owner || self.account.sharing.knows(peer);
+        self.presence.unread(known)
+    }
+
+    /// As the reference does with every chat which is opened. Nobody has asked
+    /// for it, so a refusal is not told.
+    async fn record(&mut self, peer: PeerId) -> Result<(), Failure> {
+        self.presence.asked.insert(peer);
+        let open = Arc::new(());
+        let ticket = Arc::downgrade(&open);
+        let read = crate::profile::read(&self.wire, peer, 0, &ticket);
+        let read = tokio::time::timeout(crate::profile::QUIET_LIMIT, read).await;
+        let answer = read.unwrap_or(Err(Failure::Timeout));
+        self.visits().await?;
+        match answer {
+            Err(Failure::FloodWait(seconds)) => {
+                // The limit in memory holds anyway.
+                let _ = self.scoped_wait(seconds, None);
+                Ok(())
+            }
+            Err(Failure::UnknownPeer | Failure::Denied) => Ok(()),
+            Err(error) if !passing(error) => Err(error),
+            _ => Ok(()),
         }
     }
 

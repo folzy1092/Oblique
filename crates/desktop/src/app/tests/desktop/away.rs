@@ -461,3 +461,48 @@ fn a_second_break_in_the_middle_of_the_list_counts_no_chat_twice() {
     }
     assert_eq!(numbers, [12, 12, 7, 7, 7]);
 }
+
+/// The person has read or thrown away the notification of a chat which is
+/// closed for sharing. After a new connection somebody writes there again.
+#[test]
+fn a_closed_chat_keeps_its_words_after_a_new_connection() {
+    let mut texts = vec![];
+    for new_connection in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lab = lab(&temp);
+        seen(&mut lab);
+        let stand = Stand::attach(&mut lab);
+        let peer = PeerId(2);
+        deliver(&mut lab, Update::Sharing(vec![(peer, true)]));
+        let id = write(&mut lab, peer);
+        ripen();
+        unseen(&mut lab, Unseen::Hidden);
+        let told = stand.take();
+        let Some(Told::Show(first)) = told.into_iter().find(|t| matches!(t, Told::Show(_))) else {
+            panic!("nothing shown");
+        };
+        texts.push(first.words.text.clone());
+        stand.send(Signal::Dismissed(first.key, first.turn));
+        unseen(&mut lab, Unseen::Hidden);
+        if new_connection {
+            let mut dialogs = lab.app.model.dialogs[..10].to_vec();
+            let mine = dialogs.iter_mut().find(|d| d.peer == peer).unwrap();
+            (mine.top_message, mine.unread) = (id, 1);
+            let ctx = lab.ctx.clone();
+            lab.app.worker_lost(&ctx, Failure::Stopped);
+            unseen(&mut lab, Unseen::Hidden);
+            deliver(&mut lab, Update::Auth(Auth::Authorized));
+            deliver(&mut lab, page(dialogs, false));
+            unseen(&mut lab, Unseen::Hidden);
+        }
+        write(&mut lab, peer);
+        ripen();
+        unseen(&mut lab, Unseen::Hidden);
+        for told in stand.take() {
+            if let Told::Show(notice) = told {
+                texts.push(format!("{new_connection}: {}", notice.words.text));
+            }
+        }
+    }
+    assert!(texts.iter().all(|t| !t.contains("Проверка")), "{texts:?}");
+}

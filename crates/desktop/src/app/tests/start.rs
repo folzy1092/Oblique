@@ -315,10 +315,8 @@ fn the_way_to_the_import_closes_the_connection_and_brings_it_back() {
     lab.app.model.drafts.clear();
     lab.app.model.draft_changed = false;
 
-    lab.app.model.closed_sharing.insert(tg::PeerId(1));
     lab.click(CLOSE);
     wait_for_slot(&mut lab);
-    assert!(lab.app.model.closed_sharing.is_empty());
     assert!(lab.app.page == Page::Wizard && lab.app.client.is_none());
     assert_eq!(lab.app.model.auth, Auth::Offline);
     for _ in 0..40 {
@@ -335,6 +333,8 @@ fn the_way_to_the_import_closes_the_connection_and_brings_it_back() {
     lab.app.go(Page::Settings);
     lab.click("Отключиться от сети");
     lab.app.go(Page::Settings);
+    // The answer of the worker adds this line and moves everything below it.
+    lab.wait_for_labels("Закрыть подключение и изменить", &[(CLOSE, 1)]);
     lab.click(CLOSE);
     wait_for_slot(&mut lab);
     assert_eq!(lab.app.page, Page::Wizard);

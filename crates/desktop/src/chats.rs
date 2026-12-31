@@ -3,6 +3,7 @@ mod bubbles;
 mod calls;
 mod chat_menu;
 pub(crate) mod content;
+pub(crate) mod corner;
 mod details;
 pub(crate) use details::forget_filter;
 mod dialog_mute;
@@ -1075,18 +1076,31 @@ fn header_click() -> egui::Id {
     egui::Id::unique("history-header-click")
 }
 
+/// Where a series of quick clicks has begun.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Series {
+    Header,
+    /// Each of them is a step of its own there.
+    Corner,
+}
+
+fn moved_by_click(ui: &Ui, series: Series) {
+    let now = ui.input(|i| i.time);
+    ui.data_mut(|d| d.insert_temp(header_click(), (now, series)));
+}
+
 /// A click on a header can move the history. The second click of the same
 /// gesture would then hit whatever is under the pointer now.
-fn header_echo(ui: &Ui) -> bool {
+fn header_echo(ui: &Ui) -> Option<Series> {
     let now = ui.input(|i| i.time);
-    let last = ui.data(|d| d.get_temp::<f64>(header_click()));
+    let last = ui.data(|d| d.get_temp::<(f64, Series)>(header_click()));
     let delay = ui.options(|o| o.input_options.max_double_click_delay);
-    let echo = last.is_some_and(|at| now - at < delay);
+    let (_, series) = last.filter(|(at, _)| now - at < delay)?;
     // An impatient person clicks more than twice.
-    if echo && ui.input(|i| i.pointer.primary_clicked()) {
-        ui.data_mut(|d| d.insert_temp(header_click(), now));
+    if ui.input(|i| i.pointer.primary_clicked()) {
+        moved_by_click(ui, series);
     }
-    echo
+    Some(series)
 }
 
 fn found_row(scope: Scope, peer: PeerId) -> egui::Id {
@@ -1113,11 +1127,18 @@ fn reply_line(m: &Model, peer: PeerId, id: MessageId, p: &Palette) -> Option<Str
 }
 
 /// A person has chosen the header of an answer.
-fn show_answered(ctx: &egui::Context, m: &mut Model, peer: PeerId, id: MessageId) {
+fn show_answered(
+    ctx: &egui::Context,
+    m: &mut Model,
+    peer: PeerId,
+    (answer, id): (MessageId, MessageId),
+    room: corner::Room,
+) {
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
     if t.has(id) {
+        t.leave_answer(answer, id, room);
         show_row(ctx, t, m.scope, peer, id);
     } else if matches!(t.original(id), Original::Gone(_)) {
         m.say(crate::model::answered::GONE);
@@ -1143,7 +1164,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     // A public link names the chat.
     let link = (!hide.name && !hide.text)
         .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
-    let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
+    let unread = dialog.filter(|d| d.unread > 0);
+    let read = unread.map(|d| d.read_inbox_max_id);
+    let count = unread.and_then(|d| crate::model::unread_label(d, theme.disable_number_rounding));
     let title = person(m, peer);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
     if m.timelines
@@ -1156,10 +1179,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         return;
     };
     let now = ui.input(|i| i.time);
-    let echo = header_echo(ui);
+    let series = header_echo(ui);
+    let echo = series.is_some();
     let mut jump = None;
     if chat_keys::search_open(ui.ctx(), m.scope, peer) || t.search.answered() {
-        t.passive = true;
+        t.passive = !t.returns.arriving;
         match find::panel(ui, t, m.scope, peer, p, can_copy, hide.text) {
             Some(find::Pick::Jump(id)) => jump = Some(id),
             Some(find::Pick::Request(action)) => {
@@ -1246,6 +1270,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     };
     #[cfg(not(feature = "lab"))]
     let zone = jiff::tz::TimeZone::system();
+    let first_unread = read.and_then(|read| markers::first_unread(&t.rows, read, t.end));
     let rows = row::Rows {
         peer,
         reactions: direct,
@@ -1255,7 +1280,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         bubble_width,
         markers: markers::Markers {
             complete: t.end,
-            unread: read.and_then(|read| markers::first_unread(&t.rows, read, t.end)),
+            unread: first_unread,
             zone: &zone,
             palette: p,
         },
@@ -1478,8 +1503,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 let header = ui.interact(link.rect, id, sense);
                 header.widget_info(|| egui::WidgetInfo::labeled(role, true, link.label));
                 if chosen(&header) && !menu {
-                    ui.data_mut(|d| d.insert_temp(header_click(), now));
-                    answered = link.to;
+                    moved_by_click(ui, Series::Header);
+                    answered = link.to.map(|to| (message.id, to));
                 }
                 match link.to {
                     Some(_) => header.on_hover_cursor(egui::CursorIcon::PointingHand),
@@ -1761,6 +1786,43 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             t.anchor = visible;
         }
     }
+    let view = corner::View {
+        id: egui::Id::unique(("history-corner", m.scope, peer)),
+        area: scroll.inner_rect,
+        y,
+        content: scroll.content_size.y,
+        unread: first_unread,
+        count: count.as_deref(),
+        width: bubble_width,
+        deaf: series == Some(Series::Header) || menu,
+    };
+    let room = corner::Room {
+        width: bubble_width,
+        height: view.area.height(),
+    };
+    t.returns.arriving &= t.restore;
+    if let Some(way) = corner::show(ui, t, &view, &p) {
+        match way {
+            corner::Way::Back(back) => {
+                show_row(ui.ctx(), t, m.scope, peer, back.answer);
+                t.go_back(back, room);
+            }
+            corner::Way::Unread(id) => {
+                t.leave_context();
+                t.begin_at(id);
+            }
+            corner::Way::End => {
+                t.leave_context();
+                t.go_to_end();
+            }
+        }
+        // Whoever asks for the new messages reads them.
+        t.activate_history();
+        t.returns.arriving = true;
+        // Another row can lie under the pointer now.
+        moved_by_click(ui, Series::Corner);
+        ui.ctx().request_repaint();
+    }
     let older = older::wanted(ui, t, &scroll, wheel);
     if older {
         m.request_history(peer);
@@ -1768,8 +1830,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     if let Some(id) = reply {
         m.replies.insert(peer, id);
     }
-    if let Some(id) = answered {
-        show_answered(ui.ctx(), m, peer, id);
+    if let Some(way) = answered {
+        show_answered(ui.ctx(), m, peer, way, room);
     }
     wanted.extend(m.replies.get(&peer));
     wanted.extend(m.send_requested.get(&peer).and_then(|sent| sent.reply));

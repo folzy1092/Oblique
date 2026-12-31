@@ -232,6 +232,11 @@ impl Loads {
         Instant::now()
     }
 
+    #[cfg(all(test, feature = "lab"))]
+    pub fn drawn(&self) -> usize {
+        self.photos.len()
+    }
+
     /// How many answers have come.
     #[cfg(all(test, feature = "lab"))]
     pub fn answered(&self) -> u32 {

@@ -319,6 +319,56 @@ async fn many_lost_answers_do_not_end_the_loading() {
     run(answer, ui).await;
 }
 
+/// A late answer is no longer on its way, so another lost one can follow.
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_makes_room_for_the_next_lost_one() {
+    let answer = |call: &[u8]| match asked_photo(call) {
+        1 | 2 => (30_000, Err(later())),
+        3 | 4 => (10_000_000, Err(later())),
+        _ => (100, good(call, 1000)),
+    };
+    let ui = async |w: &mut Window| {
+        for pair in [[1, 2], [3, 4]] {
+            w.want(&pair.map(|id| want(id, 1000)));
+            w.rest(12).await;
+        }
+        w.want(&[want(5, 1000)]);
+        let start = Now::now();
+        assert!(w.picture().await.1.is_ok());
+        assert!(start.elapsed() < Duration::from_secs(12));
+    };
+    run(answer, ui).await;
+}
+
+/// Whatever was lost on the last connection takes nothing from a new one.
+#[tokio::test(start_paused = true)]
+async fn a_new_connection_owes_no_lost_answers() {
+    let answer = |call: &[u8]| match asked_photo(call) {
+        1..=4 => (10_000_000, Err(later())),
+        _ => (100, good(call, 1000)),
+    };
+    let ui = async |w: &mut Window| {
+        w.want(&[want(1, 1000), want(2, 1000)]);
+        w.rest(1).await;
+        w.want(&[]);
+        w.rest(12).await;
+        for (command, state) in [
+            (Command::Disconnect, Auth::Offline),
+            (Command::Connect, Auth::Authorized),
+        ] {
+            w.submit(command);
+            while !matches!(w.events.recv().await, Some(Event::Auth(now)) if now == state) {}
+        }
+        w.want(&[want(3, 1000), want(4, 1000)]);
+        w.rest(1).await;
+        w.want(&[want(5, 1000)]);
+        let start = Now::now();
+        assert!(w.picture().await.1.is_ok());
+        assert!(start.elapsed() < Duration::from_secs(12));
+    };
+    run(answer, ui).await;
+}
+
 /// The person scrolls while a good connection becomes a bad one.
 #[tokio::test(start_paused = true)]
 async fn a_command_is_answered_when_a_fast_connection_becomes_slow() {

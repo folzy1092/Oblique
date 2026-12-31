@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A press for sending behind a message which is still being prepared. It
 //! belongs to one text with its choices, and it is used up or lost.
-use super::{HashMap, Model, PeerId};
+use super::{HashMap, HashSet, Model, PeerId};
 use crate::paste_guard::Prompt;
 
 #[derive(Default)]
-pub(crate) struct NextSends(HashMap<PeerId, NextSend>);
+pub(crate) struct NextSends(
+    HashMap<PeerId, NextSend>,
+    /// The chats whose texts have been left behind, by `LEFT`.
+    HashSet<PeerId>,
+);
 
 struct NextSend {
     prompt: Prompt,
@@ -31,6 +35,11 @@ impl NextSends {
         self.0.remove(&peer);
     }
 
+    #[cfg(test)]
+    pub(crate) fn lab_left(&mut self, peer: PeerId) {
+        self.1.insert(peer);
+    }
+
     pub(super) fn staged(&mut self, peer: PeerId, request: u64) {
         if let Some(next) = self.0.get_mut(&peer)
             && next.after == Some(request)
@@ -41,6 +50,15 @@ impl NextSends {
 }
 
 impl Model {
+    /// The message which has been left behind is on its way now, or the person
+    /// has taken it back.
+    pub(super) fn made_up(&mut self, peer: PeerId) {
+        let left = &mut self.next_sends.1;
+        if left.remove(&peer) && left.is_empty() {
+            self.drop_advice(LEFT);
+        }
+    }
+
     /// True if the press has to wait. Another one for the same text takes
     /// its place, so that both of them send it once.
     pub(super) fn send_later(&mut self, peer: PeerId, force_silent: bool) -> bool {
@@ -76,6 +94,7 @@ impl Model {
                 || !next.prompt.unchanged(self)
             {
                 if next.prompt.left(self) {
+                    self.next_sends.1.insert(peer);
                     self.warn(LEFT);
                 }
                 continue;

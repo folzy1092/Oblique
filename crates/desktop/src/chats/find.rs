@@ -150,7 +150,7 @@ pub(super) fn panel(
                 }
             });
     });
-    if super::header_echo(ui) {
+    if super::header_echo(ui).is_some() {
         return None;
     }
     // An answered message can stand in front of the results of a search.
