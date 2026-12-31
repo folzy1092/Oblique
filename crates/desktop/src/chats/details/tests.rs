@@ -351,7 +351,10 @@ fn compact_and_split_titles_open_the_matching_modal_and_escape_restores_focus() 
             (m.primary, m.secondary),
             (Some(FIRST), split.then_some(SECOND))
         );
-        assert!(ctx.memory(|mem| mem.has_focus(opener)));
+        for _ in 0..3 {
+            draw(&ctx, &mut m, &mut s, size, vec![]);
+        }
+        assert!(ctx.memory(|mem| mem.has_focus(opener)), "{title}");
         assert!(m.timelines.values().all(|t| t.passive));
     }
 }
