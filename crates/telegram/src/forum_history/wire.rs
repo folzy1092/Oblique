@@ -5,7 +5,8 @@
 //! cache writes, generic Message events, read ACKs, pts changes or mutations.
 use crate::forum_history::{PAGE_SIZE, Page, PageKey, Row, Target, valid_body};
 use crate::{
-    Failure, GroupAction, GroupInfo, GroupKind, PeerId, Scope, actions, chats, wire::Wire,
+    Failure, GroupAction, GroupInfo, GroupKind, PeerId, Scope, actions, chats,
+    wire::{CheckedReadError, Wire},
 };
 use grammers_client::tl::{enums as e, functions as f, types as t};
 use std::{sync::Weak, time::Duration};
@@ -98,11 +99,15 @@ async fn preflight(
 ) -> Result<(), Failure> {
     gate(wire, owner, ticket).await?;
     let e::messages::ForumTopics::Topics(found) = wire
-        .checked(&f::messages::GetForumTopicsById {
+        .checked_read_origin(&f::messages::GetForumTopicsById {
             peer: input,
             topics: vec![target.topic],
         })
-        .await?;
+        .await
+        .map_err(|error| match error {
+            CheckedReadError::Transport(error) => error,
+            CheckedReadError::Payload(_) => Failure::Changed,
+        })?;
     // Known restriction remains binding even if the initiating panel closed.
     verify_topic(target, &found).map_err(|e| {
         if e == Failure::Protocol {
@@ -269,7 +274,7 @@ pub(crate) async fn fetch(
         preflight(wire, input.clone(), key.target, owner, ticket).await?;
         gate(wire, owner, ticket).await?;
         let found = wire
-            .checked(&f::messages::GetReplies {
+            .checked_read_origin(&f::messages::GetReplies {
                 peer: input.clone(),
                 msg_id: key.target.topic,
                 offset_id: key.before,
@@ -280,7 +285,11 @@ pub(crate) async fn fetch(
                 min_id: 0,
                 hash: 0,
             })
-            .await?;
+            .await
+            .map_err(|error| match error {
+                CheckedReadError::Transport(error) => error,
+                CheckedReadError::Payload(_) => Failure::Changed,
+            })?;
         // Validate restrictions on returned channel evidence even for a dead ticket.
         let page = project(key, channel, found).map_err(|e| {
             if e == Failure::Protocol {

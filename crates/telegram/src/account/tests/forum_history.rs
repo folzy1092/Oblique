@@ -581,3 +581,41 @@ async fn live_topic_edit_and_create_revoke_only_loaded_forum_without_rpc() {
         );
     }
 }
+
+#[tokio::test]
+async fn malformed_success_is_scoped_but_raw_transport_remains_protocol() {
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let k = key();
+    let lease = Arc::new(());
+    for (script, expected) in [
+        (vec![(META, Ok(vec![1, 2, 3]))], Failure::Changed),
+        (
+            vec![(META, Ok(good_meta())), (HISTORY, Ok(vec![1, 2, 3]))],
+            Failure::Changed,
+        ),
+        (
+            vec![
+                (META, Ok(good_meta())),
+                (HISTORY, Ok(history(vec![row(29, TOPIC).into()], 1))),
+                (META, Ok(vec![1, 2, 3])),
+            ],
+            Failure::Changed,
+        ),
+        (
+            vec![(META, Err(RpcFailure::Other(Failure::Protocol)))],
+            Failure::Protocol,
+        ),
+        (
+            vec![
+                (META, Ok(good_meta())),
+                (HISTORY, Err(RpcFailure::Other(Failure::Protocol))),
+            ],
+            Failure::Protocol,
+        ),
+    ] {
+        let c = live(&a, scripted(script)).await;
+        assert!(
+            matches!(crate::forum_history_wire::fetch(&c.wire, k.target.scope, k, (PEER, &forum()), &Arc::downgrade(&lease)).await, Err(error) if error == expected)
+        );
+    }
+}

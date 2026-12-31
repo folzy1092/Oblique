@@ -13,7 +13,7 @@ use crate::chats;
 use crate::forum_topics::{
     MAX_PAGE_ROWS, PageKey, TopicCursor, TopicItem, TopicPage, TopicRow, ordinary_channel_id,
 };
-use crate::wire::Wire;
+use crate::wire::{CheckedReadError, Wire};
 use crate::{Failure, GroupAction, GroupInfo, GroupKind, PeerId, Scope};
 
 const AUX_LIMIT: usize = 512;
@@ -72,7 +72,7 @@ pub(crate) async fn fetch(
             return Err(Failure::UnknownPeer);
         }
         let e::messages::ForumTopics::Topics(found) = wire
-            .checked(&f::messages::GetForumTopics {
+            .checked_read_origin(&f::messages::GetForumTopics {
                 peer: input,
                 q: None,
                 offset_date: key.cursor.offset_date,
@@ -80,7 +80,11 @@ pub(crate) async fn fetch(
                 offset_topic: key.cursor.offset_topic,
                 limit: MAX_PAGE_ROWS as i32,
             })
-            .await?;
+            .await
+            .map_err(|error| match error {
+                CheckedReadError::Transport(error) => error,
+                CheckedReadError::Payload(_) => Failure::Changed,
+            })?;
         // Negative evidence is binding even if the initiating panel closed.
         // Never publish titles over an unprocessed update or changed owner.
         if found.chats.len() <= AUX_LIMIT {
@@ -97,7 +101,7 @@ pub(crate) async fn fetch(
     .await
 }
 
-fn check_evidence(chats: &[e::Chat], channel: i64) -> Result<(), Failure> {
+fn check_evidence(chats: &[e::Chat], channel: i64) -> Result<bool, Failure> {
     // Incidental objects from other peers never grant or revoke access here;
     // a conflicting/min/protected target cannot be used to publish old grants.
     let mut matched = false;
@@ -122,7 +126,7 @@ fn check_evidence(chats: &[e::Chat], channel: i64) -> Result<(), Failure> {
     if duplicate {
         return Err(Failure::Changed);
     }
-    Ok(())
+    Ok(matched)
 }
 
 fn tail_cursor(
@@ -174,7 +178,9 @@ fn project(key: PageKey, raw: i64, found: t::messages::ForumTopics) -> Result<To
         return Err(Failure::Protocol);
     }
     // A definite scoped refusal overrides an unusable count or cursor.
-    check_evidence(&found.chats, raw)?;
+    if !check_evidence(&found.chats, raw)? {
+        return Err(Failure::Changed);
+    }
     if found.count < 0
         || found.topics.len() > MAX_PAGE_ROWS
         || found.messages.len() > AUX_LIMIT
@@ -326,13 +332,25 @@ mod tests {
         }
     }
 
+    fn channel() -> e::Chat {
+        let mut bare = vec![0; 8];
+        bare.extend_from_slice(&RAW.to_le_bytes());
+        bare.extend_from_slice(&"fixture forum".to_owned().to_bytes());
+        bare.extend_from_slice(&e::ChatPhoto::Empty.to_bytes());
+        bare.extend_from_slice(&1_i32.to_le_bytes());
+        let mut channel = t::Channel::from_bytes(&bare).unwrap();
+        channel.megagroup = true;
+        channel.forum = true;
+        channel.into()
+    }
+
     fn packet(topics: Vec<e::ForumTopic>) -> t::messages::ForumTopics {
         t::messages::ForumTopics {
             order_by_create_date: false,
             count: 200,
             topics,
             messages: vec![],
-            chats: vec![],
+            chats: vec![channel()],
             users: vec![],
             pts: 1,
         }
@@ -471,7 +489,7 @@ mod tests {
             title: "fixture".into(),
         }
         .into();
-        assert!(check_evidence(&[forbidden(RAW + 1), basic], RAW).is_ok());
+        assert_eq!(check_evidence(&[forbidden(RAW + 1), basic], RAW), Ok(false));
     }
 
     async fn fixture(script: Script) -> Wire {
@@ -628,10 +646,47 @@ mod tests {
         channel.megagroup = true;
         channel.forum = true;
         let object: e::Chat = channel.into();
-        assert!(check_evidence(&[object.clone()], RAW).is_ok());
+        assert_eq!(check_evidence(&[object.clone()], RAW), Ok(true));
         assert_eq!(
             check_evidence(&[object.clone(), object], RAW),
             Err(Failure::Changed)
         );
+    }
+
+    #[tokio::test]
+    async fn malformed_or_missing_or_duplicate_evidence_never_publishes_topics() {
+        use crate::wire::RpcFailure;
+        let mut missing = packet(vec![topic(2).into()]);
+        missing.count = 1;
+        missing.chats.clear();
+        let mut duplicate = packet(vec![topic(2).into()]);
+        duplicate.count = 1;
+        duplicate.chats.push(channel());
+        for (response, expected) in [
+            (Ok(vec![1, 2, 3]), Failure::Changed),
+            (
+                Ok(e::messages::ForumTopics::Topics(missing).to_bytes()),
+                Failure::Changed,
+            ),
+            (
+                Ok(e::messages::ForumTopics::Topics(duplicate).to_bytes()),
+                Failure::Changed,
+            ),
+            (Err(RpcFailure::Other(Failure::Protocol)), Failure::Protocol),
+        ] {
+            let response = RefCell::new(Some(response));
+            let wire = fixture(Box::new(move |_| {
+                response
+                    .borrow_mut()
+                    .take()
+                    .expect("only one directory RPC")
+            }))
+            .await;
+            let k = key();
+            let lease = Arc::new(());
+            assert!(
+                matches!(fetch(&wire, k.scope, k, (PEER, &forum()), &Arc::downgrade(&lease)).await, Err(error) if error == expected)
+            );
+        }
     }
 }

@@ -18,8 +18,7 @@ fn key() -> PageKey {
     }
 }
 
-fn forum_dialog(protected: bool) -> Vec<u8> {
-    let mut p = paging::slice(1..=1);
+fn forum_channel(protected: bool) -> t::Channel {
     let mut bare = vec![0; 8];
     bare.extend_from_slice(&RAW.to_le_bytes());
     bare.extend_from_slice(&"Test forum".to_owned().to_bytes());
@@ -30,6 +29,12 @@ fn forum_dialog(protected: bool) -> Vec<u8> {
     chat.forum = true;
     chat.noforwards = protected;
     chat.access_hash = Some(7);
+    chat
+}
+
+fn forum_dialog(protected: bool) -> Vec<u8> {
+    let mut p = paging::slice(1..=1);
+    let chat = forum_channel(protected);
     p.chats.push(chat.into());
     let e::Dialog::Dialog(dialog) = &mut p.dialogs[0] else {
         panic!()
@@ -48,7 +53,7 @@ fn empty_topics(count: i32) -> Vec<u8> {
         order_by_create_date: false,
         topics: vec![],
         messages: vec![],
-        chats: vec![],
+        chats: vec![forum_channel(false).into()],
         users: vec![],
         pts: 1,
     })
