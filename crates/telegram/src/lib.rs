@@ -62,6 +62,7 @@ mod poll_state;
 mod polls;
 pub use polls::PollView;
 pub mod profile;
+pub mod quote_reply_state;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 pub use server_clock::ServerClock;
