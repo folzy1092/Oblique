@@ -84,6 +84,10 @@ impl Model {
     /// The messages have gone, because the server said so or because their time
     /// has come. The second also happens without a connection.
     pub(super) fn remove_messages(&mut self, peer: Option<PeerId>, ids: Vec<MessageId>) {
+        if let Some(cancel) = self.global_search.deleted(self.scope, peer, &ids) {
+            let streamer = crate::streamer::Streamer::default();
+            crate::chats::global_search::dispatch(self, streamer, cancel);
+        }
         self.folders.plan.deleted(peer, &ids);
         self.pairs.revoke(peer, Some(&ids));
         let active: Vec<_> = self
@@ -120,7 +124,7 @@ impl Model {
             .as_ref()
             .is_some_and(|v| applies(v.peer) && deleted(&v.id))
         {
-            self.change = None;
+            crate::actions::lost(self);
         }
         // Only the server's total can contain a message which was never loaded
         // or delivered here. Before the lines below forget what they knew.
@@ -149,7 +153,7 @@ impl Model {
                 }
             }
         }
-        let mut closed = false;
+        let mut closed = Vec::new();
         for (&id, timeline) in &mut self.timelines {
             if applies(id) {
                 if let Some(&index) = self.indices.get(&id) {
@@ -165,13 +169,13 @@ impl Model {
                     timeline.remove_rows(&ids, None, &mut self.recent);
                 }
                 timeline.lose_answered(&ids);
-                let read = [self.primary, self.secondary].contains(&Some(id));
-                closed |= timeline.remove_matches(|m| deleted(&m.id)) && read;
+                if timeline.remove_matches(|m| deleted(&m.id)) {
+                    closed.push(id);
+                }
             }
         }
-        // A warning is more important.
-        if closed && !(self.error && self.notice.is_some()) {
-            self.say(super::answered::GONE);
+        for id in closed {
+            self.say_gone(id);
         }
         // Loaded rows are already marked removed. A live delivery can also
         // have advanced a chat that was never opened or has been evicted.

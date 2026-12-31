@@ -2,8 +2,9 @@
 //! Older messages come while the person scrolls up. Nothing else asks for
 //! them: neither a page which has just arrived nor an idle pane near the top.
 use super::Palette;
-use crate::model::{Timeline, held::OFFLINE};
+use crate::model::{Timeline, held::Waits};
 use eframe::egui::{self, Align, Layout, Rect, Sense, Ui, UiBuilder, scroll_area, vec2};
+use std::time::Instant;
 
 /// The reference asks for the next page three screens before the first row.
 const SCREENS: f32 = 3.;
@@ -16,6 +17,8 @@ pub struct Older {
     /// The last request has failed. Only the button asks again.
     pub(crate) failed: bool,
     row: bool,
+    /// The history was drawn without that row.
+    pub(crate) bare: bool,
     offset: f32,
     dragged: bool,
     bar: bool,
@@ -28,22 +31,18 @@ impl Older {
     }
 }
 
-/// Why nothing older can be asked at the moment.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Waits {
-    No,
-    /// The connection is back, but it has not described the chat yet.
-    Chat,
-    Connection,
-}
-
 /// The way for the keyboard and after a failure. True asks for a page.
-pub(super) fn row(ui: &mut Ui, t: &mut Timeline, p: Palette, waits: Waits) -> bool {
-    let renew = t.older.failed && (t.renewal.is_some() || waits == Waits::Chat);
+pub(super) fn row(ui: &mut Ui, t: &mut Timeline, p: Palette, waits: Option<Waits>) -> bool {
+    let renew = t.halted() || t.older.failed && waits == Some(Waits::Chat);
+    let hole = t.hole_above(Instant::now());
     // Rows of the last connection show no other row while they are renewed.
-    let loading = t.loading || waits == Waits::Chat && t.rows.is_empty() && !t.older.failed;
-    if t.end && !loading && !renew && !t.older.row {
+    let loading = t.loading || waits == Some(Waits::Chat) && t.rows.is_empty() && !t.older.failed;
+    if t.end && !loading && !renew && hole.is_none() && !t.older.row {
+        t.older.bare = !t.rows.is_empty();
         return false;
+    }
+    if std::mem::take(&mut t.older.bare) {
+        t.give_way(ROW + ui.spacing().item_spacing.y);
     }
     // Before the first text there is nothing to keep in its place.
     t.older.row = !t.rows.is_empty();
@@ -56,19 +55,27 @@ pub(super) fn row(ui: &mut Ui, t: &mut Timeline, p: Palette, waits: Waits) -> bo
         ui.weak("Загружаем сообщения…");
         return false;
     }
-    if t.end && !renew {
+    if t.end && !renew && hole.is_none() {
         ui.colored_label(p.muted, "Начало истории");
         return false;
     }
-    let label = if renew {
+    let label = if hole.is_some() {
+        "К пропущенным сообщениям"
+    } else if renew {
         "Обновить сообщения"
     } else {
         "Предыдущие сообщения"
     };
     let button = egui::Button::new(label).small();
-    ui.add_enabled(waits != Waits::Connection, button)
-        .on_disabled_hover_text(OFFLINE)
-        .clicked()
+    // Until the chat is described only the button after a failure does something.
+    let ready = waits.is_none() || renew && waits == Some(Waits::Chat);
+    // The way back is only a move of the view.
+    let pressed = Waits::over(waits, ui.add_enabled(ready || hole.is_some(), button)).clicked();
+    if let Some(above) = hole.filter(|_| pressed) {
+        t.show_hole(above);
+        ui.ctx().request_repaint();
+    }
+    pressed
 }
 
 /// The history takes the wheel for itself, so ask before it is shown. The
@@ -110,7 +117,12 @@ pub(super) fn wanted<R>(
         // What a finger has set in motion goes on after its release.
         std::mem::take(&mut t.older.dragged) || (up && scroll.state.velocity().y != 0.)
     };
-    (wheel || scrolled) && !t.older.failed && y <= SCREENS * scroll.inner_rect.height()
+    let reach = SCREENS * scroll.inner_rect.height();
+    if t.renewal.is_some() {
+        // Older messages come after these. The first pages need nobody.
+        return !t.older.bar && t.asks_on(reach);
+    }
+    (wheel || scrolled) && !t.older.failed && y <= reach
 }
 
 #[cfg(test)]

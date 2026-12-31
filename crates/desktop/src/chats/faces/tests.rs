@@ -61,6 +61,7 @@ impl Stand {
         let mut out = self.ctx.run_ui(input, |ui| {
             p.apply(ui);
             self.m.loads.begin(ui.ctx());
+            self.m.previews.begin();
             chats::render(ui, &mut self.m, &mut self.s, p, &mut Default::default());
             self.wanted = self.m.loads.wanted(ui.ctx());
         });
@@ -216,11 +217,23 @@ fn another_account_has_none_of_them() {
 }
 
 #[test]
-fn many_strangers_do_not_push_out_the_chats() {
+fn a_poor_connection_does_not_end_the_attempts() {
     let mut stand = Stand::new();
-    let crowd: Vec<_> = (0..LIMIT as i64 + 5).map(|n| (1000 + n, 7 + n)).collect();
     stand.tell(&[(1, 10)]);
-    stand.tell(&crowd);
-    assert_eq!(stand.m.faces.0.len(), 1);
-    assert_eq!(stand.look(), [1]);
+    // Nobody can click on such a small photograph to try it again.
+    for (tries, pause) in [5, 30, 120, 900, 900, 900].into_iter().enumerate() {
+        assert_eq!(stand.look(), [1], "{tries}");
+        let want = stand.wanted.remove(0);
+        let event = Event::Picture {
+            photo: want.picture.id(),
+            file: want.file,
+            result: Err(oblique_telegram::PictureFailure::Later),
+        };
+        stand.m.ingest(stand.m.scope, event);
+        stand.m.loads.ahead += Duration::from_secs(pause - 3);
+        assert!(stand.look().is_empty(), "{tries}");
+        stand.m.loads.ahead += Duration::from_secs(3);
+    }
+    stand.load();
+    assert_eq!(stand.faces.len(), 1);
 }

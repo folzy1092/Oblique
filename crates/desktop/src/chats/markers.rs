@@ -88,7 +88,7 @@ pub struct Markers<'a> {
     /// From `first_unread`.
     pub unread: Option<MessageId>,
     /// From `Timeline::missed`.
-    pub missed: Option<(MessageId, &'static str)>,
+    pub missed: (Vec<MessageId>, &'static str),
     pub zone: &'a TimeZone,
     pub palette: Palette,
 }
@@ -105,14 +105,15 @@ impl Markers<'_> {
             return Boundary::default();
         };
         let title = boundary(row, previous, self.complete, self.unread, self.zone);
+        let (after, missed) = &self.missed;
         // The hole is between the last old row and the first new one.
-        let missed = self.missed.filter(|(kept, _)| {
-            row.id.0 > kept.0 && previous.is_some_and(|before| before.id.0 <= kept.0)
-        });
-        let title = match (missed, title) {
-            (Some((_, missed)), Some(title)) => Some(format!("{missed} · {title}")),
-            (Some((_, missed)), None) => Some(missed.into()),
-            (None, title) => title,
+        let hole = after
+            .iter()
+            .any(|kept| row.id.0 > kept.0 && previous.is_some_and(|before| before.id.0 <= kept.0));
+        let title = match title {
+            Some(title) if hole => Some(format!("{missed} · {title}")),
+            None if hole => Some((*missed).into()),
+            title => title,
         };
         let joined =
             title.is_none() && previous.is_some_and(|prev| super::bubbles::can_join(prev, row));

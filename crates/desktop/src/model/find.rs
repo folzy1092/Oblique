@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A result page and a read-only context window never enter the read interval.
-use super::{Auth, Command, Message, MessageId, Model, PeerId, Timeline};
+use super::{Command, Message, MessageId, Model, PeerId, Timeline};
 use oblique_telegram::Failure;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -8,6 +8,8 @@ pub(crate) enum Find {
     First,
     Older,
     Newer,
+    /// The same page of results once more.
+    Again,
     Around(MessageId),
     /// Around a message which some header shows. No search has found it.
     Answered(MessageId),
@@ -40,6 +42,14 @@ impl Search {
         self.answered || matches!(intent, Some(Find::Answered(_)))
     }
 
+    /// The answered message which is on its way to the screen.
+    pub(super) fn target(&self) -> Option<MessageId> {
+        match self.pending {
+            Some((_, Find::Answered(id))) => Some(id),
+            _ => None,
+        }
+    }
+
     /// Results stand behind the answered message, or will.
     pub(crate) fn searched(&self) -> bool {
         self.shown || self.behind.is_some()
@@ -52,11 +62,15 @@ impl Timeline {
         self.finding = false;
         self.search = Search::default();
     }
-    /// The answer will not come. The person can ask again.
+    /// The answer will not come. The person can ask again. What was only being
+    /// renewed is asked for by the next connection.
     pub(super) fn interrupt_search(&mut self) {
         self.finding = false;
         self.search.behind = None;
-        if let Some((_, intent)) = self.search.pending.take() {
+        if let Some((_, intent)) = self.search.pending.take()
+            && self.search.context.is_none()
+            && intent != Find::Again
+        {
             self.search.retry = Some(intent);
         }
     }
@@ -137,8 +151,10 @@ impl Timeline {
             self.finding = false;
             intent
         };
-        self.search.revision = request;
-        messages.retain(|r| r.peer == peer && r.id.0 > 0);
+        if intent != Find::Again {
+            self.search.revision = request;
+        }
+        messages.retain(|r| r.peer == peer && r.id.0 > 0 && !self.removed(r.id));
         messages.sort_unstable_by_key(|r| std::cmp::Reverse(r.id.0));
         messages.dedup_by_key(|r| r.id);
         self.agree(&mut messages);
@@ -151,17 +167,19 @@ impl Timeline {
             Find::Newer => {
                 self.search.offsets.pop();
             }
+            Find::Again => (),
             Find::Answered(id) => {
                 let Some(row) = messages.iter().find(|row| row.id == id) else {
-                    self.resume();
+                    self.leave_context();
                     return Some(id);
                 };
+                // A renewed one stays where the person has scrolled it.
+                self.search.center = self.search.context != Some(id);
                 self.note_answered(id, Ok(row.answered()));
                 messages.reverse();
                 self.search.neighbors = messages;
                 self.search.context = Some(id);
                 self.search.answered = true;
-                self.search.center = true;
                 return None;
             }
             Find::Around(id) => {
@@ -173,13 +191,14 @@ impl Timeline {
                 let target = |rows: &[Message]| rows.iter().any(|row| row.id == id);
                 if !target(&messages) || !target(&self.results) {
                     self.results.retain(|r| r.id != id);
+                    self.leave_context();
                     self.search.unavailable = true;
                     return None;
                 }
                 messages.reverse();
                 self.search.neighbors = messages;
+                self.search.center = self.search.context != Some(id);
                 self.search.context = Some(id);
-                self.search.center = true;
                 return None;
             }
         }
@@ -193,11 +212,55 @@ impl Timeline {
 }
 
 impl Model {
+    /// The connection is back and has described the chat. What was found stays
+    /// on the screen until Telegram has shown it again.
+    pub(super) fn renew_found(&mut self, peer: PeerId) {
+        let Some(t) = self.timelines.get_mut(&peer) else {
+            return;
+        };
+        let search = &mut t.search;
+        if search.pending.is_some() || search.retry.is_some() {
+            return;
+        }
+        if let Some(around) = search.context {
+            self.next_request += 1;
+            let request = self.next_request;
+            let intent = if search.answered {
+                Find::Answered(around)
+            } else {
+                Find::Around(around)
+            };
+            search.pending = Some((request, intent));
+            self.commands.push(Command::SearchContext {
+                peer,
+                request,
+                around,
+            });
+        }
+        if search.shown {
+            self.next_request += 1;
+            let request = self.next_request;
+            let place = match search.context {
+                Some(_) => &mut search.behind,
+                None => &mut search.pending,
+            };
+            *place = Some((request, Find::Again));
+            self.commands.push(Command::Search {
+                peer,
+                request,
+                before: search.offsets.last().copied(),
+                query: t.query.trim().to_owned(),
+            });
+        }
+        t.finding = search.pending.is_some();
+    }
+
     pub(crate) fn find(&mut self, peer: PeerId, intent: Find) {
-        if self.auth != Auth::Authorized
-            || (self.primary != Some(peer) && self.secondary != Some(peer))
+        if let Some(waits) = self.waits(peer) {
+            return self.not_yet(waits);
+        }
+        if (self.primary != Some(peer) && self.secondary != Some(peer))
             || self.group_unavailable(peer)
-            || self.untold.contains(&peer)
         {
             return;
         }
@@ -252,6 +315,7 @@ impl Model {
                         let Some(id) = t.search.next else { return };
                         Some(id)
                     }
+                    Find::Again => t.search.offsets.last().copied(),
                     Find::Newer if !t.search.offsets.is_empty() => {
                         t.search.offsets.iter().rev().nth(1).copied()
                     }
@@ -366,7 +430,7 @@ mod tests {
             account: AccountId(2),
             generation: 8,
         });
-        m.auth = Auth::Authorized;
+        m.auth = crate::model::Auth::Authorized;
         m.primary = Some(PEER);
         let t = m.timelines.entry(PEER).or_default();
         t.query = "ТЕКСТ".into();

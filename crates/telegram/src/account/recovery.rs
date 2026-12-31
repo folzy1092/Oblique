@@ -232,6 +232,15 @@ fn position(update: &e::Update) -> Option<(Stream, i32)> {
 }
 
 impl Recovery {
+    /// A queued native difference can be absent while the gap grace period
+    /// or a refused channel request still hides updates from the projection.
+    pub(super) fn search_uncertain(&self) -> bool {
+        self.missing_seq
+            || self.held != 0
+            || !self.gaps.is_empty()
+            || !self.fetching.is_empty()
+            || !self.retries.channels.is_empty()
+    }
     pub(super) fn retry_channel(
         &mut self,
         boxes: &mut MessageBoxes,

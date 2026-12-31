@@ -266,8 +266,9 @@ impl Screen {
         let peer = self.m.primary.unwrap();
         let text = &row(&self.m, peer, id).unwrap().text;
         let mut spots = self.spots.iter();
+        // An own one also says whether it has been read.
         let own = |s: &&Spot| {
-            s.role == accesskit::Role::Label && s.label.lines().any(|line| line == text)
+            s.role == accesskit::Role::Label && s.label.lines().any(|line| line.starts_with(text))
         };
         spots.find(own).expect(text).area
     }

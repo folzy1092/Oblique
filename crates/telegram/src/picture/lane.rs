@@ -10,7 +10,10 @@ use crate::{
     wire::{Courier, FileRefusal, RpcFailure},
 };
 use grammers_client::tl::{Identifiable, enums as e, functions as f, types as t};
-use grammers_session::{Session, types::PeerKind};
+use grammers_session::{
+    Session,
+    types::{PeerAuth, PeerKind, PeerRef},
+};
 use std::{
     cell::Cell,
     future::{Future, pending, poll_fn},
@@ -415,7 +418,7 @@ impl Order {
             return Err(PictureFailure::Elsewhere.into());
         }
         let peer = match source.face {
-            Some(peer) => Some(self.owner(peer).await?),
+            Some(owner) => Some(self.owner(owner).await?),
             None => None,
         };
         // The file of a face has the length which its last part gives it.
@@ -488,14 +491,16 @@ impl Order {
     }
 
     /// The person or the chat of a small photograph, by which it is asked for.
-    async fn owner(&self, peer: PeerId) -> Result<e::InputPeer, Trouble> {
+    async fn owner(&self, (peer, hash): (PeerId, Option<i64>)) -> Result<e::InputPeer, Trouble> {
         let id = grammers_session::types::PeerId::from_bot_api_dialog_id(peer.0);
-        let known = self
-            .courier
-            .session
-            .peer_ref(id.ok_or(PictureFailure::Gone)?);
-        let known = known.await.map_err(|_| PictureFailure::Later)?;
-        Ok(known.ok_or(PictureFailure::Gone)?.into())
+        let id = id.ok_or(PictureFailure::Gone)?;
+        let known = self.courier.session.peer_ref(id).await;
+        let known = known.map_err(|_| PictureFailure::Later)?;
+        let named = || {
+            let auth = PeerAuth::from_hash(hash?);
+            Some(PeerRef { id, auth })
+        };
+        Ok(known.or_else(named).ok_or(PictureFailure::Gone)?.into())
     }
 
     /// Read the message again. It must still show this photograph openly.

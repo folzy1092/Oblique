@@ -407,6 +407,33 @@ fn an_answered_message_is_shown_without_a_search() {
     assert!(search.retry == Some(Find::Answered(MessageId(9))));
 }
 
+/// The page was on its way when they were deleted.
+#[test]
+fn a_late_page_does_not_show_a_deleted_message() {
+    let mut m = model(vec![answer(50, 7), message(60, "Есть")]);
+    m.primary = Some(CHAT);
+    for (id, named) in [(7, true), (5, false)] {
+        m.find(CHAT, Find::Answered(MessageId(id)));
+        let request = m.next_request;
+        let deleted = Event::Deleted {
+            peer: Some(CHAT),
+            ids: vec![MessageId(id)],
+        };
+        m.ingest(m.scope, deleted);
+        let page = Event::Search {
+            peer: CHAT,
+            request,
+            next: None,
+            messages: vec![message(id + 1, "Рядом"), message(id, "Удалено")],
+        };
+        m.ingest(m.scope, page);
+        let search = &m.timelines[&CHAT].search;
+        assert!(!search.answered() && search.neighbors.is_empty(), "{named}");
+        assert_eq!(m.notice.take().as_deref(), Some(GONE));
+        assert_eq!(m.line(id).unwrap(), "-");
+    }
+}
+
 #[test]
 fn a_message_of_another_chat_is_never_asked_for() {
     let mut row = message(50, "Ответ");

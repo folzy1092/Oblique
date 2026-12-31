@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
-    model::{Model, held::OFFLINE, short_line},
+    model::{Model, held::Waits, short_line},
     theme::Palette,
 };
 use eframe::egui::{Button, Frame, Label, Margin, Panel, RichText, ScrollArea, TextStyle, Ui};
@@ -17,7 +17,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
     let count = items().count();
     let preparing = m.send_requested.get(&peer);
     let follows = m.sends_next(peer);
-    let online = m.online();
+    let waits = m.offline();
     if count == 0 && preparing.is_none() {
         return;
     }
@@ -124,17 +124,13 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                             );
                             ui.horizontal(|ui| {
                                 let retry = Button::new("Повторить").small();
-                                let mut retry = ui
-                                    .add_enabled(online && !unavailable && can_retry, retry);
-                                if !online {
-                                    retry = retry.on_disabled_hover_text(OFFLINE);
-                                }
-                                if retry.clicked()
-                                {
+                                let ready = waits.is_none() && !unavailable && can_retry;
+                                let retry = ui.add_enabled(ready, retry);
+                                if Waits::over(waits, retry).clicked() {
                                     command = Some(Command::Retry(item.id));
                                 }
-                                if ui.add_enabled(online, Button::new("Отменить повтор").small())
-                                    .on_disabled_hover_text(OFFLINE)
+                                let abort = Button::new("Отменить повтор").small();
+                                if Waits::over(waits, ui.add_enabled(waits.is_none(), abort))
                                     .on_hover_text("Убрать из локальной очереди. Это не отменяет отправку, уже принятую Telegram.")
                                     .clicked() {
                                     command = Some(Command::Abort(item.id));

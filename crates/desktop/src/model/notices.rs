@@ -86,10 +86,18 @@ impl Model {
         own.or_else(|| self.sounds.get(&category)) == Some(&false)
     }
 
-    /// Whether a chat which no answer describes is muted by default. The number
-    /// of a large group does not differ from that of a channel.
+    /// Whether a chat which no answer describes is muted: as the person has set
+    /// it before the break, or else by default. The number of a large group does
+    /// not differ from that of a channel.
     fn lost_muted(&self, peer: PeerId) -> Option<bool> {
         let now = self.folder_time()?;
+        let known = self.dialog(peer).and_then(|dialog| {
+            let mute = dialog.mute.effective(self.mute_default(dialog), now);
+            mute.is_muted()
+        });
+        if known.is_some() {
+            return known;
+        }
         let defaults = &self.notify_defaults;
         let groups = muted(defaults.groups, now);
         if peer.0 > 0 {

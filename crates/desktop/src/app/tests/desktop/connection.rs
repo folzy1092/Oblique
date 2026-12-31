@@ -301,8 +301,11 @@ fn a_hidden_window_reads_the_whole_list() {
         assert!(wait <= Duration::from_secs(2), "{wait:?}");
         thread::sleep(wait);
     }
-    // Then there is nothing left which would have to wake it up.
+    // Then there is nothing left which would have to wake it up, once it has
+    // given back the photographs of the list.
     thread::sleep(Duration::from_millis(1100));
+    assert!(delay(&mut lab) > Duration::from_secs(20));
+    lab.app.model.loads.ahead += Duration::from_secs(60);
     delay(&mut lab);
     assert_eq!(delay(&mut lab), Duration::MAX);
 }

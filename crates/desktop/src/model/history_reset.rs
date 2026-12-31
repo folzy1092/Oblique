@@ -51,7 +51,7 @@ impl Model {
         }
         self.reads.retain(|&p, _| !affected(p));
         if self.change.as_ref().is_some_and(|c| affected(c.peer)) {
-            self.change = None;
+            crate::actions::lost(self);
         }
         if self.details.is_some_and(|(p, _)| affected(p)) {
             self.details = None;
