@@ -6,6 +6,8 @@ use oblique_telegram::{
 };
 use std::{sync::Arc, time::Duration, time::Instant};
 
+mod preview;
+
 const PEER: PeerId = PeerId(1);
 const OTHER: PeerId = PeerId(2);
 const NOW: i32 = 1_900_000_000;
@@ -275,7 +277,8 @@ fn a_row_leaves_every_place_at_its_time() {
     m.clock.set(NOW + 3600, Instant::now());
     assert_eq!(m.expire(), None);
     assert_eq!(ids(&m), [1, 2, 3, 4, 5]);
-    assert_eq!(state(&m, PEER), (String::new(), 0));
+    let left = loaded(&m, 5).text.clone();
+    assert_eq!(state(&m, PEER), (left, 0));
 }
 
 #[test]
@@ -330,8 +333,9 @@ fn a_preview_expires_in_a_chat_which_was_never_opened() {
         d.unread = 2;
         d.preview = "Фотография".into();
         d.head = Head {
+            id: Some(d.top_message),
             expires: Some(expires),
-            service: false,
+            people: false,
             counts: true,
         };
     }
@@ -346,8 +350,7 @@ fn a_preview_expires_in_a_chat_which_was_never_opened() {
             more: false,
         },
     );
-    // Without the server's time nothing is known to be over.
-    assert_eq!(m.expire(), None);
+    assert!(m.expire().is_some());
     assert_eq!(state(&m, PEER), ("Фотография".into(), 2));
     m.clock.set(NOW + 10, Instant::now());
     let wait = m.expire().unwrap();

@@ -728,7 +728,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         );
                     }
                     painter.set_clip_rect(preview_clip);
-                    if hide.text || d.head.service && p.streamer.names() {
+                    if hide.text || d.head.people && p.streamer.names() {
                         streamer::line(&painter, pos2(x, center.y + 12.), 0.66, p.muted);
                         continue;
                     }
@@ -904,6 +904,7 @@ pub(crate) fn may_copy(m: &Model, peer: PeerId) -> bool {
         && (m.primary == Some(peer) || m.secondary == Some(peer))
         && m.dialog(peer)
             .is_some_and(|d| d.peer == peer && markers::may_copy(peer, d.group.as_deref()))
+        && !m.closed_sharing.contains(&peer)
 }
 
 fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::theme::Theme) {
@@ -1049,7 +1050,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         let zone = jiff::tz::TimeZone::system();
         let markers = markers::Markers {
             complete: t.end,
-            read,
+            unread: read.and_then(|read| markers::first_unread(&t.rows, read, t.end)),
             zone: &zone,
             palette: p,
         };
@@ -1360,6 +1361,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         && ui.ctx().input(active_window)
     {
         m.request_read(peer, id, retry);
+    }
+    if ui.ctx().input(active_window) {
+        m.read_missing(peer, retry);
     }
     if let Some(file) = save {
         crate::attachment::choose(ui.ctx(), m, file);

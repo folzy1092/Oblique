@@ -350,6 +350,7 @@ impl Model {
             return false;
         }
         self.contacts.apart.insert(dialog.peer);
+        self.watch_preview(dialog.head.expires);
         self.dialogs.push(dialog);
         self.reorder();
         true

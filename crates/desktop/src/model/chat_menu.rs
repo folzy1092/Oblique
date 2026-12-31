@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the menu of one chat changes in the list (OB-CHAT-MENU-01).
-use super::{Command, Dialog, DialogFilter, MessageId, Model, PeerId, Reading, has_unread};
+use super::{
+    Auth, Command, Dialog, DialogFilter, Message, MessageId, Model, PeerId, Reading, has_unread,
+};
 use oblique_telegram::Failure;
 use zeroize::Zeroize;
 
@@ -49,6 +51,43 @@ impl Model {
             return;
         };
         let marked = dialog.unread_mark == Some(true);
+        self.read_whole(peer, through);
+        if marked {
+            self.set_unread_mark(peer, false);
+        }
+    }
+
+    /// The number can stand for messages which are not here any more: they have
+    /// expired, or the server has not told that they were removed. The view
+    /// calls this while it is in use, like `request_read`.
+    pub(crate) fn read_missing(&mut self, peer: PeerId, retry: bool) {
+        let (Some(dialog), Some(t)) = (self.dialog(peer), self.timelines.get(&peer)) else {
+            return;
+        };
+        let read = dialog.read_inbox_max_id.0;
+        // Everything after the read position is loaded.
+        let whole = t.end
+            || t.before
+                .is_some_and(|first| first.0 <= read.saturating_add(1));
+        let start = t.rows.partition_point(|row| row.id.0 <= read);
+        let top = dialog.top_message;
+        if dialog.unread > 0
+            && self.auth == Auth::Authorized
+            && !t.passive
+            && !t.loading
+            && !t.refreshing_head
+            && whole
+            && !t.rows.range(start..).any(Message::counts)
+            && self.reads.get(&peer).is_none_or(|r| r.failed && retry)
+        {
+            self.read_whole(peer, top);
+        }
+    }
+
+    fn read_whole(&mut self, peer: PeerId, through: MessageId) {
+        let Some(dialog) = self.dialog(peer) else {
+            return;
+        };
         let read = dialog.read_inbox_max_id;
         if dialog.unread > 0 && dialog.top_message.0 <= read.0 && self.head_known(peer) {
             // Telegram has nothing left to confirm. Only the count is wrong.
@@ -70,9 +109,6 @@ impl Model {
                 request,
                 through,
             });
-        }
-        if marked {
-            self.set_unread_mark(peer, false);
         }
     }
 

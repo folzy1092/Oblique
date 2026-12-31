@@ -128,7 +128,7 @@ pub(super) fn panel(
                                 ui.weak(crate::streamer::HIDDEN);
                             } else {
                                 let selectable = can_copy && content::free(row);
-                                let label = egui::Label::new(content::label(row));
+                                let label = egui::Label::new(content::found(row));
                                 ui.add(label.wrap().selectable(selectable));
                             }
                         });

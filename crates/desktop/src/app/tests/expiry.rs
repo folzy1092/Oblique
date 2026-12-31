@@ -72,3 +72,48 @@ fn a_hidden_window_wakes_up_for_the_next_timer() {
     assert!((0..4).all(|_| !hidden(&mut lab)));
     assert_eq!(lab.app.model.timelines[&PEER].rows.len(), 5);
 }
+
+/// One turn of a window which nobody sees, as eframe takes it: the interface
+/// runs only if the last turn has asked for that.
+fn covered(lab: &mut Lab, asked: bool) -> bool {
+    let wants = |command: &egui::ViewportCommand| {
+        matches!(command, egui::ViewportCommand::RequestPaintWhileHidden)
+    };
+    let (ctx, app) = (lab.ctx.clone(), &mut lab.app);
+    let mut frame = eframe::Frame::_new_kittest();
+    if asked {
+        let out = lab.draw(vec![]);
+        let mut windows = out.viewport_output.values();
+        return windows.any(|v| v.commands.iter().any(wants));
+    }
+    let out = ctx.run_logic(&RawInput::default(), |ctx| app.logic(ctx, &mut frame));
+    let mut windows = out.viewport_commands.values();
+    windows.any(|commands| commands.iter().any(wants))
+}
+
+#[test]
+fn a_covered_window_forgets_the_laid_out_text_and_then_rests() {
+    let (_dir, mut lab) = stand();
+    arrive(&mut lab, 1_900_000_100);
+    let out = lab.draw(vec![]);
+    let galley = out.shapes.iter().find_map(|s| match &s.shape {
+        Shape::Text(t) if t.galley.text() == "Скоро исчезнет" => {
+            Some(Arc::downgrade(&t.galley))
+        }
+        _ => None,
+    });
+    let galley = galley.expect("the row is drawn");
+    drop(out);
+    // Without an expiry nothing is asked for.
+    assert!(!covered(&mut lab, false));
+    assert!(galley.upgrade().is_some());
+    lab.app.model.clock.set(1_900_000_100, Instant::now());
+    let mut asked = false;
+    let mut painted = 0;
+    for _ in 0..10 {
+        asked = covered(&mut lab, asked);
+        painted += usize::from(asked);
+    }
+    assert!(galley.upgrade().is_none());
+    assert_eq!(painted, 2);
+}

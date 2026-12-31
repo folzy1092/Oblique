@@ -217,6 +217,21 @@ fn a_row_that_is_already_listed_is_not_shown_twice() {
 }
 
 #[test]
+fn a_timer_of_the_new_row_is_watched() {
+    let mut m = prepared();
+    m.clock.set(1_900_000_000, std::time::Instant::now());
+    let (request, _) = pressed(&mut m);
+    let GroupCreation::Created(group) = created(request).1 else {
+        unreachable!()
+    };
+    let mut row = group.dialog;
+    row.head.expires = Some(1_900_000_060);
+    assert_eq!(m.expire(), None);
+    m.insert_group(row);
+    assert!(m.expire().is_some());
+}
+
+#[test]
 fn a_full_list_does_not_deny_that_the_group_exists() {
     let mut m = prepared();
     let (request, _) = pressed(&mut m);

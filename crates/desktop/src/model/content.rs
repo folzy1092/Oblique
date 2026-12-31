@@ -2,9 +2,9 @@
 //! Limits of single messages: the date on which a row has to be gone, stricter
 //! copies of a loaded row, and what counts as unread. MawGram 005e8da8,
 //! Data::Session::checkTTLs and History::inboxRead.
-use super::{DialogFilter, Event, Message, MessageId, Model, Timeline};
-use oblique_telegram::GroupInfo;
-use std::time::Duration;
+use super::{Dialog, Event, Message, MessageId, Model, PeerId, Timeline};
+use oblique_telegram::{GroupInfo, Head};
+use std::time::{Duration, SystemTime};
 
 fn sooner(a: Option<i32>, b: Option<i32>) -> Option<i32> {
     match (a, b) {
@@ -16,6 +16,11 @@ fn sooner(a: Option<i32>, b: Option<i32>) -> Option<i32> {
 /// What a row holds outside of its slot in the queue.
 pub(super) fn row_bytes(row: &Message) -> usize {
     row.text.capacity() + row.extra.heap_bytes()
+}
+
+/// The message which stands in the list.
+pub(super) fn shown(dialog: &Dialog) -> MessageId {
+    dialog.head.id.unwrap_or(dialog.top_message)
 }
 
 /// Give `row` the limits of another copy as well. The words are those of the
@@ -34,6 +39,11 @@ pub(super) fn tighten(row: &mut Message, other: &Message) {
 impl Timeline {
     pub(super) fn watch(&mut self, row: &Message) {
         self.next_expiry = sooner(self.next_expiry, row.extra.expires);
+    }
+
+    pub(super) fn has(&self, id: MessageId) -> bool {
+        let row = self.rows.binary_search_by_key(&id.0, |row| row.id.0);
+        row.is_ok()
     }
 
     /// A search answer and the loaded history can hold copies of one message.
@@ -71,57 +81,85 @@ impl Model {
         self.next_expiry = sooner(self.next_expiry, expires);
     }
 
+    /// Show this message in the list.
+    pub(super) fn describe(&mut self, index: usize, preview: String, head: Head) {
+        let dialog = &mut self.dialogs[index];
+        let hidden = dialog.group.as_deref().is_some_and(GroupInfo::hide_preview);
+        dialog.preview = if hidden { String::new() } else { preview };
+        dialog.head = head;
+        self.watch_preview(head.expires);
+    }
+
+    /// An answer can bring a stricter copy of the message in the list.
+    pub(super) fn renew_preview(&mut self, peer: PeerId) {
+        let (Some(&index), Some(t)) = (self.indices.get(&peer), self.timelines.get(&peer)) else {
+            return;
+        };
+        let dialog = &self.dialogs[index];
+        if let Some(id) = dialog.head.id
+            && let Ok(i) = t.rows.binary_search_by_key(&id.0, |row| row.id.0)
+            && let (preview, head) = (t.rows[i].preview(), t.rows[i].head())
+            && (preview != dialog.preview || head != dialog.head)
+        {
+            self.describe(index, preview, head);
+            if !self.filter_lower.is_empty() {
+                self.refresh_filter_row(index);
+            }
+        }
+    }
+
+    /// The message in the list has gone. Show the last one which is still here.
+    pub(super) fn earlier_preview(&mut self, peer: PeerId) -> bool {
+        let last = match (self.indices.get(&peer), self.timelines.get(&peer)) {
+            (Some(&index), Some(t)) if !t.refreshing_head => t.rows.back().map(|row| (index, row)),
+            _ => None,
+        };
+        let Some((index, row)) = last else {
+            return false;
+        };
+        let (preview, head) = (row.preview(), row.head());
+        self.describe(index, preview, head);
+        true
+    }
+
     /// Remove everything whose time has come, as if the server had deleted it.
     /// It does not tell: each client watches the timers by itself. Returns the
     /// wait for the next one.
     pub(crate) fn expire(&mut self) -> Option<Duration> {
-        // Without the server's time nothing is known to be over.
-        let now = self.clock.now()?;
+        // Until the server has named its time, this computer has to do. A wrong
+        // clock can hide a message until the history is read again.
+        let local = || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let now = self.clock.now().or_else(|| local().ok())?;
         let date = i32::try_from(now.as_secs()).unwrap_or(i32::MAX);
         let due = |next: Option<i32>| next.is_some_and(|next| next <= date);
 
         let mut gone = Vec::new();
         for (&peer, t) in &mut self.timelines {
             if due(t.next_expiry) {
-                gone.push((peer, t.expired(date)));
+                let ids = t.expired(date);
+                if !ids.is_empty() {
+                    gone.push((peer, ids));
+                }
             }
         }
         // Most chats of the list have no loaded history, only a preview.
-        let mut unloaded = Vec::new();
         if due(self.next_expiry) {
             self.next_expiry = None;
-            for dialog in &mut self.dialogs {
+            for dialog in &self.dialogs {
                 let end = dialog.head.expires;
-                if !due(end) {
+                if due(end) {
+                    gone.push((dialog.peer, vec![shown(dialog)]));
+                } else {
                     self.next_expiry = sooner(self.next_expiry, end);
-                    continue;
                 }
-                let (peer, id) = (dialog.peer, dialog.top_message);
-                let loaded = self
-                    .timelines
-                    .get(&peer)
-                    .is_some_and(|t| t.rows.binary_search_by_key(&id.0, |row| row.id.0).is_ok());
-                if dialog.head.counts && !loaded && !self.recent.known(peer, id) {
-                    unloaded.push((peer, id));
-                }
-                dialog.head = Default::default();
-                gone.push((peer, vec![id]));
             }
+        }
+        if !gone.is_empty() {
+            self.stale_passes = 2;
         }
         for (peer, ids) in gone {
             let peer = Some(peer);
             self.ingest(self.scope, Event::Deleted { peer, ids });
-        }
-        // Only the server's total contains such a message.
-        for (peer, id) in unloaded {
-            let index = self.indices[&peer];
-            let dialog = &mut self.dialogs[index];
-            if id.0 > dialog.read_inbox_max_id.0 && dialog.unread > 0 {
-                dialog.unread -= 1;
-                if self.dialog_filter == DialogFilter::Unread {
-                    self.refresh_filter_row(index);
-                }
-            }
         }
         let next = self.timelines.values().map(|t| t.next_expiry);
         let next = next.fold(self.next_expiry, sooner)?;

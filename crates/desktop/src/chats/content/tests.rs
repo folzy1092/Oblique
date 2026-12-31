@@ -461,7 +461,7 @@ fn the_mode_for_streamers_hides_names_in_service_lines_and_all_new_rows() {
         let d = &mut chat.m.dialogs[0];
         d.preview = line.into();
         d.head = Head {
-            service: true,
+            people: true,
             ..Default::default()
         };
         let other = &mut chat.m.dialogs[1];
@@ -604,4 +604,136 @@ fn a_protected_group_shows_its_rows_but_copies_none() {
     assert!(!menu.iter().any(|item| {
         ["Копировать", "Переслать…", "Снимок сообщения…"].contains(&item.as_str())
     }));
+}
+
+#[test]
+fn a_private_chat_which_forbids_sharing_offers_no_way_out() {
+    let exits = |items: Vec<String>| {
+        let exit = |item: &String| {
+            ["Копировать", "Переслать…", "Снимок сообщения…"].contains(&item.as_str())
+        };
+        items.iter().filter(|item| exit(item)).count()
+    };
+    let mut chat = Chat::new(vec![plain(1, "Свободно", false)]);
+    assert_eq!(exits(chat.menu("Свободно")), 3);
+    for (closed, left) in [(true, 0), (false, 3)] {
+        // The row was there before.
+        let mut chat = Chat::new(vec![plain(1, "Свободно", false)]);
+        chat.m.closed_sharing.insert(PEER);
+        let scope = chat.m.scope;
+        let news = vec![(PEER, closed)];
+        chat.m.ingest(scope, oblique_telegram::Event::Sharing(news));
+        chat.settle();
+        assert_eq!(exits(chat.menu("Свободно")), left);
+    }
+}
+
+#[test]
+fn an_open_chat_loses_a_number_that_stands_for_nothing() {
+    for rows in [0, 4] {
+        let rows = (1..=rows).map(|id| row(id, Kind::Text, "Раньше"));
+        let mut chat = Chat::new(rows.collect());
+        let d = &mut chat.m.dialogs[0];
+        d.unread = 4;
+        d.top_message = MessageId(9);
+        d.read_inbox_max_id = MessageId(4);
+        chat.m.timelines.get_mut(&PEER).unwrap().passive = false;
+        chat.settle();
+        assert_eq!(chat.read(), [9]);
+    }
+}
+
+#[test]
+fn the_unread_mark_stands_after_an_own_row() {
+    for own in [Kind::Text, Kind::Service("Вы здесь".into())] {
+        let mut own = row(2, own, "");
+        own.outgoing = true;
+        let mut chat = Chat::new(vec![
+            row(1, Kind::Text, "Вопрос"),
+            own,
+            row(3, Kind::Text, "Ответ"),
+        ]);
+        let d = &mut chat.m.dialogs[0];
+        d.unread = 1;
+        d.read_inbox_max_id = MessageId(1);
+        d.top_message = MessageId(3);
+        chat.settle();
+        // The details have a line with the same word.
+        let mut marks = chat.texts.iter().filter(|t| t.rect.left() < 800.);
+        let mark = marks.find(|t| t.text.contains("Непрочитанные"));
+        let mark = mark.expect("no mark").rect;
+        assert!(mark.bottom() <= chat.text("Ответ").rect.top());
+    }
+}
+
+#[cfg(feature = "lab")]
+#[test]
+fn a_found_file_does_not_promise_a_button() {
+    let mut chat = Chat::new(vec![row(1, Kind::Photo, "")]);
+    crate::attachment::fixture::install(&mut chat.m, PEER);
+    chat_keys::show_search(&chat.ctx, chat.m.scope, PEER, true);
+    let t = chat.m.timelines.get_mut(&PEER).unwrap();
+    t.results = t.rows.iter().take(1).cloned().collect();
+    t.search.shown = true;
+    let name = t.rows[0].document.as_ref().unwrap().name().to_owned();
+    chat.settle();
+    let count = |part: &str| chat.texts.iter().filter(|t| t.text.contains(part)).count();
+    // The button is in the chat only, the name is in both places.
+    assert_eq!(count("Посмотреть изображение"), 1);
+    assert!(count(&name) >= 2);
+}
+
+#[test]
+fn the_name_of_a_contact_is_hidden_with_the_other_names() {
+    let name = "Анна Синтетическая";
+    let contact = row(1, Kind::Contact { name: name.into() }, "");
+    let (preview, head) = (contact.preview(), contact.head());
+    for hidden in [false, true] {
+        let mut chat = Chat::new(vec![contact.clone()]);
+        let d = &mut chat.m.dialogs[0];
+        (d.preview, d.head) = (preview.clone(), head);
+        chat.s.theme.streamer = mode(hidden, false);
+        chat.settle();
+        let places = chat.texts.iter().filter(|t| t.text.contains(name)).count();
+        assert_eq!(places == 0, hidden);
+        assert_eq!(places >= 2, !hidden);
+    }
+}
+
+#[test]
+fn an_open_panel_closes_with_the_private_chat() {
+    use crate::actions::{Change, Operation};
+    let told = |chat: &mut Chat, closed| {
+        let scope = chat.m.scope;
+        chat.m.ingest(scope, Event::Sharing(vec![(PEER, closed)]));
+        chat.draw(vec![]);
+        let p = chat.s.theme.palette(false);
+        let out = chat.ctx.run_ui(RawInput::default(), |ui| {
+            crate::actions::confirm(ui.ctx(), &mut chat.m, p);
+        });
+        out.drop_without_applying_deltas();
+    };
+    let edit = |m: &mut Model| {
+        let row = &m.timelines[&PEER].rows[0];
+        m.change = Change::new(m.scope, row, Operation::Edit);
+    };
+    let open = |m: &Model| (m.forward.is_some(), m.shot.is_some(), m.change.is_some());
+    let mut chat = Chat::new(vec![plain(1, "Свободно", false)]);
+    chats::forward::begin(&mut chat.m, PEER, MessageId(1));
+    assert_eq!(open(&chat.m), (true, false, false));
+    told(&mut chat, true);
+    assert_eq!(open(&chat.m), (false, false, false));
+    chats::forward::begin(&mut chat.m, PEER, MessageId(1));
+    chats::shot::begin(&mut chat.m, PEER, MessageId(1));
+    assert_eq!(open(&chat.m), (false, false, false));
+    told(&mut chat, false);
+    chats::shot::begin(&mut chat.m, PEER, MessageId(1));
+    assert_eq!(open(&chat.m), (false, true, false));
+    told(&mut chat, true);
+    assert_eq!(open(&chat.m), (false, false, false));
+    told(&mut chat, false);
+    edit(&mut chat.m);
+    assert_eq!(open(&chat.m), (false, false, true));
+    told(&mut chat, true);
+    assert_eq!(open(&chat.m), (false, false, false));
 }

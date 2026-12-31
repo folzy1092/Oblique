@@ -1,6 +1,6 @@
 //! A worker batch can contain 10,000 unordered, repeated message IDs.
 use super::{
-    Dialog, DialogFilter, MessageId, Model, PeerId, Timeline, dialog_search, has_unread,
+    Dialog, DialogFilter, MessageId, Model, PeerId, Timeline, content, dialog_search, has_unread,
     unread_recovery::Recent,
 };
 
@@ -89,7 +89,33 @@ impl Model {
         {
             self.change = None;
         }
+        // Only the server's total can contain a message which was never loaded
+        // or delivered here. Before the lines below forget what they knew.
+        let listed = match peer {
+            Some(peer) => self.indices.get(&peer).copied().into_iter().collect(),
+            None => Vec::from_iter(0..self.dialogs.len()),
+        };
+        let listed = listed.into_iter().filter(|&i| {
+            let d = &self.dialogs[i];
+            applies(d.peer) && deleted(&content::shown(d))
+        });
+        let listed: Vec<_> = listed.collect();
         let mut refilter = Vec::new();
+        for &index in &listed {
+            let dialog = &mut self.dialogs[index];
+            let (peer, id) = (dialog.peer, content::shown(dialog));
+            if dialog.head.counts
+                && id.0 > dialog.read_inbox_max_id.0
+                && dialog.unread > 0
+                && self.timelines.get(&peer).is_none_or(|t| !t.has(id))
+                && !self.recent.known(peer, id)
+            {
+                dialog.unread -= 1;
+                if self.dialog_filter == DialogFilter::Unread && !has_unread(dialog) {
+                    refilter.push(index);
+                }
+            }
+        }
         for (&id, timeline) in &mut self.timelines {
             if applies(id) {
                 if let Some(&index) = self.indices.get(&id) {
@@ -139,10 +165,8 @@ impl Model {
                 .retain(|&id, target| !applies(id) || !deleted(target));
         }
 
-        // Clearing previews can only remove filter hits. Check the title of
-        // each affected hit, without lowercasing unrelated titles or previews.
-        let query = self.filter_lower.as_str();
-        let mut clear = |d: &mut Dialog| {
+        for &index in &listed {
+            let d = &mut self.dialogs[index];
             d.preview.clear();
             // Its timer must not take a second unit later.
             d.head = Default::default();
@@ -151,33 +175,28 @@ impl Model {
             if let Some(live) = self.live_heads.get_mut(&d.peer) {
                 *live = false;
             }
-        };
-        if let Some(peer) = peer {
-            if let Some(&i) = self.indices.get(&peer)
-                && deleted(&self.dialogs[i].top_message)
-            {
-                let d = &mut self.dialogs[i];
-                clear(d);
-                if !query.is_empty()
-                    && let Ok(at) = self.filtered.binary_search(&i)
-                    && !dialog_search::contains(&d.title, query)
+        }
+        // Clearing previews can only remove filter hits. Check the title of
+        // each affected hit, without lowercasing unrelated titles or previews.
+        let query = self.filter_lower.as_str();
+        if !query.is_empty() {
+            let titled = |i: usize| dialog_search::contains(&self.dialogs[i].title, query);
+            if let [index] = listed[..] {
+                if let Ok(at) = self.filtered.binary_search(&index)
+                    && !titled(index)
                 {
                     self.filtered.remove(at);
                 }
+            } else {
+                self.filtered
+                    .retain(|&i| listed.binary_search(&i).is_err() || titled(i));
             }
-        } else {
-            for d in &mut self.dialogs {
-                if applies(d.peer) && deleted(&d.top_message) {
-                    clear(d);
-                }
-            }
-            if !query.is_empty() {
-                self.filtered.retain(|&i| {
-                    let d = &self.dialogs[i];
-                    !applies(d.peer)
-                        || !deleted(&d.top_message)
-                        || dialog_search::contains(&d.title, query)
-                });
+        }
+        // An earlier message can stand there now, and match again.
+        for index in listed {
+            let peer = self.dialogs[index].peer;
+            if self.earlier_preview(peer) && !self.filter_lower.is_empty() {
+                self.refresh_filter_row(index);
             }
         }
     }

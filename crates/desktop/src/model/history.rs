@@ -148,8 +148,9 @@ impl Model {
             self.commands
                 .push(t.begin_history(peer, &mut self.next_history_request));
         }
-        if let Some((head, visible)) = snapshot {
-            self.refresh_preview(peer, head, visible);
+        match snapshot {
+            Some((head, visible)) => self.refresh_preview(peer, head, visible),
+            None => self.renew_preview(peer),
         }
     }
 }
