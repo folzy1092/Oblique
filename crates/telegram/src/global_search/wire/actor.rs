@@ -6,7 +6,7 @@
 //! A newer update waiting for dispatch is incompatible with a current-rights
 //! decision: cancel instead of admitting possibly stale results.
 use super::{Status, WireSearch, scope_key};
-use crate::{Failure, GroupInfo, GroupKind, PeerId, Scope, chats, wire::Wire};
+use crate::{Failure, GroupInfo, GroupKind, PeerId, Scope, chats, wire::{CheckedReadError, Wire}};
 use grammers_client::tl::enums as e;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Weak;
@@ -96,6 +96,24 @@ fn group_access(raw: &e::Message, chats: &[e::Chat]) -> bool {
                 && matches!(g.kind, GroupKind::Group | GroupKind::Supergroup | GroupKind::Broadcast | GroupKind::Gigagroup))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PageError {
+    Scoped(Failure),
+    Account(Failure),
+}
+
+impl PageError {
+    fn request(error: Failure) -> Self {
+        match error {
+            Failure::Busy | Failure::Timeout | Failure::Slow | Failure::Denied
+            | Failure::UnknownPeer | Failure::Changed | Failure::Unsupported | Failure::Server => Self::Scoped(error),
+            // Preserve raw transport Protocol, offline/proxy, auth/identity,
+            // vault, and FloodWait handling in the account worker.
+            _ => Self::Account(error),
+        }
+    }
+}
+
 pub(crate) struct PageRequest<'a> {
     pub(crate) scope: Scope,
     pub(crate) owner: i64,
@@ -113,7 +131,7 @@ pub(crate) async fn page(
     request: PageRequest<'_>,
     known: &chats::PrivateRestrictions,
     mut current: impl FnMut(PeerId, &e::Message) -> bool,
-) -> Result<bool, Failure> {
+) -> Result<bool, PageError> {
     let PageRequest {
         scope,
         owner,
@@ -121,7 +139,7 @@ pub(crate) async fn page(
         retry,
     } = request;
     if scope_key(scope) != Some(state.search.scope) {
-        return Err(Failure::Stale);
+        return Err(PageError::Account(Failure::Stale));
     }
     if !matches!(
         (retry, state.status()),
@@ -132,42 +150,63 @@ pub(crate) async fn page(
     tokio::task::yield_now().await;
     if let Err(error) = gate(wire, owner, ticket) {
         state.cancel();
-        return Err(error);
+        return Err(PageError::Account(error));
     }
     let peer = state.search.cursor.map(|c| PeerId(c.boundary().peer()));
     let resolved = match peer {
         Some(peer) if !state.search.revoked_peers.contains(&peer.0) => {
-            chats::resolve(wire, peer).await.ok()
+            match chats::resolve(wire, peer).await {
+                Ok(resolved) => Some(resolved),
+                Err(Failure::UnknownPeer | Failure::Denied | Failure::Changed | Failure::Unsupported) => None,
+                Err(error) => {
+                    state.cancel();
+                    return Err(PageError::Account(error));
+                }
+            }
         }
         _ => None,
     };
     tokio::task::yield_now().await;
     if let Err(error) = gate(wire, owner, ticket) {
         state.cancel();
-        return Err(error);
+        return Err(PageError::Account(error));
+    }
+    if let Some(peer) = peer
+        && resolved.as_ref().is_none_or(|reference| reference.id.bot_api_dialog_id() != Some(peer.0))
+    {
+        state.revoke_peer(scope, peer);
     }
     let issued = if retry {
         state.retry(scope, |_| resolved)
     } else {
         state.request(scope, |_| resolved)
     };
-    let Some((request_ticket, mut request)) = issued? else {
+    let Some((request_ticket, mut request)) = issued.map_err(PageError::Scoped)? else {
         return Ok(false);
     };
     // Stronger than invoke() at this boundary: the generated TL decoder
     // discards unknown flags, but checked() refuses a lossy round trip.
-    let response = wire.checked(&request).await;
+    let response = wire.checked_read_origin(&request).await;
     request.q.zeroize();
     tokio::task::yield_now().await;
     if let Err(error) = gate(wire, owner, ticket) {
         state.cancel();
-        return Err(error);
+        return Err(PageError::Account(error));
     }
     let response = match response {
         Ok(response) => response,
-        Err(error) => {
+        Err(CheckedReadError::Transport(error)) => {
             state.failed_read(request_ticket, error);
-            return Err(error);
+            if matches!(error, Failure::Denied | Failure::UnknownPeer | Failure::Changed)
+                && let Some(peer) = peer
+            {
+                state.revoke_peer(scope, peer);
+            }
+            return Err(PageError::request(error));
+        }
+        Err(CheckedReadError::Payload(error)) => {
+            state.fail(request_ticket);
+            return Err(PageError::Scoped(error));
         }
     };
     let (rows, users, chats) = match &response {
@@ -175,12 +214,12 @@ pub(crate) async fn page(
         e::messages::Messages::Slice(p) => (&p.messages, &p.users, &p.chats),
         _ => {
             state.fail(request_ticket);
-            return Err(Failure::Protocol);
+            return Err(PageError::Scoped(Failure::Protocol));
         }
     };
     if rows.len() > super::PAGE_SIZE || users.len().saturating_add(chats.len()) > 10_000 {
         state.fail(request_ticket);
-        return Err(Failure::Protocol);
+        return Err(PageError::Scoped(Failure::Protocol));
     }
     // A milder duplicate is never allowed to admit the stricter copy. A
     // duplicate of an earlier result also invalidates that already shown ID.
@@ -190,8 +229,10 @@ pub(crate) async fn page(
         let k = match key(raw) {
             Ok(k) => k,
             Err(error) => {
-                state.fail(request_ticket);
-                return Err(error);
+                // A nameless/malformed row can be a deletion of an old hit;
+                // there is no trustworthy peer namespace to redact narrowly.
+                state.cancel();
+                return Err(PageError::Scoped(error));
             }
         };
         let count = counts.entry(k).or_insert(0usize);
@@ -215,12 +256,12 @@ pub(crate) async fn page(
     });
     if accepted.is_err() && !repeated.is_empty() {
         state.cancel();
-        return accepted;
+        return accepted.map_err(PageError::Scoped);
     }
     for (peer, id) in repeated {
         state.deleted(scope, Some(PeerId(peer)), &[id]);
     }
-    accepted
+    accepted.map_err(PageError::Scoped)
 }
 
 #[cfg(test)]
@@ -369,7 +410,7 @@ mod tests {
                 |_, _| panic!("queued update cannot admit")
             )
             .await,
-            Err(Failure::Stale)
+            Err(PageError::Account(Failure::Stale))
         );
         assert!(state.hits(S).is_empty() && state.status() == Status::Cancelled);
         let wire = Wire::fixture_active(
@@ -392,7 +433,7 @@ mod tests {
                 |_, _| panic!()
             )
             .await,
-            Err(Failure::Stale)
+            Err(PageError::Account(Failure::Stale))
         );
         assert!(state.hits(S).is_empty());
     }
