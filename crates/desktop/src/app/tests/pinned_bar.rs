@@ -6,9 +6,13 @@ use egui::{Modifiers, PointerButton};
 use oblique_telegram::PeerId;
 
 fn fixture() -> (tempfile::TempDir, Lab) {
+    fixture_rows(10)
+}
+
+fn fixture_rows(messages: usize) -> (tempfile::TempDir, Lab) {
     let dir = tempfile::tempdir().unwrap();
     let mut lab = Lab::new(crate::lab_dir(&dir).unwrap().join("pinned-bar"), false);
-    crate::model::fixture::load(&mut lab.app.model, 3, 10);
+    crate::model::fixture::load(&mut lab.app.model, 3, messages);
     lab.app.go(Page::Chats);
     lab.app.model.notice = None;
     lab.app.model.commands.clear();
@@ -134,5 +138,72 @@ fn streamer_revokes_closed_pin_entry_without_a_network_read() {
             .commands
             .iter()
             .any(|c| matches!(c, oblique_telegram::Command::ReadPins { .. }))
+    );
+}
+
+#[test]
+fn pinned_header_preserves_the_visible_scrolled_history_row() {
+    use crate::chats::pinned_bar::Pane;
+    use egui::{MouseWheelUnit, TouchPhase};
+    let (_dir, mut lab) = fixture_rows(140);
+    let peer = PeerId(1);
+    let timeline = lab.app.model.timelines.get_mut(&peer).unwrap();
+    timeline.end = true;
+    for row in &mut timeline.rows {
+        row.text = format!("anchor fixture {}", row.id.0);
+    }
+    for _ in 0..5 {
+        lab.draw(vec![]);
+    }
+    let button = toolbar(&mut lab, Pane::Primary).unwrap();
+    click(&mut lab, button); // dismiss the automatically loaded header
+    let visible_rows = |lab: &mut Lab| -> Vec<(String, Pos2)> {
+        lab.draw(vec![])
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().starts_with("anchor fixture ") => {
+                    let at = crate::text_layout_bounds(t).center();
+                    s.clip_rect
+                        .contains(at)
+                        .then(|| (t.galley.text().to_owned(), at))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let rows = visible_rows(&mut lab);
+    let at = rows[rows.len() / 2].1;
+    for _ in 0..8 {
+        lab.draw(vec![
+            Event::PointerMoved(at),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: egui::vec2(0., 120.),
+                phase: TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    for _ in 0..60 {
+        lab.draw(vec![]);
+    }
+    assert!(!lab.app.model.timelines[&peer].at_bottom);
+    let rows = visible_rows(&mut lab);
+    let (label, before) = rows[rows.len() / 2].clone();
+    let button = toolbar(&mut lab, Pane::Primary).unwrap();
+    click(&mut lab, button);
+    for _ in 0..5 {
+        lab.draw(vec![]);
+    }
+    let after = labels(&mut lab, &label)
+        .into_iter()
+        .min_by(|a, b| (a.y - before.y).abs().total_cmp(&(b.y - before.y).abs()))
+        .expect("settled row remains visible");
+    assert!(
+        (after.y - before.y).abs() <= 2.,
+        "pin header moved the history row by {}px",
+        after.y - before.y
     );
 }
