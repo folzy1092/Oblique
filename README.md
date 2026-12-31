@@ -139,8 +139,23 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 и все имена и тексты, в уведомления не попадают. Пока Oblique заблокирован,
 уведомлений нет.
 
-Уведомления приходят только для выбранного аккаунта. Для сборки из ZIP Windows
-может их не показывать, потому что у неё нет ярлыка в меню «Пуск».
+О сообщениях, которые пришли без связи, говорит одно общее уведомление.
+Сообщения без звука и чаты с отключённым звуком не звенят. Ответ вам или
+упоминание приходит и из группы без уведомлений. Пока вы переписываетесь
+на другом устройстве, уведомление ждёт до 30 секунд. Исчезающее сообщение
+вовремя уходит и из списка уведомлений Windows.
+
+Без связи с Telegram значок в трее серый, а подсказка называет причину. Если
+связь прекратилась совсем, а окна не видно, об этом приходит уведомление. Число
+складывается из всего списка чатов без архива, но не больше чем из 9900 самых
+новых. Список для него читается постепенно, поэтому после входа число может
+ещё расти.
+
+Уведомления приходят только для выбранного аккаунта. Если Telegram не называет
+чат, в уведомлении нет имени. Для сборки из ZIP Oblique при запуске записывает
+в реестр текущего пользователя своё имя, чтобы Windows показывала уведомления
+и без ярлыка в меню «Пуск». На настоящей Windows это ещё не проверено. Перед
+удалением программы выключите в настройках запуск вместе с Windows.
 В macOS уведомлений и трея пока нет. После первого закрытия окна в трей
 более старая сборка Oblique этот профиль не откроет.
 [Список проверок][notifications-check].
@@ -676,10 +691,27 @@ of the icon to quit. A second start brings the running window up. The settings
 can reduce a notification to the name or to neither name nor text, turn the
 sound off, leave muted chats out of the number, make the close button quit and
 start Oblique with Windows. Sign-in codes never appear in a notification, and
-streamer mode hides every name and text. A locked Oblique shows none. Only the
-selected account notifies. Windows may show nothing for the portable ZIP, which
-has no Start menu shortcut. macOS has neither notifications nor a tray icon yet.
-Older builds cannot open a profile after its window has gone to the tray once.
+streamer mode hides every name and text. A locked Oblique shows none.
+
+Messages which came without a connection are announced together. Messages sent
+without sound and chats whose sound is off do not ring. An answer to you or a
+mention calls from a muted group too. While you write on another device, a
+notification waits for up to 30 seconds. A disappearing message leaves the
+notification list of Windows in time.
+
+Without a connection to Telegram the tray icon is grey, and its tooltip tells
+why. If the connection has ended for good while the window cannot be seen, a
+notification says so. The number covers the whole chat list without the
+archive, but no more than its newest 9,900 chats. The list is read step by
+step, so the number can still grow after the start.
+
+Only the selected account notifies. A chat which Telegram does not describe is
+announced without its name. For the portable ZIP, Oblique writes its name into
+the registry of the current user when it starts, so that Windows shows the
+notifications without a Start menu shortcut. This has not been tried on a real
+Windows yet. Turn off the start with Windows before you remove the program.
+macOS has neither notifications nor a tray icon yet. Older builds cannot open a
+profile after its window has gone to the tray once.
 
 The composer can silence a notification and suppress a link preview
 independently. Ctrl+Shift+Enter sends silently once. Ctrl+Shift+P toggles
