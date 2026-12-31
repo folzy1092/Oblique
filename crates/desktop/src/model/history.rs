@@ -129,6 +129,7 @@ mod tests {
 
     fn message(id: i32) -> Message {
         Message {
+            byline: Default::default(),
             peer: PEER,
             id: MessageId(id),
             outgoing: false,

@@ -92,6 +92,7 @@ struct Connected<'a> {
     contacts: crate::contacts::References,
     groups: crate::groups::Loaded,
     mutes: crate::mute::Loaded,
+    notify_defaults: crate::notify_defaults::Loaded,
     unread_marks: crate::unread_mark::Loaded,
     typing: crate::typing::Ingress,
     reactions: crate::reaction_counts::Watches,
@@ -446,6 +447,7 @@ impl<'a> Connected<'a> {
             contacts: Default::default(),
             groups: Default::default(),
             mutes: Default::default(),
+            notify_defaults: Default::default(),
             unread_marks: Default::default(),
             typing: Default::default(),
             reactions: Default::default(),
@@ -532,6 +534,7 @@ impl<'a> Connected<'a> {
             self.contacts = Default::default();
             self.groups = Default::default();
             self.mutes = Default::default();
+            self.notify_defaults = Default::default();
             self.unread_marks = Default::default();
             self.typing = Default::default();
             self.reactions = Default::default();
@@ -789,6 +792,21 @@ impl<'a> Connected<'a> {
                     more: next != Cursor::End,
                 }
             }
+            Command::NotifyDefaults => {
+                match self.notify_defaults.load(&self.wire, &self.mutes).await {
+                    Ok(event) => event,
+                    // Nobody asked for this request, so its trouble must not take
+                    // the account offline. A later command finds a dead connection.
+                    Err(
+                        error @ (Failure::Server
+                        | Failure::Timeout
+                        | Failure::Protocol
+                        | Failure::Offline
+                        | Failure::Proxy),
+                    ) => Event::NotifyDefaultsFailed(error),
+                    Err(error) => return Err(error),
+                }
+            }
             Command::History {
                 peer,
                 request,
@@ -1024,8 +1042,23 @@ impl<'a> Connected<'a> {
 
     async fn send(&mut self, random_id: i64) -> Result<(), Failure> {
         let item = self.outbox.lookup(random_id).ok_or(Failure::State)?;
-        let id = chats::send(&self.wire, item).await?;
-        self.ack(random_id, id).await
+        let (peer, scheduled) = (item.peer, item.options.schedule_date.is_some());
+        let (id, sent) = chats::send(&self.wire, item, &mut self.targets.names).await?;
+        self.ack(random_id, id).await?;
+        // A scheduled message has another ID space and no row yet.
+        if let Some((date, byline)) = sent
+            && !scheduled
+        {
+            self.account
+                .emit(Event::SentAt {
+                    peer,
+                    id,
+                    date,
+                    byline,
+                })
+                .await?;
+        }
+        Ok(())
     }
 
     async fn ack(&mut self, random_id: i64, id: MessageId) -> Result<(), Failure> {
@@ -1140,6 +1173,7 @@ impl<'a> Connected<'a> {
         }
         self.typing.inspect(users, observed.map(|(date, _)| date));
         chats::cache(&self.wire, users, chats).await?;
+        self.targets.names.learn(users, chats);
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
         if let Some(event) = self.calls.changes(&mut batch, owner) {
             self.account.emit(event).await?;
@@ -1148,6 +1182,9 @@ impl<'a> Connected<'a> {
             self.group_update(event, stamp).await?;
         }
         for event in self.mutes.changes(&batch, stamp) {
+            self.account.emit(event).await?;
+        }
+        if let Some(event) = self.notify_defaults.changes(&batch, stamp) {
             self.account.emit(event).await?;
         }
         for event in self.unread_marks.changes(&batch, stamp) {
@@ -1320,7 +1357,9 @@ impl<'a> Connected<'a> {
                     .await?;
             } else {
                 let snapshot = crate::reaction_counts::snapshot(&raw, owner);
-                if let Some(message) = chats::project(raw, document)? {
+                let byline = self.targets.names.byline(&raw, owner);
+                if let Some(mut message) = chats::project(raw, document)? {
+                    message.byline = byline;
                     self.reactions
                         .message(&message, snapshot, date, &mut counts);
                     self.account

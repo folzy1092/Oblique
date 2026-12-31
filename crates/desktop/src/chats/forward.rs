@@ -86,8 +86,7 @@ pub(crate) const UNCERTAIN: &str =
 
 pub(crate) fn cancel(m: &mut Model) {
     if m.forward.take().is_some_and(|f| f.pending.is_some()) {
-        m.error = true;
-        m.notice = Some(UNCERTAIN.into());
+        m.warn(UNCERTAIN);
     }
 }
 

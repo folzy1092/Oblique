@@ -20,8 +20,26 @@ use crate::{Failure, PeerId, chats};
 /// As long as MawGram allows, for each of the two parts.
 pub const MAX_NAME: usize = 64;
 
-/// One line without control characters, as it will be sent and stored.
+/// For the check before a change. The window and the next command wait for it.
+const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 12_000 });
+
+/// Characters which draw nothing, or only an empty space.
+fn blank(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(ch,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// One line without control characters, as it will be sent and stored. Empty
+/// when nothing of it could be seen. Emoji need the joiners inside a name.
 pub fn name_part(text: &str) -> Zeroizing<String> {
+    if text.chars().all(blank) {
+        return Default::default();
+    }
     let clean = Zeroizing::new(clean_name(text).unwrap_or_default());
     let short: String = clean.chars().take(MAX_NAME).collect();
     Zeroizing::new(short.trim_end().to_owned())
@@ -55,6 +73,8 @@ pub enum Change {
     Add {
         first: Zeroizing<String>,
         last: Zeroizing<String>,
+        /// Whether the window has offered to show the phone number.
+        asks_phone: bool,
         share_phone: bool,
     },
     Remove,
@@ -64,8 +84,14 @@ impl Change {
     /// Nothing but the text which the user has seen may be sent as a name.
     pub fn valid(&self) -> bool {
         match self {
-            Self::Add { first, last, .. } => {
-                (!first.is_empty() || !last.is_empty())
+            Self::Add {
+                first,
+                last,
+                asks_phone,
+                share_phone,
+            } => {
+                (*asks_phone || !share_phone)
+                    && (!first.is_empty() || !last.is_empty())
                     && [first, last].iter().all(|part| name_part(part) == **part)
             }
             Self::Remove => true,
@@ -165,16 +191,17 @@ pub(crate) async fn change(
         _ => Ok(()),
     };
     active()?;
-    let person = match tokio::time::timeout(Duration::from_secs(12), read(wire, people, peer)).await
-    {
+    let person = match tokio::time::timeout(PATIENCE, read(wire, people, peer)).await {
         Err(_) | Ok(Err(Failure::Timeout | Failure::Server)) => return Ok(Outcome::Unsent),
         Ok(person) => person?,
     };
     // Another device may have changed the list or the privacy settings since
-    // the window was opened. Then the user has confirmed something else.
+    // the window was opened. Then the user has confirmed something else. Where
+    // the choice was offered and is gone, contacts see the number by now, even
+    // though the user may have decided against it.
     let holds = match change {
-        Change::Add { share_phone, .. } => {
-            person.standing() == Standing::Stranger && (person.asks_phone || !share_phone)
+        Change::Add { asks_phone, .. } => {
+            person.standing() == Standing::Stranger && (person.asks_phone || !asks_phone)
         }
         Change::Remove => person.user.contact,
     };
@@ -189,6 +216,7 @@ pub(crate) async fn change(
             first,
             last,
             share_phone,
+            ..
         } => {
             wire.invoke(&f::contacts::AddContact {
                 add_phone_privacy_exception: *share_phone,

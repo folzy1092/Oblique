@@ -66,7 +66,6 @@ pub fn answer(m: &mut Model, ask: &Ask) -> Answer {
                 kind,
                 name,
                 username,
-                listed: contacts(m).iter().any(|contact| contact.peer == peer),
             }))
         }
         Ask::Card(peer) => {

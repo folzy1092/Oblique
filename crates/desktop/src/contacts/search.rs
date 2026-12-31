@@ -114,7 +114,7 @@ fn result(
             ui.spinner();
             ui.label(if adding { ADDING } else { REMOVING });
         });
-    } else if found.listed || m.contacts.listed(found.peer).is_some() {
+    } else if m.contacts.listed(found.peer).is_some() {
         ui.colored_label(p.muted, "Уже в ваших контактах.");
     } else {
         let free = !m.contacts.people.blocked();

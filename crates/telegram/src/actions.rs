@@ -29,6 +29,7 @@ const WINDOW: usize = 2048;
 #[derive(Default)]
 pub(crate) struct Targets {
     pub(crate) documents: crate::documents::Selections,
+    pub(crate) names: crate::authors::Names,
     current: HashMap<Key, u64>,
     previous: HashMap<Key, u64>,
     // At most one modal can ask to refresh a consumed revision. This hash
@@ -309,7 +310,10 @@ impl Targets {
         }
         let raw = confirmed.ok_or(Failure::Unconfirmed)?;
         self.observe(&raw, owner)?;
-        project(raw, None)?.ok_or(Failure::Unconfirmed)
+        let byline = self.names.byline(&raw, owner);
+        let mut row = project(raw, None)?.ok_or(Failure::Unconfirmed)?;
+        row.byline = byline;
+        Ok(row)
     }
 
     pub(crate) async fn delete_for_me(

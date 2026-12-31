@@ -15,7 +15,15 @@ impl Timeline {
                 && self.rows[i].document.is_none()
                 && row.document.is_none()
             {
-                *row = self.rows[i].clone();
+                let mut live = self.rows[i].clone();
+                // The edit may have come without its author's name.
+                if live.byline.group == row.byline.group
+                    && let Some(author) = &live.byline.author
+                    && author.name.is_empty()
+                {
+                    live.byline.author = row.byline.author.take();
+                }
+                *row = live;
             }
         }
     }
@@ -111,18 +119,11 @@ impl Model {
                 requested = true;
             }
         }
-        let mut notice = if requested {
-            String::from("Часть обновлений пропущена. Загружаем историю заново.")
+        self.warn(if requested {
+            "Часть обновлений пропущена. Загружаем историю заново."
         } else {
-            String::from("Часть обновлений пропущена. История обновится при открытии чата.")
-        };
-        let warning = crate::chats::forward::UNCERTAIN;
-        if self.notice.as_deref().is_some_and(|s| s.ends_with(warning)) {
-            notice.push(' ');
-            notice.push_str(warning);
-        }
-        self.error = true;
-        self.notice = Some(notice);
+            "Часть обновлений пропущена. История обновится при открытии чата."
+        });
     }
 
     // A snapshot is not a new incoming message. Update the preview and the

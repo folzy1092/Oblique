@@ -57,7 +57,6 @@ fn found(name: &str) -> Found {
         kind: FoundKind::Person,
         name: "Анна Тест".into(),
         username: name.into(),
-        listed: false,
     }
 }
 
@@ -96,6 +95,7 @@ fn asked(m: &mut Model) -> (u64, Asked) {
                 first,
                 last,
                 share_phone,
+                ..
             } => {
                 assert_eq!(*peer, ANNA);
                 let (first, last) = (first.to_string(), last.to_string());
@@ -283,7 +283,7 @@ fn a_confirmed_person_joins_the_list_the_result_and_the_chat() {
     m.contacts.query = Zeroizing::new("anna_test1".into());
     assert!(matches!(
         m.person_search(),
-        Some(Progress::Found(found)) if found.listed && found.name == "Аня"
+        Some(Progress::Found(found)) if found.name == "Аня"
     ));
     assert_eq!(m.notice.as_deref(), Some("Контакт добавлен."));
     // A repeated answer is nobody's.
@@ -315,11 +315,15 @@ fn the_phone_number_is_shared_only_by_an_offered_and_ticked_choice() {
 fn a_form_without_any_name_is_not_sent() {
     let mut m = model();
     adding(&mut m);
-    form(&mut m).first = Zeroizing::new(" \u{202e} ".into());
     form(&mut m).last.clear();
-    assert!(!form(&mut m).complete());
-    m.confirm_contact();
-    assert!(m.commands.is_empty());
+    // The last ones are a zero-width space, a soft hyphen, a Hangul filler and
+    // an empty Braille cell.
+    for blank in [" \u{202e} ", "\u{200b}", "\u{ad}", "\u{3164}", "\u{2800}"] {
+        form(&mut m).first = Zeroizing::new(blank.into());
+        assert!(!form(&mut m).complete(), "{blank:?}");
+        m.confirm_contact();
+        assert!(m.commands.is_empty());
+    }
     assert!(matches!(stage(&m), Stage::Add(_)));
     form(&mut m).last.push('Т');
     assert!(form(&mut m).complete());
@@ -475,6 +479,67 @@ fn a_state_which_changed_on_another_device_ends_the_confirmation() {
     assert!(m.commands.is_empty() && !m.contacts.people.unsure());
 }
 
+/// The list of an account with too many contacts never loads.
+#[test]
+fn a_new_look_at_the_person_settles_an_unknown_result_without_the_list() {
+    for standing in [Standing::Stranger, Standing::Listed] {
+        let mut m = model();
+        let (request, _) = added(&mut m);
+        settle(&mut m, request, Outcome::Unknown);
+        m.close_contact_window();
+        m.request_contacts();
+        let Some(Command::Contacts { request }) = m.commands.pop() else {
+            panic!("expected a request for the list");
+        };
+        let error = Failure::Unsupported;
+        m.ingest(SCOPE, Event::ContactsFailed { request, error });
+        assert!(m.contacts.people.unsure());
+        // Nobody else may be changed or looked at meanwhile.
+        m.begin_adding(PeerId(8), "Мария", opener(), fallback());
+        assert!(m.commands.is_empty() && !m.may_ask_about(PeerId(8)));
+        m.begin_adding(ANNA, "Анна Тест", opener(), fallback());
+        let (request, Asked::Card(ANNA)) = asked(&mut m) else {
+            panic!("expected a card");
+        };
+        assert!(m.contacts.people.unsure());
+        let card = Card { standing, ..card() };
+        reply(&mut m, request, Ok(Answer::Card(card)));
+        assert!(!m.contacts.people.blocked());
+        let form = matches!(stage(&m), Stage::Add(_));
+        assert_eq!(form, standing == Standing::Stranger);
+    }
+}
+
+#[test]
+fn the_advice_after_an_unknown_result_outlives_later_messages() {
+    let forward = crate::chats::forward::UNCERTAIN;
+    let both = |m: &Model| {
+        let notice = m.notice.as_deref().unwrap();
+        assert!(m.error);
+        (notice.contains(forward), notice.contains(UNCERTAIN))
+    };
+    let mut m = model();
+    m.notice = Some(forward.into());
+    added(&mut m);
+    m.revoke_contact_change();
+    assert_eq!(both(&m), (true, true));
+    m.fail("Сбой.");
+    assert_eq!(both(&m), (true, true));
+    m.ingest(SCOPE, Event::HistoryReset { peer: None });
+    assert_eq!(both(&m), (true, true));
+    m.notice = None;
+    m.fail("Сбой.");
+    assert_eq!(m.notice.as_deref(), Some("Сбой."));
+
+    // Even a success keeps the advice about something else.
+    let mut m = model();
+    m.notice = Some(forward.into());
+    let (request, _) = added(&mut m);
+    settle(&mut m, request, Outcome::Done(contact(ANNA, "Аня")));
+    assert_eq!(both(&m), (true, false));
+    assert!(m.notice.unwrap().starts_with("Контакт добавлен."));
+}
+
 #[test]
 fn an_unknown_result_blocks_every_change_until_a_new_list() {
     let results = [
@@ -494,7 +559,7 @@ fn an_unknown_result_blocks_every_change_until_a_new_list() {
         assert_eq!(names(&mut m), ["Елена", "Яна"]);
         m.confirm_contact();
         m.close_contact_window();
-        m.begin_adding(ANNA, "Анна Тест", opener(), fallback());
+        m.begin_adding(PeerId(8), "Мария", opener(), fallback());
         m.begin_removing(ELENA, opener(), fallback());
         assert!(m.commands.is_empty() && m.contacts.people.unsure());
         // A refused list proves nothing.

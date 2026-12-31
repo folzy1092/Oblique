@@ -14,7 +14,6 @@ fn found(kind: FoundKind) -> Found {
         kind,
         name: "Вера Тест".into(),
         username: "vera_test1".into(),
-        listed: false,
     }
 }
 
@@ -172,14 +171,26 @@ fn each_kind_offers_only_what_really_works() {
         let group = matches!(kind, FoundKind::Group | FoundKind::Channel);
         assert_eq!(shown(&texts, "пока нельзя открыть"), group, "{label}");
     }
+    // Whether the person is a contact follows the list, however it changes.
     let mut page = Page::listed();
-    let listed = Found {
-        listed: true,
-        ..found(FoundKind::Person)
-    };
-    page.find(Ok(Answer::Found(Some(listed))));
-    let texts = page.texts();
-    assert!(has(&texts, "Уже в ваших контактах.") && !has(&texts, ADD));
+    page.find(Ok(Answer::Found(Some(found(FoundKind::Person)))));
+    for listed in [true, false] {
+        let scope = page.m.scope;
+        page.m.request_contacts();
+        let Some(Command::Contacts { request }) = page.m.commands.pop() else {
+            panic!("expected a request for the list");
+        };
+        let contacts = Contact {
+            peer: if listed { VERA } else { PeerId(2) },
+            name: "Вера Тест".into(),
+        };
+        let contacts = vec![contacts];
+        page.m
+            .ingest(scope, Telegram::Contacts { request, contacts });
+        let texts = page.texts();
+        assert_eq!(has(&texts, "Уже в ваших контактах."), listed);
+        assert_eq!(has(&texts, ADD), !listed);
+    }
 }
 
 #[test]
@@ -228,7 +239,7 @@ fn a_person_is_added_once_and_only_by_the_button() {
     {
         assert!(has(&texts, text), "{text}");
     }
-    let window = egui::Id::unique(("contact-window", page.m.scope, VERA));
+    let window = egui::Id::unique("contact-window-names");
     assert_eq!(page.focused(), Some(window.with("first")));
     // Enter walks through the fields to the button, but sends nothing.
     page.key(Key::Enter);
@@ -257,7 +268,7 @@ fn a_person_is_added_once_and_only_by_the_button() {
     assert_eq!(*peer, VERA);
     assert!(matches!(
         change,
-        Change::Add { first, last, share_phone: false }
+        Change::Add { first, last, asks_phone: true, share_phone: false }
             if first.as_str() == "Вера" && last.as_str() == "Тест"
     ));
     let texts = page.texts();
@@ -331,7 +342,10 @@ fn without_the_choice_the_window_says_what_decides_about_the_number() {
     let button = at(&texts, "Добавить");
     page.later();
     assert_eq!(at(&page.texts(), "Добавить"), button);
-    assert!(shown(&texts, "зависит от настроек конфиденциальности"));
+    assert!(shown(
+        &texts,
+        "сможет увидеть ваш номер телефона, если настройки конфиденциальности"
+    ));
     assert!(!shown(&texts, "Показывать этому человеку"));
 }
 
@@ -352,7 +366,9 @@ fn delete_on_a_row_asks_first_and_the_focus_returns() {
     assert!(!has(&page.texts(), "Удалить из контактов?"));
     assert!(page.m.commands.is_empty());
     assert_eq!(page.focused(), Some(row));
-    page.key(Key::Delete);
+    // On a Mac the key called delete is Backspace.
+    page.key(Key::Backspace);
+    assert!(has(&page.texts(), "Удалить из контактов?"));
     page.key(Key::Escape);
     assert_eq!(page.focused(), Some(row));
 
@@ -426,6 +442,115 @@ fn the_click_which_opens_a_window_never_confirms_it() {
     page.later();
     page.click(button);
     assert_eq!(page.m.commands.len(), 1);
+}
+
+#[test]
+fn the_second_click_of_a_pair_does_not_close_the_window() {
+    let mut page = Page::listed();
+    let beside = pos2(4., 4.);
+    let press = |pressed| Event::PointerButton {
+        pos: beside,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    page.frame(vec![Event::PointerMoved(beside)]);
+    page.m
+        .begin_removing(PeerId(2), page.row(PeerId(2)), page.field());
+    // The first frame only measures the window, and the second shows it.
+    page.frame(vec![]);
+    page.frame(vec![]);
+    for pressed in [true, false] {
+        page.frame(vec![press(pressed)]);
+    }
+    assert!(has(&page.texts(), "Удалить из контактов?"));
+    // Escape is always meant, and so is a later click.
+    page.key(Key::Escape);
+    assert!(!has(&page.texts(), "Удалить из контактов?"));
+    page.m
+        .begin_removing(PeerId(2), page.row(PeerId(2)), page.field());
+    page.texts();
+    page.later();
+    page.click(beside);
+    assert!(!has(&page.texts(), "Удалить из контактов?"));
+    assert!(page.m.commands.is_empty());
+}
+
+#[test]
+fn a_held_key_counts_as_one_press() {
+    let event = |key, pressed| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        // egui decides this itself from the keys which are down.
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let hold = |page: &mut Page, key| {
+        for _ in 0..30 {
+            page.frame(vec![event(key, true)]);
+        }
+    };
+    // Each time the key goes down, the focus moves by one field.
+    let mut page = Page::form();
+    let id = egui::Id::unique("contact-window-names");
+    assert_eq!(page.focused(), Some(id.with("first")));
+    hold(&mut page, Key::Enter);
+    page.frame(vec![event(Key::Enter, false)]);
+    assert_eq!(page.focused(), Some(id.with("last")));
+    hold(&mut page, Key::Enter);
+    assert!(page.m.commands.is_empty());
+    page.frame(vec![event(Key::Enter, false)]);
+    hold(&mut page, Key::Enter);
+    assert_eq!(page.m.commands.len(), 1);
+
+    // The key which has opened a window does not close it by being held.
+    for key in [Key::Enter, Key::Space] {
+        let mut page = Page::listed();
+        page.frame(vec![event(key, true)]);
+        page.m
+            .begin_removing(PeerId(2), page.row(PeerId(2)), page.field());
+        hold(&mut page, key);
+        assert!(has(&page.texts(), "Удалить из контактов?"));
+        page.frame(vec![event(key, false)]);
+        page.key(key);
+        assert!(!has(&page.texts(), "Удалить из контактов?"));
+        assert!(page.m.commands.is_empty());
+    }
+}
+
+/// egui keeps the text of a field for its undo history.
+#[test]
+fn typed_names_leave_no_trace_after_the_window_is_gone() {
+    let traces = |page: &Page| {
+        let id = egui::Id::unique("contact-window-names");
+        page.ctx.data_mut(|data| {
+            ["first", "last"]
+                .map(|field| data.get_temp::<egui::text_edit::TextEditState>(id.with(field)))
+                .iter()
+                .any(Option::is_some)
+        })
+    };
+    let ways: [fn(&mut Page); 3] = [
+        |page| {
+            page.key(Key::Escape);
+        },
+        |page| {
+            let scope = page.m.scope;
+            let offline = Telegram::Auth(oblique_telegram::Auth::Offline);
+            page.m.ingest(scope, offline);
+        },
+        |page| page.m.contacts.leave(),
+    ];
+    for way in ways {
+        let mut page = Page::form();
+        page.frame(vec![Event::Text("Ю".into())]);
+        page.texts();
+        assert!(traces(&page));
+        way(&mut page);
+        page.texts();
+        assert!(!traces(&page));
+    }
 }
 
 #[test]

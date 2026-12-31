@@ -6,6 +6,7 @@
 mod account;
 mod actions;
 mod auth;
+mod authors;
 mod calls;
 mod chats;
 pub mod contact_edit;
@@ -16,10 +17,12 @@ mod documents;
 mod forward;
 mod groups;
 mod mute;
+mod notify_defaults;
 pub use calls::IncomingCall;
 pub use contacts::Contact;
 pub use documents::{Document, DocumentKind};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
+pub use notify_defaults::NotifyDefaults;
 mod outbox;
 mod peer_dialog;
 pub mod people_search;
@@ -33,6 +36,7 @@ mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 mod session;
 mod shot;
+mod transfer_plan;
 mod typing;
 mod unread_mark;
 mod vault;
@@ -214,6 +218,8 @@ pub enum Command {
     Dialogs {
         archived: bool,
     },
+    /// Read what chats without their own mute setting inherit.
+    NotifyDefaults,
     /// Read the account's own contact list once. Changes nothing on the server.
     Contacts {
         request: u64,
@@ -367,6 +373,10 @@ pub enum Event {
         archived: bool,
         error: Failure,
     },
+    /// Presentation only, like `DialogMute`. Replaces all three categories.
+    NotifyDefaults(NotifyDefaults),
+    /// The user did not ask for them. Only the end of a session needs a message.
+    NotifyDefaultsFailed(Failure),
     /// The complete confirmed list, only in answer to this request.
     Contacts {
         request: u64,
@@ -544,6 +554,14 @@ pub enum Event {
         random_id: i64,
         id: MessageId,
     },
+    /// The server's date for a message that `Sent` announced. It arrives only
+    /// if the reply contained it. Never overwrite a complete row with this.
+    SentAt {
+        peer: PeerId,
+        id: MessageId,
+        date: i32,
+        byline: Byline,
+    },
     Aborted(i64),
     Failed(Failure),
 }
@@ -611,6 +629,37 @@ pub struct Message {
     pub date: i32,
     pub edited: bool,
     pub document: Option<Document>,
+    pub byline: Byline,
+}
+
+/// The name to show above a group of rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Author {
+    /// Empty if the server did not describe this author.
+    pub name: Arc<str>,
+    /// One of the seven standard name colors.
+    pub color: u8,
+}
+
+/// What ends a bubble. Only text leaves room for its tail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowEnd {
+    #[default]
+    Text,
+    /// A picture or a video below its caption.
+    Media,
+    /// Inline buttons of a bot, which also end a group.
+    Buttons,
+}
+
+/// Who a row belongs to. For drawing only, never an address for a request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Byline {
+    /// Neighbours with the same key form one group. Zero never joins.
+    pub group: u64,
+    /// Absent where MawGram shows no name, such as in a direct chat.
+    pub author: Option<Author>,
+    pub end: RowEnd,
 }
 
 /// Closed set of errors. Raw RPC messages, OS errors and exception contents
@@ -900,6 +949,7 @@ pub enum FailureScope {
     Shot(u64),
     Poll(u64),
     Dialogs(bool),
+    NotifyDefaults,
     Contacts(u64),
     PeerDialog(u64),
     Person(u64),
@@ -943,6 +993,7 @@ impl FailureScope {
                 error,
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
+            Self::NotifyDefaults => Event::NotifyDefaultsFailed(error),
             Self::Contacts(request) => Event::ContactsFailed { request, error },
             Self::PeerDialog(request) => Event::PeerDialogFailed { request, error },
             Self::Person(request) => Event::Person {
@@ -968,6 +1019,7 @@ impl Command {
     pub fn failure_scope(&self) -> FailureScope {
         match *self {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
+            Self::NotifyDefaults => FailureScope::NotifyDefaults,
             Self::Contacts { request } => FailureScope::Contacts(request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
             Self::Person { request, .. } => FailureScope::Person(request),

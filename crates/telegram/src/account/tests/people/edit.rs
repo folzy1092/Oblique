@@ -41,6 +41,7 @@ fn adding(share_phone: bool) -> Change {
     Change::Add {
         first: Zeroizing::new("Аня".into()),
         last: Zeroizing::new("Новая".into()),
+        asks_phone: true,
         share_phone,
     }
 }
@@ -215,6 +216,11 @@ async fn a_confirmation_which_no_longer_holds_sends_nothing() {
             adding(true),
             full(false, vec![person(|_| {})]),
         ),
+        (
+            "the number is no longer hidden, but was to stay so",
+            adding(false),
+            full(false, vec![person(|_| {})]),
+        ),
         ("not a contact any more", Change::Remove, stranger()),
     ];
     for (name, change, reply) in cases {
@@ -331,6 +337,13 @@ async fn silence_before_the_change_is_unsent_and_after_it_is_unknown() {
             person(|u| u.contact = true),
             person(|u| u.contact = true),
         ]),
+        // More people than any answer about one of them needs.
+        foreign(
+            (0..1000)
+                .map(|n| user(10_000 + n, false))
+                .chain([person(|u| u.contact = true)])
+                .collect(),
+        ),
     ];
     for (index, reply) in answers.into_iter().enumerate() {
         let (a, mut rx) = account(Arc::new(TestVault::default()));
@@ -349,6 +362,21 @@ async fn silence_before_the_change_is_unsent_and_after_it_is_unknown() {
     let ticket = Arc::new(());
     c.command(edit(Change::Remove, &ticket)).await.unwrap();
     assert!(matches!(outcome(&mut rx), Outcome::Unknown));
+}
+
+/// The user may not wait for the whole time limit of the connection.
+#[tokio::test]
+async fn a_check_without_an_answer_ends_early_and_sends_nothing() {
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let mut c = live(&a, scripted(vec![])).await;
+    let (started, read) = tokio::sync::oneshot::channel();
+    c.wire = Wire::fixture_pending(c.wire.session.clone(), started);
+    let ticket = Arc::new(());
+    let sent = c.command(edit(adding(false), &ticket));
+    let limit = Duration::from_secs(3);
+    tokio::time::timeout(limit, sent).await.unwrap().unwrap();
+    read.await.unwrap();
+    assert!(matches!(outcome(&mut rx), Outcome::Unsent));
 }
 
 #[tokio::test]

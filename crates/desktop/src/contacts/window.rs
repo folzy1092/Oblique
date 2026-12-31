@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The window which adds or removes one contact, over the page or the chat it
 //! was opened from. Its buttons are always visible, whatever the names are.
-use super::{ADD, ADDING, REFRESH, REMOVE, REMOVING, UNSURE};
+use super::{ADD, ADDING, CHECK, REFRESH, REMOVE, REMOVING, UNSURE};
 use crate::model::Model;
 use crate::model::contacts::State;
 use crate::model::contacts::people::{Form, Note, Stage, not_done, reason};
 use crate::theme::Palette;
 use eframe::egui::{self, Button, Context, Id, Key, TextEdit, Ui};
-use oblique_telegram::PeerId;
 use oblique_telegram::contact_edit::{MAX_NAME, Standing};
+use oblique_telegram::{Auth, PeerId};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy)]
@@ -23,6 +23,7 @@ pub fn show(ctx: &Context, m: &mut Model, p: Palette) {
     m.check_contact_window();
     if let Some(mut window) = m.contacts.people.take_window() {
         let id = Id::unique(("contact-window", m.scope, window.peer));
+        let fields = fields();
         let fresh = std::mem::take(&mut window.fresh);
         let now = ctx.input(|i| i.time);
         if fresh {
@@ -59,7 +60,7 @@ pub fn show(ctx: &Context, m: &mut Model, p: Palette) {
                 // Or a taller stage would grow line by line for several frames.
                 .min_scrolled_height(height)
                 .show(ui, |ui| match &mut window.stage {
-                    Stage::Add(form) => add(ui, form, p, id, fresh),
+                    Stage::Add(form) => add(ui, form, p, fields, fresh),
                     stage => {
                         message(ui, stage, &person, p);
                         false
@@ -76,15 +77,17 @@ pub fn show(ctx: &Context, m: &mut Model, p: Palette) {
             buttons(ui, &window.stage, focus, early, &mut action);
             action
         });
-        // A second click next to the window must not hide what it has started.
+        // The second click of a pair may land next to the window. It must
+        // neither close what the first has opened nor hide what it has started.
         let waiting = matches!(window.stage, Stage::Sending(_));
-        let close = (!waiting && result.should_close()).then_some(Action::Close);
+        let beside = now - window.shown < 0.5 && result.backdrop_response.clicked();
+        let close = (!waiting && !beside && result.should_close()).then_some(Action::Close);
         let action = result.inner.or(close);
         let editing = matches!(window.stage, Stage::Add(_));
         m.contacts.people.put_window(window);
         // Never leave a name in egui's memory of the text fields.
         if action.is_some() || (fresh && !editing) {
-            forget(ctx, id);
+            forget(ctx, fields);
         }
         match action {
             Some(Action::Close) => m.close_contact_window(),
@@ -99,33 +102,58 @@ pub fn show(ctx: &Context, m: &mut Model, p: Palette) {
         if action.is_some() {
             ctx.request_repaint();
         }
-    } else if let Some(id) = m.contacts.people.take_focus() {
+    } else {
+        // The connection or the list may have closed the window meanwhile.
+        forget(ctx, fields());
         // One frame later: until then the closed window still keeps the focus
         // away from everything below it.
-        ctx.memory_mut(|memory| memory.request_focus(id));
-        ctx.request_repaint();
+        if let Some(id) = m.contacts.people.take_focus() {
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            ctx.request_repaint();
+        }
     }
 }
 
-/// The button of an open private chat. The window itself explains why somebody
-/// cannot be added, so nothing is asked before it is pressed.
+/// The same for every person, so that what was typed can always be found.
+fn fields() -> Id {
+    Id::unique("contact-window-names")
+}
+
+/// The button of an open private chat. Only the list can tell whether it adds
+/// or removes, so it is requested once per connection, as on its own page.
 pub fn chat_button(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> Option<Wish> {
+    if m.auth != Auth::Authorized {
+        return None;
+    }
     let people = &m.contacts.people;
+    let state = m.contacts.state();
     let waiting = match people.changing(peer) {
         Some(true) => Some(ADDING),
         Some(false) => Some(REMOVING),
-        None => (m.contacts.state() == State::Loading).then_some("Загрузка контактов…"),
+        None => matches!(state, State::Idle | State::Loading).then_some("Загрузка контактов…"),
     };
     if let Some(text) = waiting {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(text);
         });
-        return None;
+        return (state == State::Idle).then_some(Wish::Refresh);
     }
     ui.push_id(("contact-change", peer), |ui| {
         if people.unsure() {
             ui.colored_label(p.danger, UNSURE);
+        }
+        if let State::Failed(error) = state {
+            let error = crate::errors::network(error);
+            ui.colored_label(p.danger, format!("Не удалось загрузить контакты. {error}"));
+            // Telegram can still say what it knows about this one person.
+            let may = m.may_ask_about(peer);
+            let ask = ui.add_enabled_ui(may, |ui| p.action(ui, CHECK, false));
+            if ask.inner.clicked() {
+                return Some(Wish::Change(ask.inner.id));
+            }
+        }
+        if people.unsure() || matches!(state, State::Failed(_)) {
             let refresh = p.action(ui, REFRESH, false);
             return refresh.clicked().then_some(Wish::Refresh);
         }
@@ -179,9 +207,19 @@ fn add(ui: &mut Ui, form: &mut Form, p: Palette, id: Id, fresh: bool) -> bool {
     if fresh {
         first.request_focus();
     }
-    // Enter moves on, but never sends anything from a text field.
-    let enter = ui.input(|i| i.key_pressed(Key::Enter));
-    if enter && first.lost_focus() {
+    // Enter moves on, but never sends anything from a text field. While it is
+    // held down it does not move at all.
+    let enter = !repeated(ui);
+    let done = |field: &egui::Response| {
+        // egui reports a lost focus for one frame more.
+        let now = ui.memory(|memory| memory.had_focus_last_frame(field.id));
+        now && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+    };
+    let (first_done, last_done) = (done(&first), done(&last));
+    if first_done {
+        let next = if enter { &last } else { &first };
+        next.request_focus();
+    } else if last_done && !enter {
         last.request_focus();
     }
     if form.asks_phone {
@@ -192,10 +230,27 @@ fn add(ui: &mut Ui, form: &mut Form, p: Palette, id: Id, fresh: bool) -> bool {
     } else {
         ui.colored_label(
             p.muted,
-            "Видят ли контакты ваш номер телефона, зависит от настроек конфиденциальности Telegram.",
+            "Этот человек сможет увидеть ваш номер телефона, если настройки конфиденциальности Telegram разрешают это контактам.",
         );
     }
-    enter && last.lost_focus()
+    enter && last_done
+}
+
+/// Whether Enter or Space is held down. It pressed something else before.
+fn repeated(ui: &Ui) -> bool {
+    ui.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: Key::Enter | Key::Space,
+                    pressed: true,
+                    repeat: true,
+                    ..
+                }
+            )
+        })
+    })
 }
 
 fn field(ui: &mut Ui, title: &str, text: &mut Zeroizing<String>, id: Id) -> egui::Response {
@@ -285,23 +340,27 @@ fn buttons(ui: &mut Ui, stage: &Stage, focus: Focus, early: bool, action: &mut O
         ),
         Stage::Remove(_) => ("Отмена", Some(("Удалить", Action::Confirm, true))),
     };
+    let held = repeated(ui);
+    // Neither a held key nor the second click of the pair which has opened
+    // this window is a choice in it.
+    let chosen = |button: &egui::Response| {
+        let same = early && (button.double_clicked() || button.triple_clicked());
+        button.clicked() && !same && (!held || button.clicked_by(egui::PointerButton::Primary))
+    };
     ui.horizontal_wrapped(|ui| {
         let close = ui.button(close);
         if focus == Focus::Fresh && !matches!(stage, Stage::Add(_) | Stage::Sending(_)) {
             close.request_focus();
         }
-        if close.clicked() {
+        if chosen(&close) {
             *action = Some(Action::Close);
         }
-        if let Some((title, chosen, enabled)) = main {
+        if let Some((title, main, enabled)) = main {
             let button = ui.add_enabled(enabled, Button::new(title));
-            // The second click of the pair which has opened this window is not
-            // a confirmation.
-            let same = early && (button.double_clicked() || button.triple_clicked());
             if focus == Focus::Main {
                 button.request_focus();
-            } else if button.clicked() && !same {
-                *action = Some(chosen);
+            } else if chosen(&button) {
+                *action = Some(main);
             }
         }
     });

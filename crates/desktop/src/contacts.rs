@@ -22,6 +22,7 @@ const UNNAMED: &str = "Контакт без имени";
 const LOADING: &str = "Загрузка чата…";
 const ADD: &str = "Добавить в контакты";
 const REMOVE: &str = "Удалить из контактов";
+const CHECK: &str = "Проверить этот контакт";
 const ADDING: &str = "Добавляем в контакты…";
 const REMOVING: &str = "Удаляем из контактов…";
 const UNSURE: &str = "Последнее изменение контактов не подтверждено.";
@@ -201,8 +202,13 @@ fn entry(ui: &mut Ui, m: &Model, peer: PeerId, name: Option<&str>, p: Palette) -
     response.clicked().then_some(Pick::Open)
 }
 
+/// The key which a Mac calls delete arrives as Backspace.
 fn pressed_delete(ui: &Ui, row: &egui::Response) -> bool {
-    row.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Delete))
+    let keys = [Key::Delete, Key::Backspace];
+    row.has_focus()
+        && ui
+            .input_mut(|i| keys.map(|key| i.consume_key(egui::Modifiers::NONE, key)))
+            .contains(&true)
 }
 
 /// The mouse has its own target. Tab still stops once in each row, where the

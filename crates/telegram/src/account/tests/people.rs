@@ -112,7 +112,7 @@ async fn one_exact_name_is_asked_for_and_nothing_else_is_sent() {
     );
     // The name as its owner spells it.
     assert_eq!(found.username, "Anna_Test1");
-    assert_eq!((found.name.as_str(), found.listed), ("Анна Тест", false));
+    assert_eq!(found.name, "Анна Тест");
     // The person is remembered for this connection, but not saved.
     assert!(c.contacts.get(PeerId(PERSON)).is_some());
     assert!(!known(&c).await);
@@ -134,35 +134,34 @@ async fn every_kind_of_owner_of_a_name_is_told_apart() {
         (
             resolved(as_user(), vec![person(|u| u.contact = true)], vec![]),
             FoundKind::Person,
-            true,
         ),
         (
             resolved(as_user(), vec![person(bot)], vec![]),
             FoundKind::Bot,
-            false,
         ),
-        (
-            resolved(me.into(), vec![own(true)], vec![]),
-            FoundKind::Own,
-            false,
-        ),
+        (resolved(me.into(), vec![own(true)], vec![]), FoundKind::Own),
         (
             resolved(as_channel(), vec![], vec![channel(|c| c.broadcast = true)]),
             FoundKind::Channel,
-            false,
         ),
         (
             resolved(as_channel(), vec![], vec![channel(|c| c.megagroup = true)]),
             FoundKind::Group,
-            false,
         ),
     ];
-    for (reply, kind, listed) in cases {
+    for (reply, kind) in cases {
         let (a, mut rx) = account(Arc::new(TestVault::default()));
         let mut c = authorized_fixture(&a, scripted(vec![reply])).await;
         c.command(find(NAME)).await.unwrap();
         let found = found(&mut rx).unwrap();
-        assert_eq!((found.kind, found.listed), (kind, listed));
+        assert_eq!(found.kind, kind);
+        let name = match kind {
+            FoundKind::Person | FoundKind::Bot => "Анна Тест",
+            FoundKind::Own => "Я",
+            FoundKind::Channel | FoundKind::Group => "Синтетика",
+        };
+        assert_eq!(found.name, name);
+        assert!(found.username.eq_ignore_ascii_case(NAME));
         // Only people and bots may be opened or added later.
         let kept = c.contacts.get(PeerId(PERSON)).is_some();
         assert_eq!(kept, matches!(kind, FoundKind::Person | FoundKind::Bot));
@@ -374,6 +373,7 @@ fn only_a_complete_request_is_accepted() {
     let add = |first: &str, last: &str| Change::Add {
         first: Zeroizing::new(first.into()),
         last: Zeroizing::new(last.into()),
+        asks_phone: false,
         share_phone: false,
     };
     for good in [
@@ -382,6 +382,8 @@ fn only_a_complete_request_is_accepted() {
         edit(PERSON, Change::Remove),
         edit(PERSON, add("Анна", "")),
         edit(PERSON, add("", "Тест")),
+        // An emoji which is joined from several.
+        edit(PERSON, add("Анна 👩\u{200d}💻", "")),
         edit(PERSON, add(&"я".repeat(64), &"я".repeat(64))),
     ] {
         assert_eq!(good.validate(), Ok(()));
@@ -396,6 +398,18 @@ fn only_a_complete_request_is_accepted() {
         edit(-PERSON, Change::Remove),
         edit(PERSON, add("", "")),
         edit(PERSON, add(" ", "")),
+        edit(PERSON, add("\u{200b}", "\u{2060}")),
+        edit(PERSON, add("Анна", "\u{3164}")),
+        // Shown without having been offered.
+        edit(
+            PERSON,
+            Change::Add {
+                first: Zeroizing::new("Анна".into()),
+                last: Default::default(),
+                asks_phone: false,
+                share_phone: true,
+            },
+        ),
         edit(PERSON, add("Анна ", "")),
         edit(PERSON, add("Ан\nна", "")),
         edit(PERSON, add("Анна\u{202e}", "")),

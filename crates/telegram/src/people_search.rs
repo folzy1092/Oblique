@@ -95,7 +95,6 @@ pub struct Found {
     pub kind: FoundKind,
     pub name: String,
     pub username: String,
-    pub listed: bool,
 }
 
 /// One request about one person. Only native actions create it, never typing.
@@ -179,11 +178,12 @@ async fn find(
     let found = match &reply.peer {
         e::Peer::User(id) => {
             let mut rows = reply.users.into_iter().filter(|u| u.id() == id.user_id);
-            let (Some(e::User::User(user)), None) = (rows.next(), rows.next()) else {
+            let (Some(e::User::User(mut user)), None) = (rows.next(), rows.next()) else {
                 return Err(Failure::Unsupported);
             };
             let username = carried(&user.username, &user.usernames, name);
-            let own = user.is_self;
+            // Unlike the list of contacts, this answer names the owner too.
+            let own = std::mem::take(&mut user.is_self);
             if user.min || user.deleted || own != (user.id == owner) {
                 return Err(Failure::Unsupported);
             }
@@ -193,7 +193,6 @@ async fn find(
                 _ => FoundKind::Person,
             };
             let username = username.ok_or(Failure::Unsupported)?;
-            let listed = user.contact;
             let user = e::User::User(user);
             if !own {
                 let info = PeerInfo::from(&user);
@@ -212,7 +211,6 @@ async fn find(
                 kind,
                 name: label.unwrap_or_else(|| username.clone()),
                 username,
-                listed,
             }
         }
         e::Peer::Channel(id) => {
@@ -232,7 +230,6 @@ async fn find(
                 kind,
                 name: clean_name(&chat.title).unwrap_or_else(|| username.clone()),
                 username,
-                listed: false,
             }
         }
         // A basic group cannot have a public name.

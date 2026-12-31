@@ -21,8 +21,9 @@ pub struct People {
     window: Option<Window>,
     /// The only change which may be under way in this account.
     sent: Option<Sent>,
-    /// Nobody knows what became of the last change. Only a new list can tell.
-    unsure: bool,
+    /// Nobody knows what became of the last change, which was about this
+    /// person. A new list can tell, and so can a new look at the person.
+    unsure: Option<PeerId>,
     /// Where the keyboard focus belongs after the window.
     focus: Option<Id>,
     /// What the offline stand has added or removed. None is a removal.
@@ -111,6 +112,7 @@ impl Form {
         Change::Add {
             first: name_part(&self.first),
             last: name_part(&self.last),
+            asks_phone: self.asks_phone,
             share_phone: self.asks_phone && self.share_phone,
         }
     }
@@ -123,11 +125,11 @@ impl Form {
 impl People {
     /// No other change may be started until its answer or a new list arrives.
     pub fn blocked(&self) -> bool {
-        self.sent.is_some() || self.unsure
+        self.sent.is_some() || self.unsure.is_some()
     }
 
     pub fn unsure(&self) -> bool {
-        self.unsure
+        self.unsure.is_some()
     }
 
     /// Whether this person is being added or removed right now.
@@ -158,12 +160,12 @@ impl People {
     /// The account, its connection or the unlocked profile is going away.
     pub fn revoke(&mut self) {
         self.leave();
-        self.unsure |= self.sent.take().is_some();
+        self.unsure = self.sent.take().map(|sent| sent.peer).or(self.unsure);
     }
 
     /// A complete new list shows what the last change has led to.
     pub(super) fn relisted(&mut self) {
-        self.unsure = false;
+        self.unsure = None;
     }
 
     fn close(&mut self, changed: bool) {
@@ -231,15 +233,23 @@ impl Model {
     /// A list which is still on its way could contradict the window, or be
     /// taken for the proof of a later change.
     fn may_change_contact(&self, peer: PeerId) -> bool {
+        self.may_ask_about(peer) && !self.contacts.people.blocked()
+    }
+
+    /// Looking at the person changes nothing. After an unknown result it is
+    /// the only way out for an account whose list cannot be loaded.
+    pub fn may_ask_about(&self, peer: PeerId) -> bool {
+        let people = &self.contacts.people;
         self.auth == Auth::Authorized
             && peer.0 > 0
-            && !self.contacts.people.blocked()
+            && people.sent.is_none()
+            && people.unsure.is_none_or(|other| other == peer)
             && self.contacts.state() != State::Loading
     }
 
     /// Open the window of a new contact. It asks for the person's names first.
     pub fn begin_adding(&mut self, peer: PeerId, name: &str, opener: Id, fallback: Id) {
-        if !self.may_change_contact(peer) || self.contacts.listed(peer).is_some() {
+        if !self.may_ask_about(peer) || self.contacts.listed(peer).is_some() {
             return;
         }
         let request = self.ask_person(Ask::Card(peer));
@@ -359,10 +369,13 @@ impl Model {
             && matches!(window.stage, Stage::Reading(asked) if asked == request)
         {
             window.stage = match result {
-                Ok(Answer::Card(card)) if card.peer == window.peer => match card.standing {
-                    Standing::Stranger => Stage::Add(Form::new(card)),
-                    standing => Stage::Barred(standing),
-                },
+                Ok(Answer::Card(card)) if card.peer == window.peer => {
+                    people.unsure.take_if(|unsure| *unsure == card.peer);
+                    match card.standing {
+                        Standing::Stranger => Stage::Add(Form::new(card)),
+                        standing => Stage::Barred(standing),
+                    }
+                }
                 Ok(_) => Stage::Unread(Failure::Unsupported),
                 Err(error) => Stage::Unread(error),
             };
@@ -380,15 +393,14 @@ impl Model {
                 if self.contacts.people.changing_window(sent.peer).is_some() {
                     self.contacts.people.close(true);
                 }
-                self.error = false;
-                self.notice = Some(
-                    if sent.adding {
-                        "Контакт добавлен."
-                    } else {
-                        "Контакт удалён. Чат с ним остался."
-                    }
-                    .into(),
-                );
+                let done = if sent.adding {
+                    "Контакт добавлен."
+                } else {
+                    "Контакт удалён. Чат с ним остался."
+                };
+                let notice = self.with_advice(done.into());
+                self.error = notice != done;
+                self.notice = Some(notice);
                 return;
             }
             Ok(Answer::Changed(Outcome::Unsent)) => Some(Note::Unsent),
@@ -405,11 +417,12 @@ impl Model {
             ) => Some(Note::Refused(error)),
             _ => None,
         };
-        self.contacts.people.unsure |= note.is_none();
+        if note.is_none() {
+            self.contacts.people.unsure = Some(sent.peer);
+        }
         let Some(window) = self.contacts.people.changing_window(sent.peer) else {
             // The window was closed, so the answer appears above the page.
-            self.error = true;
-            self.notice = Some(match note {
+            self.warn(match note {
                 None => UNCERTAIN.into(),
                 Some(note) => format!("{} {}", not_done(sent.adding), reason(note)),
             });
@@ -449,11 +462,9 @@ impl Model {
             ..
         }) = &mut self.contacts.people.search
             && found.peer == peer
+            && !name.is_empty()
         {
-            found.listed = adding;
-            if !name.is_empty() {
-                found.name.clone_from(&name);
-            }
+            found.name.clone_from(&name);
         }
         if let Some(&index) = self.indices.get(&peer)
             && !name.is_empty()
@@ -475,8 +486,7 @@ impl Model {
         let sent = self.contacts.people.sent.is_some();
         self.contacts.people.revoke();
         if sent {
-            self.error = true;
-            self.notice = Some(UNCERTAIN.into());
+            self.warn(UNCERTAIN);
         }
     }
 }
