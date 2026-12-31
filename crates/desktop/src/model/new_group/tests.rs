@@ -566,7 +566,7 @@ fn a_replaced_model_hands_over_every_result_without_a_name() {
     });
     assert_eq!(late.as_deref(), Some(CREATED));
     // Shown again, only the good news is not a warning.
-    for (advice, error) in [(CREATED, false), (UNCERTAIN, true), (PARTLY, true)] {
+    for (advice, error) in [(CREATED, false), (UNCERTAIN, true), (PARTLY, false)] {
         let mut m = Model::new(SCOPE);
         m.recall_advice(advice.into());
         assert_eq!((m.notice.as_deref(), m.error), (Some(advice), error));

@@ -768,7 +768,7 @@ impl Model {
     pub(crate) fn say(&mut self, message: impl Into<String>) {
         let message = message.into();
         let notice = self.with_advice(message.clone());
-        self.error = Self::DOUBTS.iter().any(|doubt| notice.contains(doubt));
+        self.error = Self::doubtful(&notice);
         self.notice = Some(notice);
     }
     /// The result is known by now, so nothing is left to check.
@@ -791,6 +791,9 @@ impl Model {
         new_group::NOT_CREATED,
         contacts::people::UNCERTAIN,
     ];
+    fn doubtful(notice: &str) -> bool {
+        Self::DOUBTS.iter().any(|doubt| notice.contains(doubt))
+    }
     fn with_advice(&self, mut message: String) -> String {
         let shown = self.notice.as_deref().unwrap_or_default();
         let settled = [new_group::CREATED, new_group::PARTLY, new_group::NO_ROOM];

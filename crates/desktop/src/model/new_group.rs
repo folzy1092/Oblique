@@ -551,7 +551,7 @@ impl Model {
 
     /// The same account is open again.
     pub fn recall_advice(&mut self, advice: String) {
-        self.error = advice != CREATED;
+        self.error = Self::doubtful(&advice);
         self.notice = Some(advice);
     }
 
