@@ -74,6 +74,7 @@ enum Glyph {
     Split,
     Close,
     Info,
+    Pin,
     Veil,
 }
 
@@ -322,6 +323,16 @@ fn icon(ui: &mut Ui, glyph: Glyph, title: &str, selected: bool, p: Palette) -> e
         Glyph::Search => {
             paint.circle_stroke(c - vec2(2., 2.), 6.7, stroke);
             line(3., 3., 9., 9.);
+        }
+        Glyph::Pin => {
+            // Pushpin: cap, shoulder, stem. Same stroke and target as the toolbar.
+            line(-5., -9., 5., -9.);
+            line(-3., -9., -3., -2.);
+            line(3., -9., 3., -2.);
+            line(-3., -2., -7., 2.);
+            line(3., -2., 7., 2.);
+            line(-7., 2., 7., 2.);
+            line(0., 2., 0., 10.);
         }
         Glyph::Info => {
             paint.circle_stroke(c, 9., stroke);
@@ -2037,6 +2048,11 @@ fn pane(
     });
     let title = title.unwrap_or_default();
     let unavailable = m.group_unavailable(peer);
+    let pane = if secondary {
+        pinned_bar::Pane::Secondary
+    } else {
+        pinned_bar::Pane::Primary
+    };
     Panel::top(("heading", peer))
         .resizable(false)
         .show_separator_line(false)
@@ -2060,7 +2076,7 @@ fn pane(
                         }
                     }
                     let width = (ui.available_width()
-                        - if wide && !secondary { 133. } else { 48. })
+                        - if wide && !secondary { 173. } else { 88. })
                     .max(0.);
                     let mut opener = presence::heading(ui, m, p, peer, &title, width);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2091,6 +2107,12 @@ fn pane(
                                 }
                             }
                         }
+                        let pane_visible = if secondary {
+                            m.secondary == Some(peer)
+                        } else {
+                            m.primary == Some(peer)
+                        };
+                        pinned_bar::toolbar(ui, m, p, pane, pane_visible);
                         if unavailable {
                             return;
                         }
@@ -2143,11 +2165,6 @@ fn pane(
                     m.find(peer, crate::model::Find::First);
                 }
             }
-            let pane = if secondary {
-                pinned_bar::Pane::Secondary
-            } else {
-                pinned_bar::Pane::Primary
-            };
             let visible = if secondary {
                 m.secondary == Some(peer)
             } else {
