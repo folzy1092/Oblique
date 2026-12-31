@@ -6,7 +6,7 @@ use oblique_telegram::contact_projection::{
     ContactInput, ContactProjection, ContactRow, MAX_PAGE_ROWS, PageKey, PageResult, Status,
 };
 use oblique_telegram::{Auth, Command, Contact, Dialog, Failure, PeerId, Scope};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use zeroize::Zeroizing;
 
 pub mod people;
@@ -78,6 +78,13 @@ impl Contacts {
 
     pub fn total(&self) -> usize {
         self.list.rows(self.scope).len()
+    }
+
+    /// Everyone in the list, for a choice made from it earlier.
+    pub(super) fn names(&self) -> HashMap<PeerId, &str> {
+        let rows = self.list.rows(self.scope).iter();
+        rows.map(|row| (row.peer, row.name().unwrap_or_default()))
+            .collect()
     }
 
     /// Apply the text typed since the last frame and count matching rows.

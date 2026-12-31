@@ -484,6 +484,7 @@ impl Model {
             list.remove(scope, peer);
         }
         self.contacts.filter();
+        self.refresh_group();
         if let Some(Search {
             progress: Progress::Found(found),
             ..

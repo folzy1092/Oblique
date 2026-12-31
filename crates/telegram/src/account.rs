@@ -656,6 +656,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Contacts(..)
                     | crate::FailureScope::Mute(..)
                     | crate::FailureScope::PeerDialog(..)
+                    | crate::FailureScope::GroupCreation(..)
                     | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
@@ -936,6 +937,33 @@ impl<'a> Connected<'a> {
                 self.mutes.watch(row, stamp);
                 self.unread_marks.watch(row, stamp);
                 Event::PeerDialog { request, dialog }
+            }
+            Command::CreateGroup {
+                request,
+                scope,
+                ref people,
+                ref mut title,
+                ref ticket,
+            } => {
+                if scope.account != self.account.id {
+                    return Err(Failure::Stale);
+                }
+                let title = std::mem::take(title);
+                let mut outcome =
+                    crate::group_create::send(&self.wire, &self.contacts, people, title, ticket)
+                        .await?;
+                if let crate::GroupCreation::Created(group) = &mut outcome {
+                    // Later updates apply to this row as to one from a page. The
+                    // record is saved by the next flush: no error may follow a
+                    // confirmed creation and hide it.
+                    self.dirty = true;
+                    let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
+                    let row = std::slice::from_mut(&mut group.dialog);
+                    self.groups.watch(row);
+                    self.mutes.watch(row, stamp);
+                    self.unread_marks.watch(row, stamp);
+                }
+                Event::GroupCreation { request, outcome }
             }
             Command::Forward {
                 request,

@@ -1280,7 +1280,7 @@ layer	kind	symbol	id	consumer
 233	rpc	messages.composeRichMessageWithAI	8d7ae6af	binding only
 233	type	messages.composedMessageWithAI	90d7adfa	binding only
 233	type	messages.composedRichMessageWithAI	4c4537c8	binding only
-233	rpc	messages.createChat	92ceddd4	binding only
+233	rpc	messages.createChat	92ceddd4	group_create.rs
 233	rpc	messages.createForumTopic	2f98c3d5	binding only
 233	rpc	messages.declineUrlAuth	35436bbc	binding only
 233	rpc	messages.deleteChat	5bd0ee50	binding only
