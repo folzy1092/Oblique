@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Attempts without a click, against a scripted server and a paused clock.
+//! The pause covers only the timers, so an open connection must not idle here.
+use super::*;
+use std::cell::Cell;
+
+const GET_USERS: u32 = f::users::GetUsers::CONSTRUCTOR_ID;
+const DIFFERENCE: u32 = f::updates::GetDifference::CONSTRUCTOR_ID;
+
+/// What the server says to one connection after another.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// The session is refused with this failure.
+    Restore(Failure),
+    /// The session is accepted, then this failure ends the connection.
+    Then(Failure),
+    Online,
+}
+
+struct Stand {
+    events: mpsc::Receiver<Event>,
+    commands: mpsc::Sender<Dispatch>,
+    link: Arc<watch::Sender<Link>>,
+    opened: Rc<Cell<usize>>,
+}
+
+impl Stand {
+    async fn failed(&mut self) -> Failure {
+        loop {
+            if let Event::Failed(failure) = self.events.recv().await.unwrap() {
+                return failure;
+            }
+        }
+    }
+
+    async fn online(&mut self) {
+        while !matches!(
+            self.events.recv().await.unwrap(),
+            Event::Auth(Auth::Authorized)
+        ) {}
+    }
+
+    fn link(&self) -> Link {
+        *self.link.borrow()
+    }
+
+    async fn submit(&self, command: Command) {
+        self.commands.send(disconnected(command)).await.unwrap();
+    }
+
+    /// Nothing may happen by itself any more.
+    async fn quiet(&mut self) {
+        let hour = Duration::from_secs(3600);
+        assert!(
+            tokio::time::timeout(hour, self.events.recv())
+                .await
+                .is_err()
+        );
+    }
+}
+
+async fn exercise<F: Future<Output = ()>>(answers: &[Answer], ui: impl FnOnce(Stand) -> F) {
+    let (actor, events) = account(Arc::new(TestVault::default()));
+    drop(authorized_fixture(&actor, scripted(vec![])).await);
+    let (commands, incoming) = mpsc::channel(8);
+    let opened = Rc::new(Cell::new(0));
+    let stand = Stand {
+        events,
+        commands,
+        link: actor.link.clone(),
+        opened: opened.clone(),
+    };
+    let worker = actor.run_with_transport(incoming, move |session, _, _| {
+        let answer = *answers.get(opened.get()).expect("one attempt too many");
+        opened.set(opened.get() + 1);
+        Wire::fixture_active(
+            session,
+            Box::new(move |bytes| {
+                let method = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                match (method, answer) {
+                    (GET_USERS, Answer::Restore(failure)) => Err(RpcFailure::Other(failure)),
+                    (GET_USERS, _) => Ok(vec![user(5, true)].to_bytes()),
+                    (DIFFERENCE, Answer::Then(failure)) => Err(RpcFailure::Other(failure)),
+                    (DIFFERENCE, _) => {
+                        let empty = t::updates::DifferenceEmpty { date: 6, seq: 3 };
+                        Ok(e::updates::Difference::Empty(empty).to_bytes())
+                    }
+                    _ => panic!("a command was repeated"),
+                }
+            }),
+        )
+    });
+    tokio::select! {
+        result = worker => panic!("the worker ended: {result:?}"),
+        () = ui(stand) => (),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_without_a_network_goes_on_until_there_is_one() {
+    use Answer::*;
+    let answers = [
+        Restore(Failure::Offline),
+        Restore(Failure::Proxy),
+        Restore(Failure::Timeout),
+        Online,
+    ];
+    exercise(&answers, |mut stand| async move {
+        assert_eq!(stand.link(), Link::Idle);
+        stand.submit(Command::Resume).await;
+        for expected in [Failure::Offline, Failure::Proxy, Failure::Timeout] {
+            assert_eq!(stand.failed().await, expected);
+            assert!(matches!(stand.link(), Link::Waiting { .. }));
+        }
+        stand.online().await;
+        assert_eq!(stand.link(), Link::Working);
+        assert_eq!(stand.opened.get(), 4);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_attempt_by_hand_answers_once() {
+    exercise(
+        &[Answer::Restore(Failure::Offline)],
+        |mut stand| async move {
+            stand.submit(Command::Connect).await;
+            assert_eq!(stand.failed().await, Failure::Offline);
+            stand.quiet().await;
+            assert_eq!(stand.link(), Link::Idle);
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_waits_as_long_as_telegram_demands() {
+    use Answer::*;
+    let answers = [Restore(Failure::FloodWait(40)), Online];
+    exercise(&answers, |mut stand| async move {
+        let start = Instant::now();
+        stand.submit(Command::Resume).await;
+        assert_eq!(stand.failed().await, Failure::FloodWait(40));
+        let Link::Waiting { at } = stand.link() else {
+            panic!("{:?}", stand.link());
+        };
+        assert!(at.duration_since(start) >= Duration::from_secs(40));
+        // An impatient person cannot shorten it.
+        stand.submit(Command::Connect).await;
+        assert!(matches!(stand.failed().await, Failure::FloodWait(39..=40)));
+        assert_eq!(stand.opened.get(), 1);
+        assert!(matches!(stand.link(), Link::Waiting { .. }));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_can_never_succeed_is_asked_once() {
+    for failure in [
+        Failure::Revoked,
+        Failure::ConflictingSession,
+        Failure::Identity,
+        Failure::Credentials,
+        Failure::Vault(VaultError::Corrupt),
+        Failure::Vault(VaultError::Locked),
+    ] {
+        for answer in [Answer::Restore(failure), Answer::Then(failure)] {
+            exercise(&[answer], |mut stand| async move {
+                stand.submit(Command::Resume).await;
+                assert_eq!(stand.failed().await, failure);
+                assert_eq!(stand.link(), Link::Refused);
+                stand.quiet().await;
+                assert_eq!(stand.link(), Link::Refused);
+            })
+            .await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn going_offline_ends_every_attempt() {
+    use Answer::*;
+    let answers = [Restore(Failure::Offline), Restore(Failure::Offline)];
+    exercise(&answers, |mut stand| async move {
+        stand.submit(Command::Resume).await;
+        stand.failed().await;
+        stand.failed().await;
+        stand.submit(Command::Disconnect).await;
+        assert!(matches!(
+            stand.events.recv().await,
+            Some(Event::Auth(Auth::Offline))
+        ));
+        assert_eq!(stand.link(), Link::Idle);
+        stand.quiet().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_attempt_shows_from_the_moment_it_is_asked_for() {
+    for command in [Command::Connect, Command::Resume, Command::Reauthorize] {
+        let (actor, events) = account(Arc::new(TestVault::default()));
+        // The worker has not run yet.
+        let (client, _commands) = super::cancel::handle(&actor, events);
+        assert_eq!(client.link(), Link::Idle);
+        client.submit(client.scope(), command).unwrap();
+        assert_eq!(client.link(), Link::Working);
+    }
+}

@@ -6,7 +6,7 @@ use crate::{
     wizard::{self, Wizard},
 };
 use eframe::egui::{self, Align, Color32, Frame, Layout, RichText, TextEdit, Ui, Vec2, vec2};
-use oblique_telegram::{self as tg, AccountId, Auth, Command, Network, Scope, Telegram};
+use oblique_telegram::{self as tg, AccountId, Auth, Command, Scope, Telegram};
 use std::{
     sync::{
         Arc,
@@ -20,6 +20,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod account_keys;
 mod login;
 mod network;
+mod start;
 
 #[cfg(feature = "lab")]
 #[path = "captures.rs"]
@@ -90,6 +91,7 @@ enum Completion {
     Connected(Telegram),
     Switched(Box<profile::Selection>),
     SwitchCancelled,
+    Stopped,
     Plugins(Box<crate::plugins::Pane>),
     Report,
     Locked,
@@ -121,6 +123,7 @@ pub struct App {
     /// Advice about an unknown result waits here until its account is open again.
     advice: std::collections::HashMap<u64, String>,
     client: Option<Telegram>,
+    start: start::Start,
     player: oblique_media::Player,
     job: Option<Receiver<JobResult>>,
     login_form: login::Form,
@@ -194,6 +197,7 @@ impl App {
             advice: Default::default(),
             local: None,
             client: None,
+            start: Default::default(),
             player: Default::default(),
             job: None,
             login_form: Default::default(),
@@ -758,24 +762,6 @@ impl App {
             Ok(Completion::Locked)
         });
     }
-    fn connect(&mut self, ctx: &egui::Context) {
-        if self.startup.lab || self.client.is_some() || self.job.is_some() || self.proxy_edited() {
-            return;
-        }
-        let Some(local) = &self.local else { return };
-        let store = local.store.clone();
-        let scope = self.model.scope;
-        let network = Network {
-            ipv6: self.settings.use_ipv6,
-            socks5: self.settings.proxy,
-        };
-        let wake = ctx.clone();
-        self.run(ctx, move || {
-            profile::connect(scope, store, network, wake)
-                .map(Completion::Connected)
-                .map_err(crate::errors::network)
-        });
-    }
     fn submit(&mut self, command: Command) {
         #[cfg(feature = "lab")]
         if self.startup.lab {
@@ -1164,6 +1150,7 @@ impl App {
                         self.pass_exists = true;
                         self.reset_proxy_input();
                         self.activate(self.settings.active);
+                        self.start.opened();
                     }
                     Ok(Completion::Connected(client)) => {
                         self.client = Some(client);
@@ -1173,6 +1160,7 @@ impl App {
                         self.reset_slot(self.settings.active);
                         self.model
                             .stage_view(self.model.scope, selection.drafts, selection.view);
+                        self.start.opened();
                     }
                     Ok(Completion::Plugins(pane)) => {
                         if self.page == Page::Settings && self.local.is_some() && !self.startup.lab
@@ -1182,6 +1170,7 @@ impl App {
                     }
                     Ok(Completion::Report) => self.diagnostics.saved(),
                     Ok(Completion::Locked | Completion::SwitchCancelled) => (),
+                    Ok(Completion::Stopped) => (),
                     Err(e) => self.model.fail(e),
                 }
             }
@@ -1663,6 +1652,7 @@ impl App {
         if self.client.is_some() && self.model.auth == Auth::Authorized {
             if p.action(ui, "Отключиться от сети", false).clicked() {
                 crate::chats::removal::withdraw(&mut self.model);
+                self.start.hold();
                 self.submit(Command::Disconnect);
                 self.back();
             } else if p.action(ui, "Завершить этот сеанс…", false).clicked() {
@@ -1723,21 +1713,23 @@ impl App {
                         ui.label("Telegram отклонил сохранённый сеанс Oblique. Новый вход заменит его только после проверки прежнего владельца. Черновики и очередь отправки сохранятся.");
                         ui.weak("Если выбрать другой аккаунт, Telegram может создать для него отдельный сеанс. Проверьте «Устройства» в Telegram.");
                         if p.action(ui, "Подтвердить новый вход", false).clicked() {
+                            self.start.by_hand(self.settings.active);
                             self.submit(Command::Reauthorize);
                         }
                     });
                 });
             }
             let unavailable = matches!(status, Some(Known(MissingOwner) | Failed));
-            if !unavailable && !pending_proxy {
+            if !self.show_attempt(ui, p) && !unavailable && !pending_proxy {
                 ui.add_enabled_ui(!matches!(status, Some(Waiting)), |ui| {
                     if self.client.is_none() {
                         if p.action(ui, "Подключиться к Telegram", true).clicked() {
-                            self.connect(ui.ctx());
+                            self.start.by_hand(self.settings.active);
+                            self.dial(ui.ctx(), Command::Connect);
                         }
                     } else if p.action(ui, "Повторить подключение", true).clicked()
                     {
-                        self.submit(Command::Connect);
+                        self.connect_now();
                     }
                 });
             }
@@ -2123,6 +2115,7 @@ impl eframe::App for App {
         if let Some(account) = account {
             account.apply(self, ctx);
         }
+        self.connect_by_itself(ctx);
         self.submit_invites();
         // An unlocked or imported profile may have brought its own choice.
         self.settings.theme.streamer.protect(ctx);
@@ -2434,6 +2427,7 @@ mod tests {
     use super::*;
     use eframe::App as _;
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
+    use oblique_telegram::Network;
 
     mod account_keys;
     mod chat_details;
@@ -2445,6 +2439,7 @@ mod tests {
     mod network;
     mod new_group;
     mod notify_defaults;
+    mod start;
     mod streamer;
 
     struct Lab {

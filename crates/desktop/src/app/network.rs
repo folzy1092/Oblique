@@ -3,6 +3,7 @@
 //! Editing is available before its creation and after joined shutdown.
 use super::App;
 use eframe::egui::{self, TextEdit, Ui};
+use oblique_telegram::Auth;
 use std::net::SocketAddr;
 use zeroize::Zeroize;
 
@@ -44,7 +45,17 @@ impl App {
         // Disconnect, failed login and rejected restores can all leave a
         // worker able to dial again using its original configuration.
         if self.client.is_some() || self.job.is_some() {
-            ui.weak("Чтобы сменить прокси или IPv6, заблокируйте и разблокируйте Oblique. Откройте настройки до подключения.");
+            if matches!(self.model.auth, Auth::Offline | Auth::RestoreRejected) {
+                ui.weak("Прокси и IPv6 меняются только без подключения.");
+                if self.job.is_none() && ui.button("Закрыть подключение и изменить").clicked()
+                {
+                    self.stop_connection(ui.ctx());
+                }
+            } else {
+                ui.weak(
+                    "Чтобы сменить прокси или IPv6, сначала отключитесь от сети или отмените вход.",
+                );
+            }
             return false;
         }
         let mut changed = ui.checkbox(&mut self.settings.use_ipv6, "IPv6").changed();

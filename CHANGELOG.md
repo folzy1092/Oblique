@@ -30,9 +30,12 @@
 
 ### Сеть
 
+* После разблокировки и смены аккаунта Oblique подключается сам, если есть
+  запись сеанса. Попытку видно и можно остановить. После «Отключиться от
+  сети» он ждёт вас.
 * Раньше после сохранения нового прокси повторная попытка подключения могла
   использовать старый маршрут. Теперь настройки сети доступны для изменения
-  до подключения. Для смены маршрута заблокируйте и разблокируйте Oblique.
+  без подключения. Для смены маршрута отключитесь от сети и закройте подключение.
   Изменения адреса нужно сохранить или отменить. Выбранный способ
   подключения виден на экране входа.
 
@@ -66,7 +69,10 @@ loaded chats. Saved-set reports separate retained main settings from
 collection entries. The builds improve dialog search and the measured row index.
 The [benchmarks](BENCHMARKS.md) include regressions and device limitations.
 
-Lock and unlock Oblique to change the route before connecting. Proxy
+Oblique connects by itself after unlocking and after a switch of the account
+if there is a stored session. The attempt is visible and can be stopped.
+
+Go offline and close the connection in Settings to change the route. Proxy
 edits block the connection action until saved or cancelled. This prevents
 a retry from using a different route than the one shown in settings.
 

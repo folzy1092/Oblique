@@ -42,9 +42,9 @@
   в системном хранилище. При запросе регистрации, оплаты или неподдерживаемого
   способа получения кода остановите попытку. Если результат входа неизвестен,
   проверьте «Устройства» в тестовом аккаунте Telegram до повтора.
-* **Параметры сети недоступны.** Нажмите «Заблокировать», введите локальную
-  фразу и нажмите «Разблокировать». До подключения откройте «Настройки» →
-  «Сеть». Флажок IPv6 действует для нового подключения.
+* **Параметры сети недоступны.** Нажмите «Настройки» → «Отключиться от сети»
+  или остановите подключение. Затем в разделе «Сеть» нажмите «Закрыть
+  подключение и изменить». Флажок IPv6 действует для нового подключения.
 * **Не работает SOCKS5.** Нужны числовой адрес и порт 1–65535 в формате
   `IPv4:порт` или `[IPv6]:порт`, без URL, имени и пароля. Несохранённая
   правка скрывает кнопку подключения. Нажмите «Сохранить» или «Отменить правку».
@@ -58,7 +58,7 @@
 
 ## Не удаётся отменить перенос
 
-После разблокировки до подключения откройте «Настройки» → «Перенос настроек»
+Без подключения откройте «Настройки» → «Перенос настроек»
 → «Откатить перенос». Проверьте последствия до нажатия «Подтвердить откат».
 Откат может затронуть ручные изменения. После сбоя нажмите «Проверить перенос»,
 если эта кнопка видна. Сверьте изменения перед выбором
@@ -116,9 +116,9 @@ session. Your local passphrase unlocks only the Oblique profile.
   in the OS credential store. Stop if Telegram requests registration,
   payment or an unsupported code delivery method. If sign-in is uncertain,
   check **Devices** in the test Telegram account before retrying.
-* **Network settings unavailable.** Select **Заблокировать**, enter the
-  local passphrase and select **Разблокировать**. Open **Настройки** →
-  **Сеть** before connecting. The IPv6 setting applies to the new connection.
+* **Network settings unavailable.** Select **Настройки** → **Отключиться от
+  сети** or stop the attempt. Then select **Закрыть подключение и изменить**
+  under **Сеть**. The IPv6 setting applies to the new connection.
 * **SOCKS5 failure.** Enter a numeric `IPv4:port` or `[IPv6]:port` with port
   1–65535. Omit URLs, usernames and passwords. Unsaved edits hide the connect
   button. Save with **Сохранить** or discard with **Отменить правку**. Saving
@@ -132,7 +132,7 @@ session. Your local passphrase unlocks only the Oblique profile.
 
 ### Undoing an import
 
-After unlocking and before connecting, choose **Настройки** → **Перенос настроек**
+While Oblique is not connected, choose **Настройки** → **Перенос настроек**
 → **Откатить перенос**. Review the effects before **Подтвердить откат**.
 Undo may also revert manual edits. After a write failure, check the result
 first. If **Проверить перенос** appears, review the changes before selecting

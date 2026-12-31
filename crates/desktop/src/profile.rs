@@ -18,6 +18,7 @@ pub fn connect(
     store: Arc<Store>,
     network: Network,
     ctx: eframe::egui::Context,
+    command: tg::Command,
 ) -> Result<Telegram, tg::Failure> {
     let (api_id, mut hash) = api_identity().map_err(|_| tg::Failure::Credentials)?;
     let credentials = Credentials::new(api_id, std::mem::take(&mut *hash))?;
@@ -28,7 +29,7 @@ pub fn connect(
         network,
         Arc::new(move || ctx.request_repaint()),
     )?;
-    client.submit(scope, tg::Command::Connect)?;
+    client.submit(scope, command)?;
     Ok(client)
 }
 

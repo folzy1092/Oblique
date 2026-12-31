@@ -295,6 +295,19 @@ Oblique открыт, при следующем выборе такие люди
 Oblique не загружает список участников и поэтому не отмечает тех, кто уже в
 группе. Число участников в сведениях обновляется по ответу Telegram.
 
+## Подключение при запуске
+
+После разблокировки и после смены аккаунта Oblique подключается сам, если
+в этом месте есть запись сеанса. На экране видно, что происходит, а кнопка
+«Остановить подключение» прекращает попытки. Если сети нет, Oblique ждёт всё
+дольше, но не больше минуты, и пробует снова. Срок, который назвал Telegram,
+соблюдается полностью.
+
+Сам Oblique не подключается после «Отключиться от сети» и «Остановить
+подключение», пока вы не подключитесь или не перезапустите программу.
+Он также ждёт вас после отклонённого сеанса, при несохранённой правке прокси
+и при несогласованном переносе настроек.
+
 ## Быстрое переключение аккаунтов
 
 В «Настройках» можно включить клавиши **Cmd+1…9** на macOS или
@@ -303,8 +316,8 @@ Oblique не загружает список участников и поэто�
 сочетания отключены. Они действуют в активном окне чатов вне редакторов
 и на свободном месте без подключения. Во время отправки или подтверждения
 операции используйте исходное окно до её завершения. При переключении
-Oblique сохраняет черновик и закрывает прежнее соединение. Подключение
-к выбранному аккаунту выполняется отдельно.
+Oblique сохраняет черновик и закрывает прежнее соединение. К выбранному
+аккаунту он подключается сам, если там есть запись сеанса.
 
 ## Что переносится
 
@@ -457,8 +470,8 @@ Oblique этот файл не откроют. **Экспортировать н
   пробелы сохраняются. Пока клиент ждёт ответ, кнопка «Отмена» доступна
   вверху формы. В режиме `--lab` подключение отключено.
 * При ошибках сети проверьте доступность соединения, IPv6 и адрес SOCKS5 в
-  настройках. Для смены маршрута заблокируйте и разблокируйте Oblique.
-  До подключения откройте «Настройки» → «Сеть». Сохраните прокси и
+  настройках. Для смены маршрута отключитесь от сети и нажмите «Настройки» →
+  «Сеть» → «Закрыть подключение и изменить». Сохраните прокси и
   проверьте выбранный маршрут на экране подключения.
   После тайм-аута проверьте результат операции до повтора. При ошибке прав
   используйте отдельную личную папку на локальном диске.
@@ -569,8 +582,14 @@ public. Hold Ctrl, or Command on macOS, to copy the link for members only.
 
 The optional Cmd+1…9 (macOS) or Ctrl+1…9 (Windows) shortcuts follow
 the displayed account order. They are local to the foreground window.
-Switching waits for the current profile to save, closes its connection
-and leaves the next account offline until you connect it.
+Switching waits for the current profile to save and closes its connection.
+
+After unlocking and after a switch, Oblique connects by itself if this place
+has a stored session. The screen shows the attempt, and **Остановить
+подключение** ends it. Without a network the pauses grow to about a minute.
+Oblique waits for you after **Отключиться от сети** or a stopped attempt
+until you connect or restart it, after a rejected session, and while a proxy
+edit is unsaved.
 
 Keep your existing installation and data intact. The [importer][migration]
 accepts a selected version 0.7.0 test folder containing `extera.json` and
@@ -608,8 +627,8 @@ in the OS credential store under the service and entry names above. Owner
 provisioning and an approved test account are required for live verification.
 QR or phone login creates a new session. The local vault passphrase is
 separate from Telegram two-step verification. If offline, check the network,
-IPv6 and the SOCKS5 endpoint. To change the route, lock and unlock Oblique,
-open Settings before connecting, save the proxy and verify the route on
+IPv6 and the SOCKS5 endpoint. To change the route, go offline, press
+**Закрыть подключение и изменить** in Settings, save the proxy and verify it on
 the connection screen. Check the outcome before
 retrying an uncertain operation. If local playback fails, check the output
 device and WAV, FLAC or MP3 type. Media transfer, calls, Mini Apps, group

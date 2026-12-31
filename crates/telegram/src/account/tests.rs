@@ -1016,6 +1016,7 @@ mod forward;
 mod group_create;
 mod group_invite;
 mod history_cursor;
+mod link;
 mod message_link;
 mod mutations;
 mod mute;

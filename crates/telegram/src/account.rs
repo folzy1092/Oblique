@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 use crate::actions::{self, Targets};
 use crate::auth::{self, PhoneChallenge, Proof, Step};
 use crate::chats::{self, Cursor};
+use crate::link::{self, Link};
 use crate::outbox::Outbox;
 use crate::session::{AccountSession, channel_id};
 use crate::wire::{RpcFailure, Wire};
@@ -37,6 +38,7 @@ pub(crate) struct Account {
     common_retry: std::cell::Cell<Option<CommonRetry>>,
     pub(crate) login: LoginControl,
     pub(crate) shown: Arc<watch::Sender<crate::profile::Shown>>,
+    pub(crate) link: Arc<watch::Sender<Link>>,
     pub(crate) clock: crate::ServerClock,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -144,6 +146,7 @@ impl Account {
             common_retry: Default::default(),
             login: LoginControl::new(),
             shown: Default::default(),
+            link: Default::default(),
             clock: Default::default(),
             wake: None,
         }
@@ -161,6 +164,15 @@ impl Account {
     fn notify(&self) {
         if let Some(wake) = &self.wake {
             wake();
+        }
+    }
+
+    fn tell(&self, link: Link) {
+        if self
+            .link
+            .send_if_modified(|told| std::mem::replace(told, link) != link)
+        {
+            self.notify();
         }
     }
 
@@ -226,6 +238,7 @@ impl Account {
     ) -> Result<(), Failure> {
         let mut live: Option<Connected<'_>> = None;
         let mut rejected = false;
+        let mut refused = false;
         let mut reconnect = None;
         let mut restore_wait: Option<Instant> = None;
         let mut attempts = 0u32;
@@ -234,6 +247,10 @@ impl Account {
         loop {
             // Let the outer biased shutdown branch preempt queued commands.
             tokio::task::yield_now().await;
+            self.tell(match &live {
+                Some(_) => Link::Working,
+                None => Link::offline(reconnect, refused),
+            });
             let was_authorized = live.as_ref().is_some_and(|c| c.auth == Auth::Authorized);
             let input = match live.as_mut() {
                 Some(c) if c.auth != Auth::Authorized => {
@@ -246,7 +263,7 @@ impl Account {
                     // A queued disconnect takes precedence over a due timer.
                     biased;
                     command = commands.recv() => command.map(|d| Input::Command(d.command)).ok_or(Failure::Stopped),
-                    _ = wait_until(reconnect) => Ok(Input::Command(Command::Connect)),
+                    _ = wait_until(reconnect) => Ok(Input::Command(Command::Resume)),
                 },
             };
             let scope = match &input {
@@ -258,7 +275,9 @@ impl Account {
             let mut in_flight = false;
             let mut restoring = false;
             let result = match input {
-                Ok(Input::Command(Command::Connect)) if live.is_none() => {
+                Ok(Input::Command(command @ (Command::Connect | Command::Resume)))
+                    if live.is_none() =>
+                {
                     // A manual Connect cannot shorten a live server wait by
                     // reopening the outbox after a wall-clock correction.
                     if let Some(until) = restore_wait {
@@ -271,7 +290,9 @@ impl Account {
                         }
                         restore_wait = None;
                     }
-                    restoring = reconnect.take().is_some();
+                    restoring = reconnect.take().is_some() || matches!(command, Command::Resume);
+                    refused = false;
+                    self.tell(Link::Working);
                     if std::mem::take(&mut rejected) {
                         self.emit(Event::Auth(Auth::Offline)).await?;
                     }
@@ -291,8 +312,10 @@ impl Account {
                 }
                 Ok(Input::Command(Command::Reauthorize)) if live.is_none() && rejected => {
                     rejected = false;
+                    refused = false;
                     attempts = 0;
                     reconnect = None;
+                    self.tell(Link::Working);
                     self.emit(Event::Auth(Auth::Offline)).await?;
                     match self.open(true, &mut start).await {
                         Ok(connection) => {
@@ -305,6 +328,7 @@ impl Account {
                 Ok(Input::Command(Command::Reauthorize)) => Err(Failure::State),
                 Ok(Input::Command(Command::Disconnect)) if self.login.finish().is_ok() => {
                     rejected = false;
+                    refused = false;
                     reconnect = None;
                     attempts = 0;
                     let result = if let Some(mut connection) = live.take() {
@@ -312,6 +336,7 @@ impl Account {
                     } else {
                         Ok(())
                     };
+                    self.tell(Link::Idle);
                     self.emit(Event::Auth(Auth::Offline)).await?;
                     result
                 }
@@ -327,6 +352,7 @@ impl Account {
                         let result = connection.logout().await;
                         if !matches!(result, Err(Failure::FloodWait(_))) {
                             live = None;
+                            self.tell(Link::Idle);
                             self.emit(Event::Auth(Auth::Offline)).await?;
                         }
                         result
@@ -422,9 +448,8 @@ impl Account {
                             | Failure::ConflictingSession
                             | Failure::Credentials
                     );
-                if fatal && self.login.finish().is_ok() && live.take().is_some() {
-                    self.emit(Event::Auth(Auth::Offline)).await?;
-                }
+                let lost = fatal && self.login.finish().is_ok() && live.take().is_some();
+                refused |= live.is_none() && link::hopeless(failure);
                 // Only a previously authorized session can have a pending
                 // reconnect. Restore has already persisted the server wait.
                 // Keep it separate from the capped transport backoff.
@@ -433,11 +458,18 @@ impl Account {
                     let due = Instant::now().checked_add(delay).ok_or(Failure::Protocol)?;
                     restore_wait = Some(due);
                     reconnect = Some(due);
-                } else if transient && !unconfirmed && (authorized || attempts > 0) {
+                } else if transient && !unconfirmed && (authorized || restoring || attempts > 0) {
                     reconnect = Some(Instant::now() + reconnect_delay(attempts));
                     attempts = attempts.saturating_add(1);
                 } else if !transient {
                     attempts = 0;
+                }
+                if live.is_none() {
+                    // The window learns what follows together with the failure.
+                    self.tell(Link::offline(reconnect, refused));
+                }
+                if lost {
+                    self.emit(Event::Auth(Auth::Offline)).await?;
                 }
                 if unconfirmed {
                     self.emit(Event::LoginFailed(failure)).await?;
