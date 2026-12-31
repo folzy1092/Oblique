@@ -515,6 +515,7 @@ impl App {
                 edited: false,
                 document: None,
                 byline: Default::default(),
+                extra: Default::default(),
             }
         };
         let [first, ..] = PEERS;

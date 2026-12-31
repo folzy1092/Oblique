@@ -4,7 +4,7 @@
 use super::{Glyph, Model, Palette, PeerId, card, egui, icon};
 use crate::{
     chat_keys,
-    chats::{active_window, may_copy},
+    chats::{active_window, content, may_copy},
     model::Timeline,
 };
 use egui::{Button, Id, RichText, TextEdit, Ui};
@@ -71,7 +71,11 @@ impl Kind {
     }
 
     fn label<'a>(self, peer: PeerId, row: &'a Message, query: &str) -> Option<&'a str> {
-        if row.peer != peer || row.id.0 <= 0 || row.text_kind == TextKind::Acknowledged {
+        if row.peer != peer
+            || row.id.0 <= 0
+            || row.text_kind == TextKind::Acknowledged
+            || !content::free(row)
+        {
             return None;
         }
         match self {
@@ -391,6 +395,34 @@ mod tests {
     }
 
     #[test]
+    fn a_protected_row_gives_neither_its_link_nor_its_file() {
+        let peer = PeerId(17);
+        let mut row = Message {
+            byline: Default::default(),
+            peer,
+            id: MessageId(3),
+            text: "https://example.invalid/a".into(),
+            text_kind: TextKind::Other,
+            outgoing: false,
+            date: 1,
+            edited: false,
+            document: None,
+            extra: Default::default(),
+        };
+        #[cfg(feature = "lab")]
+        {
+            let file = oblique_telegram::Document::lab_png(peer, row.id, 9);
+            row.document = Some(file);
+        }
+        let labels = |row: &Message| {
+            [Kind::Link, Kind::File].map(|kind| kind.label(peer, row, "").is_some())
+        };
+        assert_eq!(labels(&row), [true, cfg!(feature = "lab")]);
+        row.extra.protected = true;
+        assert_eq!(labels(&row), [false, false]);
+    }
+
+    #[test]
     fn edits_restart_a_sparse_filtered_scan_in_bounded_slices_only_once() {
         let peer = PeerId(17);
         let mut t = Timeline::default();
@@ -405,6 +437,7 @@ mod tests {
             date: 1,
             edited: false,
             document: None,
+            extra: Default::default(),
         };
         t.page(peer, (1..=count).map(|id| row(id, "text")).collect());
         let mut page = Page::new(Id::unique("filtered"), Kind::Link, &t);
@@ -455,6 +488,7 @@ mod tests {
                 date: 1,
                 edited: false,
                 document: None,
+                extra: Default::default(),
             });
         }
         let mut page = Page::new(Id::unique("test"), Kind::Link, &t);

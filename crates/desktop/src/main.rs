@@ -13,6 +13,7 @@ mod chats;
 mod contacts;
 mod desktop_shell;
 mod errors;
+mod folder_view;
 mod heights;
 #[path = "chats/message_shot/mod.rs"]
 pub mod message_shot;

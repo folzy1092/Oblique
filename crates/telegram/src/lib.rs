@@ -8,12 +8,15 @@ mod actions;
 mod auth;
 mod authors;
 mod calls;
+mod channel_create;
 mod chats;
 pub mod contact_edit;
 pub mod contact_projection;
 mod contacts;
+mod content;
 pub mod dialog_mute;
 mod documents;
+pub mod folder_projection;
 mod forward;
 mod group_create;
 mod group_invite;
@@ -22,7 +25,9 @@ mod mute;
 mod mute_change;
 mod notify_defaults;
 pub use calls::IncomingCall;
+pub use channel_create::{ChannelCreation, ChannelRefusal, MAX_CHANNEL_ABOUT, channel_about};
 pub use contacts::Contact;
+pub use content::{Extra, Head, Kind, Once};
 pub use documents::{Document, DocumentKind};
 pub use group_create::{
     GroupCreation, MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, NewGroup, NotAdded, group_title,
@@ -48,6 +53,7 @@ pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 pub use server_clock::ServerClock;
 mod server_clock;
 mod session;
+mod sharing;
 mod shot;
 mod transfer_plan;
 mod typing;
@@ -214,6 +220,9 @@ pub struct Network {
     pub socks5: Option<SocketAddr>,
 }
 
+/// The most chats of one `messages.getPeerDialogs`, as in MawGram.
+pub const FOLDER_CHATS: usize = 100;
+
 /// This interface is for trusted native UI actions. Do not deserialize untrusted
 /// links, plugin input, or chat contents as commands.
 pub enum Command {
@@ -231,6 +240,22 @@ pub enum Command {
     /// Request one page in this folder. Each authorization starts new cursors.
     Dialogs {
         archived: bool,
+    },
+    /// The next page for an open folder. It is larger, nobody waits for it, and
+    /// its trouble does not take the account offline.
+    FolderPage {
+        archived: bool,
+    },
+    /// Read-only custom folders for the active authenticated scope.
+    Folders {
+        ticket: folder_projection::Ticket,
+    },
+    /// Read some chats by themselves: those which have news and no row, which
+    /// the open folder names, or whose facts are in doubt. At most
+    /// `FOLDER_CHATS`.
+    FolderChats {
+        ticket: folder_projection::Ticket,
+        peers: Vec<PeerId>,
     },
     /// Read what chats without their own mute setting inherit.
     NotifyDefaults,
@@ -262,6 +287,16 @@ pub enum Command {
         scope: Scope,
         people: Vec<PeerId>,
         title: String,
+        ticket: std::sync::Weak<()>,
+    },
+    /// One explicitly confirmed private channel with these cleaned texts. The
+    /// ticket works as for a group.
+    CreateChannel {
+        request: u64,
+        scope: Scope,
+        title: String,
+        /// Empty without a description.
+        about: String,
         ticket: std::sync::Weak<()>,
     },
     /// One request of an explicitly confirmed addition: one person for an
@@ -447,6 +482,20 @@ pub enum Event {
         dialogs: Vec<Dialog>,
         more: bool,
     },
+    Folders {
+        ticket: folder_projection::Ticket,
+        result: Result<folder_projection::FolderSet, Failure>,
+        metadata: Vec<folder_projection::DialogMetadata>,
+    },
+    /// Telegram's own answer. Chats which it leaves out are missing.
+    FolderChats {
+        ticket: folder_projection::Ticket,
+        result: Result<(Vec<Dialog>, Vec<folder_projection::DialogMetadata>), Failure>,
+    },
+    FolderMetadata(Vec<folder_projection::DialogMetadata>),
+    FoldersInvalidated,
+    /// Something is new in these chats, and no list has brought them yet.
+    Unlisted(Vec<PeerId>),
     /// Membership and permissions for dialogs already loaded by this generation.
     Groups(Vec<(PeerId, Arc<GroupInfo>)>),
     DialogsFailed {
@@ -477,6 +526,9 @@ pub enum Event {
     /// Latest visits of people in the private chats on the screen, see
     /// `Telegram::show`. Presentation only.
     Presence(Vec<(PeerId, profile::Presence)>),
+    /// People whose private chat forbids to take its messages out, or no
+    /// longer does. A chat which was never named here allows it.
+    Sharing(Vec<(PeerId, bool)>),
     /// The only answer to this request about a person.
     Person {
         request: u64,
@@ -495,6 +547,11 @@ pub enum Event {
     GroupCreation {
         request: u64,
         outcome: GroupCreation,
+    },
+    /// The only answer to an explicit request for a new channel.
+    ChannelCreation {
+        request: u64,
+        outcome: ChannelCreation,
     },
     /// The only answer to one request which adds people to a group.
     GroupInvitation {
@@ -537,6 +594,11 @@ pub enum Event {
     DialogPinned {
         peer: PeerId,
         pinned: bool,
+    },
+    /// All pins of one list, the first one on top.
+    PinnedOrder {
+        archived: bool,
+        peers: Vec<PeerId>,
     },
     Archived {
         peer: PeerId,
@@ -639,7 +701,7 @@ pub enum Event {
         request: u64,
         error: Failure,
     },
-    /// Evict deleted rows and rows made ineligible for display by an edit.
+    /// Evict deleted rows and rows that an edit has emptied.
     /// A missing peer denotes account-global non-channel message IDs.
     Deleted {
         peer: Option<PeerId>,
@@ -729,6 +791,7 @@ pub struct Dialog {
     pub peer: PeerId,
     pub title: String,
     pub preview: String,
+    pub head: Head,
     pub top_message: MessageId,
     pub read_inbox_max_id: MessageId,
     pub unread: u32,
@@ -764,6 +827,7 @@ pub struct Message {
     pub edited: bool,
     pub document: Option<Document>,
     pub byline: Byline,
+    pub extra: Extra,
 }
 
 /// The name to show above a group of rows.
@@ -1003,11 +1067,17 @@ impl Telegram {
         if matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
             || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::CreateChannel { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::InviteToGroup { scope: sent, .. } if *sent != scope)
         {
             return Err(Failure::Stale);
         }
         command.validate()?;
+        if matches!(&command, Command::Folders { ticket } | Command::FolderChats { ticket, .. }
+            if ticket.scope() != scope)
+        {
+            return Err(Failure::Stale);
+        }
         if self.commands.is_closed() {
             return Err(Failure::Stopped);
         }
@@ -1120,6 +1190,8 @@ pub enum FailureScope {
     Download(u64),
     Poll(u64),
     Dialogs(bool),
+    Folders(folder_projection::Ticket),
+    FolderChats(folder_projection::Ticket),
     NotifyDefaults,
     Mute(u64, PeerId),
     UnreadMark(u64, PeerId),
@@ -1128,6 +1200,7 @@ pub enum FailureScope {
     Profile(PeerId, u64),
     PeerDialog(u64),
     GroupCreation(u64),
+    ChannelCreation(u64),
     GroupInvitation(u64),
     Person(u64),
     History(PeerId, u64),
@@ -1176,6 +1249,15 @@ impl FailureScope {
                 error,
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
+            Self::Folders(ticket) => Event::Folders {
+                ticket,
+                result: Err(error),
+                metadata: vec![],
+            },
+            Self::FolderChats(ticket) => Event::FolderChats {
+                ticket,
+                result: Err(error),
+            },
             Self::NotifyDefaults => Event::NotifyDefaultsFailed(error),
             Self::Mute(request, peer) => Event::Muted {
                 request,
@@ -1203,6 +1285,10 @@ impl FailureScope {
                 request,
                 outcome: GroupCreation::failed(error),
             },
+            Self::ChannelCreation(request) => Event::ChannelCreation {
+                request,
+                outcome: ChannelCreation::failed(error),
+            },
             Self::GroupInvitation(request) => Event::GroupInvitation {
                 request,
                 outcome: GroupInvitation::failed(error),
@@ -1229,7 +1315,11 @@ impl FailureScope {
 impl Command {
     pub fn failure_scope(&self) -> FailureScope {
         match *self {
-            Self::Dialogs { archived } => FailureScope::Dialogs(archived),
+            Self::Dialogs { archived } | Self::FolderPage { archived } => {
+                FailureScope::Dialogs(archived)
+            }
+            Self::Folders { ticket } => FailureScope::Folders(ticket),
+            Self::FolderChats { ticket, .. } => FailureScope::FolderChats(ticket),
             Self::NotifyDefaults => FailureScope::NotifyDefaults,
             Self::Mute { request, peer, .. } => FailureScope::Mute(request, peer),
             Self::MarkUnread { request, peer, .. } => FailureScope::UnreadMark(request, peer),
@@ -1238,6 +1328,7 @@ impl Command {
             Self::Profile { peer, request, .. } => FailureScope::Profile(peer, request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
             Self::CreateGroup { request, .. } => FailureScope::GroupCreation(request),
+            Self::CreateChannel { request, .. } => FailureScope::ChannelCreation(request),
             Self::InviteToGroup { request, .. } => FailureScope::GroupInvitation(request),
             Self::Person { request, .. } => FailureScope::Person(request),
             Self::Retry(_)
@@ -1286,6 +1377,12 @@ impl Command {
                 title,
                 ..
             } => *request > 0 && group_create::valid(people, title),
+            Self::CreateChannel {
+                request,
+                title,
+                about,
+                ..
+            } => *request > 0 && channel_create::valid(title, about),
             Self::InviteToGroup {
                 request,
                 group,
@@ -1300,6 +1397,10 @@ impl Command {
             }
             Self::SearchContext { around, .. } => around.0 > 0,
             Self::Mute { change, .. } => change.valid(),
+            Self::Folders { ticket } => ticket.request_id() > 0,
+            Self::FolderChats { ticket, peers } => {
+                ticket.request_id() > 0 && (1..=FOLDER_CHATS).contains(&peers.len())
+            }
             Self::RemoveChat {
                 request,
                 peer,
@@ -1402,6 +1503,10 @@ impl Drop for Command {
             Self::Edit { expected, text, .. } => {
                 expected.zeroize();
                 text.zeroize();
+            }
+            Self::CreateChannel { title, about, .. } => {
+                title.zeroize();
+                about.zeroize();
             }
             _ => {}
         }

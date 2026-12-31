@@ -37,6 +37,7 @@ fn incoming(id: i32) -> tg::Message {
         edited: false,
         document: None,
         byline: Default::default(),
+        extra: Default::default(),
     }
 }
 

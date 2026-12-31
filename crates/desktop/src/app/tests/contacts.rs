@@ -181,7 +181,7 @@ fn the_first_message_to_a_contact_is_written_in_an_empty_chat() {
     lab.draw(vec![]);
     assert!(lab.app.page == Page::Chats);
     let texts = visible(&lab.draw(vec![]));
-    let empty = "Нет доступных текстовых сообщений";
+    let empty = "Здесь пока нет сообщений";
     assert!(texts.iter().any(|t| t == empty));
     let m = &mut lab.app.model;
     assert_eq!(m.primary, Some(NAMELESS));

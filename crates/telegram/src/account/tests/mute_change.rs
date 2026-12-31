@@ -393,6 +393,7 @@ async fn chats_without_this_setting_and_wrong_periods_are_refused_without_a_requ
         read_inbox_max_id: MessageId(0),
         top_message: MessageId(1),
         unread: 0,
+        head: Default::default(),
         unread_mark: None,
         mute: DialogMute::Unknown,
         pinned: false,

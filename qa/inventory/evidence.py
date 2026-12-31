@@ -130,9 +130,13 @@ def progress(features, project):
            "crates/telegram/src/contact_edit.rs",
            "one confirmed person at a time, no note or phone number, scripted replies, no live acceptance")
     record("RPC.api.messages.getPeerDialogs", "crates/telegram/src/peer_dialog.rs",
-           "one private chat opened from contacts or a name search, no folders or batches, scripted replies, no live acceptance")
+           "one private chat opened from contacts or a name search, chats of a folder, those with news below the loaded pages and facts about loaded ones in batches of up to 100, scripted replies, no live acceptance")
+    record("RPC.api.messages.getDialogFilters", "crates/telegram/src/folder_projection.rs",
+           "folders and shared folders as read-only tabs of the chat list, scripted replies, no live acceptance")
     record("RPC.api.messages.createChat", "crates/telegram/src/group_create.rs",
            "one ordinary group of contacts, no timer or photo, scripted replies, no live acceptance")
+    record("RPC.api.channels.createChannel", "crates/telegram/src/channel_create.rs",
+           "one private channel with a title and description, no photo, link or public name, scripted replies, no live acceptance")
     record("RPC.api.messages.addChatUser RPC.api.channels.inviteToChannel", "crates/telegram/src/group_invite.rs",
            "contacts added to a group after a confirmation, no invitation links, scripted replies, no live acceptance")
     record("RPC.api.messages.forwardMessages", "crates/telegram/src/forward.rs",

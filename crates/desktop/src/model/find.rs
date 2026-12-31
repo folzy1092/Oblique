@@ -77,6 +77,7 @@ impl Timeline {
         messages.retain(|r| r.peer == peer && r.id.0 > 0);
         messages.sort_unstable_by_key(|r| std::cmp::Reverse(r.id.0));
         messages.dedup_by_key(|r| r.id);
+        self.agree(&mut messages);
         match intent {
             Find::First => self.search.offsets.clear(),
             Find::Older => {
@@ -87,16 +88,13 @@ impl Timeline {
                 self.search.offsets.pop();
             }
             Find::Around(id) => {
-                let Some(row) = messages.iter().find(|r| r.id == id) else {
-                    self.results.retain(|r| r.id != id);
-                    self.search.unavailable = true;
-                    return;
-                };
-                if !self
-                    .results
-                    .iter()
-                    .any(|r| r.id == id && r.text == row.text)
-                {
+                // The answer can also bring another copy of any other result.
+                self.results.retain(|hit| {
+                    let copy = messages.iter().find(|row| row.id == hit.id);
+                    copy.is_none_or(|row| row.text == hit.text && row.extra == hit.extra)
+                });
+                let target = |rows: &[Message]| rows.iter().any(|row| row.id == id);
+                if !target(&messages) || !target(&self.results) {
                     self.results.retain(|r| r.id != id);
                     self.search.unavailable = true;
                     return;
@@ -246,6 +244,7 @@ mod tests {
             outgoing: false,
             text_kind: TextKind::Plain,
             edited: false,
+            extra: Default::default(),
         }
     }
     fn model() -> Model {

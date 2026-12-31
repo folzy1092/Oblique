@@ -9,7 +9,7 @@ const NAMELESS: &str = "Контакт без имени";
 const TITLE: &str = "Поход на озеро";
 
 /// The contact page of the stand with its five people.
-fn stand(temp: &tempfile::TempDir, viewport: Vec2) -> Lab {
+pub(super) fn stand(temp: &tempfile::TempDir, viewport: Vec2) -> Lab {
     let mut lab = Lab::new(crate::lab_dir(temp).unwrap().join("group"), true);
     lab.viewport = viewport;
     lab.app.model.notice = None;
@@ -20,7 +20,7 @@ fn stand(temp: &tempfile::TempDir, viewport: Vec2) -> Lab {
 }
 
 /// The next frame comes after this many seconds.
-fn wait(lab: &mut Lab, seconds: f64) {
+pub(super) fn wait(lab: &mut Lab, seconds: f64) {
     let time = lab.ctx.input(|i| i.time) + seconds;
     lab.draw_input(RawInput {
         time: Some(time),
@@ -29,7 +29,7 @@ fn wait(lab: &mut Lab, seconds: f64) {
 }
 
 /// A deliberate click, some time after its button has appeared.
-fn click(lab: &mut Lab, label: &str) {
+pub(super) fn click(lab: &mut Lab, label: &str) {
     wait(lab, 0.6);
     lab.click(label);
 }
@@ -63,7 +63,7 @@ fn answer(lab: &mut Lab, request: u64, outcome: GroupCreation) {
 
 /// Down and up. Whether a press repeats is up to egui: it does while the key
 /// is still down from an earlier one.
-fn key(key: Key) -> Vec<Event> {
+pub(super) fn key(key: Key) -> Vec<Event> {
     [true, false]
         .map(|pressed| Event::Key {
             key,
@@ -76,14 +76,14 @@ fn key(key: Key) -> Vec<Event> {
 }
 
 /// A deliberate press, some time after its button has appeared.
-fn press(lab: &mut Lab, pressed: Key) {
+pub(super) fn press(lab: &mut Lab, pressed: Key) {
     wait(lab, 0.6);
     lab.draw(key(pressed));
     lab.draw(vec![]);
 }
 
 /// Texts with their places which are really on the screen.
-fn texts(lab: &mut Lab) -> Vec<(String, Rect)> {
+pub(super) fn texts(lab: &mut Lab) -> Vec<(String, Rect)> {
     lab.draw(vec![]);
     let screen = Rect::from_min_size(Pos2::ZERO, lab.viewport);
     let out = lab.draw(vec![]);
@@ -101,18 +101,18 @@ fn texts(lab: &mut Lab) -> Vec<(String, Rect)> {
         .collect()
 }
 
-fn shows(lab: &mut Lab, text: &str) -> bool {
+pub(super) fn shows(lab: &mut Lab, text: &str) -> bool {
     texts(lab).iter().any(|(found, _)| found.contains(text))
 }
 
 /// The name of the control with the keyboard focus, as a screen reader gets it.
-fn focused(lab: &mut Lab) -> Option<String> {
+pub(super) fn focused(lab: &mut Lab) -> Option<String> {
     let update = lab.draw(vec![]).platform_output.accesskit_update.unwrap();
     let (_, node) = update.nodes.iter().find(|(id, _)| *id == update.focus)?;
     node.label().map(str::to_owned)
 }
 
-fn tab_to(lab: &mut Lab, label: &str) {
+pub(super) fn tab_to(lab: &mut Lab, label: &str) {
     for _ in 0..40 {
         if focused(lab).as_deref() == Some(label) {
             return;
@@ -327,7 +327,7 @@ fn groups(lab: &Lab) -> usize {
     dialogs.filter(|dialog| dialog.title == TITLE).count()
 }
 
-fn button(pos: Pos2, pressed: bool) -> Event {
+pub(super) fn button(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton {
         pos,
         pressed,

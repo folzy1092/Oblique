@@ -9,7 +9,7 @@ use grammers_session::Session;
 use grammers_session::types::{ChannelKind, PeerInfo, PeerKind, PeerRef};
 use zeroize::Zeroize;
 
-use crate::chats::{peer_id, project, resolve, visible};
+use crate::chats::{peer_id, resolve, row_key, visible};
 use crate::wire::Wire;
 use crate::{Event, Failure, Message, MessageId, PeerId, valid_text};
 
@@ -87,7 +87,7 @@ impl Targets {
             && let Event::Groups(groups) = event
             && groups
                 .iter()
-                .any(|(id, info)| *id == peer && info.hide_preview())
+                .any(|(id, info)| *id == peer && !info.may_copy())
         {
             self.consumed_edit = None;
         }
@@ -146,12 +146,14 @@ impl Targets {
 
     pub(crate) fn observe(&mut self, raw: &e::Message, owner: i64) -> Result<(), Failure> {
         self.documents.observe(raw, owner);
-        if let e::Message::Message(m) = raw {
-            let key = (peer_id(&m.peer_id)?, MessageId(m.id));
-            if own_plain(m, owner) {
-                self.remember(key, &m.message);
-            } else {
-                self.forget(key);
+        match raw {
+            e::Message::Message(m) if own_plain(m, owner) => {
+                self.remember((peer_id(&m.peer_id)?, MessageId(m.id)), &m.message);
+            }
+            raw => {
+                if let (Some(peer), id) = row_key(raw) {
+                    self.forget((peer_id(peer)?, MessageId(id)));
+                }
             }
         }
         Ok(())
@@ -310,10 +312,11 @@ impl Targets {
         }
         let raw = confirmed.ok_or(Failure::Unconfirmed)?;
         self.observe(&raw, owner)?;
-        let byline = self.names.byline(&raw, owner);
-        let mut row = project(raw, None)?.ok_or(Failure::Unconfirmed)?;
-        row.byline = byline;
-        Ok(row)
+        // A text that has become protected or expiring confirms nothing.
+        if !matches!(&raw, e::Message::Message(m) if visible(m)) {
+            return Err(Failure::Unconfirmed);
+        }
+        crate::content::row(raw, None, &self.names, owner)?.ok_or(Failure::Unconfirmed)
     }
 
     pub(crate) async fn delete_for_me(
@@ -399,6 +402,28 @@ pub(crate) fn folder_changes(change: t::UpdateFolderPeers) -> Result<Vec<(PeerId
         .collect()
 }
 
+/// The pins of one list in their new order. None if the update does not name it.
+pub(crate) fn pinned_order(change: t::UpdatePinnedDialogs) -> Result<Option<Event>, Failure> {
+    let archived = match change.folder_id {
+        None | Some(0) => false,
+        Some(1) => true,
+        Some(_) => return Err(Failure::Protocol),
+    };
+    let Some(order) = change.order else {
+        return Ok(None);
+    };
+    if order.len() > 1000 {
+        return Err(Failure::Protocol);
+    }
+    // The archive and the communities have no rows of their own.
+    let peers = order.iter().filter_map(|pin| match pin {
+        e::DialogPeer::Peer(pin) => Some(peer_id(&pin.peer)),
+        _ => None,
+    });
+    let peers = peers.collect::<Result<_, _>>()?;
+    Ok(Some(Event::PinnedOrder { archived, peers }))
+}
+
 pub(crate) async fn archive(wire: &Wire, peer: PeerId, archived: bool) -> Result<Event, Failure> {
     let reference = resolve(wire, peer).await?;
     let response = wire
@@ -452,6 +477,30 @@ mod tests {
         targets.consumed_edit = consumed;
         targets.reset_history(None);
         assert_eq!(targets.consumed_edit, None);
+    }
+
+    #[test]
+    fn a_group_that_becomes_protected_ends_the_recheck_of_an_edit() {
+        let peer = PeerId(-1_000_000_000_042);
+        for protected in [false, true] {
+            let info = crate::GroupInfo::Active(crate::GroupDetails {
+                kind: crate::GroupKind::Supergroup,
+                members: None,
+                role: None,
+                protected,
+                admin: Box::new([]),
+                personal: None,
+                defaults: None,
+                community: false,
+            });
+            let consumed = Some(((peer, MessageId(5)), 17));
+            let mut targets = Targets {
+                consumed_edit: consumed,
+                ..Default::default()
+            };
+            targets.edit_permissions(&Event::Groups(vec![(peer, info.into())]));
+            assert_eq!(targets.consumed_edit, consumed.filter(|_| !protected));
+        }
     }
 
     #[test]

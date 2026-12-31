@@ -15,6 +15,7 @@ use eframe::egui::{
 use oblique_telegram::{MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, PeerId, Scope};
 
 const HEADING: &str = "Новая группа";
+pub(super) const TITLE_FIELD: &str = "new-group-title";
 
 /// The entrance on the contact page. Nobody can be chosen before the list is
 /// there, but a running request can always be looked at.
@@ -243,7 +244,7 @@ fn go_back(m: &mut Model, press: Press) {
     }
 }
 
-fn ways_back(ui: &mut Ui, settled: bool) -> Option<Press> {
+pub(super) fn ways_back(ui: &mut Ui, settled: bool) -> Option<Press> {
     let back = pressed(&ui.button("Назад"));
     let cancel = pressed(&ui.button("Отмена"));
     match (settled, back, cancel) {
@@ -427,7 +428,7 @@ fn name(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool) -> Opti
         .add_enabled_ui(!busy, |ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut *m.new_group.title)
-                    .id_salt("new-group-title")
+                    .id(egui::Id::unique(TITLE_FIELD))
                     .char_limit(MAX_GROUP_TITLE)
                     .align(Align2::LEFT_CENTER)
                     .desired_width(f32::INFINITY),

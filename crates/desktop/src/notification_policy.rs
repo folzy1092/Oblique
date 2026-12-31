@@ -293,6 +293,7 @@ mod tests {
             edited: false,
             document: None,
             byline: Default::default(),
+            extra: Default::default(),
         }
     }
 

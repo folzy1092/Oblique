@@ -487,11 +487,14 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
 fn jump(m: &mut Model, action: Action, active: Option<PeerId>) -> Option<usize> {
     let current = active
         .and_then(|peer| m.indices.get(&peer))
-        .and_then(|i| m.filtered.binary_search(i).ok());
+        .and_then(|i| m.filtered_position(*i));
     let mut row = match action {
         // Model::reorder keeps pinned dialogs first and filtering preserves
         // that order. Resolve against this frame, including live unpins.
-        Action::Pinned(slot) if m.details.is_none() && m.dialogs[*m.filtered.get(slot)?].pinned => {
+        Action::Pinned(slot)
+            if m.details.is_none()
+                && m.custom_folder_pinned(m.dialogs[*m.filtered.get(slot)?].peer) =>
+        {
             slot
         }
         Action::First => 0,
@@ -880,7 +883,8 @@ mod tests {
                 peer: PeerId(id),
                 pinned,
             };
-            for id in (2..=8).chain([17]) {
+            // The newest pin is the first one.
+            for id in [17].into_iter().chain((1..=8).rev()) {
                 m.ingest(m.scope, pin(id, true));
             }
             m.drafts.insert(1, "Черновик".into());
@@ -944,7 +948,7 @@ mod tests {
     fn pinned_shortcuts_preserve_the_other_pane_and_ignore_text_input() {
         let ctx = Context::default();
         let mut m = model();
-        for peer in [PeerId(2), PeerId(3)] {
+        for peer in [PeerId(3), PeerId(2), PeerId(1)] {
             m.ingest(
                 m.scope,
                 oblique_telegram::Event::DialogPinned { peer, pinned: true },
@@ -1054,6 +1058,116 @@ mod tests {
         draw(&ctx, &mut m, key(Key::A, shift));
         assert!(m.archived && m.commands.is_empty());
         assert_eq!(m.page(), crate::model::DialogPage::Retry);
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn custom_folder_keyboard_navigation_follows_folder_pin_order() {
+        use oblique_telegram::folder_projection::{TabId, lab_ordered_folder};
+        let mut m = model();
+        let scope = m.scope;
+        m.folders.book.activate(scope);
+        let ticket = m.folders.book.begin(scope).unwrap();
+        let a = m.dialogs[1].peer;
+        let b = m.dialogs[0].peer;
+        assert!(
+            m.folders
+                .book
+                .complete(ticket, Ok(lab_ordered_folder(&[a, b])))
+        );
+        m.folder_action(crate::folder_view::Action::Choose(scope, TabId::Folder(2)));
+        assert_eq!(
+            m.filtered
+                .iter()
+                .map(|&i| m.dialogs[i].peer)
+                .collect::<Vec<_>>(),
+            vec![a, b]
+        );
+        assert_eq!(jump(&mut m, Action::Pinned(0), None), Some(0));
+        assert_eq!(m.primary, Some(a));
+        assert_eq!(jump(&mut m, Action::Next, Some(a)), Some(1));
+        assert_eq!(m.primary, Some(b));
+        assert_eq!(jump(&mut m, Action::Previous, Some(b)), Some(0));
+        assert_eq!(m.primary, Some(a));
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn reading_the_open_chat_of_an_unread_folder_keeps_its_neighbours() {
+        use oblique_telegram::Event as Network;
+        use oblique_telegram::folder_projection::{
+            DialogMetadata, Kind, Rules, TabId, lab_folders,
+        };
+        let unread = Rules {
+            contacts: true,
+            exclude_read: true,
+            ..Rules::default()
+        };
+        for (way, expected) in [(Action::Previous, 2), (Action::Next, 4)] {
+            let mut m = model();
+            let scope = m.scope;
+            let mut facts = vec![];
+            for d in &mut m.dialogs {
+                (d.unread, d.archived, d.group) = (1, false, None);
+                facts.push(DialogMetadata {
+                    peer: d.peer,
+                    kind: Kind::Contact,
+                    has_unread_mention: Some(false),
+                    activity: Some((d.top_message.0, 900_000 - d.peer.0 as i32)),
+                });
+            }
+            m.folders.update(facts, |_| None);
+            m.folders.book.activate(scope);
+            let ticket = m.folders.book.begin(scope).unwrap();
+            let folders = lab_folders(&[("Новые", &[], unread)]);
+            assert!(m.folders.book.complete(ticket, Ok(folders)));
+            m.folder_action(crate::folder_view::Action::Choose(scope, TabId::Folder(2)));
+            let peer = PeerId(3);
+            m.open(peer);
+            let through = m.dialog(peer).unwrap().top_message;
+            m.ingest(
+                scope,
+                Network::Inbox {
+                    peer,
+                    through,
+                    unread: 0,
+                },
+            );
+            m.prepare_folder_frame();
+            assert!(jump(&mut m, way, Some(peer)).is_some());
+            assert_eq!(m.primary, Some(PeerId(expected)));
+        }
+    }
+
+    #[test]
+    fn the_keyboard_and_both_panes_follow_their_chats_and_not_the_rows() {
+        let ctx = Context::default();
+        let mut m = model();
+        let (first, second) = (m.dialogs[1].peer, m.dialogs[2].peer);
+        open_passive(&mut m, first);
+        m.split_pick = true;
+        open_passive(&mut m, second);
+        fixture::populate(&mut m, second, 3);
+        m.commands.clear();
+        ctx.memory_mut(|mem| mem.request_focus(row_id(m.scope, second)));
+        draw(&ctx, &mut m, vec![]);
+        // Another chat takes the row of the first one, the second one leaves.
+        let mut moving = m.timelines[&second].rows[0].clone();
+        let below = m.dialogs[5].peer;
+        for (peer, date) in [(second, 1), (below, 2)] {
+            moving.peer = peer;
+            moving.id = oblique_telegram::MessageId(500);
+            moving.date = date;
+            m.ingest(m.scope, oblique_telegram::Event::Message(moving.clone()));
+        }
+        draw(&ctx, &mut m, vec![]);
+        assert_eq!(m.dialogs[1].peer, below);
+        assert_eq!((m.dialogs[2].peer, m.dialogs[3].peer), (second, first));
+        assert_eq!((m.primary, m.secondary), (Some(first), Some(second)));
+        assert!(ctx.memory(|mem| mem.has_focus(row_id(m.scope, second))));
+        // The next chat is the one below the focused chat, where that is now.
+        assert_eq!(jump(&mut m, Action::Previous, Some(second)), Some(1));
+        assert_eq!((m.primary, m.secondary), (Some(first), Some(below)));
     }
 
     #[test]

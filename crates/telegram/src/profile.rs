@@ -403,6 +403,7 @@ async fn load(wire: &Wire, peer: PeerId, ticket: &Weak<()>) -> Result<Profile, F
                 return Err(Failure::Unsupported);
             }
             wire.keep_statuses(std::slice::from_ref(&user));
+            wire.sharing.full(&info);
             match user {
                 e::User::User(user) if !user.min => person(peer, owner, info, user),
                 _ => return Err(Failure::Unsupported),

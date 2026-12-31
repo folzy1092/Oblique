@@ -16,13 +16,14 @@ impl Model {
             dialog.read_inbox_max_id
         };
         let newest = || self.timelines.get(&peer).is_some_and(|t| t.at_bottom);
+        let open = dialog.group.as_deref().is_none_or(GroupInfo::may_copy);
         Some(Chat {
             title: &dialog.title,
             mute: dialog.mute,
             inherited: self.mute_default(dialog),
             read,
             front: front.contains(&Some(peer)) && newest(),
-            protected: dialog.group.as_deref().is_some_and(GroupInfo::hide_preview),
+            protected: !open || self.closed_sharing.contains(&peer),
         })
     }
 

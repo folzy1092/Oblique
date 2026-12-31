@@ -90,6 +90,8 @@ async fn preview_cannot_authorize_copy_after_restrictions_change() {
         })
     ));
     assert_eq!(c.command(selection(2, &ticket)).await, Err(Failure::Denied));
+    // The window hears why, and closes the whole chat.
+    assert!(matches!(events.try_recv(), Ok(Event::Sharing(news)) if news == [(PeerId(6), true)]));
     assert!(events.try_recv().is_err());
 }
 

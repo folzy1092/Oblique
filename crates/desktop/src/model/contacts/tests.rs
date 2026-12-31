@@ -429,6 +429,30 @@ fn an_early_lookup_keeps_pins_filters_and_the_first_page() {
 }
 
 #[test]
+fn a_found_chat_with_a_known_date_goes_straight_to_its_place() {
+    use oblique_telegram::folder_projection::{DialogMetadata, Kind};
+    let facts = |dates: &[(i64, i32)]| {
+        let fact = |&(peer, date): &(i64, i32)| DialogMetadata {
+            peer: PeerId(peer),
+            kind: Kind::Contact,
+            has_unread_mention: Some(false),
+            activity: Some((35, date)),
+        };
+        Event::FolderMetadata(dates.iter().map(fact).collect())
+    };
+    let mut m = paged();
+    m.ingest(SCOPE, facts(&[(1, 900), (2, 800), (3, 700), (FAR.0, 750)]));
+    m.ingest(SCOPE, facts(&[(EMPTY.0, 500), (4, 600), (5, 400)]));
+    wait_behind(&mut m, FAR);
+    wait_behind(&mut m, EMPTY);
+    m.apply_dialog_order();
+    assert_eq!(listed(&m), [1, 2, FAR.0, 3, EMPTY.0]);
+    page(&mut m, false, &[4, 5], true);
+    m.apply_dialog_order();
+    assert_eq!(listed(&m), [1, 2, FAR.0, 3, 4, EMPTY.0, 5]);
+}
+
+#[test]
 fn a_page_may_bring_the_chat_first_and_its_live_row_wins() {
     let mut m = paged();
     m.open_contact(FAR);
@@ -517,7 +541,7 @@ fn pin(m: &mut Model, id: i64, pinned: bool) {
 fn a_page_never_renumbers_the_pins() {
     let mut m = paged();
     wait_behind(&mut m, FAR);
-    for id in [1, FAR.0, 3] {
+    for id in [3, FAR.0, 1] {
         pin(&mut m, id, true);
     }
     assert_eq!(listed(&m), [1, FAR.0, 3, 2]);
