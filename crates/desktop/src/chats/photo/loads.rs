@@ -58,6 +58,9 @@ pub(crate) struct Loads {
     decoding: Option<Decoding>,
     #[cfg(test)]
     pub ahead: Duration,
+    /// A clock which only `ahead` moves.
+    #[cfg(test)]
+    still: Option<Instant>,
 }
 
 struct Decoding {
@@ -242,7 +245,7 @@ impl Photo {
 impl Loads {
     fn clock(&self) -> Instant {
         #[cfg(test)]
-        return Instant::now() + self.ahead;
+        return self.still.unwrap_or_else(Instant::now) + self.ahead;
         #[cfg(not(test))]
         Instant::now()
     }

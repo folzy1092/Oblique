@@ -461,6 +461,7 @@ async fn room(
     // The answer may also describe other chats, even with impossible numbers.
     let same = |chat: &e::Chat| checked_id(&PeerInfo::from(chat)) == Some(target.id);
     let chat = only(full.chats.into_iter().filter(same))?;
+    wire.faces.learn(&[], std::slice::from_ref(&chat));
     if matches!(GroupInfo::project(&chat), GroupInfo::Unavailable) {
         return Err(Failure::Denied);
     }

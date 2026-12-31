@@ -281,3 +281,34 @@ async fn a_contact_without_a_chat_is_asked_for_by_the_list_itself() {
     };
     run(answer, ui).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_details_of_a_channel_bring_its_changed_photograph() {
+    let ui = async move |w: &mut Window| {
+        let ticket = Arc::new(());
+        w.submit(Command::Profile {
+            request: 3,
+            peer: CHANNEL,
+            ticket: Arc::downgrade(&ticket),
+        });
+        let (mut news, mut told) = (vec![], false);
+        while news.is_empty() || !told {
+            match w.events.recv().await.unwrap() {
+                Event::Faces(faces) => news.extend(numbers(&faces)),
+                Event::Profile { result, .. } => told = result.is_ok(),
+                _ => (),
+            }
+        }
+        assert_eq!(news, [(CHANNEL.0, 51)]);
+    };
+    let answer = |call: &[u8]| {
+        assert_eq!(method(call), f::channels::GetFullChannel::CONSTRUCTOR_ID);
+        let reply = e::messages::ChatFull::Full(t::messages::ChatFull {
+            full_chat: super::super::profile::about_channel(74).into(),
+            chats: vec![channel(sign(51, 2))],
+            users: vec![],
+        });
+        (0, Ok(reply.to_bytes()))
+    };
+    run(answer, ui).await;
+}
