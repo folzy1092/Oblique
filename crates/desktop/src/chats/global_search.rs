@@ -84,6 +84,7 @@ fn project(model: &Model, streamer: Streamer, peer: PeerId, message: MessageId) 
         || m.extra.protected
         || m.extra.expires.is_some()
         || m.extra.scheduled
+        || m.extra.marks.has_spoiler()
         || matches!(m.extra.kind, Kind::Once { .. } | Kind::Service(_))
     {
         return None;
@@ -311,7 +312,12 @@ pub(crate) fn escape(ctx: &Context, search: &mut Search) -> (bool, Option<Demand
         && !egui::Popup::is_any_open(ctx)
         && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, EguiKey::Escape))
     {
-        (true, search.close())
+        if let Some((view, token)) = search.editor() {
+            scrub_editor(ctx, query_id(view, token));
+        }
+        let cancel = search.close();
+        scrub_retired(search, ctx);
+        (true, cancel)
     } else {
         (false, None)
     }
@@ -324,8 +330,45 @@ pub(crate) struct Panel {
     pub demands: Vec<Demand>,
 }
 
-fn query_id(view: ViewScope) -> Id {
-    Id::unique(("global-message-search-query", view.scope))
+fn query_id(view: ViewScope, editor: u64) -> Id {
+    Id::unique(("global-message-search-query", view.scope, editor))
+}
+
+fn scrub_editor(ctx: &Context, id: Id) {
+    if let Some(mut state) = TextEdit::load_state(ctx, id) {
+        state.clear_undoer();
+    }
+    ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+    ctx.memory_mut(|m| m.surrender_focus(id));
+}
+
+fn scrub_retired(search: &mut Search, ctx: &Context) {
+    for (view, token) in search.take_retired_editors() {
+        scrub_editor(ctx, query_id(view, token));
+    }
+}
+
+pub(crate) fn scrub_retired_model(model: &mut Model, ctx: &Context) {
+    scrub_retired(&mut model.global_search, ctx);
+}
+
+pub(crate) fn cancel_with_context(model: &mut Model, ctx: &Context) {
+    cancel(model);
+    scrub_retired_model(model, ctx);
+}
+
+/// Raw focus loss wins even if a later same-batch focus gain restores the
+/// final flag. Also usable on logic-only/minimized frames before worker poll.
+pub(crate) fn privacy_lost(ctx: &Context) -> bool {
+    ctx.input(|i| {
+        !i.focused
+            || i.viewport().visible() == Some(false)
+            || i.viewport().minimized == Some(true)
+            || i.raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+    })
 }
 
 fn status_text(phase: Phase, count: usize) -> String {
@@ -349,11 +392,19 @@ fn status_text(phase: Phase, count: usize) -> String {
 /// edits, scroll, timer, error, reconnect or scope changes.
 pub(crate) fn panel(ui: &mut Ui, model: &Model, p: Palette, search: &mut Search) -> Panel {
     let v = view(model);
-    let allowed = allowed(model, p.streamer) && ui.ctx().input(super::active_window);
+    let allowed = allowed(model, p.streamer)
+        && ui.ctx().input(super::active_window)
+        && !privacy_lost(ui.ctx());
     let mut demands = Vec::new();
+    scrub_retired(search, ui.ctx());
     let was_open = search.is_open();
+    let previous_editor = search.editor();
     demands.extend(search.reconcile(v, allowed));
     if was_open && !search.is_open() {
+        scrub_retired(search, ui.ctx());
+        if let Some((view, token)) = previous_editor {
+            scrub_editor(ui.ctx(), query_id(view, token));
+        }
         ui.ctx().request_repaint();
         return Panel {
             shown: true,
@@ -401,7 +452,8 @@ pub(crate) fn panel(ui: &mut Ui, model: &Model, p: Palette, search: &mut Search)
             Area::Main => "Основные чаты",
             Area::IncludingArchive => "Включая архив",
         });
-        let field = query_id(v);
+        let Some((view, token)) = search.editor() else { return };
+        let field = query_id(view, token);
         if search.take_focus() {
             ui.memory_mut(|m| m.request_focus(field));
         }
@@ -447,14 +499,22 @@ pub(crate) fn panel(ui: &mut Ui, model: &Model, p: Palette, search: &mut Search)
     // Exactly one explicit operation wins. A close/clear can never also
     // start a request because button geometry moved during the same frame.
     if close {
+        if let Some((view, token)) = search.editor() {
+            scrub_editor(ui.ctx(), query_id(view, token));
+        }
         demands.extend(search.close());
+        scrub_retired(search, ui.ctx());
         ui.ctx().request_repaint();
         return Panel {
             shown: true,
             demands,
         };
     } else if clear {
+        if let Some((view, token)) = search.editor() {
+            scrub_editor(ui.ctx(), query_id(view, token));
+        }
         demands.extend(search.clear());
+        scrub_retired(search, ui.ctx());
     } else if start {
         demands.extend(search.start(v, allowed));
     } else if next {
@@ -614,6 +674,29 @@ mod tests {
             .unwrap()
             .extra
             .protected = false;
+        {
+            let row = model
+                .timelines
+                .get_mut(&PeerId(1))
+                .unwrap()
+                .rows
+                .front_mut()
+                .unwrap();
+            row.extra.marks = oblique_telegram::Marks::lab(vec![oblique_telegram::Mark::lab(
+                0..row.text.len(),
+                oblique_telegram::Style::Spoiler,
+            )]);
+        }
+        assert!(!admit(&model, streamer, &row));
+        model
+            .timelines
+            .get_mut(&PeerId(1))
+            .unwrap()
+            .rows
+            .front_mut()
+            .unwrap()
+            .extra
+            .marks = Default::default();
         model
             .dialogs
             .iter_mut()
@@ -692,7 +775,7 @@ mod tests {
             scope,
             search,
             request,
-            ticket,
+            ref ticket,
             ..
         }) = model.commands.pop()
         else {
@@ -726,6 +809,54 @@ mod tests {
         assert!(
             matches!(model.commands.pop(), Some(Command::CancelGlobalSearch { request: next, .. }) if next > request)
         );
+    }
+
+    #[test]
+    fn raw_focus_loss_is_sticky_and_query_cannot_undo_after_reopen() {
+        let model = model();
+        let p = Theme::default().palette(false);
+        let v = view(&model);
+        let mut search = Search::default();
+        search.open(v, true);
+        let ctx = Context::default();
+        let _ = draw(&ctx, &model, &mut search, p, vec![]);
+        let _ = draw(
+            &ctx,
+            &model,
+            &mut search,
+            p,
+            vec![egui::Event::Text("private query".into())],
+        );
+        assert_eq!(search.query(), "private query");
+        let (old_view, old_editor) = search.editor().unwrap();
+        scrub_editor(&ctx, query_id(old_view, old_editor));
+        let _ = search.close();
+        scrub_retired(&mut search, &ctx);
+        assert!(search.query().is_empty());
+        assert!(search.open(v, true));
+        assert_ne!(search.editor().unwrap().1, old_editor);
+        let _ = draw(&ctx, &model, &mut search, p, vec![]);
+        let undo = egui::Event::Key {
+            key: EguiKey::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        let _ = draw(&ctx, &model, &mut search, p, vec![undo]);
+        assert!(search.query().is_empty());
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                events: vec![
+                    egui::Event::WindowFocused(false),
+                    egui::Event::WindowFocused(true),
+                ],
+                ..Default::default()
+            },
+            |ui| assert!(privacy_lost(ui.ctx())),
+        );
+        output.textures_delta.clear();
     }
 
     #[test]

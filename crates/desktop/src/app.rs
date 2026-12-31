@@ -457,6 +457,7 @@ impl App {
         if !self.settings.slots.contains(&slot) || self.job.is_some() || self.wizard.busy() {
             return;
         }
+        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         #[cfg(feature = "lab")]
         if self.startup.lab {
             self.lab_select(slot);
@@ -469,6 +470,7 @@ impl App {
         // Revoke an unfinished document transfer as soon as the user
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
+            crate::chats::global_search::cancel(&mut self.model);
             self.model.change = None;
             self.model.save_document = None;
             self.model.typing.clear();
@@ -690,7 +692,7 @@ impl App {
         self.repeat.zeroize();
         self.login_form = Default::default();
         self.model.qr = None;
-        crate::chats::global_search::cancel(&mut self.model);
+        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         crate::actions::lock(&mut self.model);
         self.model.save_document = None;
         self.model.typing.clear();
@@ -801,6 +803,7 @@ impl App {
         });
     }
     fn lock_saved(&mut self, ctx: &egui::Context) {
+        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
@@ -1254,6 +1257,7 @@ impl App {
     }
 
     fn worker_lost(&mut self, ctx: &egui::Context, error: tg::Failure) {
+        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         // No more completions can arrive. Apply the offline transition before
         // exposing reconnect so cached rows, requests and consent are revoked.
         self.client = None;
@@ -1287,6 +1291,7 @@ impl App {
                         self.settings = prefs;
                         self.pass_exists = true;
                         self.reset_proxy_input();
+                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                         self.activate(self.settings.active);
                         self.start.opened();
                     }
@@ -1296,6 +1301,7 @@ impl App {
                         self.client = Some(client);
                     }
                     Ok(Completion::Switched(selection)) => {
+                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                         self.settings = selection.settings;
                         self.reset_slot(self.settings.active);
                         self.model
@@ -1407,6 +1413,9 @@ impl App {
                 self.diagnostics.received(event_number == 63);
                 self.login_form.observe(&event);
                 if let tg::Event::Auth(auth) = &event {
+                    if *auth != Auth::Authorized {
+                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+                    }
                     // Refresh slot status without discarding a reorder in progress.
                     self.overview.refresh();
                     if self.model.auth == Auth::Authorized && *auth != Auth::Authorized {
@@ -1450,6 +1459,7 @@ impl App {
             );
             #[cfg(feature = "lab")]
             if self.startup.lab {
+                crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                 self.lab_drafts.clear();
                 self.settings.slots = profile
                     .map(|p| p.slots().iter().map(|&n| u64::from(n) + 1).collect())
@@ -2280,6 +2290,7 @@ impl eframe::App for App {
         {
             self.lock(ctx);
         }
+        crate::chats::global_search::scrub_retired_model(&mut self.model, ctx);
         if self.page != Page::Chats
             || self.settings.theme.streamer.on()
             || self.desk.screen_locked
@@ -2288,9 +2299,9 @@ impl eframe::App for App {
             || self.protection.is_some()
             || self.shield.is_some()
             || self.joining
-            || !ctx.input(chats::active_window)
+            || crate::chats::global_search::privacy_lost(ctx)
         {
-            crate::chats::global_search::cancel(&mut self.model);
+            crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         }
         let account = self.account_key(ctx);
         self.poll(ctx);
@@ -2322,6 +2333,7 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        crate::chats::global_search::scrub_retired_model(&mut self.model, &ctx);
         crate::streamer::Streamer::cover(&ctx);
         self.model.drawn = [None; 2];
         self.model.loads.begin(&ctx);

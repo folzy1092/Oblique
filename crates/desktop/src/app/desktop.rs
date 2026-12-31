@@ -277,6 +277,7 @@ impl App {
 
     fn hide(&mut self, ctx: &egui::Context) {
         if self.desk.shell.as_ref().is_some_and(|shell| shell.tray()) {
+            crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
             self.desk.hidden = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -338,10 +339,18 @@ impl App {
                     let on = self.settings.theme.streamer.on();
                     let mode = crate::streamer::MODE;
                     self.settings.theme.streamer.set(mode, !on);
+                    if !on {
+                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+                    }
                     self.dirty(ctx);
                 }
                 Signal::Notices | Signal::Streamer => (),
-                Signal::Locked(on) => self.desk.screen_locked = on,
+                Signal::Locked(on) => {
+                    if on {
+                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+                    }
+                    self.desk.screen_locked = on;
+                }
                 Signal::Quit => self.request_protection(ctx, AfterSave::Close),
             }
         }

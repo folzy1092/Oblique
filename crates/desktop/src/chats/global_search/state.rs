@@ -8,11 +8,13 @@ use std::sync::{
     Arc, Weak,
     atomic::{AtomicU64, Ordering},
 };
+use zeroize::Zeroize;
 
 const MAX_QUERY: usize = 512;
 const MAX_PREVIEW: usize = 1024;
 const MAX_RESULTS: usize = 50 * 20;
 static NEXT_LIFETIME: AtomicU64 = AtomicU64::new(1);
+static NEXT_EDITOR: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Area {
@@ -50,6 +52,7 @@ pub(crate) enum Demand {
     Retry {
         key: Key,
         request: u32,
+        ticket: Weak<()>,
     },
     Cancel {
         key: Key,
@@ -136,6 +139,8 @@ pub(crate) fn valid_query(query: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct Search {
     view: Option<ViewScope>,
+    editor: Option<u64>,
+    retired_editors: Vec<(ViewScope, u64)>,
     key: Option<Key>,
     lease: Option<Arc<()>>,
     query: String,
@@ -155,6 +160,12 @@ pub(crate) struct Search {
     blocked: BTreeSet<(i64, i32)>,
 }
 
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.query.zeroize();
+    }
+}
+
 fn valid_view(view: ViewScope) -> bool {
     (1..=100).contains(&view.scope.account.0) && view.scope.generation != 0
 }
@@ -168,9 +179,30 @@ impl Search {
         if !allowed || !valid_view(view) || self.is_open() {
             return false;
         }
+        let Ok(editor) =
+            NEXT_EDITOR.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        else {
+            return false;
+        };
         self.view = Some(view);
+        self.editor = Some(editor);
         self.focus = true;
         true
+    }
+
+    pub(crate) fn editor(&self) -> Option<(ViewScope, u64)> {
+        self.view.zip(self.editor)
+    }
+
+    pub(crate) fn take_retired_editors(&mut self) -> Vec<(ViewScope, u64)> {
+        std::mem::take(&mut self.retired_editors)
+    }
+
+    fn retire_editor(&mut self) {
+        if let Some(editor) = self.editor() {
+            self.retired_editors.push(editor);
+        }
+        self.editor = None;
     }
 
     pub(crate) fn take_focus(&mut self) -> bool {
@@ -247,14 +279,26 @@ impl Search {
     }
 
     pub(crate) fn clear(&mut self) -> Option<Demand> {
-        self.query.clear();
+        self.retire_editor();
+        self.query.zeroize();
+        self.editor = self.view.and_then(|_| {
+            NEXT_EDITOR
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .ok()
+        });
+        self.focus = self.editor.is_some();
+        if self.editor.is_none() {
+            self.view = None;
+        }
         self.forget()
     }
 
     pub(crate) fn close(&mut self) -> Option<Demand> {
+        self.retire_editor();
         self.view = None;
         self.focus = false;
-        self.clear()
+        self.query.zeroize();
+        self.forget()
     }
 
     pub(crate) fn start(&mut self, view: ViewScope, allowed: bool) -> Vec<Demand> {
@@ -266,7 +310,7 @@ impl Search {
             return vec![];
         }
         let Ok(lifetime) =
-            NEXT_LIFETIME.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            NEXT_LIFETIME.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         else {
             return vec![];
         };
@@ -396,6 +440,7 @@ impl Search {
                 .iter()
                 .any(|row| !row.valid() || !ids.insert(row.id()))
         {
+            let _ = self.forget();
             self.phase = Phase::Failed;
             return false;
         }
@@ -463,9 +508,7 @@ impl Search {
                 .iter()
                 .any(|(peer, id)| !valid_peer(*peer) || id.0 <= 0 || !ids.insert((peer.0, id.0)))
         {
-            if self.pending == Some(request) {
-                self.pending = None;
-            }
+            let _ = self.forget();
             self.phase = Phase::Failed;
             return false;
         }
@@ -792,6 +835,56 @@ mod tests {
             Some(Demand::Navigate { .. })
         ));
     }
+    #[test]
+    fn malformed_worker_invalidation_clears_previous_result_and_drops_lease() {
+        let v = view(1, Area::Main);
+        let mut s = Search::default();
+        assert!(s.open(v, true));
+        s.query_mut().push_str("needle");
+        let demands = s.start(v, true);
+        let [
+            Demand::Start {
+                key,
+                request,
+                ticket,
+                ..
+            },
+        ] = demands.as_slice()
+        else {
+            panic!("no start")
+        };
+        let request = u64::from(*request);
+        let pair = (PeerId(2), MessageId(1));
+        assert!(s.worker_snapshot(
+            v,
+            true,
+            WorkerPage {
+                scope: v.scope,
+                lifetime: key.lifetime,
+                request,
+                phase: Phase::Complete,
+                hits: &[pair]
+            },
+            |p, m| Some(row(p.0, m.0))
+        ));
+        assert_eq!(s.rows().len(), 1);
+        assert_eq!(ticket.strong_count(), 1);
+        assert!(!s.worker_snapshot(
+            v,
+            true,
+            WorkerPage {
+                scope: v.scope,
+                lifetime: key.lifetime,
+                request,
+                phase: Phase::Partial,
+                hits: &[pair, pair]
+            },
+            |p, m| Some(row(p.0, m.0))
+        ));
+        assert!(s.rows().is_empty() && s.phase() == Phase::Failed);
+        assert_eq!(ticket.strong_count(), 0);
+    }
+
     #[test]
     fn malformed_or_oversized_snapshot_does_not_publish() {
         let v = view(1, Area::Main);
