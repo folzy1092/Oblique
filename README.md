@@ -303,6 +303,12 @@ Oblique не загружает список участников и поэто�
 дольше, но не больше минуты, и пробует снова. Срок, который назвал Telegram,
 соблюдается полностью.
 
+Если ответ Telegram не удалось проверить или хранилище профиля временно
+недоступно, Oblique пробует ещё четыре раза: через 5 секунд, 20 секунд,
+минуту и три минуты. Число оставшихся попыток видно. Потом он ждёт кнопку
+«Повторить подключение». Отклонённый сеанс, чужой аккаунт и повреждённая
+запись не повторяются.
+
 Сам Oblique не подключается после «Отключиться от сети» и «Остановить
 подключение», пока вы не подключитесь или не перезапустите программу.
 Он также ждёт вас после отклонённого сеанса, при несохранённой правке прокси
@@ -587,6 +593,8 @@ Switching waits for the current profile to save and closes its connection.
 After unlocking and after a switch, Oblique connects by itself if this place
 has a stored session. The screen shows the attempt, and **Остановить
 подключение** ends it. Without a network the pauses grow to about a minute.
+After an answer that cannot be verified, or while the profile storage is
+unavailable, it tries four more times and then waits for the button.
 Oblique waits for you after **Отключиться от сети** or a stopped attempt
 until you connect or restart it, after a rejected session, and while a proxy
 edit is unsaved.

@@ -91,8 +91,12 @@ async fn exercise<F: Future<Output = ()>>(answers: &[Answer], ui: impl FnOnce(St
         )
     });
     tokio::select! {
-        result = worker => panic!("the worker ended: {result:?}"),
+        // The worker computes its pauses from the real clock, so one of them
+        // may already be over here. The window looks at every state first.
+        biased;
         () = ui(stand) => (),
+        () = tokio::time::sleep(Duration::from_secs(24 * 3600)) => panic!("nothing happens"),
+        result = worker => panic!("the worker ended: {result:?}"),
     }
 }
 
@@ -141,7 +145,7 @@ async fn a_start_waits_as_long_as_telegram_demands() {
         let start = Instant::now();
         stand.submit(Command::Resume).await;
         assert_eq!(stand.failed().await, Failure::FloodWait(40));
-        let Link::Waiting { at } = stand.link() else {
+        let Link::Waiting { at, .. } = stand.link() else {
             panic!("{:?}", stand.link());
         };
         assert!(at.duration_since(start) >= Duration::from_secs(40));
@@ -175,6 +179,63 @@ async fn what_can_never_succeed_is_asked_once() {
             .await;
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broken_answer_or_store_is_tried_again_a_few_times() {
+    for failure in [Failure::Protocol, Failure::Vault(VaultError::Unavailable)] {
+        // The first connection worked. Later ones fail at once or work for
+        // a moment, which must not bring the attempts back.
+        let answers = [
+            Answer::Then(failure),
+            Answer::Restore(failure),
+            Answer::Then(failure),
+            Answer::Restore(failure),
+            Answer::Then(failure),
+            Answer::Then(failure),
+            Answer::Online,
+        ];
+        exercise(&answers, |mut stand| async move {
+            stand.submit(Command::Resume).await;
+            let mut last = Instant::now();
+            for (pause, tries) in [(5, 4), (20, 3), (60, 2), (180, 1)] {
+                assert_eq!(stand.failed().await, failure);
+                let Link::Waiting { at, left } = stand.link() else {
+                    panic!("{:?}", stand.link());
+                };
+                assert_eq!(left, Some(tries));
+                assert!(at.duration_since(last) >= Duration::from_secs(pause));
+                assert!(at.duration_since(last) < Duration::from_secs(pause + 5));
+                last = Instant::now();
+            }
+            assert_eq!(stand.failed().await, failure);
+            assert_eq!(stand.link(), Link::Idle);
+            stand.quiet().await;
+            assert_eq!((stand.opened.get(), stand.link()), (5, Link::Idle));
+
+            // The button starts from the beginning.
+            stand.submit(Command::Connect).await;
+            assert_eq!(stand.failed().await, failure);
+            assert!(matches!(stand.link(), Link::Waiting { left: Some(4), .. }));
+            stand.online().await;
+            assert_eq!(stand.opened.get(), 7);
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_attempt_by_hand_tells_a_broken_answer_at_once() {
+    exercise(
+        &[Answer::Restore(Failure::Protocol)],
+        |mut stand| async move {
+            stand.submit(Command::Connect).await;
+            assert_eq!(stand.failed().await, Failure::Protocol);
+            stand.quiet().await;
+            assert_eq!(stand.link(), Link::Idle);
+        },
+    )
+    .await;
 }
 
 #[tokio::test(start_paused = true)]

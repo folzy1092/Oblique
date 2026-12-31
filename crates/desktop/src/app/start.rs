@@ -172,9 +172,12 @@ impl App {
                     ui.label("Подключаемся к Telegram…");
                 });
             }
-            Some(Link::Waiting { at }) => {
+            Some(Link::Waiting { at, left }) => {
                 let wait = at.saturating_duration_since(Instant::now()).as_secs() + 1;
                 ui.label(format!("Нет соединения. Следующая попытка через {wait} с."));
+                if let Some(left) = left {
+                    ui.label(format!("Осталось попыток: {left}. Потом Oblique ждёт вас."));
+                }
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
                 if p.action(ui, "Подключиться сейчас", true).clicked() {
                     self.connect_now();

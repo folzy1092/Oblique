@@ -33,6 +33,8 @@
 * После разблокировки и смены аккаунта Oblique подключается сам, если есть
   запись сеанса. Попытку видно и можно остановить. После «Отключиться от
   сети» он ждёт вас.
+* После ошибки ответа Telegram или хранилища Oblique пробует ещё четыре
+  раза с растущими паузами. Раньше соединение оставалось закрытым.
 * Раньше после сохранения нового прокси повторная попытка подключения могла
   использовать старый маршрут. Теперь настройки сети доступны для изменения
   без подключения. Для смены маршрута отключитесь от сети и закройте подключение.
@@ -71,6 +73,8 @@ The [benchmarks](BENCHMARKS.md) include regressions and device limitations.
 
 Oblique connects by itself after unlocking and after a switch of the account
 if there is a stored session. The attempt is visible and can be stopped.
+After an unverified answer or a storage error it tries four more times with
+growing pauses.
 
 Go offline and close the connection in Settings to change the route. Proxy
 edits block the connection action until saved or cancelled. This prevents

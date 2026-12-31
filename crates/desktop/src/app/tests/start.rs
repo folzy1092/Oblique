@@ -172,11 +172,14 @@ fn an_attempt_is_visible_and_can_be_stopped() {
         &[(STOP, 1), (RETRY, 0), (CONNECT, 0)],
     );
     let at = Instant::now() + Duration::from_secs(600);
-    lab.app.start.link = Some(Link::Waiting { at });
+    lab.app.start.link = Some(Link::Waiting { at, left: Some(3) });
     let out = lab.draw(vec![]);
     assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
         if t.galley.text().starts_with("Нет соединения. Следующая попытка через "))));
-    lab.wait_for_labels("Подключиться сейчас", &[(STOP, 1), (RETRY, 0)]);
+    let left = "Осталось попыток: 3. Потом Oblique ждёт вас.";
+    lab.wait_for_labels("Подключиться сейчас", &[(STOP, 1), (RETRY, 0), (left, 1)]);
+    lab.app.start.link = Some(Link::Waiting { at, left: None });
+    lab.wait_for_labels("Подключиться сейчас", &[(STOP, 1), (left, 0)]);
     lab.click(STOP);
     wait_for_slot(&mut lab);
     settle(&mut lab);
