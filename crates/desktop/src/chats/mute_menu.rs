@@ -46,11 +46,11 @@ fn left(seconds: i64) -> Option<String> {
 
 /// An item keeps its meaning while the menu is open, even if the chat changes
 /// on another device, so that a click never does the opposite.
-fn opened(ui: &Ui, state: Option<MuteState>) -> Option<MuteState> {
-    let id = ui.scope_id().with("mute-state");
+pub(super) fn opened<T: Copy + Send + Sync + 'static>(ui: &Ui, name: &'static str, state: T) -> T {
+    let id = ui.scope_id().with(name);
     let pass = ui.ctx().cumulative_pass_nr();
     ui.data_mut(|data| {
-        let shown: &mut (u64, Option<MuteState>) = data.get_temp_mut_or(id, (pass, state));
+        let shown: &mut (u64, T) = data.get_temp_mut_or(id, (pass, state));
         if pass > shown.0 + 1 {
             shown.1 = state;
         }
@@ -68,10 +68,11 @@ pub(super) fn show(
     ui: &mut Ui,
     state: Option<MuteState>,
     pending: bool,
+    free: bool,
     now: Option<i64>,
 ) -> Option<MuteChange> {
-    let allowed = state.is_some();
-    let state = opened(ui, state)?;
+    let allowed = free && state.is_some();
+    let state = opened(ui, "mute-state", state)?;
     if pending {
         ui.add_enabled(false, Button::new("Меняем уведомления…"));
         return None;
@@ -81,8 +82,8 @@ pub(super) fn show(
         matches!(state, MuteState::Audible | MuteState::Unknown),
     );
     if !allowed {
-        // The chat has just lost this setting. Keep the items in their places,
-        // or another one would slide under the pointer.
+        // The chat has just lost this setting or is about to end. Keep the
+        // items in their places, or another one would slide under the pointer.
         for (shown, title) in [(on, ON), (off, OFF)] {
             if shown {
                 ui.add_enabled(false, Button::new(title));

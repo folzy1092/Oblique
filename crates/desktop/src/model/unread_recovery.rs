@@ -51,7 +51,7 @@ impl Recent {
         matches!(self.rows.get(&(peer.0, 0)), Some(Delivery::UnassignedInbox))
     }
 
-    fn known_count(&self, peer: PeerId, through: MessageId, unread: usize) -> usize {
+    pub(super) fn known_count(&self, peer: PeerId, through: MessageId, unread: usize) -> usize {
         self.rows
             .range((peer.0, through.0)..=(peer.0, i32::MAX))
             .filter(|((_, id), row)| *id > through.0 && matches!(row, Delivery::Incoming(_)))

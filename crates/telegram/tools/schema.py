@@ -31,6 +31,11 @@ ROUTES = {
     "mute.rs": "updateNotifySettings",
     "notify_defaults.rs": "account.getNotifySettings",
     "mute_change.rs": "account.updateNotifySettings",
+    "unread_change.rs": "messages.markDialogUnread",
+    "account/chat_removal.rs": """
+        messages.getChats channels.getChannels messages.deleteChatUser channels.leaveChannel
+        messages.deleteHistory
+    """,
     "contacts.rs": "contacts.getContacts",
     "profile.rs": "messages.getFullChat channels.getFullChannel updateUserStatus",
     "people_search.rs": "contacts.resolveUsername",

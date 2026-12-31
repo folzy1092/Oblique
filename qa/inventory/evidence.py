@@ -104,6 +104,16 @@ def progress(features, project):
            "account-wide mute settings for the badges of chats without their own, scripted replies only")
     record("RPC.api.account.updateNotifySettings", "crates/telegram/src/mute_change.rs",
            "mute period of one chat with its other settings kept, scripted replies, no live acceptance")
+    record("RPC.api.messages.markDialogUnread", "crates/telegram/src/unread_change.rs",
+           "manual unread mark of one chat, counters untouched, scripted replies, no live acceptance")
+    record("RPC.api.messages.getChats RPC.api.channels.getChannels",
+           "crates/telegram/src/account/chat_removal.rs",
+           "fresh role and state of one group before it is left, scripted replies only")
+    record("RPC.api.messages.deleteChatUser RPC.api.channels.leaveChannel",
+           "crates/telegram/src/account/chat_removal.rs",
+           "own membership only after a confirmation, owners refused, scripted replies, no live acceptance")
+    record("RPC.api.messages.deleteHistory", "crates/telegram/src/account/chat_removal.rs",
+           "one private chat for this account only after a confirmation, scripted replies, no live acceptance")
     record("RPC.api.contacts.getContacts", "crates/telegram/src/contacts.rs",
            "read-only list in memory, search and opening a chat, scripted replies, no live acceptance")
     record("RPC.api.contacts.resolveUsername", "crates/telegram/src/people_search.rs",

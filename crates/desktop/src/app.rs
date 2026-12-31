@@ -252,6 +252,7 @@ impl App {
             self.model.profile.forget();
             crate::chats::shot::cancel(&mut self.model);
             crate::chats::forward::cancel(&mut self.model);
+            crate::chats::removal::close(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
@@ -323,6 +324,9 @@ impl App {
         }
         self.model.draft_changed = false;
         true
+    }
+    fn removing(&self) -> bool {
+        self.model.removal.as_ref().is_some_and(|r| r.busy())
     }
     fn keep_advice(&mut self) {
         if let Some(advice) = self.model.last_advice() {
@@ -426,10 +430,16 @@ impl App {
             self.model.typing.clear();
             crate::chats::shot::cancel(&mut self.model);
             crate::chats::forward::cancel(&mut self.model);
+            crate::chats::removal::withdraw(&mut self.model);
             self.model.revoke_contact_change();
             crate::chats::poll::cancel(&mut self.model);
             self.model.revoke_group();
             self.model.invite.stop();
+        }
+        // The answer is told to the account which has asked for it.
+        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_)) && self.removing() {
+            self.model.fail(crate::chats::removal::WAIT);
+            return;
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
@@ -583,6 +593,7 @@ impl App {
         self.entry.zeroize();
         self.repeat.zeroize();
         self.model.qr = None;
+        crate::chats::removal::cancel(&mut self.model);
         self.model.commands.clear();
         self.player = Default::default();
         forget_inputs(ctx);
@@ -629,6 +640,7 @@ impl App {
         self.model.profile.forget();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
+        crate::chats::removal::withdraw(&mut self.model);
         self.model.revoke_contact_change();
         crate::chats::poll::cancel(&mut self.model);
         self.keep_advice();
@@ -643,11 +655,12 @@ impl App {
         };
         // Keep the UI covered while jobs settle. Continue reading send
         // acknowledgements until every submitted composer has a known fate.
+        // The end of a chat is told as well, or remains a doubt after the lock.
         if self.pending.is_some()
             || self.job.is_some()
             || self.wizard.busy()
             || self.updates.busy()
-            || (self.client.is_some() && !self.model.send_requested.is_empty())
+            || (self.client.is_some() && (!self.model.send_requested.is_empty() || self.removing()))
         {
             return;
         }
@@ -721,6 +734,7 @@ impl App {
         self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
+        crate::chats::removal::cancel(&mut self.model);
         self.keep_advice();
         self.model = Model::new(Scope {
             account: AccountId(1),
@@ -799,7 +813,9 @@ impl App {
                         users: Some(tg::dialog_mute::MuteSetting::Audible),
                         groups: Some(tg::dialog_mute::MuteSetting::Forever),
                         channels: Some(tg::dialog_mute::MuteSetting::Forever),
-                        owner: None,
+                        // Nobody in the list, so that no chat could still be
+                        // Saved Messages.
+                        owner: Some(tg::PeerId(900_000)),
                     }),
                 ),
                 Command::Contacts { request } => {
@@ -1019,6 +1035,43 @@ impl App {
                         request,
                         peer,
                         result: Ok(mute),
+                    };
+                    self.model.ingest(scope, answer);
+                }
+                Command::MarkUnread {
+                    request,
+                    peer,
+                    unread,
+                } => self.model.ingest(
+                    scope,
+                    tg::Event::UnreadMarked {
+                        request,
+                        peer,
+                        result: Ok(unread),
+                    },
+                ),
+                Command::RemoveChat {
+                    request,
+                    peer,
+                    ref ticket,
+                    ..
+                } => {
+                    // Only an ordinary group stays in the list after leaving.
+                    let group = self.model.dialog(peer).and_then(|d| d.group.as_deref());
+                    let stays = matches!(group, Some(tg::GroupInfo::Active(group))
+                        if group.kind == tg::GroupKind::Group);
+                    let result = match ticket.strong_count() {
+                        0 => Err(tg::Failure::Stale),
+                        _ => Ok(!stays),
+                    };
+                    if result == Ok(false) {
+                        let left = vec![(peer, tg::GroupInfo::Left.into())];
+                        self.model.ingest(scope, tg::Event::Groups(left));
+                    }
+                    let answer = tg::Event::ChatRemoved {
+                        request,
+                        peer,
+                        result,
                     };
                     self.model.ingest(scope, answer);
                 }
@@ -1597,6 +1650,7 @@ impl App {
         }
         if self.client.is_some() && self.model.auth == Auth::Authorized {
             if p.action(ui, "Отключиться от сети", false).clicked() {
+                crate::chats::removal::withdraw(&mut self.model);
                 self.submit(Command::Disconnect);
                 self.back();
             } else if p.action(ui, "Завершить этот сеанс…", false).clicked() {
@@ -2006,6 +2060,7 @@ impl App {
                     } else if p.action(ui, "Завершить этот сеанс", false).clicked()
                     {
                         self.model.drop_group();
+                        crate::chats::removal::withdraw(&mut self.model);
                         self.model.drop_invite();
                         self.submit(Command::Logout);
                         self.back();
@@ -2266,6 +2321,7 @@ impl eframe::App for App {
                 &mut self.wallpaper,
             );
             crate::actions::confirm(&ctx, &mut self.model, p);
+            crate::chats::removal::show(&ctx, &mut self.model, p);
             crate::contacts::new_group::report(&ctx, &mut self.model, p);
             crate::contacts::invite::report(&ctx, &mut self.model, p);
             if let Some(group) = self.model.invite.take_asked() {
@@ -2366,6 +2422,7 @@ mod tests {
 
     mod account_keys;
     mod chat_details;
+    mod chat_removal;
     mod contacts;
     mod invite;
     mod login;

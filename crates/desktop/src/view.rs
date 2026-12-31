@@ -182,6 +182,19 @@ impl Resume {
     pub fn cancel(&mut self) {
         self.waiting = Waiting::None;
     }
+    /// The chat is gone, so a later start must not wait for it.
+    pub(crate) fn forget(&mut self, peer: PeerId) {
+        let is = |pane: Option<Pane>| pane.is_some_and(|pane| pane.peer == peer);
+        self.view.drop_second(peer);
+        self.view.set_cursor(peer, None);
+        if is(self.view.secondary) {
+            self.view.secondary = None;
+        }
+        if is(self.view.primary) {
+            self.view.primary = self.view.secondary.take();
+            self.cancel();
+        }
+    }
     pub fn drafts<'a>(&'a self, live: &'a Drafts) -> &'a Drafts {
         self.staged.as_ref().unwrap_or(live)
     }

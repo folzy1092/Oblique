@@ -164,6 +164,7 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
         || m.shot.is_some()
         || m.change.is_some()
         || m.guard.pending.is_some()
+        || m.removal.as_ref().is_some_and(|r| r.visible())
         || ctx.memory(|mem| mem.top_modal_layer().is_some())
         || egui::Popup::is_any_open(ctx);
     // The platform may deliver preedit, a key and commit in separate frames.

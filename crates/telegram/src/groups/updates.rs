@@ -140,6 +140,17 @@ impl Loaded {
         Some(Event::Groups(vec![(peer, current.clone())]))
     }
 
+    /// What a direct answer of the server says about one chat right now.
+    pub(crate) fn settle(&mut self, peer: PeerId, info: GroupInfo) -> Option<Event> {
+        let current = self.0.get_mut(&peer).filter(|old| ***old != info)?;
+        *current = Arc::new(info);
+        Some(Event::Groups(vec![(peer, current.clone())]))
+    }
+
+    pub(crate) fn forget(&mut self, peer: PeerId) {
+        self.0.remove(&peer);
+    }
+
     pub(crate) fn unavailable(&self, peer: PeerId) -> bool {
         matches!(
             self.0.get(&peer).map(Arc::as_ref),
@@ -150,6 +161,11 @@ impl Loaded {
     /// Private chats are not listed here and have no such limits.
     pub(crate) fn can_mute(&self, peer: PeerId) -> bool {
         peer.0 > 0 || self.0.get(&peer).is_some_and(|group| group.can_mute())
+    }
+
+    pub(crate) fn can_mark(&self, peer: PeerId, unread: bool) -> bool {
+        let group = self.0.get(&peer);
+        peer.0 > 0 || group.is_some_and(|group| group.can_mark(peer, unread))
     }
 
     pub(crate) fn changes(&mut self, batch: &UpdateAndPeers, owner: i64) -> Option<Event> {

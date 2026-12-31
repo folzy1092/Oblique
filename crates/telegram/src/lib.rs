@@ -49,6 +49,7 @@ mod session;
 mod shot;
 mod transfer_plan;
 mod typing;
+mod unread_change;
 mod unread_mark;
 mod vault;
 mod wire;
@@ -369,6 +370,20 @@ pub enum Command {
         peer: PeerId,
         change: MuteChange,
     },
+    /// Set or clear the manual unread mark. Never moves the read position.
+    MarkUnread {
+        request: u64,
+        peer: PeerId,
+        unread: bool,
+    },
+    /// One action that the user has confirmed for exactly this chat. Dropping
+    /// the ticket stops it until the request is sent, but not after that.
+    RemoveChat {
+        request: u64,
+        peer: PeerId,
+        removal: ChatRemoval,
+        ticket: std::sync::Weak<()>,
+    },
     Archive {
         peer: PeerId,
         archived: bool,
@@ -384,6 +399,15 @@ pub enum Command {
     Typing(PeerId),
     /// Revokes only this session. Requires explicit user confirmation in UI.
     Logout,
+}
+
+/// What the user agreed to, so that a command can never do the other thing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatRemoval {
+    /// End the membership in a group or a channel. An owner cannot do this here.
+    Leave,
+    /// Delete a private chat for this account only. The other person keeps it.
+    Delete,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -484,6 +508,21 @@ pub enum Event {
     DialogUnreadMark {
         peer: PeerId,
         marked: Option<bool>,
+    },
+    /// The answer to one `Command::MarkUnread`, with the mark as it is now.
+    /// After `Failure::Unconfirmed` it is not known any more.
+    UnreadMarked {
+        request: u64,
+        peer: PeerId,
+        result: Result<bool, Failure>,
+    },
+    /// The answer to one `Command::RemoveChat`. True means that the chat is gone from
+    /// the account's list. False means an ordinary group that the account has
+    /// left, which stays in the list with its history.
+    ChatRemoved {
+        request: u64,
+        peer: PeerId,
+        result: Result<bool, Failure>,
     },
     DialogPinned {
         peer: PeerId,
@@ -801,6 +840,10 @@ pub enum Failure {
     Protocol,
     #[error("The action could not be confirmed. Check the conversation")]
     Unconfirmed,
+    /// A part of a long history is deleted for certain. True if the rest of it
+    /// certainly is not, false if nobody knows.
+    #[error("Only a part of the history is known to be deleted")]
+    Partly(bool),
     #[error("Resolve pending messages before signing out")]
     Pending,
     #[error("The server could not complete this request")]
@@ -1064,6 +1107,8 @@ pub enum FailureScope {
     Dialogs(bool),
     NotifyDefaults,
     Mute(u64, PeerId),
+    UnreadMark(u64, PeerId),
+    Removal(u64, PeerId),
     Contacts(u64),
     Profile(PeerId, u64),
     PeerDialog(u64),
@@ -1118,6 +1163,16 @@ impl FailureScope {
                 peer,
                 result: Err(error),
             },
+            Self::UnreadMark(request, peer) => Event::UnreadMarked {
+                request,
+                peer,
+                result: Err(error),
+            },
+            Self::Removal(request, peer) => Event::ChatRemoved {
+                request,
+                peer,
+                result: Err(error),
+            },
             Self::Contacts(request) => Event::ContactsFailed { request, error },
             Self::Profile(peer, request) => Event::Profile {
                 request,
@@ -1158,6 +1213,8 @@ impl Command {
             Self::Dialogs { archived } => FailureScope::Dialogs(archived),
             Self::NotifyDefaults => FailureScope::NotifyDefaults,
             Self::Mute { request, peer, .. } => FailureScope::Mute(request, peer),
+            Self::MarkUnread { request, peer, .. } => FailureScope::UnreadMark(request, peer),
+            Self::RemoveChat { request, peer, .. } => FailureScope::Removal(request, peer),
             Self::Contacts { request } => FailureScope::Contacts(request),
             Self::Profile { peer, request, .. } => FailureScope::Profile(peer, request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
@@ -1223,6 +1280,18 @@ impl Command {
             }
             Self::SearchContext { around, .. } => around.0 > 0,
             Self::Mute { change, .. } => change.valid(),
+            Self::RemoveChat {
+                request,
+                peer,
+                removal,
+                ..
+            } => {
+                *request > 0
+                    && match removal {
+                        ChatRemoval::Leave => peer.0 < 0,
+                        ChatRemoval::Delete => peer.0 > 0,
+                    }
+            }
             Self::Forward {
                 request,
                 source,

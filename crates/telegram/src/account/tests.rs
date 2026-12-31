@@ -1005,6 +1005,7 @@ mod calls;
 mod cancel;
 mod channel_recovery;
 mod channel_updates;
+mod chat_removal;
 mod common_updates;
 mod confirmation;
 mod contacts;

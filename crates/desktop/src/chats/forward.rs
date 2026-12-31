@@ -28,8 +28,13 @@ impl Drop for Forward {
     }
 }
 
-fn eligible(d: &Dialog, source: PeerId) -> bool {
-    d.peer.0 > 0 && d.peer != source && d.group.is_none() && !d.title.trim().is_empty()
+fn eligible(m: &Model, d: &Dialog, source: PeerId) -> bool {
+    d.peer.0 > 0
+        && d.peer != source
+        && d.group.is_none()
+        && !d.title.trim().is_empty()
+        // The message would open the chat again right after its deletion.
+        && !m.removing(d.peer)
 }
 
 impl Forward {
@@ -41,7 +46,7 @@ impl Forward {
                 .is_some_and(|(_, row)| row == &self.source)
             && self.recipient.as_ref().is_none_or(|r| {
                 m.dialog(r.peer).is_some_and(|d| {
-                    d.peer == r.peer && eligible(d, self.source.peer) && d.title == *r.title
+                    d.peer == r.peer && eligible(m, d, self.source.peer) && d.title == *r.title
                 })
             })
     }
@@ -210,7 +215,7 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
                         .dialogs
                         .iter()
                         .filter(|d| {
-                            eligible(d, f.source.peer)
+                            eligible(m, d, f.source.peer)
                                 && !hidden(d.peer)
                                 && (query.is_empty() || dialog_search::contains(&d.title, &query))
                         })
@@ -235,7 +240,7 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
                             });
                         }
                     }
-                    if m.dialogs.iter().any(|d| eligible(d, f.source.peer) && hidden(d.peer)) {
+                    if m.dialogs.iter().any(|d| eligible(m, d, f.source.peer) && hidden(d.peer)) {
                         ui.label(
                             "Имена скрыты режимом стримера. Выключите его, чтобы выбрать получателя.",
                         );

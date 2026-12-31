@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
+mod chat_menu;
 pub(crate) mod contacts;
 mod deleted;
 mod find;
@@ -92,6 +93,8 @@ struct Reading {
     request: u64,
     through: MessageId,
     failed: bool,
+    /// Everything that was in the chat, whether or not it is loaded here.
+    whole: bool,
 }
 
 pub struct Pending {
@@ -345,6 +348,8 @@ pub struct Model {
     pub forward: Option<crate::chats::forward::Forward>,
     pub shot: Option<crate::chats::shot::Shot>,
     pub poll: Option<crate::chats::poll::Panel>,
+    pub(crate) removal: Option<crate::chats::removal::Removal>,
+    pub(crate) removal_doubts: Vec<(Option<PeerId>, &'static str)>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
     /// What chats inherit, as far as this connection knows.
@@ -354,6 +359,8 @@ pub struct Model {
     notify_retry: (Option<Instant>, u8),
     /// Chats whose own mute setting is being changed, with the request.
     pub(crate) muting: HashMap<PeerId, u64>,
+    /// The same for the manual unread mark.
+    marking: HashMap<PeerId, u64>,
     pub(crate) clock: oblique_telegram::ServerClock,
     pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
@@ -416,12 +423,15 @@ impl Model {
             forward: None,
             shot: None,
             poll: None,
+            removal: None,
+            removal_doubts: vec![],
             auth: Auth::Offline,
             qr: None,
             notify_defaults: Default::default(),
             notify_asked: false,
             notify_retry: Default::default(),
             muting: Default::default(),
+            marking: Default::default(),
             clock: Default::default(),
             typing: Default::default(),
             incoming_call: None,
@@ -814,8 +824,14 @@ impl Model {
         self.error &= !rest.is_empty();
         self.notice = (!rest.is_empty()).then_some(rest);
     }
-    const DOUBTS: [&str; 7] = [
+    const DOUBTS: [&str; 13] = [
         crate::chats::forward::UNCERTAIN,
+        crate::chats::removal::LEAVE_UNKNOWN,
+        crate::chats::removal::DELETE_UNKNOWN,
+        crate::chats::removal::REST_LEFT,
+        crate::chats::removal::REST_UNKNOWN,
+        crate::chats::removal::NOT_DELETED,
+        crate::chats::removal::NOT_LEFT,
         new_group::UNCERTAIN,
         new_group::NOT_CREATED,
         invite::UNCERTAIN,
@@ -960,6 +976,11 @@ impl Model {
         }
     }
     fn enqueue_send(&mut self, peer: PeerId, force_silent: bool) {
+        // The message would open the chat again right after its deletion.
+        if self.removing(peer) {
+            self.warn("Дождитесь ответа о чате, прежде чем писать в него.");
+            return;
+        }
         let selected = self.send_options(peer);
         // Modal confirmation can arrive long after the time was selected.
         if let Err(error) = selected.check_schedule() {
@@ -1057,6 +1078,7 @@ impl Model {
                 request,
                 through,
                 failed: false,
+                whole: false,
             },
         );
         self.commands.push(Command::Read {
@@ -1257,7 +1279,9 @@ impl Model {
                 if auth != Auth::Authorized {
                     self.sync_delayed = false;
                     self.muting.clear();
+                    self.marking.clear();
                     crate::chats::forward::cancel(self);
+                    crate::chats::removal::cancel(self);
                     crate::chats::poll::cancel(self);
                     crate::chats::shot::cancel(self);
                     if let Some(left) = crate::attachment::abandon(self)
@@ -1394,6 +1418,12 @@ impl Model {
             | Event::DownloadFailed { error, .. }
             | Event::Muted {
                 result: Err(error), ..
+            }
+            | Event::UnreadMarked {
+                result: Err(error), ..
+            }
+            | Event::ChatRemoved {
+                result: Err(error), ..
             } if self.auth == Auth::Offline => self.network_error(error),
             Event::Person {
                 result: Err(error), ..
@@ -1437,12 +1467,18 @@ impl Model {
                 request,
                 through,
             } => {
-                if self
+                if let Some(whole) = self
                     .reads
                     .get(&peer)
-                    .is_some_and(|r| !r.failed && r.request == request && r.through == through)
+                    .filter(|r| !r.failed && r.request == request && r.through == through)
+                    .map(|r| r.whole)
                 {
-                    self.inbox(peer, through, None);
+                    // The answer has no count, but what came later is known.
+                    let later = self.dialog(peer).filter(|_| whole).map(|d| {
+                        let known = self.recent.known_count(peer, through, d.unread as usize);
+                        known as u32
+                    });
+                    self.inbox(peer, through, later);
                 }
             }
             Event::Inbox {
@@ -1623,20 +1659,17 @@ impl Model {
                 request,
                 error,
             } => self.find_failed(peer, request, error),
-            Event::DialogUnreadMark { peer, marked } => {
-                if let Some(&index) = self.indices.get(&peer)
-                    && !self.group_unavailable(peer)
-                {
-                    let dialog = &mut self.dialogs[index];
-                    let was_unread = has_unread(dialog);
-                    dialog.unread_mark = marked;
-                    if self.dialog_filter == DialogFilter::Unread
-                        && was_unread != has_unread(dialog)
-                    {
-                        self.refresh_filter_row(index);
-                    }
-                }
-            }
+            Event::DialogUnreadMark { peer, marked } => self.unread_marked(peer, marked),
+            Event::UnreadMarked {
+                request,
+                peer,
+                result,
+            } => self.finish_marking(request, peer, result),
+            Event::ChatRemoved {
+                request,
+                peer,
+                result,
+            } => crate::chats::removal::finished(self, request, peer, result),
             Event::Muted {
                 request,
                 peer,
@@ -1827,6 +1860,7 @@ impl Model {
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
         crate::chats::poll::revoke(self);
+        crate::chats::removal::revoke(self);
     }
 }
 
@@ -1989,7 +2023,7 @@ pub mod fixture {
                 archived: i % 17 == 16,
             })
             .map(|mut row| {
-                use oblique_telegram::{GroupDetails, GroupInfo, GroupKind};
+                use oblique_telegram::{GroupDetails, GroupInfo, GroupKind, GroupRole};
                 if demo {
                     let kind = match row.peer.0 {
                         3 => GroupKind::Group,
@@ -2007,7 +2041,11 @@ pub mod fixture {
                         GroupInfo::Active(GroupDetails {
                             kind,
                             members: None,
-                            role: None,
+                            // Leaving has a different answer for an owner.
+                            role: Some(match kind {
+                                GroupKind::Supergroup => GroupRole::Owner,
+                                _ => GroupRole::Member,
+                            }),
                             protected: false,
                             admin: Box::new([]),
                             personal: None,
