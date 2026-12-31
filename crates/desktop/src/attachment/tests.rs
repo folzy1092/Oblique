@@ -567,7 +567,7 @@ fn a_download_that_ends_the_session_still_names_the_reason() {
         assert!(m.save_document.is_none());
         refused(&mut m, request, error);
         assert!(m.error);
-        assert_eq!(m.notice, Some(crate::errors::network(error).into()));
+        assert_eq!(m.notice, Some(crate::errors::network(error)));
     }
 }
 
