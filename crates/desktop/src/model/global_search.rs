@@ -221,6 +221,13 @@ impl Search {
         self.opening.take_if(|key| gone(*key));
     }
 
+    /// This channel does not show any more who writes.
+    pub(super) fn hide_authors(&mut self, channel: PeerId) {
+        for row in self.rows.iter_mut().filter(|row| row.key.0 == channel) {
+            row.head.who = Who::Nobody;
+        }
+    }
+
     /// The found messages whose time has come.
     pub(super) fn expired(&self, date: i32) -> impl Iterator<Item = Key> {
         let due = move |row: &&Row| row.head.expires.is_some_and(|end| end <= date);

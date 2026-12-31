@@ -137,6 +137,46 @@ async fn every_found_chat_gives_its_row_with_title_and_author() {
     assert_eq!(&*speaker.name, "Анна");
 }
 
+/// The rows of the first page still name her, so the window has to know.
+#[tokio::test]
+async fn a_page_which_says_that_a_channel_hides_its_authors_is_told_before_its_rows() {
+    let author = |m: &mut t::Message| {
+        m.post = true;
+        m.from_id = Some(t::PeerUser { user_id: 7 }.into());
+    };
+    let answer = |id, shows, next| {
+        let channel = channel(72, |c| {
+            (c.megagroup, c.broadcast) = (false, true);
+            (c.signatures, c.signature_profiles) = (shows, shows);
+        });
+        let row = at(t::PeerChannel { channel_id: 72 }, id, author);
+        (SEARCH, Ok(page(vec![row], next, vec![channel])))
+    };
+    let answers = vec![answer(9, true, Some(7)), answer(8, false, None)];
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(answers)).await;
+    let mut after = None;
+    let mut told = vec![];
+    for request in [1, 2] {
+        c.command(ask(request, after, &Arc::new(()))).await.unwrap();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                Event::Unsigned(news) => told.push(news[0].0),
+                Event::GlobalSearch { rows, end, .. } => {
+                    let named = rows[0].message.head().who != crate::Who::Nobody;
+                    assert_eq!((named, told.len()), (request == 1, request as usize - 1));
+                    after = match end {
+                        End::More(next) => Some(next),
+                        _ => None,
+                    };
+                }
+                _ => (),
+            }
+        }
+    }
+    assert_eq!(told, [number(72)]);
+}
+
 #[tokio::test]
 async fn rows_keep_their_marks_and_those_which_nobody_may_find_are_left_out() {
     let me = || t::PeerUser { user_id: 5 };

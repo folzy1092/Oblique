@@ -224,7 +224,7 @@ fn a_group_shows_each_author_once_inside_the_bubble() {
                 .any(|(_, n)| [n.label(), n.value()].contains(&Some(wanted)))
         };
         assert!(spoken("Анна: Текст 1") && spoken("Анна: Текст 2"));
-        assert!(spoken("Текст 4") && spoken("Текст 5"));
+        assert!(spoken("Текст 4. Отправлено") && spoken("Текст 5"));
         frame.drop_without_applying_deltas();
     }
 }

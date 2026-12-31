@@ -234,28 +234,53 @@ fn an_edit_changes_a_found_row_and_adds_no_other() {
     assert_eq!((&*row.title, &*row.line), ("Чат 2", "чёрный чай"));
 }
 
-#[test]
-fn a_short_packet_about_a_found_message_keeps_the_name_of_its_author() {
+/// A message whose chat shows who has written it.
+fn signed(peer: i64, name: &str) -> Message {
+    let mut row = message(peer, 4, "чай");
+    row.byline.brief = Brief::Speaker(name.len() as u16);
+    row.byline.speaker = Some(Author {
+        name: name.into(),
+        color: 0,
+    });
+    row
+}
+
+fn authors(m: &Model) -> Vec<Option<&str>> {
+    let rows = m.global_search.rows.iter();
+    rows.map(|row| row.head.who.name()).collect()
+}
+
+fn signed_results() -> Model {
     let mut m = model();
     let request = search(&mut m, "чай");
-    let by = |name: &str| {
-        let mut row = message(-5, 4, "чай");
-        row.byline.brief = Brief::Speaker(name.len() as u16);
-        row.byline.speaker = Some(Author {
-            name: name.into(),
-            color: 0,
-        });
-        row
-    };
-    let rows = vec![FoundMessage {
+    let rows = [CHANNEL, -5].map(|peer| FoundMessage {
         title: "Поход".into(),
-        message: by("Анна"),
-    }];
-    answer(&mut m, request, rows, GlobalSearchEnd::Complete);
-    let shown = |m: &Model| m.global_search.rows[0].head.who.name().map(str::to_owned);
-    assert_eq!(shown(&m).as_deref(), Some("Анна"));
-    m.ingest(SCOPE, Event::Message(by("")));
-    assert_eq!(shown(&m).as_deref(), Some("Анна"));
+        message: signed(peer, "Анна"),
+    });
+    answer(&mut m, request, rows.into(), GlobalSearchEnd::Complete);
+    assert_eq!(authors(&m), [Some("Анна"); 2]);
+    m
+}
+
+#[test]
+fn a_short_packet_about_a_found_message_keeps_the_name_of_its_author() {
+    let mut m = signed_results();
+    m.ingest(SCOPE, Event::Message(signed(-5, "")));
+    assert_eq!(authors(&m), [Some("Анна"); 2]);
+}
+
+#[test]
+fn a_channel_which_hides_its_authors_takes_them_from_the_found_posts() {
+    let mut m = signed_results();
+    let channel = Author {
+        name: "Канал".into(),
+        color: 4,
+    };
+    m.ingest(SCOPE, Event::Unsigned(vec![(PeerId(CHANNEL), channel)]));
+    assert_eq!(authors(&m), [None, Some("Анна")]);
+    // A later packet without a name does not bring the old one back.
+    m.ingest(SCOPE, Event::Message(signed(CHANNEL, "")));
+    assert_eq!(authors(&m), [None, Some("Анна")]);
 }
 
 #[test]

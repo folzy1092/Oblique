@@ -7,7 +7,8 @@ use crate::{Author, Brief, Byline, MessageId, PeerId, Portrait, RowEnd, chats::p
 use grammers_client::tl::{enums as e, types as t};
 use grammers_session::updates::UpdatesLike;
 use std::{
-    collections::{HashMap, hash_map::DefaultHasher},
+    cell::RefCell,
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::Arc,
 };
@@ -30,6 +31,34 @@ pub(crate) struct Names {
     /// The people of packets with a service message. It can wait in the message
     /// box until a later packet, which describes others.
     packets: HashMap<(PeerId, i32), Arc<[Named]>>,
+    /// What the latest answers say about channels, until the account worker
+    /// collects it: whether they show who writes.
+    channels: HashMap<PeerId, bool>,
+}
+
+/// The channels which have shown who writes their posts. The window can hold
+/// such posts longer than a connection, so this outlives the names.
+#[derive(Default)]
+pub(crate) struct Signed(RefCell<HashSet<PeerId>>);
+
+impl Signed {
+    /// Those which have stopped.
+    pub(crate) fn answer(&self, names: &mut Names) -> Option<crate::Event> {
+        let mut signed = self.0.borrow_mut();
+        let mut stopped = vec![];
+        for (channel, shows) in std::mem::take(&mut names.channels) {
+            if shows {
+                signed.insert(channel);
+            } else if signed.remove(&channel) {
+                stopped.push((channel, names.who(Some(channel), None)));
+            }
+        }
+        (!stopped.is_empty()).then_some(crate::Event::Unsigned(stopped))
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.take();
+    }
 }
 
 /// A person and the name.
@@ -94,6 +123,14 @@ impl Names {
             };
             if let Some(id) = chat_id(chat) {
                 self.add(id, title, "", color, profiles);
+                let broadcast = match chat {
+                    e::Chat::Channel(c) => c.broadcast,
+                    e::Chat::ChannelForbidden(c) => c.broadcast,
+                    _ => false,
+                };
+                if broadcast {
+                    self.channels.insert(id, profiles);
+                }
             }
         }
     }
