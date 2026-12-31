@@ -108,11 +108,19 @@ impl Actor {
         current == self.scope && admitted && self.ticket.strong_count() > 0
     }
 
-    fn require(&self, wire: &Wire, current: Scope, admitted: bool) -> Result<(), Failure> {
-        if !self.admitted(current, admitted) || wire.session.owner()? != Some(self.owner) {
+    fn observed(&self, current: Scope, admitted: bool, owner: Option<i64>, waiting: usize) -> Result<(), Failure> {
+        if !self.admitted(current, admitted) || owner != Some(self.owner) || waiting != 0 {
             return Err(Failure::Stale);
         }
         Ok(())
+    }
+
+    /// The ordered worker owns the queue. Do not publish provisional IDs over
+    /// an incoming deletion, protection or auth update which has not run yet.
+    /// The caller also rejects unresolved difference/history-reset barriers.
+    async fn gate(&self, wire: &Wire, current: Scope, admitted: bool) -> Result<(), Failure> {
+        tokio::task::yield_now().await;
+        self.observed(current, admitted, wire.session.owner()?, wire.waiting())
     }
 
     pub(crate) fn revoke(&mut self) { self.pins.revoke(); }
@@ -153,16 +161,16 @@ impl Actor {
     }
 
     async fn rights(&self, wire: &Wire, current: Scope, admitted: bool) -> Result<e::InputPeer, Failure> {
-        self.require(wire, current, admitted)?;
+        self.gate(wire, current, admitted).await?;
         let target = chats::resolve(wire, self.peer).await?;
-        self.require(wire, current, admitted)?;
+        self.gate(wire, current, admitted).await?;
         let input: e::InputPeer = target.into();
         // Validate the resolved kind & ID even before fetching full rights.
         wire::request(self.pins.key, input.clone(), 0)?;
         match self.pins.key.kind {
             Kind::User => {
                 let e::users::UserFull::Full(full) = wire.checked(&f::users::GetFullUser { id: target.into() }).await?;
-                self.require(wire, current, admitted)?;
+                self.gate(wire, current, admitted).await?;
                 let e::UserFull::Full(info) = full.full_user;
                 let e::PeerSettings::Settings(settings) = info.settings;
                 let mut matching = full.users.iter().filter(|u| u.id() == self.peer.0);
@@ -177,7 +185,7 @@ impl Actor {
             Kind::BasicGroup => {
                 let chat_id = self.peer.0.checked_neg().ok_or(Failure::Denied)?;
                 let e::messages::ChatFull::Full(full) = wire.checked(&f::messages::GetFullChat { chat_id }).await?;
-                self.require(wire, current, admitted)?;
+                self.gate(wire, current, admitted).await?;
                 exact_group(&full.chats, self.peer, Kind::BasicGroup)?;
                 let e::ChatFull::Full(info) = full.full_chat else { return Err(Failure::Denied) };
                 let e::ChatParticipants::Participants(participants) = info.participants else { return Err(Failure::Denied) };
@@ -193,13 +201,13 @@ impl Actor {
             Kind::Channel => {
                 let channel = target.into();
                 let e::messages::ChatFull::Full(full) = wire.checked(&f::channels::GetFullChannel { channel }).await?;
-                self.require(wire, current, admitted)?;
+                self.gate(wire, current, admitted).await?;
                 let e::Chat::Channel(chat) = exact_group(&full.chats, self.peer, Kind::Channel)? else { return Err(Failure::Denied) };
                 let e::ChatFull::ChannelFull(info) = full.full_chat else { return Err(Failure::Denied) };
                 if info.id != chat.id || info.ttl_period.is_some() { return Err(Failure::Denied); }
             }
         }
-        self.require(wire, current, admitted)?;
+        self.gate(wire, current, admitted).await?;
         Ok(input)
     }
 
@@ -217,7 +225,7 @@ impl Actor {
                 // A provisional final projection has no pending ticket. Do
                 // not expose it if the final rights read exhausted the budget.
                 if let Some(ticket) = self.pins.pending
-                    && self.require(wire, current, admitted).is_ok()
+                    && self.gate(wire, current, admitted).await.is_ok()
                 {
                     self.pins.fail(ticket);
                 } else {
@@ -241,10 +249,10 @@ impl Actor {
         let mut offset = 0;
         loop {
             let result = async {
-                self.require(wire, current, admitted)?;
+                self.gate(wire, current, admitted).await?;
                 let request = wire::request(key, input.clone(), offset)?;
                 let response = wire.checked(&request).await?;
-                self.require(wire, current, admitted)?;
+                self.gate(wire, current, admitted).await?;
                 page_rights(&response, self.peer, key.kind)?;
                 // Accept the validated page before another await, so any
                 // newly hidden row is removed from the previous snapshot now.
@@ -260,7 +268,7 @@ impl Actor {
                         Ok(_) => { self.revoke(); return Err(Failure::Changed); }
                         Err(error) => {
                             if step != Step::Finished && transient(&error)
-                                && self.require(wire, current, admitted).is_ok() {
+                                && self.gate(wire, current, admitted).await.is_ok() {
                                 pages.fail(&mut self.pins, key, true);
                             } else { self.revoke(); }
                             return Err(error);
@@ -274,7 +282,7 @@ impl Actor {
                 Err(error) => {
                     // Only a certified transient read failure under the still
                     // current lease can preserve the last validated snapshot.
-                    if transient(&error) && self.require(wire, current, admitted).is_ok() {
+                    if transient(&error) && self.gate(wire, current, admitted).await.is_ok() {
                         pages.fail(&mut self.pins, key, true);
                     } else { self.revoke(); }
                     return Err(error);
@@ -337,6 +345,17 @@ mod tests {
         let (_ticket, mut a) = actor(42);
         assert!(a.snapshot(scope(1), false).is_none());
         assert!(a.snapshot(scope(1), true).is_none());
+    }
+    #[test]
+    fn queued_update_denies_publish_and_transient_retention() {
+        let (_ticket, a) = actor(42);
+        assert!(a.observed(scope(1), true, Some(77), 0).is_ok());
+        // Both normal and transient paths call the same gate; no queued
+        // deletion or auth update may be outrun by the provisional result.
+        for waiting in [1, 2, usize::MAX] {
+            assert!(matches!(a.observed(scope(1), true, Some(77), waiting), Err(Failure::Stale)));
+        }
+        assert!(matches!(a.observed(scope(1), true, Some(78), 0), Err(Failure::Stale)));
     }
     #[test]
     fn rights_unknown_and_nontransient_errors_fail_closed() {
