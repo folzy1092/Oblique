@@ -14,7 +14,7 @@ use std::time::SystemTime;
 pub const ORDINARY_REACTIONS: &[&str] = &["👍", "👎", "❤️", "🔥", "🥰", "👏", "😁", "🤔"];
 pub type ReactionCounts = Vec<(&'static str, i32)>;
 
-fn counts(snapshot: &e::MessageReactions) -> Option<ReactionCounts> {
+pub(crate) fn counts(snapshot: &e::MessageReactions) -> Option<ReactionCounts> {
     let e::MessageReactions::Reactions(raw) = snapshot;
     if raw.min
         || raw.reactions_as_tags
@@ -156,21 +156,43 @@ fn now() -> i32 {
 struct Row {
     through: i32,
     shown: bool,
+    // Keep only bounded visible aggregates, never user identities.
+    values: ReactionCounts,
+    confirmed: bool,
 }
 
 impl Row {
     fn replace(&mut self, date: Option<i32>, values: ReactionCounts) -> Option<ReactionCounts> {
-        // Only a strictly newer, live, unambiguous full snapshot can
-        // display data. Ties, recovery, and malformed inputs invalidate.
+        // Equal-second identical full packets (including an own RPC replay) are
+        // not conflicting evidence. A contradictory tie clears rather than guesses.
+        if date == Some(self.through)
+            && self.shown
+            && values.len() == self.values.len()
+            && values.iter().all(|value| self.values.contains(value))
+        {
+            return None;
+        }
+        if self.confirmed && date.is_some_and(|at| at < self.through) {
+            return None;
+        }
         let visible = date.is_some_and(|at| at > self.through) && !values.is_empty();
         self.through = self.through.max(date.unwrap_or_else(now));
         let clear = self.shown;
         self.shown = visible;
+        self.confirmed = false;
+        self.values = if visible { values.clone() } else { Vec::new() };
         if visible {
             Some(values)
         } else {
             clear.then(Vec::new)
         }
+    }
+
+    fn confirm(&mut self, date: i32, values: ReactionCounts) {
+        self.through = date;
+        self.shown = !values.is_empty();
+        self.values = values;
+        self.confirmed = true;
     }
 }
 
@@ -181,15 +203,74 @@ type Rows = BTreeMap<i32, Row>;
 /// Only the newest eligible rows of recently loaded direct histories.
 /// Forget all watches on logout, and explicitly clear any evicted badges.
 #[derive(Default)]
-pub(crate) struct Watches(VecDeque<(PeerId, Rows)>);
+pub(crate) struct Watches(VecDeque<(PeerId, Rows)>, Option<Grant>);
+
+struct Grant {
+    scope: crate::Scope,
+    peer: PeerId,
+    id: MessageId,
+    ticket: std::sync::Weak<()>,
+    snapshot: crate::ReactionSnapshot,
+}
 
 impl Watches {
+    pub(crate) fn target(&self, peer: PeerId, id: MessageId) -> bool {
+        self.0
+            .iter()
+            .find(|x| x.0 == peer)
+            .is_some_and(|entry| entry.1.contains_key(&id.0))
+    }
+
+    pub(crate) fn grant(
+        &mut self,
+        scope: crate::Scope,
+        peer: PeerId,
+        id: MessageId,
+        ticket: std::sync::Weak<()>,
+        snapshot: crate::ReactionSnapshot,
+    ) {
+        self.1 = (self.target(peer, id) && snapshot.editable && ticket.strong_count() > 0)
+            .then_some(Grant {
+                scope,
+                peer,
+                id,
+                ticket,
+                snapshot,
+            });
+    }
+
+    pub(crate) fn consume(
+        &mut self,
+        scope: crate::Scope,
+        peer: PeerId,
+        id: MessageId,
+        ticket: &std::sync::Weak<()>,
+        intent: &crate::ReactionIntent,
+    ) -> bool {
+        self.1.take().is_some_and(|grant| {
+            grant.scope == scope
+                && grant.peer == peer
+                && grant.id == id
+                && ticket.strong_count() > 0
+                && grant.ticket.ptr_eq(ticket)
+                && intent.matches(&grant.snapshot)
+                && self.target(peer, id)
+        })
+    }
+
+    pub(crate) fn revoke(&mut self) {
+        self.1 = None;
+    }
+
     fn rows(&mut self, peer: PeerId) -> Option<&mut Rows> {
         self.0.iter_mut().find(|x| x.0 == peer).map(|x| &mut x.1)
     }
 
     fn remove(&mut self, index: usize, changes: &mut Changes) {
         let (peer, rows) = self.0.remove(index).unwrap();
+        if self.1.as_ref().is_some_and(|grant| grant.peer == peer) {
+            self.revoke();
+        }
         for (id, row) in rows {
             if row.shown {
                 changes.set(peer, id, vec![]);
@@ -198,12 +279,15 @@ impl Watches {
     }
 
     pub(crate) fn clear_shown(&mut self, changes: &mut Changes) {
+        self.revoke();
         let through = now();
         for (peer, rows) in &mut self.0 {
             for (&id, row) in rows.iter_mut() {
                 if row.shown {
                     changes.set(*peer, id, vec![]);
                     row.shown = false;
+                    row.values.clear();
+                    row.confirmed = false;
                     row.through = row.through.max(through);
                 }
             }
@@ -219,6 +303,13 @@ impl Watches {
     }
 
     pub(crate) fn deleted(&mut self, peer: Option<PeerId>, ids: &[i32]) {
+        if self
+            .1
+            .as_ref()
+            .is_some_and(|grant| peer.is_none_or(|p| p == grant.peer) && ids.contains(&grant.id.0))
+        {
+            self.revoke();
+        }
         for (watched, rows) in &mut self.0 {
             if peer.is_none_or(|p| p == *watched) {
                 for id in ids {
@@ -265,6 +356,13 @@ impl Watches {
     ) {
         let peer = message.peer;
         let id = message.id.0;
+        if self
+            .1
+            .as_ref()
+            .is_some_and(|grant| grant.peer == peer && grant.id.0 == id)
+        {
+            self.revoke();
+        }
         let Some(rows) = self.rows(peer) else { return };
         let Some(values) =
             snapshot.filter(|_| message.text_kind.ordinary() && message.document.is_none())
@@ -286,6 +384,25 @@ impl Watches {
         }
     }
 
+    /// Only call after a matching, authorized, exact successful mutation and
+    /// after the actor has processed its ordered privacy/rights fences.
+    pub(crate) fn confirm(
+        &mut self,
+        peer: PeerId,
+        id: MessageId,
+        date: i32,
+        values: ReactionCounts,
+    ) -> Option<Changes> {
+        if date <= 0 {
+            return None;
+        }
+        let row = self.rows(peer)?.get_mut(&id.0)?;
+        row.confirm(date, values.clone());
+        let mut changes = Changes::default();
+        changes.set(peer, id.0, values);
+        Some(changes)
+    }
+
     pub(crate) fn update(
         &mut self,
         update: t::UpdateMessageReactions,
@@ -296,6 +413,13 @@ impl Watches {
             return;
         };
         let peer = PeerId(user.user_id);
+        if self
+            .1
+            .as_ref()
+            .is_some_and(|grant| grant.peer == peer && grant.id.0 == update.msg_id)
+        {
+            self.revoke();
+        }
         let Some(row) = self
             .rows(peer)
             .and_then(|rows| rows.get_mut(&update.msg_id))
@@ -310,5 +434,43 @@ impl Watches {
         if let Some(counts) = row.replace(date, values) {
             changes.set(peer, update.msg_id, counts);
         }
+    }
+}
+
+#[cfg(test)]
+mod convergence_tests {
+    use super::*;
+
+    #[test]
+    fn exact_same_second_duplicate_keeps_visible_row() {
+        let mut row = Row::default();
+        assert_eq!(
+            row.replace(Some(10), vec![("👍", 1)]),
+            Some(vec![("👍", 1)])
+        );
+        assert_eq!(row.replace(Some(10), vec![("👍", 1)]), None);
+        assert!(row.shown);
+        assert_eq!(row.replace(Some(10), vec![("🔥", 1)]), Some(vec![]));
+        assert!(!row.shown);
+    }
+
+    #[test]
+    fn exact_confirmation_wins_older_and_equal_replay_but_conflict_clears() {
+        let mut row = Row::default();
+        row.replace(Some(999_999), vec![("🔥", 1)]);
+        row.confirm(10, vec![("👍", 1)]);
+        assert_eq!(row.replace(Some(9), vec![("🔥", 1)]), None);
+        assert_eq!(row.replace(Some(10), vec![("👍", 1)]), None);
+        assert!(row.shown);
+        assert_eq!(row.replace(Some(10), vec![("🔥", 1)]), Some(vec![]));
+        assert!(!row.shown);
+        assert_eq!(
+            row.replace(Some(11), vec![("👏", 1)]),
+            Some(vec![("👏", 1)])
+        );
+        row.confirm(12, vec![]);
+        assert_eq!(row.replace(Some(11), vec![("👏", 1)]), None);
+        assert_eq!(row.replace(Some(12), vec![]), None);
+        assert!(!row.shown);
     }
 }

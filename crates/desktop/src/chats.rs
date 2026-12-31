@@ -36,6 +36,7 @@ pub(crate) mod poll;
 mod portraits;
 mod presence;
 mod reaction_counts;
+pub(crate) mod reaction_picker;
 pub(crate) mod removal;
 mod rich_text;
 mod row;
@@ -1258,6 +1259,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     } else {
         text_selection::Pane::Secondary
     };
+    let reaction_authority = (!p.streamer.on() && !global_search::privacy_lost(ui.ctx()))
+        .then(|| reaction_picker::Authority::current(m, peer))
+        .flatten();
     let quote_authority = text_selection::PaneAuthority::current(
         m,
         quote_pane,
@@ -1329,6 +1333,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut last = None;
     let mut reply = None;
     let mut quote_staged = false;
+    let mut reaction_target = None;
     let mut selection_owned = m.text_selection.gesture();
     let mut clicked = None;
     let mut press = None;
@@ -1896,6 +1901,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     activate_history = false;
                     ui.close();
                 }
+                if ready && !hide.text && !hide.name
+                    && let Some(target) = reaction_authority.and_then(|a| a.row(t, message))
+                    && ui.button("Реакция…").clicked()
+                {
+                    reaction_target = Some(target);
+                    selection_owned = true;
+                    activate_history = false;
+                    ui.close();
+                }
                 // A reply can also be chosen while there is no connection. It is
                 // checked before the text goes out.
                 let may_reply = ready || waits == Some(Waits::Connection);
@@ -2122,6 +2136,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let older = older::wanted(ui, t, &scroll, wheel);
     if older {
         m.request_history(peer);
+    }
+    if let Some(target) = reaction_target {
+        reaction_picker::begin(m, target, ui.ctx());
     }
     if quote_staged {
         m.replies.remove(&peer);

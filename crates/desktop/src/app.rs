@@ -292,6 +292,19 @@ impl App {
         }
     }
 
+    fn sync_reaction_picker(&mut self, ctx: &egui::Context) {
+        let allowed = !self.photo_viewer_revoke
+            && self.photo_can_show(ctx)
+            && !self.photo_viewer.is_open()
+            && !self.settings.theme.streamer.on()
+            && !crate::chats::global_search::privacy_lost(ctx);
+        crate::chats::reaction_picker::reconcile(
+            &mut self.model,
+            allowed,
+            ctx.content_rect().width(),
+        );
+    }
+
     fn sync_text_selection(&mut self, ctx: &egui::Context) {
         self.model
             .text_selection
@@ -304,6 +317,7 @@ impl App {
             || crate::chats::global_search::privacy_lost(ctx)
         {
             self.model.text_selection.revoke();
+            crate::chats::reaction_picker::close_model(&mut self.model);
         } else {
             let mut state = std::mem::take(&mut self.model.text_selection);
             state.revalidate_model(&self.model);
@@ -342,6 +356,7 @@ impl App {
         }
         if page != Page::Chats {
             self.model.text_selection.revoke();
+            crate::chats::reaction_picker::close_model(&mut self.model);
             self.photo_viewer_revoke = true;
             crate::chats::global_search::cancel(&mut self.model);
             crate::chats::pinned_bar::close_all(&mut self.model);
@@ -470,6 +485,7 @@ impl App {
     #[cfg(feature = "lab")]
     fn lab_select(&mut self, slot: u64) {
         self.model.text_selection.revoke();
+        crate::chats::reaction_picker::close_model(&mut self.model);
         if self.model.drafts_ready {
             let drafts = std::mem::take(&mut self.model.drafts);
             let view = std::mem::take(&mut self.model.resume.view);
@@ -524,6 +540,7 @@ impl App {
     }
     fn switch(&mut self, ctx: &egui::Context, slot: u64) {
         self.model.text_selection.revoke();
+        crate::chats::reaction_picker::close_model(&mut self.model);
         if !self.settings.slots.contains(&slot) || self.job.is_some() || self.wizard.busy() {
             return;
         }
@@ -543,6 +560,7 @@ impl App {
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
             self.model.text_selection.revoke();
+            crate::chats::reaction_picker::close_model(&mut self.model);
             self.photo_viewer_revoke = true;
             crate::chats::global_search::cancel(&mut self.model);
             crate::chats::pinned_bar::close_all(&mut self.model);
@@ -747,6 +765,7 @@ impl App {
     ) {
         debug_assert!(matches!(action, AfterSave::Lock | AfterSave::Close));
         self.model.text_selection.revoke();
+        crate::chats::reaction_picker::close_model(&mut self.model);
         self.photo_viewer_revoke = true;
         if self.joining || self.pending == Some(AfterSave::Close) {
             return;
@@ -1101,6 +1120,32 @@ impl App {
                         through,
                     },
                 ),
+                Command::InspectReaction {
+                    request, peer, id, ..
+                } => {
+                    self.model.ingest(
+                        scope,
+                        tg::Event::ReactionOpened {
+                            request,
+                            peer,
+                            id,
+                            result: Err(tg::Failure::Unsupported),
+                        },
+                    );
+                }
+                Command::React {
+                    request, peer, id, ..
+                } => {
+                    self.model.ingest(
+                        scope,
+                        tg::Event::Reacted {
+                            request,
+                            peer,
+                            id,
+                            result: Err(tg::Failure::Unsupported),
+                        },
+                    );
+                }
                 Command::SendQuote { request, peer, .. } => {
                     // This demonstration has no authoritative Telegram quote
                     // preflight. Never fabricate a sent quote in a live window.
@@ -2505,6 +2550,7 @@ impl eframe::App for App {
         self.follow_signals(ctx);
         self.photo_viewer_revoke |= self.desk.screen_locked || self.unseen(ctx);
         self.sync_text_selection(ctx);
+        self.sync_reaction_picker(ctx);
         self.model.away = self.desk.screen_locked || !self.idle.attended();
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
@@ -2548,7 +2594,7 @@ impl eframe::App for App {
                 crate::chats::pinned_bar::viewport_width(ctx),
             );
         }
-        let account = if self.photo_viewer.is_open() {
+        let account = if self.photo_viewer.is_open() || self.model.reaction_picker.blocking() {
             None
         } else {
             self.account_key(ctx)
@@ -2560,6 +2606,7 @@ impl eframe::App for App {
         }
         self.sync_inline_copy(ctx);
         self.sync_text_selection(ctx);
+        self.sync_reaction_picker(ctx);
         self.model.previews.tidy();
         if self.model.stale_passes > 0 {
             // egui forgets the text of a row at the start of the second pass
@@ -2586,6 +2633,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.sync_inline_copy(&ctx);
         self.sync_text_selection(&ctx);
+        self.sync_reaction_picker(&ctx);
         crate::chats::global_search::scrub_retired_model(&mut self.model, &ctx);
         crate::streamer::Streamer::cover(&ctx);
         self.model.drawn = [None; 2];
@@ -2601,6 +2649,7 @@ impl eframe::App for App {
         );
         if drawn.outcome != crate::photo_viewer_egui::Outcome::Hidden {
             self.model.text_selection.revoke();
+            crate::chats::reaction_picker::close_model(&mut self.model);
             crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
             crate::chats::pinned_bar::close_all(&mut self.model);
             if let Some(keep) = drawn.keep.filter(|keep| keep.scope == self.model.scope) {
@@ -2610,6 +2659,29 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_secs(10));
             }
             self.model.typing.clear();
+            self.tell_drawn(&ctx);
+            return;
+        }
+        if self.model.reaction_picker.blocking() {
+            // Modal owns the entire frame; no background chat read, typing,
+            // shortcuts or old popup release may reach an underlying row.
+            self.model.text_selection.revoke();
+            crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
+            crate::chats::pinned_bar::close_all(&mut self.model);
+            crate::chats::revoke_inline_copy(&ctx);
+            self.model.typing.clear();
+            let p = self
+                .settings
+                .theme
+                .palette(ctx.system_theme().is_none_or(|t| t == egui::Theme::Dark));
+            p.apply(ui);
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(p.surface))
+                .show(ui, |_| {});
+            if let Some(command) = crate::chats::reaction_picker::show_model(&mut self.model, &ctx)
+            {
+                self.submit(command);
+            }
             self.tell_drawn(&ctx);
             return;
         }
@@ -2863,6 +2935,7 @@ impl eframe::App for App {
                 // A full photo modal hides the global-search list. Revoke
                 // its lease and editor before any subsequent worker poll.
                 self.model.text_selection.revoke();
+                crate::chats::reaction_picker::close_model(&mut self.model);
                 crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
                 crate::chats::pinned_bar::close_all(&mut self.model);
                 crate::chats::revoke_inline_copy(&ctx);
@@ -2930,6 +3003,12 @@ impl eframe::App for App {
             pin_visible,
         );
         self.sync_text_selection(&ctx);
+        self.sync_reaction_picker(&ctx);
+        if self.model.reaction_picker.is_open() {
+            crate::chats::pinned_bar::close_all(&mut self.model);
+            crate::chats::revoke_inline_copy(&ctx);
+            self.model.typing.clear();
+        }
         self.tell_drawn(&ctx);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {

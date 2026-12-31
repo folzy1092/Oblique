@@ -467,6 +467,7 @@ pub struct Model {
     pub(crate) global_search: crate::chats::global_search::Search,
     pub(crate) pinned_bars: crate::chats::pinned_bar::Bars,
     pub(crate) text_selection: crate::chats::text_selection::State,
+    pub(crate) reaction_picker: crate::chats::reaction_picker::Picker,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -568,6 +569,7 @@ impl Model {
             global_search: Default::default(),
             pinned_bars: Default::default(),
             text_selection: Default::default(),
+            reaction_picker: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -1730,6 +1732,7 @@ impl Model {
             return;
         }
         self.text_selection.before_event(&event);
+        crate::chats::reaction_picker::before_event(self, &event);
         let recovered = matches!(&event, Event::RecoveredMessage(_));
         if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);
@@ -1737,6 +1740,22 @@ impl Model {
             crate::actions::told(self, row);
         }
         match event {
+            Event::ReactionOpened {
+                request,
+                peer,
+                id,
+                result,
+            } => {
+                crate::chats::reaction_picker::opened(self, request, peer, id, result);
+            }
+            Event::Reacted {
+                request,
+                peer,
+                id,
+                result,
+            } => {
+                crate::chats::reaction_picker::finished(self, request, peer, id, result);
+            }
             Event::PollViewed { request, result } => {
                 crate::chats::poll::finished(self, request, result)
             }

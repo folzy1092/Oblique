@@ -66,7 +66,11 @@ pub use polls::PollView;
 pub mod profile;
 pub mod quote_reply_state;
 mod reaction_counts;
+mod reaction_send;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
+pub use reaction_send::{
+    Intent as ReactionIntent, Outcome as ReactionOutcome, Snapshot as ReactionSnapshot,
+};
 pub use server_clock::ServerClock;
 mod seen;
 mod server_clock;
@@ -414,6 +418,23 @@ pub enum Command {
         request: u64,
         view: PollView,
         indices: Vec<usize>,
+        ticket: std::sync::Weak<()>,
+    },
+    /// Explicit read of a currently visible ordinary direct message.
+    InspectReaction {
+        request: u64,
+        scope: Scope,
+        peer: PeerId,
+        id: MessageId,
+        ticket: std::sync::Weak<()>,
+    },
+    /// One absolute reaction change against a consumed exact inspection lease.
+    React {
+        request: u64,
+        scope: Scope,
+        peer: PeerId,
+        id: MessageId,
+        intent: ReactionIntent,
         ticket: std::sync::Weak<()>,
     },
     /// The native view holds the only strong ticket until cancellation or completion.
@@ -824,6 +845,18 @@ pub enum Event {
     PollViewed {
         request: u64,
         result: Result<PollView, Failure>,
+    },
+    ReactionOpened {
+        request: u64,
+        peer: PeerId,
+        id: MessageId,
+        result: Result<ReactionSnapshot, Failure>,
+    },
+    Reacted {
+        request: u64,
+        peer: PeerId,
+        id: MessageId,
+        result: Result<ReactionOutcome, Failure>,
     },
     /// A live independent update invalidates an open poll snapshot only.
     PollChanged {
@@ -1323,6 +1356,7 @@ impl Telegram {
         if matches!(&command, Command::SendQuote { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
+            || matches!(&command, Command::InspectReaction { scope: sent, .. } | Command::React { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::CreateChannel { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::InviteToGroup { scope: sent, .. } if *sent != scope)
@@ -1462,6 +1496,8 @@ pub enum FailureScope {
     Shot(u64),
     Download(u64),
     Poll(u64),
+    ReactionOpen(u64, PeerId, MessageId),
+    Reaction(u64, PeerId, MessageId),
     Dialogs(bool),
     Folders(folder_projection::Ticket),
     FolderChats(folder_projection::Ticket),
@@ -1493,6 +1529,18 @@ impl FailureScope {
             Self::Action => Event::ActionFailed(error),
             Self::Forward(request) => Event::Forwarded {
                 request,
+                result: Err(error),
+            },
+            Self::ReactionOpen(request, peer, id) => Event::ReactionOpened {
+                request,
+                peer,
+                id,
+                result: Err(error),
+            },
+            Self::Reaction(request, peer, id) => Event::Reacted {
+                request,
+                peer,
+                id,
                 result: Err(error),
             },
             Self::Poll(request) => Event::PollViewed {
@@ -1632,6 +1680,12 @@ impl Event {
             | Self::PollViewed {
                 result: Err(error), ..
             }
+            | Self::ReactionOpened {
+                result: Err(error), ..
+            }
+            | Self::Reacted {
+                result: Err(error), ..
+            }
             | Self::MessageLink {
                 result: Err(error), ..
             }
@@ -1711,6 +1765,12 @@ impl Command {
             Self::CopyMessageLink { request, .. } => FailureScope::MessageLink(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
             Self::Download { request, .. } => FailureScope::Download(request),
+            Self::InspectReaction {
+                request, peer, id, ..
+            } => FailureScope::ReactionOpen(request, peer, id),
+            Self::React {
+                request, peer, id, ..
+            } => FailureScope::Reaction(request, peer, id),
             Self::OpenPoll { request, .. } | Self::VotePoll { request, .. } => {
                 FailureScope::Poll(request)
             }
@@ -1883,6 +1943,12 @@ impl Command {
                     && shot::valid(rows)
                     && rows.iter().all(|row| row.text_kind == TextKind::Plain)
             }
+            Self::InspectReaction {
+                request, peer, id, ..
+            }
+            | Self::React {
+                request, peer, id, ..
+            } => *request > 0 && peer.0 > 0 && id.0 > 0,
             Self::OpenPoll {
                 request, peer, id, ..
             } => *request > 0 && peer.0 != 0 && id.0 > 0,

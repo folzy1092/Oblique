@@ -149,6 +149,9 @@ fn redact(err: InvocationError, proxy: bool, method: Option<u32>) -> RpcFailure 
                     ) | (
                         Some(messages::EditChatDefaultBannedRights::CONSTRUCTOR_ID),
                         "CHAT_NOT_MODIFIED"
+                    ) | (
+                        Some(messages::SendReaction::CONSTRUCTOR_ID),
+                        "MESSAGE_NOT_MODIFIED"
                     )
                 ) =>
         {
