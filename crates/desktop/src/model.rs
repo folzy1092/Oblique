@@ -123,6 +123,8 @@ pub struct Timeline {
     pub(crate) shared_revision: u64,
     pub heights: crate::heights::Heights,
     pub anchor: Option<(MessageId, f32)>,
+    /// The anchor for which the rows above the view have been measured.
+    pub(crate) settled: Option<(MessageId, f32)>,
     pub at_bottom: bool,
     pub restore: bool,
     // Keep the user's saved target distinct from resize and search anchors
@@ -155,7 +157,7 @@ impl Timeline {
         }
     }
 
-    fn anchor_index(&self) -> Option<usize> {
+    pub(crate) fn anchor_index(&self) -> Option<usize> {
         let (id, _) = self.anchor?;
         self.rows.binary_search_by_key(&id.0, |row| row.id.0).ok()
     }

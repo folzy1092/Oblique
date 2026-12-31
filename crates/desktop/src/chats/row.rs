@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! What a message takes in the history, before anything of it is painted.
+use super::{Palette, bubbles, content, markers, message_clock, reaction_counts};
+use crate::{heights, model::Timeline};
+use eframe::egui::{FontId, Galley, Ui, Vec2, vec2};
+use oblique_telegram::PeerId;
+use std::sync::Arc;
+
+/// Everything besides the message itself that decides about its size.
+pub(super) struct Rows<'a> {
+    pub peer: PeerId,
+    /// Reaction counts are shown in this chat.
+    pub reactions: bool,
+    pub hide_text: bool,
+    pub width: f32,
+    pub bubble_width: f32,
+    pub markers: markers::Markers<'a>,
+    pub palette: Palette,
+}
+
+pub(super) struct Row {
+    /// A service line stands in the middle, without a bubble or a time.
+    pub service: bool,
+    pub veiled: bool,
+    pub heading: Option<Arc<Galley>>,
+    pub name: Option<Arc<Galley>>,
+    pub text: Arc<Galley>,
+    pub stamp: Arc<Galley>,
+    /// The bubble or the line, below the heading and the gap.
+    pub size: Vec2,
+    pub inset: f32,
+    pub reactions: Option<reaction_counts::Strip>,
+    pub height: f32,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Rows<'_> {
+    pub fn lay(&self, ui: &Ui, t: &Timeline, index: usize, upper: markers::Boundary) -> Row {
+        #[cfg(test)]
+        LAID.set(LAID.get() + 1);
+        let (message, p) = (&t.rows[index], self.palette);
+        let colors = if message.outgoing {
+            p.outgoing
+        } else {
+            p.incoming
+        };
+        let suffix = message_clock(message.date, message.edited, p.seconds, self.markers.zone);
+        let stamp = ui
+            .painter()
+            .layout_no_wrap(suffix, FontId::proportional(11.5), colors.stamp);
+        let space = stamp.size().x + 39.;
+        let service = content::service(message);
+        let limit = if service {
+            self.width
+        } else {
+            self.bubble_width - space
+        };
+        let text = content::layout(ui, message, colors, &p, limit);
+        let name = bubbles::name(ui, message, upper.joined, self.bubble_width - 26., &p);
+        let name_size = name.as_ref().map_or(Vec2::ZERO, |n| n.size());
+        let size = if service {
+            text.size() + content::PILL
+        } else {
+            vec2(
+                (text.size().x + space)
+                    .max(name_size.x + 26.)
+                    .min(self.bubble_width),
+                (name_size.y + text.size().y + 18.)
+                    .max(heights::BODY)
+                    .ceil(),
+            )
+        };
+        // MawGram 005e8da8, Message::marginTop/marginBottom and chat.style.
+        // The same inset positions the paint, hit rectangle and scroll row.
+        let heading = upper.title.map(|t| self.markers.heading(ui, self.width, t));
+        let header = heading.as_ref().map_or(0., |h| markers::height(h));
+        let inset = header.ceil() + if upper.joined { 0. } else { heights::TOP };
+        let reactions = (self.reactions && message.peer == self.peer)
+            .then(|| {
+                let counts = t.reaction_counts(message.id);
+                reaction_counts::Strip::layout(ui, message, counts, self.bubble_width, p)
+            })
+            .flatten();
+        let height = inset + size.y + reactions.as_ref().map_or(0., |r| r.height) + heights::BOTTOM;
+        Row {
+            service,
+            veiled: content::veiled(message, self.hide_text, &p),
+            heading,
+            name,
+            text,
+            stamp,
+            size,
+            inset,
+            reactions,
+            height,
+        }
+    }
+
+    /// Measures the row `index` and those above it which can come into view
+    /// in one frame. Until then a row counts as a single line, and its growth
+    /// on the screen would push away the text which is being read.
+    pub fn measure_above(&self, ui: &Ui, t: &mut Timeline, index: usize, room: f32) {
+        let mut left = room;
+        for i in (0..=index).rev() {
+            let previous = i.checked_sub(1).and_then(|i| t.rows.get(i));
+            let upper = self.markers.before(t.rows.get(i), previous);
+            let height = self.lay(ui, t, i, upper).height;
+            t.heights.measure(i, height);
+            if i != index {
+                left -= height;
+            }
+            if left <= 0. {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
