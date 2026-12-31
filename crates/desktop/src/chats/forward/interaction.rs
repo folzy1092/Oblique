@@ -2,32 +2,45 @@
 //! Exercise the real chat, context menu and modal at the minimum window size.
 use super::*;
 use crate::{chats, model::fixture, profile::Settings};
-use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape};
+use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, Vec2};
 use oblique_telegram::{AccountId, Command, GroupDetails, GroupInfo, GroupKind, Kind, Limits};
 
 struct Chat {
     ctx: Context,
     model: Model,
     settings: Settings,
+    size: Vec2,
+    time: f64,
+    /// Between two frames. Long enough that two clicks are not a double click.
+    step: f64,
+    focused: bool,
 }
 
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(420., 480.));
 
 impl Chat {
-    fn open_picker() -> Self {
+    fn new(size: Vec2, chats: usize) -> Self {
         let mut model = Model::new(Scope {
             account: AccountId(1),
             generation: 1,
         });
-        fixture::load(&mut model, 3, 2);
+        fixture::load(&mut model, chats, 2);
         model.dialogs[0].read_inbox_max_id = MessageId(2);
         model.drafts.insert(1, "Черновик".into());
-        let body = model.timelines[&PeerId(1)].rows[0].text.clone();
-        let mut chat = Self {
+        Self {
             ctx: Context::default(),
             model,
             settings: Settings::default(),
-        };
+            size,
+            time: 0.,
+            step: 0.2,
+            focused: true,
+        }
+    }
+
+    fn open_picker() -> Self {
+        let mut chat = Self::new(SCREEN.size(), 3);
+        let body = chat.model.timelines[&PeerId(1)].rows[0].text.clone();
         chat.click_with(&body, PointerButton::Secondary);
         chat.click("Переслать…");
         assert!(chat.model.forward.is_some() && chat.model.commands.is_empty());
@@ -35,9 +48,11 @@ impl Chat {
     }
 
     fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
+        self.time += self.step;
         let input = egui::RawInput {
-            screen_rect: Some(SCREEN),
-            focused: true,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            focused: self.focused,
             events,
             ..Default::default()
         };
@@ -61,37 +76,176 @@ impl Chat {
         self.click_with(label, PointerButton::Primary);
     }
 
-    fn click_with(&mut self, label: &str, button: PointerButton) {
+    /// The middle of every such text which can be seen as a whole.
+    fn places(&mut self, wanted: impl Fn(&str) -> bool) -> Vec<Pos2> {
         // Let the modal settle after egui measures the new contents.
         for _ in 0..3 {
             self.draw(vec![]).drop_without_applying_deltas();
         }
         let frame = self.draw(vec![]);
-        let pos = frame
-            .shapes
-            .iter()
-            .rev()
-            .find_map(|s| {
-                let Shape::Text(t) = &s.shape else {
-                    return None;
-                };
-                let bounds = t.visual_bounding_rect();
-                (t.galley.text() == label && s.clip_rect.contains_rect(bounds))
-                    .then(|| bounds.center())
-            })
-            .unwrap_or_else(|| panic!("missing visible control: {label}"));
+        let place = |s: &egui::epaint::ClippedShape| {
+            let Shape::Text(t) = &s.shape else {
+                return None;
+            };
+            let bounds = t.visual_bounding_rect();
+            (wanted(t.galley.text()) && s.clip_rect.contains_rect(bounds)).then(|| bounds.center())
+        };
+        let places = frame.shapes.iter().filter_map(place).collect();
         frame.drop_without_applying_deltas();
-        let press = |pressed| Event::PointerButton {
+        places
+    }
+
+    fn place(&mut self, label: &str) -> Pos2 {
+        let places = self.places(|text| text == label);
+        *places
+            .last()
+            .unwrap_or_else(|| panic!("missing visible control: {label}"))
+    }
+
+    fn press(&mut self, pos: Pos2, pressed: bool, button: PointerButton) {
+        let event = Event::PointerButton {
             pos,
             pressed,
             button,
             modifiers: Default::default(),
         };
-        self.draw(vec![Event::PointerMoved(pos), press(true)])
+        self.draw(vec![Event::PointerMoved(pos), event])
             .drop_without_applying_deltas();
-        assert!(self.model.commands.is_empty());
-        self.draw(vec![press(false)]).drop_without_applying_deltas();
     }
+
+    fn click_with(&mut self, label: &str, button: PointerButton) {
+        let pos = self.place(label);
+        self.press(pos, true, button);
+        assert!(self.model.commands.is_empty());
+        self.press(pos, false, button);
+    }
+
+    /// Two clicks in a sixth of a second.
+    fn double_click(&mut self, pos: Pos2) {
+        let step = std::mem::replace(&mut self.step, 0.016);
+        for _ in 0..2 {
+            self.press(pos, true, PointerButton::Primary);
+            self.draw(vec![]).drop_without_applying_deltas();
+            self.press(pos, false, PointerButton::Primary);
+            for _ in 0..3 {
+                self.draw(vec![]).drop_without_applying_deltas();
+            }
+        }
+        self.step = step;
+    }
+
+    fn forwards(&self) -> usize {
+        let forward = |c: &&Command| matches!(c, Command::Forward { .. });
+        self.model.commands.iter().filter(forward).count()
+    }
+}
+
+#[test]
+fn a_double_click_on_a_name_neither_sends_nor_closes() {
+    let mut names = 0;
+    for size in [(420., 480.), (700., 600.), (1000., 700.), (1360., 860.)] {
+        let mut chat = Chat::new(size.into(), 30);
+        for row in 0.. {
+            chat.model.forward = None;
+            begin(&mut chat.model, PeerId(1), MessageId(1));
+            let list = chat.places(|text| text.contains(" · "));
+            // Only the window has numbers before the names.
+            let Some(&pos) = list.get(row) else { break };
+            chat.double_click(pos);
+            let f = chat.model.forward.as_ref();
+            let f = f.unwrap_or_else(|| panic!("{size:?}, row {row} has closed it"));
+            assert!(f.recipient.is_some() && !f.silent && f.hide == Hide::Nothing);
+            assert_eq!(chat.forwards(), 0, "{size:?}, row {row}");
+            names += 1;
+        }
+    }
+    assert!(names > 20, "{names}");
+}
+
+#[test]
+fn a_double_click_on_the_answer_sends_once_and_takes_nothing_back() {
+    let mut chat = Chat::open_picker();
+    chat.click("2 · Елена");
+    let pos = chat.place("Переслать");
+    chat.double_click(pos);
+    let [Command::Forward { ticket, .. }] = &chat.model.commands[..] else {
+        panic!("expected one forward");
+    };
+    assert!(chat.model.forward.is_some() && ticket.strong_count() == 1);
+}
+
+#[test]
+fn right_after_a_name_only_escape_does_something() {
+    let mods = Modifiers::COMMAND | Modifiers::CTRL;
+    for (key, mods, open) in [
+        (Key::Enter, mods, true),
+        (Key::Escape, Modifiers::NONE, false),
+    ] {
+        let mut chat = Chat::open_picker();
+        let pos = chat.place("2 · Елена");
+        chat.step = 0.016;
+        for pressed in [true, false] {
+            chat.press(pos, pressed, PointerButton::Primary);
+        }
+        assert_eq!(chat.recipient(), Some(PeerId(2)));
+        chat.key(key, mods, false);
+        assert_eq!(chat.model.forward.is_some(), open);
+        assert!(chat.model.commands.is_empty());
+    }
+}
+
+/// Another program in front, or a narrow window in which the chat has no place.
+#[test]
+fn a_chat_out_of_sight_ends_the_question_but_not_a_confirmed_forward() {
+    for narrow in [false, true] {
+        for confirmed in [false, true] {
+            let mut chat = Chat::new(Vec2::new(1360., 860.), 3);
+            let m = &mut chat.model;
+            (m.primary, m.secondary) = (Some(PeerId(2)), Some(PeerId(1)));
+            begin(m, PeerId(1), MessageId(1));
+            chat.click("3 · Поход выходного дня");
+            if confirmed {
+                chat.click("Переслать");
+                assert_eq!(chat.forwards(), 1);
+            }
+            if narrow {
+                chat.size = SCREEN.size();
+            } else {
+                chat.focused = false;
+            }
+            chat.draw(vec![]).drop_without_applying_deltas();
+            assert_eq!(chat.model.forward.is_some(), confirmed, "narrow: {narrow}");
+            assert!(chat.model.notice.is_none());
+            let mut tickets = chat.model.commands.iter().filter_map(|c| match c {
+                Command::Forward { ticket, .. } => Some(ticket.strong_count()),
+                _ => None,
+            });
+            assert_eq!(tickets.next(), confirmed.then_some(1));
+        }
+    }
+}
+
+#[test]
+fn nothing_goes_while_the_mode_for_streamers_hides_the_words() {
+    let mods = Modifiers::COMMAND | Modifiers::CTRL;
+    let hidden = "Сообщение скрыто. Чтобы переслать его, выключите режим стримера.";
+    let mut chat = Chat::open_picker();
+    chat.click("2 · Елена");
+    let mode = crate::streamer::MODE | crate::streamer::EVERYWHERE | crate::streamer::TEXTS;
+    // The names stay, so the question does too.
+    chat.settings.theme.streamer = mode.into();
+    let texts = chat.texts();
+    assert!(texts.iter().any(|t| t == hidden), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "Переслать"));
+    let frame = chat.draw(vec![]);
+    assert!(visible(&frame, hidden) && visible(&frame, "Отмена"));
+    frame.drop_without_applying_deltas();
+    chat.key(Key::Enter, mods, false);
+    assert!(chat.model.commands.is_empty());
+    chat.settings.theme.streamer = 0.into();
+    chat.texts();
+    chat.key(Key::Enter, mods, false);
+    assert_eq!(chat.forwards(), 1);
 }
 
 #[test]
@@ -381,6 +535,7 @@ fn the_keys_search_choose_and_send_once() {
     assert_eq!(chat.list(), ["3 · Поход выходного дня"]);
     chat.key(Key::Enter, Modifiers::NONE, false);
     assert_eq!(chat.recipient(), Some(PeerId(3)));
+    chat.texts();
     // Neither the same key nor a held one confirms.
     chat.key(Key::Enter, Modifiers::NONE, true);
     chat.key(Key::Enter, Modifiers::COMMAND, true);
@@ -396,8 +551,20 @@ fn the_keys_search_choose_and_send_once() {
     };
     assert!(!silent(&chat));
 
+    // A press which began elsewhere is no answer of the button.
     let mut chat = Chat::open_picker();
     chat.click("2 · Елена");
+    chat.texts();
+    chat.key(Key::Tab, Modifiers::SHIFT, false);
+    chat.key(Key::Enter, Modifiers::NONE, true);
+    assert!(chat.model.commands.is_empty() && chat.recipient().is_some());
+    chat.ctx.input_mut(|i| i.keys_down.clear());
+    chat.key(Key::Enter, Modifiers::NONE, false);
+    assert_eq!(chat.forwards(), 1);
+
+    let mut chat = Chat::open_picker();
+    chat.click("2 · Елена");
+    chat.texts();
     // The focused button hears nothing of it.
     chat.key(Key::Tab, Modifiers::NONE, false);
     chat.key(Key::Enter, mods | Modifiers::SHIFT, false);

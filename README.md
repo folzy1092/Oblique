@@ -255,7 +255,11 @@ Telegram не сообщает, исчезла ли копия на другой
 Затем сверьте имя и ID чата и то, что уйдёт. Флажки решают, видно ли в копии имя
 отправителя и подпись, и отключают звук. Копия без подписи всегда уходит и без
 имени. Ничего не отправляется, пока вы не нажмёте «Переслать» или Ctrl+Enter,
-а на Mac Command+Enter. С Shift сообщение уйдёт без звука.
+а на Mac Command+Enter. С Shift сообщение уйдёт без звука. Первые полсекунды
+вопрос не слушает ни мышь, ни эти клавиши, поэтому двойной щелчок по имени
+ничего не отправит. Если сообщение или получатель изменились, окно закроется
+и скажет почему. Другая программа впереди закрывает вопрос, но не отменяет
+пересылку, которую вы уже подтвердили.
 
 Перед отправкой Oblique заново спрашивает Telegram о сообщении и об обоих чатах.
 Не пересылаются защищённые, исчезающие и платные сообщения, сообщения
@@ -267,8 +271,8 @@ Telegram не сообщает, исчезла ли копия на другой
 
 Если Telegram не ответил, пересылка ждёт строкой над полем ввода в чате
 получателя, даже после перезапуска. Сама она не повторяется. Проверьте этот чат
-и нажмите «Повторить» или уберите строку. Закрытие окна не отзывает то, что уже
-отправлено.
+и нажмите «Повторить» или уберите строку. Сообщение, которое с тех пор
+изменилось, не уйдёт. Закрытие окна не отзывает то, что уже отправлено.
 
 Переслать несколько отдельных сообщений сразу или добавить комментарий пока
 нельзя. На настоящих чатах пересылка ещё не проверена.
@@ -709,8 +713,8 @@ Oblique этот файл не откроют. **Экспортировать н
 с перечёркнутым глазом для его выключения.
 
 Скрытые вложения и опросы не открываются, а снимок скрытого сообщения сделать нельзя.
-Чтобы переслать сообщение в чат со скрытым именем, сначала выключите режим.
-В «Избранное» можно переслать и так.
+Чтобы переслать скрытое сообщение или выбрать чат со скрытым именем, сначала
+выключите режим. «Избранное» остаётся в списке получателей всегда.
 
 Режим меняет только показ. Поле ввода, поисковый запрос, текст открытой правки, сведения
 об аккаунтах и скопированный текст остаются видимыми. Oblique пока не отличает
@@ -893,7 +897,11 @@ under the pointer. Search by name, and choose with the arrows and Enter. Then
 compare the name and the ID, and see what goes. Boxes decide whether the copy
 shows the name of the sender and the caption, and whether it comes without a
 sound. A copy without its caption never shows the name either. Nothing is sent
-before **Переслать** or Ctrl+Enter (Command on macOS), with Shift silently.
+before **Переслать** or Ctrl+Enter (Command on macOS), with Shift silently. The
+question hears neither the mouse nor these keys for its first half second, so a
+double click on a name sends nothing. If the message or the recipient changes, the
+dialog closes and says why. Another program in front closes the question, but it
+does not stop a forward which you have confirmed.
 Oblique first asks Telegram again about the message and both chats. Protected,
 one-time and paid messages, those with an auto-delete timer, stories, calls and
 service lines are not forwarded, and neither is anything to chats with topics or
@@ -902,6 +910,7 @@ stops them all, and the dialog names it with the reason. Buttons and cards of
 sites which Oblique does not show go along, and the dialog says so. Without an
 answer the forward waits as a line above the message field of the other chat,
 even after a restart, and only you can repeat it. Look into that chat first.
+A message which has changed since then does not go.
 Several separate messages at once and a comment are not possible yet, and none
 of this has been tried with real chats.
 

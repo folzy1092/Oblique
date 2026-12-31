@@ -2396,7 +2396,7 @@ pub fn render(
     }
     if !active || m.primary.is_none() {
         m.typing.clear();
-        forward::cancel(m);
+        forward::close(m);
         shot::cancel(m);
     }
     message_link::show(ui.ctx(), m, p.streamer);

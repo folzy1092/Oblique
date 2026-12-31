@@ -61,13 +61,18 @@ pub(super) fn hidden(m: &Model, peer: PeerId, streamer: Streamer) -> bool {
     m.saved_messages(peer) != Some(true) && streamer.elsewhere(peer, group).name
 }
 
-/// Whether the chosen chat is still the one whose name was confirmed.
-pub(super) fn current(m: &Model, r: &Recipient, rows: &[Message]) -> bool {
-    if m.saved_messages(r.peer) == Some(true) {
-        return *r.title == SAVED;
-    }
-    m.dialog(r.peer)
-        .is_some_and(|d| listed(m, d) && d.title == *r.title && bar(d, rows).is_none())
+/// Why the chosen chat is no longer the one whose name was confirmed.
+pub(super) fn ended(m: &Model, r: &Recipient, rows: &[Message]) -> Option<String> {
+    let known = if m.saved_messages(r.peer) == Some(true) {
+        *r.title == SAVED
+    } else {
+        let d = m.dialog(r.peer).filter(|d| listed(m, d));
+        if let Some(bar) = d.and_then(|d| bar(d, rows)) {
+            return Some(bar);
+        }
+        d.is_some_and(|d| d.title == *r.title)
+    };
+    (!known).then(|| "Чат получателя изменился.".into())
 }
 
 /// What the keys have asked for while no button has the focus.

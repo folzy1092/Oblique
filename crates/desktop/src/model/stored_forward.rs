@@ -2,7 +2,7 @@
 //! The lines of forwards which Telegram has not confirmed yet
 //! (OB-FORWARD-01). They stand among the waiting texts of the target chat.
 use super::{Model, Pending};
-use crate::chats::forward::{WAITING, stored};
+use crate::chats::forward::{EARLIER_WAITING, PAUSED, WAITING, stored, unheard};
 use oblique_telegram::{ForwardOutcome, PeerId, SendOptions};
 
 pub struct StoredForward {
@@ -72,10 +72,23 @@ impl Model {
         }
     }
 
+    fn forwards_wait(&self) -> bool {
+        self.pending.iter().any(|p| p.forward.is_some())
+    }
+
     /// The warning points to a line, so it goes with the last one.
     pub(super) fn forward_settled(&mut self) {
-        if self.pending.iter().all(|p| p.forward.is_none()) {
+        if !self.forwards_wait() {
             self.drop_advice(WAITING);
+            self.drop_advice(EARLIER_WAITING);
+            self.drop_notice(PAUSED);
+        }
+    }
+
+    /// The worker tells all lines before it answers anything.
+    pub(super) fn forwards_told(&mut self) {
+        if !self.forwards_wait() {
+            unheard(self);
         }
     }
 }
@@ -83,6 +96,7 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chats::forward::UNCERTAIN;
     use crate::model::fixture;
     use oblique_telegram::{AccountId, Auth, Event, Failure, ForwardStop, Scope};
 
@@ -156,6 +170,38 @@ mod tests {
         m.warn(WAITING);
         m.ingest(m.scope, Event::Aborted(9));
         assert!(m.pending.is_empty() && m.notice.is_none());
+    }
+
+    #[test]
+    fn no_notice_points_to_a_line_which_is_not_there() {
+        // Telegram wants a pause, and the line goes later in one way or another.
+        for gone in [
+            Event::ForwardLine {
+                random_id: 7,
+                left: Some(0),
+                outcome: ForwardOutcome::Sent,
+            },
+            Event::Aborted(7),
+        ] {
+            let mut m = model(&[(Some(4), 7)]);
+            m.warn(format!("Нужно подождать 30 с. {PAUSED}"));
+            m.warn(format!("{EARLIER_WAITING} {}", m.notice.clone().unwrap()));
+            m.ingest(m.scope, gone);
+            assert_eq!(m.notice, None);
+        }
+        // The program has started again and only remembers the notice.
+        for line in [None, Some((None, 7))] {
+            let mut m = model(line.as_slice());
+            m.warn(WAITING);
+            let page = Event::Dialogs {
+                archived: false,
+                dialogs: vec![],
+                more: false,
+            };
+            m.ingest(m.scope, page);
+            let expected = if line.is_some() { WAITING } else { UNCERTAIN };
+            assert_eq!(m.notice.as_deref(), Some(expected));
+        }
     }
 
     #[test]

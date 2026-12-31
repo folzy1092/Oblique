@@ -809,6 +809,10 @@ fn a_message_during_the_choice_does_not_change_the_recipient_of_a_forward() {
             m.indices.insert(d.peer, i);
         }
         assert_eq!(m.dialogs.len(), last + 1);
+        // The question hears nothing in its first half second.
+        for _ in 0..35 {
+            draw(&ctx, &mut m, size, vec![]);
+        }
         let back = shown(&frame, "Назад").unwrap().center();
         for pressed in [true, false] {
             draw(

@@ -429,6 +429,7 @@ fn nothing_is_forwarded_to_a_chat_whose_name_is_hidden() {
     let target = x.spots.iter().find(|(text, _)| text.starts_with("2 · "));
     let target = target.expect("a chat to forward to").0.clone();
     x.click(&target);
+    x.settle();
     assert!(numbered(&x) && x.spots.iter().any(|(text, _)| text == "Переслать"));
 
     // Turned on over the question, which can no longer be checked.
@@ -472,7 +473,8 @@ fn each_kind_of_chat_is_hidden_from_the_recipients_by_itself() {
         x.settle();
         assert_eq!(listed(&x), shown, "{part:x}");
     }
-    // Saved Messages say nothing about anybody, so their question stays.
+    // Saved Messages say nothing about anybody, so their question stays. But
+    // nobody could tell what would go.
     let mut x = Screen::new(0);
     own(&mut x);
     chats::forward::begin(&mut x.m, PEER, MessageId(1));
@@ -482,6 +484,9 @@ fn each_kind_of_chat_is_hidden_from_the_recipients_by_itself() {
     x.settle();
     assert!(x.m.forward.as_ref().is_some_and(|f| f.asks()));
     assert!(x.secrets().is_empty(), "{:?}", x.secrets());
+    assert!(!x.text.iter().any(|t| t == "Переслать"));
+    x.s.theme.streamer.set(MODE, false);
+    x.settle();
     x.click("Переслать");
     assert!(x.m.commands.iter().any(|c| matches!(
         c,

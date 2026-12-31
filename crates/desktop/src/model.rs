@@ -404,8 +404,8 @@ pub struct Model {
     pub details: Option<(PeerId, eframe::egui::Id)>,
     pub save_document: Option<crate::attachment::Save>,
     pub forward: Option<crate::chats::forward::Forward>,
-    /// The request of a closed one whose answer may still come.
-    pub(crate) forward_left: Option<u64>,
+    /// Their answers may still come.
+    pub(crate) forwards_closed: Vec<crate::chats::forward::Closed>,
     pub message_link: Option<crate::chats::message_link::PendingLink>,
     pub shot: Option<crate::chats::shot::Shot>,
     pub poll: Option<crate::chats::poll::Panel>,
@@ -521,7 +521,7 @@ impl Model {
             details: None,
             save_document: None,
             forward: None,
-            forward_left: None,
+            forwards_closed: vec![],
             message_link: None,
             shot: None,
             poll: None,
@@ -1094,6 +1094,17 @@ impl Model {
         self.error &= !rest.is_empty();
         self.notice = (!rest.is_empty()).then_some(rest);
     }
+    /// The same doubt in other words, and only once.
+    pub(crate) fn reword(&mut self, advice: &str, other: &str) {
+        let Some(shown) = &mut self.notice else {
+            return;
+        };
+        if shown.contains(other) {
+            self.drop_advice(advice);
+        } else {
+            *shown = shown.replace(advice, other);
+        }
+    }
     /// Another attempt gets a notice of its own, so this one goes together with
     /// its reason. What is still in doubt stays.
     pub(crate) fn drop_notice(&mut self, text: &str) {
@@ -1104,9 +1115,11 @@ impl Model {
             self.drop_advice(text);
         }
     }
-    const DOUBTS: [&str; 19] = [
+    const DOUBTS: [&str; 21] = [
         crate::chats::forward::UNCERTAIN,
         crate::chats::forward::WAITING,
+        crate::chats::forward::EARLIER,
+        crate::chats::forward::EARLIER_WAITING,
         crate::chats::removal::LEAVE_UNKNOWN,
         crate::chats::removal::DELETE_UNKNOWN,
         crate::chats::removal::REST_LEFT,
@@ -2013,6 +2026,7 @@ impl Model {
                     self.folders.plan.wanted.clear();
                 }
                 self.append_dialogs(archived, dialogs, more);
+                self.forwards_told();
                 self.folder_page_read(archived);
                 self.reader
                     .read(archived, self.pages[usize::from(archived)]);
