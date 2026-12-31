@@ -403,21 +403,25 @@ fn exact_total_is_global_so_empty_later_page_ends_not_stalls() {
     assert_eq!(p.status(), Status::Failed(Error::Stalled));
 }
 
-/// Static wiring check only: the native scripted-Wire race test belongs to
-/// account integration once the module is registered. No claim to async proof.
+/// Static wiring check complements the registered actor cancellation tests;
+/// isolate the actual fetch path, not the preceding rights helper.
 #[test]
 fn wire_search_has_a_second_fence_after_peer_resolution() {
     let source = include_str!("../src/shared_history/wire.rs");
-    let resolution = source
+    let fetch = source
+        .find("pub(crate) async fn fetch(")
+        .expect("fetch actor body");
+    let resolution = source[fetch..]
         .find("let input = chats::resolve(wire, peer).await?;")
-        .unwrap();
+        .expect("fetch resolves its exact peer")
+        + fetch;
     let dispatch = source[resolution..]
-        .find(".checked(&f::messages::Search")
-        .unwrap()
+        .find(".checked_read_origin(&f::messages::Search")
+        .expect("typed search dispatch")
         + resolution;
     let between = &source[resolution..dispatch];
     let active = between
-        .find("active(ticket).await?;")
+        .find("active(wire, ticket).await?;")
         .expect("ticket must be checked after resolution");
     let scoped = between
         .find("scoped(wire, account, request.key(), Some(owner))?;")
