@@ -1904,8 +1904,7 @@ impl Model {
                 let single = changes.len() == 1;
                 let mut refilter = false;
                 for (peer, info) in changes {
-                    if !matches!(&*info, oblique_telegram::GroupInfo::Active(g) if !g.protected && g.role.is_some() && !g.community && matches!(g.kind,oblique_telegram::GroupKind::Group|oblique_telegram::GroupKind::Supergroup|oblique_telegram::GroupKind::Broadcast|oblique_telegram::GroupKind::Gigagroup))
-                    {
+                    if !crate::chats::pinned_bar::allowed_group(&info) {
                         crate::chats::pinned_bar::invalidate(self, Some(peer));
                     }
                     let Some(&index) = self.indices.get(&peer) else {

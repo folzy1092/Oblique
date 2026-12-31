@@ -4,7 +4,7 @@
 //! preview automatically, never opens hidden data, and never mutates pins.
 use crate::{model::Model, streamer::Streamer, theme::Palette};
 use eframe::egui::{self, RichText, Ui};
-use oblique_telegram::{Auth, Command, GroupInfo, GroupKind, Kind, MessageId, PeerId};
+use oblique_telegram::{Auth, Command, GroupAction, GroupInfo, GroupKind, Kind, MessageId, PeerId};
 
 pub(crate) mod state;
 pub(crate) use state::{Bars, Demand, Failed, Key, Pane, Phase, Reply};
@@ -52,8 +52,7 @@ pub(crate) fn current_key(
     // Forums/communities have independent topic pins. This adapter does not
     // conflate them with the ordinary chat-wide pin projection.
     if let Some(group) = dialog.group.as_deref()
-        && !matches!(group, GroupInfo::Active(g) if !g.protected && g.role.is_some() && !g.community
-            && matches!(g.kind, GroupKind::Group | GroupKind::Supergroup | GroupKind::Broadcast | GroupKind::Gigagroup))
+        && !allowed_group(group)
     {
         return None;
     }
@@ -64,6 +63,34 @@ pub(crate) fn current_key(
         peer,
         history_epoch: timeline.history_epoch,
     })
+}
+
+/// Mirror the worker's group read policy before snapshots or navigation.
+pub(crate) fn allowed_group(info: &GroupInfo) -> bool {
+    matches!(info, GroupInfo::Active(g) if !g.protected && !g.community && g.role.is_some()
+        && matches!(g.kind, GroupKind::Group | GroupKind::Supergroup | GroupKind::Broadcast | GroupKind::Gigagroup)
+        && [&g.personal, &g.defaults].into_iter().flatten().all(|l| !l.actions.contains(&GroupAction::ViewMessages)))
+}
+
+/// egui treats repeated Space/Enter as a click on a focused button. An
+/// explicit network read must require a fresh press, not another held-key
+/// repeat after an earlier response completed. Pointer clicks still work.
+fn fresh_read_click(response: egui::Response) -> bool {
+    response.clicked_by(egui::PointerButton::Primary)
+        || (response.clicked()
+            && !response.ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key {
+                            key: egui::Key::Enter | egui::Key::Space,
+                            pressed: true,
+                            repeat: true,
+                            ..
+                        }
+                    )
+                })
+            }))
 }
 
 pub(crate) fn current_keys(
@@ -309,7 +336,7 @@ pub(crate) fn panel(
         let button = egui::Button::new("Закреплённые сообщения")
             .fill(p.panel)
             .corner_radius(p.round);
-        if ui.add(button).clicked() {
+        if fresh_read_click(ui.add(button)) {
             demands.extend(bars.open(key, true));
             bars.note_width(key, viewport_width(ui.ctx()));
         }
@@ -396,7 +423,7 @@ pub(crate) fn panel(
             }
         }
         if phase != Phase::Loading {
-            refresh = ui.small_button("Обновить").clicked();
+            refresh = fresh_read_click(ui.small_button("Обновить"));
         }
     });
     // One explicit operation wins. A close/refresh cannot fall through to a
@@ -464,6 +491,91 @@ mod tests {
             .collect();
         out.textures_delta.clear();
         (demands, labels)
+    }
+
+    #[test]
+    fn held_activation_does_not_repeat_network_read() {
+        let ctx = egui::Context::default();
+        let press = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let draw = |events: Vec<egui::Event>, focus: bool| {
+            let mut fired = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = ui.button("Refresh");
+                    if focus {
+                        response.request_focus();
+                    }
+                    fired = fresh_read_click(response);
+                },
+            );
+            out.textures_delta.clear();
+            fired
+        };
+        assert!(!draw(vec![], true));
+        for key in [egui::Key::Enter, egui::Key::Space] {
+            assert!(draw(vec![press(key, true)], false));
+            // egui sets repeat when a second pressed event arrives without
+            // release, as native eframe does for a held physical key.
+            assert!(!draw(vec![press(key, true)], false));
+            assert!(!draw(vec![press(key, false)], false));
+            assert!(draw(vec![press(key, true)], false));
+            assert!(!draw(vec![press(key, false)], false));
+        }
+    }
+
+    #[test]
+    fn view_messages_deny_revokes_live_bar_for_personal_and_default_limits() {
+        use oblique_telegram::{GroupDetails, GroupRole, Limits};
+        use std::sync::Arc;
+        for personal in [true, false] {
+            let mut m = model();
+            let peer = PeerId(1);
+            let allowed = GroupDetails {
+                kind: GroupKind::Group,
+                members: Some(3),
+                role: Some(GroupRole::Member),
+                protected: false,
+                admin: Box::new([]),
+                personal: None,
+                defaults: None,
+                community: false,
+            };
+            let index = m.dialogs.iter().position(|d| d.peer == peer).unwrap();
+            m.dialogs[index].group = Some(Arc::new(GroupInfo::Active(allowed.clone())));
+            m.drawn = [Some(peer), None];
+            let key = current_key(&m, Streamer::default(), Pane::Primary, true).unwrap();
+            let demands = m.pinned_bars.open(key, true);
+            let [Demand::Read { ticket, .. }] = demands.as_slice() else {
+                panic!("no read")
+            };
+            assert_eq!(ticket.strong_count(), 1);
+            let limits = Limits {
+                actions: Box::new([GroupAction::ViewMessages]),
+                until_date: 0,
+            };
+            let mut denied = allowed;
+            if personal {
+                denied.personal = Some(limits);
+            } else {
+                denied.defaults = Some(limits);
+            }
+            let info = Arc::new(GroupInfo::Active(denied));
+            assert!(!allowed_group(&info));
+            m.ingest(m.scope, oblique_telegram::Event::Groups(vec![(peer, info)]));
+            assert_eq!(ticket.strong_count(), 0);
+            assert!(current_key(&m, Streamer::default(), Pane::Primary, true).is_none());
+        }
     }
 
     #[test]
