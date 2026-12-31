@@ -10,7 +10,9 @@ const BYTES: usize = 200;
 const EXTENSION: usize = 16;
 
 /// Explorer may read these, and an address in them, when it shows the folder.
-const LURES: &str = "lnk scf url library-ms searchconnector-ms theme themepack";
+/// Of others, such as `pif`, it never shows the ending, and `pif` is a program.
+const LURES: &str = "lnk scf url library-ms searchconnector-ms search-ms theme themepack \
+    deskthemepack pif website appref-ms shb shs";
 
 /// Pictures, films, music, archives and documents. Everything else is only
 /// shown in its folder: a list of programs would never be complete.
@@ -60,10 +62,16 @@ pub fn stored_name(name: &str) -> String {
         name => name.to_owned(),
     };
     let end = name.rsplit_once('.').map_or("", |(_, end)| end);
-    if listed(LURES, end) || listed("desktop.ini autorun.inf", &name) {
+    if listed(LURES, end) || class(end) || listed("desktop.ini autorun.inf", &name) {
         name.push_str(".download");
     }
     cut(name)
+}
+
+/// `{3050F4D8-…}`: Explorer may hide it and open the file as it says.
+fn class(end: &str) -> bool {
+    let number = end.strip_prefix('{').and_then(|end| end.strip_suffix('}'));
+    number.is_some_and(|n| n.chars().all(|c| c == '-' || c.is_ascii_hexdigit()))
 }
 
 /// Windows takes these for devices, whatever follows the first dot. The same
@@ -219,15 +227,26 @@ mod tests {
 
     #[test]
     fn files_which_act_in_the_folder_are_put_to_sleep() {
-        let names = "a.lnk a.SCF a.url a.library-ms a.searchConnector-ms a.theme a.themepack";
+        let names = "a.lnk a.SCF a.url a.library-ms a.searchConnector-ms a.search-ms a.theme \
+            a.themepack a.deskthemepack договор.pdf.pif a.website a.appref-ms a.shb a.shs \
+            a.txt.{3050F4D8-98B5-11cf-BB82-00AA00BDCE0B}";
         for name in names.split(' ').chain(["Desktop.INI", "autorun.inf"]) {
             assert_eq!(stored(name), format!("{name}.download"));
         }
-        for name in ["a.lnk.txt", "my desktop.ini", "lnk", "a.ini"] {
+        for name in [
+            "a.lnk.txt",
+            "my desktop.ini",
+            "lnk",
+            "a.ini",
+            "a.{draft}",
+            "{1}",
+        ] {
             assert_eq!(stored(name), name);
         }
-        let long = stored(&format!("{}.lnk", "я".repeat(300)));
-        assert!(long.ends_with("я.lnk.download"));
+        for end in ["lnk", "{3050F4D8-98B5-11cf-BB82-00AA00BDCE0B}"] {
+            let long = stored(&format!("{}.{end}", "я".repeat(300)));
+            assert!(long.ends_with(&format!("я.{end}.download")));
+        }
     }
 
     #[test]
