@@ -111,7 +111,7 @@ fn line(message: &Message, query: &str) -> String {
 
 /// These never stand among the results.
 fn closed(message: &Message) -> bool {
-    message.extra.scheduled || matches!(message.extra.kind, Kind::Once { .. })
+    matches!(message.extra.kind, Kind::Once { .. })
 }
 
 impl Search {
@@ -241,16 +241,19 @@ impl Search {
             .fold(None, sooner)
     }
 
+    /// Without a chat the numbers are those of the account, and channels count
+    /// for themselves.
+    pub(super) fn deleted(&mut self, peer: Option<PeerId>, ids: &[MessageId]) {
+        self.remove(|(chat, id)| {
+            peer.map_or(chat.0 > -1_000_000_000_000, |peer| peer == chat) && ids.contains(&id)
+        });
+    }
+
     /// The events which change a loaded history change the found rows as well.
     /// The worker tells an answer before everything that has happened since.
     pub(super) fn follow(&mut self, event: &Event) {
         match event {
             Event::Message(m) | Event::RecoveredMessage(m) => self.put(None, m),
-            // Without a chat the numbers are those of the account, and channels
-            // count for themselves.
-            Event::Deleted { peer, ids } => self.remove(|(chat, id)| {
-                peer.map_or(chat.0 > -1_000_000_000_000, |peer| peer == chat) && ids.contains(&id)
-            }),
             Event::Groups(chats) => {
                 for (peer, _) in chats.iter().filter(|(_, info)| info.lost()) {
                     self.remove(|(chat, _)| chat == *peer);

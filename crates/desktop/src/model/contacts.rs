@@ -179,7 +179,6 @@ impl Contacts {
         self.lookup = None;
         self.ready = None;
         self.refused = None;
-        self.apart = HashSet::new();
         self.people.revoke();
     }
 
@@ -206,6 +205,11 @@ impl Contacts {
         self.ready = None;
         self.refused = None;
         self.people.leave();
+    }
+
+    /// The pages begin anew, and each chat waits for them where it stands.
+    pub(super) fn paged_anew(&mut self) {
+        self.apart = HashSet::new();
     }
 
     /// The page decides where a chat belongs. Its content is already live.
@@ -367,13 +371,24 @@ impl Model {
         }
     }
 
+    /// New rows of a page while rows of the last connection are in the list. A
+    /// place at its end would be too low, so their dates put them in order.
+    pub(super) fn insert_listed(&mut self, fresh: Vec<Dialog>, page: &[PeerId]) {
+        self.insert_found(fresh);
+        self.apply_dialog_order();
+        for &peer in page {
+            self.contacts.apart.remove(&peer);
+            self.folders.order.paged(peer);
+        }
+    }
+
     /// Whether a page has put this chat where it stands.
     pub(super) fn paged(&self, peer: PeerId) -> bool {
         !self.contacts.apart.contains(&peer) && !self.folders.order.is_placed(peer)
     }
 
     /// Take the waiting rows of this folder out before its next page. The
-    /// caller puts every one of them back and restores the indices.
+    /// caller puts every one of them back.
     pub(super) fn lift_found(&mut self, archived: bool, page: &[Dialog]) -> Vec<Dialog> {
         let apart = &mut self.contacts.apart;
         if apart.is_empty() {
@@ -400,9 +415,13 @@ impl Model {
             })
             .collect();
         for row in &found {
-            self.indices.remove(&row.peer);
             // The view must not travel behind the new page with its first row.
             self.dialog_anchor.take_if(|anchor| anchor.peer == row.peer);
+        }
+        if !found.is_empty() {
+            // The page looks for the rows of the last connection by them.
+            let rows = self.dialogs.iter().enumerate();
+            self.indices = rows.map(|(i, row)| (row.peer, i)).collect();
         }
         found
     }

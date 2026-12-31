@@ -2,7 +2,7 @@
 //! No global hooks or raw key logging. Submission requires a visible, focused composer.
 use crate::model::{Find, Model};
 use eframe::egui::{self, Context, Event, Id, ImeEvent, Key, Modifiers, Ui};
-use oblique_telegram::{Auth, PeerId, Scope};
+use oblique_telegram::{PeerId, Scope};
 
 pub mod enter;
 
@@ -159,7 +159,7 @@ fn binding(key: Key, mods: Modifiers, repeat: bool) -> Option<Action> {
 }
 
 fn take(ctx: &Context, m: &Model) -> Option<Action> {
-    if m.auth != Auth::Authorized {
+    if !m.shows_chats() {
         return None;
     }
     let overlay = m.forward.is_some()
@@ -581,7 +581,7 @@ fn jump(m: &mut Model, action: Action, active: Option<PeerId>) -> Option<usize> 
 mod tests {
     use super::*;
     use crate::{chats, model::fixture, profile::Settings};
-    use oblique_telegram::{AccountId, Command};
+    use oblique_telegram::{AccountId, Auth, Command};
 
     const CTRL: Modifiers = Modifiers::CTRL.plus(Modifiers::COMMAND);
     const CMD: Modifiers = Modifiers::MAC_CMD.plus(Modifiers::COMMAND);

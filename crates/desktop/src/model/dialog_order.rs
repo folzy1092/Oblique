@@ -128,6 +128,11 @@ impl Order {
         self.pins.splice(0..0, listed);
     }
 
+    /// A page has listed the chat after all, so it stands among its rows.
+    pub(super) fn paged(&mut self, peer: PeerId) {
+        self.placed.remove(&peer);
+    }
+
     pub(super) fn is_placed(&self, peer: PeerId) -> bool {
         self.placed.contains(&peer)
     }

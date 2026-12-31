@@ -356,6 +356,7 @@ pub enum Command {
         request: u64,
         query: String,
         after: Option<GlobalSearchCursor>,
+        /// Only the chats of the archive instead of all.
         archive: bool,
         ticket: std::sync::Weak<()>,
     },
@@ -538,6 +539,9 @@ pub enum Event {
     /// A delayed common difference is independent of foreground actions.
     SyncDelayed(bool),
     Auth(Auth),
+    /// The connection of an authorized account is lost. The worker will try
+    /// again without the person. `Authorized` ends it, or any other `Auth`.
+    Repairing,
     /// A fresh login was accepted remotely but failed local verification.
     /// This attempt must not be reused, and may appear in Telegram Devices.
     LoginFailed(Failure),

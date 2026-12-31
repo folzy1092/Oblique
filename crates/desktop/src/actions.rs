@@ -1,8 +1,12 @@
 //! A message mutation targets one visible revision. The connection performs
 //! a second check against Telegram before attempting the write.
-use crate::{chats::indicators, model::Model, theme::Palette};
+use crate::{
+    chats::indicators,
+    model::{Model, held::Waits},
+    theme::Palette,
+};
 use eframe::egui::{self, Button, TextEdit};
-use oblique_telegram::{Auth, Command, Failure, Message, MessageId, PeerId, Scope, TextKind};
+use oblique_telegram::{Command, Failure, Message, MessageId, PeerId, Scope, TextKind};
 use std::sync::Arc;
 use zeroize::Zeroize;
 
@@ -14,12 +18,25 @@ pub(crate) const LOST: &str =
 pub(crate) const UNKNOWN: &str =
     "Oblique заблокировался, пока сохранялась правка сообщения. Проверьте это сообщение в чате.";
 
+/// Told when a text which somebody has begun goes with its window.
+pub(crate) const GONE: &str =
+    "Начатая правка сообщения не сохранилась: сообщение изменилось, удалено или его чат закрыт.";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Edit,
     // An empty editor keeps protected history out of egui's clipboard and undo state.
     Replace,
     Delete,
+}
+
+/// What has become of the message since the person began.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Same,
+    /// The connection is back, but it has not told yet what the chat allows.
+    Waits,
+    Gone,
 }
 
 enum EditState {
@@ -88,27 +105,39 @@ impl Change {
         })
     }
 
-    fn current(&self, model: &Model) -> bool {
+    fn found(&self, model: &Model) -> Found {
         if self.scope != model.scope
-            || model.auth != Auth::Authorized
+            || !model.shows_chats()
             || !(model.primary == Some(self.peer) || model.secondary == Some(self.peer))
             || model.dialog(self.peer).is_none()
             || model.group_unavailable(self.peer)
-            || (self.operation == Operation::Edit && !crate::chats::may_copy(model, self.peer))
         {
-            return false;
+            return Found::Gone;
+        }
+        if self.operation == Operation::Edit && !crate::chats::may_copy(model, self.peer) {
+            return match model.waits(self.peer) {
+                Some(Waits::Chat) => Found::Waits,
+                _ => Found::Gone,
+            };
         }
         let Some(t) = model.timelines.get(&self.peer) else {
-            return false;
+            return Found::Gone;
         };
-        t.rows
-            .binary_search_by_key(&self.id.0, |m| m.id.0)
-            .is_ok_and(|i| {
+        let same = match t.rows.binary_search_by_key(&self.id.0, |m| m.id.0) {
+            Ok(i) => {
                 let row = &t.rows[i];
                 Self::eligible(row, self.operation)
                     && row.peer == self.peer
                     && row.text == self.expected
-            })
+            }
+            // The loaded history does not reach so far back any more. The
+            // worker looks at the message before it changes anything.
+            Err(_) => !t.end && t.before.is_none_or(|first| self.id.0 < first.0),
+        };
+        if same { Found::Same } else { Found::Gone }
+    }
+    fn current(&self, model: &Model) -> bool {
+        self.found(model) == Found::Same
     }
     fn pending(&self) -> Option<u64> {
         match self.state {
@@ -117,8 +146,11 @@ impl Change {
         }
     }
 
-    fn command(&mut self, model: &mut Model) -> Option<Command> {
-        if self.pending().is_some() || !self.current(model) {
+    pub(crate) fn command(&mut self, model: &mut Model) -> Option<Command> {
+        if self.pending().is_some()
+            || model.waits_for(self.peer, self.id).is_some()
+            || !self.current(model)
+        {
             return None;
         }
         let (peer, id, expected) = (self.peer, self.id, self.expected.clone());
@@ -205,6 +237,23 @@ pub(crate) fn edit_failed(
     change.fresh = true;
 }
 
+/// The connection is being repaired. What was typed stays, and whatever was on
+/// its way has to be checked before another attempt.
+pub(crate) fn interrupt(m: &mut Model) {
+    let Some(change) = &mut m.change else { return };
+    let saving = matches!(change.state, EditState::Saving(_));
+    if change.pending().is_some() {
+        change.unconfirmed_write |= saving;
+        change.state = EditState::Rejected(if saving {
+            Failure::Unconfirmed
+        } else {
+            Failure::Offline
+        });
+        change.confirmed = false;
+        change.fresh = true;
+    }
+}
+
 /// The window goes with its text. A lock must not take either in silence.
 pub(crate) fn lock(m: &mut Model) {
     let Some(change) = m.change.take() else {
@@ -220,14 +269,52 @@ pub(crate) fn lock(m: &mut Model) {
     }
 }
 
+/// The window goes with its text, and the person has to know it. The new words
+/// of the message, if there are any, can be the ones which were typed here.
+fn lose(m: &mut Model, change: &Change, now: Option<&str>) {
+    let Some(typed) = change.replacement.as_deref().map(str::trim) else {
+        return;
+    };
+    let begun = !typed.is_empty() && typed != change.expected.trim();
+    if begun && now.map(str::trim) != Some(typed) {
+        m.warn(GONE);
+    }
+}
+
+/// The message has gone or may not be read here any more.
+pub(crate) fn lost(m: &mut Model) {
+    if let Some(change) = m.change.take() {
+        lose(m, &change, None);
+    }
+}
+
+/// Telegram tells a message anew. Its row need not be loaded any more.
+pub(crate) fn told(m: &mut Model, row: &Message) {
+    let changed = |change: &mut Change| {
+        (change.peer, change.id) == (row.peer, row.id) && change.expected != row.text
+    };
+    if let Some(change) = m.change.take_if(changed) {
+        lose(m, &change, Some(&row.text));
+    }
+}
+
+fn row_text(m: &Model, change: &Change) -> Option<String> {
+    let t = m.timelines.get(&change.peer)?;
+    let row = t.rows.binary_search_by_key(&change.id.0, |row| row.id.0);
+    Some(t.rows[row.ok()?].text.clone())
+}
+
 // A successful edit is delivered as an ordinary server message. Both that
 // acknowledgement and a concurrent change invalidate the captured revision.
 pub(crate) fn revoke(m: &mut Model) {
-    if m.change
-        .as_ref()
-        .is_some_and(|change| !matches!(change.state, EditState::Ready) && !change.current(m))
-    {
-        m.change = None;
+    let Some(change) = m.change.take() else {
+        return;
+    };
+    if matches!(change.state, EditState::Ready) || change.found(m) != Found::Gone {
+        m.change = Some(change);
+    } else {
+        let now = row_text(m, &change);
+        lose(m, &change, now.as_deref());
     }
 }
 impl Drop for Change {
@@ -247,9 +334,11 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
     let dialog = egui::Id::unique(("change", change.scope, change.peer, change.id));
     let editor = dialog.with("edit");
     let forget = || ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(editor));
-    if !change.current(m) {
+    let found = change.found(m);
+    if found == Found::Gone {
         forget();
-        return;
+        let now = row_text(m, &change);
+        return lose(m, &change, now.as_deref());
     }
     // A deletion, revocation or disconnect can remove the old modal without
     // a cancel click. Never inherit its selection or undo history on reopening.
@@ -280,6 +369,15 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
             ui.colored_label(p.danger, LATE_WRITE);
         }
         let late_warning_height = ui.cursor().top() - warning_top;
+        if found == Found::Waits {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Обновляем чат…");
+            });
+            ui.label("Начатая правка сохранилась. Продолжить можно, когда чат обновится.");
+            cancel = ui.button("Отмена").clicked();
+            return;
+        }
         if change.pending().is_some() {
             let saving = matches!(change.state, EditState::Saving(_));
             ui.horizontal(|ui| {
@@ -388,7 +486,10 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
             } else {
                 "Удалить у меня"
             };
-            ok = ui.add_enabled(rejected || valid, Button::new(action)).clicked();
+            let waits = m.waits_for(change.peer, change.id);
+            let ready = waits.is_none() && (rejected || valid);
+            let button = ui.add_enabled(ready, Button::new(action));
+            ok = Waits::over(waits, button).clicked();
         });
     });
     if ok || cancel || (change.pending().is_none() && result.should_close()) {

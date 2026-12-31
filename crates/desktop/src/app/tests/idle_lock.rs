@@ -12,7 +12,7 @@ fn stand(root: &std::path::Path, seconds: u32) -> Lab {
     lab
 }
 
-fn locked(lab: &mut Lab) -> bool {
+pub(super) fn locked(lab: &mut Lab) -> bool {
     wait_for_slot(lab);
     let locked = lab.app.page == Page::Unlock;
     assert_eq!(locked, lab.app.local.is_none());

@@ -255,8 +255,9 @@ async fn rows_keep_their_marks_and_those_which_nobody_may_find_are_left_out() {
     let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, Ok(answer))])).await;
     c.command(ask(1, None, &Arc::new(()))).await.unwrap();
     let (_, rows, _) = found(events.try_recv().unwrap());
-    assert_eq!(ids(&rows), [20, 19, 18, 20]);
-    assert!(rows[0].message.extra.protected && rows[3].message.extra.protected);
+    // An own message which left at a chosen time is one like the others.
+    assert_eq!(ids(&rows), [20, 19, 18, 16, 20]);
+    assert!(rows[0].message.extra.protected && rows[4].message.extra.protected);
     assert_eq!(rows[1].message.extra.expires, Some(183));
     assert!(!rows[2].message.uncovered().contains("test"));
 }
@@ -294,22 +295,22 @@ async fn the_next_page_begins_behind_the_last_message_of_an_unlisted_chat() {
     c.command(ask(2, Some(next), &lease)).await.unwrap();
     let (request, rows, end) = found(events.try_recv().unwrap());
     assert_eq!((request, ids(&rows), end), (2, vec![8], End::Complete));
-    let mut everywhere = ask(3, None, &lease);
-    if let Command::GlobalSearch { archive, .. } = &mut everywhere {
+    let mut archived = ask(3, None, &lease);
+    if let Command::GlobalSearch { archive, .. } = &mut archived {
         *archive = true;
     }
-    c.command(everywhere).await.unwrap();
+    c.command(archived).await.unwrap();
 
     let seen = seen.borrow();
     let words = seen.iter().all(|r| r.q == "слово" && r.limit == 50);
     assert!(words && seen.iter().all(|r| (r.min_date, r.max_date) == (0, 0)));
-    assert_eq!(seen[0].folder_id, Some(0), "the archive is left out");
+    assert_eq!(seen[0].folder_id, None, "the archive belongs to all chats");
     assert_eq!((seen[0].offset_rate, seen[0].offset_id), (0, 0));
     assert!(matches!(seen[0].offset_peer, e::InputPeer::Empty));
     assert_eq!((seen[1].offset_rate, seen[1].offset_id), (7, 9));
     assert!(matches!(&seen[1].offset_peer, e::InputPeer::Channel(c)
         if (c.channel_id, c.access_hash) == (77, 17)));
-    assert_eq!(seen[2].folder_id, None);
+    assert_eq!(seen[2].folder_id, Some(1));
 }
 
 /// The whole account loop, for pages which once took the account offline.

@@ -372,6 +372,24 @@ fn a_preview_expires_in_a_chat_which_was_never_opened() {
 }
 
 #[test]
+fn a_timer_does_not_wait_for_a_connection() {
+    let mut m = setup();
+    live(&mut m, ends(6, NOW + 10));
+    let mut elsewhere = ends(6, NOW + 10);
+    elsewhere.peer = OTHER;
+    live(&mut m, elsewhere);
+    m.replies.insert(PEER, MessageId(6));
+    m.clock.set(NOW + 10, Instant::now());
+    // Whatever the state is, what is still here has to go in time.
+    m.auth = oblique_telegram::Auth::Offline;
+    assert_eq!(m.expire(), None);
+    assert_eq!(ids(&m), [1, 2, 3, 4, 5]);
+    assert!(m.replies.is_empty());
+    assert_eq!(state(&m, PEER).1, 0);
+    assert_eq!(state(&m, OTHER).0, "");
+}
+
+#[test]
 fn a_message_deleted_before_its_time_does_not_expire_again() {
     let mut m = setup();
     let i = m.indices[&OTHER];

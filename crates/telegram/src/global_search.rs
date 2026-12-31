@@ -33,7 +33,8 @@ impl Page {
     }
 }
 
-/// `archive` adds the chats of the archive to those of the main list.
+/// The archive is only a part of all chats, and `archive` asks for that part.
+/// MawGram, Dialogs::Widget::requestMessages.
 pub(crate) async fn page(
     wire: &Wire,
     names: &mut Names,
@@ -58,7 +59,7 @@ pub(crate) async fn page(
         groups_only: false,
         users_only: false,
         community: None,
-        folder_id: (!archive).then_some(0),
+        folder_id: archive.then_some(1),
         q: query,
         filter: e::MessagesFilter::InputMessagesFilterEmpty,
         min_date: 0,
@@ -88,7 +89,7 @@ pub(crate) async fn page(
         let chat = titles.get(&message.peer)?;
         let lost = chat.group.as_deref().is_some_and(GroupInfo::lost);
         let once = matches!(message.extra.kind, Kind::Once { .. });
-        (!lost && !once && !message.extra.scheduled).then(|| FoundMessage {
+        (!lost && !once).then(|| FoundMessage {
             title: chat.title.clone(),
             message,
         })

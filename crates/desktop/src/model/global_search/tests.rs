@@ -363,10 +363,40 @@ fn a_message_which_can_be_seen_once_is_no_result() {
     };
     m.ingest(SCOPE, Event::Message(once));
     assert_eq!(keys(&m), [(2, 7), (CHANNEL, 3)]);
-    let mut scheduled = message(2, 7, "чай");
-    scheduled.extra.scheduled = true;
-    m.ingest(SCOPE, Event::Message(scheduled));
-    assert_eq!(keys(&m), [(CHANNEL, 3)]);
+}
+
+#[test]
+fn a_break_closes_the_search_and_none_begins_until_the_return() {
+    let mut m = results();
+    let request = search(&mut m, "чай");
+    m.hold();
+    assert!(!m.global_search.is_open() && !m.dialogs.is_empty());
+    m.global_search.open();
+    *m.global_search.query = "чай".into();
+    m.search_everywhere();
+    assert!(
+        m.commands
+            .iter()
+            .all(|command| !matches!(command, Command::GlobalSearch { .. }))
+    );
+    // The answer from before the break is nobody's.
+    answer(
+        &mut m,
+        request,
+        vec![found(1, 3)],
+        GlobalSearchEnd::Complete,
+    );
+    assert_eq!(keys(&m), []);
+}
+
+#[test]
+fn a_found_chat_of_the_archive_opens_from_the_main_list() {
+    let mut m = results();
+    let archived = m.dialogs.iter_mut().find(|d| d.peer == PeerId(2)).unwrap();
+    archived.archived = true;
+    m.open_found((PeerId(2), MessageId(7)));
+    assert_eq!(m.primary, Some(PeerId(2)));
+    assert!(m.timelines[&PeerId(2)].finding);
 }
 
 #[test]

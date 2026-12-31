@@ -94,9 +94,9 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Model, s: &Settings, p: &Palette) -> bo
             });
         });
         ui.weak(if archive {
-            "Все чаты вместе с архивом"
+            "Чаты архива"
         } else {
-            "Все чаты, кроме архива"
+            "Все чаты вместе с архивом"
         });
         ui.horizontal(|ui| {
             let width = ui.available_width() - 62. - ui.spacing().item_spacing.x;

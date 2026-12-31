@@ -11,7 +11,7 @@ use eframe::egui::{
     text::{CCursor, CCursorRange},
     vec2,
 };
-use oblique_telegram::{Auth, Scope};
+use oblique_telegram::Scope;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroizing;
@@ -368,7 +368,7 @@ pub(super) fn button(
     let toggle = icon(ui, Glyph::Emoji, "Эмодзи", opened, p);
     let allowed = ui.is_enabled()
         && ui.input(active_window)
-        && m.auth == Auth::Authorized
+        && m.shows_chats()
         && m.change.is_none()
         && m.guard.pending.is_none()
         && m.details.is_none()
