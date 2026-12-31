@@ -57,9 +57,9 @@ fn description(effect: &Effect) -> String {
     match effect {
         Effect::WebLink { target, redacted } => {
             if *redacted {
-                format!("Ссылка: {target}\nЧасть адреса скрыта")
+                format!("Домен: {target}\nЧасть адреса скрыта")
             } else {
-                format!("Ссылка: {target}")
+                format!("Домен: {target}")
             }
         }
         Effect::HiddenLink => "Ссылка скрыта: нестандартный или чувствительный адрес".into(),
@@ -184,6 +184,12 @@ impl Strip {
             );
             response
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, button.label()));
+            #[cfg(test)]
+            if button.label() == "Открыть" {
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(Id::unique("inline-test-focus"), response.id)
+                });
+            }
             let focused = response.has_focus();
             let hovered = response.hovered()
                 && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| hit.contains(pos)));
@@ -255,7 +261,7 @@ mod tests {
                 target: "https://example.test".into(),
                 redacted: true
             }),
-            "Ссылка: https://example.test\nЧасть адреса скрыта"
+            "Домен: https://example.test\nЧасть адреса скрыта"
         );
     }
 
@@ -330,15 +336,59 @@ mod tests {
         let mut tooltip = false;
         for _ in 0..3 {
             let got = draw(&mut m, &mut settings, vec![], true);
-            tooltip |= got
-                .iter()
-                .any(|(t, _)| t.contains("https://example.test/help"));
+            tooltip |= got.iter().any(|(t, _)| t.contains("https://example.test"));
         }
         assert!(tooltip, "real hover reveals destination");
         assert!(
             m.timelines.get(&peer).unwrap().passive,
             "hover is not a read action"
         );
+        // Real pointer press/release and keyboard activation through the
+        // actual focusable inspection widget must never send a command.
+        m.commands.clear();
+        for pressed in [true, false] {
+            let _ = draw(
+                &mut m,
+                &mut settings,
+                vec![Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                true,
+            );
+        }
+        let focus = ctx
+            .data(|data| data.get_temp::<Id>(Id::unique("inline-test-focus")))
+            .expect("inline widget id");
+        ctx.memory_mut(|mem| mem.request_focus(focus));
+        let _ = draw(&mut m, &mut settings, vec![], true);
+        assert!(ctx.memory(|mem| mem.has_focus(focus)));
+        for key in [egui::Key::Enter, egui::Key::Space] {
+            for pressed in [true, false] {
+                let _ = draw(
+                    &mut m,
+                    &mut settings,
+                    vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    true,
+                );
+            }
+        }
+        assert!(m.commands.iter().all(|c| !matches!(
+            c,
+            oblique_telegram::Command::Send { .. }
+                | oblique_telegram::Command::Read { .. }
+                | oblique_telegram::Command::CopyMessageLink { .. }
+                | oblique_telegram::Command::Typing(_)
+        )));
+        assert!(m.timelines.get(&peer).unwrap().passive);
         let labels = draw(
             &mut m,
             &mut settings,
@@ -348,8 +398,44 @@ mod tests {
         assert!(
             !labels
                 .iter()
-                .any(|(t, _)| t.contains("https://example.test/help"))
+                .any(|(t, _)| t.contains("https://example.test"))
         );
+        settings.theme.streamer.set(crate::streamer::MODE, true);
+        let labels = draw(
+            &mut m,
+            &mut settings,
+            vec![Event::WindowFocused(true)],
+            true,
+        );
+        assert!(
+            !labels
+                .iter()
+                .any(|(t, _)| t == "Открыть" || t.contains("https://example.test"))
+        );
+        settings.theme.streamer.set(crate::streamer::MODE, false);
+        let index = m.dialogs.iter().position(|d| d.peer == peer).unwrap();
+        m.dialogs[index].group = Some(Arc::new(oblique_telegram::GroupInfo::Active(
+            oblique_telegram::GroupDetails {
+                kind: GroupKind::Group,
+                members: Some(3),
+                role: Some(oblique_telegram::GroupRole::Member),
+                protected: false,
+                admin: Box::new([]),
+                personal: Some(oblique_telegram::Limits {
+                    actions: Box::new([GroupAction::ViewMessages]),
+                    until_date: 0,
+                }),
+                defaults: None,
+                community: false,
+            },
+        )));
+        let labels = draw(&mut m, &mut settings, vec![], true);
+        assert!(
+            !labels
+                .iter()
+                .any(|(t, _)| t == "Открыть" || t.contains("https://example.test"))
+        );
+        m.dialogs[index].group = None;
         let row = m
             .timelines
             .get_mut(&peer)
@@ -364,7 +450,7 @@ mod tests {
         assert!(
             !labels
                 .iter()
-                .any(|(t, _)| t == "Открыть" || t.contains("https://example.test/help"))
+                .any(|(t, _)| t == "Открыть" || t.contains("https://example.test"))
         );
         assert_ne!(target, MessageId(0));
     }

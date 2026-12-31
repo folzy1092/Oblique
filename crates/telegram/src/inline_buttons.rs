@@ -26,7 +26,7 @@ impl Keyboard {
                     Button {
                         label: "Открыть".into(),
                         effect: Effect::WebLink {
-                            target: "https://example.test/help".into(),
+                            target: "https://example.test".into(),
                             redacted: true,
                         },
                     },
@@ -169,12 +169,10 @@ fn opaque(part: &str) -> bool {
         || sensitive(part)
 }
 
-/// Project the visually useful destination from a normal HTTP/S URL. This is
-/// intentionally not a URL parser for navigation: no such action exists here.
-/// It denies credentials, odd schemes, encoded segments/invisible controls,
-/// non-ASCII authority, and omits all query/fragment values. Sensitive/opaque
-/// path suffixes are hidden rather than guessed. The retained text is never
-/// executable or passed to an external browser.
+/// Project only a bounded HTTP/S domain suffix, not a navigable URL.
+/// All paths, query/fragment values, port and subdomains are omitted. No
+/// credentials, unusual schemes, non-ASCII authorities or opaque tail labels.
+/// The result is not passed to an external browser.
 fn link(value: &str) -> Effect {
     if value.len() > URL
         || !value.is_ascii()
@@ -204,34 +202,37 @@ fn link(value: &str) -> Effect {
     let (host, port) = authority
         .split_once(':')
         .map_or((authority, None), |(h, p)| (h, Some(p)));
-    if host.is_empty()
-        || host
-            .split('.')
+    if port.is_some_and(|p| p.is_empty() || p.parse::<u16>().is_err()) {
+        return Effect::HiddenLink;
+    }
+    let labels: Vec<_> = host.split('.').collect();
+    if labels.len() < 2
+        || labels
+            .iter()
             .any(|p| p.is_empty() || p.starts_with('-') || p.ends_with('-'))
-        || port.is_some_and(|p| p.is_empty() || p.parse::<u16>().is_err())
+        || !labels
+            .last()
+            .is_some_and(|p| p.bytes().all(|b| b.is_ascii_alphabetic()))
     {
         return Effect::HiddenLink;
     }
-    let remainder = &rest[boundary..];
-    let end = remainder.find(['?', '#']).unwrap_or(remainder.len());
-    let path = &remainder[..end];
-    let mut target = format!("{scheme}://{authority}");
-    let mut redacted = end != remainder.len();
-    for (i, segment) in path.split('/').enumerate() {
-        if i == 0 {
-            continue;
-        }
-        if opaque(segment)
-            || !segment
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b'~'))
-        {
-            redacted = true;
-            break;
-        }
-        target.push('/');
-        target.push_str(segment);
+    // Never project a bearer path, query, fragment, credentials or opaque
+    // subdomain. Without a trusted public-suffix database this is explicitly
+    // a domain suffix, not a verified registrable domain or full origin.
+    let tail = &labels[labels.len() - 2..];
+    if tail.iter().any(|p| {
+        opaque(p)
+            || p.to_ascii_lowercase().starts_with("xn--")
+            || p.bytes().any(|b| b.is_ascii_digit())
+    }) {
+        return Effect::HiddenLink;
     }
+    let target = format!(
+        "{scheme}://{}.{}",
+        tail[0].to_ascii_lowercase(),
+        tail[1].to_ascii_lowercase()
+    );
+    let redacted = labels.len() > 2 || port.is_some() || !matches!(&rest[boundary..], "" | "/");
     Effect::WebLink {
         target: target.into_boxed_str(),
         redacted,
@@ -239,36 +240,43 @@ fn link(value: &str) -> Effect {
 }
 
 fn callback(data: &[u8], password: bool) -> Effect {
-    if password || data.is_empty() || data.len() > 64 {
+    if password {
         return Effect::HiddenCallback;
     }
-    let Ok(value) = std::str::from_utf8(data) else {
+    // Exact, finite human-control vocabulary; no arbitrary suffix, numeric
+    // ID, protocol payload, binary bytes, token or account information.
+    const COMMANDS: &[&[u8]] = &[
+        b"menu",
+        b"next",
+        b"prev",
+        b"previous",
+        b"back",
+        b"cancel",
+        b"yes",
+        b"no",
+        b"help",
+        b"stop",
+        b"skip",
+        b"info",
+        b"settings",
+        b"close",
+        b"more",
+        b"less",
+        b"up",
+        b"down",
+        b"refresh",
+        b"home",
+        b"menu:next",
+        b"menu:back",
+        b"page:next",
+        b"page:prev",
+        b"page:back",
+    ];
+    let Some(command) = COMMANDS.iter().find(|c| **c == data) else {
         return Effect::HiddenCallback;
     };
-    // Only an unambiguous human-control vocabulary may cross the worker
-    // boundary. A syntactically printable random identifier is still opaque.
-    // Unknown bot-specific protocols are explicitly hidden rather than guessed.
-    const WORDS: &[&str] = &[
-        "menu", "next", "prev", "previous", "back", "cancel", "yes", "no", "help", "start", "stop",
-        "confirm", "skip", "info", "settings", "open", "close", "page", "more", "less", "up",
-        "down", "refresh", "list", "select", "home", "search",
-    ];
-    let parts: Vec<_> = value.split(['_', '-', ':', '.', '/', ' ']).collect();
-    if sensitive(value)
-        || parts.len() > 5
-        || !parts
-            .first()
-            .is_some_and(|p| WORDS.contains(&p.to_ascii_lowercase().as_str()))
-        || parts.iter().any(|part| {
-            part.is_empty()
-                || opaque(part)
-                || !(WORDS.contains(&part.to_ascii_lowercase().as_str())
-                    || (part.len() <= 3 && part.bytes().all(|b| b.is_ascii_digit())))
-        })
-    {
-        return Effect::HiddenCallback;
-    }
-    Effect::CallbackCommand(value.into())
+    let text = std::str::from_utf8(command).expect("fixed ASCII control");
+    Effect::CallbackCommand(text.into())
 }
 
 fn button(raw: &t::KeyboardInlineButton) -> Button {
@@ -379,10 +387,10 @@ mod tests {
     #[test]
     fn ordinary_destinations_are_bounded_and_redacted() {
         assert!(
-            matches!(link("https://example.test/help/info"),Effect::WebLink{target,redacted:false} if &*target=="https://example.test/help/info")
+            matches!(link("https://example.test"),Effect::WebLink{target,redacted:false} if &*target=="https://example.test")
         );
         assert!(
-            matches!(link("https://example.test/pages/help?token=private#hidden"),Effect::WebLink{target,redacted:true} if &*target=="https://example.test/pages/help")
+            matches!(link("https://example.test?token=private#hidden"),Effect::WebLink{target,redacted:true} if &*target=="https://example.test")
         );
         assert!(
             matches!(link("https://example.test/login/secret"),Effect::WebLink{target,redacted:true} if &*target=="https://example.test")
@@ -390,7 +398,25 @@ mod tests {
         assert!(
             matches!(link("https://example.test/a%40b"),Effect::WebLink{target,redacted:true} if &*target=="https://example.test")
         );
+        for invite in [
+            "https://t.me/+Alpha",
+            "https://t.me/joinchat/Alpha",
+            "https://example.test/shortbearer",
+            "https://privatealpha.example.test/",
+        ] {
+            let expected = if invite.contains("t.me") {
+                "https://t.me"
+            } else {
+                "https://example.test"
+            };
+            assert!(
+                matches!(link(invite),Effect::WebLink{target,redacted:true} if &*target==expected)
+            );
+        }
         for value in [
+            "https://secret123.test",
+            "https://xn--hidden.test",
+            "https://127.0.0.1",
             "javascript:alert(1)",
             "https://a@evil.test/",
             "https://a.test/\nabc",
@@ -407,8 +433,15 @@ mod tests {
         assert!(
             matches!(callback(b"menu:next",false),Effect::CallbackCommand(c) if &*c=="menu:next")
         );
+        assert!(
+            matches!(callback(b"page:next",false),Effect::CallbackCommand(c) if &*c=="page:next")
+        );
         for data in [
             b"menu:next".as_slice(),
+            b"confirm:123",
+            b"select:777",
+            b"page:123",
+            b"menu:yes:next",
             b"auth:secret",
             b"secret-token",
             b"token=abc",
@@ -427,7 +460,7 @@ mod tests {
     #[test]
     fn typed_projection_hides_auth_copy_and_sensitive_message() {
         let mut m = message(vec![row(vec![
-            raw(url("https://example.test/help"), " Help"),
+            raw(url("https://example.test"), " Help"),
             raw(
                 t::InlineButtonTypeUrlAuth {
                     fwd_text: Some("private".into()),
@@ -473,10 +506,7 @@ mod tests {
 
     #[test]
     fn actual_message_extra_carries_and_accounts_safe_keyboard() {
-        let mut m = message(vec![row(vec![raw(
-            url("https://example.test/help"),
-            "Open",
-        )])]);
+        let mut m = message(vec![row(vec![raw(url("https://example.test"), "Open")])]);
         let (extra, _) = crate::content::extra(&m);
         assert!(extra.inline.is_some());
         assert!(extra.heap_bytes() >= extra.inline.as_ref().unwrap().heap_bytes());
