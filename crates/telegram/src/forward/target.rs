@@ -7,7 +7,7 @@
 use grammers_client::tl::{enums as e, types as t};
 
 use super::source::Fresh;
-use crate::{GroupAction, GroupInfo, GroupKind, GroupRole, Kind};
+use crate::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Kind};
 
 /// Why nothing goes to the chosen chat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +70,52 @@ pub(crate) fn person(
     }
 }
 
+impl GroupInfo {
+    /// Why this chat surely takes no messages of these kinds, as far as the
+    /// chat list knows. Partial information stops nothing here, because the
+    /// worker reads everything again.
+    #[must_use]
+    pub fn refuses<'a>(&self, kinds: impl IntoIterator<Item = &'a Kind>) -> Option<TargetBar> {
+        let details = match self {
+            Self::Active(details) => details,
+            Self::Partial => return None,
+            _ => return Some(TargetBar::Closed),
+        };
+        match withheld(details) {
+            Err(bar) => Some(bar),
+            Ok(barred) => {
+                let missing = kinds.into_iter().map(needed).find(|n| barred.contains(n));
+                missing.map(TargetBar::Right)
+            }
+        }
+    }
+}
+
+/// What this account may not send there.
+fn withheld(details: &GroupDetails) -> Result<Vec<GroupAction>, TargetBar> {
+    let owner = details.role == Some(GroupRole::Owner);
+    match details.kind {
+        GroupKind::Forum => Err(TargetBar::Topics),
+        GroupKind::Community => Err(TargetBar::Unknown),
+        GroupKind::Broadcast => {
+            let post = GroupAction::PostMessages;
+            if owner || details.admin.contains(&post) {
+                Ok(vec![])
+            } else {
+                Err(TargetBar::Right(post))
+            }
+        }
+        GroupKind::Group | GroupKind::Supergroup | GroupKind::Gigagroup => {
+            if owner || details.role == Some(GroupRole::Admin) {
+                return Ok(vec![]);
+            }
+            let limits = [&details.personal, &details.defaults];
+            let actions = limits.into_iter().flatten().flat_map(|l| &l.actions);
+            Ok(actions.copied().collect())
+        }
+    }
+}
+
 /// `now` is Telegram's clock. While it is not known, only the server can tell
 /// how long the slow mode lasts.
 pub(crate) fn room(
@@ -90,23 +136,13 @@ pub(crate) fn room(
         GroupInfo::Partial => return Err(TargetBar::Unknown),
         _ => return Err(TargetBar::Closed),
     };
-    let owner = details.role == Some(GroupRole::Owner);
-    match details.kind {
-        GroupKind::Forum => return Err(TargetBar::Topics),
-        GroupKind::Community => return Err(TargetBar::Unknown),
-        GroupKind::Broadcast => {
-            let post = GroupAction::PostMessages;
-            return if owner || details.admin.contains(&post) {
-                Ok(Target::Channel)
-            } else {
-                Err(TargetBar::Right(post))
-            };
-        }
-        GroupKind::Group | GroupKind::Supergroup | GroupKind::Gigagroup => (),
+    let barred = withheld(&details)?;
+    if details.kind == GroupKind::Broadcast {
+        return Ok(Target::Channel);
     }
-    if owner || details.role == Some(GroupRole::Admin) {
+    if matches!(details.role, Some(GroupRole::Owner | GroupRole::Admin)) {
         return Ok(Target::Group {
-            barred: vec![],
+            barred,
             slow: false,
         });
     }
@@ -122,11 +158,7 @@ pub(crate) fn room(
             return Err(TargetBar::Wait(left as u32));
         }
     }
-    let limits = [details.personal, details.defaults].into_iter().flatten();
-    Ok(Target::Group {
-        barred: limits.flat_map(|limits| limits.actions).collect(),
-        slow,
-    })
+    Ok(Target::Group { barred, slow })
 }
 
 impl Target {

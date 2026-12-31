@@ -67,6 +67,9 @@ impl Fresh {
         };
         let (extra, _) = content::extra(&raw);
         let same = match known {
+            // Telegram has only confirmed this own text and not shown it yet.
+            // Until somebody edits it, it is what this account has sent.
+            Known::Mark(0) => edited(&raw).is_none(),
             Known::Mark(mark) => extra.mark == mark,
             Known::Edited(date) => edited(&raw) == date,
         };
@@ -86,20 +89,32 @@ impl Fresh {
     /// Whether the copy can leave out whose message it is. MawGram offers it for
     /// a rich page only with Premium.
     pub(crate) fn hides(&self) -> bool {
-        self.raw.rich_message.is_none()
+        !self.extra.rich
+    }
+}
+
+impl Extra {
+    /// Why this message is not forwarded, as far as its row can say. The worker
+    /// looks at the message itself before it writes.
+    #[must_use]
+    pub fn bar(&self) -> Option<SourceBar> {
+        let bar = kept(&self.kind);
+        let protected = self.protected.then_some(SourceBar::Protected);
+        let timer = self.expires.map(|_| SourceBar::Timer);
+        bar.or(protected).or(timer)
     }
 }
 
 /// Without a wildcard, so that a new kind needs a decision.
-fn barred(m: &t::Message, extra: &Extra) -> Option<SourceBar> {
-    match extra.kind {
-        Kind::Once { .. } => return Some(SourceBar::Once),
-        Kind::Paid => return Some(SourceBar::Paid),
+fn kept(kind: &Kind) -> Option<SourceBar> {
+    Some(match kind {
+        Kind::Once { .. } => SourceBar::Once,
+        Kind::Paid => SourceBar::Paid,
         // A live video belongs to a story.
-        Kind::Story | Kind::Stream => return Some(SourceBar::Story),
-        Kind::Unavailable => return Some(SourceBar::Unavailable),
-        Kind::Call(_) | Kind::Service(_) => return Some(SourceBar::Service),
-        Kind::Empty | Kind::Unsupported => return Some(SourceBar::Unknown),
+        Kind::Story | Kind::Stream => SourceBar::Story,
+        Kind::Unavailable => SourceBar::Unavailable,
+        Kind::Call(_) | Kind::Service(_) => SourceBar::Service,
+        Kind::Empty | Kind::Unsupported => SourceBar::Unknown,
         Kind::Text
         | Kind::Photo
         | Kind::Video { .. }
@@ -120,10 +135,13 @@ fn barred(m: &t::Message, extra: &Extra) -> Option<SourceBar> {
         | Kind::Game { .. }
         | Kind::Invoice { .. }
         | Kind::Giveaway
-        | Kind::GiveawayResults => (),
-    }
-    if extra.protected {
-        Some(SourceBar::Protected)
+        | Kind::GiveawayResults => return None,
+    })
+}
+
+fn barred(m: &t::Message, extra: &Extra) -> Option<SourceBar> {
+    if let Some(bar) = extra.bar() {
+        Some(bar)
     } else if m.ttl_period.is_some() {
         Some(SourceBar::Timer)
     } else {

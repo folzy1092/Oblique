@@ -4,6 +4,7 @@ use super::super::every_message::{audio, document, file_name, photo, sticker, vi
 use super::super::profile::{about_channel, about_group, channel_reply, group_reply, members};
 use super::*;
 use crate::GroupAction::{self, *};
+use crate::GroupInfo;
 use crate::TargetBar::{self, *};
 use crate::forward::source::{Fresh, Known};
 use crate::forward::target::{Target, room};
@@ -346,6 +347,10 @@ fn each_kind_of_message_needs_its_own_right() {
                 *place = rights(limit);
             });
             let target = room(&chat, &full, None).unwrap();
+            // The chat list tells the same without asking.
+            let listed = GroupInfo::project(&chat);
+            let kinds = || rows.iter().map(|(_, row)| &row.extra.kind);
+            assert_eq!(listed.refuses(kinds()), missing.map(Right));
             for (needed, row) in &rows {
                 let expected = if missing == Some(*needed) {
                     Err(Right(*needed))
@@ -370,6 +375,8 @@ fn each_kind_of_message_needs_its_own_right() {
                 rows.iter()
                     .all(|(_, row)| target.takes(std::slice::from_ref(row)).is_ok())
             );
+            let kinds = rows.iter().map(|(_, row)| &row.extra.kind);
+            assert_eq!(GroupInfo::project(&chat).refuses(kinds), None);
         }
     }
     // One which came through a bot needs a second right.
@@ -380,6 +387,36 @@ fn each_kind_of_message_needs_its_own_right() {
     assert_eq!(target.takes(&[fresh(own(GROUP, 20))]), Ok(()));
     let both = [fresh(own(GROUP, 19)), fresh(inline)];
     assert_eq!(target.takes(&both), Err(Right(SendInline)));
+}
+
+#[test]
+fn the_chat_list_greys_out_only_what_is_certain() {
+    let words = [crate::Kind::Text];
+    let about = |chat: e::Chat| GroupInfo::project(&chat).refuses(&words);
+    let post = |c: &mut t::Channel| {
+        broadcast(c);
+        c.admin_rights = admin(|r| r.post_messages = true);
+    };
+    for (chat, bar) in [
+        (channel(|_| {}), None),
+        (channel(broadcast), Some(Right(PostMessages))),
+        (channel(post), None),
+        (channel(|c| c.forum = true), Some(Topics)),
+        (channel(|c| c.left = true), Some(Closed)),
+        (group(|c| c.deactivated = true), Some(Closed)),
+        (
+            channel(|c| c.restriction_reason = Some(vec![])),
+            Some(Closed),
+        ),
+        // The worker finds out.
+        (channel(|c| c.monoforum = true), None),
+        (channel(|c| c.min = true), None),
+        (channel(|c| c.send_paid_messages_stars = Some(3)), None),
+        (channel(|c| c.slowmode_enabled = true), None),
+    ] {
+        assert_eq!(about(chat), bar);
+    }
+    assert_eq!(GroupInfo::Migrated.refuses(&words), Some(Closed));
 }
 
 fn fresh(raw: t::Message) -> Fresh {

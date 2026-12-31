@@ -41,6 +41,8 @@ pub struct Extra {
     /// The message also has buttons, or a page which nobody can see here. They
     /// would go along with a forward.
     pub more: bool,
+    /// The message is a page of its own, and every copy says whose it is.
+    pub rich: bool,
 }
 
 /// What the chat list has to know about the message which its preview shows.
@@ -666,6 +668,7 @@ pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
         mark: 0,
         album: m.grouped_id,
         more: buttons || m.rich_message.is_some() || actions::hides_page(m),
+        rich: m.rich_message.is_some(),
     };
     extra.mark = forward::source::mark(m, &extra);
     (extra, text)

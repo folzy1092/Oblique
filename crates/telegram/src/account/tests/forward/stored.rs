@@ -346,6 +346,10 @@ async fn a_retry_after_a_restart_asks_for_the_rest_with_the_same_random_ids() {
         Ok(receipts(&[(ids[1], 33)]))
     });
     let mut c = connected(&a, script).await;
+    // Only the key of the source is not on the disk yet.
+    c.wire.session.checkpoint(vault.as_ref()).unwrap();
+    let source = [channel(|c| c.access_hash = Some(18))];
+    chats::cache(&c.wire, &[], &source).await.unwrap();
     let ticket = Arc::new(());
     let result = c.command(of_channel(&shown, &ticket)).await;
     assert_eq!(result, Err(Failure::Unconfirmed));
@@ -372,7 +376,8 @@ async fn a_retry_after_a_restart_asks_for_the_rest_with_the_same_random_ids() {
         }
         trace.set(true);
         let f = f::messages::ForwardMessages::from_boxed_bytes(&bytes).unwrap();
-        assert!(matches!(f.from_peer, e::InputPeer::Channel(c) if c.channel_id == 99));
+        assert!(matches!(f.from_peer, e::InputPeer::Channel(c)
+            if (c.channel_id, c.access_hash) == (99, 18)));
         assert!(matches!(f.to_peer, e::InputPeer::User(u) if u.user_id == 7));
         assert_eq!(
             (f.id, &f.random_id),

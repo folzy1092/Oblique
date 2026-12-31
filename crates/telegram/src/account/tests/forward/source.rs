@@ -3,7 +3,7 @@
 //! take everything, so nothing else can be the reason.
 use super::super::every_message::{audio, document, kinds, photo, reason, service, video, with};
 use super::*;
-use crate::SourceBar::*;
+use crate::SourceBar::{self, *};
 use crate::content::{self, Restriction};
 use e::{MessageAction as S, MessageMedia as M};
 
@@ -92,6 +92,11 @@ async fn every_kind_of_message_goes_or_is_itself_the_reason() {
     }
     for (case, (raw, bar)) in cases.into_iter().enumerate() {
         let raw = in_group(raw);
+        // The window has the row alone, which knows no price and no odd timer.
+        let shown = content::extra(&raw).0.bar();
+        let hidden = matches!(bar, Some(Paid)) && raw.media.is_none();
+        let silent = hidden || raw.ttl_period == Some(0);
+        assert_eq!(shown, bar.filter(|_| !silent), "{case}");
         let expected = bar.map_or(Ok(()), |bar| {
             Err(ForwardStop::Message(MessageId(raw.id), bar))
         });
@@ -103,6 +108,7 @@ async fn every_kind_of_message_goes_or_is_itself_the_reason() {
             ..service(action)
         };
         let row = chats::project(line.clone().into(), None).unwrap().unwrap();
+        assert_eq!(row.extra.bar(), Some(Service));
         let command = order(GROUP, vec![row.seen()], ME);
         let asked = asked(command, vec![found(GROUP, vec![line.into()])], usize::MAX).await;
         let expected = ForwardStop::Message(MessageId(30), Service);
@@ -420,12 +426,34 @@ async fn a_message_which_has_changed_meanwhile_stays() {
     now.message.push('!');
     let gone = ForwardStop::Message(MessageId(20), Changed);
     assert_eq!(changed(own(GROUP, 20), now).await, Err(gone));
-    // A row which the server has not described yet has no mark.
-    let rows = vec![Seen {
+}
+
+#[tokio::test]
+async fn an_own_text_goes_as_soon_as_telegram_has_confirmed_it() {
+    // Nothing has described the row yet, so it has no mark.
+    let row = Seen {
         id: MessageId(20),
         mark: 0,
-    }];
-    let reads = vec![found(GROUP, vec![own(GROUP, 20).into()])];
-    let asked = asked(order(GROUP, rows, ME), reads, usize::MAX).await;
-    assert_eq!(asked.passed(), Err(gone));
+    };
+    type Change = fn(&mut t::Message);
+    let cases: [(Change, Option<SourceBar>); 5] = [
+        (|_| (), None),
+        // The link in it has got its page.
+        (
+            |m| m.media = Some(linked(page("https://example.org", None), false)),
+            None,
+        ),
+        (|m| (m.edit_date, m.edit_hide) = (Some(5), true), None),
+        // Another device has edited it, and nobody has seen that here.
+        (|m| m.edit_date = Some(5), Some(Changed)),
+        (|m| m.noforwards = true, Some(Protected)),
+    ];
+    for (case, (change, bar)) in cases.into_iter().enumerate() {
+        let mut now = own(GROUP, 20);
+        change(&mut now);
+        let reads = vec![found(GROUP, vec![now.into()])];
+        let asked = asked(order(GROUP, vec![row], ME), reads, usize::MAX).await;
+        let expected = bar.map_or(Ok(()), |bar| Err(ForwardStop::Message(row.id, bar)));
+        assert_eq!(asked.passed(), expected, "{case}");
+    }
 }
