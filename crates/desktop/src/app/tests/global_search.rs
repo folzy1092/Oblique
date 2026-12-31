@@ -658,6 +658,25 @@ fn a_result_makes_the_second_chat_the_active_one() {
 }
 
 #[test]
+fn the_button_in_the_rail_leads_to_the_field_which_is_shown() {
+    for open in [false, true] {
+        let (_dir, mut lab) = if open { results() } else { fixture() };
+        let navigation = &mut lab.app.settings.theme.navigation;
+        let mut saved = serde_json::to_value(*navigation).unwrap();
+        saved["main"] = serde_json::json!(["Chats", "Search"]);
+        *navigation = serde_json::from_value(saved).unwrap();
+        lab.draw(vec![]);
+        tab_to(&mut lab, "Поиск диалога");
+        let button = lab.ctx.memory(|memory| memory.focused()).unwrap();
+        let place = lab.ctx.read_response(button).unwrap().rect.center();
+        click_at(&mut lab, place);
+        lab.draw(vec![]);
+        let list = crate::chat_keys::list_id(lab.app.model.scope);
+        assert_eq!((typing(&lab), focused(&lab, list)), (open, !open));
+    }
+}
+
+#[test]
 fn the_stand_answers_from_what_is_loaded() {
     let (_dir, mut lab) = fixture();
     lab.app.model.offline_fixture = true;

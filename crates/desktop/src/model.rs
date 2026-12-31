@@ -502,6 +502,8 @@ pub struct Model {
     pub(crate) take_focus: Option<PeerId>,
     /// It has got the focus from there, and nobody has written in it yet.
     pub(crate) lent_focus: Option<PeerId>,
+    /// The next frame puts the cursor into the field above the list.
+    pub(crate) find_chat: bool,
     pairs: paired_drafts::Pairs,
     pub send_requested: HashMap<PeerId, Sending>,
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
@@ -597,6 +599,7 @@ impl Model {
             next_sends: Default::default(),
             take_focus: None,
             lent_focus: None,
+            find_chat: false,
             pairs: Default::default(),
             send_requested: HashMap::new(),
             draft_versions: HashMap::new(),

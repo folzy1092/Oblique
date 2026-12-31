@@ -419,6 +419,9 @@ impl Navigation {
 
 pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
     let mut nav = Navigation::default();
+    if std::mem::take(&mut m.find_chat) {
+        focus_search(ctx, m);
+    }
     // Revocation removes the editor even when it had focus. Do not keep
     // an invisible search layer that consumes the next Escape.
     for peer in [m.primary, m.secondary].into_iter().flatten() {

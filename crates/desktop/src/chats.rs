@@ -446,7 +446,10 @@ fn rail(ui: &mut Ui, m: &mut Model, p: Palette, s: &mut Settings) -> Option<Rout
                         route = Some(Route::Save);
                     }
                     Item::Search => {
-                        ui.memory_mut(|mem| mem.request_focus(chat_keys::list_id(m.scope)))
+                        // The field appears after this click, which would take
+                        // the cursor out of it.
+                        m.find_chat = true;
+                        ui.ctx().request_repaint();
                     }
                 }
             }
