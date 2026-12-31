@@ -28,6 +28,7 @@ mod channel_updates;
 mod chat_removal;
 mod common_updates;
 mod login;
+mod message_delete;
 mod recovery;
 pub(crate) use login::LoginControl;
 
@@ -118,6 +119,7 @@ struct Connected<'a> {
     restrictions: chats::PrivateRestrictions,
     calls: crate::calls::Monitor,
     targets: Targets,
+    deletions: message_delete::Deletions,
     reads: ReadBarrier,
     last_sync: Instant,
     dirty: bool,
@@ -616,6 +618,7 @@ impl<'a> Connected<'a> {
             restrictions: Default::default(),
             calls: Default::default(),
             targets: Targets::default(),
+            deletions: Default::default(),
             reads: ReadBarrier::default(),
             last_sync: Instant::now(),
             dirty: false,
@@ -708,6 +711,7 @@ impl<'a> Connected<'a> {
         if state != Auth::Authorized {
             self.reads = ReadBarrier::default();
             self.targets = Targets::default();
+            self.deletions = Default::default();
             self.cursors = Default::default();
             self.contacts = Default::default();
             self.groups = Default::default();
@@ -827,6 +831,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Mute(..)
                     | crate::FailureScope::UnreadMark(..)
                     | crate::FailureScope::Removal(..)
+                    | crate::FailureScope::DeletionOffer(..)
                     | crate::FailureScope::PeerDialog(..)
                     | crate::FailureScope::GroupCreation(..)
                     | crate::FailureScope::ChannelCreation(..)
@@ -1496,7 +1501,7 @@ impl<'a> Connected<'a> {
                 self.targets
                     .delete_for_me(&self.wire, peer, id, expected)
                     .await?;
-                if let Some(row) = self.folder_metadata.deleted(peer, id.0)
+                if let Some(row) = self.folder_metadata.deleted(peer, &[id.0])
                     && self.folders_requested
                 {
                     self.account.emit(Event::FolderMetadata(vec![row])).await?;
@@ -1506,6 +1511,16 @@ impl<'a> Connected<'a> {
                     ids: vec![id],
                 }
             }
+            Command::CheckDeletion {
+                request,
+                peer,
+                ref ids,
+                ref ticket,
+            } => Event::DeletionOffer {
+                request,
+                peer,
+                result: Ok(self.check_deletion(peer, ids, ticket).await?),
+            },
             Command::PinDialog { peer, pinned } => actions::pin(&self.wire, peer, pinned).await?,
             Command::Mute {
                 request,

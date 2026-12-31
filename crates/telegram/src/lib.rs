@@ -40,9 +40,11 @@ pub use group_create::{
 };
 pub use group_invite::{GroupInvitation, InviteRefusal, Invited, SHOWN_MESSAGES, invite_portion};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
+mod message_delete;
 mod message_link;
 pub use headers::{Answered, Headers, Reply, Target};
 pub use link::Link;
+pub use message_delete::{DeletionOffer, Reach};
 pub use message_link::MessageLink;
 pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
@@ -76,6 +78,7 @@ mod unread_mark;
 mod vault;
 mod wire;
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -239,6 +242,9 @@ pub const FOLDER_CHATS: usize = 100;
 
 /// The most messages of one `Command::Answered`.
 pub const ANSWERED: usize = 100;
+
+/// The most messages of one `Command::CheckDeletion`, as in MawGram.
+pub const DELETED_AT_ONCE: usize = 100;
 
 /// This interface is for trusted native UI actions. Do not deserialize untrusted
 /// links, plugin input, or chat contents as commands.
@@ -433,6 +439,15 @@ pub enum Command {
         id: MessageId,
         expected: String,
     },
+    /// Read these messages of one chat and tell for whom they can go. Nothing is
+    /// deleted. At most `DELETED_AT_ONCE`, each of them once. A dropped ticket
+    /// stops a command which is still waiting.
+    CheckDeletion {
+        request: u64,
+        peer: PeerId,
+        ids: Box<[MessageId]>,
+        ticket: std::sync::Weak<()>,
+    },
     PinDialog {
         peer: PeerId,
         pinned: bool,
@@ -624,6 +639,14 @@ pub enum Event {
         request: u64,
         peer: PeerId,
         result: Result<bool, Failure>,
+    },
+    /// The answer to one `Command::CheckDeletion`. `Failure::Changed` means that
+    /// none of these messages is there any more, or that they belong elsewhere.
+    /// Those which are gone have already come with `Deleted`.
+    DeletionOffer {
+        request: u64,
+        peer: PeerId,
+        result: Result<DeletionOffer, Failure>,
     },
     DialogPinned {
         peer: PeerId,
@@ -1287,6 +1310,7 @@ pub enum FailureScope {
     Mute(u64, PeerId),
     UnreadMark(u64, PeerId),
     Removal(u64, PeerId),
+    DeletionOffer(u64, PeerId),
     Contacts(u64),
     Profile(PeerId, u64),
     PeerDialog(u64),
@@ -1367,6 +1391,11 @@ impl FailureScope {
                 result: Err(error),
             },
             Self::Removal(request, peer) => Event::ChatRemoved {
+                request,
+                peer,
+                result: Err(error),
+            },
+            Self::DeletionOffer(request, peer) => Event::DeletionOffer {
                 request,
                 peer,
                 result: Err(error),
@@ -1453,6 +1482,9 @@ impl Event {
             | Self::ChatRemoved {
                 result: Err(error), ..
             }
+            | Self::DeletionOffer {
+                result: Err(error), ..
+            }
             | Self::Profile {
                 result: Err(error), ..
             }
@@ -1488,6 +1520,7 @@ impl Command {
             Self::Mute { request, peer, .. } => FailureScope::Mute(request, peer),
             Self::MarkUnread { request, peer, .. } => FailureScope::UnreadMark(request, peer),
             Self::RemoveChat { request, peer, .. } => FailureScope::Removal(request, peer),
+            Self::CheckDeletion { request, peer, .. } => FailureScope::DeletionOffer(request, peer),
             Self::Contacts { request } => FailureScope::Contacts(request),
             Self::Profile { peer, request, .. } => FailureScope::Profile(peer, request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
@@ -1643,6 +1676,15 @@ impl Command {
                 ..
             } => *request > 0 && id.0 > 0 && valid_text(expected),
             Self::DeleteForMe { id, expected, .. } => id.0 > 0 && valid_text(expected),
+            Self::CheckDeletion {
+                request, peer, ids, ..
+            } => {
+                *request > 0
+                    && peer.0 != 0
+                    && (1..=DELETED_AT_ONCE).contains(&ids.len())
+                    && ids.iter().all(|id| id.0 > 0)
+                    && ids.iter().collect::<HashSet<_>>().len() == ids.len()
+            }
             Self::History {
                 request, before, ..
             } => *request > 0 && before.is_none_or(|id| id.0 > 0),

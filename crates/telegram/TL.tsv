@@ -723,7 +723,7 @@ layer	kind	symbol	id	consumer
 233	rpc	help.getAppConfig	61e3f854	binding only
 233	rpc	help.getAppUpdate	522d5a7d	binding only
 233	rpc	help.getCdnConfig	52029342	binding only
-233	rpc	help.getConfig	c4f9186b	binding only
+233	rpc	help.getConfig	c4f9186b	account/message_delete.rs
 233	rpc	help.getCountriesList	735787a8	binding only
 233	rpc	help.getDeepLinkInfo	3fedc75f	binding only
 233	rpc	help.getInviteText	4d392343	binding only

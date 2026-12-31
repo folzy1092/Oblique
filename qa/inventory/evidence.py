@@ -122,6 +122,9 @@ def progress(features, project):
            "own membership only after a confirmation, owners refused, scripted replies, no live acceptance")
     record("RPC.api.messages.deleteHistory", "crates/telegram/src/account/chat_removal.rs",
            "one private chat for this account only after a confirmation, scripted replies, no live acceptance")
+    record("RPC.api.help.getConfig", "crates/telegram/src/account/message_delete.rs",
+           "limits for deleting on both sides, once for each connection, also the clock of a QR login in "
+           "crates/telegram/src/auth.rs, scripted replies only")
     record("RPC.api.contacts.getContacts", "crates/telegram/src/contacts.rs",
            "read-only list in memory, search and opening a chat, scripted replies, no live acceptance")
     record("RPC.api.contacts.resolveUsername", "crates/telegram/src/people_search.rs",

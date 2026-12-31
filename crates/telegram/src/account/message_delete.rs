@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Look at messages before they are deleted (OB-DELETE-BOTH-01). In private
+//! chats and ordinary groups a request names only numbers and no chat, so every
+//! message is read first and has to belong to the chat of the question.
+use std::collections::HashSet;
+use std::pin::Pin;
+use std::sync::Weak;
+
+use grammers_client::tl::{RemoteCall, types as t};
+use grammers_session::types::{PeerKind, PeerRef};
+use zeroize::Zeroize;
+
+use super::chat_removal::{confirmed, only};
+use super::*;
+use crate::message_delete::{Place, Revocation, offer};
+use crate::notify_defaults::PATIENCE;
+use crate::{DeletionOffer, GroupInfo};
+
+#[derive(Default)]
+pub(super) struct Deletions {
+    /// Asked once for each connection.
+    limits: Option<Revocation>,
+}
+
+/// The messages as they are now, with the people and chats around them.
+struct Look {
+    messages: Vec<e::Message>,
+    users: Vec<e::User>,
+    chats: Vec<e::Chat>,
+}
+
+/// Nothing depends on these answers yet, so a slow or odd one refuses only this
+/// request instead of dropping the connection. Unlike `mute_change::read` this
+/// accepts a flag which is unknown here: a message may have one.
+async fn read<R: RemoteCall + Identifiable>(
+    wire: &Wire,
+    request: &R,
+) -> Result<R::Return, Failure> {
+    let answer = tokio::time::timeout(PATIENCE, wire.invoke(request)).await;
+    match answer.map(|answer| answer.map_err(Failure::from)) {
+        Err(_) | Ok(Err(Failure::Timeout | Failure::Protocol)) => Err(Failure::Server),
+        Ok(answer) => answer,
+    }
+}
+
+fn is_channel(target: PeerRef) -> bool {
+    target.id.kind() == PeerKind::Channel
+}
+
+impl Connected<'_> {
+    /// Boxed here to keep the stack small which every other command needs.
+    pub(super) fn check_deletion<'b>(
+        &'b mut self,
+        peer: PeerId,
+        ids: &'b [MessageId],
+        ticket: &'b Weak<()>,
+    ) -> Pin<Box<dyn Future<Output = Result<DeletionOffer, Failure>> + 'b>> {
+        Box::pin(self.check(peer, ids, ticket))
+    }
+
+    async fn check(
+        &mut self,
+        peer: PeerId,
+        ids: &[MessageId],
+        ticket: &Weak<()>,
+    ) -> Result<DeletionOffer, Failure> {
+        if self.groups.unavailable(peer) {
+            return Err(Failure::UnknownPeer);
+        }
+        let target = chats::resolve(&self.wire, peer).await?;
+        // Tell a wait which is known already before the person decides.
+        let write = if is_channel(target) {
+            f::channels::DeleteMessages::CONSTRUCTOR_ID
+        } else {
+            f::messages::DeleteMessages::CONSTRUCTOR_ID
+        };
+        self.wire.limits.check(write, None)?;
+        confirmed(ticket).await?;
+        let limits = self.revocation().await?;
+        let ids: Vec<_> = ids.iter().map(|id| id.0).collect();
+        let mut look = self.look(peer, target, &ids).await?;
+        let gone = look.take_gone();
+        if !gone.is_empty() {
+            self.gone(peer, gone).await?;
+        }
+        if look.messages.is_empty() {
+            return Err(Failure::Changed);
+        }
+        let place = self.place(peer, target, &look).await?;
+        let now = self.mutes.server(Instant::now()).ok_or(Failure::Server)?;
+        Ok(offer(&look.messages, place, limits, now))
+    }
+
+    /// The limits of Telegram, and its time in `mutes`.
+    async fn revocation(&mut self) -> Result<Revocation, Failure> {
+        if self.mutes.server(Instant::now()).is_none() {
+            let state = read(&self.wire, &f::updates::GetState {}).await?;
+            let e::updates::State::State(state) = state;
+            self.mutes.observe_server(state.date, Instant::now());
+        }
+        if let Some(limits) = self.deletions.limits {
+            return Ok(limits);
+        }
+        let config = read(&self.wire, &f::help::GetConfig {}).await?;
+        let e::Config::Config(mut config) = config;
+        config.autologin_token.zeroize();
+        let limits = Revocation {
+            private: config.revoke_pm_time_limit,
+            group: config.revoke_time_limit,
+            inbox: config.revoke_pm_inbox,
+        };
+        self.deletions.limits = Some(limits);
+        Ok(limits)
+    }
+
+    /// Every message has to come back once and from this chat, or none counts.
+    async fn look(&self, peer: PeerId, target: PeerRef, ids: &[i32]) -> Result<Look, Failure> {
+        let id = ids.iter().map(|&id| t::InputMessageId { id }.into());
+        let id = id.collect();
+        let answer = if is_channel(target) {
+            let channel = target.into();
+            read(&self.wire, &f::channels::GetMessages { channel, id }).await?
+        } else {
+            read(&self.wire, &f::messages::GetMessages { id }).await?
+        };
+        let look = match answer {
+            e::messages::Messages::Messages(m) => Look::new(m.messages, m.users, m.chats),
+            e::messages::Messages::Slice(m) => Look::new(m.messages, m.users, m.chats),
+            e::messages::Messages::ChannelMessages(m) if is_channel(target) => {
+                Look::new(m.messages, m.users, m.chats)
+            }
+            _ => return Err(Failure::Changed),
+        };
+        let mut open: HashSet<_> = ids.iter().copied().collect();
+        for row in &look.messages {
+            let (owner, id) = chats::row_key(row);
+            // Only an empty row may leave its chat out.
+            let here = owner.is_none_or(|owner| chats::peer_id(owner) == Ok(peer));
+            if !here || !open.remove(&id) {
+                return Err(Failure::Changed);
+            }
+        }
+        if open.is_empty() {
+            Ok(look)
+        } else {
+            Err(Failure::Changed)
+        }
+    }
+
+    async fn place(&self, peer: PeerId, target: PeerRef, look: &Look) -> Result<Place, Failure> {
+        if self.wire.session.owner()?.ok_or(Failure::Identity)? == peer.0 {
+            return Ok(Place::Saved);
+        }
+        if target.id.kind() == PeerKind::User {
+            if let Some(place) = Place::private(peer.0, &look.users) {
+                return Ok(place);
+            }
+            let id = vec![target.into()];
+            let users = read(&self.wire, &f::users::GetUsers { id }).await?;
+            return Place::private(peer.0, &users).ok_or(Failure::Unsupported);
+        }
+        let info = match only(&look.chats, target.id) {
+            Some(info) if info != GroupInfo::Partial => info,
+            _ => {
+                let info = self.group_now(target).await?;
+                info.ok_or(Failure::Unsupported)?
+            }
+        };
+        Place::group(&info, is_channel(target))
+    }
+
+    /// These messages do not exist any more, whoever has deleted them.
+    async fn gone(&mut self, peer: PeerId, ids: Vec<i32>) -> Result<(), Failure> {
+        if let Some(row) = self.folder_metadata.deleted(peer, &ids)
+            && self.folders_requested
+        {
+            self.account.emit(Event::FolderMetadata(vec![row])).await?;
+        }
+        self.deleted(Some(peer), ids).await
+    }
+}
+
+impl Look {
+    fn new(messages: Vec<e::Message>, users: Vec<e::User>, chats: Vec<e::Chat>) -> Self {
+        Self {
+            messages,
+            users,
+            chats,
+        }
+    }
+
+    /// Take out the numbers of the messages which do not exist any more.
+    fn take_gone(&mut self) -> Vec<i32> {
+        let empty = |row: &mut e::Message| matches!(row, e::Message::Empty(_));
+        let gone = self.messages.extract_if(.., empty);
+        gone.map(|row| chats::row_key(&row).1).collect()
+    }
+}

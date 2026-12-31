@@ -37,6 +37,7 @@ ROUTES = {
         messages.getChats channels.getChannels messages.deleteChatUser channels.leaveChannel
         messages.deleteHistory
     """,
+    "account/message_delete.rs": "help.getConfig",
     "contacts.rs": "contacts.getContacts",
     "profile.rs": "messages.getFullChat channels.getFullChannel updateUserStatus",
     "people_search.rs": "contacts.resolveUsername",

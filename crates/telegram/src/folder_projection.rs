@@ -778,9 +778,9 @@ impl MetadataCache {
     }
 
     /// The own deletion comes back without its numbers.
-    pub(crate) fn deleted(&mut self, peer: PeerId, id: i32) -> Option<DialogMetadata> {
+    pub(crate) fn deleted(&mut self, peer: PeerId, ids: &[i32]) -> Option<DialogMetadata> {
         let row = self.rows.get_mut(&peer)?;
-        row.activity.take_if(|(last, _)| *last == id)?;
+        row.activity.take_if(|(last, _)| ids.contains(last))?;
         Some(*row)
     }
 

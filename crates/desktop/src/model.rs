@@ -2017,6 +2017,8 @@ impl Model {
                 peer,
                 result,
             } => crate::chats::removal::finished(self, request, peer, result),
+            // The window does not ask for one yet.
+            Event::DeletionOffer { .. } => return,
             Event::Muted {
                 request,
                 peer,
