@@ -17,6 +17,7 @@ fn row(peer: PeerId, n: i32) -> Message {
         date: 1_750_000_000 + n,
         edited: false,
         document: None,
+        extra: Default::default(),
     }
 }
 

@@ -2,7 +2,7 @@
 //! Bind the image to a single active chat and the exact loaded revisions.
 //! Copy requires a separate short-lived authorization and a fresh render.
 mod raster;
-use super::{active_window, markers, may_copy, message_clock};
+use super::{active_window, content, markers, may_copy, message_clock};
 use crate::{
     message_shot as core,
     model::Model,
@@ -210,6 +210,7 @@ pub(super) fn candidate(row: &Message) -> bool {
         && row.date > 0
         && row.text_kind == TextKind::Plain
         && row.document.is_none()
+        && content::free(row)
         && !row.text.trim().is_empty()
         && row.text.len() <= core::MAX_MESSAGE_BYTES
 }

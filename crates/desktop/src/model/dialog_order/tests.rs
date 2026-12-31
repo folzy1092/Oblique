@@ -17,6 +17,7 @@ fn model() -> Model {
 
 fn row(peer: i64, id: i32, date: i32) -> Message {
     Message {
+        extra: Default::default(),
         peer: PeerId(peer),
         id: MessageId(id),
         text: "метка".into(),

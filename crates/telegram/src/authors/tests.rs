@@ -243,7 +243,7 @@ fn names_are_bounded_and_a_reduced_record_keeps_the_known_name() {
     for start in (100..20_000).step_by(100) {
         let page: Vec<_> = (start..start + 100).map(|id| person(id, "x", "")).collect();
         names.learn(&page, &[]);
-        assert!(names.0.len() <= LIMIT);
+        assert!(names.known.len() <= LIMIT);
         assert_eq!(&*names.author(PeerId(start)).name, "x");
     }
     // At the limit, news about known people drops nobody.
@@ -253,10 +253,10 @@ fn names_are_bounded_and_a_reduced_record_keeps_the_known_name() {
         .collect();
     names.learn(&all, &[]);
     names.learn(&[person(1, "Новое имя", "")], &[]);
-    assert_eq!(names.0.len(), LIMIT);
+    assert_eq!(names.known.len(), LIMIT);
     assert_eq!(&*names.author(PeerId(1)).name, "Новое имя");
     names.learn(&[person(LIMIT as i64 + 1, "x", "")], &[]);
-    assert_eq!(names.0.len(), 1);
+    assert_eq!(names.known.len(), 1);
 }
 
 #[test]
@@ -273,7 +273,7 @@ fn a_malformed_user_never_replaces_a_chat_and_keeps_a_confirmed_send() {
         .map(|id| person(id, "Подмена", ""))
         .into();
     names.learn(&bad, &[]);
-    assert_eq!(names.0.len(), 1);
+    assert_eq!(names.known.len(), 1);
     assert_eq!(&*names.author(group).name, "Группа");
 
     let mut m = text(user(6));
@@ -295,7 +295,7 @@ fn a_malformed_user_never_replaces_a_chat_and_keeps_a_confirmed_send() {
     .into();
     let sent = names.sent(&reply, PeerId(6), MessageId(7), OWNER);
     assert_eq!(sent.unwrap().0, 123);
-    assert_eq!(names.0.len(), 1);
+    assert_eq!(names.known.len(), 1);
 }
 
 #[test]
@@ -533,5 +533,66 @@ fn hidden_senders_take_their_color_from_the_checksum_of_the_name() {
         if !name.is_empty() {
             assert_eq!(row(&Names::default(), &m).author.unwrap().color, color);
         }
+    }
+}
+
+#[test]
+fn a_waiting_service_line_has_the_names_of_its_packet_only() {
+    let packet = |id: i32, users: Vec<e::User>| {
+        let line = t::MessageService {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            reactions_are_possible: false,
+            silent: false,
+            post: false,
+            legacy: false,
+            id,
+            from_id: None,
+            peer_id: user(6),
+            saved_peer_id: None,
+            reply_to: None,
+            date: 1,
+            action: e::MessageAction::PinMessage,
+            reactions: None,
+            ttl_period: None,
+        };
+        let new = t::UpdateNewMessage {
+            message: line.into(),
+            pts: 1,
+            pts_count: 1,
+        };
+        UpdatesLike::Updates(
+            t::Updates {
+                updates: vec![new.into()],
+                users,
+                chats: vec![],
+                date: 1,
+                seq: 0,
+            }
+            .into(),
+        )
+    };
+    let mut names = Names::default();
+    names.learn(&[person(6, "Анна", "")], &[]);
+    let reduced = |id, first: &str| {
+        let e::User::User(mut user) = person(id, first, "") else {
+            unreachable!()
+        };
+        user.min = true;
+        user.into()
+    };
+    names.arrived(&packet(
+        1,
+        vec![reduced(6, "Неполная"), reduced(7, "Борис")],
+    ));
+    let line = |id| (PeerId(6), id);
+    // A reduced record can lack the name which this account sees.
+    assert_eq!(names.waited(line(1), 6), Some("Анна"));
+    assert_eq!(names.waited(line(1), 7), Some("Борис"));
+    assert_eq!(names.waited(line(2), 7), None);
+    for id in 2..2 + 2 * WAITING as i32 {
+        names.arrived(&packet(id, vec![]));
+        assert!(names.packets.len() <= WAITING);
     }
 }

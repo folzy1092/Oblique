@@ -37,6 +37,7 @@ fn dialog(peer: PeerId, info: Arc<GroupInfo>) -> Dialog {
         group: Some(info),
         preview: String::new(),
         unread: 2,
+        head: Default::default(),
         unread_mark: None,
         mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
         pinned: false,
@@ -153,7 +154,12 @@ fn group_updates_reclassify_even_without_a_preview_and_respect_search_and_scope(
         m.scope,
         groups(vec![(NEWS, GroupInfo::Active(protected).into())]),
     );
+    // Only copying is closed. The group can still be read, also in the list.
+    assert_eq!(visible(&m), [NEWS]);
+    m.ingest(m.scope, groups(vec![(NEWS, GroupInfo::Partial.into())]));
     assert!(m.filtered.is_empty() && m.dialog(NEWS).unwrap().preview.is_empty());
+    m.ingest(m.scope, groups(vec![(NEWS, active(GroupKind::Forum))]));
+    assert!(m.filtered.is_empty());
     m.filter = "редакция".into();
     m.edit_filter();
     assert_eq!(visible(&m), [NEWS]);

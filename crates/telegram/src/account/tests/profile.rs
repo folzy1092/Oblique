@@ -1273,6 +1273,7 @@ fn row(id: i64) -> crate::Dialog {
         top_message: MessageId(0),
         read_inbox_max_id: MessageId(0),
         unread: 0,
+        head: Default::default(),
         unread_mark: None,
         pinned: false,
         mute: crate::dialog_mute::DialogMute::Unknown,

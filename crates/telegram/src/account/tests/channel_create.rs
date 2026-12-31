@@ -261,7 +261,8 @@ async fn one_exact_request_creates_a_private_channel_and_its_row() {
         assert_eq!(row.top_message, MessageId(1));
         assert_eq!(row.read_inbox_max_id, MessageId(1));
         assert_eq!((row.unread, row.unread_mark), (0, Some(false)));
-        assert!(row.preview.is_empty() && !row.pinned && !row.archived);
+        assert_eq!(row.preview, format!("Канал «{TITLE}» создан"));
+        assert!(!row.pinned && !row.archived);
         assert!(row.mute == crate::dialog_mute::DialogMute::Inherit);
         let Some(GroupInfo::Active(details)) = row.group.as_deref() else {
             panic!("expected an active channel");
@@ -286,17 +287,20 @@ async fn the_socket_copy_changes_nothing_before_after_or_without_the_answer() {
         let (a, mut rx) = account(Arc::new(TestVault::default()));
         let mut c = authorized_fixture(&a, scripted(vec![answer().reply()])).await;
         let ticket = Arc::new(());
-        // The copy reads the channel up to its first message and shows nothing.
-        let read = |rx: &mut mpsc::Receiver<Event>| {
+        // The copy reads the channel up to its first message, whose line it
+        // brings, and shows nothing else.
+        let mut lines = 0;
+        let mut read = |rx: &mut mpsc::Receiver<Event>| {
             while let Ok(event) = rx.try_recv() {
-                assert!(matches!(
-                    event,
+                match event {
                     Event::Inbox {
                         peer: PEER,
                         through: MessageId(1),
-                        unread: 0
-                    }
-                ));
+                        unread: 0,
+                    } => {}
+                    Event::Message(m) if (m.peer, m.id) == (PEER, MessageId(1)) => lines += 1,
+                    _ => panic!("the copy says something else"),
+                }
             }
         };
         for _ in 0..copies.0 {
@@ -310,6 +314,9 @@ async fn the_socket_copy_changes_nothing_before_after_or_without_the_answer() {
             c.process(answer().socket()).await.unwrap();
             read(&mut rx);
         }
+        // After the answer the position already includes that message. The row
+        // of the new channel shows it, and the history will bring it.
+        assert_eq!(lines, copies.0);
         // The common counter does not take part, and the first post is next.
         assert_eq!((position(&c), c.boxes.session_state().pts), (Some(PTS), 10));
         let mut post = text(2);

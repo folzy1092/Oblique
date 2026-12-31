@@ -9,6 +9,7 @@ const CHANNEL: PeerId = PeerId(-1_000_000_000_070);
 
 pub(super) fn text(peer: PeerId, id: i32, date: i32) -> Event {
     Event::Message(Message {
+        extra: Default::default(),
         peer,
         id: MessageId(id),
         text: format!("сообщение {id}"),
@@ -332,6 +333,12 @@ fn the_answer_about_a_doubtful_chat_renews_the_whole_row() {
     // The next message counts on from there.
     m.ingest(SCOPE, text(peer, 401, 950_001));
     assert_eq!(state(&m, peer), (401, "сообщение 401", 301));
+    // So does one which only the next difference brings.
+    let Event::Message(late) = text(peer, 402, 950_002) else {
+        unreachable!()
+    };
+    m.ingest(SCOPE, Event::RecoveredMessage(late));
+    assert_eq!(state(&m, peer), (402, "сообщение 402", 302));
 
     // It has gone to the archive, or its messages are gone.
     for archived in [true, false] {
@@ -374,20 +381,46 @@ fn a_deleted_last_message_gives_way_to_the_one_before_it() {
     assert_eq!(numbers(&mut m), [1, 2, 3]);
 }
 
+fn write_to(m: &mut Model, peer: PeerId) {
+    m.pending.push(crate::model::Pending {
+        options: Default::default(),
+        request: None,
+        peer,
+        id: 1,
+        text: "ответ".into(),
+    });
+    m.sending(peer);
+}
+
+/// Telegram does not know that message yet.
+#[test]
+fn an_answer_does_not_sink_a_chat_with_an_own_message_on_its_way() {
+    let peer = PeerId(3);
+    let mut m = people(4);
+    all_chats(&mut m);
+    m.clock.set(970_000, Instant::now());
+    write_to(&mut m, peer);
+    assert_eq!(numbers(&mut m), [3, 1, 2, 4]);
+    m.ingest(SCOPE, Event::HistoryReset { peer: Some(peer) });
+    let mut now = Instant::now();
+    assert!(asked_chats(&mut m, now).is_none());
+    for expected in [[3, 1, 2, 4], [1, 2, 3, 4]] {
+        now += REVISIT * 4;
+        let (ticket, peers) = asked_chats(&mut m, now).unwrap();
+        assert_eq!(peers, [peer]);
+        let (row, facts) = told(peer, 20, 899_997, 0);
+        answer_chats(&mut m, ticket, Ok((vec![row], vec![facts])));
+        assert_eq!(numbers(&mut m), expected);
+        // The user takes it back.
+        m.pending.clear();
+    }
+}
+
 #[test]
 fn what_has_happened_since_the_question_is_newer_than_the_answer() {
     let peer = PeerId(3);
     let muted = DialogMute::Explicit(MuteSetting::Forever);
-    let own = |m: &mut Model| {
-        m.pending.push(crate::model::Pending {
-            options: Default::default(),
-            request: None,
-            peer,
-            id: 1,
-            text: "ответ".into(),
-        });
-        m.sending(peer);
-    };
+    let own = |m: &mut Model| write_to(m, peer);
     let mention = DialogMetadata {
         has_unread_mention: Some(true),
         ..fact(peer, 899_997)
@@ -766,4 +799,83 @@ fn a_gap_before_the_first_answer_does_not_sink_a_chat() {
     answer_chats(&mut m, ticket, Ok((vec![row], vec![facts])));
     assert_eq!(numbers(&mut m), [CHANNEL.0, 2, 3, 4, 5]);
     assert!(next(&mut m).is_none());
+}
+
+const END: i32 = 1_900_000_010;
+
+fn passing(message: Event) -> Event {
+    let Event::Message(mut message) = message else {
+        panic!("not a message")
+    };
+    message.extra.expires = Some(END);
+    Event::Message(message)
+}
+
+fn at(m: &mut Model, date: i32) -> Option<Duration> {
+    m.clock.set(date, Instant::now());
+    m.expire()
+}
+
+#[test]
+fn a_message_which_ends_before_the_answer_does_not_come_back_with_it() {
+    let peer = PeerId(70);
+    for ended in [false, true] {
+        let mut m = people(2);
+        all_chats(&mut m);
+        m.ingest(SCOPE, text(peer, 500, 950_000));
+        let (ticket, _) = asked_chats(&mut m, Instant::now()).unwrap();
+        m.ingest(SCOPE, passing(text(peer, 502, 950_002)));
+        let wait = at(&mut m, END - 10).unwrap();
+        assert!(wait > Duration::from_secs(5) && wait <= Duration::from_secs(10));
+        if ended {
+            assert_eq!(at(&mut m, END), None);
+        }
+        let (row, facts) = told(peer, 500, 950_000, 1);
+        answer_chats(&mut m, ticket, Ok((vec![row], vec![facts])));
+        let (id, line, _) = state(&m, peer);
+        let last = if ended { 500 } else { 502 };
+        assert_eq!((id, line), (last, format!("сообщение {last}").as_str()));
+        at(&mut m, END);
+        assert!(!state(&m, peer).1.contains("502"));
+    }
+}
+
+#[test]
+fn the_timer_of_the_last_message_comes_with_the_answer() {
+    let peer = PeerId(3);
+    for ends in [false, true] {
+        let (mut m, ticket) = doubted();
+        let (mut row, facts) = told(peer, 400, 950_000, 300);
+        row.head = oblique_telegram::Head {
+            id: Some(row.top_message),
+            expires: ends.then_some(END),
+            people: false,
+            counts: true,
+        };
+        answer_chats(&mut m, ticket, Ok((vec![row.clone()], vec![facts])));
+        assert!(m.dialog(peer).unwrap() == &row);
+        assert_eq!(at(&mut m, END - 10).is_some(), ends);
+        assert_eq!(at(&mut m, END), None);
+        assert_eq!(state(&m, peer).1.is_empty(), ends);
+    }
+}
+
+/// The question remembers the row, to see later what has changed since.
+#[test]
+fn a_question_does_not_keep_a_line_whose_time_is_over() {
+    let peer = PeerId(3);
+    let (mut m, ticket) = doubted();
+    let (mut row, facts) = told(peer, 400, 950_000, 300);
+    row.head.expires = Some(END);
+    answer_chats(&mut m, ticket, Ok((vec![row], vec![facts])));
+    let gap = Event::HistoryReset { peer: Some(peer) };
+    m.ingest(SCOPE, gap);
+    let (ticket, peers) = next(&mut m).unwrap();
+    assert_eq!(peers, [peer]);
+    at(&mut m, END);
+    let asked = &m.folders.plan.before[&peer].row;
+    assert!(asked.preview.is_empty() && asked.head == Default::default());
+    let (row, facts) = told(peer, 399, 949_000, 299);
+    answer_chats(&mut m, ticket, Ok((vec![row], vec![facts])));
+    assert_eq!(state(&m, peer), (399, "сообщение 399", 299));
 }

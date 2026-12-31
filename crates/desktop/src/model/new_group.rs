@@ -510,6 +510,7 @@ impl Model {
         if self.dialogs.len() >= MAX_DIALOGS {
             return false;
         }
+        self.watch_preview(dialog.head.expires);
         self.dialogs.insert(0, dialog);
         // Puts the pins back on top.
         self.reorder();

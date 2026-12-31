@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Whether a private chat lets its messages be taken out. Each of the two people
+//! can switch that off. The server says so in the full record of the person and
+//! in a service line, and not necessarily on each message. MawGram 005e8da8,
+//! UserData::allowsForwarding and History::applyServiceChanges.
+use crate::{Event, PeerId};
+use grammers_client::tl::{enums as e, types as t};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+/// Matches the session's own bound on known peers.
+const LIMIT: usize = 40_000;
+/// Newer than every service line in the loaded history.
+const NOW: i32 = i32::MAX;
+
+struct Fact {
+    person: i64,
+    closed: bool,
+    /// The service line which says it, or `NOW`.
+    at: i32,
+    /// It has just happened, so it follows even what was true `NOW`.
+    live: bool,
+}
+
+/// What the latest answers say, until the account worker collects it.
+#[derive(Default)]
+pub(crate) struct Facts(RefCell<Vec<Fact>>);
+
+impl Facts {
+    pub(crate) fn full(&self, user: &t::UserFull) {
+        self.0.borrow_mut().push(Fact {
+            person: user.id,
+            closed: user.noforwards_my_enabled || user.noforwards_peer_enabled,
+            at: NOW,
+            live: false,
+        });
+    }
+
+    /// Lines of an answer can be older than what is known already.
+    pub(crate) fn rows(&self, rows: &[e::Message]) {
+        let facts = rows.iter().filter_map(|raw| fact(raw, false));
+        self.0.borrow_mut().extend(facts);
+    }
+}
+
+/// `new_value` is the state of the whole chat after the change.
+fn fact(raw: &e::Message, live: bool) -> Option<Fact> {
+    let e::Message::Service(m) = raw else {
+        return None;
+    };
+    let (e::Peer::User(user), e::MessageAction::NoForwardsToggle(change)) = (&m.peer_id, &m.action)
+    else {
+        return None;
+    };
+    Some(Fact {
+        person: user.user_id,
+        closed: change.new_value,
+        at: m.id,
+        live,
+    })
+}
+
+/// For one owner, across connections, like the copy which the window has.
+#[derive(Default)]
+pub(crate) struct Loaded(RefCell<HashMap<i64, (bool, i32)>>);
+
+impl Loaded {
+    /// The lines of a packet or of a gap, in their order.
+    pub(crate) fn changes<'a>(
+        &self,
+        updates: impl Iterator<Item = &'a e::Update>,
+    ) -> Option<Event> {
+        self.learn(updates.filter_map(|update| match update {
+            e::Update::NewMessage(u) => fact(&u.message, true),
+            _ => None,
+        }))
+    }
+
+    pub(crate) fn answer(&self, facts: &Facts) -> Option<Event> {
+        self.learn(facts.0.take().into_iter())
+    }
+
+    fn learn(&self, facts: impl Iterator<Item = Fact>) -> Option<Event> {
+        let mut known = self.0.borrow_mut();
+        // The state before and after. An unknown chat is open in the window.
+        let mut seen = HashMap::<i64, (bool, bool)>::new();
+        for fact in facts {
+            let state = known.get(&fact.person).copied();
+            if !fact.live && fact.at != NOW && state.is_some_and(|(_, at)| at >= fact.at) {
+                continue;
+            }
+            let before = state.is_some_and(|(closed, _)| closed);
+            seen.entry(fact.person).or_insert((before, before)).1 = fact.closed;
+            // Without room for it the window still hears that a chat is closed.
+            if state.is_some() || known.len() < LIMIT {
+                known.insert(fact.person, (fact.closed, fact.at));
+            }
+        }
+        let news = seen
+            .into_iter()
+            .filter(|(_, (before, after))| before != after);
+        let news: Vec<_> = news.map(|(id, (_, now))| (PeerId(id), now)).collect();
+        (!news.is_empty()).then_some(Event::Sharing(news))
+    }
+
+    /// Lines can be missing now. The next ones of any age may say what is true.
+    pub(crate) fn missed(&self) {
+        self.0.borrow_mut().values_mut().for_each(|(_, at)| *at = 0);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+}

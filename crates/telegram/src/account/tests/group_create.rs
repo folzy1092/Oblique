@@ -320,7 +320,8 @@ async fn one_exact_request_creates_the_group_and_its_row() {
     assert_eq!(row.top_message, MessageId(70));
     assert_eq!(row.read_inbox_max_id, MessageId(70));
     assert_eq!((row.unread, row.unread_mark), (0, Some(false)));
-    assert!(row.preview.is_empty() && !row.pinned && !row.archived);
+    assert_eq!(row.preview, format!("Группа «{TITLE}» создана"));
+    assert!(!row.pinned && !row.archived);
     assert!(row.mute == crate::dialog_mute::DialogMute::Inherit);
     let Some(GroupInfo::Active(details)) = row.group.as_deref() else {
         panic!("expected an active group");
@@ -381,7 +382,8 @@ async fn the_socket_copy_is_counted_once_before_and_after_the_answer() {
         if first {
             c.process(answer().socket()).await.unwrap();
             assert_eq!(c.boxes.session_state().pts, 11);
-            // A service message shows nothing by itself.
+            // The service line of the new group, and nothing else.
+            assert!(matches!(rx.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(70)));
             assert!(rx.try_recv().is_err());
         }
         c.command(create(&[NEAR, LISTED], &ticket)).await.unwrap();
@@ -391,6 +393,9 @@ async fn the_socket_copy_is_counted_once_before_and_after_the_answer() {
         c.process(answer().socket()).await.unwrap();
         c.process(answer().socket()).await.unwrap();
         assert_eq!(c.boxes.session_state().pts, 11);
+        if !first {
+            assert!(matches!(rx.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(70)));
+        }
         assert!(rx.try_recv().is_err());
         // Nothing was skipped either: the next message is in sequence.
         let next = t::UpdateNewMessage {
@@ -774,6 +779,7 @@ fn debug_output_names_nobody() {
         top_message: MessageId(70),
         read_inbox_max_id: MessageId(70),
         unread: 0,
+        head: Default::default(),
         unread_mark: None,
         pinned: false,
         mute: crate::dialog_mute::DialogMute::Unknown,

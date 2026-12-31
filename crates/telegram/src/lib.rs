@@ -13,6 +13,7 @@ mod chats;
 pub mod contact_edit;
 pub mod contact_projection;
 mod contacts;
+mod content;
 pub mod dialog_mute;
 mod documents;
 pub mod folder_projection;
@@ -26,6 +27,7 @@ mod notify_defaults;
 pub use calls::IncomingCall;
 pub use channel_create::{ChannelCreation, ChannelRefusal, MAX_CHANNEL_ABOUT, channel_about};
 pub use contacts::Contact;
+pub use content::{Extra, Head, Kind, Once};
 pub use documents::{Document, DocumentKind};
 pub use group_create::{
     GroupCreation, MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, NewGroup, NotAdded, group_title,
@@ -51,6 +53,7 @@ pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 pub use server_clock::ServerClock;
 mod server_clock;
 mod session;
+mod sharing;
 mod shot;
 mod transfer_plan;
 mod typing;
@@ -523,6 +526,9 @@ pub enum Event {
     /// Latest visits of people in the private chats on the screen, see
     /// `Telegram::show`. Presentation only.
     Presence(Vec<(PeerId, profile::Presence)>),
+    /// People whose private chat forbids to take its messages out, or no
+    /// longer does. A chat which was never named here allows it.
+    Sharing(Vec<(PeerId, bool)>),
     /// The only answer to this request about a person.
     Person {
         request: u64,
@@ -695,7 +701,7 @@ pub enum Event {
         request: u64,
         error: Failure,
     },
-    /// Evict deleted rows and rows made ineligible for display by an edit.
+    /// Evict deleted rows and rows that an edit has emptied.
     /// A missing peer denotes account-global non-channel message IDs.
     Deleted {
         peer: Option<PeerId>,
@@ -785,6 +791,7 @@ pub struct Dialog {
     pub peer: PeerId,
     pub title: String,
     pub preview: String,
+    pub head: Head,
     pub top_message: MessageId,
     pub read_inbox_max_id: MessageId,
     pub unread: u32,
@@ -820,6 +827,7 @@ pub struct Message {
     pub edited: bool,
     pub document: Option<Document>,
     pub byline: Byline,
+    pub extra: Extra,
 }
 
 /// The name to show above a group of rows.

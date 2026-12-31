@@ -1173,6 +1173,8 @@ impl App {
         // No more completions can arrive. Apply the offline transition before
         // exposing reconnect so cached rows, requests and consent are revoked.
         self.client = None;
+        // The next worker starts without these facts and tells only news.
+        self.model.closed_sharing.clear();
         self.player = Default::default();
         self.login_form = Default::default();
         self.entry.zeroize();
@@ -2160,6 +2162,17 @@ impl eframe::App for App {
         }
         let account = self.account_key(ctx);
         self.poll(ctx);
+        // Before anything of the new events is drawn.
+        if let Some(wait) = self.model.expire() {
+            ctx.request_repaint_after(wait);
+        }
+        if self.model.stale_passes > 0 {
+            // egui forgets the text of a row at the start of the second pass
+            // without it. A hidden window has no pass unless it asks for one.
+            self.model.stale_passes -= 1;
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+        }
         if let Some(account) = account {
             account.apply(self, ctx);
         }
@@ -2485,6 +2498,7 @@ mod tests {
     mod chat_removal;
     mod contacts;
     mod dialog_order;
+    mod expiry;
     mod invite;
     mod login;
     mod migration_layout;

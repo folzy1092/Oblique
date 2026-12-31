@@ -209,6 +209,7 @@ fn row(peer: PeerId, group: &e::Chat) -> crate::Dialog {
         top_message: MessageId(1),
         read_inbox_max_id: MessageId(1),
         unread: 0,
+        head: Default::default(),
         unread_mark: None,
         pinned: false,
         mute: crate::dialog_mute::DialogMute::Unknown,
@@ -757,6 +758,7 @@ async fn the_handle_refuses_an_order_of_another_generation() {
 
 #[tokio::test]
 async fn the_socket_copy_is_counted_once_before_and_after_the_answer() {
+    let line = |rx: &mut mpsc::Receiver<Event>| matches!(rx.try_recv(), Ok(Event::Message(m)) if matches!(m.extra.kind, crate::Kind::Service(_)));
     let channel_pts = |c: &Connected<'_>| {
         let state = c.boxes.session_state();
         let found = state.channels.iter().find(|box_| box_.id == CHANNEL);
@@ -786,8 +788,8 @@ async fn the_socket_copy_is_counted_once_before_and_after_the_answer() {
         if first {
             c.process(answer().socket()).await.unwrap();
             assert_eq!(channel_pts(&c), after);
-            // A service message shows nothing by itself.
-            assert!(rx.try_recv().is_err());
+            // The service line of the group, and nothing else.
+            assert!(line(&mut rx) && rx.try_recv().is_err());
         }
         c.command(invite(group, &[NEAR], &ticket)).await.unwrap();
         // The answer alone never moves the counters.
@@ -799,7 +801,8 @@ async fn the_socket_copy_is_counted_once_before_and_after_the_answer() {
             c.process(answer().socket()).await.unwrap();
         }
         assert_eq!(channel_pts(&c), after);
-        // Neither a second count nor a repeated person.
+        assert!(first || line(&mut rx));
+        // Neither a second count nor a repeated person or line.
         assert!(rx.try_recv().is_err());
     }
 }

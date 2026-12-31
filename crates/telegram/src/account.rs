@@ -40,6 +40,7 @@ pub(crate) struct Account {
     pub(crate) login: LoginControl,
     pub(crate) shown: Arc<watch::Sender<crate::profile::Shown>>,
     pub(crate) clock: crate::ServerClock,
+    sharing: crate::sharing::Loaded,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -153,6 +154,7 @@ impl Account {
             login: LoginControl::new(),
             shown: Default::default(),
             clock: Default::default(),
+            sharing: Default::default(),
             wake: None,
         }
     }
@@ -634,6 +636,10 @@ impl<'a> Connected<'a> {
             self.restrictions = Default::default();
             self.calls = Default::default();
         }
+        if state == Auth::Login {
+            // Another person can sign in now.
+            self.account.sharing.clear();
+        }
         if state != Auth::Code {
             self.challenge = None;
         }
@@ -776,6 +782,7 @@ impl<'a> Connected<'a> {
         let wall = SystemTime::now();
         let observed = self.typing.observed(&update, now, wall);
         let stamp = self.mutes.stamp(wall, now).live(&update);
+        self.targets.names.arrived(&update);
         chats::check_socket_update(&update, &mut self.restrictions)?;
         channel_updates::socket(&self.boxes, &mut update, &mut self.inboxes)?;
         if let Some(batch) = self.recovery.process(&mut self.boxes, *update)? {
@@ -844,6 +851,9 @@ impl<'a> Connected<'a> {
             self.wire.limits.check(method, Some(peer))?;
         }
         let result = self.execute(command).await;
+        // A refusal is what the caller has to hear first.
+        let told = self.sharing().await;
+        let result = result.and(told);
         if let Err(Failure::FloodWait(seconds)) = result {
             self.scoped_wait(seconds, outbound.map(|(_, peer)| peer))?;
         }
@@ -1528,6 +1538,7 @@ impl<'a> Connected<'a> {
             &self.wire,
             &mut self.targets,
             &mut self.typing,
+            &self.restrictions,
             peer,
             request,
         )
@@ -1542,14 +1553,12 @@ impl<'a> Connected<'a> {
             self.account.emit(event).await?;
         }
         let mut page = result?;
-        // Hide stale previews, search hits, editors and export selections
-        // before any rows from this response become actionable in the UI.
+        // Hide stale previews and close the actions of a group before any
+        // rows from this response become actionable in the UI.
         if let Some(event) = self.groups.restrict_page(peer, &page.chats) {
             self.group_update(event, self.mutes.stamp(SystemTime::now(), Instant::now()))
                 .await?;
         }
-        self.deleted(Some(peer), std::mem::take(&mut page.revoked))
-            .await?;
         if self.groups.unavailable(peer) {
             page.messages.clear();
             page.head = None;
@@ -1561,8 +1570,17 @@ impl<'a> Connected<'a> {
 
     /// Collect the people from an answer before anything else is awaited.
     async fn visits(&mut self) -> Result<(), Failure> {
+        // The window closes a chat before its rows arrive.
+        self.sharing().await?;
         let (people, waiting) = self.wire.statuses.take();
         match self.presence.answer(people, waiting) {
+            Some(event) => self.account.emit(event).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn sharing(&mut self) -> Result<(), Failure> {
+        match self.account.sharing.answer(&self.wire.sharing) {
             Some(event) => self.account.emit(event).await,
             None => Ok(()),
         }
@@ -1656,23 +1674,11 @@ impl<'a> Connected<'a> {
         if let Some(event) = self.presence.changes(&batch, self.wire.waiting()) {
             self.account.emit(event).await?;
         }
-        // A live packet can contain conflicting projections of the same
-        // private message. Revoke before emitting anything from either copy:
-        // the UI may render between two channel sends. Do not retain text.
-        let mut blocked = std::collections::BTreeMap::<i64, Vec<i32>>::new();
-        for (update, _) in &batch.0 {
-            if let Some((user, m, _)) = chats::direct_message(update)
-                && (chats::restricted(m) || self.restrictions.contains_key(&(user, m.id)))
-            {
-                let peer = chats::peer_id(&m.peer_id)?;
-                blocked.entry(peer.0).or_default().push(m.id);
-            }
+        let lines = batch.0.iter().map(|(update, _)| update);
+        if let Some(event) = self.account.sharing.changes(lines) {
+            self.account.emit(event).await?;
         }
-        for (&peer, ids) in &mut blocked {
-            ids.sort_unstable();
-            ids.dedup();
-            self.deleted(Some(PeerId(peer)), ids.clone()).await?;
-        }
+        chats::impose_limits(&mut batch.0, &self.restrictions);
         let mut counts = crate::reaction_counts::Changes::default();
         self.reactions
             .retain(|p| self.typing.allows(p.0), &mut counts);
@@ -1799,49 +1805,36 @@ impl<'a> Connected<'a> {
                 }
                 _ => continue,
             };
-            if !blocked.is_empty()
-                && let (Some(e::Peer::User(user)), id) = chats::row_key(&raw)
-                && blocked
-                    .get(&user.user_id)
-                    .is_some_and(|ids| ids.binary_search(&id).is_ok())
-            {
-                continue;
-            }
             self.targets.observe(&raw, owner)?;
             let document = self
                 .targets
                 .documents
                 .get(&raw, self.wire.session.home_dc_id()?);
-            let revoked_snapshot = matches!(&raw, e::Message::Message(m)
-                if (matches!(m.peer_id, e::Peer::Chat(_)) && chats::restricted(m))
-                    || (m.edit_date.is_some() && !matches!(m.peer_id, e::Peer::Channel(_))));
-            if (editing || revoked_snapshot)
-                && document.is_none()
-                && !matches!(&raw, e::Message::Message(m) if chats::visible(m))
-            {
-                // Revoke a previously visible projection without retaining
-                // restricted content or sending a deletion to Telegram.
-                let (peer, id) = chats::row_key(&raw);
-                if matches!(peer, Some(e::Peer::User(_))) {
-                    counts.deleted(&[id]);
-                }
-                self.deleted(peer.map(chats::peer_id).transpose()?, vec![id])
-                    .await?;
-            } else {
-                let snapshot = crate::reaction_counts::snapshot(&raw, owner);
-                let byline = self.targets.names.byline(&raw, owner);
-                if let Some(mut message) = chats::project(raw, document)? {
-                    message.byline = byline;
-                    self.reactions
-                        .message(&message, snapshot, date, &mut counts);
-                    self.account
-                        .emit(if incoming.contains(&message) {
-                            Event::RecoveredMessage(message)
-                        } else {
-                            Event::Message(message)
-                        })
+            if let e::Message::Empty(_) = &raw {
+                // An edit can empty a row. Nothing is left to show, and no
+                // deletion goes to Telegram.
+                if editing {
+                    let (peer, id) = chats::row_key(&raw);
+                    if matches!(peer, Some(e::Peer::User(_))) {
+                        counts.deleted(&[id]);
+                    }
+                    self.deleted(peer.map(chats::peer_id).transpose()?, vec![id])
                         .await?;
                 }
+                continue;
+            }
+            let snapshot = crate::reaction_counts::snapshot(&raw, owner);
+            let row = crate::content::row(raw, document, &self.targets.names, owner)?;
+            if let Some(message) = row {
+                self.reactions
+                    .message(&message, snapshot, date, &mut counts);
+                self.account
+                    .emit(if incoming.contains(&message) {
+                        Event::RecoveredMessage(message)
+                    } else {
+                        Event::Message(message)
+                    })
+                    .await?;
             }
         }
         for read in channel_reads.into_values() {
@@ -1908,7 +1901,7 @@ impl<'a> Connected<'a> {
             let state = self.boxes.session_state();
             // The common checkpoint excludes private updates still buffered
             // behind a gap. A delayed duplicate must keep the original policy.
-            self.restrictions.retain(|_, pts| *pts > state.pts);
+            self.restrictions.retain(|_, (pts, _)| *pts > state.pts);
             self.wire
                 .session
                 .set_update_state(UpdateState::All(state))
@@ -1963,6 +1956,7 @@ impl<'a> Connected<'a> {
         self.targets.reset_history(peer);
         self.folder_metadata.history_reset(peer);
         if peer.is_none() {
+            self.account.sharing.missed();
             // Aggregates are scoped to private dialogs. Keep access exclusions
             // and protected-message records until ordinary validation clears them.
             self.reactions = Default::default();

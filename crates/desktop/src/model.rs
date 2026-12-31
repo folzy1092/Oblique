@@ -4,12 +4,13 @@ use oblique_telegram::{
     Auth, Command, Dialog, Event, Failure, Message, MessageId, NotifyDefaults, PeerId, QrImage,
     Scope, SendOptions,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 mod chat_menu;
 pub(crate) mod contacts;
+mod content;
 mod deleted;
 pub(crate) mod dialog_order;
 mod find;
@@ -114,8 +115,10 @@ pub struct Timeline {
     reactions: HashMap<MessageId, oblique_telegram::ReactionCounts>,
     // Only confirmed history pages advance the cursor. Live edits can arrive first.
     pub before: Option<MessageId>,
-    // Sum of retained String capacities, maintained at the row mutation sites.
+    // Sum of `content::row_bytes`, maintained at the row mutation sites.
     text_bytes: usize,
+    // The earliest date in any copy below, or one that has left them since.
+    next_expiry: Option<i32>,
     // The shared history index tracks changes at the ends separately.
     pub(crate) shared_revision: u64,
     pub heights: crate::heights::Heights,
@@ -206,11 +209,15 @@ impl Timeline {
         self.remove_matches(|hit| {
             incoming
                 .binary_search_by_key(&hit.id.0, |row| row.id.0)
-                .is_ok_and(|i| incoming[i].text != hit.text)
+                .is_ok_and(|i| {
+                    let row = &incoming[i];
+                    row.text != hit.text || row.extra != hit.extra
+                })
         });
         self.confirm_before(incoming[0].id);
+        incoming.iter().for_each(|row| self.watch(row));
         if self.rows.is_empty() {
-            self.text_bytes = incoming.iter().map(|m| m.text.capacity()).sum();
+            self.text_bytes = incoming.iter().map(content::row_bytes).sum();
             self.rows = incoming.into();
             return;
         }
@@ -218,7 +225,7 @@ impl Timeline {
             let anchor = self.anchor_index();
             self.reserve_rows(incoming.len());
             for row in incoming.into_iter().rev() {
-                self.text_bytes += row.text.capacity();
+                self.text_bytes += content::row_bytes(&row);
                 self.rows.push_front(row);
             }
             self.reindex(anchor);
@@ -229,7 +236,8 @@ impl Timeline {
         }
     }
     pub fn upsert(&mut self, m: Message) {
-        self.text_bytes += m.text.capacity();
+        self.watch(&m);
+        self.text_bytes += content::row_bytes(&m);
         if self.rows.back().is_none_or(|last| last.id.0 < m.id.0) {
             self.reserve_rows(1);
             self.rows.push_back(m);
@@ -241,7 +249,7 @@ impl Timeline {
                 // A fresh projection supersedes the whole row. Its optional
                 // aggregates can arrive separately or be omitted altogether.
                 self.reactions.remove(&m.id);
-                self.text_bytes -= self.rows[index].text.capacity();
+                self.text_bytes -= content::row_bytes(&self.rows[index]);
                 let old = std::mem::replace(&mut self.rows[index], m);
                 let row = &mut self.rows[index].byline;
                 // An update can omit the users that the page described.
@@ -368,6 +376,12 @@ pub struct Model {
     /// The same for the manual unread mark.
     marking: HashMap<PeerId, u64>,
     pub(crate) clock: oblique_telegram::ServerClock,
+    /// Like `Timeline::next_expiry`, for the previews of the list.
+    next_expiry: Option<i32>,
+    /// Passes of egui after which it keeps no text that has just expired.
+    pub(crate) stale_passes: u8,
+    /// Private chats whose messages may only be read, by `Event::Sharing`.
+    pub(crate) closed_sharing: HashSet<PeerId>,
     pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
@@ -444,6 +458,9 @@ impl Model {
             muting: Default::default(),
             marking: Default::default(),
             clock: Default::default(),
+            next_expiry: None,
+            stale_passes: 0,
+            closed_sharing: HashSet::new(),
             typing: Default::default(),
             incoming_call: None,
             dialogs: vec![],
@@ -785,6 +802,7 @@ impl Model {
             }
             let mut dialog = self.contacts.place(&mut found, dialog);
             self.revoke_unavailable(&mut dialog);
+            self.watch_preview(dialog.head.expires);
             self.indices.insert(dialog.peer, self.dialogs.len());
             self.dialogs.push(dialog);
         }
@@ -1226,13 +1244,22 @@ impl Model {
                 .filter(|m| self.recent.countable(m))
                 .take(unread)
                 .count();
+            // The loaded rows reach the newest message. If they begin after
+            // the old position, only the rows below can still be unread.
+            // MawGram 005e8da8, History::countStillUnreadLocal.
+            let beyond = start == 0 && end > 0 && !t.end && !t.refreshing_head;
             let read = t
                 .rows
                 .range(start..end)
                 .filter(|m| self.recent.countable(m))
                 .take(unread - later)
                 .count();
-            dialog.unread -= read as u32;
+            let known = beyond && t.before.is_some() && !self.recent.unassigned(peer);
+            dialog.unread = if known {
+                later as u32
+            } else {
+                dialog.unread - read as u32
+            };
         }
         if self.folders.custom(self.scope)
             || (self.dialog_filter == DialogFilter::Unread && was_unread != has_unread(dialog))
@@ -1249,27 +1276,24 @@ impl Model {
     }
 
     fn update_preview(&mut self, m: &Message) {
-        if let Some(&index) = self.indices.get(&m.peer)
-            && m.id.0 >= self.dialogs[index].top_message.0
-        {
-            let dialog = &mut self.dialogs[index];
+        let Some(&index) = self.indices.get(&m.peer) else {
+            return;
+        };
+        let dialog = &mut self.dialogs[index];
+        // The newest message has gone, and an earlier one stands in the list.
+        let first = content::shown(dialog).0.min(dialog.top_message.0);
+        if m.id.0 >= first {
             if m.outgoing
                 && m.text_kind == oblique_telegram::TextKind::Acknowledged
                 && m.id.0 > dialog.top_message.0
             {
                 self.recent.sent(m.peer, m.id, dialog.top_message);
             }
-            dialog.top_message = m.id;
+            dialog.top_message.0 = dialog.top_message.0.max(m.id.0);
             if let Some(live) = self.live_heads.get_mut(&m.peer) {
                 *live = true;
             }
-            if !dialog
-                .group
-                .as_deref()
-                .is_some_and(oblique_telegram::GroupInfo::hide_preview)
-            {
-                dialog.preview = text_prefix(&m.text, 256).to_owned();
-            }
+            self.describe(index, m.preview(), m.head());
             if self.folders.custom(self.scope)
                 || !self.filter_lower.is_empty()
                 || self.dialog_filter == DialogFilter::Unread
@@ -1391,6 +1415,10 @@ impl Model {
             }
             Event::PollChanged { poll } => crate::chats::poll::changed(self, poll),
             Event::Auth(auth) => {
+                if auth == Auth::Login {
+                    // The worker forgets them too. They outlive a connection.
+                    self.closed_sharing.clear();
+                }
                 if auth != Auth::Authorized {
                     self.sync_delayed = false;
                     self.muting.clear();
@@ -1589,6 +1617,16 @@ impl Model {
             }
             Event::PeerDialog { request, dialog } => self.found_dialog(request, dialog),
             Event::PeerDialogFailed { request, error } => self.lookup_failed(request, error),
+            // Said once, so it must not be lost in any state.
+            Event::Sharing(chats) => {
+                for (peer, closed) in chats {
+                    if closed {
+                        self.closed_sharing.insert(peer);
+                    } else {
+                        self.closed_sharing.remove(&peer);
+                    }
+                }
+            }
             _ if self.auth != Auth::Authorized => (),
             Event::Presence(changes) => return self.profile.told(changes),
             Event::Profile {
@@ -1826,6 +1864,7 @@ impl Model {
             } => {
                 if let Some(t) = self.timelines.get_mut(&peer) {
                     t.search_page(peer, request, next, messages);
+                    self.renew_preview(peer);
                 }
             }
             Event::SearchFailed {
@@ -2025,6 +2064,7 @@ impl Model {
                         text_kind: oblique_telegram::TextKind::Acknowledged,
                         edited: false,
                         byline: Default::default(),
+                        extra: Default::default(),
                     };
                     // A live projection at the same ID may already include an edit.
                     if self.dialog(peer).is_some_and(|d| d.top_message.0 < id.0) {
@@ -2107,6 +2147,7 @@ pub mod fixture {
     pub fn contact_dialog(peer: PeerId) -> Dialog {
         let written = peer == PeerId(900_001);
         Dialog {
+            head: Default::default(),
             unread_mark: Some(false),
             mute: oblique_telegram::dialog_mute::DialogMute::Inherit,
             group: None,
@@ -2202,6 +2243,7 @@ pub mod fixture {
     // lab can replace individual positions with group or channel peers.
     #[cfg(feature = "lab")]
     pub fn demo(model: &mut Model, dialogs: usize, messages: usize) {
+        content::stand::start(&model.clock);
         load_rows(model, dialogs, messages, PeerId(1), true);
     }
 
@@ -2237,6 +2279,7 @@ pub mod fixture {
         ];
         let (archive, inbox): (Vec<_>, Vec<_>) = (0..dialogs)
             .map(|i| Dialog {
+                head: Default::default(),
                 unread_mark: None,
                 mute: if i == 1 {
                     oblique_telegram::dialog_mute::DialogMute::Explicit(
@@ -2354,7 +2397,8 @@ pub mod fixture {
             "Договорились, до встречи.",
         ];
         let shift = peer.0.rem_euclid(words.len() as i64) as usize;
-        let messages = (0..n)
+        #[cfg_attr(not(feature = "lab"), allow(unused_mut))]
+        let mut messages: Vec<_> = (0..n)
             .map(|i| Message {
                 document: None,
                 peer,
@@ -2368,8 +2412,13 @@ pub mod fixture {
                     group: 1 + u64::from(i % 5 == 1 || i % 5 == 2),
                     ..Default::default()
                 },
+                extra: Default::default(),
             })
             .collect();
+        #[cfg(feature = "lab")]
+        if peer == PeerId(-3) && n == 35 {
+            content::stand::mix(&mut messages, &model.clock);
+        }
         history(model, peer, None, messages);
         if let Some(t) = model.timelines.get_mut(&peer) {
             t.end = true;
@@ -2377,7 +2426,8 @@ pub mod fixture {
                 && let Some(&index) = model.indices.get(&peer)
             {
                 let dialog = &mut model.dialogs[index];
-                dialog.preview.clone_from(&last.text);
+                dialog.preview = last.preview();
+                dialog.head = last.head();
                 dialog.top_message = last.id;
                 if !model.filter_lower.is_empty() {
                     model.refresh_filter_row(index);
@@ -2671,6 +2721,7 @@ mod tests {
             archived,
             dialogs: range
                 .map(|id| Dialog {
+                    head: Default::default(),
                     unread_mark: None,
                     mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
                     group: None,
@@ -3716,7 +3767,9 @@ mod tests {
                 ids: vec![MessageId(101)],
             },
         );
-        assert!(m.dialog(peer).unwrap().preview.is_empty());
+        // The earlier message stands there now, and the filter does not find it.
+        let last = m.timelines[&peer].rows.back().unwrap().preview();
+        assert!(last != "new preview" && m.dialog(peer).unwrap().preview == last);
         assert!(!m.dialog(other).unwrap().preview.is_empty());
         assert!(m.filtered.is_empty());
     }

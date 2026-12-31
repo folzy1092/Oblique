@@ -358,6 +358,9 @@ pub(crate) async fn check_direct(wire: &Wire, peer: PeerId, owner: i64) -> Resul
         _ => None,
     });
     let user = users.next().ok_or(Failure::Denied)?;
+    if info.id == peer.0 {
+        wire.sharing.full(&info);
+    }
     if users.next().is_some()
         || user.min
         || user.bot
