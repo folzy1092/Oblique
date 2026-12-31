@@ -882,10 +882,7 @@ async fn a_lost_answer_is_unknown_and_nothing_is_sent_again() {
             Event::DeletionOffer { result: Ok(_), .. }
         ));
         tx.send(sent(1, delete(PERSON, true, &weak))).await.unwrap();
-        assert!(matches!(
-            next(&mut events).await,
-            Event::Auth(Auth::Offline)
-        ));
+        assert!(matches!(next(&mut events).await, Event::Repairing));
         assert_eq!(next(&mut events).await.failure(), Some(Failure::Timeout));
         tx.send(sent(1, Command::Connect)).await.unwrap();
         online(&mut events).await;
