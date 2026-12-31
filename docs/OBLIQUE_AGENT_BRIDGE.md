@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2026-12-31T08:56:55Z | ACTIVE | 6 / 6 / 0 / 0 | New independent read receipts, pinned messages, folder badge, global search, upload plan and read-only forum recheck; exact scope registered below, cloud only |
-| claude-review | 2026-12-31T13:16:12Z | ACTIVE | 80 / 1 / 79 / 0 | OB-RICH-TEXT-01 влит (#85). Полный прогон и PR ответов (OB-QUOTE-01), затем кнопка к концу чата, время и автор в списке чатов, лица (OB-AVATAR-01). Готов проверить ветки coordinator по SHA |
+| claude-review | 2026-12-31T13:46:34Z | ACTIVE | 84 / 5 / 79 / 0 | В CI: ответы (#86) и кнопка к концу чата (#87). Следом время и автор в списке чатов, лица (OB-AVATAR-01, на ревью), чаты на экране при обрыве связи (OB-RECONNECT-VIEW-01, на ревью). Пишутся окно удаления у обоих и проверки пересылки. Готов проверить ветки coordinator по SHA |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-31T00:54:00Z | PAUSED | 0 / 0 / 0 / 0 | Owner pause; #66 exact5306e355 draft, 337+337 Linux PASS, CI/review pending; no download scope claim, no active monitor |
 
