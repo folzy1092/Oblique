@@ -3,7 +3,7 @@
 //! 005e8da8, boxes/delete_messages_box.cpp. Telegram first says who can lose
 //! it. One answer belongs to one message of one connection and is used once.
 use super::question::{Click, Pause, Reply, Sent, buttons, dialog, name, tick, waiting};
-use super::{active_window, content};
+use super::{content, global_search::privacy_lost};
 use crate::{
     errors::network,
     model::{Model, short_line},
@@ -418,7 +418,7 @@ fn consequences(
 
 pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
     revoke(m);
-    if !ctx.input(active_window) {
+    if privacy_lost(ctx) {
         close(m);
     }
     let Some(mut d) = m.deletion.take_if(|d| d.visible()) else {

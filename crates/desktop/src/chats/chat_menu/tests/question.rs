@@ -237,13 +237,16 @@ type Act = fn(&mut Screen);
 
 #[test]
 fn everything_else_withdraws_the_question() {
-    let withdraw: [(&str, Act); 11] = [
+    let withdraw: [(&str, Act); 12] = [
         ("button", |x| x.choose(CANCEL)),
         ("escape", |x| x.tap(Key::Escape)),
         ("outside", |x| {
             x.click(Pos2::new(5., 690.), PointerButton::Primary)
         }),
         ("window", |x| x.focused = false),
+        ("window comes back", |x| {
+            x.draw([false, true].map(Input::WindowFocused).to_vec())
+        }),
         ("title", |x| x.row(SUPERGROUP).title = "Чужая группа".into()),
         ("owner", |x| {
             x.row(SUPERGROUP).group =

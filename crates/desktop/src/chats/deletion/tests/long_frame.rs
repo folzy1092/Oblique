@@ -253,6 +253,15 @@ fn a_click_which_ends_too_late_is_not_forgotten() {
     assert_eq!(x.enabled(DELETE), Some(true));
 }
 
+/// Another window had the focus for a moment.
+#[test]
+fn a_focus_which_comes_back_in_the_same_frame_closes_the_question() {
+    let mut x = asked();
+    x.draw([false, true].map(Input::WindowFocused).to_vec());
+    x.settle();
+    assert!(!x.asking() && x.m.deletion.is_none());
+}
+
 /// Whoever took the tick off and did not see it fail must not delete the
 /// message for the other side with the next click.
 #[test]
