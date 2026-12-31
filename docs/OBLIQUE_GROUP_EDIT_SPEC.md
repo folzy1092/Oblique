@@ -30,7 +30,7 @@ Success: `Updates`. `CHAT_NOT_MODIFIED` and `CHAT_TITLE_NOT_MODIFIED` are succes
 **2. Description.** `messages.editChatAbout{peer: InputPeer, about}` for **all** kinds (tl:2716, info:2782). There is no channels.* variant.
 Skipped if equal to the current text. An empty string is allowed and erases the description.
 Success: `Bool`; MawGram ignores its value and sets the text locally. In Rust treat `boolFalse` as refused.
-`CHAT_ABOUT_NOT_MODIFIED` is success (info:2789). Any other error: red field and a raw toast.  
+`CHAT_ABOUT_NOT_MODIFIED` is success (info:2789). Telegram also documents `CHAT_NOT_MODIFIED` for this method (core.telegram.org/method/messages.editChatAbout), which MawGram has no branch for: treat it the same way. Any other error: red field and a raw toast.  
 **3. Default permissions.** `messages.editChatDefaultBannedRights{peer: InputPeer, banned_rights}` for basic group and supergroup (tl:2717, info:260-291).
 Success: `Updates`. `CHAT_NOT_MODIFIED` is success (info:277). **Every other error is silently ignored**: do not copy that.
 `chatBannedRights` (tl:1306): a set flag means **forbidden**. The screen shows the opposite (checked = allowed). `until_date` = 0.  
