@@ -646,7 +646,7 @@ mod tests {
         channel.megagroup = true;
         channel.forum = true;
         let object: e::Chat = channel.into();
-        assert_eq!(check_evidence(&[object.clone()], RAW), Ok(true));
+        assert_eq!(check_evidence(std::slice::from_ref(&object), RAW), Ok(true));
         assert_eq!(
             check_evidence(&[object.clone(), object], RAW),
             Err(Failure::Changed)
