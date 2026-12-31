@@ -117,10 +117,16 @@ impl Intent {
         let picture = self.picture(model, streamer)?.clone();
         let size = photo_viewer_egui::detail(viewer, ctx)?;
         let row = (self.peer, self.message);
-        model.loads.waits = model.waits_for(self.peer, self.message);
-        // What has been shown stays, but nobody knows yet what the group allows.
-        let still = self.peer.0 < 0 && model.waits(self.peer).is_some();
-        model.loads.enlarge(ctx, row, &picture, size, still)
+        self.freeze(model);
+        model.loads.enlarge(ctx, row, &picture, size)
+    }
+
+    /// What has been shown stays. But nothing new of it is shown as long as
+    /// nobody knows what the group allows and whether the message is still there.
+    fn freeze(&self, model: &mut Model) {
+        let waits = model.waits_for(self.peer, self.message);
+        model.loads.waits = waits;
+        model.loads.frozen = (self.peer.0 < 0 && waits.is_some()).then_some(self.photo);
     }
 
     fn ordinary_modal_free(model: &Model) -> bool {
@@ -149,6 +155,14 @@ pub(crate) struct Session {
 impl Session {
     pub(crate) fn is_open(&self) -> bool {
         self.viewer.is_open()
+    }
+
+    /// After new events and before the loader looks at what it has.
+    pub(crate) fn freeze(&self, model: &mut Model) {
+        model.loads.frozen = None;
+        if let Some(intent) = &self.target {
+            intent.freeze(model);
+        }
     }
 
     /// After the chats have been drawn, and with them the row of the click.

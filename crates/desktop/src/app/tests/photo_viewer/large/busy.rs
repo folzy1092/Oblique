@@ -415,48 +415,69 @@ fn another_break_in_a_busy_chat_leaves_the_photograph_open() {
     }
 }
 
-/// Copying in a group can have been forbidden during the break. Until Telegram
-/// has described it anew, even a loaded file brings nothing which has not been
-/// on the screen before.
+/// Copying in a group can have been forbidden during the break, and the message
+/// can have gone. Until Telegram has told both, even a loaded file brings
+/// nothing which has not been on the screen before.
 #[test]
-fn only_a_group_which_is_described_again_shows_more_detail() {
+fn only_a_confirmed_photograph_of_a_group_shows_more_detail() {
     const GROUP: PeerId = PeerId(-7);
-    for peer in [PEER, GROUP] {
-        let (_dir, mut lab) = lab(vec![]);
-        lab.viewport = vec2(700., 600.);
-        let mut dialog = lab.app.model.dialog(PEER).unwrap().clone();
-        dialog.peer = peer;
-        dialog.group = (peer == GROUP).then(|| {
-            tg::GroupInfo::Active(tg::GroupDetails {
-                kind: tg::GroupKind::Supergroup,
-                members: None,
-                role: None,
-                protected: false,
-                admin: Box::new([]),
-                personal: None,
-                defaults: None,
-                community: false,
-            })
-            .into()
-        });
-        list(&mut lab, vec![dialog]);
-        lab.app.model.timelines.clear();
-        lab.app.model.open(peer);
-        let mut row = photo(2, 9001, WHOLE);
-        row.peer = peer;
-        let ask = |command| match command {
+    let ask = |lab: &mut Lab| {
+        let mut commands = lab.app.model.commands.drain(..);
+        commands.find_map(|command| match command {
             Command::History { request, .. } => Some(request),
             _ => None,
-        };
-        let request = lab.app.model.commands.drain(..).find_map(ask).unwrap();
+        })
+    };
+    let page = |lab: &mut Lab, request, messages| {
+        let peer = lab.app.model.primary.unwrap();
         let page = WireEvent::History {
             peer,
             request,
             head: None,
             next: None,
-            messages: vec![row],
+            messages,
         };
-        tell(&mut lab, page);
+        tell(lab, page);
+    };
+    #[derive(Clone, Copy, PartialEq)]
+    enum End {
+        Allowed,
+        Forbidden,
+        Gone,
+    }
+    for (peer, end) in [
+        (PEER, End::Allowed),
+        (GROUP, End::Allowed),
+        (GROUP, End::Forbidden),
+        (GROUP, End::Gone),
+    ] {
+        let (_dir, mut lab) = lab(vec![]);
+        lab.viewport = vec2(700., 600.);
+        let mut dialog = lab.app.model.dialog(PEER).unwrap().clone();
+        dialog.peer = peer;
+        let mut group = |protected| {
+            dialog.group = (peer == GROUP).then(|| {
+                tg::GroupInfo::Active(tg::GroupDetails {
+                    kind: tg::GroupKind::Supergroup,
+                    members: None,
+                    role: None,
+                    protected,
+                    admin: Box::new([]),
+                    personal: None,
+                    defaults: None,
+                    community: false,
+                })
+                .into()
+            });
+            vec![dialog.clone()]
+        };
+        list(&mut lab, group(false));
+        lab.app.model.timelines.clear();
+        lab.app.model.open(peer);
+        let mut row = photo(2, 9001, WHOLE);
+        row.peer = peer;
+        let request = ask(&mut lab).unwrap();
+        page(&mut lab, request, vec![row.clone()]);
         lab.app.model.commands.clear();
         let at = loaded(&mut lab, 1)[0].center();
         assert!(opens(&mut lab, at));
@@ -466,10 +487,13 @@ fn only_a_group_which_is_described_again_shows_more_detail() {
         });
         let (files, before) = (lab.app.model.loads.answered(), shown(&mut lab)[0].1);
 
-        tell(&mut lab, WireEvent::Repairing);
-        // The loaded file is good enough for this.
+        // The loaded file is good enough for this, and a sharper picture is
+        // being made of it when the connection breaks.
         let at = shown(&mut lab)[0].0.center();
         lab.draw(vec![Event::PointerMoved(at), Event::Zoom(1.3)]);
+        assert_eq!(shown(&mut lab)[0].1, before);
+        thread::sleep(Duration::from_millis(500));
+        tell(&mut lab, WireEvent::Repairing);
         let sharper = |lab: &mut Lab| (shown(lab)[0].1 > before).then_some(());
         if peer == PEER {
             until(&mut lab, "the loaded file is not used", sharper);
@@ -485,11 +509,28 @@ fn only_a_group_which_is_described_again_shows_more_detail() {
         same(&mut lab);
         back(&mut lab);
         same(&mut lab);
-        let dialogs = lab.app.model.dialogs.clone();
-        list(&mut lab, dialogs);
+        list(&mut lab, group(end == End::Forbidden));
+        let request = ask(&mut lab).unwrap();
+        if end != End::Forbidden {
+            same(&mut lab);
+            let rows = if end == End::Gone {
+                row.id = MessageId(1);
+                row.extra.picture = None;
+                vec![row]
+            } else {
+                vec![row]
+            };
+            page(&mut lab, request, rows);
+        }
         // The stand would answer with other rows.
         lab.app.model.commands.clear();
-        until(&mut lab, "the loaded file is not used", sharper);
-        assert_eq!(lab.app.model.loads.answered(), files);
+        if end == End::Allowed {
+            until(&mut lab, "the loaded file is not used", sharper);
+            assert_eq!(lab.app.model.loads.answered(), files);
+        } else {
+            let left = shown(&mut lab);
+            assert!(!lab.app.photo_viewer.is_open());
+            assert!(left.iter().all(|(_, width)| *width <= before));
+        }
     }
 }

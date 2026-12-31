@@ -31,8 +31,6 @@ struct Screen {
     sizes: Vec<Option<[usize; 2]>>,
     /// Of the large view.
     word: Option<&'static str>,
-    /// The large view shows only what it has shown before.
-    still: bool,
 }
 
 impl Screen {
@@ -46,7 +44,6 @@ impl Screen {
             states: vec![],
             sizes: vec![],
             word: None,
-            still: false,
         }
     }
 
@@ -75,7 +72,7 @@ impl Screen {
         let mut out = ctx.run_ui(RawInput::default(), |ui| {
             self.loads.begin(ui.ctx());
             let (row, area) = ((PeerId(7), MessageId(id)), vec2(width, width * 0.75));
-            let texture = self.loads.enlarge(ui.ctx(), row, picture, area, self.still);
+            let texture = self.loads.enlarge(ui.ctx(), row, picture, area);
             self.sizes = vec![texture.map(|(t, _)| t.resolution())];
             self.word = texture.and_then(|(_, word)| word);
             wanted = self.loads.wanted(ui.ctx());
@@ -721,7 +718,7 @@ fn a_look_at_each_photograph_in_large_leaves_all_of_them_sharp() {
 
 /// Nobody knows yet what the group allows, and the larger file is here.
 #[test]
-fn a_still_view_makes_nothing_new_of_a_loaded_file() {
+fn a_frozen_view_shows_nothing_new_of_a_loaded_file() {
     let a = picture(1, false);
     let mut s = Screen::new();
     let wanted = s.look(&[&a], 480.);
@@ -729,8 +726,10 @@ fn a_still_view_makes_nothing_new_of_a_loaded_file() {
     s.answer(&wanted[0]);
     s.settle(&[&a], 480.);
     let before = s.sizes.clone();
-    s.still = true;
-    s.loads.waits = Some(Waits::Chat);
+    // One is being made when the connection breaks.
+    s.enlarge(1, &a, 700.);
+    assert!(s.loads.decoding.is_some());
+    (s.loads.frozen, s.loads.waits) = (Some(a.id()), Some(Waits::Chat));
     for _ in 0..3 {
         s.wait(5_000);
         assert!(s.enlarge(1, &a, 800.).is_empty() && s.loads.decoding.is_none());
@@ -739,7 +738,7 @@ fn a_still_view_makes_nothing_new_of_a_loaded_file() {
     assert_eq!(s.word, Some(STALE));
     // Not even a smaller one.
     assert!(s.enlarge(1, &a, 100.).is_empty() && s.loads.decoding.is_none());
-    (s.still, s.loads.waits) = (false, None);
+    (s.loads.frozen, s.loads.waits) = (None, None);
     while s.sizes == before {
         assert!(s.enlarge(1, &a, 800.).is_empty());
         std::thread::sleep(Duration::from_millis(5));

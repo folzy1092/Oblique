@@ -2456,6 +2456,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         let unseen = self.unseen(ctx);
+        self.photo_viewer.freeze(&mut self.model);
         self.model.loads.tidy(ctx, unseen);
         if let Some(account) = account {
             account.apply(self, ctx);
