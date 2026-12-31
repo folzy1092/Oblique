@@ -147,6 +147,8 @@ pub struct Timeline {
     history_request: u64,
     history_followups: u8,
     pub(crate) older: crate::chats::older::Older,
+    /// The answers from which the person has gone up to other messages.
+    pub(crate) returns: crate::chats::corner::Returns,
     pub end: bool,
     pub passive: bool,
     pub restore_cursor: Option<usize>,

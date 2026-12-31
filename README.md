@@ -277,6 +277,13 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 только для ответов на экране. Если запрос не удался, он повторит его позже.
 В пересланном разговоре над ответом стоит имя того, кто написал эти слова,
 а не того, кто их переслал.
+
+После такого перехода в углу чата появляется круглая кнопка: она возвращает
+к ответу, причём чат встаёт так же, как стоял. Из цепочки ответов можно
+вернуться по шагам. Если возвращаться некуда, та же кнопка ведёт к первому
+непрочитанному сообщению, а затем к последнему, и показывает число
+непрочитанных. С клавишей Ctrl она сразу ведёт вниз. До кнопки можно дойти
+клавишей Tab.
 Сообщение из другого чата или историю отсюда открыть нельзя: видно только
 то, что пришло вместе с ответом. Ответить с цитатой пока нельзя.
 
@@ -819,7 +826,11 @@ Enter, shows that message and marks it for a moment. If it is not loaded yet,
 Oblique finds it with its neighbours and shows them above the conversation, in
 words only and without photos. An open search stays open. A deleted message is
 called so. In a forwarded conversation an answer names the first author of the
-words, not the person who forwarded them. Your own answer has the same place right after
+words, not the person who forwarded them. After such a jump a round button in the
+corner leads back to the answer, and the chat stands as it did. A chain of answers
+is walked back step by step. Without a way back the same button leads to the first
+unread message, then to the last one, and shows the number of unread messages.
+With Ctrl it leads down at once. Your own answer has the same place right after
 sending, and the line above the message field says what you are answering. For
 messages which are not loaded, Oblique asks Telegram for that line by itself, but
 only for the answers on the screen, and tries again later if this fails. A

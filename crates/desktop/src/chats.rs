@@ -3,6 +3,7 @@ mod bubbles;
 mod calls;
 mod chat_menu;
 pub(crate) mod content;
+pub(crate) mod corner;
 mod details;
 pub(crate) use details::forget_filter;
 mod dialog_mute;
@@ -1107,11 +1108,18 @@ fn reply_line(m: &Model, peer: PeerId, id: MessageId, p: &Palette) -> Option<Str
 }
 
 /// A person has chosen the header of an answer.
-fn show_answered(ctx: &egui::Context, m: &mut Model, peer: PeerId, id: MessageId) {
+fn show_answered(
+    ctx: &egui::Context,
+    m: &mut Model,
+    peer: PeerId,
+    (answer, id): (MessageId, MessageId),
+    width: f32,
+) {
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
     if t.has(id) {
+        t.returns.leave(answer, id, t.anchor, width);
         show_row(ctx, t, m.scope, peer, id);
     } else if matches!(t.original(id), Original::Gone) {
         m.say(crate::model::answered::GONE);
@@ -1137,7 +1145,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     // A public link names the chat.
     let link = (!hide.name && !hide.text)
         .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
-    let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
+    let unread = dialog.filter(|d| d.unread > 0);
+    let read = unread.map(|d| d.read_inbox_max_id);
+    let count = unread.and_then(|d| crate::model::unread_label(d, theme.disable_number_rounding));
     let title = person(m, peer);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
     if m.timelines
@@ -1240,6 +1250,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     };
     #[cfg(not(feature = "lab"))]
     let zone = jiff::tz::TimeZone::system();
+    let first_unread = read.and_then(|read| markers::first_unread(&t.rows, read, t.end));
     let rows = row::Rows {
         peer,
         reactions: direct,
@@ -1249,7 +1260,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         bubble_width,
         markers: markers::Markers {
             complete: t.end,
-            unread: read.and_then(|read| markers::first_unread(&t.rows, read, t.end)),
+            unread: first_unread,
             zone: &zone,
             palette: p,
         },
@@ -1473,7 +1484,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 header.widget_info(|| egui::WidgetInfo::labeled(role, true, link.label));
                 if chosen(&header) && !menu {
                     ui.data_mut(|d| d.insert_temp(header_click(), now));
-                    answered = link.to;
+                    answered = link.to.map(|to| (message.id, to));
                 }
                 match link.to {
                     Some(_) => header.on_hover_cursor(egui::CursorIcon::PointingHand),
@@ -1755,6 +1766,36 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             t.anchor = visible;
         }
     }
+    let view = corner::View {
+        id: egui::Id::unique(("history-corner", m.scope, peer)),
+        area: scroll.inner_rect,
+        y,
+        content: scroll.content_size.y,
+        unread: first_unread,
+        count: count.as_deref(),
+        echo,
+    };
+    if let Some(way) = corner::show(ui, t, &view, &p) {
+        match way {
+            corner::Way::Back(back) => {
+                show_row(ui.ctx(), t, m.scope, peer, back.answer);
+                t.go_back(back, bubble_width);
+            }
+            corner::Way::Unread(id) => {
+                t.leave_context();
+                t.begin_at(id);
+            }
+            corner::Way::End => {
+                t.leave_context();
+                t.go_to_end();
+            }
+        }
+        // Whoever asks for the new messages reads them.
+        t.activate_history();
+        // Another row can lie under the pointer now.
+        ui.data_mut(|d| d.insert_temp(header_click(), now));
+        ui.ctx().request_repaint();
+    }
     let older = older::wanted(ui, t, &scroll, wheel);
     if older {
         m.request_history(peer);
@@ -1762,8 +1803,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     if let Some(id) = reply {
         m.replies.insert(peer, id);
     }
-    if let Some(id) = answered {
-        show_answered(ui.ctx(), m, peer, id);
+    if let Some(way) = answered {
+        show_answered(ui.ctx(), m, peer, way, bubble_width);
     }
     wanted.extend(m.replies.get(&peer));
     wanted.extend(m.send_requested.get(&peer).and_then(|sent| sent.reply));

@@ -715,3 +715,4 @@ fn the_mode_for_streamers_covers_names_and_lines() {
 }
 
 mod clicks;
+mod corner;
