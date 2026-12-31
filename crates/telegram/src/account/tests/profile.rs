@@ -26,7 +26,7 @@ fn settings() -> Vec<u8> {
     e::PeerNotifySettings::Settings(t::PeerNotifySettings::from_bytes(&[0; 4]).unwrap()).to_bytes()
 }
 
-fn about_person(id: i64) -> t::UserFull {
+pub(super) fn about_person(id: i64) -> t::UserFull {
     let mut bare = vec![0; 8];
     bare.extend_from_slice(&id.to_le_bytes());
     bare.extend_from_slice(
@@ -37,7 +37,7 @@ fn about_person(id: i64) -> t::UserFull {
     t::UserFull::from_bytes(&bare).unwrap()
 }
 
-fn user_reply(info: t::UserFull, users: Vec<e::User>) -> Reply {
+pub(super) fn user_reply(info: t::UserFull, users: Vec<e::User>) -> Reply {
     let reply = e::users::UserFull::Full(t::users::UserFull {
         full_user: info.into(),
         chats: vec![],
@@ -57,7 +57,7 @@ fn group(id: i64) -> t::Chat {
     t::Chat::from_bytes(&bare).unwrap()
 }
 
-fn about_group(id: i64, participants: e::ChatParticipants) -> t::ChatFull {
+pub(super) fn about_group(id: i64, participants: e::ChatParticipants) -> t::ChatFull {
     let mut bare = vec![0; 4];
     bare.extend_from_slice(&id.to_le_bytes());
     bare.extend_from_slice(&"Про поход".to_owned().to_bytes());
@@ -66,7 +66,7 @@ fn about_group(id: i64, participants: e::ChatParticipants) -> t::ChatFull {
     t::ChatFull::from_bytes(&bare).unwrap()
 }
 
-fn members(chat_id: i64, count: i64) -> e::ChatParticipants {
+pub(super) fn members(chat_id: i64, count: i64) -> e::ChatParticipants {
     let row = |user_id| {
         let mut bare = vec![0; 4];
         bare.extend_from_slice(&i64::to_le_bytes(user_id));
@@ -94,7 +94,7 @@ fn channel(id: i64) -> t::Channel {
     channel
 }
 
-fn about_channel(id: i64) -> t::ChannelFull {
+pub(super) fn about_channel(id: i64) -> t::ChannelFull {
     let mut bare = vec![0; 8];
     bare.extend_from_slice(&id.to_le_bytes());
     bare.extend_from_slice(&"Новости стенда".to_owned().to_bytes());
@@ -115,11 +115,11 @@ fn chat_reply(method: u32, full_chat: e::ChatFull, chats: Vec<e::Chat>) -> Reply
     (method, Ok(reply.to_bytes()))
 }
 
-fn group_reply(info: e::ChatFull, chats: Vec<e::Chat>) -> Reply {
+pub(super) fn group_reply(info: e::ChatFull, chats: Vec<e::Chat>) -> Reply {
     chat_reply(f::messages::GetFullChat::CONSTRUCTOR_ID, info, chats)
 }
 
-fn channel_reply(info: e::ChatFull, chats: Vec<e::Chat>) -> Reply {
+pub(super) fn channel_reply(info: e::ChatFull, chats: Vec<e::Chat>) -> Reply {
     chat_reply(f::channels::GetFullChannel::CONSTRUCTOR_ID, info, chats)
 }
 

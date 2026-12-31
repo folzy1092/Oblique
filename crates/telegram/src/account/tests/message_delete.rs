@@ -35,7 +35,7 @@ fn config() -> Answer {
     (constructor, Ok(config.to_bytes()))
 }
 
-fn peer_of(peer: PeerId) -> e::Peer {
+pub(super) fn peer_of(peer: PeerId) -> e::Peer {
     match peer {
         GROUP => t::PeerChat { chat_id: 34 }.into(),
         CHANNEL => t::PeerChannel { channel_id: 99 }.into(),
@@ -44,7 +44,7 @@ fn peer_of(peer: PeerId) -> e::Peer {
 }
 
 /// An own message, one hour old.
-fn own(peer: PeerId, id: i32) -> t::Message {
+pub(super) fn own(peer: PeerId, id: i32) -> t::Message {
     let mut message = text(id);
     message.peer_id = peer_of(peer);
     message.out = true;
@@ -61,7 +61,7 @@ fn empty(id: i32) -> e::Message {
 }
 
 /// The messages with one person, one ordinary group and one supergroup.
-fn found(peer: PeerId, messages: Vec<e::Message>) -> Answer {
+pub(super) fn found(peer: PeerId, messages: Vec<e::Message>) -> Answer {
     described(
         peer,
         messages,
@@ -70,7 +70,7 @@ fn found(peer: PeerId, messages: Vec<e::Message>) -> Answer {
     )
 }
 
-fn described(
+pub(super) fn described(
     peer: PeerId,
     messages: Vec<e::Message>,
     users: Vec<e::User>,

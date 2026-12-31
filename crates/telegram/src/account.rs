@@ -27,6 +27,7 @@ use crate::{
 mod channel_updates;
 mod chat_removal;
 mod common_updates;
+mod forward;
 mod login;
 mod message_delete;
 mod recovery;
@@ -1447,14 +1448,19 @@ impl<'a> Connected<'a> {
             }
             Command::Forward {
                 request,
-                ref source,
+                source,
+                ref rows,
                 destination,
-                silent,
+                options,
                 ref ticket,
             } => {
-                let id = self.outbox.fresh_id()?;
-                let (outcome, result) =
-                    crate::forward::send(&self.wire, source, destination, silent, ticket, id).await;
+                let order = crate::forward::Order {
+                    source,
+                    rows,
+                    destination,
+                    options,
+                };
+                let (outcome, result) = self.forward(order, ticket).await;
                 // Before the error, which can end the connection.
                 let event = Event::Forwarded { request, outcome };
                 self.account.emit(event).await?;

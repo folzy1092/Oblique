@@ -1145,9 +1145,10 @@ impl Model {
     }
     pub(crate) fn enqueue_forward(
         &mut self,
-        source: Message,
+        source: PeerId,
+        rows: Vec<oblique_telegram::Seen>,
         destination: PeerId,
-        silent: bool,
+        options: oblique_telegram::ForwardOptions,
         ticket: std::sync::Weak<()>,
     ) -> u64 {
         self.next_request += 1;
@@ -1155,8 +1156,9 @@ impl Model {
         self.commands.push(Command::Forward {
             request,
             source,
+            rows,
             destination,
-            silent,
+            options,
             ticket,
         });
         request

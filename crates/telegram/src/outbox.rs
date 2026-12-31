@@ -184,6 +184,18 @@ impl Outbox {
         Ok(id)
     }
 
+    /// One for each message of a forward, all different.
+    pub(crate) fn fresh_ids(&self, count: usize) -> Result<Vec<i64>, Failure> {
+        let mut ids = Vec::with_capacity(count);
+        while ids.len() < count {
+            let id = self.fresh_id()?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
     pub(crate) fn stage(
         &mut self,
         peer: PeerId,

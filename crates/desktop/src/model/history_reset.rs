@@ -76,7 +76,7 @@ impl Model {
             | Command::CheckEdit { peer, .. }
             | Command::DeleteForMe { peer, .. } => !affected(*peer),
             Command::Download { document, .. } => !affected(document.message().0),
-            Command::Forward { source, .. } => !affected(source.peer),
+            Command::Forward { source, .. } => !affected(*source),
             Command::CheckShot { rows, .. } => !rows.iter().any(|row| affected(row.peer)),
             _ => true,
         });

@@ -1,11 +1,76 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One explicit, attributed forward. No text fallback, outbox replay or
-//! automatic retry. Leave delivery and history projection to server updates.
-use crate::wire::{RpcFailure, Wire};
-use crate::{Failure, Message, PeerId, chats, documents, shot};
+//! One explicit forward of up to a hundred messages (OB-FORWARD-01). MawGram
+//! 005e8da8, `ApiWrap::forwardMessages` in apiwrap.cpp. No text fallback, outbox
+//! replay or automatic retry. Leave delivery and history projection to server
+//! updates.
+use std::collections::HashMap;
+
 use grammers_client::InvocationError;
 use grammers_client::tl::{Identifiable, enums as e, functions as f};
-use std::{sync::Weak, time::Duration};
+
+use crate::wire::{RpcFailure, Wire};
+use crate::{Failure, Kind, MessageId, PeerId};
+
+pub(crate) mod source;
+pub(crate) mod target;
+use source::Fresh;
+pub use source::{Seen, SourceBar};
+pub use target::TargetBar;
+
+/// As many as can be chosen in MawGram.
+pub(crate) const FORWARDED_AT_ONCE: usize = 100;
+
+/// What a copy leaves out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hide {
+    #[default]
+    Nothing,
+    /// Whose message it was.
+    Names,
+    /// The words below a picture or file. As in MawGram, also the name.
+    Captions,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForwardOptions {
+    pub silent: bool,
+    pub hide: Hide,
+}
+
+/// What the person has confirmed.
+pub(crate) struct Order<'a> {
+    pub(crate) source: PeerId,
+    pub(crate) rows: &'a [Seen],
+    pub(crate) destination: PeerId,
+    pub(crate) options: ForwardOptions,
+}
+
+/// Why a forward has not left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardStop {
+    Failed(Failure),
+    /// One message which may not go stops all of them.
+    Message(MessageId, SourceBar),
+    /// Nothing may be forwarded from the whole chat.
+    Source(SourceBar),
+    Target(TargetBar),
+}
+
+impl From<Failure> for ForwardStop {
+    fn from(error: Failure) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<ForwardStop> for Failure {
+    fn from(stop: ForwardStop) -> Self {
+        match stop {
+            ForwardStop::Failed(error) => error,
+            ForwardStop::Message(_, SourceBar::Changed) => Self::Changed,
+            _ => Self::Denied,
+        }
+    }
+}
 
 /// What became of one forward. Only the worker knows whether the request had
 /// left.
@@ -13,7 +78,7 @@ use std::{sync::Weak, time::Duration};
 pub enum ForwardOutcome {
     Sent,
     /// The request has not left.
-    NotSent(Failure),
+    NotSent(ForwardStop),
     /// Telegram has declined the request, so nothing was forwarded.
     Refused(ForwardRefusal),
     /// The request left, but nothing proves what became of it.
@@ -89,71 +154,38 @@ fn after_sending(error: &RpcFailure) -> ForwardOutcome {
     })
 }
 
-/// The outcome for the window. The error beside it is the original one, because
-/// a wait has to be stored and a lost connection has to end.
-pub(super) async fn send(
-    wire: &Wire,
-    source: &Message,
-    destination: PeerId,
-    silent: bool,
-    ticket: &Weak<()>,
-    random_id: i64,
-) -> (ForwardOutcome, Result<(), Failure>) {
-    let rpc = match prepare(wire, source, destination, silent, ticket, random_id).await {
-        Ok(rpc) => rpc,
-        Err(error) => return (ForwardOutcome::NotSent(error), Err(error)),
-    };
-    // The receipt is the random id. A new flag elsewhere in the answer says
-    // nothing against it.
-    match wire.invoke(&rpc).await {
-        Ok(updates) if confirmed(&updates, random_id) => (ForwardOutcome::Sent, Ok(())),
-        Ok(_) => (ForwardOutcome::Unknown, Err(Failure::Unconfirmed)),
-        Err(error) => (after_sending(&error), Err(error.into())),
-    }
+/// Ascending and each one once, so that albums keep their order.
+pub(crate) fn valid(rows: &[Seen]) -> bool {
+    (1..=FORWARDED_AT_ONCE).contains(&rows.len())
+        && rows[0].id.0 > 0
+        && rows.is_sorted_by(|a, b| a.id.0 < b.id.0)
 }
 
-/// Everything before the single irreversible write.
-async fn prepare(
-    wire: &Wire,
-    source: &Message,
-    destination: PeerId,
-    silent: bool,
-    ticket: &Weak<()>,
-    random_id: i64,
-) -> Result<f::messages::ForwardMessages, Failure> {
-    let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
-    if source.peer.0 == owner || destination.0 == owner {
-        return Err(Failure::Denied);
+pub(crate) fn request(
+    from_peer: e::InputPeer,
+    to_peer: e::InputPeer,
+    rows: &[Fresh],
+    random_id: Vec<i64>,
+    options: ForwardOptions,
+) -> Result<f::messages::ForwardMessages, ForwardStop> {
+    let drop_author = options.hide != Hide::Nothing;
+    let dice = |row: &Fresh| matches!(row.extra.kind, Kind::Dice { .. });
+    // MawGram does not offer it for them.
+    if drop_author && (rows.iter().all(dice) || !rows.iter().all(Fresh::hides)) {
+        return Err(Failure::Input.into());
     }
-    if ticket.strong_count() == 0 {
-        return Err(Failure::Stale);
-    }
-    // Resolve the destination before checking the source so that the last
-    // read before submission is always the exact selected message.
-    let prepare = async {
-        let from = chats::resolve(wire, source.peer).await?;
-        let to = chats::resolve(wire, destination).await?;
-        documents::check_direct(wire, destination, owner).await?;
-        let checked = shot::check(wire, std::slice::from_ref(source), ticket).await?;
-        if checked.has_reply {
-            return Err(Failure::Denied);
-        }
-        Ok((from.into(), to.into()))
-    };
-    let (from_peer, to_peer) = wire.within(Duration::from_secs(12), prepare).await?;
-
-    let rpc = f::messages::ForwardMessages {
-        silent,
+    Ok(f::messages::ForwardMessages {
+        silent: options.silent,
         background: false,
         with_my_score: false,
-        drop_author: false,
-        drop_media_captions: false,
+        drop_author,
+        drop_media_captions: options.hide == Hide::Captions,
         noforwards: false,
         allow_paid_floodskip: false,
         from_ephemeral: false,
         from_peer,
-        id: vec![source.id.0],
-        random_id: vec![random_id],
+        id: rows.iter().map(|row| row.raw.id).collect(),
+        random_id,
         to_peer,
         top_msg_id: None,
         reply_to: None,
@@ -165,26 +197,40 @@ async fn prepare(
         video_timestamp: None,
         allow_paid_stars: None,
         suggested_post: None,
-    };
-    // Yield to pending shutdown before the write.
-    tokio::task::yield_now().await;
-    if ticket.strong_count() == 0 {
-        return Err(Failure::Stale);
-    }
-    Ok(rpc)
+    })
 }
 
-/// Exactly one receipt for this one-shot request.
-fn confirmed(answer: &e::Updates, random_id: i64) -> bool {
+/// The outcome for the window. The error beside it is the original one, because
+/// a wait has to be stored and a lost connection has to end.
+pub(crate) type Ended = (ForwardOutcome, Result<(), Failure>);
+
+/// The single irreversible write.
+pub(crate) async fn send(wire: &Wire, request: &f::messages::ForwardMessages) -> Ended {
+    // The receipts are the random ids. A new flag elsewhere in the answer says
+    // nothing against them.
+    match wire.invoke(request).await {
+        Ok(answer) if confirmed(&answer, &request.random_id) => (ForwardOutcome::Sent, Ok(())),
+        Ok(_) => (ForwardOutcome::Unknown, Err(Failure::Unconfirmed)),
+        Err(error) => (after_sending(&error), Err(error.into())),
+    }
+}
+
+/// Exactly one receipt for each message.
+fn confirmed(answer: &e::Updates, random_ids: &[i64]) -> bool {
     let updates = match answer {
         e::Updates::UpdateShort(u) => std::slice::from_ref(&u.update),
         e::Updates::Updates(u) => &u.updates,
         e::Updates::Combined(u) => &u.updates,
         _ => return false,
     };
-    let mut ids = updates.iter().filter_map(|update| match update {
-        e::Update::MessageId(m) if m.random_id == random_id => Some(m.id),
-        _ => None,
-    });
-    ids.next().is_some_and(|id| id > 0) && ids.next().is_none()
+    let mut receipts = HashMap::new();
+    for update in updates {
+        if let e::Update::MessageId(m) = update
+            && receipts.insert(m.random_id, m.id).is_some()
+        {
+            return false;
+        }
+    }
+    let received = |id| receipts.get(id).is_some_and(|message| *message > 0);
+    random_ids.iter().all(received)
 }

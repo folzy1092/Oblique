@@ -5,7 +5,8 @@ use crate::model::{Model, dialog_search};
 use crate::streamer::Streamer;
 use eframe::egui;
 use oblique_telegram::{
-    Dialog, Failure, ForwardOutcome, ForwardRefusal, Message, MessageId, PeerId, Scope,
+    Dialog, Failure, ForwardOptions, ForwardOutcome, ForwardRefusal, ForwardStop, Hide, Message,
+    MessageId, PeerId, Scope, SourceBar, TargetBar,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -61,7 +62,7 @@ impl Forward {
             && m.shot.is_none()
             && shot::available(m, self.source.peer)
             && shot::loaded(m, self.source.peer, self.source.id)
-                .is_some_and(|(_, row)| row == &self.source)
+                .is_some_and(|(_, row)| row.seen() == self.source.seen() && shot::sendable(row))
             && self.recipient.as_ref().is_none_or(|r| {
                 m.dialog(r.peer).is_some_and(|d| {
                     d.peer == r.peer && eligible(m, d, self.source.peer) && d.title == *r.title
@@ -75,10 +76,15 @@ impl Forward {
         }
         let Some(r) = &self.recipient else { return };
         let ticket = Arc::new(());
+        let options = ForwardOptions {
+            silent: self.silent,
+            hide: Hide::Nothing,
+        };
         let id = m.enqueue_forward(
-            self.source.clone(),
+            self.source.peer,
+            vec![self.source.seen()],
             r.peer,
-            self.silent,
+            options,
             Arc::downgrade(&ticket),
         );
         self.pending = Some((id, ticket));
@@ -113,6 +119,8 @@ pub(crate) const UNCERTAIN: &str =
     "Пересылка не подтверждена. Перед повтором проверьте чат получателя.";
 
 const NOT_FORWARDED: &str = "Ничего не переслано.";
+const PAID: &str = "Этот чат берёт плату за сообщения. Oblique не платит.";
+const NO_VOICE: &str = "Получатель не принимает голосовые и видеосообщения.";
 
 /// The window closes before the answer. The worker still gives it, unless the
 /// connection ends with it.
@@ -143,7 +151,7 @@ pub(crate) fn finished(m: &mut Model, request: u64, outcome: ForwardOutcome) {
         m.drop_advice(UNCERTAIN);
     }
     let reason = match outcome {
-        ForwardOutcome::NotSent(error) => not_sent(error),
+        ForwardOutcome::NotSent(stop) => not_sent(stop),
         ForwardOutcome::Refused(reason) => refused(reason),
         outcome => {
             if waits {
@@ -171,14 +179,54 @@ pub(crate) fn finished(m: &mut Model, request: u64, outcome: ForwardOutcome) {
     revoke(m);
 }
 
-fn not_sent(error: Failure) -> String {
-    match error {
-        Failure::Denied => "Не удалось подтвердить права или исходное сообщение.".into(),
-        Failure::Changed => "Сообщение изменилось или удалено.".into(),
-        Failure::Stale => "Пересылка отменена до отправки.".into(),
+fn not_sent(stop: ForwardStop) -> String {
+    match stop {
+        ForwardStop::Failed(Failure::Denied) => {
+            "Не удалось подтвердить права или исходное сообщение.".into()
+        }
+        ForwardStop::Failed(Failure::Changed) => source_bar(SourceBar::Changed).into(),
+        ForwardStop::Failed(Failure::Stale) => "Пересылка отменена до отправки.".into(),
         // The general texts ask to check a result, and there is none.
-        Failure::Slow | Failure::Timeout => "Telegram отвечает слишком медленно.".into(),
-        error => crate::errors::network(error),
+        ForwardStop::Failed(Failure::Slow | Failure::Timeout) => {
+            "Telegram отвечает слишком медленно.".into()
+        }
+        ForwardStop::Failed(error) => crate::errors::network(error),
+        // Only one message can be chosen yet, so nobody asks which one it is.
+        ForwardStop::Message(_, bar) | ForwardStop::Source(bar) => source_bar(bar).into(),
+        ForwardStop::Target(TargetBar::Wait(seconds)) => {
+            format!("Медленный режим. Следующее сообщение через {seconds} с.")
+        }
+        ForwardStop::Target(bar) => target_bar(bar).into(),
+    }
+}
+
+fn source_bar(bar: SourceBar) -> &'static str {
+    match bar {
+        SourceBar::Changed => "Сообщение изменилось или удалено.",
+        SourceBar::Protected => "Из этого чата пересылать запрещено.",
+        SourceBar::Timer => "Сообщения с таймером удаления не пересылаются.",
+        SourceBar::Once => "Исчезающие сообщения не пересылаются.",
+        SourceBar::Paid => "Платные сообщения не пересылаются.",
+        SourceBar::Story => "Истории не пересылаются.",
+        SourceBar::Unavailable => "Telegram не показывает это сообщение.",
+        SourceBar::Service | SourceBar::Unknown => "Такие сообщения не пересылаются.",
+    }
+}
+
+fn target_bar(bar: TargetBar) -> &'static str {
+    match bar {
+        TargetBar::Closed => "В этот чат писать нельзя.",
+        TargetBar::Blocked => "Вы заблокировали получателя.",
+        TargetBar::Premium => "Получателю могут писать только подписчики Telegram Premium.",
+        TargetBar::Paid => PAID,
+        TargetBar::Right(_) => "В этом чате вам нельзя отправлять такие сообщения.",
+        TargetBar::Voice => NO_VOICE,
+        TargetBar::Channel => "Канал не принимает списки задач и опросы с открытыми голосами.",
+        TargetBar::OneByOne | TargetBar::Wait(_) => {
+            "В группе медленный режим: можно отправить одно сообщение."
+        }
+        TargetBar::Topics => "Группы с темами пока не поддерживаются.",
+        TargetBar::Unknown => "Не удалось проверить чат получателя.",
     }
 }
 
@@ -187,9 +235,9 @@ fn refused(reason: ForwardRefusal) -> String {
         ForwardRefusal::Protected => "Из этого чата пересылать запрещено.",
         ForwardRefusal::Banned => "Telegram пока не разрешает вам писать в публичные группы.",
         ForwardRefusal::Flood => "Telegram ограничил вам отправку.",
-        ForwardRefusal::Paid => "Этот чат берёт плату за сообщения. Oblique не платит.",
+        ForwardRefusal::Paid => PAID,
         ForwardRefusal::TopicClosed => "Тема закрыта.",
-        ForwardRefusal::Voice => "Получатель не принимает голосовые и видеосообщения.",
+        ForwardRefusal::Voice => NO_VOICE,
         ForwardRefusal::Wait(seconds) => {
             return crate::errors::network(Failure::FloodWait(seconds));
         }
@@ -397,16 +445,18 @@ mod tests {
         f.confirm(&mut m);
         assert_eq!(m.commands.len(), 1);
         let Some(Command::Forward {
-            ref source,
+            source,
+            ref rows,
             destination,
-            silent,
+            options,
             ref ticket,
             request,
         }) = m.commands.pop()
         else {
             panic!()
         };
-        assert!(*source == f.source && destination == PeerId(2) && silent);
+        assert!(source == PeerId(1) && *rows == [f.source.seen()]);
+        assert!(destination == PeerId(2) && options.silent && options.hide == Hide::Nothing);
         m.forward = Some(f);
         let wrong = Scope {
             generation: 4,
@@ -427,8 +477,9 @@ mod tests {
 
     #[test]
     fn changed_destination_source_and_generation_fail_closed_before_confirmation() {
-        for case in 0..5 {
+        for case in 0..6 {
             let (mut m, mut f) = picked();
+            let row = &mut m.timelines.get_mut(&PeerId(1)).unwrap().rows[5];
             match case {
                 0 => m
                     .dialogs
@@ -437,9 +488,9 @@ mod tests {
                     .unwrap()
                     .title
                     .push('!'),
-                1 => m.timelines.get_mut(&PeerId(1)).unwrap().rows[5]
-                    .text
-                    .push('!'),
+                // The worker gives a changed message another mark.
+                1 => row.extra.mark += 1,
+                5 => row.extra.protected = true,
                 2 => m.scope.generation += 1,
                 3 => f.recipient.as_mut().unwrap().peer = PeerId(1),
                 _ => m.primary = None,
@@ -449,6 +500,18 @@ mod tests {
             revoke(&mut m);
             assert!(m.commands.is_empty() && m.forward.is_none());
         }
+    }
+
+    #[test]
+    fn news_beside_the_message_leave_the_window_open() {
+        let (mut m, mut f) = picked();
+        let row = &mut m.timelines.get_mut(&PeerId(1)).unwrap().rows[5];
+        row.byline.group += 1;
+        assert!(*row != f.source);
+        f.confirm(&mut m);
+        m.forward = Some(f);
+        revoke(&mut m);
+        assert!(m.commands.len() == 1 && m.forward.is_some());
     }
 
     #[test]
@@ -471,7 +534,11 @@ mod tests {
         use crate::model::new_group::{CREATED, UNCERTAIN as GROUP};
         for (result, group, error) in [
             (ForwardOutcome::Sent, GROUP, true),
-            (ForwardOutcome::NotSent(Failure::Denied), GROUP, true),
+            (
+                ForwardOutcome::NotSent(ForwardStop::Failed(Failure::Denied)),
+                GROUP,
+                true,
+            ),
             (ForwardOutcome::Unknown, GROUP, true),
             // Two good news are not a warning.
             (ForwardOutcome::Sent, CREATED, false),
@@ -491,19 +558,41 @@ mod tests {
         use {ForwardOutcome::*, ForwardRefusal::*};
         for (outcome, reason) in [
             (
-                NotSent(Failure::Slow),
+                NotSent(ForwardStop::Failed(Failure::Slow)),
                 "Telegram отвечает слишком медленно.",
             ),
             (
-                NotSent(Failure::Timeout),
+                NotSent(ForwardStop::Failed(Failure::Timeout)),
                 "Telegram отвечает слишком медленно.",
             ),
             (
-                NotSent(Failure::Changed),
+                NotSent(ForwardStop::Failed(Failure::Changed)),
                 "Сообщение изменилось или удалено.",
             ),
-            (NotSent(Failure::Busy), "Очередь запросов заполнена."),
-            (NotSent(Failure::FloodWait(30)), "подождать 30 с."),
+            (
+                NotSent(ForwardStop::Failed(Failure::Busy)),
+                "Очередь запросов заполнена.",
+            ),
+            (
+                NotSent(ForwardStop::Source(SourceBar::Protected)),
+                "Из этого чата пересылать запрещено.",
+            ),
+            (
+                NotSent(ForwardStop::Message(MessageId(6), SourceBar::Timer)),
+                "Сообщения с таймером удаления не пересылаются.",
+            ),
+            (
+                NotSent(ForwardStop::Target(TargetBar::Wait(30))),
+                "Следующее сообщение через 30 с.",
+            ),
+            (
+                NotSent(ForwardStop::Target(TargetBar::Blocked)),
+                "Вы заблокировали получателя.",
+            ),
+            (
+                NotSent(ForwardStop::Failed(Failure::FloodWait(30))),
+                "подождать 30 с.",
+            ),
             (Refused(Wait(30)), "подождать 30 с."),
             (Refused(Protected), "Из этого чата пересылать запрещено."),
             (Refused(Other), "Telegram отклонил пересылку."),
@@ -532,8 +621,14 @@ mod tests {
         for (outcome, held) in [
             (ForwardOutcome::Unknown, true),
             (ForwardOutcome::Unknown, false),
-            (ForwardOutcome::NotSent(Failure::Timeout), true),
-            (ForwardOutcome::NotSent(Failure::Timeout), false),
+            (
+                ForwardOutcome::NotSent(ForwardStop::Failed(Failure::Timeout)),
+                true,
+            ),
+            (
+                ForwardOutcome::NotSent(ForwardStop::Failed(Failure::Timeout)),
+                false,
+            ),
         ] {
             let (mut m, request, _) = sent();
             told(&mut m, request, outcome);
@@ -548,7 +643,11 @@ mod tests {
                 },
             );
             assert!(m.forward.is_none());
-            told(&mut m, request, ForwardOutcome::NotSent(Failure::Timeout));
+            told(
+                &mut m,
+                request,
+                ForwardOutcome::NotSent(ForwardStop::Failed(Failure::Timeout)),
+            );
             assert_eq!(m.notice, Some(notice));
         }
     }
@@ -560,7 +659,7 @@ mod tests {
                 (ForwardOutcome::Sent, "Сообщение переслано."),
                 (ForwardOutcome::Unknown, UNCERTAIN),
                 (
-                    ForwardOutcome::NotSent(Failure::Stale),
+                    ForwardOutcome::NotSent(ForwardStop::Failed(Failure::Stale)),
                     "Ничего не переслано. Пересылка отменена до отправки.",
                 ),
             ] {
@@ -583,7 +682,11 @@ mod tests {
                 assert_eq!(m.notice.as_deref(), Some(UNCERTAIN));
                 told(&mut m, request, outcome);
                 assert_eq!(m.notice.as_deref(), Some(notice), "{case}");
-                told(&mut m, request, ForwardOutcome::NotSent(Failure::Offline));
+                told(
+                    &mut m,
+                    request,
+                    ForwardOutcome::NotSent(ForwardStop::Failed(Failure::Offline)),
+                );
                 assert_eq!(m.notice.as_deref(), Some(notice), "{case}");
                 assert!(m.commands.is_empty() && m.forward.is_none());
             }

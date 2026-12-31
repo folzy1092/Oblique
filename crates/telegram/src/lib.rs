@@ -36,7 +36,9 @@ pub use content::{Extra, Head, Kind, Once, Who};
 pub use delivery::{Delivery, News};
 pub use documents::{Document, DocumentKind};
 pub use entities::{Mark, Marks, Style};
-pub use forward::{ForwardOutcome, ForwardRefusal};
+pub use forward::{
+    ForwardOptions, ForwardOutcome, ForwardRefusal, ForwardStop, Hide, Seen, SourceBar, TargetBar,
+};
 pub use group_create::{
     GroupCreation, MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, NewGroup, NotAdded, group_title,
 };
@@ -385,13 +387,15 @@ pub enum Command {
         document: Document,
         ticket: std::sync::Weak<()>,
     },
-    /// One explicitly confirmed forward. Revoking the ticket prevents submission
-    /// while checks run, but cannot retract an RPC already sent to Telegram.
+    /// One explicitly confirmed forward of messages from one chat, in ascending
+    /// order. Revoking the ticket prevents submission while checks run, but
+    /// cannot retract an RPC already sent to Telegram.
     Forward {
         request: u64,
-        source: Message,
+        source: PeerId,
+        rows: Vec<Seen>,
         destination: PeerId,
-        silent: bool,
+        options: ForwardOptions,
         ticket: std::sync::Weak<()>,
     },
     /// Ask once for the link to this message. A dropped ticket stops a command
@@ -1388,7 +1392,7 @@ impl FailureScope {
             Self::Action => Event::ActionFailed(error),
             Self::Forward(request) => Event::Forwarded {
                 request,
-                outcome: ForwardOutcome::NotSent(error),
+                outcome: ForwardOutcome::NotSent(ForwardStop::Failed(error)),
             },
             Self::Poll(request) => Event::PollViewed {
                 request,
@@ -1516,7 +1520,7 @@ impl Event {
             | Self::SendFailed { error, .. }
             | Self::ReadFailed { error, .. }
             | Self::Forwarded {
-                outcome: ForwardOutcome::NotSent(error),
+                outcome: ForwardOutcome::NotSent(ForwardStop::Failed(error)),
                 ..
             }
             | Self::PollViewed {
@@ -1685,14 +1689,10 @@ impl Command {
             Self::Forward {
                 request,
                 source,
+                rows,
                 destination,
                 ..
-            } => {
-                *request > 0
-                    && destination.0 > 0
-                    && *destination != source.peer
-                    && shot::valid(std::slice::from_ref(source))
-            }
+            } => *request > 0 && source.0 != 0 && destination.0 != 0 && forward::valid(rows),
             Self::CopyMessageLink {
                 request, peer, id, ..
             } => *request > 0 && MessageLink::private(*peer, *id).is_some(),
@@ -1766,7 +1766,6 @@ impl Command {
 impl Drop for Command {
     fn drop(&mut self) {
         match self {
-            Self::Forward { source, .. } => source.text.zeroize(),
             Self::CheckShot { rows, .. } => {
                 for row in rows {
                     row.text.zeroize();

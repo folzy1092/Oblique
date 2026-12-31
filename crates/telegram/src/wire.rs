@@ -614,16 +614,18 @@ impl Wire {
     /// usable. Silence during the last half of the limit counts as a broken
     /// one, even if the first requests went well.
     /// Only reads: the result of an interrupted change would be unknown.
-    pub(crate) async fn within<T>(
+    pub(crate) async fn within<T, E: From<Failure>>(
         &self,
         limit: Duration,
-        reads: impl Future<Output = Result<T, Failure>>,
-    ) -> Result<T, Failure> {
+        reads: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
         let half = Instant::now() + limit / 2;
         match timeout(limit, reads).await {
             Ok(result) => result,
-            Err(_) if self.shared.answered.get().is_some_and(|at| at >= half) => Err(Failure::Slow),
-            Err(_) => Err(Failure::Timeout),
+            Err(_) if self.shared.answered.get().is_some_and(|at| at >= half) => {
+                Err(Failure::Slow.into())
+            }
+            Err(_) => Err(Failure::Timeout.into()),
         }
     }
 

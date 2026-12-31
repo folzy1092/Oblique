@@ -147,7 +147,8 @@ def progress(features, project):
     record("RPC.api.messages.addChatUser RPC.api.channels.inviteToChannel", "crates/telegram/src/group_invite.rs",
            "contacts added to a group after a confirmation, no invitation links, scripted replies, no live acceptance")
     record("RPC.api.messages.forwardMessages", "crates/telegram/src/forward.rs",
-           "one attributed plain text forward after rechecking both direct chats, scripted replies only")
+           "up to 100 messages of one chat after a fresh check of the messages and both chats, the window offers one plain text "
+           "between two people, scripted replies only")
     record("RPC.api.channels.exportMessageLink", "crates/telegram/src/message_link.rs",
            "one request for one press, checked before the clipboard, no threads or comments, scripted replies only")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",
@@ -158,7 +159,8 @@ def progress(features, project):
            "direct chat protection checks for documents, message snapshots and forwarding, contact changes, synthetic replies, "
            "read-only details of the open chat in crates/telegram/src/profile.rs")
     record("RPC.api.messages.getFullChat RPC.api.channels.getFullChannel", "crates/telegram/src/profile.rs",
-           "read-only details of the open chat, one request once they stay open, scripted replies, no live acceptance")
+           "read-only details of the open chat, one request once they stay open, rights before a forward, scripted replies, "
+           "no live acceptance")
     record("RPC.api.updates.getDifference RPC.api.updates.getChannelDifference",
            "crates/telegram/src/account.rs", "gap recovery requests, live synchronization unverified")
     record("RPC.api.auth.logOut", "crates/telegram/src/account.rs", "explicit logout, live verification pending")

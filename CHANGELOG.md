@@ -90,6 +90,10 @@
 * После неудачной пересылки видно, ушло ли сообщение. Если ничего не
   переслано, Oblique называет причину и оставляет окно открытым для новой
   попытки. Раньше он почти всегда просил проверить чат получателя.
+* Теперь можно переслать ответ на другое сообщение, переслать текст боту
+  и в чат с таймером удаления или с запретом копирования. Раньше Oblique
+  отказывал уже после подтверждения. Из чата с таймером или с запретом
+  копирования пересылать по-прежнему нельзя.
 * Чат сразу открывается на последнем сообщении. Раньше окно несколько кадров
   подстраивалось под высоту строк.
 * По желанию можно включить переключение мест в сохранённом порядке
@@ -125,6 +129,8 @@ A click there shows the message itself. A forwarded message says from whom it is
 The line above the message field names the answered message instead of its number.
 A forward which has certainly not left says so with the reason and can be tried again.
 Only a truly unknown result still asks to check the other chat.
+An answer to another message can be forwarded as well. A text can also go to a bot
+and into a chat with an auto-delete timer or closed for copying, but not out of one.
 The profile can lock itself after 1 minute to 5 hours without input. This is
 off by default, because a locked Oblique is not connected and gets no messages.
 Drafts keep their replies, times and other choices over a lock.

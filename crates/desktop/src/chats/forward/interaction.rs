@@ -117,21 +117,23 @@ fn only_confirmation_for_the_last_picked_recipient_submits_and_close_revokes_the
     chat.click("Переслать");
     assert_eq!(chat.model.commands.len(), 1);
     let Some(Command::Forward {
-        ref source,
+        source,
+        ref rows,
         destination,
-        silent,
+        options,
         ref ticket,
         request,
     }) = chat.model.commands.pop()
     else {
         panic!("expected exactly one forward");
     };
-    assert!(*source == chat.model.timelines[&PeerId(1)].rows[0]);
-    assert!(destination == PeerId(2) && silent && ticket.strong_count() == 1);
+    let row = &chat.model.timelines[&PeerId(1)].rows[0];
+    assert!(source == PeerId(1) && *rows == [row.seen()]);
+    assert!(destination == PeerId(2) && options.silent && ticket.strong_count() == 1);
     chat.click("Закрыть");
     assert!(chat.model.forward.is_none() && ticket.strong_count() == 0);
     assert_eq!(chat.model.notice.as_deref(), Some(UNCERTAIN));
-    let late = ForwardOutcome::NotSent(Failure::Stale);
+    let late = ForwardOutcome::NotSent(ForwardStop::Failed(Failure::Stale));
     finished(&mut chat.model, request, late);
     let notice = chat.model.notice.as_deref().unwrap();
     assert!(notice.starts_with(NOT_FORWARDED) && !notice.contains(UNCERTAIN));
@@ -147,7 +149,7 @@ fn a_refusal_stands_in_the_window_which_still_fits_the_screen() {
         panic!("expected a forward");
     };
     // The longest reason of all.
-    let failed = ForwardOutcome::NotSent(Failure::ConflictingSession);
+    let failed = ForwardOutcome::NotSent(ForwardStop::Failed(Failure::ConflictingSession));
     finished(&mut chat.model, request, failed);
     let reason = chat.model.notice.clone().unwrap();
     for _ in 0..3 {

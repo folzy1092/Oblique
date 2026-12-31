@@ -66,6 +66,11 @@ pub(crate) fn text_kind(m: &t::Message) -> TextKind {
     }
 }
 
+/// Whether the message brings a page which no link in it names.
+pub(crate) fn hides_page(m: &t::Message) -> bool {
+    Card::of(m) == Card::Unseen
+}
+
 /// The view of a page below a text. The window does not show it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Card {
@@ -74,8 +79,8 @@ enum Card {
     Found,
     /// The author has decided about its page or size. An edit would lose that.
     Chosen,
-    /// Of a site which no link in the text names. A forward would carry
-    /// something that nobody has seen here.
+    /// Of a site which no link in the text names. A copy of the text would lose
+    /// it without a word, and a forward carries it unseen (`Extra::more`).
     Unseen,
 }
 
