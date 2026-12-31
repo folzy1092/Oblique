@@ -904,7 +904,7 @@ mod tests {
         );
         assert!(can_navigate(&m, streamer, key, old, true));
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(
+        let mut output = ctx.run_ui(
             egui::RawInput {
                 focused: true,
                 ..Default::default()
@@ -914,6 +914,7 @@ mod tests {
                 dispatch(ui.ctx(), &mut m, streamer, demand, true);
             },
         );
+        output.textures_delta.clear();
         assert!(m.commands.iter().any(|c| matches!(c, Command::SearchContext { peer: p, around, .. } if *p == peer && *around == old)));
         assert!(m.timelines[&peer].passive);
         assert!(
@@ -928,7 +929,7 @@ mod tests {
         timeline.rows.push_back(row);
         assert!(!can_navigate(&m, streamer, key, old, true));
         m.commands.clear();
-        let _ = ctx.run_ui(
+        let mut output = ctx.run_ui(
             egui::RawInput {
                 focused: true,
                 ..Default::default()
@@ -947,6 +948,7 @@ mod tests {
                 );
             },
         );
+        output.textures_delta.clear();
         assert!(m.commands.is_empty());
     }
 }
