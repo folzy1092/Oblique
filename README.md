@@ -247,9 +247,9 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 текст. В списке чатов, поиске и окне пересылки спойлер остаётся закрытым.
 
 Щёлкните ссылку, чтобы открыть сайт или письмо в программе, выбранной
-в системе. Если за словами скрыт другой адрес, имя сайта похоже на чужое или
-вплотную к ссылке стоят другие буквы, Oblique сначала покажет адрес
-и спросит. Другие адреса, например `tg://`
+в системе. Если за словами скрыт другой адрес, имя сайта похоже на чужое, в нём
+есть невидимые буквы или ссылка может быть частью более длинного адреса,
+Oblique сначала покажет адрес и спросит. Другие адреса, например `tg://`
 и `file://`, он не открывает, их можно только скопировать. В меню сообщения
 для ссылки под указателем есть «Открыть ссылку» и «Скопировать ссылку».
 С клавиатуры выберите сообщение клавишей Tab и нажмите Enter.
@@ -810,9 +810,10 @@ Messages show the look their author has given them: bold, italic, underlined and
 struck text, code, quotations and spoilers. A click opens all spoilers of one
 message. The chat list, the search and the forwarding dialog keep them closed. A
 click on a link opens the site or the e-mail in the program chosen in the
-system. If other words hide the address, the name of the site can mislead, or
-other letters touch the link, Oblique shows the address first and asks. Other addresses, such as `tg://` and
-`file://`, can only be copied. The menu of a message has the same choices for
+system. If other words hide the address, the name of the site can mislead or has
+invisible letters, or the link can be a part of a longer address, Oblique shows
+the address first and asks. Other addresses, such as `tg://` and `file://`, can
+only be copied. The menu of a message has the same choices for
 the link below the pointer, and Enter does it for the message chosen with Tab.
 Hashtags, @names and `t.me` links do not work inside Oblique yet. A message with
 such a look can be forwarded and deleted, but not edited or put into a snapshot,
