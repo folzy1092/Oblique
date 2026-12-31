@@ -201,13 +201,23 @@ mod tests {
             unread_reactions_count: 0,
             unread_poll_votes_count: 0,
             notify_settings: t::PeerNotifySettings {
-                show_previews: None, silent: None, mute_until: None,
-                ios_sound: None, android_sound: None, other_sound: None,
-                stories_muted: None, stories_hide_sender: None,
-                stories_ios_sound: None, stories_android_sound: None,
+                show_previews: None,
+                silent: None,
+                mute_until: None,
+                ios_sound: None,
+                android_sound: None,
+                other_sound: None,
+                stories_muted: None,
+                stories_hide_sender: None,
+                stories_ios_sound: None,
+                stories_android_sound: None,
                 stories_other_sound: None,
-            }.into(),
-            pts: None, draft: None, folder_id: None, ttl_period: None,
+            }
+            .into(),
+            pts: None,
+            draft: None,
+            folder_id: None,
+            ttl_period: None,
         }
     }
 
@@ -318,7 +328,12 @@ mod tests {
         let peer = PeerId(-1_000_000_000_004);
         let k = Key::new(1, 1, peer.0, PeerKind::Supergroup).unwrap();
         let r = Receipt::new(k).unwrap();
-        for kind in [GroupKind::Broadcast, GroupKind::Forum, GroupKind::Community, GroupKind::Gigagroup] {
+        for kind in [
+            GroupKind::Broadcast,
+            GroupKind::Forum,
+            GroupKind::Community,
+            GroupKind::Gigagroup,
+        ] {
             let g = group(kind);
             assert!(Admission::new(scope(1), peer, Eligibility::Group(&g), r.ticket()).is_none());
         }
@@ -332,7 +347,14 @@ mod tests {
         if let GroupInfo::Active(g) = &mut protected {
             g.protected = true;
         }
-        for g in [protected, GroupInfo::Partial, GroupInfo::Unavailable, GroupInfo::Left, GroupInfo::Inactive, GroupInfo::Migrated] {
+        for g in [
+            protected,
+            GroupInfo::Partial,
+            GroupInfo::Unavailable,
+            GroupInfo::Left,
+            GroupInfo::Inactive,
+            GroupInfo::Migrated,
+        ] {
             assert!(Admission::new(scope(1), peer, Eligibility::Group(&g), r.ticket()).is_none());
         }
     }
@@ -346,22 +368,37 @@ mod tests {
         let allowed = Eligibility::Group(&ordinary);
         let forum = group(GroupKind::Forum);
         let a = Admission::new(scope(1), peer, allowed, r.ticket()).unwrap();
-        assert_eq!(a.update(&mut r, &channel(4, 9), allowed), Some(Change::Advanced));
+        assert_eq!(
+            a.update(&mut r, &channel(4, 9), allowed),
+            Some(Change::Advanced)
+        );
         assert_eq!(a.mark(&r, MessageId(9), allowed, true, true), Mark::Unknown);
-        assert_eq!(a.mark(&r, MessageId(9), Eligibility::Group(&forum), true, false), Mark::Unknown);
+        assert_eq!(
+            a.mark(&r, MessageId(9), Eligibility::Group(&forum), true, false),
+            Mark::Unknown
+        );
         a.revalidate(&mut r, Eligibility::Group(&forum));
         assert_eq!(r.mark(k, 9, true), Mark::Unknown);
         assert!(Admission::new(scope(1), peer, Eligibility::Group(&forum), r.ticket()).is_none());
-        assert_eq!(a.update(&mut r, &channel(4, 12), allowed), Some(Change::Rejected));
+        assert_eq!(
+            a.update(&mut r, &channel(4, 12), allowed),
+            Some(Change::Rejected)
+        );
         let next = Admission::new(scope(1), peer, allowed, r.ticket()).unwrap();
         let discussion: e::Update = t::UpdateReadChannelDiscussionOutbox {
-            channel_id: 4, top_msg_id: 1, read_max_id: 20,
-        }.into();
+            channel_id: 4,
+            top_msg_id: 1,
+            read_max_id: 20,
+        }
+        .into();
         assert_eq!(next.update(&mut r, &discussion, allowed), None);
         let mut d = dialog(t::PeerChannel { channel_id: 4 }.into(), 99, 20);
         d.view_forum_as_messages = true;
         assert_eq!(next.snapshot(&mut r, &d, allowed), Change::Rejected);
         assert_eq!(r.mark(k, 9, true), Mark::Unknown);
-        assert_eq!(next.update(&mut r, &channel(4, 30), allowed), Some(Change::Rejected));
+        assert_eq!(
+            next.update(&mut r, &channel(4, 30), allowed),
+            Some(Change::Rejected)
+        );
     }
 }
