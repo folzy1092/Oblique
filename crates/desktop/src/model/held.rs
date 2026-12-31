@@ -119,7 +119,7 @@ impl Model {
         self.muting.clear();
         self.marking.clear();
         for forward in self.pending.iter_mut().flat_map(|p| &mut p.forward) {
-            forward.under_way = false;
+            forward.interrupt();
         }
         self.reads.clear();
         self.typing.clear();

@@ -99,6 +99,7 @@
 * Подтверждённая пересылка больше не отменяется, если вперёд вышла другая
   программа. Если сообщение или получатель изменились, Oblique говорит, почему
   закрыл окно. Скрытый режимом стримера текст переслать нельзя.
+* Двойной щелчок по «Отменить повтор» убирает одну строку, а не две.
 * После неудачной пересылки видно, ушло ли сообщение. Если ничего не
   переслано, Oblique называет причину и оставляет окно открытым для новой
   попытки. Раньше он почти всегда просил проверить чат получателя.
@@ -153,8 +154,8 @@ A message of any kind can be forwarded, an album as a whole, to people, bots, gr
 channels and Saved Messages, which stand first. Chats which cannot take it are grey.
 A forward can leave out the name of the sender and the caption. The arrows and Enter
 choose the chat, and Ctrl+Enter or Command+Enter forwards.
-A double click on a recipient no longer forwards at once. Another program in front no
-longer stops a confirmed forward.
+A double click on a recipient no longer forwards at once, and one on "Отменить повтор"
+takes only one line away. Another program in front no longer stops a confirmed forward.
 If the message or the recipient changes, Oblique says why it has closed the question.
 A text which streamer mode hides cannot be forwarded.
 A forward which has certainly not left says so with the reason and can be tried again.

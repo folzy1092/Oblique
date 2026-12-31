@@ -12,6 +12,17 @@ pub struct StoredForward {
     pub outcome: ForwardOutcome,
     /// The worker is busy with it, and only its first answer counts.
     pub under_way: bool,
+    /// An attempt may have arrived. No later refusal says anything about it.
+    pub doubt: bool,
+}
+
+impl StoredForward {
+    /// The connection has gone, and with it the answer.
+    pub(super) fn interrupt(&mut self) {
+        if std::mem::take(&mut self.under_way) {
+            (self.outcome, self.doubt) = (ForwardOutcome::Unknown, true);
+        }
+    }
 }
 
 impl Model {
@@ -37,6 +48,8 @@ impl Model {
             left,
             outcome: ForwardOutcome::Unknown,
             under_way: request.is_some(),
+            // Nobody has kept how an earlier start of the program has ended.
+            doubt: request.is_none(),
         };
         self.pending.push(Pending {
             options,
@@ -61,6 +74,9 @@ impl Model {
         let Some(forward) = &mut self.pending[index].forward else {
             return;
         };
+        let known = left.is_some() || forward.under_way;
+        forward.doubt |=
+            known && matches!(outcome, ForwardOutcome::Unknown | ForwardOutcome::Known);
         match left {
             Some(0) => {
                 self.pending.remove(index);
@@ -202,6 +218,42 @@ mod tests {
             let expected = if line.is_some() { WAITING } else { UNCERTAIN };
             assert_eq!(m.notice.as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn a_refusal_leaves_the_doubt_about_an_earlier_attempt() {
+        use ForwardOutcome::{Known, Unknown, Waits};
+        let doubt = |m: &Model| m.pending[0].forward.as_ref().unwrap().doubt;
+        let retry = |m: &mut Model| m.pending[0].forward.as_mut().unwrap().under_way = true;
+        // Telegram has not taken the first attempt at all.
+        let mut m = model(&[(Some(4), 7)]);
+        told(&mut m, 7, None, Waits(30));
+        assert!(!doubt(&m));
+        retry(&mut m);
+        told(&mut m, 7, None, FAILED);
+        assert!(!doubt(&m));
+        // What comes after the answer belongs to the connection.
+        told(&mut m, 7, None, Unknown);
+        assert!(!doubt(&m) && lines(&m)[0].2 == FAILED);
+        for outcome in [Unknown, Known] {
+            let mut m = model(&[(Some(4), 7)]);
+            told(&mut m, 7, None, outcome);
+            retry(&mut m);
+            told(&mut m, 7, None, FAILED);
+            assert!(doubt(&m));
+        }
+        // Only a part has arrived.
+        let mut m = model(&[(Some(4), 7)]);
+        told(&mut m, 7, Some(1), Unknown);
+        assert!(doubt(&m));
+        // From an earlier start of the program.
+        assert!(doubt(&model(&[(None, 7)])));
+        // The answer to a repetition is lost with the connection.
+        let mut m = model(&[(Some(4), 7)]);
+        told(&mut m, 7, None, Waits(30));
+        retry(&mut m);
+        m.ingest(m.scope, Event::Repairing);
+        assert!(doubt(&m) && lines(&m) == [(7, 3, Unknown, false)]);
     }
 
     #[test]
