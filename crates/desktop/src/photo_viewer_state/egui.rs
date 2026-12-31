@@ -5,9 +5,12 @@
 //! The caller owns the route/lock/streamer checks, resolves the exact current
 //! row and its currently admitted sharp texture each frame, and supplies
 //! None immediately on revocation. Draw before ordinary chat shortcuts;
-//! while Showing or Dismissed, do not handle that frame's chat input.
-//! On explicit dismissal the caller may restore the still-valid opener
-//! focus on a later frame after held keys are released, as details::modal does.
+//! every outcome except Hidden fences ordinary chat input, including a
+//! revocation frame and held-button/key release. On explicit Dismissed,
+//! the caller may queue focus restoration once, only when Hidden returns
+//! and the original opener is still valid. Revoked must discard old focus.
+//! Ordinary shortcuts and history effects must honor that fence even if
+//! chat widgets were already laid out; no event may be replayed.
 
 use crate::photo_viewer_state::{Current, Viewer};
 use eframe::egui::{
@@ -17,12 +20,14 @@ use eframe::egui::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// Nothing to show, or admission/window geometry ceased to be valid.
+    /// No viewer and no pending closing-input fence.
     Hidden,
     /// Modal visible; ordinary chat input remains blocked.
     Showing,
     /// An actual modal dismissal consumed this event; don't replay it.
     Dismissed,
+    /// Formerly open, but admission or geometry failed. No old focus restore.
+    Revoked,
 }
 
 fn point(pos: Pos2, canvas: Rect) -> [f64; 2] {
@@ -68,6 +73,37 @@ fn zoom_factor(events: &[Event]) -> f64 {
     log.clamp(-2.0, 2.0).exp()
 }
 
+/// Keep the fence through the release frame so a held pointer or key
+/// cannot act on an obscured chat after its viewer closes.
+fn input_releasing(ctx: &Context) -> bool {
+    ctx.input(|input| {
+        input.pointer.any_down()
+            || !input.keys_down.is_empty()
+            || input.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key { pressed: false, .. } | Event::PointerButton { pressed: false, .. }
+                )
+            })
+    })
+}
+
+/// Transparent, input-only layer. No image or identifying content is drawn
+/// when admission has been lost, but pointer events remain in the modal.
+fn shield(ctx: &Context, id: Id) {
+    let size = ctx.content_rect().size();
+    if size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0 {
+        let _ = Modal::new(id)
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(Frame::new())
+            .show(ctx, |_| {});
+    }
+    ctx.input_mut(|i| {
+        i.consume_key(Modifiers::NONE, Key::Escape);
+        i.smooth_scroll_delta = Vec2::ZERO;
+    });
+}
+
 /// Paint a genuine modal above chat widgets. The texture identity and
 /// resolution must match the actual borrowed handle, even if an adapter
 /// mistakenly supplies an older identity with a replacement texture.
@@ -79,26 +115,40 @@ pub(crate) fn show<P: Copy + Eq>(
 ) -> Outcome {
     let fence = id.with("dismissed-frame");
     let frame_nr = ctx.cumulative_frame_nr();
-    if ctx.data_mut(|d| d.get_temp::<u64>(fence)) == Some(frame_nr) {
-        return Outcome::Dismissed;
+    if let Some((frame, outcome)) = ctx.data_mut(|d| d.get_temp::<(u64, Outcome)>(fence)) {
+        if frame == frame_nr || input_releasing(ctx) {
+            viewer.close();
+            shield(ctx, id);
+            return outcome;
+        }
+        ctx.data_mut(|d| d.remove::<(u64, Outcome)>(fence));
     }
-    // Keep only a frame number, never a texture, identity, or row.
-    ctx.data_mut(|d| d.remove::<u64>(fence));
+    let was_open = viewer.is_open();
+    let revoke = || {
+        if was_open {
+            ctx.data_mut(|d| d.insert_temp(fence, (frame_nr, Outcome::Revoked)));
+            shield(ctx, id);
+            ctx.request_repaint();
+            Outcome::Revoked
+        } else {
+            Outcome::Hidden
+        }
+    };
     let current = current.filter(|c| {
         c.key.texture == c.handle.id()
             && c.pixels.map(|x| x as usize) == c.handle.resolution()
             && ctx.input(|i| i.focused)
     });
     if !viewer.reconcile(current) {
-        return Outcome::Hidden;
+        return revoke();
     }
     let Some(size) = draw_size(ctx.content_rect().size()) else {
         viewer.close();
-        return Outcome::Hidden;
+        return revoke();
     };
     let view = [f64::from(size.x), f64::from(size.y)];
     let Some(initial) = viewer.frame(current, view) else {
-        return Outcome::Hidden;
+        return revoke();
     };
     let mut zoom = initial.zoom;
     let first_pass = ctx.current_pass_index() == 0;
@@ -139,19 +189,17 @@ pub(crate) fn show<P: Copy + Eq>(
 
             let (canvas, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
             let top = ctx.memory(|m| m.top_modal_layer() == Some(ui.layer_id()));
+            if top {
+                // The outside/backdrop also blocks wheel, not just the canvas.
+                ctx.input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
+            }
             if top && first_pass && !close {
                 if response.dragged_by(egui::PointerButton::Primary) {
                     let delta = response.drag_delta();
                     viewer.pan(current, view, [f64::from(delta.x), f64::from(delta.y)]);
                 }
                 if let Some(pos) = response.hover_pos() {
-                    let factor = ctx.input_mut(|input| {
-                        let factor = zoom_factor(&input.events);
-                        // Preserve the modal input fence: never deliver wheel
-                        // motion to an obscured history or a different pane.
-                        input.smooth_scroll_delta = Vec2::ZERO;
-                        factor
-                    });
+                    let factor = ctx.input(|input| zoom_factor(&input.events));
                     if factor != 1.0 {
                         viewer.zoom(current, view, zoom * factor, point(pos, canvas));
                     }
@@ -208,7 +256,7 @@ pub(crate) fn show<P: Copy + Eq>(
         });
     if first_pass && result.is_top_modal && (result.inner || result.should_close()) {
         viewer.close();
-        ctx.data_mut(|d| d.insert_temp(fence, frame_nr));
+        ctx.data_mut(|d| d.insert_temp(fence, (frame_nr, Outcome::Dismissed)));
         ctx.request_repaint();
         Outcome::Dismissed
     } else {
@@ -249,7 +297,7 @@ mod tests {
         events: Vec<Event>,
     ) -> Outcome {
         let mut outcome = Outcome::Hidden;
-        let _ = ctx.run_ui(
+        let mut output = ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 650.))),
                 focused: true,
@@ -259,15 +307,17 @@ mod tests {
             |ui| {
                 let below = ui.interact(
                     Rect::from_min_size(Pos2::ZERO, vec2(16.0, 16.0)),
-                    Id::new("underlying chat"),
+                    Id::unique("underlying chat"),
                     Sense::click(),
                 );
-                outcome = show(viewer, ui.ctx(), Id::new("photo viewer"), current);
-                if matches!(outcome, Outcome::Showing | Outcome::Dismissed) {
+                outcome = show(viewer, ui.ctx(), Id::unique("photo viewer"), current);
+                if outcome != Outcome::Hidden {
                     assert!(!below.clicked(), "modal click leaked to chat");
                 }
             },
         );
+        // The lab has no renderer; discard deltas explicitly as App::Lab does.
+        output.textures_delta.clear();
         outcome
     }
 
@@ -285,15 +335,23 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Showing);
         }
-        let escape = Event::Key {
+        let escape = |pressed| Event::Key {
             key: Key::Escape,
             physical_key: None,
-            pressed: true,
+            pressed,
             repeat: false,
             modifiers: Modifiers::NONE,
         };
         assert_eq!(
-            draw(&ctx, &mut viewer, Some(&c), vec![escape]),
+            draw(&ctx, &mut viewer, Some(&c), vec![escape(true)]),
+            Outcome::Dismissed
+        );
+        assert_eq!(
+            draw(&ctx, &mut viewer, Some(&c), vec![]),
+            Outcome::Dismissed
+        );
+        assert_eq!(
+            draw(&ctx, &mut viewer, Some(&c), vec![escape(false)]),
             Outcome::Dismissed
         );
         assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Hidden);
@@ -334,7 +392,7 @@ mod tests {
             Outcome::Dismissed
         );
         viewer.open(Some(&c));
-        assert_eq!(draw(&ctx, &mut viewer, None, vec![]), Outcome::Hidden);
+        assert_eq!(draw(&ctx, &mut viewer, None, vec![]), Outcome::Revoked);
         assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Hidden);
     }
 
@@ -356,7 +414,57 @@ mod tests {
         viewer.open(Some(&c));
         assert_eq!(
             draw(&ctx, &mut viewer, Some(&spoof), vec![]),
-            Outcome::Hidden
+            Outcome::Revoked
+        );
+        assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Hidden);
+    }
+
+    #[test]
+    fn revocation_fences_concurrent_escape_and_background_release() {
+        let ctx = Context::default();
+        let texture = image(&ctx, Color32::WHITE);
+        let c = Current {
+            key: key(texture.id()),
+            pixels: [8, 4],
+            handle: &texture,
+        };
+        let mut viewer = Viewer::default();
+        viewer.open(Some(&c));
+        for _ in 0..3 {
+            assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Showing);
+        }
+        let pos = pos2(2.0, 2.0);
+        let pointer = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let escape = |pressed| Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        assert_eq!(
+            draw(
+                &ctx,
+                &mut viewer,
+                Some(&c),
+                vec![Event::PointerMoved(pos), pointer(true)]
+            ),
+            Outcome::Showing
+        );
+        assert_eq!(
+            draw(&ctx, &mut viewer, None, vec![pointer(false), escape(true)]),
+            Outcome::Revoked
+        );
+        assert!(!ctx.input(|i| i.key_pressed(Key::Escape)));
+        assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Revoked);
+        assert_eq!(
+            draw(&ctx, &mut viewer, Some(&c), vec![escape(false)]),
+            Outcome::Revoked
         );
         assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Hidden);
     }
