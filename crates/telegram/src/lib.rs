@@ -21,7 +21,6 @@ mod entities;
 pub mod folder_projection;
 mod forward;
 mod global_search;
-mod pinned_state;
 mod group_create;
 mod group_invite;
 mod groups;
@@ -30,6 +29,7 @@ mod link;
 mod mute;
 mod mute_change;
 mod notify_defaults;
+mod pinned_state;
 pub use calls::IncomingCall;
 pub use channel_create::{ChannelCreation, ChannelRefusal, MAX_CHANNEL_ABOUT, channel_about};
 pub use contacts::Contact;
@@ -1466,7 +1466,13 @@ impl FailureScope {
                 error,
                 retryable: false,
             },
-            Self::Pins(scope, pane, request, peer) => Event::PinsFailed { scope, pane, request, peer, error },
+            Self::Pins(scope, pane, request, peer) => Event::PinsFailed {
+                scope,
+                pane,
+                request,
+                peer,
+                error,
+            },
             Self::Answered(peer, request) => Event::Answered {
                 request,
                 peer,
@@ -1664,9 +1670,20 @@ impl Command {
                 request,
                 ..
             } => FailureScope::GlobalSearch(scope, search, request),
-            Self::ReadPins { scope, pane, request, peer, .. } | Self::ClosePins { scope, pane, request, peer, .. } => {
-                FailureScope::Pins(scope, pane, request, peer)
+            Self::ReadPins {
+                scope,
+                pane,
+                request,
+                peer,
+                ..
             }
+            | Self::ClosePins {
+                scope,
+                pane,
+                request,
+                peer,
+                ..
+            } => FailureScope::Pins(scope, pane, request, peer),
             Self::Answered { peer, request, .. } => FailureScope::Answered(peer, request),
             Self::Send { peer, request, .. } => FailureScope::Send(peer, request),
             Self::Read {
@@ -1740,9 +1757,20 @@ impl Command {
                     && *search > 0
                     && *request > 0
             }
-            Self::ReadPins { scope, pane, request, peer, .. } | Self::ClosePins { scope, pane, request, peer, .. } => {
-                *pane < 2 && *request > 0 && pinned_state::actor::key(*scope, *peer).is_some()
+            Self::ReadPins {
+                scope,
+                pane,
+                request,
+                peer,
+                ..
             }
+            | Self::ClosePins {
+                scope,
+                pane,
+                request,
+                peer,
+                ..
+            } => *pane < 2 && *request > 0 && pinned_state::actor::key(*scope, *peer).is_some(),
             Self::SearchContext { around, .. } => around.0 > 0,
             Self::Answered { request, peer, ids } => {
                 *request > 0

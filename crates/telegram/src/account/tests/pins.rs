@@ -4,30 +4,75 @@ use super::*;
 
 const USER: u32 = f::users::GetFullUser::CONSTRUCTOR_ID;
 const SEARCH: u32 = f::messages::Search::CONSTRUCTOR_ID;
-const S: Scope = Scope { account: AccountId(2), generation: 1 };
+const S: Scope = Scope {
+    account: AccountId(2),
+    generation: 1,
+};
 
 fn open(pane: u8, request: u64, lease: &Arc<()>) -> Command {
-    Command::ReadPins { scope: S, pane, request, peer: PeerId(6), ticket: Arc::downgrade(lease) }
+    Command::ReadPins {
+        scope: S,
+        pane,
+        request,
+        peer: PeerId(6),
+        ticket: Arc::downgrade(lease),
+    }
 }
 fn page(ids: &[i32]) -> Vec<u8> {
     shot::batch(ids.iter().map(|&id| text(id)).collect())
 }
 fn read(ids: &[i32]) -> Vec<(u32, Result<Vec<u8>, RpcFailure>)> {
-    vec![(USER, Ok(documents::full(false))), (SEARCH, Ok(page(ids))), (USER, Ok(documents::full(false)))]
+    vec![
+        (USER, Ok(documents::full(false))),
+        (SEARCH, Ok(page(ids))),
+        (USER, Ok(documents::full(false))),
+    ]
 }
-fn snapshot(events: &mut mpsc::Receiver<Event>, pane: u8, request: u64, ids: Option<&[i32]>, complete: bool, refresh: bool) {
+fn snapshot(
+    events: &mut mpsc::Receiver<Event>,
+    pane: u8,
+    request: u64,
+    ids: Option<&[i32]>,
+    complete: bool,
+    refresh: bool,
+) {
     let event = loop {
         let event = events.try_recv().expect("expected pinned snapshot");
-        if !matches!(&event, Event::Sharing(_)) { break event; }
+        if !matches!(&event, Event::Sharing(_)) {
+            break event;
+        }
     };
-    let Event::Pins { scope, pane: got_pane, request: got_request, peer, ids: got, complete: full, needs_refresh } =
-        event else { panic!("unexpected pin event") };
-    assert_eq!((scope, got_pane, got_request, peer), (S, pane, request, PeerId(6)));
-    assert_eq!(got, ids.map(|ids| ids.iter().copied().map(MessageId).collect()));
+    let Event::Pins {
+        scope,
+        pane: got_pane,
+        request: got_request,
+        peer,
+        ids: got,
+        complete: full,
+        needs_refresh,
+    } = event
+    else {
+        panic!("unexpected pin event")
+    };
+    assert_eq!(
+        (scope, got_pane, got_request, peer),
+        (S, pane, request, PeerId(6))
+    );
+    assert_eq!(
+        got,
+        ids.map(|ids| ids.iter().copied().map(MessageId).collect())
+    );
     assert_eq!((full, needs_refresh), (complete, refresh));
 }
 fn pin(pinned: bool, ids: Vec<i32>) -> e::Update {
-    t::UpdatePinnedMessages { pinned, peer: peer(), messages: ids, pts: 2, pts_count: 1 }.into()
+    t::UpdatePinnedMessages {
+        pinned,
+        peer: peer(),
+        messages: ids,
+        pts: 2,
+        pts_count: 1,
+    }
+    .into()
 }
 
 #[tokio::test]
@@ -39,7 +84,10 @@ async fn pinned_read_only_exact_filter_delta_and_empty_pts() {
         if id == SEARCH {
             let req = f::messages::Search::from_boxed_bytes(&bytes).unwrap();
             assert!(matches!(req.peer, e::InputPeer::User(u) if u.user_id == 6));
-            assert!(matches!(req.filter, e::MessagesFilter::InputMessagesFilterPinned));
+            assert!(matches!(
+                req.filter,
+                e::MessagesFilter::InputMessagesFilterPinned
+            ));
             assert_eq!(req.offset_id, 0);
             assert_eq!(req.limit, 50);
             assert!(req.q.is_empty() && req.hash == 0 && req.top_msg_id.is_none());
@@ -51,10 +99,17 @@ async fn pinned_read_only_exact_filter_delta_and_empty_pts() {
     c.execute(open(0, 1, &lease)).await.unwrap();
     snapshot(&mut events, 0, 1, Some(&[9, 7]), true, false);
     c.deleted(None, vec![]).await.unwrap();
-    let empty: e::Update = t::UpdateDeleteMessages { messages: vec![], pts: 3, pts_count: 1 }.into();
+    let empty: e::Update = t::UpdateDeleteMessages {
+        messages: vec![],
+        pts: 3,
+        pts_count: 1,
+    }
+    .into();
     c.pins_updates([&empty].into_iter()).await.unwrap();
     assert!(events.try_recv().is_err());
-    c.pins_updates([&pin(false, vec![7]), &pin(true, vec![11])].into_iter()).await.unwrap();
+    c.pins_updates([&pin(false, vec![7]), &pin(true, vec![11])].into_iter())
+        .await
+        .unwrap();
     snapshot(&mut events, 0, 1, Some(&[9]), false, true);
     c.deleted(None, vec![9]).await.unwrap();
     snapshot(&mut events, 0, 1, Some(&[]), false, true);
@@ -66,14 +121,26 @@ async fn pinned_read_only_exact_filter_delta_and_empty_pts() {
 async fn pinned_explicit_refresh_timeout_keeps_only_previous_ids_and_no_retry() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut script = read(&[9, 7]);
-    script.extend([(USER, Ok(documents::full(false))), (SEARCH, Err(RpcFailure::Other(Failure::Timeout)))]);
+    script.extend([
+        (USER, Ok(documents::full(false))),
+        (SEARCH, Err(RpcFailure::Other(Failure::Timeout))),
+    ]);
     let mut c = authorized_fixture(&a, scripted(script)).await;
     let lease = Arc::new(());
     c.execute(open(0, 1, &lease)).await.unwrap();
     snapshot(&mut events, 0, 1, Some(&[9, 7]), true, false);
     c.execute(open(0, 2, &lease)).await.unwrap();
     snapshot(&mut events, 0, 2, Some(&[9, 7]), false, true);
-    assert!(matches!(events.try_recv().unwrap(), Event::PinsFailed { scope: S, pane: 0, request: 2, error: Failure::Timeout, .. }));
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        Event::PinsFailed {
+            scope: S,
+            pane: 0,
+            request: 2,
+            error: Failure::Timeout,
+            ..
+        }
+    ));
     assert_eq!(c.execute(open(0, 2, &lease)).await, Err(Failure::Stale));
     assert!(events.try_recv().is_err());
 }
@@ -81,7 +148,11 @@ async fn pinned_explicit_refresh_timeout_keeps_only_previous_ids_and_no_retry() 
 #[tokio::test]
 async fn pinned_final_rights_revocation_never_exposes_provisional_ids() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    let script = scripted(vec![(USER, Ok(documents::full(false))), (SEARCH, Ok(page(&[9]))), (USER, Ok(documents::full(true)))]);
+    let script = scripted(vec![
+        (USER, Ok(documents::full(false))),
+        (SEARCH, Ok(page(&[9]))),
+        (USER, Ok(documents::full(true))),
+    ]);
     let mut c = authorized_fixture(&a, script).await;
     let lease = Arc::new(());
     assert_eq!(c.execute(open(0, 1, &lease)).await, Err(Failure::Denied));
@@ -94,13 +165,24 @@ async fn pinned_fresh_closed_rights_revoke_both_panes() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut script = read(&[9]);
     let global_reply = e::messages::Messages::Slice(t::messages::MessagesSlice {
-        inexact: false, count: 1, next_rate: None, offset_id_offset: None,
-        search_flood: None, messages: vec![text(20).into()], topics: vec![],
-        chats: vec![], users: vec![user(6, false)],
-    }).to_bytes();
+        inexact: false,
+        count: 1,
+        next_rate: None,
+        offset_id_offset: None,
+        search_flood: None,
+        messages: vec![text(20).into()],
+        topics: vec![],
+        chats: vec![],
+        users: vec![user(6, false)],
+    })
+    .to_bytes();
     script.push((f::messages::SearchGlobal::CONSTRUCTOR_ID, Ok(global_reply)));
     script.extend(read(&[7]));
-    script.extend([(USER, Ok(documents::full(false))), (SEARCH, Ok(page(&[8]))), (USER, Ok(documents::full(true)))]);
+    script.extend([
+        (USER, Ok(documents::full(false))),
+        (SEARCH, Ok(page(&[8]))),
+        (USER, Ok(documents::full(true))),
+    ]);
     let mut c = authorized_fixture(&a, scripted(script)).await;
     let left = Arc::new(());
     let right = Arc::new(());
@@ -108,9 +190,15 @@ async fn pinned_fresh_closed_rights_revoke_both_panes() {
     c.execute(open(0, 1, &left)).await.unwrap();
     snapshot(&mut events, 0, 1, Some(&[9]), true, false);
     c.execute(Command::StartGlobalSearch {
-        scope:S, search:1, request:1, query:"fixture".into(), include_archive:false,
-        ticket:Arc::downgrade(&global),
-    }).await.unwrap();
+        scope: S,
+        search: 1,
+        request: 1,
+        query: "fixture".into(),
+        include_archive: false,
+        ticket: Arc::downgrade(&global),
+    })
+    .await
+    .unwrap();
     assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearch {
         scope:S, search:1, request:1, status:crate::GlobalSearchStatus::Complete, hits,
     } if hits == vec![(PeerId(6), MessageId(20))]));
@@ -130,10 +218,17 @@ async fn pinned_fresh_closed_rights_revoke_both_panes() {
 
 fn global_page(id: i32) -> Vec<u8> {
     e::messages::Messages::Slice(t::messages::MessagesSlice {
-        inexact: false, count: 1, next_rate: None, offset_id_offset: None,
-        search_flood: None, messages: vec![text(id).into()], topics: vec![],
-        chats: vec![], users: vec![user(6, false)],
-    }).to_bytes()
+        inexact: false,
+        count: 1,
+        next_rate: None,
+        offset_id_offset: None,
+        search_flood: None,
+        messages: vec![text(id).into()],
+        topics: vec![],
+        chats: vec![],
+        users: vec![user(6, false)],
+    })
+    .to_bytes()
 }
 
 #[tokio::test]
@@ -146,14 +241,22 @@ async fn pinned_blocked_full_fences_future_global_until_fresh_authorized_proof()
     let blocked = e::users::UserFull::Full(full).to_bytes();
     let search = f::messages::SearchGlobal::CONSTRUCTOR_ID;
     let mut script = read(&[9]);
-    script.extend([(search, Ok(global_page(20))), (USER, Ok(blocked)), (search, Ok(global_page(20)))]);
+    script.extend([
+        (search, Ok(global_page(20))),
+        (USER, Ok(blocked)),
+        (search, Ok(global_page(20))),
+    ]);
     script.extend(read(&[8]));
     script.push((search, Ok(global_page(20))));
     let mut c = authorized_fixture(&a, scripted(script)).await;
     let lease = Arc::new(());
     let global = Arc::new(());
     let query = |search| Command::StartGlobalSearch {
-        scope:S, search, request:1, query:"fixture".into(), include_archive:false,
+        scope: S,
+        search,
+        request: 1,
+        query: "fixture".into(),
+        include_archive: false,
         ticket: Arc::downgrade(&global),
     };
     c.execute(open(0, 1, &lease)).await.unwrap();
@@ -206,9 +309,21 @@ async fn pinned_split_scopes_close_and_history_gap() {
     snapshot(&mut events, 0, 1, Some(&[9]), true, false);
     c.execute(open(1, 1, &right)).await.unwrap();
     snapshot(&mut events, 1, 1, Some(&[7]), true, false);
-    let wrong = Command::ClosePins {scope:S, pane:0, request:2, peer:PeerId(6), ticket:Arc::downgrade(&right)};
+    let wrong = Command::ClosePins {
+        scope: S,
+        pane: 0,
+        request: 2,
+        peer: PeerId(6),
+        ticket: Arc::downgrade(&right),
+    };
     assert_eq!(c.execute(wrong).await, Err(Failure::Stale));
-    let close = Command::ClosePins {scope:S, pane:0, request:2, peer:PeerId(6), ticket:Arc::downgrade(&left)};
+    let close = Command::ClosePins {
+        scope: S,
+        pane: 0,
+        request: 2,
+        peer: PeerId(6),
+        ticket: Arc::downgrade(&left),
+    };
     c.execute(close).await.unwrap();
     snapshot(&mut events, 0, 2, None, false, false);
     c.recovery.missing_seq = true;
@@ -228,7 +343,9 @@ async fn pinned_revoked_view_and_wrong_scope_do_not_dispatch() {
     assert_eq!(c.execute(cmd).await, Err(Failure::Stale));
     let lease = Arc::new(());
     let mut cmd = open(1, 1, &lease);
-    if let Command::ReadPins { scope, .. } = &mut cmd { scope.account = AccountId(3); }
+    if let Command::ReadPins { scope, .. } = &mut cmd {
+        scope.account = AccountId(3);
+    }
     assert_eq!(c.execute(cmd).await, Err(Failure::Stale));
     assert!(events.try_recv().is_err());
 }

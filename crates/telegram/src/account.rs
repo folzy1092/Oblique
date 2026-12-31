@@ -28,8 +28,8 @@ mod channel_updates;
 mod chat_removal;
 mod common_updates;
 mod global_search;
-mod pins;
 mod login;
+mod pins;
 mod recovery;
 pub(crate) use login::LoginControl;
 
@@ -1331,13 +1331,25 @@ impl<'a> Connected<'a> {
                     .cancel_global_search(scope, search, request, ticket)
                     .await;
             }
-            Command::ReadPins { scope, pane, request, peer, ref ticket } => {
+            Command::ReadPins {
+                scope,
+                pane,
+                request,
+                peer,
+                ref ticket,
+            } => {
                 // The full typed rights/search sequence contains several TL
                 // response futures. Keep it out of the enum-sized command
                 // future, including reconnect paths that never read pins.
                 return Box::pin(self.read_pins(scope, pane, request, peer, ticket)).await;
             }
-            Command::ClosePins { scope, pane, request, peer, ref ticket } => {
+            Command::ClosePins {
+                scope,
+                pane,
+                request,
+                peer,
+                ref ticket,
+            } => {
                 return self.close_pins(scope, pane, request, peer, ticket).await;
             }
             Command::SearchContext {
@@ -1897,7 +1909,7 @@ impl<'a> Connected<'a> {
         stamp: crate::mute::Stamp,
     ) -> Result<(), Failure> {
         self.global_search_peer_event(&event).await?;
-            self.pins_peer_event(&event).await?;
+        self.pins_peer_event(&event).await?;
         self.mutes.groups(&event, stamp);
         self.targets.edit_permissions(&event);
         self.unread_marks.groups(&event, stamp);
@@ -1973,7 +1985,8 @@ impl<'a> Connected<'a> {
         self.global_search_restrictions(batch.0.iter().map(|(update, _)| update))
             .await?;
         self.pins_recheck(owner).await?;
-        self.pins_updates(batch.0.iter().map(|(update, _)| update)).await?;
+        self.pins_updates(batch.0.iter().map(|(update, _)| update))
+            .await?;
         self.global_search_recheck(owner).await?;
         let mut counts = crate::reaction_counts::Changes::default();
         self.reactions
