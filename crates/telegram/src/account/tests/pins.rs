@@ -366,7 +366,20 @@ async fn pinned_unloaded_previews_are_admitted_atomically_and_never_leak_hidden_
     protected.noforwards = true;
     let mut spoof = text(7);
     spoof.message = "second visible".into();
-    let raw = shot::batch(vec![visible, protected, spoof]);
+    let mut spoiler = text(6);
+    spoiler.message = "secret spoiler".into();
+    spoiler.entities = Some(vec![
+        t::MessageEntitySpoiler {
+            offset: 0,
+            length: 6,
+        }
+        .into(),
+    ]);
+    let mut ttl = text(5);
+    ttl.ttl_period = Some(60);
+    let mut controls = text(4);
+    controls.message = "a\u{061c}b".into();
+    let raw = shot::batch(vec![visible, protected, spoof, spoiler, ttl, controls]);
     let script = scripted(vec![
         (USER, Ok(documents::full(false))),
         (SEARCH, Ok(raw)),
@@ -390,7 +403,10 @@ async fn pinned_unloaded_previews_are_admitted_atomically_and_never_leak_hidden_
     else {
         panic!("expected admitted pin snapshot")
     };
-    assert_eq!(ids, [MessageId(9), MessageId(7)]);
+    assert_eq!(
+        ids,
+        [MessageId(9), MessageId(7), MessageId(6), MessageId(4)]
+    );
     assert!(!complete);
     assert_eq!(
         rows.iter()
@@ -398,7 +414,9 @@ async fn pinned_unloaded_previews_are_admitted_atomically_and_never_leak_hidden_
             .collect::<Vec<_>>(),
         [
             (MessageId(9), "old pinned message"),
-            (MessageId(7), "second visible")
+            (MessageId(7), "second visible"),
+            (MessageId(6), ""),
+            (MessageId(4), "ab")
         ]
     );
     c.deleted(None, vec![123]).await.unwrap();
@@ -428,4 +446,50 @@ async fn pinned_malformed_page_is_scoped_failure_and_account_stays_authorized() 
     assert_eq!(c.auth, Auth::Authorized);
     c.execute(open(0, 2, &lease)).await.unwrap();
     snapshot(&mut events, 0, 2, Some(&[7]), true, false);
+}
+
+#[tokio::test]
+async fn anonymous_duplicate_never_keeps_earlier_visible_pin() {
+    for late in [false, true] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let empty: e::Message = t::MessageEmpty {
+            id: 9,
+            peer_id: None,
+        }
+        .into();
+        let slice = |messages: Vec<e::Message>| -> Vec<u8> {
+            e::messages::Messages::Slice(t::messages::MessagesSlice {
+                inexact: false,
+                count: 2,
+                next_rate: None,
+                offset_id_offset: None,
+                search_flood: None,
+                messages,
+                topics: vec![],
+                chats: vec![],
+                users: vec![],
+            })
+            .to_bytes()
+        };
+        let mut script = vec![(USER, Ok(documents::full(false)))];
+        if late {
+            script.push((SEARCH, Ok(slice(vec![text(9).into()]))));
+            script.push((USER, Ok(documents::full(false))));
+            script.push((SEARCH, Ok(slice(vec![empty]))));
+        } else {
+            script.push((SEARCH, Ok(slice(vec![text(9).into(), empty]))));
+        }
+        let mut c = authorized_fixture(&a, scripted(script)).await;
+        let lease = Arc::new(());
+        c.execute(open(0, 1, &lease)).await.unwrap();
+        snapshot(&mut events, 0, 1, None, false, true);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::PinsFailed {
+                error: Failure::Unconfirmed,
+                ..
+            }
+        ));
+        assert_eq!(c.auth, Auth::Authorized);
+    }
 }
