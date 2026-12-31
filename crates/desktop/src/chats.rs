@@ -1184,6 +1184,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     } else if t.anchor.is_none() {
         // The first look at a chat begins at its end, and not only after the
         // rows there have grown to their size in one frame after another.
+        // Rows which have changed before that leave no place to go back to.
+        t.restore = false;
         rows.measure_above(ui, t, t.rows.len() - 1, room);
         Some((t.heights.top(t.rows.len()) - room).max(0.))
     } else if let Some((_, offset)) = t.anchor

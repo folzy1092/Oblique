@@ -270,6 +270,23 @@ fn only_one_more_screen_is_laid_out_and_only_after_a_movement() {
 }
 
 #[test]
+fn a_chat_which_changes_before_its_first_frame_can_be_scrolled() {
+    let mut s = stand(1..=30);
+    let t = s.m.timelines.get_mut(&PEER).unwrap();
+    *t = Default::default();
+    t.page(PEER, (1..=30).map(row).collect());
+    let (peer, ids) = (Some(PEER), vec![MessageId(3)]);
+    s.m.ingest(s.m.scope, oblique_telegram::Event::Deleted { peer, ids });
+    s.rest();
+    assert!(s.m.timelines[&PEER].anchor.is_some());
+    let before = s.top();
+    for _ in 0..10 {
+        s.climb(300.).unwrap();
+    }
+    assert!(s.top() < before);
+}
+
+#[test]
 fn a_chat_opens_at_its_end_in_the_first_frame() {
     for n in [1, 3, 6, 60] {
         let mut s = stand(1..=n);
