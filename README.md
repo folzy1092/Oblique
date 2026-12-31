@@ -198,6 +198,25 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 с именем чата. Изменить профиль, посмотреть его фотографии и список
 участников пока нельзя.
 
+## Ссылки и оформление текста
+
+Сообщения показывают оформление автора: жирный текст, курсив, подчёркивание,
+зачёркивание, код, цитаты и спойлеры. Щелчок по спойлеру открывает все
+спойлеры этого сообщения, пока вы не заблокируете профиль или автор не изменит
+текст. В списке чатов, поиске и окне пересылки спойлер остаётся закрытым.
+
+Щёлкните ссылку, чтобы открыть сайт или письмо в программе, выбранной
+в системе. Если за словами скрыт другой адрес или имя сайта похоже на чужое,
+Oblique сначала покажет адрес и спросит. Другие адреса, например `tg://`
+и `file://`, он не открывает, их можно только скопировать. В меню сообщения
+для ссылки под указателем есть «Открыть ссылку» и «Скопировать ссылку».
+С клавиатуры выберите сообщение клавишей Tab и нажмите Enter.
+
+Хэштеги, @имена и ссылки на `t.me` внутри Oblique пока не работают: ссылка
+откроется в браузере. Оформить свой текст пока нельзя. Сообщение с оформлением
+можно переслать и удалить, но нельзя изменить или добавить на снимок, чтобы
+оформление не пропало.
+
 ## Фотографии, стикеры и другие сообщения без текста
 
 У каждого сообщения есть строка в чате и в списке чатов, и каждое входящее
@@ -691,6 +710,18 @@ another attempt. Without an answer the channel may exist, so Oblique calls the
 result unknown and never repeats the request by itself: reconnect and check the
 chat list first. The texts stay in memory only, until you lock the profile, sign
 out or change the account, which has to wait for a running request.
+
+Messages show the look their author has given them: bold, italic, underlined and
+struck text, code, quotations and spoilers. A click opens all spoilers of one
+message. The chat list, the search and the forwarding dialog keep them closed. A
+click on a link opens the site or the e-mail in the program chosen in the
+system. If other words hide the address, or the name of the site can mislead,
+Oblique shows the address first and asks. Other addresses, such as `tg://` and
+`file://`, can only be copied. The menu of a message has the same choices for
+the link below the pointer, and Enter does it for the message chosen with Tab.
+Hashtags, @names and `t.me` links do not work inside Oblique yet. A message with
+such a look can be forwarded and deleted, but not edited or put into a snapshot,
+because it would lose its look.
 
 Every message has a row in the chat, a line in the chat list and, if it is
 incoming, a place in the unread count. A video, voice message, sticker, file,

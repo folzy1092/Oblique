@@ -3,17 +3,17 @@
 use super::*;
 use grammers_session::types::{ChannelKind, PeerAuth};
 
-const PEER: PeerId = PeerId(6);
-const ID: MessageId = MessageId(43);
+pub(super) const PEER: PeerId = PeerId(6);
+pub(super) const ID: MessageId = MessageId(43);
 const CHANNEL: PeerId = PeerId(-1_000_000_000_099);
 
-fn own() -> t::Message {
+pub(super) fn own() -> t::Message {
     let mut m = text(ID.0);
     m.out = true;
     m
 }
 
-fn edit(peer: PeerId) -> Command {
+pub(super) fn edit(peer: PeerId) -> Command {
     Command::Edit {
         request: 17,
         peer,
@@ -33,7 +33,7 @@ fn check_edit(peer: PeerId, handle: &Arc<()>) -> Command {
     }
 }
 
-fn delete(peer: PeerId, expected: &str) -> Command {
+pub(super) fn delete(peer: PeerId, expected: &str) -> Command {
     Command::DeleteForMe {
         peer,
         id: ID,
@@ -41,7 +41,7 @@ fn delete(peer: PeerId, expected: &str) -> Command {
     }
 }
 
-fn rows(messages: Vec<t::Message>) -> Vec<u8> {
+pub(super) fn rows(messages: Vec<t::Message>) -> Vec<u8> {
     e::messages::Messages::Messages(t::messages::Messages {
         messages: messages.into_iter().map(Into::into).collect(),
         chats: vec![],
@@ -55,7 +55,7 @@ fn update(update: e::Update) -> Vec<u8> {
     e::Updates::UpdateShort(t::UpdateShort { update, date: 124 }).to_bytes()
 }
 
-fn edited(m: t::Message) -> Vec<u8> {
+pub(super) fn edited(m: t::Message) -> Vec<u8> {
     update(
         t::UpdateEditMessage {
             message: m.into(),
@@ -66,12 +66,14 @@ fn edited(m: t::Message) -> Vec<u8> {
     )
 }
 
-fn affected(pts_count: i32) -> Vec<u8> {
+pub(super) fn affected(pts_count: i32) -> Vec<u8> {
     e::messages::AffectedMessages::Messages(t::messages::AffectedMessages { pts: 12, pts_count })
         .to_bytes()
 }
 
-fn trace(script: Vec<(u32, Result<Vec<u8>, RpcFailure>)>) -> (Script, Rc<RefCell<Vec<Vec<u8>>>>) {
+pub(super) type Calls = Rc<RefCell<Vec<Vec<u8>>>>;
+
+pub(super) fn trace(script: Vec<(u32, Result<Vec<u8>, RpcFailure>)>) -> (Script, Calls) {
     let calls = Rc::new(RefCell::new(Vec::new()));
     let log = calls.clone();
     let inner = scripted(script);
@@ -294,17 +296,19 @@ async fn unsupported_or_unobserved_messages_fail_before_any_rpc() {
         // Author checks remain independent for mutations. A protected, an
         // expiring and a withheld row are shown, but never as plain text.
         let projected = chats::project(m.clone().into(), None).unwrap().unwrap();
-        let expected = if variant < 2 {
-            crate::TextKind::Plain
-        } else {
-            crate::TextKind::Other
+        let expected = match variant {
+            0 | 1 => crate::TextKind::Plain,
+            8 => crate::TextKind::Formatted,
+            _ => crate::TextKind::Other,
         };
         assert_eq!(projected.text_kind, expected);
         assert_eq!(projected.extra.protected, matches!(variant, 2 | 9));
         assert_eq!(projected.text.is_empty(), variant == 9);
         c.targets.observe(&m.into(), 5).unwrap();
         assert_eq!(c.command(edit(PEER)).await, Err(Failure::Changed));
-        assert_eq!(c.command(delete(PEER, "test")).await, Err(Failure::Changed));
+        if expected != crate::TextKind::Formatted {
+            assert_eq!(c.command(delete(PEER, "test")).await, Err(Failure::Changed));
+        }
     }
     c.targets.observe(&own().into(), 5).unwrap();
     assert_eq!(

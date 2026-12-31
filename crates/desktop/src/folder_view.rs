@@ -1196,6 +1196,7 @@ mod tests {
                     id,
                     date: 300,
                     byline: Default::default(),
+                    marks: Default::default(),
                 },
             );
             model.ingest(

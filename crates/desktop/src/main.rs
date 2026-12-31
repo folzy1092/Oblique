@@ -31,6 +31,7 @@ mod typing_state;
 pub mod unread_badge;
 mod updates;
 mod view;
+mod web;
 mod wizard;
 
 use eframe::egui;

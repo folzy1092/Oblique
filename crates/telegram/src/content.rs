@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What a row says about a message besides its text: the kind of an attachment
 //! or a service line. MawGram 005e8da8, data/data_media_types.cpp (the names in
-//! the chat list) and history/history_item.cpp (the service lines). No file
-//! references or addresses for a request leave the worker with it, and no bytes
+//! the chat list) and history/history_item.cpp (the service lines). The window
+//! can read no file references or addresses for a request in it, and no bytes
 //! besides the tiny preview of a photograph.
-use crate::{Document, Failure, Message, MessageId, Picture, TextKind, authors, chats, picture};
+use crate::{
+    Document, Failure, Marks, Message, MessageId, Picture, TextKind, authors, chats, picture,
+};
 use grammers_client::tl::{enums as e, types as t};
 use std::{borrow::Cow, sync::Arc};
 
@@ -25,6 +27,8 @@ pub struct Extra {
     pub scheduled: bool,
     /// Only with `Kind::Photo`, and only if its shape is known.
     pub picture: Option<Arc<Picture>>,
+    /// How the text is marked.
+    pub marks: Marks,
 }
 
 /// What the chat list has to know about the message which its preview shows.
@@ -236,7 +240,7 @@ impl Extra {
     /// What it adds to the size of a row in memory.
     pub fn heap_bytes(&self) -> usize {
         let picture = self.picture.as_ref().map_or(0, |p| p.heap_bytes());
-        self.kind.details().len() + picture
+        self.kind.details().len() + picture + self.marks.heap_bytes()
     }
 }
 
@@ -244,13 +248,12 @@ impl Message {
     /// The line for the chat list: the text, the kind or both.
     pub fn preview(&self) -> String {
         let line = self.extra.kind.line();
-        let mut text = if self.text_kind == TextKind::Poll && !line.is_empty() {
-            ""
+        let text = if self.text_kind == TextKind::Poll && !line.is_empty() {
+            "".into()
         } else {
-            self.text.as_str()
-        }
-        .chars()
-        .take(PREVIEW);
+            self.uncovered()
+        };
+        let mut text = text.chars().take(PREVIEW);
         if line.is_empty() {
             return text.collect();
         }
@@ -261,6 +264,15 @@ impl Message {
             result.extend(text);
         }
         result.chars().take(PREVIEW).collect()
+    }
+
+    /// The text for every place where nobody has asked to see a spoiler.
+    pub fn uncovered(&self) -> Cow<'_, str> {
+        if self.extra.marks.has_spoiler() {
+            self.extra.marks.covered(&self.text).into()
+        } else {
+            self.text.as_str().into()
+        }
     }
 
     pub fn head(&self) -> Head {
@@ -559,6 +571,7 @@ pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
         expires: expires(m.date, m.ttl_period),
         scheduled: m.out && m.from_scheduled,
         picture,
+        marks: Marks::default(),
     };
     (extra, text)
 }

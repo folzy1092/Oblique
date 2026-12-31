@@ -2406,6 +2406,8 @@ impl eframe::App for App {
             );
             crate::actions::confirm(&ctx, &mut self.model, p);
             crate::chats::removal::show(&ctx, &mut self.model, p);
+            crate::chats::links::show(&ctx, &mut self.model, p);
+            crate::chats::links::open_chosen(&ctx, &mut self.model, self.startup.lab);
             crate::contacts::new_group::report(&ctx, &mut self.model, p);
             crate::contacts::invite::report(&ctx, &mut self.model, p);
             if let Some(group) = self.model.invite.take_asked() {

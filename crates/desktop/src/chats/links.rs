@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Links and covers in the texts of messages. An address which the text shows
+//! opens at once. One which is hidden behind other words, or which can mislead,
+//! is shown first. MawGram 005e8da8, core/click_handler_types.cpp.
+use super::{content, rich_text};
+use crate::{
+    model::Model,
+    theme::Palette,
+    web::{self, Address, Opening},
+};
+use eframe::egui::{self, Context, Id, RichText, ScrollArea};
+use oblique_telegram::{Mark, Message, MessageId, PeerId, Scope, Style};
+use std::{
+    collections::HashMap,
+    hash::{BuildHasher, RandomState},
+};
+
+const FAILED: &str = "Не удалось открыть ссылку. Скопируйте её и откройте сами.";
+const COVERS: usize = 512;
+
+#[derive(Default)]
+pub(crate) struct Links {
+    question: Option<Question>,
+    /// Addresses which the person has chosen to open.
+    chosen: Vec<Address>,
+    opening: Vec<Opening>,
+    covers: Covers,
+}
+
+/// Messages whose spoilers are open, with their revision.
+#[derive(Default)]
+struct Covers {
+    open: HashMap<(PeerId, MessageId), u64>,
+    hasher: RandomState,
+}
+
+struct Question {
+    scope: Scope,
+    peer: PeerId,
+    id: MessageId,
+    links: Vec<Link>,
+    /// Copying is allowed for this message.
+    free: bool,
+    shown: bool,
+}
+
+pub(super) struct Link {
+    /// As it stands in the message, or behind its words.
+    pub address: String,
+    pub page: Option<Address>,
+    /// The person has not seen the address, or it can mislead.
+    pub unclear: bool,
+}
+
+impl Link {
+    pub fn of(row: &Message, mark: &Mark) -> Option<Self> {
+        let words = row.text.get(mark.range())?;
+        let (address, page) = match &mark.style {
+            Style::Address => (words, Address::page(words)),
+            Style::Email => (words, Address::mail(words)),
+            Style::Hidden(address) => (&**address, Address::page(address)),
+            _ => return None,
+        };
+        let seen = !matches!(mark.style, Style::Hidden(_));
+        let clear = page
+            .as_ref()
+            .is_some_and(|page| !page.doubtful && (seen || page.is(words)));
+        Some(Self {
+            address: address.trim().to_owned(),
+            unclear: !clear,
+            page,
+        })
+    }
+
+    pub fn number(row: &Message, index: usize) -> Option<Self> {
+        Self::of(row, row.extra.marks.iter().nth(index)?)
+    }
+}
+
+impl Covers {
+    fn revision(&self, row: &Message) -> u64 {
+        self.hasher.hash_one(&row.text)
+    }
+}
+
+impl Links {
+    /// Whether somebody has asked to see the spoilers of this message. A new
+    /// text covers them again.
+    pub fn uncovered(&self, row: &Message) -> bool {
+        let key = (row.peer, row.id);
+        !self.covers.open.is_empty()
+            && row.extra.marks.has_spoiler()
+            && self.covers.open.get(&key) == Some(&self.covers.revision(row))
+    }
+
+    pub fn uncover(&mut self, row: &Message) {
+        if self.covers.open.len() >= COVERS {
+            self.covers.open.clear();
+        }
+        let revision = self.covers.revision(row);
+        self.covers.open.insert((row.peer, row.id), revision);
+    }
+
+    /// Nothing of another person stays after a lock or a sign-out.
+    pub fn forget(&mut self) {
+        self.question = None;
+        self.chosen.clear();
+        self.covers.open.clear();
+    }
+}
+
+/// A press on one link, or on a whole row from the keyboard.
+pub(super) fn press(m: &mut Model, peer: PeerId, id: MessageId, index: Option<usize>) {
+    let Some(row) = super::shot::loaded(m, peer, id).map(|(_, row)| row) else {
+        return;
+    };
+    let mut links: Vec<Link> = match index {
+        Some(index) => Link::number(row, index).into_iter().collect(),
+        None => row
+            .extra
+            .marks
+            .iter()
+            .filter_map(|mark| Link::of(row, mark))
+            .collect(),
+    };
+    let free = content::free(row) && super::may_copy(m, peer);
+    if let [link] = links.as_mut_slice()
+        && !link.unclear
+        && let Some(page) = link.page.take()
+    {
+        m.links.chosen.push(page);
+    } else if !links.is_empty() {
+        m.links.question = Some(Question {
+            scope: m.scope,
+            peer,
+            id,
+            links,
+            free,
+            shown: false,
+        });
+    }
+}
+
+impl Question {
+    /// The message is still there, and nobody has hidden its chat.
+    fn valid(&self, m: &Model, p: &Palette) -> bool {
+        self.scope == m.scope
+            && [m.primary, m.secondary].contains(&Some(self.peer))
+            && super::shot::loaded(m, self.peer, self.id).is_some()
+            && !m.group_unavailable(self.peer)
+            && m.dialog(self.peer)
+                .is_some_and(|d| !p.streamer.elsewhere(self.peer, d.group.as_deref()).text)
+    }
+}
+
+pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
+    let mut failed = false;
+    m.links.opening.retain(|one| match one.done() {
+        None => true,
+        Some(true) => false,
+        Some(false) => {
+            failed = true;
+            false
+        }
+    });
+    if failed {
+        m.warn(FAILED);
+    }
+    let Some(mut question) = m.links.question.take() else {
+        return;
+    };
+    if !question.valid(m, &p) {
+        return;
+    }
+    let first = !std::mem::replace(&mut question.shown, true);
+    let (mut closed, mut chosen) = (false, None);
+    let id = Id::unique(("message-links", question.scope, question.peer));
+    let dialog = egui::Modal::new(id).show(ctx, |ui| {
+        ui.set_width((ctx.content_rect().width() - 64.).clamp(210., 440.));
+        let one = question.links.len() == 1;
+        let opens = question.links.iter().any(|link| link.page.is_some());
+        ui.heading(if one && !opens {
+            "Эту ссылку Oblique не открывает"
+        } else if one {
+            "Открыть ссылку?"
+        } else {
+            "Ссылки в сообщении"
+        });
+        let height = (ctx.content_rect().height() - 220.).max(80.);
+        ScrollArea::vertical().max_height(height).show(ui, |ui| {
+            for (index, link) in question.links.iter().enumerate() {
+                ui.push_id(index, |ui| {
+                    if let Some(site) = link.page.as_ref().and_then(Address::site) {
+                        ui.label(RichText::new(format!("Сайт: {site}")).strong());
+                    }
+                    let shown = crate::model::short_line(&link.address, 400);
+                    ui.add(egui::Label::new(RichText::new(shown).monospace()).wrap());
+                    match &link.page {
+                        None => {
+                            ui.label("Открываются только сайты и почта.");
+                        }
+                        Some(page) if page.doubtful => {
+                            let text = "Адрес может вводить в заблуждение. Проверьте имя сайта.";
+                            ui.colored_label(p.danger, text);
+                        }
+                        Some(_) => (),
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if link.page.is_some() && ui.button("Открыть").clicked() {
+                            chosen = Some(index);
+                        }
+                        if question.free && ui.button("Скопировать").clicked() {
+                            ui.ctx().copy_text(link.address.clone());
+                            closed = true;
+                        }
+                        if one {
+                            let cancel = ui.button("Отмена");
+                            if first {
+                                cancel.request_focus();
+                            }
+                            closed |= cancel.clicked();
+                        }
+                    });
+                });
+            }
+        });
+        if !one {
+            let close = ui.button("Закрыть");
+            if first {
+                close.request_focus();
+            }
+            closed |= close.clicked();
+        }
+    });
+    if let Some(index) = chosen {
+        let page = question.links.swap_remove(index).page;
+        m.links.chosen.extend(page);
+    } else if !closed && !(dialog.should_close() && !first) {
+        m.links.question = Some(question);
+    }
+}
+
+/// Runs after the window has been drawn. The lab and the tests open nothing.
+pub(crate) fn open_chosen(ctx: &Context, m: &mut Model, offline: bool) {
+    for address in std::mem::take(&mut m.links.chosen) {
+        if offline {
+            m.say("Стенд не открывает ссылки.".to_owned());
+            continue;
+        }
+        let ctx = ctx.clone();
+        let opening = web::open(&address, move || ctx.request_repaint());
+        m.links.opening.push(opening);
+    }
+}
+
+/// The items for the link below the pointer in the menu of a message.
+pub(super) fn menu(ui: &mut egui::Ui, link: &Link, free: bool) -> bool {
+    let mut open = false;
+    if link.page.is_some() && ui.button("Открыть ссылку").clicked() {
+        open = true;
+        ui.close();
+    }
+    if free && ui.button("Скопировать ссылку").clicked() {
+        ui.ctx().copy_text(link.address.clone());
+        ui.close();
+    }
+    ui.separator();
+    open
+}
+
+pub(super) fn has_links(row: &Message) -> bool {
+    row.extra
+        .marks
+        .iter()
+        .any(|mark| rich_text::is_link(&mark.style))
+}
+
+#[cfg(all(test, feature = "lab"))]
+mod tests;

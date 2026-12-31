@@ -8,7 +8,7 @@ use crate::{
     theme::{DoubleClick, Theme},
 };
 use eframe::egui::{self, Id, PointerButton, Response};
-use oblique_telegram::{PeerId, TextKind};
+use oblique_telegram::PeerId;
 use std::hash::{BuildHasher, RandomState};
 
 // egui detects the second click by position and time, even if the pane or
@@ -49,7 +49,7 @@ pub(super) fn handle(m: &mut Model, peer: PeerId, index: usize, response: &Respo
     };
     if row.peer != peer
         || row.id.0 <= 0
-        || row.text_kind != TextKind::Plain
+        || !row.text_kind.ordinary()
         || row.document.is_some()
         || row.text.is_empty()
         || !super::content::free(row)
@@ -105,7 +105,7 @@ mod tests {
     use super::*;
     use crate::{chats, model::fixture, profile::Settings};
     use egui::{Context, Event, FullOutput, OutputCommand, Pos2, Rect, Shape, vec2};
-    use oblique_telegram::{AccountId, Event as Network, GroupInfo, MessageId, Scope};
+    use oblique_telegram::{AccountId, Event as Network, GroupInfo, MessageId, Scope, TextKind};
 
     const PEER: PeerId = PeerId(1);
 

@@ -303,7 +303,7 @@ fn every_kind_has_a_row_and_a_line_which_a_caption_follows() {
         }
         // None of them is a candidate for an edit, a forward or a picture.
         m.out = true;
-        assert!(!actions::plain_text(&m));
+        assert!(actions::text_kind(&m) == TextKind::Other);
     }
     let shown = row(text(20));
     assert!(shown.extra == Default::default() && shown.text_kind == TextKind::Plain);
@@ -395,20 +395,20 @@ fn a_protected_and_an_expiring_text_are_shown_but_pass_no_strict_check() {
     m.noforwards = true;
     let shown = row(m.clone());
     assert!(shown.text == "test" && shown.extra.protected);
-    assert!(shown.text_kind == TextKind::Other && !actions::plain_text(&m));
+    assert!(shown.text_kind == TextKind::Other && actions::text_kind(&m) == TextKind::Other);
     m.noforwards = false;
     m.ttl_period = Some(60);
     let shown = row(m.clone());
     assert!(shown.text == "test" && !shown.extra.protected);
     assert_eq!(shown.extra.expires, Some(183));
-    assert!(shown.text_kind == TextKind::Other && !actions::plain_text(&m));
+    assert!(shown.text_kind == TextKind::Other && actions::text_kind(&m) == TextKind::Other);
     m.ttl_period = Some(i32::MAX);
     assert_eq!(row(m.clone()).extra.expires, Some(i32::MAX));
     // No timer, but still not an ordinary message.
     for period in [0, -5] {
         m.ttl_period = Some(period);
         let shown = row(m.clone());
-        assert!(shown.extra.expires.is_none() && !actions::plain_text(&m));
+        assert!(shown.extra.expires.is_none() && actions::text_kind(&m) == TextKind::Other);
         let mut limits = content::Restriction::of(&m);
         m.ttl_period = Some(60);
         for _ in 0..2 {
@@ -572,7 +572,8 @@ fn only_a_reason_for_this_program_closes_a_message() {
     let shown = |reasons| {
         let mut m = text(20);
         m.restriction_reason = Some(reasons);
-        assert_eq!(actions::plain_text(&m), row(m.clone()).text == "test");
+        let plain = actions::text_kind(&m) == TextKind::Plain;
+        assert_eq!(plain, row(m.clone()).text == "test");
         row(m).preview()
     };
     for open in [

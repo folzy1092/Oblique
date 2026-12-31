@@ -88,7 +88,7 @@ pub(crate) fn begin(m: &mut Model, peer: PeerId, id: MessageId) {
     let Some((_, row)) = shot::loaded(m, peer, id) else {
         return;
     };
-    if row.peer != peer || !shot::candidate(row) {
+    if row.peer != peer || !shot::sendable(row) {
         return;
     }
     m.forward = Some(Forward {
@@ -194,7 +194,7 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: St
                 .max_height(height)
                 .show(ui, |ui| {
                     ui.add(
-                        egui::Label::new(source.text(&f.source.text))
+                        egui::Label::new(source.text(&f.source.uncovered()))
                             .wrap()
                             .selectable(false),
                     );

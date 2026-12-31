@@ -16,6 +16,7 @@ mod contacts;
 mod content;
 pub mod dialog_mute;
 mod documents;
+mod entities;
 pub mod folder_projection;
 mod forward;
 mod group_create;
@@ -30,6 +31,7 @@ pub use channel_create::{ChannelCreation, ChannelRefusal, MAX_CHANNEL_ABOUT, cha
 pub use contacts::Contact;
 pub use content::{Extra, Head, Kind, Once};
 pub use documents::{Document, DocumentKind};
+pub use entities::{Mark, Marks, Style};
 pub use group_create::{
     GroupCreation, MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, NewGroup, NotAdded, group_title,
 };
@@ -771,6 +773,7 @@ pub enum Event {
         id: MessageId,
         date: i32,
         byline: Byline,
+        marks: Marks,
     },
     Aborted(i64),
     /// An explicit mutation failed. Reconnecting does not retry the action.
@@ -821,15 +824,26 @@ pub struct Dialog {
 /// What is known about the text attached to a timeline row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextKind {
-    /// Projected from an ordinary, unformatted and unprotected message.
+    /// Projected from an ordinary and unprotected message. The links in it are
+    /// those which Telegram finds by itself.
     Plain,
+    /// The same with a look from its author. An edit would lose it.
+    Formatted,
     /// The outbox received an ID but no authoritative message projection.
     /// Explicit mutations need server preflight. Shortcuts stay disabled.
     Acknowledged,
     /// Explicitly opened ordinary poll, not plain text or a mutation target.
     Poll,
-    /// For example, a caption, rich text or a forwarded post.
+    /// For example, a caption or a forwarded post.
     Other,
+}
+
+impl TextKind {
+    /// Telegram has shown an ordinary message, whatever its look is.
+    #[must_use]
+    pub fn ordinary(self) -> bool {
+        matches!(self, Self::Plain | Self::Formatted)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1472,7 +1486,12 @@ impl Command {
                 request, peer, id, ..
             } => *request > 0 && MessageLink::private(*peer, *id).is_some(),
             Self::Profile { request, peer, .. } => *request > 0 && peer.0 != 0,
-            Self::CheckShot { rows, request, .. } => *request > 0 && shot::valid(rows),
+            // A picture of the messages shows their words only.
+            Self::CheckShot { rows, request, .. } => {
+                *request > 0
+                    && shot::valid(rows)
+                    && rows.iter().all(|row| row.text_kind == TextKind::Plain)
+            }
             Self::OpenPoll {
                 request, peer, id, ..
             } => *request > 0 && peer.0 != 0 && id.0 > 0,

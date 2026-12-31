@@ -2,7 +2,8 @@
 //! The rows of one group of the offline stand, one for most kinds.
 use oblique_telegram::{
     Kind::{self, *},
-    LoadedPicture, Message, Picture, PictureFile, ServerClock, TextKind, WantedPicture,
+    LoadedPicture, Mark, Marks, Message, Picture, PictureFile, ServerClock, Style, TextKind,
+    WantedPicture,
 };
 use std::time::Instant;
 
@@ -53,6 +54,48 @@ pub(in crate::model) fn load(wanted: &WantedPicture) -> Option<LoadedPicture> {
     Some(LoadedPicture::lab(bytes.into_inner()))
 }
 
+/// Every look which the author of a text can give it.
+fn formatted(row: &mut Message) {
+    let hidden = |address: &str| Style::Hidden(address.into());
+    let parts = [
+        ("План", vec![Style::Bold]),
+        (" на субботу: ", vec![]),
+        ("https://example.org/маршрут", vec![Style::Address]),
+        (" и ", vec![]),
+        ("карта", vec![hidden("https://example.org/map?day=6")]),
+        (", ", vec![]),
+        ("старая", vec![hidden("tg://resolve?domain=example")]),
+        (".\n", vec![]),
+        ("Выходим в девять, берём воду и плащи.", vec![Style::Quote]),
+        ("\nПароль от домика ", vec![]),
+        ("северный ветер", vec![Style::Spoiler]),
+        (", ", vec![]),
+        ("не", vec![Style::Underline, Style::Bold]),
+        (" ", vec![]),
+        ("теряйте", vec![Style::Italic]),
+        (" ", vec![]),
+        ("ключ", vec![Style::Strike]),
+        (" карту. Команда ", vec![]),
+        ("track --save", vec![Style::Code]),
+        (":\n", vec![]),
+        ("km = 14\nup = 620", vec![Style::Block]),
+        ("\nПишите на ", vec![]),
+        ("trip@example.org", vec![Style::Email]),
+    ];
+    let mut marks = Vec::new();
+    for (text, styles) in parts {
+        let start = row.text.len();
+        row.text.push_str(text);
+        marks.extend(
+            styles
+                .into_iter()
+                .map(|s| Mark::lab(start..row.text.len(), s)),
+        );
+    }
+    row.extra.marks = Marks::lab(marks);
+    row.text_kind = TextKind::Formatted;
+}
+
 /// Replaces the last rows. One of them stays only for a minute.
 pub(in crate::model) fn mix(rows: &mut [Message], clock: &ServerClock) {
     let service = |line: &str| Service(line.into());
@@ -80,6 +123,7 @@ pub(in crate::model) fn mix(rows: &mut [Message], clock: &ServerClock) {
         },
         service("Анна закрепляет сообщение"),
         Unsupported,
+        Text,
         Text,
         Text,
         Audio {
@@ -113,7 +157,10 @@ pub(in crate::model) fn mix(rows: &mut [Message], clock: &ServerClock) {
         }
         row.extra.kind = kind;
     }
-    let [.., closed, timed, _] = rows else { return };
+    let [.., rich, closed, timed, _] = rows else {
+        return;
+    };
+    formatted(rich);
     closed
         .text
         .push_str("Защищённое сообщение нельзя скопировать.");

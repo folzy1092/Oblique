@@ -1540,15 +1540,17 @@ impl<'a> Connected<'a> {
         let (id, sent) = chats::send(&self.wire, item, &mut self.targets.names).await?;
         self.ack(random_id, id).await?;
         // A scheduled message has another ID space and no row yet.
-        if let Some((date, byline)) = sent
+        if let Some(sent) = sent
             && !scheduled
         {
+            let date = sent.date;
             self.account
                 .emit(Event::SentAt {
                     peer,
                     id,
                     date,
-                    byline,
+                    byline: sent.byline,
+                    marks: sent.marks,
                 })
                 .await?;
             // The same server-confirmed date belongs to the loaded folder head.
@@ -1581,7 +1583,8 @@ impl<'a> Connected<'a> {
                     })
                     .await;
             }
-            self.targets.remember((peer, id), &intent.text);
+            let kind = crate::TextKind::Plain;
+            self.targets.remember((peer, id), &intent.text, kind);
             drop(intent);
             self.account
                 .emit(Event::Sent {

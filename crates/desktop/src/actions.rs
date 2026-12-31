@@ -44,7 +44,12 @@ impl Change {
     // peer, author, content and text check before any edit or deletion.
     pub fn eligible(row: &Message, operation: Operation) -> bool {
         row.outgoing
-            && matches!(row.text_kind, TextKind::Plain | TextKind::Acknowledged)
+            && match row.text_kind {
+                TextKind::Plain | TextKind::Acknowledged => true,
+                // Its look would get lost.
+                TextKind::Formatted => operation == Operation::Delete,
+                TextKind::Poll | TextKind::Other => false,
+            }
             && row.document.is_none()
             && crate::chats::content::free(row)
             && row.id.0 > 0

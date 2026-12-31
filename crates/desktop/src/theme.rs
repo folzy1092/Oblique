@@ -211,6 +211,7 @@ pub struct Bubble {
     pub border: Stroke,
     pub text: Color,
     pub stamp: Color,
+    pub link: Color,
 }
 
 fn contrast(a: Color, b: Color) -> f32 {
@@ -257,10 +258,11 @@ impl Bubble {
         if contrast(self.stamp, limit) < 4.6 {
             self.stamp = self.text;
         }
+        self.link = readable(self.link, self.text, limit);
         self
     }
 
-    fn new(fill: Color, surface: Color, text: Color, muted: Color) -> Self {
+    fn new(fill: Color, surface: Color, text: Color, muted: Color, accent: Color) -> Self {
         // Evaluate the composited solid surface once per palette. Studio
         // wallpaper pixels vary independently and are not sampled here.
         let background = surface.blend(fill);
@@ -281,8 +283,18 @@ impl Bubble {
             border: Stroke::NONE,
             text,
             stamp,
+            link: readable(accent, text, background),
         }
     }
+}
+
+/// The accent, or a tone nearer to the text if the bubble would hide it. Where
+/// none is left it equals the text, and a link needs its line below.
+fn readable(accent: Color, text: Color, background: Color) -> Color {
+    (0..5)
+        .map(|step| accent.lerp_to_gamma(text, step as f32 / 8.))
+        .find(|&ink| contrast(ink, background) >= 4.6)
+        .unwrap_or(text)
 }
 
 // historyPeer1NameFg to 8 from lib_ui, in the order of Data::DecideColorIndex.
@@ -665,8 +677,8 @@ impl Theme {
                 Mode::Glass | Mode::Base => self.radius.clamp(16, 28),
                 Mode::Classic => 16,
             },
-            incoming: Bubble::new(incoming, surface, text, muted),
-            outgoing: Bubble::new(outgoing, surface, text, muted),
+            incoming: Bubble::new(incoming, surface, text, muted, primary),
+            outgoing: Bubble::new(outgoing, surface, text, muted, primary),
             names: names(surface.blend(incoming), text, author_accent),
             author_accent,
             streamer: self.streamer,
@@ -882,6 +894,7 @@ mod tests {
                             let bg = backdrop.blend(bubble.fill);
                             assert!(contrast(bubble.text, bg) >= 4.5);
                             assert!(contrast(bubble.stamp, bg) >= 4.5);
+                            assert!(contrast(bubble.link, bg) >= 4.5);
                         }
                     }
                 }
@@ -997,6 +1010,7 @@ mod tests {
                             let bg = p.surface.blend(b.fill);
                             assert!(contrast(b.text, bg) >= 4.5);
                             assert!(contrast(b.stamp, bg) >= 4.5);
+                            assert!(contrast(b.link, bg) >= 4.5);
                         }
                     }
                 }

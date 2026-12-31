@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Read-only aggregates stay outside Message (search, copy, forwarding and shots).
 use super::{MessageId, Model, PeerId, Timeline};
-use oblique_telegram::{ORDINARY_REACTIONS, ReactionCounts, TextKind};
+use oblique_telegram::{ORDINARY_REACTIONS, ReactionCounts};
 
 impl Model {
     pub(super) fn reaction_timeline(&mut self, peer: PeerId) -> Option<&mut Timeline> {
@@ -45,7 +45,7 @@ impl Timeline {
                     let row = &self.rows[i];
                     row.peer.0 > 0
                         && row.date > 0
-                        && row.text_kind == TextKind::Plain
+                        && row.text_kind.ordinary()
                         && row.document.is_none()
                         && !row.text.trim().is_empty()
                 })
@@ -65,7 +65,7 @@ impl Timeline {
 mod tests {
     use super::*;
     use crate::model::fixture;
-    use oblique_telegram::{AccountId, Auth, Event, Scope};
+    use oblique_telegram::{AccountId, Auth, Event, Scope, TextKind};
 
     const PEER: PeerId = PeerId(1);
     const ID: MessageId = MessageId(3);

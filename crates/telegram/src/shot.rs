@@ -1,6 +1,6 @@
 //! A displayed text row alone is insufficient proof of permission to export.
 //! Request only the exact selected IDs and reject mismatched or partial replies.
-use crate::{Failure, Message, TextKind, actions, documents, wire::Wire};
+use crate::{Failure, Message, actions, documents, entities, wire::Wire};
 use grammers_client::tl::{enums as e, functions as f, types as t};
 use std::{sync::Weak, time::Duration};
 
@@ -13,7 +13,7 @@ pub(super) fn valid(rows: &[Message]) -> bool {
                 && row.id.0 > 0
                 && row.date > 0
                 && row.document.is_none()
-                && row.text_kind == TextKind::Plain
+                && row.text_kind.ordinary()
                 && row.text.len() <= 4096
                 && crate::valid_text(&row.text)
         })
@@ -21,7 +21,7 @@ pub(super) fn valid(rows: &[Message]) -> bool {
 
 fn matches_row(raw: &t::Message, expected: &Message, owner: i64) -> bool {
     let sender = if raw.out { owner } else { expected.peer.0 };
-    actions::plain_text(raw)
+    actions::text_kind(raw) == expected.text_kind
         && matches!(&raw.peer_id, e::Peer::User(u) if u.user_id == expected.peer.0)
         && raw
             .from_id
@@ -36,6 +36,7 @@ fn matches_row(raw: &t::Message, expected: &Message, owner: i64) -> bool {
         && raw.out == expected.outgoing
         && (raw.edit_date.is_some() && !raw.edit_hide) == expected.edited
         && raw.message == expected.text
+        && entities::marks(&raw.message, raw.entities.as_ref()) == expected.extra.marks
 }
 
 pub(super) struct CheckedRows {
