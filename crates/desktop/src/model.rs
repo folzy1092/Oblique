@@ -345,6 +345,9 @@ pub struct Model {
     notify_asked: bool,
     /// After a refusal: when to ask again, and how often it was refused.
     notify_retry: (Option<Instant>, u8),
+    /// Chats whose own mute setting is being changed, with the request.
+    pub(crate) muting: HashMap<PeerId, u64>,
+    pub(crate) clock: oblique_telegram::ServerClock,
     pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
@@ -405,6 +408,8 @@ impl Model {
             notify_defaults: Default::default(),
             notify_asked: false,
             notify_retry: Default::default(),
+            muting: Default::default(),
+            clock: Default::default(),
             typing: Default::default(),
             incoming_call: None,
             dialogs: vec![],
@@ -489,6 +494,28 @@ impl Model {
             MuteState::MutedUntil(at) => Some(at.seconds()),
             MuteState::Audible | MuteState::Unknown => None,
         }
+    }
+
+    /// Whether this chat notifies, for its menu. `None` when the menu has no
+    /// such item: Saved Messages and forums, as in MawGram, a community, which
+    /// needs a request of its own, and any chat which could still be one.
+    pub(crate) fn mute_state(
+        &self,
+        dialog: &Dialog,
+        now: Option<i64>,
+    ) -> Option<oblique_telegram::dialog_mute::MuteState> {
+        let offered = match dialog.group.as_deref() {
+            Some(group) => group.can_mute(),
+            None => {
+                let owner = self.notify_defaults.owner;
+                dialog.peer.0 > 0 && owner.is_some_and(|owner| owner != dialog.peer)
+            }
+        };
+        if self.auth != Auth::Authorized || !offered {
+            return None;
+        }
+        let now = oblique_telegram::dialog_mute::UnixTime::new(now?).ok()?;
+        Some(dialog.mute.effective(self.mute_default(dialog), now))
     }
 
     pub fn group_unavailable(&self, peer: PeerId) -> bool {
@@ -766,6 +793,16 @@ impl Model {
             }
         }
         message
+    }
+    pub(crate) fn change_mute(&mut self, peer: PeerId, change: oblique_telegram::MuteChange) {
+        self.next_request += 1;
+        let request = self.next_request;
+        self.muting.insert(peer, request);
+        self.commands.push(Command::Mute {
+            request,
+            peer,
+            change,
+        });
     }
     pub(crate) fn next_edit_request(&mut self) -> u64 {
         self.next_request += 1;
@@ -1111,6 +1148,7 @@ impl Model {
             Event::Auth(auth) => {
                 if auth != Auth::Authorized {
                     self.sync_delayed = false;
+                    self.muting.clear();
                     crate::chats::forward::cancel(self);
                     crate::chats::poll::cancel(self);
                     self.shot = None;
@@ -1213,10 +1251,9 @@ impl Model {
             | Event::HistoryFailed { error, .. }
             | Event::ContactsFailed { error, .. }
             | Event::PeerDialogFailed { error, .. }
-                if self.auth == Auth::Offline =>
-            {
-                self.network_error(error)
-            }
+            | Event::Muted {
+                result: Err(error), ..
+            } if self.auth == Auth::Offline => self.network_error(error),
             Event::Person {
                 result: Err(error), ..
             } if self.auth == Auth::Offline => self.fail_action(crate::errors::network(error)),
@@ -1304,6 +1341,7 @@ impl Model {
                 dialogs,
                 more,
             } => self.append_dialogs(archived, dialogs, more),
+            Event::Owner(peer) => self.notify_defaults.owner = Some(peer),
             Event::NotifyDefaults(defaults) => {
                 let known = |d: NotifyDefaults| [d.users, d.groups, d.channels];
                 // An update may only say that a value is no longer certain.
@@ -1445,6 +1483,34 @@ impl Model {
                     }
                 }
             }
+            Event::Muted {
+                request,
+                peer,
+                result,
+            } => {
+                // An answer from an earlier connection means nothing now.
+                if self.muting.get(&peer) != Some(&request) {
+                    return;
+                }
+                self.muting.remove(&peer);
+                let mute = match result {
+                    Ok(mute) => mute,
+                    Err(Failure::Unconfirmed) => {
+                        self.error = true;
+                        self.notice = Some(
+                            "Telegram не подтвердил изменение уведомлений. \
+                             Выберите нужное в меню чата ещё раз."
+                                .into(),
+                        );
+                        oblique_telegram::dialog_mute::DialogMute::Unknown
+                    }
+                    Err(error) => return self.network_error(error),
+                };
+                if let Some(&i) = self.indices.get(&peer) {
+                    self.dialogs[i].mute = mute;
+                }
+            }
+            // This may be another device, so a change under way stays so.
             Event::DialogMute { peer, mute } => {
                 if let Some(&i) = self.indices.get(&peer)
                     && !self.group_unavailable(peer)

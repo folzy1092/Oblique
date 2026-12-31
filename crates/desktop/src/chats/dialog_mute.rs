@@ -9,11 +9,15 @@ pub(super) struct Badges {
 }
 
 impl Badges {
-    pub(super) fn new() -> Self {
+    /// Deadlines are dates of the server. Only the offline stand and the first
+    /// moments of a connection have to do with this computer's clock.
+    pub(super) fn new(clock: &oblique_telegram::ServerClock) -> Self {
+        let local = || {
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+            now.ok()
+        };
         Self {
-            sampled: SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .ok(),
+            sampled: clock.now().or_else(local),
             earliest: None,
         }
     }

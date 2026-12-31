@@ -149,7 +149,7 @@ layer	kind	symbol	id	consumer
 233	rpc	account.updateConnectedBot	66a08c7e	binding only
 233	rpc	account.updateDeviceLocked	38df3532	binding only
 233	rpc	account.updateEmojiStatus	fbd3de6b	binding only
-233	rpc	account.updateNotifySettings	84be5b93	binding only
+233	rpc	account.updateNotifySettings	84be5b93	mute_change.rs
 233	rpc	account.updatePasswordSettings	a59b102f	binding only
 233	rpc	account.updatePersonalChannel	d94305e0	binding only
 233	rpc	account.updateProfile	78515775	binding only

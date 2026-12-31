@@ -906,6 +906,29 @@ impl App {
                 Command::PinDialog { peer, pinned } => self
                     .model
                     .ingest(scope, tg::Event::DialogPinned { peer, pinned }),
+                Command::Mute {
+                    request,
+                    peer,
+                    change,
+                } => {
+                    use tg::dialog_mute::{DialogMute, MuteSetting, UnixTime};
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    let mute = match change {
+                        tg::MuteChange::Off => Ok(MuteSetting::Audible),
+                        tg::MuteChange::Forever => Ok(MuteSetting::Forever),
+                        tg::MuteChange::For(seconds) => UnixTime::new(now)
+                            .and_then(|now| MuteSetting::for_duration(now, i64::from(seconds))),
+                    };
+                    let mute = mute.map_or(DialogMute::Unknown, DialogMute::Explicit);
+                    let answer = tg::Event::Muted {
+                        request,
+                        peer,
+                        result: Ok(mute),
+                    };
+                    self.model.ingest(scope, answer);
+                }
                 Command::Search {
                     peer,
                     request,
@@ -1063,6 +1086,7 @@ impl App {
             return;
         }
         if let Some(client) = &mut self.client {
+            self.model.clock = client.clock();
             if self.model.auth == Auth::Qr {
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
