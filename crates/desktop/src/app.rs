@@ -1234,6 +1234,7 @@ impl App {
                             rows: vec![],
                             complete,
                             needs_refresh: false,
+                            deferred: false,
                         },
                     );
                 }
@@ -1255,6 +1256,7 @@ impl App {
                             rows: vec![],
                             complete: false,
                             needs_refresh: false,
+                            deferred: false,
                         },
                     );
                 }
