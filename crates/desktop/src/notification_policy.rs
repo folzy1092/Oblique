@@ -35,6 +35,10 @@ pub struct Choices {
     pub sound: bool,
     /// The number on the taskbar button includes muted chats.
     pub count_muted: bool,
+    /// The close button leaves the program running in the tray.
+    pub to_tray: bool,
+    /// The person has been told so once.
+    pub tray_told: bool,
 }
 
 impl Default for Choices {
@@ -44,6 +48,8 @@ impl Default for Choices {
             level: Level::Full,
             sound: true,
             count_muted: true,
+            to_tray: true,
+            tray_told: false,
         }
     }
 }

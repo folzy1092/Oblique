@@ -1,32 +1,49 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Windows process identity and profile storage.
+//! Windows process identity, profile storage and the desktop.
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod autostart;
+mod desktop;
 mod media_file_version;
+mod only_copy;
 mod permissions;
 mod publication;
 mod space;
+pub use autostart::{Autostart, autostart, set_autostart};
+pub use desktop::{Desktop, Event, Item, Look, Picture, Toast, Toasts};
 pub use media_file_version::{MediaFileRead, MediaFileVersion};
+pub use only_copy::{OnlyCopy, Start, copy_name, only_copy};
 #[cfg(feature = "lab")]
 pub use permissions::check_private as lab_require_private;
 pub use permissions::{require_local_drive, require_private};
 pub use publication::publish_stage;
 pub use space::available_space;
 
-use windows_sys::{Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID, core::w};
+use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
-/// Set the taskbar identity once before creating any window. Keep the value
-/// in sync with the Start menu shortcut.
+/// Keep it in sync with the Start menu shortcut, which gives notifications
+/// the name and the icon of the program.
+const IDENTITY: &str = "io.github.folzy1092.Oblique";
+
+/// The number of a window for `Desktop::start`.
+pub fn window_number(window: &impl raw_window_handle::HasWindowHandle) -> Option<isize> {
+    match window.window_handle().ok()?.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(window) => Some(window.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// Set the taskbar identity once before creating any window.
 ///
 /// # Errors
 ///
 /// Returns the unmodified failing HRESULT from Shell32.
 pub fn set_identity() -> Result<(), i32> {
-    // SAFETY: w! supplies static, NUL-terminated UTF-16. The process-local
-    // setter takes a read-only string, with no user input or mutable alias.
-    let result =
-        unsafe { SetCurrentProcessExplicitAppUserModelID(w!("io.github.folzy1092.Oblique")) };
+    let identity = windows::core::HSTRING::from(IDENTITY);
+    // SAFETY: the string is NUL-terminated UTF-16 and lives through the call.
+    // The process-local setter only reads it.
+    let result = unsafe { SetCurrentProcessExplicitAppUserModelID(identity.as_ptr()) };
     if result < 0 { Err(result) } else { Ok(()) }
 }
 

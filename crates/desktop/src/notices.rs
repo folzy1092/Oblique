@@ -202,7 +202,8 @@ impl Notices {
         for (&chat, entry) in &mut self.chats {
             if peer.map_or(chat > -1_000_000_000_000, |peer| peer.0 == chat) {
                 for id in ids {
-                    entry.stale |= entry.rows.remove(&id.0).is_some();
+                    let shown = |row: Row| row.state == State::Shown;
+                    entry.stale |= entry.rows.remove(&id.0).is_some_and(shown);
                 }
             }
         }
@@ -213,6 +214,22 @@ impl Notices {
         if let Some(entry) = self.chats.get_mut(&peer.0) {
             entry.rows.clear();
         }
+    }
+
+    /// The person has pressed a notification or thrown it away. The system has
+    /// already removed it.
+    pub fn answered(&mut self, key: u64) -> Option<PeerId> {
+        if self.summary.as_ref().is_some_and(|s| s.key == key) {
+            self.summary = None;
+            for entry in self.chats.values_mut() {
+                entry.rows.retain(|_, row| row.state != State::Summed);
+            }
+            return None;
+        }
+        let (&peer, entry) = self.chats.iter_mut().find(|(_, e)| e.key == key)?;
+        entry.rows.retain(|_, row| row.state != State::Shown);
+        entry.shown = false;
+        Some(PeerId(peer))
     }
 
     /// Decide what is to be done now. `chat` tells what the list knows, and

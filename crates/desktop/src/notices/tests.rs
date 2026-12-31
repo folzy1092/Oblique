@@ -185,9 +185,7 @@ fn a_message_deleted_before_it_is_shown_gives_nothing() {
     s.arrive(CHANNEL, 2, "ошибка");
     s.notices.deleted(Some(ANNA), &[MessageId(2)]);
     s.notices.deleted(Some(CHANNEL), &[MessageId(2)]);
-    let acts = s.ripe();
-    // Only a correction without a popup may follow.
-    assert!(acts.iter().all(|act| !told(act).3), "{acts:?}");
+    assert_eq!(s.ripe(), []);
 }
 
 #[test]
@@ -395,6 +393,21 @@ fn a_changed_level_rewords_what_is_shown() {
     s.now.choices.level = Level::Name;
     let acts = s.after(QUIET);
     assert_eq!(told(&acts[0]), ("Анна", plain, None, false, false));
+    assert_eq!(s.after(QUIET), []);
+}
+
+#[test]
+fn an_answered_notification_leads_to_its_chat_once() {
+    let mut s = Stand::new();
+    s.arrive(ANNA, 1, "привет");
+    let shown = key(&s.ripe()[0]);
+    assert_eq!(s.notices.answered(shown + 1), None);
+    assert_eq!(s.notices.answered(shown), Some(ANNA));
+    assert_eq!(s.after(QUIET), []);
+    s.missed(ANNA, 2, "раз");
+    s.missed(BORIS, 3, "два");
+    let summary = key(&s.after(QUIET)[0]);
+    assert_eq!(s.notices.answered(summary), None);
     assert_eq!(s.after(QUIET), []);
 }
 

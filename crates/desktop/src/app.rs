@@ -147,6 +147,11 @@ pub struct App {
 }
 
 impl App {
+    /// The tray, notifications and the taskbar, if the system has them.
+    pub fn with_shell(mut self, shell: Option<Box<dyn crate::desktop_shell::Shell>>) -> Self {
+        self.desk.shell = shell;
+        self
+    }
     pub fn new(startup: Startup, ctx: &egui::Context) -> Self {
         let pass_exists = startup.root.join("profile.redb").exists();
         let mut model = Model::new(Scope {
@@ -2088,9 +2093,12 @@ impl eframe::App for App {
         if ctx.input(chats::message_link::left) {
             chats::message_link::interrupt(&mut self.model);
         }
+        self.follow_signals(ctx);
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
-        if ctx.input(|i| i.viewport().close_requested())
+        if self.close_to_tray(ctx) {
+            // The program goes on without its window.
+        } else if ctx.input(|i| i.viewport().close_requested())
             && !self.joining
             && (self.job.is_some()
                 || self.wizard.busy()
@@ -2110,6 +2118,8 @@ impl eframe::App for App {
         if let Some(account) = account {
             account.apply(self, ctx);
         }
+        #[cfg(feature = "lab")]
+        self.stand_calls(ctx);
         self.notify(ctx);
         self.work_unseen(ctx);
         // An unlocked or imported profile may have brought its own choice.

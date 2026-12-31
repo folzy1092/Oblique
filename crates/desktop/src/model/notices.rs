@@ -2,6 +2,7 @@
 //! What the chat list knows for a notification (OB-NOTIFY-01).
 use super::{DialogPage, Model};
 use crate::notification_policy::Chat;
+use oblique_telegram::dialog_mute::UnixTime;
 use oblique_telegram::{Auth, Command, GroupInfo, MessageId, PeerId};
 
 impl Model {
@@ -23,6 +24,30 @@ impl Model {
             front: front.contains(&Some(peer)) && newest(),
             protected: dialog.group.as_deref().is_some_and(GroupInfo::hide_preview),
         })
+    }
+
+    /// The number for the taskbar button, and whether all of it is muted. A
+    /// marked chat counts as one message. The archive stays out: it is loaded
+    /// only when the person opens it, and the number must not jump then.
+    pub(crate) fn unread_total(&self, now: UnixTime, with_muted: bool) -> (u32, bool) {
+        let mut total = 0_u32;
+        let mut loud = false;
+        for dialog in self.dialogs.iter().filter(|dialog| !dialog.archived) {
+            let unread = match dialog.unread {
+                0 => u32::from(dialog.unread_mark == Some(true)),
+                count => count,
+            };
+            if unread == 0 || self.group_unavailable(dialog.peer) {
+                continue;
+            }
+            let mute = dialog.mute.effective(self.mute_default(dialog), now);
+            let muted = mute.is_muted() == Some(true);
+            if with_muted || !muted {
+                total = total.saturating_add(unread);
+                loud |= !muted;
+            }
+        }
+        (total, total > 0 && !loud)
     }
 
     /// This delivery has raised the number of unread messages. An edit which
