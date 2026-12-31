@@ -43,11 +43,12 @@ pub(super) fn name(
     } else {
         palette.names[usize::from(author.color) % palette.names.len()]
     };
-    let mut job = LayoutJob::simple_singleline(
-        author.name.replace(['\n', '\r'], " "),
-        FontId::proportional(15.),
-        ink,
-    );
+    let shown = if palette.streamer.authors() {
+        crate::streamer::HIDDEN.to_owned()
+    } else {
+        author.name.replace(['\n', '\r'], " ")
+    };
+    let mut job = LayoutJob::simple_singleline(shown, FontId::proportional(15.), ink);
     job.wrap = TextWrapping::truncate_at_width(width.max(40.));
     Some(ui.painter().layout_job(job))
 }

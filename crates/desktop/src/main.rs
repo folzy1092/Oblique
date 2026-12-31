@@ -24,6 +24,7 @@ mod plugins;
 mod profile;
 mod roster;
 mod setup;
+mod streamer;
 mod theme;
 mod typing_state;
 pub mod unread_badge;

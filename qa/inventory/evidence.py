@@ -54,6 +54,15 @@ def progress(features, project):
     record("CFG.exd_shot_theme CFG.exd_shot_background CFG.exd_shot_hide_date",
            "crates/desktop/src/chats/shot.rs",
            "choices kept between snapshots, import, export and undo, two palettes for five themes")
+    record("CFG.streamer_mode CFG.streamer_full CFG.streamer_everywhere",
+           "crates/desktop/src/streamer.rs",
+           "chat list, open chat, search, details and dialogs in synthetic frames, no exceptions for single chats")
+    record(" ".join(f"CFG.streamer_{kind}_{part}" for kind in ("private", "bots", "groups", "channels")
+                    for part in ("avatar", "name", "text")),
+           "crates/desktop/src/streamer.rs",
+           "import, export and undo, a person and a bot are not told apart yet")
+    record("CFG.streamer_capture", "crates/desktop/src/streamer.rs",
+           "window protection command only, both modes act alike, real recordings unverified")
     record("CFG.md3_expressive", "crates/desktop/src/theme.rs",
            "spring motion at the smooth level, curves compared with maw_motion.h, device timing unverified")
     record("CFG.maw_opt_pause_bg CFG.maw_opt_lite_glass", "crates/wallpaper/src/settings.rs",
@@ -96,7 +105,9 @@ def progress(features, project):
     record("RPC.api.account.updateNotifySettings", "crates/telegram/src/mute_change.rs",
            "mute period of one chat with its other settings kept, scripted replies, no live acceptance")
     record("RPC.api.contacts.getContacts", "crates/telegram/src/contacts.rs",
-           "read-only list in memory, search and loaded chats only, scripted replies, no live acceptance")
+           "read-only list in memory, search and opening a chat, scripted replies, no live acceptance")
+    record("RPC.api.messages.getPeerDialogs", "crates/telegram/src/peer_dialog.rs",
+           "one private chat opened from contacts, no folders or batches, scripted replies, no live acceptance")
     record("RPC.api.messages.forwardMessages", "crates/telegram/src/forward.rs",
            "one attributed plain text forward after rechecking both direct chats, scripted replies only")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",

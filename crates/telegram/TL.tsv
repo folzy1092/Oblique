@@ -1404,7 +1404,7 @@ layer	kind	symbol	id	consumer
 233	rpc	messages.getOnlines	6e2be050	binding only
 233	rpc	messages.getOutboxReadDate	8c4bfe5d	binding only
 233	rpc	messages.getPaidReactionPrivacy	472455aa	binding only
-233	rpc	messages.getPeerDialogs	e470bcfd	binding only
+233	rpc	messages.getPeerDialogs	e470bcfd	peer_dialog.rs
 233	rpc	messages.getPeerSettings	efd9a6a2	binding only
 233	rpc	messages.getPersonalChannelHistory	55fb0996	binding only
 233	rpc	messages.getPinnedDialogs	d6b94df2	binding only

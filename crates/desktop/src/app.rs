@@ -244,6 +244,7 @@ impl App {
             self.setup = None;
         }
         self.overview = Default::default();
+        self.model.contacts.leave();
         self.page = page;
     }
     fn back(&mut self) {
@@ -743,8 +744,18 @@ impl App {
                     self.model
                         .ingest(scope, tg::Event::Contacts { request, contacts });
                 }
+                Command::PeerDialog { request, peer } => {
+                    let dialog = crate::model::fixture::contact_dialog(peer);
+                    self.model
+                        .ingest(scope, tg::Event::PeerDialog { request, dialog });
+                }
                 Command::History { peer, .. } => {
-                    crate::model::fixture::populate(&mut self.model, peer, 35)
+                    let empty = self
+                        .model
+                        .dialog(peer)
+                        .is_some_and(|d| d.top_message.0 == 0);
+                    let rows = if empty { 0 } else { 35 };
+                    crate::model::fixture::populate(&mut self.model, peer, rows)
                 }
                 Command::Read {
                     peer,
@@ -1415,6 +1426,7 @@ impl App {
             dirty |= self.settings.theme.motion_controls(ui);
         });
         ui.strong("Безопасность сообщений");
+        dirty |= self.settings.theme.streamer.controls(ui);
         dirty |= ui
             .checkbox(
                 &mut self.settings.paste_guard,
@@ -1926,9 +1938,12 @@ impl eframe::App for App {
         if let Some(account) = account {
             account.apply(self, ctx);
         }
+        // An unlocked or imported profile may have brought its own choice.
+        self.settings.theme.streamer.protect(ctx);
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        crate::streamer::Streamer::cover(&ctx);
         if self.pending.is_some() || self.protection.is_some() || self.joining {
             // A panicking worker may not get to issue a repaint.
             ctx.request_repaint_after(Duration::from_millis(150));
@@ -2225,6 +2240,7 @@ mod tests {
     mod migration_layout;
     mod network;
     mod notify_defaults;
+    mod streamer;
 
     struct Lab {
         ctx: egui::Context,
