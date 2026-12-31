@@ -297,7 +297,16 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
         reply(vec![row(5, 30).into()], Some(9)),
         reply(vec![], Some(10)),
         reply(vec![row(5, 40).into()], Some(11)),
-        reply(vec![t::MessageEmpty { id: 40, peer_id: None }.into()], None),
+        reply(
+            vec![
+                t::MessageEmpty {
+                    id: 40,
+                    peer_id: None,
+                }
+                .into(),
+            ],
+            None,
+        ),
         reply(vec![row(5, 50).into()], Some(12)),
         vec![1, 2, 3], // malformed payload, NOT a transport error
         reply(vec![row(5, 60).into()], None),
@@ -305,25 +314,36 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
     let (tx, commands) = mpsc::channel(8);
     let run = a.run_with_transport(commands, move |session, _, _| {
         let answers = RefCell::new(VecDeque::from(pages.clone()));
-        Wire::fixture_active(session, Box::new(move |bytes| {
-            let constructor = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-            match constructor {
-                f::users::GetUsers::CONSTRUCTOR_ID => Ok(vec![user(5, true)].to_bytes()),
-                f::updates::GetDifference::CONSTRUCTOR_ID => Ok(e::updates::Difference::Empty(
-                    t::updates::DifferenceEmpty { date: 6, seq: 3 }).to_bytes()),
-                SEARCH => {
-                    let request = f::messages::SearchGlobal::from_boxed_bytes(&bytes).unwrap();
-                    let n = answers.borrow().len();
-                    // The unknown continuation must never send a fabricated RPC.
-                    if matches!(n, 10 | 9 | 7 | 5 | 3 | 1) {
-                        assert_eq!((request.offset_rate, request.offset_id), (0, 0));
-                        assert!(matches!(request.offset_peer, e::InputPeer::Empty));
+        Wire::fixture_active(
+            session,
+            Box::new(move |bytes| {
+                let constructor = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                match constructor {
+                    f::users::GetUsers::CONSTRUCTOR_ID => Ok(vec![user(5, true)].to_bytes()),
+                    f::updates::GetDifference::CONSTRUCTOR_ID => {
+                        Ok(e::updates::Difference::Empty(t::updates::DifferenceEmpty {
+                            date: 6,
+                            seq: 3,
+                        })
+                        .to_bytes())
                     }
-                    Ok(answers.borrow_mut().pop_front().expect("unexpected extra search"))
+                    SEARCH => {
+                        let request = f::messages::SearchGlobal::from_boxed_bytes(&bytes).unwrap();
+                        let n = answers.borrow().len();
+                        // The unknown continuation must never send a fabricated RPC.
+                        if matches!(n, 10 | 9 | 7 | 5 | 3 | 1) {
+                            assert_eq!((request.offset_rate, request.offset_id), (0, 0));
+                            assert!(matches!(request.offset_peer, e::InputPeer::Empty));
+                        }
+                        Ok(answers
+                            .borrow_mut()
+                            .pop_front()
+                            .expect("unexpected extra search"))
+                    }
+                    _ => panic!("unexpected RPC, no mark-read or other side effects"),
                 }
-                _ => panic!("unexpected RPC, no mark-read or other side effects"),
-            }
-        }))
+            }),
+        )
     });
     let ui = async move {
         tx.send(disconnected(Command::Connect)).await.unwrap();
@@ -336,14 +356,28 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
             assert!(!matches!(event, Event::Auth(Auth::Offline)));
         }
         async fn send(tx: &mpsc::Sender<Dispatch>, command: Command) {
-            tx.send(Dispatch { observed: 1, history_seen: 0, command }).await.unwrap();
+            tx.send(Dispatch {
+                observed: 1,
+                history_seen: 0,
+                command,
+            })
+            .await
+            .unwrap();
         }
         async fn scoped(events: &mut mpsc::Receiver<Event>) -> Event {
             loop {
                 let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
-                    .await.expect("foreground search result").expect("worker alive");
-                assert!(!matches!(&event, Event::Auth(Auth::Offline)), "pagination disconnected");
-                if matches!(&event, Event::GlobalSearch { .. } | Event::GlobalSearchFailed { .. }) {
+                    .await
+                    .expect("foreground search result")
+                    .expect("worker alive");
+                assert!(
+                    !matches!(&event, Event::Auth(Auth::Offline)),
+                    "pagination disconnected"
+                );
+                if matches!(
+                    &event,
+                    Event::GlobalSearch { .. } | Event::GlobalSearchFailed { .. }
+                ) {
                     return event;
                 }
             }
@@ -367,9 +401,11 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
             send(&tx, next(search, 2, false, &lease)).await;
             check(scoped(&mut events).await, search, 2, status, remaining);
             if failed {
-                assert!(matches!(scoped(&mut events).await, Event::GlobalSearchFailed {
+                assert!(
+                    matches!(scoped(&mut events).await, Event::GlobalSearchFailed {
                     scope: S, search: got, request: 2, error: Failure::Protocol, retryable: false
-                } if got == search));
+                } if got == search)
+                );
             }
         }
         // Same authorized transport, no reconnection or replay, still usable.
@@ -386,16 +422,38 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
 #[tokio::test]
 async fn revoked_retry_boundary_is_terminal_partial_without_rpc() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    let mut c = authorized_fixture(&a, scripted(vec![
-        (SEARCH, Ok(reply(vec![row(5, 10).into()], Some(7)))),
-        (SEARCH, Err(RpcFailure::Other(Failure::Timeout))),
-    ])).await;
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![
+            (SEARCH, Ok(reply(vec![row(5, 10).into()], Some(7)))),
+            (SEARCH, Err(RpcFailure::Other(Failure::Timeout))),
+        ]),
+    )
+    .await;
     let lease = Arc::new(());
     c.execute(start(1, 1, &lease)).await.unwrap();
-    snapshot(&mut events, 1, 1, Status::More, &[(PeerId(5), MessageId(10))]);
+    snapshot(
+        &mut events,
+        1,
+        1,
+        Status::More,
+        &[(PeerId(5), MessageId(10))],
+    );
     c.execute(next(1, 2, false, &lease)).await.unwrap();
-    snapshot(&mut events, 1, 2, Status::Retryable, &[(PeerId(5), MessageId(10))]);
-    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearchFailed { retryable: true, .. }));
+    snapshot(
+        &mut events,
+        1,
+        2,
+        Status::Retryable,
+        &[(PeerId(5), MessageId(10))],
+    );
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        Event::GlobalSearchFailed {
+            retryable: true,
+            ..
+        }
+    ));
     c.global_search_revoke_peer(PeerId(5)).await.unwrap();
     snapshot(&mut events, 1, 2, Status::Retryable, &[]);
     c.execute(next(1, 3, true, &lease)).await.unwrap();
@@ -406,9 +464,11 @@ async fn revoked_retry_boundary_is_terminal_partial_without_rpc() {
 #[tokio::test]
 async fn raw_transport_protocol_remains_an_account_failure() {
     let (a, _events) = account(Arc::new(TestVault::default()));
-    let mut c = authorized_fixture(&a, scripted(vec![
-        (SEARCH, Err(RpcFailure::Other(Failure::Protocol))),
-    ])).await;
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![(SEARCH, Err(RpcFailure::Other(Failure::Protocol)))]),
+    )
+    .await;
     let lease = Arc::new(());
     assert_eq!(c.execute(start(1, 1, &lease)).await, Err(Failure::Protocol));
 }
@@ -416,18 +476,35 @@ async fn raw_transport_protocol_remains_an_account_failure() {
 #[tokio::test]
 async fn global_denied_continuation_is_scoped_terminal_and_not_retryable() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    let mut c = authorized_fixture(&a, scripted(vec![
-        (SEARCH, Ok(reply(vec![row(5, 10).into()], Some(7)))),
-        (SEARCH, Err(RpcFailure::Other(Failure::Denied))),
-    ])).await;
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![
+            (SEARCH, Ok(reply(vec![row(5, 10).into()], Some(7)))),
+            (SEARCH, Err(RpcFailure::Other(Failure::Denied))),
+        ]),
+    )
+    .await;
     let lease = Arc::new(());
     c.execute(start(1, 1, &lease)).await.unwrap();
-    snapshot(&mut events, 1, 1, Status::More, &[(PeerId(5), MessageId(10))]);
+    snapshot(
+        &mut events,
+        1,
+        1,
+        Status::More,
+        &[(PeerId(5), MessageId(10))],
+    );
     c.execute(next(1, 2, false, &lease)).await.unwrap();
     snapshot(&mut events, 1, 2, Status::Failed, &[]);
-    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearchFailed {
-        scope:S, search:1, request:2, error:Failure::Denied, retryable:false
-    }));
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        Event::GlobalSearchFailed {
+            scope: S,
+            search: 1,
+            request: 2,
+            error: Failure::Denied,
+            retryable: false
+        }
+    ));
     c.execute(next(1, 3, true, &lease)).await.unwrap();
     snapshot(&mut events, 1, 3, Status::Failed, &[]);
     assert!(events.try_recv().is_err());
