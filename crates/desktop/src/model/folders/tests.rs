@@ -61,6 +61,62 @@ fn the_folders_are_read_once_after_the_first_chats_of_a_connection() {
     assert!(asked(&mut m, now).is_none());
 }
 
+/// The order of the common list needs the date of every last message.
+#[cfg(feature = "lab")]
+#[test]
+fn a_lost_last_message_is_read_again_but_not_for_ever() {
+    let mut m = model();
+    let start = Instant::now();
+    let empty = || Ok(oblique_telegram::folder_projection::lab_folders(&[]));
+    let ticket = asked(&mut m, start).unwrap();
+    answer(&mut m, ticket, empty());
+    assert_eq!(m.folders_due(), None);
+    let fact = |activity| {
+        Event::FolderMetadata(vec![DialogMetadata {
+            peer: PeerId(2),
+            kind: Kind::Contact,
+            has_unread_mention: Some(false),
+            activity,
+        }])
+    };
+    let mut times = vec![];
+    let mut watch = |m: &mut Model, seconds: std::ops::Range<u64>| {
+        times.clear();
+        for second in seconds {
+            if let Some(ticket) = asked(m, start + Duration::from_secs(second)) {
+                times.push(second);
+                answer(m, ticket, empty());
+            }
+        }
+        times.clone()
+    };
+    m.ingest(SCOPE, fact(Some((20, 100))));
+    assert!(watch(&mut m, 0..100).is_empty());
+    m.ingest(SCOPE, fact(None));
+    // The chat has been emptied, so there is nothing to find out.
+    assert_eq!(watch(&mut m, 100..9000), [105, 115, 135, 175, 255, 415]);
+    m.ingest(SCOPE, fact(Some((19, 90))));
+    assert!(watch(&mut m, 9000..9100).is_empty());
+    // The next loss is a new one, and an idle window wakes up for it.
+    m.ingest(SCOPE, fact(None));
+    assert_eq!(watch(&mut m, 9100..9110), [9105]);
+    assert!(m.folders_due().is_some());
+}
+
+#[test]
+fn a_refusal_also_delays_the_reading_of_lost_dates() {
+    let mut m = model();
+    let start = Instant::now();
+    let ticket = asked(&mut m, start).unwrap();
+    m.folders.order.outdated.insert(PeerId(2));
+    assert!(asked(&mut m, start).is_none());
+    answer(&mut m, ticket, Err(Failure::Server));
+    for second in 0..60 {
+        assert!(asked(&mut m, start + Duration::from_secs(second)).is_none());
+    }
+    assert!(asked(&mut m, start + Duration::from_secs(70)).is_some());
+}
+
 #[test]
 fn a_refused_reading_is_repeated_later_and_only_twice() {
     let mut m = model();

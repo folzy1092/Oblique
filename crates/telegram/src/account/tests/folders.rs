@@ -478,3 +478,52 @@ async fn trouble_with_the_folders_costs_neither_the_connection_nor_the_folders()
     // Only a wait goes on to the account, which holds back the next request.
     assert_eq!(ask().await, (Err(Failure::FloodWait(30)), Ok(2)));
 }
+
+/// The chat list moves a chat by its message. It has to know at the end that
+/// the message is gone again, or the chat would stay above.
+#[tokio::test]
+async fn the_facts_of_a_batch_follow_its_messages() {
+    use crate::folder_projection::DialogMetadata;
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let row = DialogMetadata {
+        peer: chats::peer_id(&peer()).unwrap(),
+        kind: Kind::Contact,
+        has_unread_mention: Some(false),
+        activity: Some((3, 100)),
+    };
+    c.folder_metadata.page(vec![row]);
+    c.folders_requested = true;
+    let message = t::UpdateNewMessage {
+        message: text(4).into(),
+        pts: 11,
+        pts_count: 1,
+    };
+    let deletion = t::UpdateDeleteMessages {
+        messages: vec![4],
+        pts: 12,
+        pts_count: 1,
+    };
+    let packet = e::Updates::Updates(t::Updates {
+        updates: vec![message.into(), deletion.into()],
+        users: vec![],
+        chats: vec![],
+        date: 125,
+        seq: 0,
+    });
+    let packet = Input::Update(Box::new(UpdatesLike::Updates(packet)));
+    c.process(packet).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(4)));
+    assert!(matches!(events.try_recv(), Ok(Event::Deleted { ids, .. }) if ids == [MessageId(4)]));
+    let Ok(Event::FolderMetadata(facts)) = events.try_recv() else {
+        panic!("expected the facts at the end")
+    };
+    assert!(
+        facts
+            == [DialogMetadata {
+                activity: None,
+                ..row
+            }]
+    );
+    assert!(events.try_recv().is_err());
+}

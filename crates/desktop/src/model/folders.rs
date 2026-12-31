@@ -50,7 +50,8 @@ impl Plan {
         }
     }
 
-    fn revisit(&mut self, unknown: usize, now: Instant) -> bool {
+    /// Only an open folder goes on asking when nothing comes of it.
+    fn revisit(&mut self, unknown: usize, folder: bool, now: Instant) -> bool {
         if unknown == 0 {
             self.revisit = None;
             return false;
@@ -63,7 +64,8 @@ impl Plan {
             });
             return false;
         };
-        if last.due > now {
+        let hopeless = last.pause == RAREST_REVISIT && last.unknown == unknown;
+        if last.due > now || hopeless && !folder {
             return false;
         }
         let pause = if unknown < last.unknown {
@@ -94,17 +96,27 @@ impl Model {
         {
             return;
         }
-        let unknown = if self.folders.custom(self.scope) {
-            self.folders.unknown
-        } else {
-            0
-        };
-        let missing = self.folders.plan.revisit(unknown, now);
+        // The order of every list depends on the last messages.
+        let mut unknown = self.folders.order.outdated.len();
+        let folder = self.folders.custom(self.scope);
+        if folder {
+            unknown += self.folders.unknown;
+        }
+        // A refusal has its own delay and its own end.
+        let plan = &mut self.folders.plan;
+        let missing = plan.retry.1 == 0 && plan.revisit(unknown, folder, now);
         if self.folders.plan.due(now) || missing {
             self.folders.plan.asked = true;
             self.folders.plan.retry.0 = None;
             self.ask_folders();
         }
+    }
+
+    /// How long a window where nothing else happens may sleep until then.
+    pub(crate) fn folders_due(&self) -> Option<Duration> {
+        let due = self.folders.plan.revisit.as_ref()?.due;
+        let wait = due.saturating_duration_since(Instant::now());
+        (!wait.is_zero()).then_some(wait)
     }
 
     fn ask_folders(&mut self) {

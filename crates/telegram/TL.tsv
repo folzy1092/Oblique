@@ -2407,7 +2407,7 @@ layer	kind	symbol	id	consumer
 233	update	updatePhoneCall	ab0f6b1e	calls.rs
 233	update	updatePhoneCallSignalingData	2661bf09	binding only
 233	update	updatePinnedChannelMessages	5bb98608	binding only
-233	update	updatePinnedDialogs	fa0f3ca2	binding only
+233	update	updatePinnedDialogs	fa0f3ca2	account.rs
 233	update	updatePinnedForumTopic	683b2c52	binding only
 233	update	updatePinnedForumTopics	def143d0	binding only
 233	update	updatePinnedMessages	ed85eab5	binding only

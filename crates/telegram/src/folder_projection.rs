@@ -93,7 +93,8 @@ pub struct DialogFacts {
     /// this value; the default represents server truth, not a local guess.
     pub read: Option<bool>,
     pub has_unread_mention: Option<bool>,
-    /// Date of the current projected top message, never a local clock guess.
+    /// What orders the chat: the date of its last message, also after that
+    /// has been deleted, or the time at which the user's own one was sent.
     pub activity_date: Option<i32>,
 }
 

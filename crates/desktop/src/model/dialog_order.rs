@@ -1,220 +1,185 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Live activity of loaded dialogs only. Message IDs are local to a peer.
-use super::{Dialog, Message, MessageId, Model, PeerId};
-use oblique_telegram::{GroupInfo, TextKind};
+//! The order of the chat list, after MawGram 0.7.0 dialogs/dialogs_entry.cpp and
+//! history/history.cpp: the pinned chats in their own order, then the others by
+//! the date of the last message. Without that message a chat keeps its place
+//! until Telegram names the one before it.
+//!
+//! MawGram also counts the dates of cloud drafts and of the chats inside a
+//! community. Oblique receives neither, so only a chat with news is moved and
+//! all others stay in the order in which the server has listed them.
+use super::{MessageId, Model, PeerId};
+use oblique_telegram::folder_projection::DialogMetadata;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-struct Head {
-    id: MessageId,
-    date: i32,
-    arrival: u64,
-    revision: u64,
-    acknowledged: bool,
-}
+/// The ID of the last message and its date.
+type Activity = (i32, i32);
 
 #[derive(Default)]
-pub(super) struct Order {
-    // At most one entry per loaded dialog, independent of the event rate.
-    heads: HashMap<PeerId, Head>,
-    sequence: u64,
-    applied: u64,
+struct Move {
+    /// The later of two chats with the same date is above the other. Zero if
+    /// nothing has happened in the chat itself.
+    turn: u64,
+    /// What has given the chat its present place.
+    from: Option<Activity>,
+}
+
+/// The dates themselves are in the metadata of the folders and nowhere else.
+#[derive(Default)]
+pub(crate) struct Order {
+    /// Chats to place before the next frame.
+    moved: HashMap<PeerId, Move>,
+    turn: u64,
+    /// Chats which stand where their date and not a page has put them.
+    placed: HashSet<PeerId>,
+    /// Chats whose last message Telegram has to name again.
+    pub(crate) outdated: HashSet<PeerId>,
+    #[cfg(test)]
+    pub(crate) runs: usize,
 }
 
 impl Order {
-    pub(super) fn observe(&mut self, dialog: &Dialog, row: &Message, recovered: bool) {
-        if dialog.pinned
-            || row.id.0 <= 0
-            || row.id.0 < dialog.top_message.0
-            || matches!(dialog.group.as_deref(), Some(GroupInfo::Unavailable))
-        {
-            return;
-        }
-        if row.id == dialog.top_message {
-            // A confirmed send initially lacks the server timestamp. Its
-            // first matching authoritative SentAt or projection supplies it.
-            if row.outgoing && row.text_kind != TextKind::Acknowledged {
-                self.confirm_ack_date(dialog, row.id, row.date);
+    /// What a chat goes by after this news about its last message.
+    pub(crate) fn settle(
+        &mut self,
+        peer: PeerId,
+        old: Option<Activity>,
+        new: Option<Activity>,
+    ) -> Option<Activity> {
+        let Some(known) = old else {
+            // The page which listed the chat has given it a place, but
+            // something may have happened since.
+            if new.is_some() && self.outdated.remove(&peer) {
+                self.listed(peer);
             }
-            return;
+            return new;
+        };
+        let Some(new) = new else {
+            self.outdated.insert(peer);
+            // It came and went between two frames, so the chat has not moved.
+            let taken_back = self.moved.remove(&peer).and_then(|change| change.from);
+            return taken_back.or(old);
+        };
+        // A message never gets another date. An older one is the last again
+        // only after a deletion.
+        let doubted = self.outdated.remove(&peer);
+        if new == known || new.0 <= known.0 && !doubted {
+            return old;
         }
-        if row.edited && !recovered {
-            self.heads.remove(&row.peer);
-            return;
-        }
-        self.sequence += 1;
-        self.heads.insert(
-            row.peer,
-            Head {
-                id: row.id,
-                date: row.date,
-                arrival: self.sequence,
-                revision: self.sequence,
-                acknowledged: row.outgoing && row.text_kind == TextKind::Acknowledged,
-            },
-        );
+        self.happened(peer, old);
+        Some(new)
     }
 
-    /// The acknowledged top can exist without a loaded timeline. Do not
-    /// order stale, pinned or revoked heads, or accept a second timestamp.
-    pub(super) fn confirm_ack_date(&mut self, dialog: &Dialog, id: MessageId, date: i32) {
-        if date <= 0
-            || id.0 <= 0
-            || dialog.top_message != id
-            || dialog.pinned
-            || matches!(dialog.group.as_deref(), Some(GroupInfo::Unavailable))
-        {
-            return;
-        }
-        if let Some(head) = self.heads.get_mut(&dialog.peer)
-            && head.id == id
-            && head.acknowledged
-        {
-            self.sequence += 1;
-            head.revision = self.sequence;
-            head.date = date;
-            head.acknowledged = false;
-        }
+    pub(crate) fn happened(&mut self, peer: PeerId, from: Option<Activity>) {
+        self.turn += 1;
+        let change = self.moved.entry(peer).or_default();
+        change.turn = self.turn;
+        change.from = change.from.or(from);
     }
 
-    pub(super) fn reset(&mut self, peer: Option<PeerId>) {
-        if let Some(peer) = peer {
-            self.heads.remove(&peer);
-        } else {
-            *self = Self::default();
-        }
+    /// Its date may ask for another place although nothing has happened there.
+    pub(super) fn listed(&mut self, peer: PeerId) {
+        self.moved.entry(peer).or_default();
     }
 
-    pub(super) fn deleted(&mut self, peer: Option<PeerId>, ids: &[MessageId]) {
-        if let Some(peer) = peer {
-            if self.heads.get(&peer).is_some_and(|h| ids.contains(&h.id)) {
-                self.heads.remove(&peer);
+    /// The rows of a new page are newer than these.
+    pub(crate) fn place_below(&mut self, newest: i32, facts: &HashMap<PeerId, DialogMetadata>) {
+        for peer in &self.placed {
+            let date = facts.get(peer).and_then(|facts| facts.activity);
+            if date.is_some_and(|(_, date)| date < newest) {
+                self.moved.entry(*peer).or_default();
             }
-        } else if !self.heads.is_empty() && !ids.is_empty() {
-            // Peerless deletes never address a channel's message ID space.
-            let ids: HashSet<_> = ids.iter().copied().collect();
-            self.heads
-                .retain(|p, h| p.0 <= -1_000_000_000_000 || !ids.contains(&h.id));
         }
     }
 
-    fn pending(&self, peer: PeerId) -> bool {
-        self.heads
-            .get(&peer)
-            .is_some_and(|h| h.revision > self.applied)
+    pub(super) fn is_placed(&self, peer: PeerId) -> bool {
+        self.placed.contains(&peer)
     }
 }
 
 impl Model {
-    pub(crate) fn apply_dialog_order(&mut self) {
-        if self.dialog_order.sequence == self.dialog_order.applied {
-            return;
-        }
-
-        // If the top visible peer itself moves, keep the first stationary
-        // neighbor at its previous screen Y rather than following the peer.
-        let moving = self
-            .dialog_anchor
-            .as_ref()
-            .filter(|a| self.dialog_order.pending(a.peer));
-        let neighbor = moving.and_then(|a| {
-            let index = self.indices.get(&a.peer)?;
-            let row = self.filtered.binary_search(index).ok()?;
-            self.filtered[row + 1..]
-                .iter()
-                .enumerate()
-                .find_map(|(offset, &i)| {
-                    let peer = self.dialogs[i].peer;
-                    (!self.dialog_order.pending(peer)).then_some((peer, offset + 1))
-                })
-        });
-        let replace_anchor = moving.is_some();
-        // A promotion cannot change any slot below the last known live
-        // head, and traffic in the archive cannot move an inbox slot.
-        let mut end = [0; 2];
-        let mut dirty = [false; 2];
-        for (&peer, head) in &self.dialog_order.heads {
-            if let Some(&i) = self.indices.get(&peer)
-                && self.dialogs[i].top_message == head.id
-                && !self.dialogs[i].pinned
-            {
-                let folder = usize::from(self.dialogs[i].archived);
-                end[folder] = end[folder].max(i + 1);
-                dirty[folder] |= head.revision > self.dialog_order.applied;
-            }
-        }
-        let inbox = dirty[0] && self.order_folder(false, end[0]);
-        let archive = dirty[1] && self.order_folder(true, end[1]);
-        self.dialog_order.applied = self.dialog_order.sequence;
-        if inbox || archive {
-            self.refilter();
-        }
-        if replace_anchor && let Some(anchor) = &mut self.dialog_anchor {
-            let replacement = neighbor.and_then(|(peer, distance)| {
-                let row = self.filtered.binary_search(&self.indices[&peer]).ok()?;
-                self.filtered.get(row.checked_sub(distance)?)
-            });
-            if let Some(&i) = replacement {
-                anchor.peer = self.dialogs[i].peer;
-            } else {
-                self.dialog_anchor = None;
-            }
+    /// A message which is not an edit. The worker reports the same date later,
+    /// but only after it has read the folders once.
+    pub(super) fn arrived(&mut self, peer: PeerId, id: MessageId, date: i32) {
+        let known = self.folders.date(peer).is_some();
+        if self.dialog(peer).is_some_and(|dialog| {
+            // The last message of a page once more is no news.
+            id.0 > dialog.top_message.0 || known && id == dialog.top_message
+        }) {
+            self.folders.arrived(peer, id.0, date);
         }
     }
 
-    fn order_folder(&mut self, archived: bool, end: usize) -> bool {
-        let mut slots = Vec::new();
-        let mut arrivals = Vec::new();
-        let mut dated = Vec::new();
-        let mut stationary = Vec::new();
-        let mut rest = Vec::new();
-        for (i, d) in self.dialogs[..end].iter().enumerate() {
-            if d.pinned || d.archived != archived {
-                continue;
-            }
-            slots.push(i);
-            let head = self
-                .dialog_order
-                .heads
-                .get(&d.peer)
-                .filter(|h| h.id == d.top_message);
-            if let Some(h) = head.filter(|h| h.revision > self.dialog_order.applied) {
-                if h.date > 0 {
-                    dated.push(((Reverse(h.date), i), d.peer));
-                }
-                arrivals.push((h.arrival, (h.date <= 0).then_some(d.peer)));
-            } else {
-                rest.push(d.peer);
-                if let Some(h) = head.filter(|h| h.date > 0) {
-                    stationary.push(((Reverse(h.date), i), rest.len()));
-                }
-            }
+    /// The user's own message moves its chat before Telegram has dated it.
+    pub(super) fn sending(&mut self, peer: PeerId) {
+        if !self.indices.contains_key(&peer) {
+            return;
         }
-        // Only pending rows move. Previously dated rows are already ordered,
-        // and losing evidence for any of them must not move its neighbors.
-        // List position breaks equal-date ties, never a cross-peer ID.
-        arrivals.sort_by_key(|&(rank, _)| Reverse(rank));
-        dated.sort_by_key(|&(key, _)| key);
-        let mut known = dated.into_iter();
-        let mut order = Vec::with_capacity(slots.len());
-        let mut start = 0;
-        for (_, undated) in arrivals {
-            if let Some(peer) = undated {
-                order.push(peer);
-                continue;
-            }
-            let (key, peer) = known.next().unwrap();
-            let n = stationary.partition_point(|&(old, _)| old < key);
-            if n > 0 {
-                let through = stationary[n - 1].1;
-                order.extend_from_slice(&rest[start..through]);
-                start = through;
-            }
-            order.push(peer);
+        let now = self.clock.now().or_else(|| {
+            let now = std::time::SystemTime::now();
+            now.duration_since(std::time::UNIX_EPOCH).ok()
+        });
+        let now = now.and_then(|now| i32::try_from(now.as_secs()).ok());
+        self.folders.sending(peer, now.unwrap_or(i32::MAX));
+    }
+
+    /// Once before a frame, however many messages have come.
+    pub(crate) fn apply_dialog_order(&mut self) {
+        if self.folders.order.moved.is_empty() {
+            return;
         }
-        order.extend_from_slice(&rest[start..]);
+        #[cfg(test)]
+        {
+            self.folders.order.runs += 1;
+        }
+        let moved = std::mem::take(&mut self.folders.order.moved);
+        self.hold_view(|peer| moved.contains_key(&peer));
+        let mut changed = self.folders.custom(self.scope);
+        for archived in [false, true] {
+            changed |= self.place(archived, &moved);
+        }
+        if changed {
+            self.refilter();
+        }
+    }
+
+    /// Gives the moved chats of one list the rows which their dates ask for.
+    fn place(&mut self, archived: bool, moved: &HashMap<PeerId, Move>) -> bool {
+        let dialogs = &self.dialogs;
+        let movable = |&i: &usize| dialogs[i].archived == archived && !dialogs[i].pinned;
+        let folders = &self.folders;
+        let dated: Vec<_> = moved
+            .keys()
+            .copied()
+            .filter(|peer| self.indices.get(peer).is_some_and(movable))
+            .filter(|&peer| folders.date(peer).is_some())
+            .collect();
+        if dated.is_empty() {
+            return false;
+        }
+        // Any other chat counts as no older than those below it. Its own date
+        // may be unknown, or a draft may keep it higher.
+        let mut below = 0;
+        let mut rows: Vec<_> = (0..dialogs.len())
+            .rev()
+            .filter(movable)
+            .map(|i| {
+                let peer = dialogs[i].peer;
+                let date = folders.date(peer);
+                match moved.get(&peer).zip(date) {
+                    Some((change, date)) => (Reverse(date), Reverse(change.turn), i, peer),
+                    None => {
+                        below = below.max(date.unwrap_or(0));
+                        (Reverse(below), Reverse(0), i, peer)
+                    }
+                }
+            })
+            .collect();
+        self.folders.order.placed.extend(dated);
+        let places: Vec<_> = rows.iter().rev().map(|row| row.2).collect();
+        rows.sort_unstable_by_key(|row| (row.0, row.1, row.2));
         let mut changed = false;
-        for (i, peer) in slots.into_iter().zip(order) {
+        for (i, (.., peer)) in places.into_iter().zip(rows) {
             let j = self.indices[&peer];
             if i != j {
                 self.dialogs.swap(i, j);
@@ -224,6 +189,50 @@ impl Model {
             }
         }
         changed
+    }
+
+    /// If the chat at the top of the view is about to move away, the next one
+    /// which stays keeps its place on the screen instead.
+    pub(super) fn hold_view(&mut self, moves: impl Fn(PeerId) -> bool) {
+        let Some(top) = self.dialog_anchor.as_ref().map(|anchor| anchor.peer) else {
+            return;
+        };
+        if !moves(top) {
+            return;
+        }
+        let row = self.indices.get(&top);
+        let row = row.and_then(|&i| self.filtered_position(i));
+        let next = row.and_then(|row| {
+            let peers = self.filtered[row..].iter().map(|&i| self.dialogs[i].peer);
+            peers.enumerate().find(|&(_, peer)| !moves(peer))
+        });
+        if let Some(anchor) = &mut self.dialog_anchor
+            && let Some((rows, peer)) = next
+        {
+            anchor.peer = peer;
+            anchor.above += rows;
+        } else {
+            self.dialog_anchor = None;
+        }
+    }
+
+    /// All pins of one list in the order which another device has given them.
+    pub(super) fn pinned_in_order(&mut self, archived: bool, pins: &[PeerId]) {
+        let ranks: HashMap<_, _> = pins.iter().copied().zip(0..).collect();
+        for dialog in &mut self.dialogs {
+            let pinned = ranks.contains_key(&dialog.peer);
+            if pinned {
+                dialog.archived = archived;
+            } else if dialog.archived == archived && dialog.pinned {
+                self.folders.order.happened(dialog.peer, None);
+            } else {
+                continue;
+            }
+            dialog.pinned = pinned;
+        }
+        self.dialogs
+            .sort_by_key(|dialog| ranks.get(&dialog.peer).copied().unwrap_or(usize::MAX));
+        self.reorder();
     }
 }
 

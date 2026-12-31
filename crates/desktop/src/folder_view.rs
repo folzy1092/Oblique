@@ -2,6 +2,7 @@
 //! Read-only folder tab surface. The integration owns the account worker,
 //! request correlation, dialog metadata and the existing chat-list rendering.
 
+use crate::model::dialog_order::Order;
 use crate::model::folders::Plan;
 use eframe::egui::{Align, Id, ScrollArea, Ui, scroll_area::ScrollBarVisibility};
 use oblique_telegram::dialog_mute::{MuteState, UnixTime};
@@ -44,6 +45,7 @@ pub(crate) struct FolderState {
     timeless: bool,
     pub(crate) dirty: bool,
     pub(crate) plan: Plan,
+    pub(crate) order: Order,
     #[cfg(test)]
     pub(crate) rebuilds: usize,
 }
@@ -57,6 +59,7 @@ impl FolderState {
         self.mute_deadline = None;
         self.dirty = false;
         self.plan = Plan::default();
+        self.order = Order::default();
     }
 
     pub fn custom(&self, scope: Scope) -> bool {
@@ -64,18 +67,58 @@ impl FolderState {
     }
 
     pub fn update(&mut self, rows: Vec<DialogMetadata>) {
-        for row in rows {
-            if self.metadata.len() < MAX_DIALOGS || self.metadata.contains_key(&row.peer) {
+        for mut row in rows {
+            let old = self.metadata.get(&row.peer);
+            if old.is_some() || self.metadata.len() < MAX_DIALOGS {
+                let old = old.and_then(|old| old.activity);
+                row.activity = self.order.settle(row.peer, old, row.activity);
                 self.metadata.insert(row.peer, row);
             }
         }
+    }
+
+    /// The date of the last message, even if it has been deleted since.
+    pub fn date(&self, peer: PeerId) -> Option<i32> {
+        Some(self.metadata.get(&peer)?.activity?.1)
+    }
+
+    fn activity(&mut self, peer: PeerId) -> &mut Option<(i32, i32)> {
+        let unknown = DialogMetadata {
+            peer,
+            kind: Kind::Unknown,
+            has_unread_mention: None,
+            activity: None,
+        };
+        &mut self.metadata.entry(peer).or_insert(unknown).activity
+    }
+
+    pub fn arrived(&mut self, peer: PeerId, id: i32, date: i32) {
+        let old = *self.activity(peer);
+        if date > 0 && id > old.map_or(0, |(id, _)| id) {
+            self.order.outdated.remove(&peer);
+            self.order.happened(peer, old);
+            *self.activity(peer) = Some((id, date));
+        }
+    }
+
+    /// Until the message has an ID, the chat goes by the present time.
+    pub fn sending(&mut self, peer: PeerId, now: i32) {
+        let old = *self.activity(peer);
+        self.order.happened(peer, old);
+        let (id, date) = old.unwrap_or_default();
+        *self.activity(peer) = Some((id, now.max(date)));
+    }
+
+    /// After a deletion a chat can be older than those which come only now.
+    pub fn page_reaches(&mut self, newest: i32) {
+        self.order.place_below(newest, &self.metadata);
     }
 
     pub fn history_reset(&mut self, scope: Scope, peer: Option<PeerId>) {
         if let Some(peer) = peer {
             if let Some(row) = self.metadata.get_mut(&peer) {
                 row.has_unread_mention = None;
-                row.activity = None;
+                self.order.outdated.insert(peer);
                 if self.custom(scope) {
                     self.dirty = true;
                 }
@@ -83,7 +126,7 @@ impl FolderState {
         } else {
             for row in self.metadata.values_mut() {
                 row.has_unread_mention = None;
-                row.activity = None;
+                self.order.outdated.insert(row.peer);
             }
             // A common gap can also hide edits to the folder definitions.
             self.book.outdated(scope);
@@ -174,10 +217,7 @@ impl FolderState {
                     muted,
                     read,
                     has_unread_mention: metadata.and_then(|m| m.has_unread_mention),
-                    activity_date: metadata
-                        .and_then(|m| m.activity)
-                        .filter(|(id, _)| *id == d.top_message.0)
-                        .map(|(_, date)| date),
+                    activity_date: metadata.and_then(|m| m.activity).map(|(_, date)| date),
                 }
             })
             .collect();
@@ -918,8 +958,9 @@ mod tests {
             vec![b]
         );
         assert!(model.folders.custom(scope));
-        assert!(model.folders.metadata[&a].activity.is_none());
-        assert!(model.folders.metadata[&b].activity.is_some());
+        // The date is only in doubt, the chat keeps its place by it.
+        assert_eq!(model.folders.order.outdated, [a].into());
+        assert_eq!(model.folders.date(a), Some(100));
 
         let pending = model.folders.book.begin(scope).unwrap();
         model.commands.clear();
@@ -934,8 +975,9 @@ mod tests {
                 .folders
                 .metadata
                 .values()
-                .all(|r| r.activity.is_none() && r.has_unread_mention.is_none())
+                .all(|r| r.has_unread_mention.is_none())
         );
+        assert_eq!(model.folders.order.outdated, [a, b].into());
         model.ingest(
             scope,
             Event::Folders {
@@ -944,7 +986,7 @@ mod tests {
                 metadata: vec![data(a), data(b)],
             },
         );
-        assert!(model.folders.metadata[&a].activity.is_none());
+        assert_eq!(model.folders.order.outdated, [a, b].into());
         model.commands.clear();
         model.request_folders();
         assert!(matches!(&model.commands[..], [Command::Folders { ticket }] if *ticket != pending));
@@ -993,6 +1035,16 @@ mod tests {
             );
             model.folder_action(Action::Choose(scope, TabId::Folder(2)));
             assert_eq!(model.dialogs[model.filtered[0]].peer, a);
+            // Another date of the same message does not promote its chat.
+            model.ingest(
+                scope,
+                Event::FolderMetadata(vec![DialogMetadata {
+                    activity: Some((known[1].activity.unwrap().0, 900)),
+                    ..known[1]
+                }]),
+            );
+            model.prepare_folder_frame();
+            assert_eq!(model.dialogs[model.filtered[0]].peer, a);
             let before = model.folders.rebuilds;
             let id = MessageId(999);
             model.ingest(
@@ -1014,17 +1066,9 @@ mod tests {
                 },
             );
             assert_eq!(model.dialog(b).unwrap().top_message, id);
-            // Old top ID with a very high date must still not promote this row.
-            model.ingest(
-                scope,
-                Event::FolderMetadata(vec![DialogMetadata {
-                    activity: Some((known[1].activity.unwrap().0, 900)),
-                    ..known[1]
-                }]),
-            );
             if separate {
                 model.prepare_folder_frame();
-                assert_eq!(model.dialogs[model.filtered[0]].peer, a);
+                assert_eq!(model.dialogs[model.filtered[0]].peer, b);
             }
             model.ingest(
                 scope,
@@ -1045,6 +1089,7 @@ mod tests {
             assert_eq!(model.folders.rebuilds, before + usize::from(separate));
             model.prepare_folder_frame();
             assert_eq!(model.dialogs[model.filtered[0]].peer, b);
+            assert_eq!(model.folders.date(b), Some(300));
             assert_eq!(model.folders.rebuilds, before + usize::from(separate) + 1);
             // Same peer ID from another generation cannot replace the date.
             let stale = Scope {

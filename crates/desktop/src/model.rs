@@ -10,7 +10,7 @@ use zeroize::Zeroize;
 
 pub(crate) mod contacts;
 mod deleted;
-mod dialog_order;
+pub(crate) mod dialog_order;
 mod find;
 pub(crate) mod folders;
 pub(crate) use find::Find;
@@ -332,6 +332,8 @@ struct DialogAnchor {
     peer: PeerId,
     row: usize,
     within: f32,
+    /// How many rows below the top of the view it was.
+    above: usize,
 }
 
 pub struct Model {
@@ -363,7 +365,6 @@ pub struct Model {
     filter_lower: String,
     dialog_filter: DialogFilter,
     dialog_anchor: Option<DialogAnchor>,
-    dialog_order: dialog_order::Order,
     pub archived: bool,
     pub(crate) folders: crate::folder_view::FolderState,
     pub filtered: Vec<usize>,
@@ -428,7 +429,6 @@ impl Model {
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
             dialog_anchor: None,
-            dialog_order: Default::default(),
             archived: false,
             folders: Default::default(),
             filtered: vec![],
@@ -598,6 +598,7 @@ impl Model {
             peer: self.dialogs[i].peer,
             row,
             within: offset - row as f32 * stride,
+            above: 0,
         });
     }
     pub fn shifted_dialog_offset(&self, stride: f32) -> Option<f32> {
@@ -605,14 +606,14 @@ impl Model {
         // Leave wheel, drag and momentum scrolling alone on ordinary frames.
         if self
             .filtered
-            .get(anchor.row)
+            .get(anchor.row + anchor.above)
             .is_some_and(|&i| self.dialogs[i].peer == anchor.peer)
         {
             return None;
         }
         let index = self.indices.get(&anchor.peer)?;
         let row = self.filtered_position(*index)?;
-        Some(row as f32 * stride + anchor.within)
+        Some(row.saturating_sub(anchor.above) as f32 * stride + anchor.within)
     }
     pub(crate) fn filtered_position(&self, index: usize) -> Option<usize> {
         if self.folders.custom(self.scope) {
@@ -742,6 +743,10 @@ impl Model {
             pinned |= dialog.pinned;
             self.indices.insert(dialog.peer, self.dialogs.len());
             self.dialogs.push(dialog);
+        }
+        let page = self.dialogs[start..].iter();
+        if let Some(newest) = page.filter_map(|d| self.folders.date(d.peer)).max() {
+            self.folders.page_reaches(newest);
         }
         let full = self.dialogs.len() + found.len() == MAX_DIALOGS;
         self.pages[usize::from(archived)] = if !more || full {
@@ -1120,14 +1125,11 @@ impl Model {
         }
     }
 
-    fn update_preview(&mut self, m: &Message, recovered: bool) {
+    fn update_preview(&mut self, m: &Message) {
         if let Some(&index) = self.indices.get(&m.peer)
             && m.id.0 >= self.dialogs[index].top_message.0
         {
             let dialog = &mut self.dialogs[index];
-            if !self.recent.removed(m.peer, m.id) {
-                self.dialog_order.observe(dialog, m, recovered);
-            }
             if m.outgoing
                 && m.text_kind == oblique_telegram::TextKind::Acknowledged
                 && m.id.0 > dialog.top_message.0
@@ -1192,6 +1194,9 @@ impl Model {
                 }
             }
             self.send_requested.remove(&peer);
+            if options.schedule_date.is_none() {
+                self.sending(peer);
+            }
         }
         self.pending.push(Pending {
             options,
@@ -1310,7 +1315,6 @@ impl Model {
                     self.filter_lower.zeroize();
                     self.dialog_filter = DialogFilter::All;
                     self.dialog_anchor = None;
-                    self.dialog_order = Default::default();
                     self.filtered = Vec::new();
                     self.indices = HashMap::new();
                     self.live_heads = HashMap::new();
@@ -1559,7 +1563,6 @@ impl Model {
                         dialog.preview.clear();
                     }
                     if matches!(*info, oblique_telegram::GroupInfo::Unavailable) {
-                        self.dialog_order.reset(Some(peer));
                         self.recent.reset(Some(peer));
                         dialog.unread_mark = None;
                         dialog.mute = oblique_telegram::dialog_mute::DialogMute::Unknown;
@@ -1608,7 +1611,6 @@ impl Model {
             }
             Event::HistoryReset { peer } => {
                 self.folders.history_reset(self.scope, peer);
-                self.dialog_order.reset(peer);
                 self.recent.reset(peer);
                 self.pairs.revoke(peer, None);
                 for &p in self.replies.keys() {
@@ -1703,19 +1705,23 @@ impl Model {
                 }
             }
             Event::DialogPinned { peer, pinned } => {
-                if let Some(&i) = self.indices.get(&peer) {
-                    if self.dialogs[i].pinned != pinned {
-                        self.dialog_order.reset(Some(peer));
-                    }
+                if let Some(&i) = self.indices.get(&peer)
+                    && (pinned || self.dialogs[i].pinned)
+                {
+                    self.hold_view(|moving| moving == peer);
                     self.dialogs[i].pinned = pinned;
+                    // The newest pin is the first one, as in MawGram.
+                    self.dialogs[..=i].rotate_right(1);
+                    self.folders.order.happened(peer, None);
                     self.reorder();
                 }
             }
+            Event::PinnedOrder { archived, peers } => self.pinned_in_order(archived, &peers),
             Event::Archived { peer, archived } => {
                 if let Some(&i) = self.indices.get(&peer)
                     && self.dialogs[i].archived != archived
                 {
-                    self.dialog_order.reset(Some(peer));
+                    self.folders.order.happened(peer, None);
                     self.dialogs[i].archived = archived;
                     self.dialogs[i].pinned = false;
                     self.reorder();
@@ -1741,7 +1747,10 @@ impl Model {
                     self.typing.apply(m.peer, false, now, now);
                 }
                 self.count_incoming(&m, recovered);
-                self.update_preview(&m, recovered);
+                if recovered || !m.edited {
+                    self.arrived(m.peer, m.id, m.date);
+                }
+                self.update_preview(&m);
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
                     t.remove_matches(|r| r.id == m.id);
                     t.live(m);
@@ -1770,7 +1779,6 @@ impl Model {
                             && self.resume.view.second(*p).is_some()
                     })
                     .collect();
-                self.dialog_order.deleted(peer, &ids);
                 self.deleted(peer, ids);
                 for p in active {
                     if !self.replies.contains_key(&p) {
@@ -1827,7 +1835,8 @@ impl Model {
                     };
                     // A live projection at the same ID may already include an edit.
                     if self.dialog(peer).is_some_and(|d| d.top_message.0 < id.0) {
-                        self.update_preview(&message, false);
+                        self.update_preview(&message);
+                        self.sending(peer);
                     }
                     if !self.group_unavailable(peer)
                         && let Some(t) = self.timelines.get_mut(&peer)
@@ -1843,12 +1852,9 @@ impl Model {
                 date,
                 byline,
             } => {
-                // The verified acknowledgement can be the latest dialog head
-                // even when its timeline is absent. Coalesce this date into
-                // ordering before the next frame, without creating any row.
-                if let Some(&index) = self.indices.get(&peer) {
-                    self.dialog_order
-                        .confirm_ack_date(&self.dialogs[index], id, date);
+                // The chat may be ordered by it without a loaded timeline.
+                if self.dialog(peer).is_some_and(|d| d.top_message == id) {
+                    self.arrived(peer, id, date);
                 }
                 // Complete only the row that `Sent` created. A projection that
                 // came first has its own date and may include an edit.
@@ -1862,7 +1868,13 @@ impl Model {
                     row.byline = byline;
                 }
             }
-            Event::Aborted(id) => self.pending.retain(|p| p.id != id),
+            Event::Aborted(id) => {
+                if let Some(i) = self.pending.iter().position(|p| p.id == id) {
+                    let peer = self.pending.remove(i).peer;
+                    // It had moved its chat up.
+                    self.folders.order.outdated.insert(peer);
+                }
+            }
         }
         self.restore_view();
         self.trim_timelines();
@@ -2868,7 +2880,7 @@ mod tests {
         );
         assert!(m.filtered.is_empty());
         m.select_folder(false);
-        assert_eq!(m.filtered, [m.indices[&PeerId(2)], m.indices[&PeerId(1)]]);
+        assert_eq!(m.filtered, [m.indices[&PeerId(1)], m.indices[&PeerId(2)]]);
         m.set_dialog_filter(DialogFilter::All);
         assert_eq!(m.filtered.len(), 4);
         assert!(m.commands.is_empty());
@@ -3085,7 +3097,7 @@ mod tests {
         assert!(!m.dialog(peer).unwrap().archived);
         m.ingest(m.scope, Event::DialogPinned { peer, pinned: true });
         assert!(m.dialog(peer).unwrap().pinned);
-        assert_eq!(m.dialogs[1].peer, peer);
+        assert_eq!(m.dialogs[0].peer, peer);
         m.ingest(
             m.scope,
             Event::Archived {

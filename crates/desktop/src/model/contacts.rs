@@ -323,6 +323,7 @@ impl Model {
             return false;
         }
         self.contacts.apart.insert(dialog.peer);
+        self.folders.order.listed(dialog.peer);
         self.dialogs.push(dialog);
         self.reorder();
         true
@@ -342,7 +343,8 @@ impl Model {
                     return false;
                 }
                 if !row.pinned {
-                    return true;
+                    // Its date may have given it a place already.
+                    return !self.folders.order.is_placed(row.peer);
                 }
                 // The pins have numbers, so this one stays unless the page
                 // itself brings their order. Listed otherwise, it waits no more.

@@ -878,7 +878,8 @@ mod tests {
                 peer: PeerId(id),
                 pinned,
             };
-            for id in (2..=8).chain([17]) {
+            // The newest pin is the first one.
+            for id in [17].into_iter().chain((1..=8).rev()) {
                 m.ingest(m.scope, pin(id, true));
             }
             m.drafts.insert(1, "Черновик".into());
@@ -942,7 +943,7 @@ mod tests {
     fn pinned_shortcuts_preserve_the_other_pane_and_ignore_text_input() {
         let ctx = Context::default();
         let mut m = model();
-        for peer in [PeerId(2), PeerId(3)] {
+        for peer in [PeerId(3), PeerId(2), PeerId(1)] {
             m.ingest(
                 m.scope,
                 oblique_telegram::Event::DialogPinned { peer, pinned: true },
@@ -1083,6 +1084,37 @@ mod tests {
         assert_eq!(m.primary, Some(b));
         assert_eq!(jump(&mut m, Action::Previous, Some(b)), Some(0));
         assert_eq!(m.primary, Some(a));
+    }
+
+    #[test]
+    fn the_keyboard_and_both_panes_follow_their_chats_and_not_the_rows() {
+        let ctx = Context::default();
+        let mut m = model();
+        let (first, second) = (m.dialogs[1].peer, m.dialogs[2].peer);
+        open_passive(&mut m, first);
+        m.split_pick = true;
+        open_passive(&mut m, second);
+        fixture::populate(&mut m, second, 3);
+        m.commands.clear();
+        ctx.memory_mut(|mem| mem.request_focus(row_id(m.scope, second)));
+        draw(&ctx, &mut m, vec![]);
+        // Another chat takes the row of the first one, the second one leaves.
+        let mut moving = m.timelines[&second].rows[0].clone();
+        let below = m.dialogs[5].peer;
+        for (peer, date) in [(second, 1), (below, 2)] {
+            moving.peer = peer;
+            moving.id = oblique_telegram::MessageId(500);
+            moving.date = date;
+            m.ingest(m.scope, oblique_telegram::Event::Message(moving.clone()));
+        }
+        draw(&ctx, &mut m, vec![]);
+        assert_eq!(m.dialogs[1].peer, below);
+        assert_eq!((m.dialogs[2].peer, m.dialogs[3].peer), (second, first));
+        assert_eq!((m.primary, m.secondary), (Some(first), Some(second)));
+        assert!(ctx.memory(|mem| mem.has_focus(row_id(m.scope, second))));
+        // The next chat is the one below the focused chat, where that is now.
+        assert_eq!(jump(&mut m, Action::Previous, Some(second)), Some(1));
+        assert_eq!((m.primary, m.secondary), (Some(first), Some(below)));
     }
 
     #[test]
