@@ -281,3 +281,154 @@ async fn global_search_reconnect_and_gap_require_fresh_peer_authority() {
     c.account.sharing.changes([&open].into_iter(), true);
     assert!(c.account.sharing.search_allowed(PeerId(6)));
 }
+
+// Full account-loop regression for the pagination failures reported by
+// Claude's W3–W5b probes. No peer-cache learning, no real Telegram.
+#[tokio::test]
+async fn global_pagination_failures_do_not_disconnect_the_account() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    drop(authorized_fixture(&a, scripted(vec![])).await);
+    let unknown = reply(vec![row(5, 10).into(), row(777, 9).into()], Some(7));
+    let repeated = reply(vec![row(5, 20).into()], Some(8));
+    let pages = vec![
+        unknown,
+        repeated.clone(),
+        repeated,
+        reply(vec![row(5, 30).into()], Some(9)),
+        reply(vec![], Some(10)),
+        reply(vec![row(5, 40).into()], Some(11)),
+        reply(vec![t::MessageEmpty { id: 40, peer_id: None }.into()], None),
+        reply(vec![row(5, 50).into()], Some(12)),
+        vec![1, 2, 3], // malformed payload, NOT a transport error
+        reply(vec![row(5, 60).into()], None),
+    ];
+    let (tx, commands) = mpsc::channel(8);
+    let run = a.run_with_transport(commands, move |session, _, _| {
+        let answers = RefCell::new(VecDeque::from(pages.clone()));
+        Wire::fixture_active(session, Box::new(move |bytes| {
+            let constructor = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            match constructor {
+                f::users::GetUsers::CONSTRUCTOR_ID => Ok(vec![user(5, true)].to_bytes()),
+                f::updates::GetDifference::CONSTRUCTOR_ID => Ok(e::updates::Difference::Empty(
+                    t::updates::DifferenceEmpty { date: 6, seq: 3 }).to_bytes()),
+                SEARCH => {
+                    let request = f::messages::SearchGlobal::from_boxed_bytes(&bytes).unwrap();
+                    let n = answers.borrow().len();
+                    // The unknown continuation must never send a fabricated RPC.
+                    if matches!(n, 10 | 9 | 7 | 5 | 3 | 1) {
+                        assert_eq!((request.offset_rate, request.offset_id), (0, 0));
+                        assert!(matches!(request.offset_peer, e::InputPeer::Empty));
+                    }
+                    Ok(answers.borrow_mut().pop_front().expect("unexpected extra search"))
+                }
+                _ => panic!("unexpected RPC, no mark-read or other side effects"),
+            }
+        }))
+    });
+    let ui = async move {
+        tx.send(disconnected(Command::Connect)).await.unwrap();
+        for auth in [Auth::Offline, Auth::Authorized] {
+            assert!(matches!(events.recv().await, Some(Event::Auth(actual)) if actual == auth));
+        }
+        // Allow the existing initial difference to settle, not a new search retry.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, Event::Auth(Auth::Offline)));
+        }
+        async fn send(tx: &mpsc::Sender<Dispatch>, command: Command) {
+            tx.send(Dispatch { observed: 1, history_seen: 0, command }).await.unwrap();
+        }
+        async fn scoped(events: &mut mpsc::Receiver<Event>) -> Event {
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
+                    .await.expect("foreground search result").expect("worker alive");
+                assert!(!matches!(&event, Event::Auth(Auth::Offline)), "pagination disconnected");
+                if matches!(&event, Event::GlobalSearch { .. } | Event::GlobalSearchFailed { .. }) {
+                    return event;
+                }
+            }
+        }
+        fn check(event: Event, search: u64, request: u64, status: Status, ids: &[i32]) {
+            assert!(matches!(event, Event::GlobalSearch {
+                scope: S, search: got, request: req, status: actual, hits,
+            } if got == search && req == request && actual == status
+                && hits == ids.iter().map(|id| (PeerId(5), MessageId(*id))).collect::<Vec<_>>()));
+        }
+        let lease = Arc::new(());
+        for (search, id, status, remaining, failed) in [
+            (1, 10, Status::Partial, &[10][..], false),
+            (2, 20, Status::Partial, &[][..], false),
+            (3, 30, Status::Partial, &[30][..], false),
+            (4, 40, Status::Cancelled, &[][..], true),
+            (5, 50, Status::Failed, &[50][..], true),
+        ] {
+            send(&tx, start(search, 1, &lease)).await;
+            check(scoped(&mut events).await, search, 1, Status::More, &[id]);
+            send(&tx, next(search, 2, false, &lease)).await;
+            check(scoped(&mut events).await, search, 2, status, remaining);
+            if failed {
+                assert!(matches!(scoped(&mut events).await, Event::GlobalSearchFailed {
+                    scope: S, search: got, request: 2, error: Failure::Protocol, retryable: false
+                } if got == search));
+            }
+        }
+        // Same authorized transport, no reconnection or replay, still usable.
+        send(&tx, start(6, 1, &lease)).await;
+        check(scoped(&mut events).await, 6, 1, Status::Complete, &[60]);
+    };
+    tokio::select! {
+        biased;
+        () = ui => (),
+        result = run => panic!("worker ended early: {result:?}"),
+    }
+}
+
+#[tokio::test]
+async fn revoked_retry_boundary_is_terminal_partial_without_rpc() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![
+        (SEARCH, Ok(reply(vec![row(5, 10).into()], Some(7)))),
+        (SEARCH, Err(RpcFailure::Other(Failure::Timeout))),
+    ])).await;
+    let lease = Arc::new(());
+    c.execute(start(1, 1, &lease)).await.unwrap();
+    snapshot(&mut events, 1, 1, Status::More, &[(PeerId(5), MessageId(10))]);
+    c.execute(next(1, 2, false, &lease)).await.unwrap();
+    snapshot(&mut events, 1, 2, Status::Retryable, &[(PeerId(5), MessageId(10))]);
+    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearchFailed { retryable: true, .. }));
+    c.global_search_revoke_peer(PeerId(5)).await.unwrap();
+    snapshot(&mut events, 1, 2, Status::Retryable, &[]);
+    c.execute(next(1, 3, true, &lease)).await.unwrap();
+    snapshot(&mut events, 1, 3, Status::Partial, &[]);
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn raw_transport_protocol_remains_an_account_failure() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![
+        (SEARCH, Err(RpcFailure::Other(Failure::Protocol))),
+    ])).await;
+    let lease = Arc::new(());
+    assert_eq!(c.execute(start(1, 1, &lease)).await, Err(Failure::Protocol));
+}
+
+#[tokio::test]
+async fn global_denied_continuation_is_scoped_terminal_and_not_retryable() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![
+        (SEARCH, Ok(reply(vec![row(5, 10).into()], Some(7)))),
+        (SEARCH, Err(RpcFailure::Other(Failure::Denied))),
+    ])).await;
+    let lease = Arc::new(());
+    c.execute(start(1, 1, &lease)).await.unwrap();
+    snapshot(&mut events, 1, 1, Status::More, &[(PeerId(5), MessageId(10))]);
+    c.execute(next(1, 2, false, &lease)).await.unwrap();
+    snapshot(&mut events, 1, 2, Status::Failed, &[]);
+    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearchFailed {
+        scope:S, search:1, request:2, error:Failure::Denied, retryable:false
+    }));
+    c.execute(next(1, 3, true, &lease)).await.unwrap();
+    snapshot(&mut events, 1, 3, Status::Failed, &[]);
+    assert!(events.try_recv().is_err());
+}

@@ -60,7 +60,7 @@ impl WireSearch {
     }
 
     /// The authenticated worker resolves the exact continuation peer against
-    /// its own session. An unknown or mismatched peer is a terminal error.
+    /// its own session. An unknown or mismatched boundary ends a partial search.
     pub(crate) fn request(
         &mut self,
         scope: crate::Scope,
@@ -117,8 +117,9 @@ impl WireSearch {
         };
         let Some((offset_rate, offset_peer, offset_id)) = offset else {
             self.search.fail(ticket);
-            self.status = Status::Failed;
-            return Err(Failure::Protocol);
+            self.partial = true;
+            self.status = Status::Partial;
+            return Ok(None);
         };
         self.status = Status::Loading;
         Ok(Some((
@@ -174,6 +175,17 @@ impl WireSearch {
                 return Err(err);
             }
         };
+        // A server cursor that cycles is not an authoritative end. Do not
+        // admit any new rows from this page or substitute another boundary.
+        // The worker still applies the existing stricter duplicate redactions.
+        let cycled = rate.and_then(|rate| rows.last().map(|row| super::Cursor::new(rate, row.hit)))
+            .is_some_and(|cursor| self.search.seen_cursors.contains(&cursor));
+        if cycled {
+            self.search.fail(ticket);
+            self.partial = true;
+            self.status = Status::Partial;
+            return Ok(false);
+        }
         let mut raw_seen = self.raw_seen.clone();
         let mut duplicate = false;
         for row in &rows {
@@ -314,9 +326,13 @@ fn project(
         ),
         _ => return Err(Failure::Protocol),
     };
-    if messages.len() > PAGE_SIZE || rate.is_some() && messages.is_empty() {
+    if messages.len() > PAGE_SIZE {
         return Err(Failure::Protocol);
     }
+    // There is no raw positional boundary on an empty page. End partial,
+    // rather than fabricating a continuation or treating this as transport.
+    partial |= rate.is_some() && messages.is_empty();
+    let rate = rate.filter(|_| !messages.is_empty());
     // Validate every identity before consulting the admission callback.
     let keys = messages
         .iter()
@@ -415,9 +431,9 @@ mod tests {
                 assert!(peer == PeerId(7));
                 None
             })
-            .is_err()
+            .unwrap().is_none()
         );
-        assert!(s.status() == Status::Failed);
+        assert!(s.status() == Status::Partial);
         assert!(s.request(scope(1), |_| None).unwrap().is_none());
     }
     #[test]
@@ -521,9 +537,9 @@ mod tests {
         assert!(s.revoke_peer(scope(1), PeerId(7)));
         assert!(
             s.request(scope(1), |_| panic!("revoked cursor must not resolve"))
-                .is_err()
+                .unwrap().is_none()
         );
-        assert!(s.status() == Status::Failed);
+        assert!(s.status() == Status::Partial);
     }
 
     fn ordinary(peer: e::Peer, id: i32) -> e::Message {

@@ -213,7 +213,7 @@ impl Connected<'_> {
             // A certified failed read may be retried only by an explicit new
             // request. Returning Timeout to the outer account loop would
             // tear down the worker (even after a terminal manual retry).
-            Err(error @ (Failure::Busy | Failure::Timeout | Failure::Slow)) => {
+            Err(actor::PageError::Scoped(error)) => {
                 self.account.emit(snapshot).await?;
                 self.account
                     .emit(Event::GlobalSearchFailed {
@@ -225,12 +225,12 @@ impl Connected<'_> {
                     })
                     .await
             }
-            Err(error) => {
+            Err(actor::PageError::Account(error)) => {
                 if cancelled {
                     self.account.emit(snapshot).await?;
                 }
-                // FloodWait and hard auth/protocol failures keep the existing
-                // account-wide error/deadline policy. No implicit retry.
+                // FloodWait and raw transport/auth/protocol failures retain
+                // the existing account-wide error/deadline policy.
                 Err(error)
             }
         }
