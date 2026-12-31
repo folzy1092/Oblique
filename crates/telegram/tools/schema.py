@@ -28,6 +28,8 @@ ROUTES = {
     """,
     "documents.rs": "users.getFullUser upload.getFile",
     "forward.rs": "messages.forwardMessages",
+    "mute.rs": "updateNotifySettings",
+    "notify_defaults.rs": "account.getNotifySettings",
     "contacts.rs": "contacts.getContacts",
     "profile.rs": "messages.getFullChat channels.getFullChannel updateUserStatus",
     "actions.rs": """

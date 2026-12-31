@@ -21,6 +21,7 @@ fn forum() -> GroupDetails {
             actions: Box::new([GroupAction::SendPolls]),
             until_date: 0,
         }),
+        community: false,
     }
 }
 

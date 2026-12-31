@@ -257,6 +257,7 @@ fn groups_show_their_size_and_never_a_visit() {
     let group = |kind, members| {
         GroupInfo::Active(GroupDetails {
             kind,
+            community: false,
             members,
             role: Some(GroupRole::Member),
             protected: false,

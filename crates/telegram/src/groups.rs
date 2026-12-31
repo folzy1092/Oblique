@@ -24,6 +24,8 @@ pub struct GroupDetails {
     pub admin: Box<[GroupAction]>,
     pub personal: Option<Limits>,
     pub defaults: Option<Limits>,
+    /// Part of a community, whose settings come before the account's.
+    pub community: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -274,6 +276,7 @@ impl GroupInfo {
             admin,
             personal,
             defaults: defaults.as_ref().and_then(limits),
+            community: matches!(chat, e::Chat::Channel(c) if c.linked_community_id.is_some()),
         })
     }
 }
