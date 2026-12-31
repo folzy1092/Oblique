@@ -150,6 +150,42 @@ fn the_keyboard_reaches_a_tab_shows_it_and_opens_it() {
     assert_eq!(m.folders.book.selected(SCOPE), Some(TabId::Folder(7)));
 }
 
+/// Otherwise the next press of a key would open another folder.
+#[test]
+fn a_tab_keeps_the_focus_when_another_one_appears_before_it() {
+    let mut m = people(3);
+    open(&mut m, many_folders(), 2);
+    m.primary = None;
+    let mut screen = Screen::new();
+    let tab = "Папка 05";
+    assert!((0..40).any(|_| screen.press(&mut m, Key::Tab).0 == tab));
+    m.ingest(SCOPE, Event::FoldersInvalidated);
+    let ticket = asked(&mut m, Instant::now()).unwrap();
+    answer(&mut m, ticket, Ok(lab_moved_to_front(many_folders(), 10)));
+    assert_eq!(focus(&screen.settle(&mut m)), tab);
+}
+
+/// The strip does not run through all the tabs again.
+#[test]
+fn the_open_tab_stays_in_view_while_the_button_comes_and_goes() {
+    let mut m = people(3);
+    open(&mut m, many_folders(), 8);
+    let mut screen = Screen::new();
+    screen.settle(&mut m);
+    for refused in [true, false] {
+        if refused {
+            refuse(&mut m);
+        } else {
+            m.folder_action(Action::Refresh(SCOPE));
+        }
+        for _ in 0..12 {
+            let out = screen.frame(&mut m, vec![]);
+            assert_eq!(sees(&out, "Повторить"), refused);
+            assert!(sees(&out, "Папка 06"));
+        }
+    }
+}
+
 /// Neither a whole folder nor a part of it hides that some chats wait.
 #[test]
 fn a_folder_says_that_some_of_its_chats_have_not_come() {
@@ -236,6 +272,10 @@ fn the_list_continues_with_its_next_page_and_not_with_the_old_chats_of_a_folder(
     assert_eq!(numbers(&mut m)[50..52], [900, 901]);
     m.prefetch_dialogs(20..40);
     assert!(m.commands.is_empty(), "there are enough rows below");
+    // Among the old chats nothing is missing nearby. Otherwise the whole list
+    // would be read while the user looks at them.
+    m.prefetch_dialogs(70..90);
+    assert!(m.commands.is_empty());
     m.prefetch_dialogs(35..48);
     assert!(matches!(
         m.commands[..],
@@ -297,6 +337,18 @@ fn a_new_order_of_the_pins_moves_the_view_by_no_more_than_its_rows() {
         let offset = m.shifted_dialog_offset(60.);
         assert!(offset.is_none_or(|offset| offset >= 240.), "{offset:?}");
     }
+    // An old chat loses its pin and goes far down.
+    let mut m = people(16);
+    all_chats(&mut m);
+    for peer in [14, 2, 1].map(PeerId) {
+        m.ingest(SCOPE, Event::DialogPinned { peer, pinned: true });
+    }
+    assert_eq!(numbers(&mut m)[..4], [1, 2, 14, 3]);
+    m.capture_dialog_anchor(2. * 60. + 7., 60.);
+    let (archived, peers) = (false, [1, 2].map(PeerId).to_vec());
+    m.ingest(SCOPE, Event::PinnedOrder { archived, peers });
+    assert_eq!(numbers(&mut m)[12..15], [13, 14, 15]);
+    assert_eq!(m.shifted_dialog_offset(60.), Some(67.));
 }
 
 /// The last change tells where a chat stands which comes later.
