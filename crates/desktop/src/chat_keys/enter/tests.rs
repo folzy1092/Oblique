@@ -967,3 +967,23 @@ fn the_warning_goes_when_the_message_has_been_sent() {
         "the message is there, and the screen denies it"
     );
 }
+
+#[test]
+fn the_warning_stays_when_another_chat_sends() {
+    let mut s = stand(true, "");
+    let other = PeerId(2);
+    s.m.timelines.entry(other).or_default().passive = true;
+    s.two();
+    click_chat(&mut s, other, false);
+    s.staged("раз");
+    s.draw(vec![]);
+    let warning = s.m.notice.clone();
+    assert!(warning.is_some());
+    let id = composer_id(s.m.scope, other);
+    s.ctx.memory_mut(|mem| mem.request_focus(id));
+    s.draw(vec![]);
+    s.type_and_send("привет");
+    s.draw(vec![]);
+    assert_eq!(s.m.composer(PEER), "два");
+    assert_eq!(s.m.notice, warning);
+}

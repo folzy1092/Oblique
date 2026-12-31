@@ -63,7 +63,9 @@ impl Model {
             soundless: self.soundless(dialog),
             read,
             front: front && newest(),
-            protected: !open || self.closed_sharing.contains(&peer),
+            protected: !open
+                || self.closed_sharing.contains(&peer)
+                || self.once_closed.contains(&peer),
         }
     }
 

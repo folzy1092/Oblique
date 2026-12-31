@@ -417,6 +417,9 @@ pub struct Model {
     pub(crate) links: crate::chats::links::Links,
     /// Private chats whose messages may only be read, by `Event::Sharing`.
     pub(crate) closed_sharing: HashSet<PeerId>,
+    /// They were, before this worker, which has not spoken of them yet. Their
+    /// notifications still keep the words.
+    once_closed: HashSet<PeerId>,
     /// Which notifications may sound, by `Event::Sounds`.
     sounds: HashMap<oblique_telegram::Whose, bool>,
     reader: whole_list::Reader,
@@ -511,6 +514,7 @@ impl Model {
             loads: Default::default(),
             links: Default::default(),
             closed_sharing: HashSet::new(),
+            once_closed: HashSet::new(),
             sounds: HashMap::new(),
             reader: Default::default(),
             typing: Default::default(),
@@ -1180,7 +1184,9 @@ impl Model {
         };
         let text = self.composer(peer).to_owned();
         self.next_sends.forget(peer);
-        self.drop_advice(next_send::LEFT);
+        if self.next_sends.made_up(peer) {
+            self.drop_advice(next_send::LEFT);
+        }
         self.next_request += 1;
         let request = self.next_request;
         let reply_to = self.replies.get(&peer).copied();
@@ -1480,8 +1486,14 @@ impl Model {
 
     /// What a worker tells only when it changes. Another worker begins anew.
     pub(crate) fn forget_facts(&mut self) {
-        self.closed_sharing.clear();
+        self.once_closed.extend(self.closed_sharing.drain());
         self.sounds.clear();
+    }
+
+    /// Another account begins, or nobody is signed in.
+    pub(crate) fn forget_account_facts(&mut self) {
+        self.forget_facts();
+        self.once_closed.clear();
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1500,7 +1512,7 @@ impl Model {
             Event::Auth(auth) => {
                 if auth == Auth::Login {
                     // The worker forgets them too. They outlive a connection.
-                    self.forget_facts();
+                    self.forget_account_facts();
                 }
                 if auth != Auth::Authorized {
                     self.sync_delayed = false;
@@ -1721,6 +1733,7 @@ impl Model {
                         self.closed_sharing.insert(peer);
                     } else {
                         self.closed_sharing.remove(&peer);
+                        self.once_closed.remove(&peer);
                     }
                 }
             }
