@@ -18,6 +18,7 @@ pub fn connect(
     store: Arc<Store>,
     network: Network,
     ctx: eframe::egui::Context,
+    command: tg::Command,
 ) -> Result<Telegram, tg::Failure> {
     let (api_id, mut hash) = api_identity().map_err(|_| tg::Failure::Credentials)?;
     let credentials = Credentials::new(api_id, std::mem::take(&mut *hash))?;
@@ -28,7 +29,7 @@ pub fn connect(
         network,
         Arc::new(move || ctx.request_repaint()),
     )?;
-    client.submit(scope, tg::Command::Connect)?;
+    client.submit(scope, command)?;
     Ok(client)
 }
 
@@ -46,11 +47,20 @@ pub struct Settings {
     pub quick: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub account_keys: bool,
+    /// Missing in the profiles which used to send only with Ctrl+Enter.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enter_sends: bool,
+    /// Seconds without input before the lock. Zero, or no field, is never.
+    #[serde(default, skip_serializing_if = "never")]
+    pub auto_lock: u32,
     #[serde(default = "crate::paste_guard::default_enabled")]
     pub paste_guard: bool,
     pub profile: bool,
     pub use_ipv6: bool,
     pub proxy: Option<std::net::SocketAddr>,
+}
+fn never(seconds: &u32) -> bool {
+    *seconds == 0
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -63,6 +73,8 @@ impl Default for Settings {
             compact: false,
             quick: true,
             account_keys: false,
+            enter_sends: true,
+            auto_lock: crate::app::idle_lock::DEFAULT,
             paste_guard: crate::paste_guard::default_enabled(),
             profile: true,
             use_ipv6: false,

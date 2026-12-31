@@ -1,5 +1,5 @@
 //! One account and generation per worker. Only an explicit `Command::Connect`
-//! can start the network. A dormant worker may be shut down without ever
+//! or `Command::Resume` can start the network. A dormant worker may be shut down without ever
 //! accessing Telegram. Callers must supply a locked, authenticated vault.
 #![forbid(unsafe_code)]
 
@@ -21,6 +21,7 @@ mod forward;
 mod group_create;
 mod group_invite;
 mod groups;
+mod link;
 mod mute;
 mod mute_change;
 mod notify_defaults;
@@ -35,6 +36,7 @@ pub use group_create::{
 pub use group_invite::{GroupInvitation, InviteRefusal, Invited, SHOWN_MESSAGES, invite_portion};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 mod message_link;
+pub use link::Link;
 pub use message_link::MessageLink;
 pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
@@ -226,7 +228,11 @@ pub const FOLDER_CHATS: usize = 100;
 /// This interface is for trusted native UI actions. Do not deserialize untrusted
 /// links, plugin input, or chat contents as commands.
 pub enum Command {
+    /// One attempt, whose failure is told at once.
     Connect,
+    /// The same without anybody waiting for the answer. A lost network or a
+    /// demanded pause before the first success only puts it off.
+    Resume,
     /// A separate, user-confirmed login for the same owner after rejection.
     Reauthorize,
     Disconnect,
@@ -944,6 +950,7 @@ pub struct Telegram {
     history_seen: u64,
     login: account::LoginControl,
     shown: Arc<watch::Sender<profile::Shown>>,
+    link: Arc<watch::Sender<Link>>,
     clock: ServerClock,
     cancelling: AtomicUsize,
     events: mpsc::Receiver<Event>,
@@ -1005,6 +1012,7 @@ impl Telegram {
         actor.wake = Some(wake.clone());
         let login = actor.login.clone();
         let shown = actor.shown.clone();
+        let link = actor.link.clone();
         let clock = actor.clock.clone();
         let worker = std::thread::Builder::new()
             .name("oblique-telegram".into())
@@ -1035,6 +1043,7 @@ impl Telegram {
             history_seen: 0,
             login,
             shown,
+            link,
             clock,
             cancelling: AtomicUsize::new(0),
             events,
@@ -1090,6 +1099,13 @@ impl Telegram {
                     .store(self.events.len() + 1, Ordering::Release);
             });
         }
+        if matches!(
+            command,
+            Command::Connect | Command::Resume | Command::Reauthorize
+        ) {
+            // The next frame may come before the worker has seen the command.
+            self.link.send_replace(Link::Working);
+        }
         self.login.enqueue(
             &self.commands,
             Dispatch {
@@ -1098,6 +1114,11 @@ impl Telegram {
                 command,
             },
         )
+    }
+
+    /// Whether the worker is at work on a connection by itself.
+    pub fn link(&self) -> Link {
+        *self.link.borrow()
     }
 
     /// Dates from the server need the server's time.

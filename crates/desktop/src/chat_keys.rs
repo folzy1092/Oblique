@@ -1,8 +1,10 @@
 //! In-window chat navigation. Only the authorized chat page calls this module.
 //! No global hooks or raw key logging. Submission requires a visible, focused composer.
 use crate::model::{Find, Model};
-use eframe::egui::{self, Context, Event, Id, ImeEvent, Key, Modifiers};
+use eframe::egui::{self, Context, Event, Id, ImeEvent, Key, Modifiers, Ui};
 use oblique_telegram::{Auth, PeerId, Scope};
+
+pub mod enter;
 
 pub fn list_id(scope: Scope) -> Id {
     Id::unique(("search", scope))
@@ -182,6 +184,10 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
     let caret_press = owner
         .and_then(|id| ctx.read_response(id))
         .is_some_and(|response| response.is_pointer_button_down_on());
+    let free = !overlay && owner.is_none() && ctx.input(crate::chats::active_window);
+    if let Some(peer) = enter::take(ctx, m, free) {
+        return Some(Action::Compose(peer, Compose::Submit));
+    }
     let mac = ctx.os().is_mac();
     let pressed = ctx.input_mut(|input| {
         let mut blocked = overlay || !crate::chats::active_window(input) || owner.is_some();
@@ -297,6 +303,7 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
             | Action::Folder { .. }
             | Action::Pinned(_)
     ) && focus.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
+        && m.lent_focus.is_none()
     {
         return None;
     }
@@ -310,6 +317,29 @@ pub fn open_passive(m: &mut Model, peer: PeerId) {
         // Loading a page may finish in a later frame. Keep it passive until
         // direct interaction with the history or editing the draft.
         timeline.passive = true;
+    }
+}
+
+/// Whoever opens a chat with the mouse goes on writing at once. A finger may
+/// only want to read, and a keyboard on the screen would cover the text.
+pub fn open_by_pointer(ctx: &Context, m: &mut Model, peer: PeerId) {
+    m.open(peer);
+    let touch = ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Touch { .. })));
+    m.take_focus = (!touch).then_some(peer);
+}
+
+/// Runs right after the composer, which gives the focus up at every click
+/// outside of it. A message search which is still open comes first.
+pub fn settle_focus(ui: &Ui, m: &mut Model, peer: PeerId) {
+    if m.take_focus != Some(peer) {
+        return;
+    }
+    m.take_focus = None;
+    if ui.is_enabled() {
+        let search = search_open(ui.ctx(), m.scope, peer);
+        let id = if search { search_id } else { composer_id }(m.scope, peer);
+        ui.memory_mut(|mem| mem.request_focus(id));
+        m.lent_focus = (!search).then_some(peer);
     }
 }
 
@@ -397,6 +427,11 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
             ctx.memory_mut(|mem| mem.surrender_focus(search_id(m.scope, peer)));
         }
     }
+    // A click on a chat is no wish to move inside of its empty field. The
+    // keys of the list go on until somebody writes there or leaves it.
+    m.lent_focus = m.lent_focus.filter(|&peer| {
+        m.composer(peer).is_empty() && ctx.memory(|mem| mem.has_focus(composer_id(m.scope, peer)))
+    });
     let Some(action) = take(ctx, m) else {
         return nav;
     };
@@ -591,6 +626,8 @@ mod tests {
         // The side panel reads the details of every chat it shows.
         let mut settings = Settings {
             profile: false,
+            // The other choice has its own tests next to its code.
+            enter_sends: false,
             ..Default::default()
         };
         let mut wallpaper = Default::default();

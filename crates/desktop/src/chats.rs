@@ -16,6 +16,7 @@ pub(crate) mod indicators;
 mod markers;
 pub(crate) mod message_link;
 mod mute_menu;
+pub(crate) mod older;
 mod pending;
 pub(crate) mod poll;
 mod presence;
@@ -905,7 +906,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     }
     if let Some((peer, pointer)) = picked {
         if pointer {
-            m.open(peer);
+            chat_keys::open_by_pointer(ui.ctx(), m, peer);
         } else {
             chat_keys::open_passive(m, peer);
         }
@@ -1066,17 +1067,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
     let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
-    if m.timelines.get(&peer).is_some_and(|t| !t.loading && !t.end)
-        && ui.small_button("Предыдущие сообщения").clicked()
+    if m.timelines
+        .get_mut(&peer)
+        .is_some_and(|t| older::row(ui, t, p))
     {
         m.request_history(peer);
     }
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
-    if t.loading {
-        ui.spinner();
-    }
     let highlight = egui::Id::unique(("found-row", m.scope, peer));
     let mut jump = None;
     if chat_keys::search_open(ui.ctx(), m.scope, peer) {
@@ -1171,11 +1170,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         let end = t.heights.top(index + 1);
         let initial = offset.min(end - top - 1.);
         restoring = Some((index, offset, initial));
+        // The area still remembers the shorter history. It would take the new
+        // offset for a pull past the end and let the text spring back.
+        ui.spacing_mut().scroll.kinetic.rubber_band = false;
         area = area
             .stick_to_bottom(false)
             // Large histories can round the final point up to the next row.
             .vertical_scroll_offset((top + initial).min(end.next_down()));
     }
+    let wheel = older::wheel_up(ui, ui.available_rect_before_wrap());
     let scroll = area.show_viewport(ui, |ui, viewport| {
         let n = t.rows.len();
         let base = ui.max_rect().min;
@@ -1489,6 +1492,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             t.anchor = visible;
         }
     }
+    let older = older::wanted(ui, t, &scroll, wheel);
+    if older {
+        m.request_history(peer);
+    }
     if let Some(id) = reply {
         m.replies.insert(peer, id);
     }
@@ -1800,6 +1807,7 @@ fn pane(
                                     return None;
                                 }
                             }
+                            chat_keys::settle_focus(ui, m, peer);
                             let transient = m.guard.transient(peer);
                             let awaiting = m.awaiting_submission(peer);
                             if was_transient || transient || awaiting {
@@ -1924,6 +1932,7 @@ pub fn render(
         false
     });
     m.guard.enabled = s.paste_guard;
+    m.enter_sends = s.enter_sends;
     if let Some(wait) = m.settle_profile(s.profile, ui.input(|i| i.time)) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(wait));
@@ -2003,7 +2012,7 @@ pub fn render(
                 });
                 if let Some((peer, pointer)) = pick {
                     if pointer {
-                        m.open(peer);
+                        chat_keys::open_by_pointer(ui.ctx(), m, peer);
                     } else {
                         chat_keys::open_passive(m, peer);
                     }
@@ -2085,6 +2094,7 @@ pub fn render(
     }
     let mut route = pane(ui, m, peer, false, &mut style, s, split).or(route);
     crate::attachment::show_preview(ui.ctx(), m, split, p.streamer);
+    m.take_focus = None;
     details::modal(ui.ctx(), m, p, split, panel);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split, p.streamer);

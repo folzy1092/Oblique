@@ -30,9 +30,15 @@
 
 ### Сеть
 
+* После разблокировки и смены аккаунта Oblique подключается сам, если есть
+  запись сеанса. Попытку видно и можно остановить. После «Отключиться от
+  сети» он ждёт вас. К переносу настроек ведёт кнопка, которая сначала
+  закрывает подключение.
+* После ошибки ответа Telegram или хранилища Oblique пробует ещё четыре
+  раза с растущими паузами. Раньше соединение оставалось закрытым.
 * Раньше после сохранения нового прокси повторная попытка подключения могла
   использовать старый маршрут. Теперь настройки сети доступны для изменения
-  до подключения. Для смены маршрута заблокируйте и разблокируйте Oblique.
+  без подключения. Для смены маршрута отключитесь от сети и закройте подключение.
   Изменения адреса нужно сохранить или отменить. Выбранный способ
   подключения виден на экране входа.
 
@@ -41,6 +47,18 @@
 * Добавлены фильтры по непрочитанным и закреплённым среди загруженных
   диалогов. При прокрутке обновление закреплений и непрочитанных оставляет
   верхний видимый чат на месте, если он сохранился в списке.
+* Сообщение отправляет Enter, а Shift+Enter начинает новую строку. В «Ввод
+  и правки» можно вернуть отправку по Ctrl+Enter. Существующие профили
+  сохраняют Ctrl+Enter, пока вы не измените выбор. Следующее сообщение можно
+  отправлять, пока предыдущее ещё готовится.
+* Щелчок по чату ставит курсор в поле сообщения. На экране блокировки курсор
+  стоит в поле фразы, а Enter открывает профиль.
+* Профиль может блокироваться сам после 1 минуты, 5 минут, 1 часа или
+  5 часов без действий. По умолчанию это выключено, потому что без
+  разблокировки Oblique не подключён и не получает сообщения. Ответ, время
+  и другие параметры черновиков остаются после любой блокировки.
+* Более ранние сообщения загружаются при прокрутке вверх. Кнопка
+  «Предыдущие сообщения» осталась для клавиатуры и повтора после ошибки.
 * По желанию можно включить переключение мест в сохранённом порядке
   через Cmd+1…9 на Mac или Ctrl+1…9 на Windows.
 * Группировка сообщений учитывает интервалы. В «Ввод и правки» можно убрать
@@ -64,9 +82,23 @@ account slots, optional switching shortcuts, current appearance exports,
 interrupted undo recovery, source-specific avatar previews and filters for
 loaded chats. Saved-set reports separate retained main settings from
 collection entries. The builds improve dialog search and the measured row index.
+Enter sends in new profiles and Shift+Enter starts a line. Existing profiles
+keep Ctrl+Enter until the choice is changed under **Ввод и правки**.
+The next message can be sent while the one before is still being prepared.
+A click on a chat puts the cursor into the message field, and Enter unlocks.
+Older messages load while scrolling up.
+The profile can lock itself after 1 minute to 5 hours without input. This is
+off by default, because a locked Oblique is not connected and gets no messages.
+Drafts keep their replies, times and other choices over a lock.
 The [benchmarks](BENCHMARKS.md) include regressions and device limitations.
 
-Lock and unlock Oblique to change the route before connecting. Proxy
+Oblique connects by itself after unlocking and after a switch of the account
+if there is a stored session. The attempt is visible and can be stopped.
+The way to the settings import closes the connection first.
+After an unverified answer or a storage error it tries four more times with
+growing pauses.
+
+Go offline and close the connection in Settings to change the route. Proxy
 edits block the connection action until saved or cancelled. This prevents
 a retry from using a different route than the one shown in settings.
 

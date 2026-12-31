@@ -25,10 +25,12 @@ mod history_reset;
 pub(crate) mod invite;
 pub(crate) mod new_channel;
 pub(crate) mod new_group;
+mod next_send;
 mod paired_drafts;
 pub(crate) mod profile;
 mod reaction_counts;
 mod reconnect;
+pub(crate) use reconnect::Reconnect as KeptChoices;
 mod retention;
 #[cfg(test)]
 mod scaling;
@@ -135,6 +137,7 @@ pub struct Timeline {
     refreshing_head: bool,
     history_request: u64,
     history_followups: u8,
+    pub(crate) older: crate::chats::older::Older,
     pub end: bool,
     pub passive: bool,
     pub restore_cursor: Option<usize>,
@@ -409,6 +412,8 @@ pub struct Model {
     pub split_pick: bool,
     pub drafts: Drafts,
     pub guard: crate::paste_guard::Guard,
+    /// The person sends with Enter alone. The settings decide in every frame.
+    pub enter_sends: bool,
     pub resume: crate::view::Resume,
     pub drafts_ready: bool,
     pub draft_changed: bool,
@@ -422,6 +427,11 @@ pub struct Model {
     pub commands: Vec<Command>,
     send_options: HashMap<PeerId, SendOptions>,
     reconnect: reconnect::Reconnect,
+    next_sends: next_send::NextSends,
+    /// The pointer has just opened this chat, and its composer comes next.
+    pub(crate) take_focus: Option<PeerId>,
+    /// It has got the focus from there, and nobody has written in it yet.
+    pub(crate) lent_focus: Option<PeerId>,
     pairs: paired_drafts::Pairs,
     pub send_requested: HashMap<PeerId, Sending>,
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
@@ -485,6 +495,7 @@ impl Model {
             secondary: None,
             split_pick: false,
             drafts: Drafts::default(),
+            enter_sends: false,
             guard: Default::default(),
             resume: Default::default(),
             drafts_ready: false,
@@ -499,6 +510,9 @@ impl Model {
             commands: vec![],
             send_options: HashMap::new(),
             reconnect: Default::default(),
+            next_sends: Default::default(),
+            take_focus: None,
+            lent_focus: None,
             pairs: Default::default(),
             send_requested: HashMap::new(),
             draft_versions: HashMap::new(),
@@ -960,6 +974,9 @@ impl Model {
             invite::PARTIAL,
             invite::ADDED,
             invite::UNREAD,
+            crate::actions::LOST,
+            crate::actions::UNKNOWN,
+            crate::paste_guard::LOST,
         ];
         for advice in Self::DOUBTS.into_iter().chain(settled) {
             if shown.contains(advice) && !message.contains(advice) {
@@ -1076,13 +1093,15 @@ impl Model {
             || !self.drafts_ready
             || self.change.is_some()
             || self.guard.pending.is_some()
-            || self.send_requested.contains_key(&peer)
             || (self.primary != Some(peer) && self.secondary != Some(peer))
             || self.composer(peer).trim().is_empty()
         {
             return;
         }
-        if !self.pair_allows_send(peer) || !self.check_restored_send(peer) {
+        if self.send_later(peer, force_silent)
+            || !self.pair_allows_send(peer)
+            || !self.check_restored_send(peer)
+        {
             return;
         }
         if self.needs_warning(peer) {
@@ -1117,6 +1136,7 @@ impl Model {
             ..selected
         };
         let text = self.composer(peer).to_owned();
+        self.next_sends.forget(peer);
         self.next_request += 1;
         let request = self.next_request;
         let reply_to = self.replies.get(&peer).copied();
@@ -1341,6 +1361,7 @@ impl Model {
                 }
             }
             self.send_requested.remove(&peer);
+            self.next_sends.staged(peer, request);
             if options.schedule_date.is_none() {
                 self.sending(peer);
             }
@@ -1371,7 +1392,14 @@ impl Model {
     }
 
     fn late_page_failure(&mut self, error: oblique_telegram::Failure) {
-        if !self.has_action_warning() {
+        use oblique_telegram::Failure;
+        if self.has_action_warning() {
+            return;
+        }
+        // A page which cannot be read says nothing about the connection.
+        if matches!(error, Failure::Protocol | Failure::Vault(_)) {
+            self.fail_action(crate::errors::network(error));
+        } else {
             self.worker_failure(error);
         }
     }
@@ -1387,6 +1415,9 @@ impl Model {
                     | Failure::Server
                     | Failure::Timeout
                     | Failure::Stopped
+                    // The worker tries again after these two as well.
+                    | Failure::Protocol
+                    | Failure::Vault(oblique_telegram::VaultError::Unavailable)
             )
         {
             // A retry can fail after a local write error or an uncertain
