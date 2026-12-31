@@ -129,6 +129,7 @@ pub struct Timeline {
     refreshing_head: bool,
     history_request: u64,
     history_followups: u8,
+    pub(crate) older: crate::chats::older::Older,
     pub end: bool,
     pub passive: bool,
     pub restore_cursor: Option<usize>,

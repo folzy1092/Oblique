@@ -15,6 +15,7 @@ pub(crate) mod indicators;
 mod markers;
 pub(crate) mod message_link;
 mod mute_menu;
+pub(crate) mod older;
 mod pending;
 pub(crate) mod poll;
 mod presence;
@@ -923,17 +924,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
     let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
-    if m.timelines.get(&peer).is_some_and(|t| !t.loading && !t.end)
-        && ui.small_button("Предыдущие сообщения").clicked()
+    if m.timelines
+        .get_mut(&peer)
+        .is_some_and(|t| older::row(ui, t, p))
     {
         m.request_history(peer);
     }
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
-    if t.loading {
-        ui.spinner();
-    }
     let highlight = egui::Id::unique(("found-row", m.scope, peer));
     let mut jump = None;
     if chat_keys::search_open(ui.ctx(), m.scope, peer) {
@@ -1028,11 +1027,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         let end = t.heights.top(index + 1);
         let initial = offset.min(end - top - 1.);
         restoring = Some((index, offset, initial));
+        // The area still remembers the shorter history. It would take the new
+        // offset for a pull past the end and let the text spring back.
+        ui.spacing_mut().scroll.kinetic.rubber_band = false;
         area = area
             .stick_to_bottom(false)
             // Large histories can round the final point up to the next row.
             .vertical_scroll_offset((top + initial).min(end.next_down()));
     }
+    let wheel = older::wheel_up(ui, ui.available_rect_before_wrap());
     let scroll = area.show_viewport(ui, |ui, viewport| {
         let n = t.rows.len();
         let base = ui.max_rect().min;
@@ -1342,6 +1345,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             t.visible_while_restoring = None;
             t.anchor = visible;
         }
+    }
+    let older = older::wanted(ui, t, &scroll, wheel);
+    if older {
+        m.request_history(peer);
     }
     if let Some(id) = reply {
         m.replies.insert(peer, id);

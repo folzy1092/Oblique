@@ -314,6 +314,13 @@ Oblique не загружает список участников и поэто�
 Он также ждёт вас после отклонённого сеанса, при несохранённой правке прокси
 и при несогласованном переносе настроек.
 
+## Старые сообщения
+
+Прокрутите историю вверх, и более ранние сообщения загрузятся сами, пока до
+начала загруженного ещё около трёх экранов. Читаемый текст остаётся на месте.
+Без прокрутки ничего не запрашивается. После ошибки и с клавиатуры используйте
+кнопку «Предыдущие сообщения» над историей.
+
 ## Быстрое переключение аккаунтов
 
 В «Настройках» можно включить клавиши **Cmd+1…9** на macOS или
@@ -572,6 +579,10 @@ Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded
 dialogs. Use **Ещё диалоги** at the end of the list when available to
 load another page.
+
+Older messages load while you scroll up in a chat, one page at a time.
+After a failure, or from the keyboard, use **Предыдущие сообщения** above
+the history.
 
 **Enter** sends and **Shift+Enter** starts a line. Under **Ввод и правки**
 you can choose Ctrl+Enter instead, so that Enter starts a line. Profiles from

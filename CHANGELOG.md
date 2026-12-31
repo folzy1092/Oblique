@@ -49,6 +49,8 @@
 * Сообщение отправляет Enter, а Shift+Enter начинает новую строку. В «Ввод
   и правки» можно вернуть отправку по Ctrl+Enter. Существующие профили
   сохраняют Ctrl+Enter, пока вы не измените выбор.
+* Более ранние сообщения загружаются при прокрутке вверх. Кнопка
+  «Предыдущие сообщения» осталась для клавиатуры и повтора после ошибки.
 * По желанию можно включить переключение мест в сохранённом порядке
   через Cmd+1…9 на Mac или Ctrl+1…9 на Windows.
 * Группировка сообщений учитывает интервалы. В «Ввод и правки» можно убрать
@@ -74,6 +76,7 @@ loaded chats. Saved-set reports separate retained main settings from
 collection entries. The builds improve dialog search and the measured row index.
 Enter sends in new profiles and Shift+Enter starts a line. Existing profiles
 keep Ctrl+Enter until the choice is changed under **Ввод и правки**.
+Older messages load while scrolling up.
 The [benchmarks](BENCHMARKS.md) include regressions and device limitations.
 
 Oblique connects by itself after unlocking and after a switch of the account
