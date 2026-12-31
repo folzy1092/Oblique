@@ -78,6 +78,7 @@ fn obtain(c: &mut Connected<'_>) -> Document {
 }
 fn request(doc: &Document, ticket: &Arc<()>) -> Command {
     Command::Download {
+        request: 7,
         document: doc.clone(),
         ticket: Arc::downgrade(ticket),
     }
@@ -571,6 +572,7 @@ async fn ranges_fail_closed_on_revocation_revision_mtime_type_tail_or_cancel() {
         let doc = c.targets.documents.get(&raw, dc()).unwrap();
         assert!(
             c.command(Command::Download {
+                request: 7,
                 document: doc,
                 ticket
             })
@@ -584,4 +586,131 @@ async fn ranges_fail_closed_on_revocation_revision_mtime_type_tail_or_cancel() {
         );
         assert!(events.try_recv().is_err());
     }
+}
+
+/// Every answer of the scripted server takes `delay` of the paused clock.
+/// Returns the events of the command and of a history request after it.
+/// The worker may connect only once.
+pub(super) async fn slow_server(
+    delay: Duration,
+    raw: t::Message,
+    size: usize,
+    command: impl FnOnce(&crate::Message) -> Command,
+) -> Vec<Event> {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    drop(authorized_fixture(&a, scripted(vec![])).await);
+    let (tx, commands) = mpsc::channel(8);
+    let mut started = false;
+    let worker = a.run_with_transport(commands, move |session, _, _| {
+        assert!(!std::mem::replace(&mut started, true), "a reconnect");
+        let page = rows(Some(raw.clone()));
+        let mut wire = Wire::fixture_active(
+            session,
+            Box::new(
+                move |call| match u32::from_le_bytes(call[..4].try_into().unwrap()) {
+                    f::users::GetUsers::CONSTRUCTOR_ID => Ok(vec![user(5, true)].to_bytes()),
+                    f::updates::GetDifference::CONSTRUCTOR_ID => {
+                        Ok(e::updates::Difference::Empty(t::updates::DifferenceEmpty {
+                            date: 6,
+                            seq: 3,
+                        })
+                        .to_bytes())
+                    }
+                    HISTORY | ROW => Ok(page.clone()),
+                    USER => Ok(full(false)),
+                    FILE => {
+                        let part = f::upload::GetFile::from_boxed_bytes(&call).unwrap();
+                        let left = size - part.offset as usize;
+                        Ok(bytes(&vec![b'x'; left.min(RANGE)]))
+                    }
+                    _ => panic!("unexpected RPC"),
+                },
+            ),
+        );
+        wire.delay = delay;
+        wire
+    });
+    let ui = async move {
+        let send = |observed, command| {
+            let dispatch = Dispatch {
+                observed,
+                ..disconnected(command)
+            };
+            tx.try_send(dispatch).unwrap();
+        };
+        let history = |request| Command::History {
+            request,
+            peer: PeerId(6),
+            before: None,
+        };
+        send(0, Command::Connect);
+        while !matches!(events.recv().await, Some(Event::Auth(Auth::Authorized))) {}
+        send(1, history(1));
+        let row = loop {
+            if let Event::History { mut messages, .. } = events.recv().await.unwrap() {
+                break messages.remove(0);
+            }
+        };
+        send(1, command(&row));
+        send(1, history(2));
+        let mut seen = vec![];
+        loop {
+            let event = events.recv().await.unwrap();
+            let done = matches!(event, Event::History { request: 2, .. });
+            seen.push(event);
+            if done {
+                return seen;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        seen = ui => seen,
+        result = worker => panic!("the worker stopped: {result:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_server_delays_a_file_and_never_ends_the_session() {
+    let size = 4 * RANGE;
+    for (millis, arrives) in [(1_200, true), (2_600, true), (3_200, false)] {
+        let consent = Arc::new(());
+        let row = ranged_message(size, 1);
+        let seen = slow_server(Duration::from_millis(millis), row, size, |row| {
+            request(row.document.as_ref().unwrap(), &consent)
+        })
+        .await;
+        match seen.as_slice() {
+            [Event::Downloaded { bytes, .. }, Event::History { .. }] => {
+                assert!(arrives && bytes.len() == size);
+            }
+            [
+                Event::DownloadFailed {
+                    request: 7,
+                    error: Failure::Slow,
+                },
+                Event::History { .. },
+            ] => assert!(!arrives),
+            _ => panic!("{millis} ms: {} events", seen.len()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_full_table_forgets_the_file_seen_longest_ago() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let file = |id: i32| -> e::Message {
+        let mut row = message(dc(), 1);
+        row.id = id;
+        row.into()
+    };
+    for id in 1..=2048 {
+        c.targets.observe(&file(id), 5).unwrap();
+    }
+    // The first one is on the screen again.
+    c.targets.observe(&file(1), 5).unwrap();
+    c.targets.observe(&file(2049), 5).unwrap();
+    let known = |id| c.targets.documents.get(&file(id), dc()).is_some();
+    assert!(known(1) && !known(2) && (3..=2049).all(known));
 }

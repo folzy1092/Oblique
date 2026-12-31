@@ -12,6 +12,52 @@ fn selection(request: u64, ticket: &Arc<()>) -> Command {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_slow_check_is_refused_and_never_ends_the_session() {
+    for (seconds, passes) in [(5, true), (7, false)] {
+        let consent = Arc::new(());
+        let ticket = Arc::downgrade(&consent);
+        let seen = documents::slow_server(Duration::from_secs(seconds), text(11), 0, |row| {
+            Command::CheckShot {
+                request: 7,
+                rows: vec![row.clone()],
+                ticket,
+            }
+        })
+        .await;
+        match seen.as_slice() {
+            [
+                Event::ShotChecked { request: 7, result },
+                Event::History { .. },
+            ] => {
+                assert_eq!(*result, if passes { Ok(()) } else { Err(Failure::Slow) });
+            }
+            _ => panic!("{seconds} s: {} events", seen.len()),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_silence_counts_as_a_broken_connection() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let raw = batch(vec![text(11), text(12)]);
+    let answer = move |call: Vec<u8>| match u32::from_le_bytes(call[..4].try_into().unwrap()) {
+        USER => Ok(documents::full(false)),
+        ROWS => Ok(raw.clone()),
+        _ => panic!("unexpected RPC"),
+    };
+    let mut c = authorized_fixture(&a, Box::new(answer)).await;
+    let consent = Arc::new(());
+    for (seconds, expected) in [
+        (5, Ok(())),
+        (7, Err(Failure::Slow)),
+        (13, Err(Failure::Timeout)),
+    ] {
+        c.wire.delay = Duration::from_secs(seconds);
+        assert_eq!(c.command(selection(1, &consent)).await, expected);
+    }
+}
+
 pub(super) fn batch(rows: Vec<t::Message>) -> Vec<u8> {
     e::messages::Messages::Messages(t::messages::Messages {
         messages: rows.into_iter().map(Into::into).collect(),

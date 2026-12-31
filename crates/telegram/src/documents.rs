@@ -16,6 +16,9 @@ use zeroize::Zeroizing;
 
 const LIMIT: i32 = transfer_plan::MAX_BYTES as i32;
 const MAX_SELECTIONS: usize = 2048;
+/// The largest file takes fourteen requests in a row. Other commands of the
+/// account wait for them, so stop before the 45 seconds of the desktop.
+const LONGEST: Duration = Duration::from_secs(40);
 type Key = (PeerId, MessageId);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -238,7 +241,11 @@ fn metadata(m: &t::Message, owner: i64) -> Option<(Metadata, &t::Document)> {
 }
 
 #[derive(Default)]
-pub(crate) struct Selections(HashMap<Key, Document>);
+pub(crate) struct Selections {
+    /// Each file with the time it was last seen, counted in files.
+    files: HashMap<Key, (u64, Document)>,
+    seen: u64,
+}
 
 impl Selections {
     pub(crate) fn observe(&mut self, raw: &e::Message, owner: i64) {
@@ -250,21 +257,31 @@ impl Selections {
         {
             // Overlapping history pages and search results may repeat the
             // current document. Preserve the displayed revision in that case.
-            if self.0.get(&key).is_some_and(|doc| doc.0.as_ref() == &meta) {
+            self.seen += 1;
+            if let Some((last, doc)) = self.files.get_mut(&key)
+                && doc.0.as_ref() == &meta
+            {
+                *last = self.seen;
                 return;
             }
-            if self.0.len() == MAX_SELECTIONS {
-                self.0.clear();
+            // The one that left the screen longest ago.
+            if self.files.len() == MAX_SELECTIONS
+                && !self.files.contains_key(&key)
+                && let Some(oldest) = self.files.iter().min_by_key(|(_, (last, _))| *last)
+            {
+                let oldest = *oldest.0;
+                self.files.remove(&oldest);
             }
-            self.0.insert(key, Document(Arc::new(meta)));
+            self.files
+                .insert(key, (self.seen, Document(Arc::new(meta))));
         } else {
-            self.0.remove(&key);
+            self.files.remove(&key);
         }
     }
 
     pub(crate) fn deleted(&mut self, peer: Option<PeerId>, ids: &[i32]) {
         let ids: HashSet<_> = ids.iter().copied().collect();
-        self.0
+        self.files
             .retain(|(p, id), _| peer.is_some_and(|peer| *p != peer) || !ids.contains(&id.0));
     }
 
@@ -272,10 +289,13 @@ impl Selections {
         let (Some(e::Peer::User(u)), id) = chats::row_key(raw) else {
             return None;
         };
-        self.0
-            .get(&(PeerId(u.user_id), MessageId(id)))
+        self.known(&(PeerId(u.user_id), MessageId(id)))
             .filter(|d| d.0.dc == dc)
             .cloned()
+    }
+
+    fn known(&self, key: &Key) -> Option<&Document> {
+        self.files.get(key).map(|(_, doc)| doc)
     }
 
     pub(crate) async fn download(
@@ -285,7 +305,7 @@ impl Selections {
         ticket: &Weak<()>,
     ) -> Result<Event, Failure> {
         let expected = doc.0.as_ref();
-        if self.0.get(&expected.key) != Some(doc)
+        if self.known(&expected.key) != Some(doc)
             || wire.session.owner()? != Some(expected.owner)
             || wire.session.home_dc_id()? != expected.dc
         {
@@ -293,9 +313,7 @@ impl Selections {
         }
         // One bounded transfer on the existing account queue. No retries,
         // authorization export, cross-DC migration, or parallel sender.
-        let bytes = tokio::time::timeout(Duration::from_secs(15), fetch(wire, expected, ticket))
-            .await
-            .map_err(|_| Failure::Timeout)??;
+        let bytes = wire.within(LONGEST, fetch(wire, expected, ticket)).await?;
         Ok(Event::Downloaded {
             document: doc.clone(),
             ticket: ticket.clone(),

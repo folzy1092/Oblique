@@ -1,13 +1,18 @@
 //! A single explicit text export. This entry point has no session access.
 //! The destination comes from a native picker, never a remote file name.
-use crate::{Error, export::publish_bytes_if};
+use crate::{
+    Error,
+    export::{check_destination, publish_bytes_if},
+};
 use std::path::Path;
 
-pub fn export_text_attachment(
-    path: &Path,
-    bytes: &[u8],
-    allowed: impl Fn() -> bool,
-) -> Result<(), Error> {
+/// Everything about the destination that is known before the download.
+pub fn check_text_destination(path: &Path) -> Result<(), Error> {
+    plain_name(path)?;
+    check_destination(path, "txt")
+}
+
+fn plain_name(path: &Path) -> Result<(), Error> {
     if !path.is_absolute()
         || !path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
             !s.is_empty()
@@ -19,6 +24,15 @@ pub fn export_text_attachment(
     {
         return Err(Error::UnsafePath);
     }
+    Ok(())
+}
+
+pub fn export_text_attachment(
+    path: &Path,
+    bytes: &[u8],
+    allowed: impl Fn() -> bool,
+) -> Result<(), Error> {
+    plain_name(path)?;
     if bytes.len() > 256 * 1024 {
         return Err(Error::TooLarge);
     }
@@ -55,7 +69,10 @@ mod tests {
             "bad\u{202e}.txt",
             "a.js.txt",
         ] {
-            assert!(export_text_attachment(&root.join(bad), b"one", || true).is_err());
+            let bad = root.join(bad);
+            let refusal = export_text_attachment(&bad, b"one", || true);
+            assert!(refusal.is_err());
+            assert_eq!(check_text_destination(&bad), refusal);
         }
         for bad in [b"".as_slice(), &[0xff], &[0], &vec![0; 256 * 1024 + 1]] {
             assert!(export_text_attachment(&path, bad, || true).is_err());
@@ -66,7 +83,14 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         let text = "Строка 1\nСтрока 2\n";
+        assert_eq!(check_text_destination(&path), Ok(()));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         export_text_attachment(&path, text.as_bytes(), || true).unwrap();
+        assert_eq!(check_text_destination(&path), Err(Error::ExportExists));
+        assert_eq!(
+            check_text_destination(&root.join("нет/Заметки.txt")),
+            Err(Error::Missing)
+        );
         assert_eq!(
             export_text_attachment(&path, b"two", || true),
             Err(Error::ExportExists)
@@ -77,6 +101,7 @@ mod tests {
             let link = root.join("folder");
             std::os::unix::fs::symlink(&root, &link).unwrap();
             assert!(export_text_attachment(&link.join("second.txt"), b"two", || true).is_err());
+            assert!(check_text_destination(&link.join("second.txt")).is_err());
             assert!(!root.join("second.txt").exists());
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(

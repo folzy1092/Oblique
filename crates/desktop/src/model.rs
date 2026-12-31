@@ -837,6 +837,21 @@ impl Model {
         request
     }
 
+    pub(crate) fn download(
+        &mut self,
+        document: oblique_telegram::Document,
+        ticket: std::sync::Weak<()>,
+    ) -> u64 {
+        self.next_request += 1;
+        let request = self.next_request;
+        self.commands.push(Command::Download {
+            request,
+            document,
+            ticket,
+        });
+        request
+    }
+
     pub fn send_options(&self, peer: PeerId) -> SendOptions {
         self.send_options.get(&peer).copied().unwrap_or_default()
     }
@@ -1542,6 +1557,9 @@ impl Model {
                 ticket,
                 bytes,
             } => crate::attachment::received(self, document, ticket, bytes),
+            Event::DownloadFailed { request, error } => {
+                crate::attachment::failed(self, request, error)
+            }
             Event::Message(m) | Event::RecoveredMessage(m) => {
                 if (recovered || !m.edited) && self.recent.removed(m.peer, m.id) {
                     return;
