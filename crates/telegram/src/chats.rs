@@ -511,7 +511,6 @@ pub(crate) fn project_dialogs(
             kind,
             has_unread_mention: mention,
             activity: (dialog.top_message > 0 && date > 0).then_some((dialog.top_message, date)),
-            stale: false,
         });
         result.push(Dialog {
             peer,

@@ -10,6 +10,7 @@ use zeroize::Zeroize;
 
 pub(crate) mod contacts;
 mod deleted;
+pub(crate) mod dialog_order;
 mod find;
 pub(crate) mod folders;
 pub(crate) use find::Find;
@@ -331,6 +332,8 @@ struct DialogAnchor {
     peer: PeerId,
     row: usize,
     within: f32,
+    /// How many rows below the top of the view it was.
+    above: usize,
 }
 
 pub struct Model {
@@ -595,6 +598,7 @@ impl Model {
             peer: self.dialogs[i].peer,
             row,
             within: offset - row as f32 * stride,
+            above: 0,
         });
     }
     pub fn shifted_dialog_offset(&self, stride: f32) -> Option<f32> {
@@ -602,14 +606,14 @@ impl Model {
         // Leave wheel, drag and momentum scrolling alone on ordinary frames.
         if self
             .filtered
-            .get(anchor.row)
+            .get(anchor.row + anchor.above)
             .is_some_and(|&i| self.dialogs[i].peer == anchor.peer)
         {
             return None;
         }
         let index = self.indices.get(&anchor.peer)?;
         let row = self.filtered_position(*index)?;
-        Some(row as f32 * stride + anchor.within)
+        Some(row.saturating_sub(anchor.above) as f32 * stride + anchor.within)
     }
     pub(crate) fn filtered_position(&self, index: usize) -> Option<usize> {
         if self.folders.custom(self.scope) {
@@ -742,6 +746,10 @@ impl Model {
             pinned |= dialog.pinned;
             self.indices.insert(dialog.peer, self.dialogs.len());
             self.dialogs.push(dialog);
+        }
+        let page = self.dialogs[start..].iter();
+        if let Some(newest) = page.filter_map(|d| self.folders.date(d.peer)).max() {
+            self.folders.page_reaches(newest);
         }
         let full = self.dialogs.len() + found.len() == MAX_DIALOGS;
         self.pages[usize::from(archived)] = if !more || full {
@@ -1190,6 +1198,9 @@ impl Model {
                 }
             }
             self.send_requested.remove(&peer);
+            if options.schedule_date.is_none() {
+                self.sending(peer);
+            }
         }
         self.pending.push(Pending {
             options,
@@ -1514,15 +1525,7 @@ impl Model {
                 metadata,
             } => self.receive_folders(ticket, result, metadata),
             Event::FolderChats { ticket, result } => self.receive_folder_chats(ticket, result),
-            Event::FolderMetadata(metadata) => {
-                if metadata
-                    .iter()
-                    .any(|row| row.stale && !self.folders.is_stale(row.peer))
-                {
-                    self.folders.plan.hurry();
-                }
-                self.learn_folder_facts(metadata);
-            }
+            Event::FolderMetadata(metadata) => self.learn_folder_facts(metadata),
             Event::FoldersInvalidated => self.folders.plan.outdated(),
             Event::NotifyDefaults(defaults) => {
                 let known = |d: NotifyDefaults| [d.users, d.groups, d.channels];
@@ -1709,15 +1712,23 @@ impl Model {
                 }
             }
             Event::DialogPinned { peer, pinned } => {
-                if let Some(&i) = self.indices.get(&peer) {
+                if let Some(&i) = self.indices.get(&peer)
+                    && (pinned || self.dialogs[i].pinned)
+                {
+                    self.hold_view(|moving| moving == peer);
                     self.dialogs[i].pinned = pinned;
+                    // The newest pin is the first one, as in MawGram.
+                    self.dialogs[..=i].rotate_right(1);
+                    self.folders.order.happened(peer, None);
                     self.reorder();
                 }
             }
+            Event::PinnedOrder { archived, peers } => self.pinned_in_order(archived, &peers),
             Event::Archived { peer, archived } => {
                 if let Some(&i) = self.indices.get(&peer)
                     && self.dialogs[i].archived != archived
                 {
+                    self.folders.order.happened(peer, None);
                     self.dialogs[i].archived = archived;
                     self.dialogs[i].pinned = false;
                     self.reorder();
@@ -1743,6 +1754,9 @@ impl Model {
                     self.typing.apply(m.peer, false, now, now);
                 }
                 self.count_incoming(&m, recovered);
+                if recovered || !m.edited {
+                    self.arrived(m.peer, m.id, m.date);
+                }
                 self.update_preview(&m);
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
                     t.remove_matches(|r| r.id == m.id);
@@ -1829,6 +1843,7 @@ impl Model {
                     // A live projection at the same ID may already include an edit.
                     if self.dialog(peer).is_some_and(|d| d.top_message.0 < id.0) {
                         self.update_preview(&message);
+                        self.sending(peer);
                     }
                     if !self.group_unavailable(peer)
                         && let Some(t) = self.timelines.get_mut(&peer)
@@ -1844,6 +1859,10 @@ impl Model {
                 date,
                 byline,
             } => {
+                // The chat may be ordered by it without a loaded timeline.
+                if self.dialog(peer).is_some_and(|d| d.top_message == id) {
+                    self.arrived(peer, id, date);
+                }
                 // Complete only the row that `Sent` created. A projection that
                 // came first has its own date and may include an edit.
                 if let Some(t) = self.timelines.get_mut(&peer)
@@ -1856,7 +1875,13 @@ impl Model {
                     row.byline = byline;
                 }
             }
-            Event::Aborted(id) => self.pending.retain(|p| p.id != id),
+            Event::Aborted(id) => {
+                if let Some(i) = self.pending.iter().position(|p| p.id == id) {
+                    let peer = self.pending.remove(i).peer;
+                    // It had moved its chat up.
+                    self.folders.order.outdated.insert(peer);
+                }
+            }
         }
         self.restore_view();
         self.trim_timelines();
@@ -2862,7 +2887,7 @@ mod tests {
         );
         assert!(m.filtered.is_empty());
         m.select_folder(false);
-        assert_eq!(m.filtered, [m.indices[&PeerId(2)], m.indices[&PeerId(1)]]);
+        assert_eq!(m.filtered, [m.indices[&PeerId(1)], m.indices[&PeerId(2)]]);
         m.set_dialog_filter(DialogFilter::All);
         assert_eq!(m.filtered.len(), 4);
         assert!(m.commands.is_empty());
@@ -3079,7 +3104,7 @@ mod tests {
         assert!(!m.dialog(peer).unwrap().archived);
         m.ingest(m.scope, Event::DialogPinned { peer, pinned: true });
         assert!(m.dialog(peer).unwrap().pinned);
-        assert_eq!(m.dialogs[1].peer, peer);
+        assert_eq!(m.dialogs[0].peer, peer);
         m.ingest(
             m.scope,
             Event::Archived {

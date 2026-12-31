@@ -16,7 +16,7 @@ ROUTES = {
         auth.logOut updates.getDifference updates.getChannelDifference
         updateNewMessage updateNewChannelMessage updateEditMessage updateEditChannelMessage
         updateDeleteMessages updateDeleteChannelMessages updateMessageID
-        updateDialogPinned updateFolderPeers
+        updateDialogPinned updatePinnedDialogs updateFolderPeers
     """,
     "calls.rs": """
         updatePhoneCall phoneCallRequested phoneCallWaiting phoneCallAccepted

@@ -326,6 +326,7 @@ impl Model {
             }
             self.revoke_unavailable(&mut dialog);
             self.contacts.apart.insert(dialog.peer);
+            self.folders.order.listed(dialog.peer);
             self.indices.insert(dialog.peer, self.dialogs.len());
             self.dialogs.push(dialog);
         }
@@ -348,7 +349,8 @@ impl Model {
                     return false;
                 }
                 if !row.pinned {
-                    return true;
+                    // Its date may have given it a place already.
+                    return !self.folders.order.is_placed(row.peer);
                 }
                 // The pins have numbers, so this one stays unless the page
                 // itself brings their order. Listed otherwise, it waits no more.

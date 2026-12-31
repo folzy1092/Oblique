@@ -93,7 +93,8 @@ pub struct DialogFacts {
     /// this value; the default represents server truth, not a local guess.
     pub read: Option<bool>,
     pub has_unread_mention: Option<bool>,
-    /// The last known date of its top message, never a local clock guess.
+    /// What orders the chat: the date of its last message, also after that
+    /// has been deleted, or the time at which the user's own one was sent.
     pub activity_date: Option<i32>,
 }
 
@@ -672,11 +673,10 @@ pub struct DialogMetadata {
     pub peer: PeerId,
     pub kind: Kind,
     pub has_unread_mention: Option<bool>,
-    /// (top message ID, authoritative Unix second), not a message body. The
-    /// last known one stays until a newer one or Telegram's own answer.
+    /// (top message ID, authoritative Unix second), not a message body. After
+    /// a loss, as with the kind of a person, only Telegram's own answer can
+    /// tell it again.
     pub activity: Option<(i32, i32)>,
-    /// Something has changed which only Telegram's own answer can tell.
-    pub stale: bool,
 }
 
 #[derive(Default)]
@@ -724,12 +724,12 @@ impl MetadataCache {
         for row in self.rows.values_mut() {
             if peer.is_none_or(|peer| peer == row.peer) {
                 row.has_unread_mention = None;
-                row.stale = true;
+                row.activity = None;
             }
         }
     }
 
-    /// Telegram's own answer about these chats replaces what was known. An
+    /// Telegram's own answer about these chats replaces what was known, but an
     /// incomplete person or a missing message says nothing.
     pub(crate) fn answered(&mut self, rows: Vec<DialogMetadata>) -> Vec<DialogMetadata> {
         let mut fresh = Vec::with_capacity(rows.len());
@@ -774,7 +774,6 @@ impl MetadataCache {
             }
         }
         let mut changed = HashSet::new();
-        let mut stale = HashSet::new();
         let mut clear = HashSet::new();
         let mut clear_nonchannel = false;
         let mut deleted_nonchannel = HashSet::new();
@@ -784,14 +783,15 @@ impl MetadataCache {
             use e::Update::*;
             match update {
                 DialogFilter(_) | DialogFilterOrder(_) | DialogFilters => filters_changed = true,
-                User(u) if !user_kinds.contains_key(&PeerId(u.user_id)) => {
-                    stale.insert(PeerId(u.user_id));
+                // Without the person itself nobody knows what has changed.
+                User(u) => {
+                    let peer = PeerId(u.user_id);
+                    user_kinds.entry(peer).or_insert(Kind::Unknown);
                 }
                 PeerSettings(u) => {
-                    if let e::Peer::User(user) = &u.peer
-                        && !user_kinds.contains_key(&PeerId(user.user_id))
-                    {
-                        stale.insert(PeerId(user.user_id));
+                    if let e::Peer::User(user) = &u.peer {
+                        let peer = PeerId(user.user_id);
+                        user_kinds.entry(peer).or_insert(Kind::Unknown);
                     }
                 }
                 ReadMessagesContents(_) => clear_nonchannel = true,
@@ -821,10 +821,11 @@ impl MetadataCache {
                 DeleteChannelMessages(u) => {
                     if let Some(peer) = metadata_channel(u.channel_id) {
                         clear.insert(peer);
-                        if let Some(row) = self.rows.get(&peer)
+                        if let Some(row) = self.rows.get_mut(&peer)
                             && row.activity.is_some_and(|(id, _)| u.messages.contains(&id))
                         {
-                            stale.insert(peer);
+                            row.activity = None;
+                            changed.insert(peer);
                         }
                     }
                 }
@@ -840,9 +841,7 @@ impl MetadataCache {
             }
         }
         for (peer, kind) in user_kinds {
-            if kind == Kind::Unknown {
-                stale.insert(peer);
-            } else if let Some(row) = self.rows.get_mut(&peer)
+            if let Some(row) = self.rows.get_mut(&peer)
                 && row.kind != kind
             {
                 row.kind = kind;
@@ -862,14 +861,9 @@ impl MetadataCache {
                 if row.activity.is_some_and(|(id, _)| {
                     clear_nonchannel_activity || deleted_nonchannel.contains(&id)
                 }) {
-                    stale.insert(row.peer);
+                    row.activity = None;
+                    changed.insert(row.peer);
                 }
-            }
-        }
-        for peer in stale {
-            if let Some(row) = self.rows.get_mut(&peer) {
-                row.stale = true;
-                changed.insert(peer);
             }
         }
         for peer in clear {
@@ -1000,7 +994,6 @@ mod history_gap_tests {
             kind: Kind::Contact,
             has_unread_mention: Some(false),
             activity: Some((20, 100)),
-            stale: false,
         };
         let mut cache = MetadataCache::default();
         cache.page(vec![row]);
@@ -1026,7 +1019,7 @@ mod history_gap_tests {
         assert_eq!(cache.rows.len(), 1);
     }
     #[test]
-    fn a_gap_only_marks_the_dates_until_telegram_answers() {
+    fn a_gap_loses_the_dates_of_its_chats_until_telegram_answers() {
         let a = PeerId(-1_000_000_000_007);
         let b = PeerId(2);
         let row = |peer| DialogMetadata {
@@ -1034,20 +1027,19 @@ mod history_gap_tests {
             kind: Kind::Contact,
             has_unread_mention: Some(true),
             activity: Some((20, 100)),
-            stale: false,
         };
-        let old = |peer| DialogMetadata {
+        let lost = |peer| DialogMetadata {
             has_unread_mention: None,
-            stale: true,
+            activity: None,
             ..row(peer)
         };
         let mut cache = MetadataCache::default();
         cache.page(vec![row(a), row(b)]);
         cache.history_reset(Some(a));
-        assert!(cache.rows[&a] == old(a) && cache.rows[&b] == row(b));
+        assert!(cache.rows[&a] == lost(a) && cache.rows[&b] == row(b));
         // A repeated initial page cannot manufacture fresh evidence.
         assert!(cache.page(vec![row(a)]).is_empty());
-        assert!(cache.rows[&a] == old(a));
+        assert!(cache.rows[&a] == lost(a));
         // The answer may name an older message, and an incomplete one says
         // nothing about the kind and the date.
         let answer = DialogMetadata {
@@ -1069,7 +1061,7 @@ mod history_gap_tests {
         }]);
         assert_eq!(cache.rows[&a].activity, Some((19, 90)));
         cache.history_reset(None);
-        assert!(cache.rows.values().all(|r| r.stale));
+        assert!(cache.rows.values().all(|r| *r == lost(r.peer)));
         assert_eq!(cache.rows.len(), 2);
     }
 }

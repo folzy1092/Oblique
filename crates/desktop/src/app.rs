@@ -2235,7 +2235,10 @@ impl eframe::App for App {
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.model.request_notify_defaults();
-        self.model.request_folders(&ctx);
+        self.model.request_folders();
+        if let Some(wait) = self.model.folders_due() {
+            ctx.request_repaint_after(wait);
+        }
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);
@@ -2274,6 +2277,7 @@ mod tests {
 
     mod account_keys;
     mod contacts;
+    mod dialog_order;
     mod login;
     mod migration_layout;
     mod network;

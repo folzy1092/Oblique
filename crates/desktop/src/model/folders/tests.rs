@@ -63,6 +63,20 @@ fn the_folders_are_read_once_after_the_first_chats_of_a_connection() {
 }
 
 #[test]
+fn a_refusal_also_delays_the_reading_of_lost_dates() {
+    let mut m = model();
+    let start = Instant::now();
+    let ticket = asked(&mut m, start).unwrap();
+    m.folders.order.outdated.insert(PeerId(2));
+    assert!(asked(&mut m, start).is_none());
+    answer(&mut m, ticket, Err(Failure::Server));
+    for second in 0..60 {
+        assert!(asked(&mut m, start + Duration::from_secs(second)).is_none());
+    }
+    assert!(asked(&mut m, start + Duration::from_secs(70)).is_some());
+}
+
+#[test]
 fn a_refused_reading_is_repeated_later_and_only_twice() {
     let mut m = model();
     let minute = Duration::from_secs(60);
@@ -139,7 +153,6 @@ mod open {
             kind: Kind::Contact,
             has_unread_mention: Some(false),
             activity: Some((20, date)),
-            stale: false,
         }
     }
 
@@ -165,6 +178,17 @@ mod open {
         m
     }
 
+    /// Another person, but not whether it is a contact.
+    fn unsure(m: &mut Model, peer: i64) {
+        let peer = PeerId(peer);
+        let unknown = DialogMetadata {
+            kind: Kind::Unknown,
+            ..fact(peer, 1)
+        };
+        m.insert_found(vec![row(peer, false)]);
+        m.ingest(SCOPE, Event::FolderMetadata(vec![unknown]));
+    }
+
     fn folder(rules: Rules) -> FolderSet {
         lab_folders(&[("Папка", &[], rules)])
     }
@@ -182,6 +206,7 @@ mod open {
     }
 
     fn numbers(m: &mut Model) -> Vec<i64> {
+        m.apply_dialog_order();
         m.prepare_folder_frame();
         shown(m).iter().map(|peer| peer.0).collect()
     }
@@ -204,6 +229,14 @@ mod open {
         m.prepare_folder_frame();
     }
 
+    /// The last message of the chat is deleted.
+    fn lost(peer: i64) -> Event {
+        Event::FolderMetadata(vec![DialogMetadata {
+            activity: None,
+            ..fact(PeerId(peer), 0)
+        }])
+    }
+
     /// The first chat becomes another one, for example a group.
     fn replace_first(m: &mut Model, peer: PeerId, group: GroupInfo) {
         let index = m.indices.remove(&m.dialogs[0].peer).unwrap();
@@ -218,8 +251,9 @@ mod open {
         let ctx = Context::default();
         let mut s = crate::profile::Settings::default();
         let mut result = Default::default();
-        for _ in 0..4 {
+        for second in 0..6 {
             let input = RawInput {
+                time: Some(f64::from(second)),
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))),
                 focused: true,
                 ..Default::default()
@@ -364,24 +398,95 @@ mod open {
     }
 
     #[test]
+    fn many_uncertain_chats_take_turns_and_a_mute_is_no_reason_to_ask() {
+        let mut m = people(3);
+        for peer in 1_001..=1_150 {
+            unsure(&mut m, peer);
+        }
+        let index = m.indices[&PeerId(3)];
+        m.dialogs[index].mute = DialogMute::Explicit(MuteSetting::Forever);
+        // A setting does not come with the chat itself.
+        let index = m.indices[&PeerId(1)];
+        m.dialogs[index].mute = DialogMute::Unknown;
+        let audible = Rules {
+            exclude_muted: true,
+            ..PEOPLE
+        };
+        open(&mut m, folder(audible), 2);
+        assert_eq!(m.folders.unknown, 151);
+        // The other lists depend on the last messages too, but can wait.
+        m.ingest(SCOPE, lost(3));
+        let start = Instant::now();
+        let mut read = vec![];
+        for second in 0..16 {
+            let now = start + Duration::from_secs(second);
+            if let Some((ticket, peers)) = asked_chats(&mut m, now) {
+                read.extend(peers.into_iter().map(|peer| peer.0));
+                answer_chats(&mut m, ticket, Ok(Default::default()));
+            }
+        }
+        read.sort_unstable();
+        let all: Vec<_> = std::iter::once(3).chain(1_001..=1_150).collect();
+        assert_eq!(read, all, "each of them once");
+    }
+
+    /// The order of the common list needs the date of every last message.
+    #[test]
+    fn a_lost_last_message_is_read_again_but_not_for_ever() {
+        let mut m = people(4);
+        let start = Instant::now();
+        let ticket = asked(&mut m, start).unwrap();
+        answer(&mut m, ticket, Ok(lab_folders(&[])));
+        assert_eq!(m.folders_due(), None);
+        let mut times = vec![];
+        let mut watch = |m: &mut Model, seconds: std::ops::Range<u64>, emptied| {
+            times.clear();
+            for second in seconds {
+                let now = start + Duration::from_secs(second);
+                if let Some((ticket, peers)) = asked_chats(m, now) {
+                    assert_eq!(peers, [PeerId(2)]);
+                    times.push(second);
+                    let nothing = DialogMetadata {
+                        activity: None,
+                        ..fact(PeerId(2), 0)
+                    };
+                    let facts = if emptied { vec![nothing] } else { vec![] };
+                    answer_chats(m, ticket, Ok((vec![], facts)));
+                }
+            }
+            times.clone()
+        };
+        assert!(watch(&mut m, 0..100, true).is_empty());
+        // The chat has been emptied, or Telegram leaves it out.
+        for (start, emptied) in [(100, true), (10_000, false)] {
+            m.ingest(SCOPE, lost(2));
+            assert_eq!(watch(&mut m, start..start + 9_000, emptied), [start + 5]);
+            assert_eq!(numbers(&mut m), [1, 2, 3, 4]);
+        }
+        // The next loss is a new one, and an idle window wakes up for it.
+        m.ingest(SCOPE, lost(2));
+        assert_eq!(watch(&mut m, 20_000..20_010, true), [20_005]);
+        m.ingest(SCOPE, lost(2));
+        assert!(asked_chats(&mut m, Instant::now()).is_none());
+        assert!(m.folders_due().unwrap() <= REVISIT);
+    }
+
+    #[test]
     fn a_new_doubt_does_not_wait_as_long_as_the_old_ones() {
         for gap in [false, true] {
             let mut m = people(3);
-            let doubtful = |peer| DialogMetadata {
-                stale: true,
-                ..fact(PeerId(peer), 900_000)
-            };
-            m.ingest(SCOPE, Event::FolderMetadata(vec![doubtful(1)]));
+            unsure(&mut m, 4);
             open(&mut m, folder(PEOPLE), 2);
+            assert_eq!(m.folders.unknown, 1);
             let start = Instant::now();
             let mut times = vec![];
-            for second in 0..70 {
+            for second in 0..60 {
                 if second == 40 {
                     let peer = Some(PeerId(2));
                     let event = if gap {
                         Event::HistoryReset { peer }
                     } else {
-                        Event::FolderMetadata(vec![doubtful(2)])
+                        lost(2)
                     };
                     m.ingest(SCOPE, event);
                     m.prepare_folder_frame();
@@ -392,34 +497,48 @@ mod open {
                     answer_chats(&mut m, ticket, Ok(Default::default()));
                 }
             }
-            assert_eq!(times, [5, 15, 35, 40, 50]);
+            assert_eq!(times, [5, 15, 35, 45, 55]);
         }
     }
 
     #[test]
-    fn a_quiet_window_wakes_up_for_the_next_request() {
-        use eframe::egui::{Context, RawInput, ViewportId};
-        let sleep = |m: &mut Model| {
-            let ctx = Context::default();
-            let mut delay = Duration::ZERO;
-            for _ in 0..4 {
-                let mut frame = ctx.run_ui(RawInput::default(), |ui| m.request_folders(ui.ctx()));
-                frame.textures_delta.clear();
-                delay = frame.viewport_output[&ViewportId::ROOT].repaint_delay;
-            }
-            delay
-        };
-        let mut m = people(3);
+    fn a_person_who_may_have_changed_stays_until_telegram_tells() {
+        let mut m = people(2);
         open(&mut m, folder(PEOPLE), 2);
-        assert_eq!(sleep(&mut m), Duration::MAX);
-        let known = DialogMetadata {
-            stale: true,
-            ..fact(PeerId(1), 1)
+        let peer = PeerId(1);
+        let unsure = DialogMetadata {
+            kind: Kind::Unknown,
+            ..fact(peer, 899_999)
         };
-        m.ingest(SCOPE, Event::FolderMetadata(vec![known]));
-        m.prepare_folder_frame();
-        assert!(sleep(&mut m) <= REVISIT);
-        assert!(m.commands.is_empty());
+        m.ingest(SCOPE, Event::FolderMetadata(vec![unsure]));
+        assert_eq!(numbers(&mut m), [1, 2]);
+        let now = Instant::now();
+        assert!(asked_chats(&mut m, now).is_none());
+        let (ticket, peers) = asked_chats(&mut m, now + REVISIT).unwrap();
+        assert_eq!(peers, [peer]);
+        let stranger = DialogMetadata {
+            kind: Kind::NonContact,
+            ..unsure
+        };
+        answer_chats(&mut m, ticket, Ok((vec![], vec![stranger])));
+        assert_eq!(numbers(&mut m), [2]);
+    }
+
+    #[test]
+    fn a_quiet_window_wakes_up_for_the_next_attempt() {
+        let mut m = people(1);
+        m.pages = [DialogPage::More, DialogPage::Initial];
+        let ticket = asked(&mut m, Instant::now()).unwrap();
+        answer(&mut m, ticket, Err(Failure::Server));
+        let minute = Duration::from_secs(60);
+        assert!(m.folders_due().is_some_and(|wait| wait <= minute));
+        m.folder_action(Action::Refresh(SCOPE));
+        open(&mut m, folder(PEOPLE), 2);
+        assert_eq!(m.folders_due(), None);
+        m.prefetch_dialogs(1);
+        let (archived, error) = (false, Failure::Server);
+        m.ingest(SCOPE, Event::DialogsFailed { archived, error });
+        assert!(m.folders_due().is_some_and(|wait| wait <= minute));
     }
 
     #[test]
@@ -435,11 +554,7 @@ mod open {
         m.ingest(SCOPE, Event::FolderMetadata(vec![photo]));
         assert_eq!(numbers(&mut m), [2, 1, 3, 4]);
         // The last message of the first chat is deleted.
-        let marked = DialogMetadata {
-            stale: true,
-            ..fact(PeerId(1), 899_999)
-        };
-        m.ingest(SCOPE, Event::FolderMetadata(vec![marked]));
+        m.ingest(SCOPE, lost(1));
         let ids = vec![MessageId(20)];
         m.ingest(SCOPE, Event::Deleted { peer: None, ids });
         assert_eq!(numbers(&mut m), [2, 1, 3, 4], "it keeps its place");
@@ -455,16 +570,6 @@ mod open {
         answer_chats(&mut m, ticket, Ok((vec![], vec![before])));
         assert_eq!(numbers(&mut m), [2, 3, 1, 4]);
         assert!(asked_chats(&mut m, now + REVISIT * 1000).is_none());
-        // An old date is better than none.
-        let mut m = model();
-        for d in &mut m.dialogs {
-            (d.pinned, d.top_message) = (false, MessageId(21));
-        }
-        let facts = (1..=4).map(|id| fact(PeerId(id), id as i32));
-        let facts = facts.collect();
-        m.ingest(SCOPE, Event::FolderMetadata(facts));
-        open(&mut m, folder(PEOPLE), 2);
-        assert_eq!(numbers(&mut m), [4, 3, 2, 1]);
     }
 
     #[test]
@@ -540,9 +645,12 @@ mod open {
             m.ingest(SCOPE, Event::DialogMute { peer, mute });
             assert_eq!(numbers(&mut m), expected);
         }
-        // The chat is not on the screen, so nothing else ends its silence.
+        // The chat is not on the screen, so nothing else ends its silence. The
+        // cursor in an open chat would draw frames too.
+        m.primary = None;
         let (_, delay) = draw(&mut m);
-        assert!(delay <= Duration::from_secs(30), "{delay:?}");
+        let near = Duration::from_secs(5)..=Duration::from_secs(30);
+        assert!(near.contains(&delay), "{delay:?}");
         m.clock.set(1_030, Instant::now());
         assert_eq!(numbers(&mut m), [1, 2, 4]);
     }
@@ -608,8 +716,11 @@ mod open {
                 m.ingest(SCOPE, Event::HistoryReset { peer: Some(peer) });
                 m.prepare_folder_frame();
                 if !matches!(closed(), GroupInfo::Partial) {
-                    assert!(!m.folders.doubtful.contains(&peer));
                     assert_eq!(m.folders.unknown, 0);
+                    let now = Instant::now();
+                    for wait in [0, 5, 15, 35, 75].map(Duration::from_secs) {
+                        assert!(asked_chats(&mut m, now + wait).is_none());
+                    }
                 }
             }
         }
@@ -729,11 +840,7 @@ mod open {
         for uncertain in [false, true] {
             let mut m = people(3);
             if uncertain {
-                let unknown = DialogMetadata {
-                    kind: Kind::Unknown,
-                    ..fact(PeerId(3), 1)
-                };
-                m.ingest(SCOPE, Event::FolderMetadata(vec![unknown]));
+                unsure(&mut m, 4);
                 open(&mut m, folder(PEOPLE), 2);
                 assert_eq!(m.folders.unknown, 1);
             } else {
@@ -988,19 +1095,16 @@ mod open {
     #[test]
     fn an_uncertain_folder_says_so_and_does_not_claim_to_be_empty() {
         let mut m = people(2);
-        let unknown = |peer| DialogMetadata {
-            kind: Kind::Unknown,
-            ..fact(PeerId(peer), 1)
+        unsure(&mut m, 3);
+        let strangers = Rules {
+            contacts: false,
+            non_contacts: true,
+            ..PEOPLE
         };
-        m.ingest(SCOPE, Event::FolderMetadata([1, 2].map(unknown).into()));
-        open(&mut m, folder(PEOPLE), 2);
+        open(&mut m, folder(strangers), 2);
         assert!(asked_chats(&mut m, Instant::now()).is_none());
         assert!(says(&mut m, UNCERTAIN) && !says(&mut m, EMPTY));
-        let stranger = |peer| DialogMetadata {
-            kind: Kind::NonContact,
-            ..fact(PeerId(peer), 1)
-        };
-        m.ingest(SCOPE, Event::FolderMetadata([1, 2].map(stranger).into()));
+        m.ingest(SCOPE, Event::FolderMetadata(vec![fact(PeerId(3), 1)]));
         assert!(!says(&mut m, UNCERTAIN) && says(&mut m, EMPTY));
         // Neither while a chat which it names is missing.
         m.ingest(SCOPE, Event::FoldersInvalidated);

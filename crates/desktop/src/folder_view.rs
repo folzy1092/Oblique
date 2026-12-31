@@ -2,6 +2,7 @@
 //! Read-only folder tab surface. The integration owns the account worker,
 //! request correlation, dialog metadata and the existing chat-list rendering.
 
+use crate::model::dialog_order::Order;
 use crate::model::folders::Plan;
 use eframe::egui::{Align, Id, Layout, ScrollArea, Ui, scroll_area::ScrollBarVisibility};
 use oblique_telegram::dialog_mute::{DialogMute, MuteState, UnixTime};
@@ -38,9 +39,8 @@ pub(crate) struct FolderState {
     pub book: FolderBook,
     metadata: HashMap<PeerId, DialogMetadata>,
     pub unknown: usize,
-    /// Loaded chats which only Telegram can describe again, those of the open
-    /// folder first.
-    pub(crate) doubtful: Vec<PeerId>,
+    /// Those of them of which only Telegram can tell more.
+    pub(crate) uncertain: Vec<PeerId>,
     /// Open chats which had something unread when they were opened. As in
     /// MawGram, reading them does not take them out of a folder.
     held: Vec<PeerId>,
@@ -49,6 +49,7 @@ pub(crate) struct FolderState {
     timeless: bool,
     pub(crate) dirty: bool,
     pub(crate) plan: Plan,
+    pub(crate) order: Order,
     #[cfg(test)]
     pub(crate) rebuilds: usize,
 }
@@ -58,11 +59,12 @@ impl FolderState {
         self.book.suspend(scope);
         self.metadata = HashMap::new();
         self.unknown = 0;
-        self.doubtful = Vec::new();
+        self.uncertain = Vec::new();
         self.held = Vec::new();
         self.mute_deadline = None;
         self.dirty = false;
         self.plan.disconnected();
+        self.order = Order::default();
     }
 
     /// A chat is being opened.
@@ -86,39 +88,72 @@ impl FolderState {
         matches!(self.book.selected(scope), Some(TabId::Folder(_)))
     }
 
-    /// A row without a date leaves the last known one.
+    /// A person or a last message which the worker does not know any more stays
+    /// as it was until Telegram has told it again.
     pub fn update(&mut self, rows: Vec<DialogMetadata>) {
         for mut row in rows {
-            if let Some(known) = self.metadata.get(&row.peer) {
-                row.activity = row.activity.or(known.activity);
-            } else if self.metadata.len() >= MAX_DIALOGS {
-                continue;
+            let old = self.metadata.get(&row.peer);
+            if old.is_some() || self.metadata.len() < MAX_DIALOGS {
+                let kind = old.map_or(row.kind, |old| old.kind);
+                let old = old.and_then(|old| old.activity);
+                row.activity = self.order.settle(row.peer, old, row.activity);
+                if row.kind == Kind::Unknown && kind != row.kind {
+                    row.kind = kind;
+                    self.order.outdated.insert(row.peer);
+                }
+                self.metadata.insert(row.peer, row);
             }
-            self.metadata.insert(row.peer, row);
         }
     }
 
-    pub fn dated(&self, peer: PeerId) -> bool {
-        let known = self.metadata.get(&peer);
-        known.is_some_and(|row| row.activity.is_some())
+    /// The date of the last message, even if it has been deleted since.
+    pub fn date(&self, peer: PeerId) -> Option<i32> {
+        Some(self.metadata.get(&peer)?.activity?.1)
     }
 
-    pub fn is_stale(&self, peer: PeerId) -> bool {
-        self.metadata.get(&peer).is_some_and(|row| row.stale)
+    fn activity(&mut self, peer: PeerId) -> &mut Option<(i32, i32)> {
+        let unknown = DialogMetadata {
+            peer,
+            kind: Kind::Unknown,
+            has_unread_mention: None,
+            activity: None,
+        };
+        &mut self.metadata.entry(peer).or_insert(unknown).activity
+    }
+
+    pub fn arrived(&mut self, peer: PeerId, id: i32, date: i32) {
+        let old = *self.activity(peer);
+        if date > 0 && id > old.map_or(0, |(id, _)| id) {
+            self.order.outdated.remove(&peer);
+            self.order.happened(peer, old);
+            *self.activity(peer) = Some((id, date));
+        }
+    }
+
+    /// Until the message has an ID, the chat goes by the present time.
+    pub fn sending(&mut self, peer: PeerId, now: i32) {
+        let old = *self.activity(peer);
+        self.order.happened(peer, old);
+        let (id, date) = old.unwrap_or_default();
+        *self.activity(peer) = Some((id, now.max(date)));
+    }
+
+    /// After a deletion a chat can be older than those which come only now.
+    pub fn page_reaches(&mut self, newest: i32) {
+        self.order.place_below(newest, &self.metadata);
     }
 
     pub fn history_reset(&mut self, scope: Scope, peer: Option<PeerId>) {
         for row in self.metadata.values_mut() {
             if peer.is_none_or(|peer| peer == row.peer) {
                 row.has_unread_mention = None;
-                row.stale = true;
+                self.order.outdated.insert(row.peer);
             }
         }
         if peer.is_none() {
             // A common gap can also hide edits to the folder definitions.
             self.plan.outdated();
         }
-        self.plan.hurry();
         self.dirty |= self.custom(scope);
     }
 
@@ -153,19 +188,12 @@ impl FolderState {
         let mut next_expiry = None;
         let track_mute = self.book.filters_muted(scope);
         self.timeless = false;
-        let mut doubtful = Vec::new();
         let facts: Vec<_> = dialogs
             .iter()
             .take(MAX_DIALOGS)
             .map(|d| {
                 let metadata = self.metadata.get(&d.peer);
                 let group = d.group.as_deref();
-                // Nobody can tell more about a group which this account has
-                // left or lost, so what is missing there is not uncertain.
-                let closed = !matches!(
-                    group,
-                    None | Some(GroupInfo::Active(_) | GroupInfo::Partial)
-                );
                 let lost = matches!(group, Some(GroupInfo::Unavailable));
                 let kind = match group {
                     Some(GroupInfo::Active(g)) => match g.kind {
@@ -184,10 +212,6 @@ impl FolderState {
                     _ => None,
                 };
                 let mention = metadata.and_then(|m| m.has_unread_mention);
-                let stale = metadata.is_some_and(|m| m.stale);
-                if !closed && (stale || mention.is_none() || kind == Kind::Unknown) {
-                    doubtful.push((d.peer, stale));
-                }
                 // Without the time only a temporary silence is uncertain.
                 let at = now.or_else(|| UnixTime::new(0).ok());
                 let own = if lost { DialogMute::Inherit } else { d.mute };
@@ -221,7 +245,7 @@ impl FolderState {
                     archived: Some(d.archived),
                     muted,
                     read,
-                    has_unread_mention: mention.or(closed.then_some(false)),
+                    has_unread_mention: mention.or(closed(d).then_some(false)),
                     activity_date: metadata.and_then(|m| m.activity).map(|(_, date)| date),
                 }
             })
@@ -229,16 +253,23 @@ impl FolderState {
         self.mute_deadline = next_expiry;
         let visible = self.book.visible(scope, &facts)?.ok()?;
         self.unknown = visible.unknown.len();
-        if !doubtful.is_empty() {
-            let shown: HashSet<_> = visible.peers.iter().collect();
-            let unknown: HashSet<_> = visible.unknown.iter().collect();
-            doubtful
-                .retain(|(peer, stale)| *stale || shown.contains(peer) || unknown.contains(peer));
-            doubtful.sort_by_key(|(peer, _)| (!shown.contains(peer), !unknown.contains(peer)));
-        }
-        self.doubtful = doubtful.into_iter().map(|(peer, _)| peer).collect();
+        // The time or a mute setting does not come with a chat.
+        let missing = |f: &&DialogFacts| f.has_unread_mention.is_none() || f.kind == Kind::Unknown;
+        let missing: HashSet<_> = facts.iter().filter(missing).map(|f| f.peer).collect();
+        self.uncertain = visible.unknown.clone();
+        self.uncertain.retain(|peer| missing.contains(peer));
         Some(visible)
     }
+}
+
+/// Nobody can tell more about a group which this account has left or lost, so
+/// what is missing there is not uncertain.
+pub(crate) fn closed(dialog: &Dialog) -> bool {
+    let group = dialog.group.as_deref();
+    !matches!(
+        group,
+        None | Some(GroupInfo::Active(_) | GroupInfo::Partial)
+    )
 }
 
 /// Draw above the existing dialog list. A selection does not open a chat or
@@ -352,7 +383,6 @@ pub(crate) fn fixture(
         kind: Kind::Contact,
         has_unread_mention: Some(false),
         activity: None,
-        stale: false,
     };
     (folders, dialogs.iter().map(facts).collect())
 }
@@ -528,7 +558,6 @@ mod tests {
             kind: Kind::Contact,
             has_unread_mention: Some(false),
             activity: None,
-            stale: false,
         }]);
         let now = |sec| Some(UnixTime::new(sec).unwrap());
         assert!(
@@ -576,7 +605,7 @@ mod tests {
         assert!(model.folders.custom(scope));
         model.commands.clear();
         model.folder_action(Action::Refresh(scope));
-        model.request_folders(&Default::default());
+        model.request_folders();
         let refresh = model
             .commands
             .iter()
@@ -681,7 +710,6 @@ mod tests {
             kind: Kind::Contact,
             has_unread_mention: Some(false),
             activity: None,
-            stale: false,
         }]);
         let now = |sec| Some(UnixTime::new(sec).unwrap());
         let category = |users| NotifyDefaults {
@@ -774,7 +802,6 @@ mod tests {
             kind: Kind::Contact,
             has_unread_mention: Some(false),
             activity: None,
-            stale: false,
         }]);
         model.folders.book.activate(scope);
         let ticket = model.folders.book.begin(scope).unwrap();
@@ -950,12 +977,10 @@ mod tests {
             kind: Kind::Contact,
             has_unread_mention: Some(true),
             activity: Some((20, 100)),
-            stale: false,
         };
-        // The last known date stays.
-        let old = |peer| DialogMetadata {
+        let lost = |peer| DialogMetadata {
             has_unread_mention: None,
-            stale: true,
+            activity: None,
             ..data(peer)
         };
         model
@@ -993,8 +1018,9 @@ mod tests {
             vec![b]
         );
         assert!(model.folders.custom(scope));
-        assert!(model.folders.metadata[&a] == old(a));
-        assert!(model.folders.metadata[&b] == data(b));
+        // The date is only in doubt, the chat keeps its place by it.
+        assert_eq!(model.folders.order.outdated, [a].into());
+        assert_eq!(model.folders.date(a), Some(100));
 
         let pending = model.folders.book.begin(scope).unwrap();
         model.commands.clear();
@@ -1004,18 +1030,26 @@ mod tests {
         assert!(model.folders.custom(scope));
         model.prepare_folder_frame();
         assert!(model.filtered.is_empty() && model.folders.unknown == 2);
-        assert!(model.folders.metadata.values().all(|r| *r == old(r.peer)));
+        assert!(
+            model
+                .folders
+                .metadata
+                .values()
+                .all(|r| r.has_unread_mention.is_none())
+        );
+        assert_eq!(model.folders.order.outdated, [a, b].into());
         model.ingest(
             scope,
             Event::Folders {
                 ticket: pending,
                 result: Ok(make()),
-                metadata: vec![old(a), old(b)],
+                metadata: vec![lost(a), lost(b)],
             },
         );
+        assert_eq!(model.folders.order.outdated, [a, b].into());
         model.commands.clear();
         // That answer may be older than the gap.
-        model.request_folders(&Default::default());
+        model.request_folders();
         assert!(matches!(&model.commands[..], [Command::Folders { ticket }] if *ticket != pending));
     }
 
@@ -1045,7 +1079,6 @@ mod tests {
                         kind: Kind::Contact,
                         has_unread_mention: Some(false),
                         activity: Some((d.top_message.0, if i == 0 { 200 } else { 100 })),
-                        stale: false,
                     }
                 })
                 .collect();
@@ -1062,6 +1095,16 @@ mod tests {
                 })),
             );
             model.folder_action(Action::Choose(scope, TabId::Folder(2)));
+            assert_eq!(model.dialogs[model.filtered[0]].peer, a);
+            // Another date of the same message does not promote its chat.
+            model.ingest(
+                scope,
+                Event::FolderMetadata(vec![DialogMetadata {
+                    activity: Some((known[1].activity.unwrap().0, 900)),
+                    ..known[1]
+                }]),
+            );
+            model.prepare_folder_frame();
             assert_eq!(model.dialogs[model.filtered[0]].peer, a);
             let before = model.folders.rebuilds;
             let id = MessageId(999);
@@ -1084,17 +1127,9 @@ mod tests {
                 },
             );
             assert_eq!(model.dialog(b).unwrap().top_message, id);
-            // Old top ID with a very high date must still not promote this row.
-            model.ingest(
-                scope,
-                Event::FolderMetadata(vec![DialogMetadata {
-                    activity: Some((known[1].activity.unwrap().0, 900)),
-                    ..known[1]
-                }]),
-            );
             if separate {
                 model.prepare_folder_frame();
-                assert_eq!(model.dialogs[model.filtered[0]].peer, a);
+                assert_eq!(model.dialogs[model.filtered[0]].peer, b);
             }
             model.ingest(
                 scope,
@@ -1115,6 +1150,7 @@ mod tests {
             assert_eq!(model.folders.rebuilds, before + usize::from(separate));
             model.prepare_folder_frame();
             assert_eq!(model.dialogs[model.filtered[0]].peer, b);
+            assert_eq!(model.folders.date(b), Some(300));
             assert_eq!(model.folders.rebuilds, before + usize::from(separate) + 1);
             // Same peer ID from another generation cannot replace the date.
             let stale = Scope {

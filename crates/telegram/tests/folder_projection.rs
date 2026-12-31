@@ -549,7 +549,6 @@ fn metadata_page_overlap_and_live_invalidation_do_not_guess_mentions() {
         kind: Kind::Contact,
         has_unread_mention: Some(true),
         activity: Some((1, 100)),
-        stale: false,
     };
     assert_eq!(cache.page(vec![row]).len(), 1);
     assert!(
@@ -687,13 +686,12 @@ fn global_pin_is_not_folder_pin_and_nonpins_follow_authoritative_date() {
 }
 
 #[test]
-fn a_change_which_only_telegram_can_tell_marks_the_loaded_chat() {
+fn what_only_telegram_can_tell_again_is_lost_for_the_loaded_chat() {
     let row = |id| DialogMetadata {
         peer: PeerId(id),
         kind: Kind::Contact,
         has_unread_mention: Some(false),
         activity: Some((9, 100)),
-        stale: false,
     };
     let channel = -1_000_000_000_005;
     let gone = |messages| {
@@ -710,22 +708,25 @@ fn a_change_which_only_telegram_can_tell_marks_the_loaded_chat() {
         pts: 2,
         pts_count: 1,
     });
-    for (update, marked) in [
-        (gone(vec![9]), vec![7]),
-        (gone(vec![8]), vec![]),
-        (user, vec![7]),
-        (deleted, vec![channel]),
+    for (update, kind, activity) in [
+        (gone(vec![9]), Kind::Contact, None),
+        (gone(vec![8]), Kind::Contact, Some((9, 100))),
+        (user, Kind::Unknown, Some((9, 100))),
     ] {
         let mut cache = MetadataCache::default();
         cache.page(vec![row(7), row(channel)]);
-        let (changes, _) = cache.observe(&[], [&update]);
-        // The last known date stays.
-        assert!(changes.iter().all(|row| row.activity == Some((9, 100))));
-        let peers: Vec<_> = changes
-            .iter()
-            .filter(|row| row.stale)
-            .map(|row| row.peer.0)
-            .collect();
-        assert_eq!(peers, marked);
+        cache.observe(&[], [&update]);
+        let known = cache.snapshot();
+        let known = known.iter().find(|row| row.peer.0 == 7).unwrap();
+        assert!((known.kind, known.activity) == (kind, activity));
+        assert!(cache.snapshot().contains(&row(channel)));
     }
+    let mut cache = MetadataCache::default();
+    cache.page(vec![row(7), row(channel)]);
+    let (changes, _) = cache.observe(&[], [&deleted]);
+    let lost = DialogMetadata {
+        activity: None,
+        ..row(channel)
+    };
+    assert!(changes == [lost]);
 }

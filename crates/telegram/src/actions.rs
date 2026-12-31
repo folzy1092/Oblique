@@ -399,6 +399,28 @@ pub(crate) fn folder_changes(change: t::UpdateFolderPeers) -> Result<Vec<(PeerId
         .collect()
 }
 
+/// The pins of one list in their new order. None if the update does not name it.
+pub(crate) fn pinned_order(change: t::UpdatePinnedDialogs) -> Result<Option<Event>, Failure> {
+    let archived = match change.folder_id {
+        None | Some(0) => false,
+        Some(1) => true,
+        Some(_) => return Err(Failure::Protocol),
+    };
+    let Some(order) = change.order else {
+        return Ok(None);
+    };
+    if order.len() > 1000 {
+        return Err(Failure::Protocol);
+    }
+    // The archive and the communities have no rows of their own.
+    let peers = order.iter().filter_map(|pin| match pin {
+        e::DialogPeer::Peer(pin) => Some(peer_id(&pin.peer)),
+        _ => None,
+    });
+    let peers = peers.collect::<Result<_, _>>()?;
+    Ok(Some(Event::PinnedOrder { archived, peers }))
+}
+
 pub(crate) async fn archive(wire: &Wire, peer: PeerId, archived: bool) -> Result<Event, Failure> {
     let reference = resolve(wire, peer).await?;
     let response = wire

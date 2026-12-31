@@ -256,9 +256,8 @@ async fn an_answer_about_loaded_chats_settles_their_doubtful_facts() {
         pts_count: 1,
     });
     let (changed, _) = c.folder_metadata.observe(&[], [&gone]);
-    // Whether another mention is left, only Telegram knows.
-    assert!(changed[0].stale && changed[0].has_unread_mention.is_none());
-    assert_eq!(changed[0].activity, Some((3, 50_003)));
+    // What is left, only Telegram knows.
+    assert!(changed[0].activity.is_none() && changed[0].has_unread_mention.is_none());
     while events.try_recv().is_ok() {}
     let ticket = ticket(2);
     let peers = vec![person];
@@ -277,7 +276,6 @@ async fn an_answer_about_loaded_chats_settles_their_doubtful_facts() {
         kind: Kind::NonContact,
         has_unread_mention: Some(false),
         activity: Some((2, 50_002)),
-        stale: false,
     };
     assert!(answered == ticket && metadata == [settled]);
     assert!(c.folder_metadata.snapshot() == [settled]);
@@ -568,6 +566,26 @@ async fn a_change_on_another_device_is_announced_and_premium_orders_the_folders(
 }
 
 #[tokio::test]
+async fn the_login_tells_whether_the_account_has_premium() {
+    for premium in [false, true] {
+        let e::User::User(mut own) = user(5, true) else {
+            panic!()
+        };
+        own.premium = premium;
+        let own = vec![e::User::User(own)].to_bytes();
+        let state = e::updates::State::State(state()).to_bytes();
+        let script = scripted(vec![
+            (f::users::GetUsers::CONSTRUCTOR_ID, Ok(own)),
+            (f::updates::GetState::CONSTRUCTOR_ID, Ok(state)),
+        ]);
+        let (a, _events) = account(Arc::new(TestVault::default()));
+        let mut c = prepared_fixture(&a, 5, script).await;
+        c.authorize(Proof::SignedIn(5)).await.unwrap();
+        assert_eq!(c.premium, premium);
+    }
+}
+
+#[tokio::test]
 async fn the_facts_of_the_folders_end_with_the_session() {
     let (a, _events) = account(Arc::new(TestVault::default()));
     let script = scripted(vec![
@@ -601,7 +619,6 @@ async fn a_photo_and_a_service_message_date_the_loaded_chat() {
             kind: Kind::Contact,
             has_unread_mention: Some(false),
             activity: Some((1, 100)),
-            stale: false,
         }]);
     let mut photo = text(50);
     photo.message = String::new();
@@ -680,7 +697,6 @@ async fn acknowledged_short_send_reports_only_confirmed_loaded_folder_activity()
             kind: Kind::Contact,
             has_unread_mention: Some(false),
             activity: Some((old_id, 10)),
-            stale: false,
         };
         c.folder_metadata.page(vec![row]);
         c.folders_requested = requested;
@@ -765,4 +781,53 @@ async fn trouble_with_the_folders_does_not_cost_the_connection() {
         };
         assert_eq!(told, Some(failure));
     }
+}
+
+/// The chat list moves a chat by its message. It has to know at the end that
+/// the message is gone again, or the chat would stay above.
+#[tokio::test]
+async fn the_facts_of_a_batch_follow_its_messages() {
+    use crate::folder_projection::DialogMetadata;
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let row = DialogMetadata {
+        peer: chats::peer_id(&peer()).unwrap(),
+        kind: Kind::Contact,
+        has_unread_mention: Some(false),
+        activity: Some((3, 100)),
+    };
+    c.folder_metadata.page(vec![row]);
+    c.folders_requested = true;
+    let message = t::UpdateNewMessage {
+        message: text(4).into(),
+        pts: 11,
+        pts_count: 1,
+    };
+    let deletion = t::UpdateDeleteMessages {
+        messages: vec![4],
+        pts: 12,
+        pts_count: 1,
+    };
+    let packet = e::Updates::Updates(t::Updates {
+        updates: vec![message.into(), deletion.into()],
+        users: vec![],
+        chats: vec![],
+        date: 125,
+        seq: 0,
+    });
+    let packet = Input::Update(Box::new(UpdatesLike::Updates(packet)));
+    c.process(packet).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(4)));
+    assert!(matches!(events.try_recv(), Ok(Event::Deleted { ids, .. }) if ids == [MessageId(4)]));
+    let Ok(Event::FolderMetadata(facts)) = events.try_recv() else {
+        panic!("expected the facts at the end")
+    };
+    assert!(
+        facts
+            == [DialogMetadata {
+                activity: None,
+                ..row
+            }]
+    );
+    assert!(events.try_recv().is_err());
 }

@@ -912,6 +912,40 @@ async fn asynchronous_changes_revoke_targets_and_update_the_dialog() {
 }
 
 #[tokio::test]
+async fn a_new_order_of_the_pins_is_reported_for_its_list() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let pins = |folder_id, order| incoming(t::UpdatePinnedDialogs { folder_id, order }.into());
+    let user = |user_id| {
+        let peer = t::PeerUser { user_id }.into();
+        e::DialogPeer::Peer(t::DialogPeer { peer })
+    };
+    // The archive and a community have no rows here.
+    let other = [
+        t::DialogPeerFolder { folder_id: 1 }.into(),
+        t::DialogPeerCommunity { community_id: 4 }.into(),
+    ];
+    let order = [vec![user(9)], other.into(), vec![user(3)]].concat();
+    for (folder, list) in [(None, false), (Some(1), true)] {
+        c.process(pins(folder, Some(order.clone()))).await.unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::PinnedOrder { archived, peers })
+                if archived == list && peers == [PeerId(9), PeerId(3)]
+        ));
+    }
+    // Without the order the update says only that something has changed.
+    c.process(pins(None, None)).await.unwrap();
+    assert!(events.try_recv().is_err());
+    for wrong in [
+        pins(Some(2), Some(vec![])),
+        pins(None, Some(vec![user(9); 1001])),
+    ] {
+        assert_eq!(c.process(wrong).await, Err(Failure::Protocol));
+    }
+}
+
+#[tokio::test]
 async fn only_durably_acknowledged_sends_can_be_selected_and_flood_wait_blocks_writes() {
     let vault = Arc::new(TestVault::default());
     let (a, mut events) = account(vault.clone());

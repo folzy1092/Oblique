@@ -466,6 +466,11 @@ pub enum Event {
         peer: PeerId,
         pinned: bool,
     },
+    /// All pins of one list, the first one on top.
+    PinnedOrder {
+        archived: bool,
+        peers: Vec<PeerId>,
+    },
     Archived {
         peer: PeerId,
         archived: bool,

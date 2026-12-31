@@ -3,8 +3,6 @@
 //! loaded page contains (OB-CONTACT-03), after MawGram 0.7.0
 //! data/data_histories.cpp. The row is the one the chat list would show.
 //! Batches of chats for the folders (OB-FOLDERS-02) use the same request.
-use std::collections::HashSet;
-
 use grammers_client::tl::{enums as e, functions as f, types as t};
 use grammers_session::Session;
 use grammers_session::types::PeerInfo;
@@ -99,9 +97,8 @@ pub(crate) async fn load_batch(
     }
     let e::messages::PeerDialogs::Dialogs(mut reply) =
         wire.invoke(&f::messages::GetPeerDialogs { peers }).await?;
-    let mut wanted: HashSet<_> = requested.iter().copied().collect();
     reply.dialogs.retain(|row| match row {
-        e::Dialog::Dialog(row) => chats::peer_id(&row.peer).is_ok_and(|p| wanted.remove(&p)),
+        e::Dialog::Dialog(row) => chats::peer_id(&row.peer).is_ok_and(|p| requested.contains(&p)),
         _ => false,
     });
     let page = t::messages::Dialogs {

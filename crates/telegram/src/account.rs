@@ -1387,13 +1387,8 @@ impl<'a> Connected<'a> {
         // The place of the whole list among the folders depends on it.
         let changed_folders = changed_folders || premium.is_some_and(|now| now != self.premium);
         self.premium = premium.unwrap_or(self.premium);
-        if self.folders_requested {
-            if changed_folders {
-                self.account.emit(Event::FoldersInvalidated).await?;
-            }
-            if !metadata.is_empty() {
-                self.account.emit(Event::FolderMetadata(metadata)).await?;
-            }
+        if self.folders_requested && changed_folders {
+            self.account.emit(Event::FoldersInvalidated).await?;
         }
         if let Some(event) = self.calls.changes(&mut batch, owner) {
             self.account.emit(event).await?;
@@ -1502,6 +1497,12 @@ impl<'a> Connected<'a> {
                     }
                     continue;
                 }
+                PinnedDialogs(u) => {
+                    if let Some(event) = actions::pinned_order(u)? {
+                        self.account.emit(event).await?;
+                    }
+                    continue;
+                }
                 FolderPeers(u) => {
                     for (peer, archived) in actions::folder_changes(u)? {
                         self.account
@@ -1597,6 +1598,11 @@ impl<'a> Connected<'a> {
         }
         for event in counts.events(false) {
             self.account.emit(event).await?;
+        }
+        // After the messages, because this already knows which of them are
+        // deleted again. Their chats must not move up.
+        if self.folders_requested && !metadata.is_empty() {
+            self.account.emit(Event::FolderMetadata(metadata)).await?;
         }
         self.dirty = true;
         Ok(())
