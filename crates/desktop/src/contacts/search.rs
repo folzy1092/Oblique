@@ -74,11 +74,17 @@ fn result(
     field: egui::Id,
     choice: &mut Option<Choice>,
 ) {
+    let hide = p.streamer.elsewhere(found.peer, None);
+    let name = hide.name(&found.name);
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(42., 42.), Sense::hover());
-        crate::chats::avatar(ui, r.center(), 19., found.peer, &found.name, p);
+        if hide.avatar {
+            crate::streamer::avatar(ui, r.center(), 19., p);
+        } else {
+            crate::chats::avatar(ui, r.center(), 19., found.peer, name, p);
+        }
         ui.vertical(|ui| {
-            ui.add(Label::new(RichText::new(&found.name).size(16.).color(p.chat_name)).truncate());
+            ui.add(Label::new(RichText::new(name).size(16.).color(p.chat_name)).truncate());
             let kind = match found.kind {
                 FoundKind::Person => "человек",
                 FoundKind::Bot => "бот",
@@ -86,7 +92,10 @@ fn result(
                 FoundKind::Channel => "канал",
                 FoundKind::Own => "это вы",
             };
-            let text = format!("@{} · {kind}", found.username);
+            let text = match hide.name {
+                true => kind.to_owned(),
+                false => format!("@{} · {kind}", found.username),
+            };
             ui.add(Label::new(RichText::new(text).size(13.).color(p.muted)).truncate());
         });
     });

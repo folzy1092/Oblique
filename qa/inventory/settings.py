@@ -398,6 +398,9 @@ def policy(key, mapped, visibility):
             reason = "UI-06 · direct text forwarding requires confirmation, unsupported reactions remain inert"
         elif key in {"exd_shot_background", "exd_shot_hide_date", "exd_shot_theme"}:
             reason = "F-03 · affects message snapshots, current colors or one light and one dark palette"
+        elif key in {"streamer_mode", "streamer_full", "streamer_everywhere", "streamer_capture"} or re.fullmatch(
+                "streamer_(bots|groups|private|channels)_(avatar|name|text)", key):
+            reason = "F-05 · hides names, avatars and texts on screen, device parity pending"
         elif key == "exd_paste_guard":
             reason = "MIG-06 · imported choice controls local warnings and confirmation"
         if key in ORPHANS or key in REDIRECTS or key in ("wide_posts_group", "maw_live_wallpaper"):

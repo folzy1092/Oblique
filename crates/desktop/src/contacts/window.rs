@@ -30,7 +30,10 @@ pub fn show(ctx: &Context, m: &mut Model, p: Palette) {
             window.shown = now;
         }
         let account = m.scope.account.0;
-        let person = if window.name.is_empty() {
+        let hide = p.streamer.elsewhere(window.peer, None).name;
+        let person = if hide {
+            crate::streamer::HIDDEN.into()
+        } else if window.name.is_empty() {
             super::UNNAMED.into()
         } else {
             crate::model::short_line(&window.name, 60)
@@ -60,7 +63,7 @@ pub fn show(ctx: &Context, m: &mut Model, p: Palette) {
                 // Or a taller stage would grow line by line for several frames.
                 .min_scrolled_height(height)
                 .show(ui, |ui| match &mut window.stage {
-                    Stage::Add(form) => add(ui, form, p, fields, fresh),
+                    Stage::Add(form) => add(ui, form, p, fields, fresh, hide),
                     stage => {
                         message(ui, stage, &person, p);
                         false
@@ -195,15 +198,15 @@ fn forget(ctx: &Context, id: Id) {
 }
 
 /// Returns whether Enter has just left the last field.
-fn add(ui: &mut Ui, form: &mut Form, p: Palette, id: Id, fresh: bool) -> bool {
+fn add(ui: &mut Ui, form: &mut Form, p: Palette, id: Id, fresh: bool, hide: bool) -> bool {
     if fresh {
         forget(ui.ctx(), id);
     }
     if let Some(note) = form.note {
         warning(ui, note, true, p);
     }
-    let first = field(ui, "Имя", &mut form.first, id.with("first"));
-    let last = field(ui, "Фамилия", &mut form.last, id.with("last"));
+    let first = field(ui, "Имя", &mut form.first, id.with("first"), hide);
+    let last = field(ui, "Фамилия", &mut form.last, id.with("last"), hide);
     if fresh {
         first.request_focus();
     }
@@ -253,12 +256,19 @@ fn repeated(ui: &Ui) -> bool {
     })
 }
 
-fn field(ui: &mut Ui, title: &str, text: &mut Zeroizing<String>, id: Id) -> egui::Response {
+fn field(
+    ui: &mut Ui,
+    title: &str,
+    text: &mut Zeroizing<String>,
+    id: Id,
+    hide: bool,
+) -> egui::Response {
     let title = ui.label(title);
     ui.add(
         TextEdit::singleline(&mut **text)
             .id(id)
             .char_limit(MAX_NAME)
+            .password(hide)
             .align(egui::Align2::LEFT_CENTER)
             .desired_width(f32::INFINITY),
     )

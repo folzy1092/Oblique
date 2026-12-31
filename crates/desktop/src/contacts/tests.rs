@@ -9,6 +9,7 @@ struct Page {
     ctx: Context,
     m: Model,
     size: egui::Vec2,
+    streamer: crate::streamer::Streamer,
 }
 
 impl Page {
@@ -22,6 +23,7 @@ impl Page {
             ctx: Context::default(),
             m,
             size: vec2(520., 700.),
+            streamer: Default::default(),
         }
     }
 
@@ -44,7 +46,11 @@ impl Page {
 
     fn output(&mut self, events: Vec<Event>) -> (egui::FullOutput, Option<Choice>) {
         let mut choice = None;
-        let p = crate::theme::Theme::default().palette(true);
+        let theme = crate::theme::Theme {
+            streamer: self.streamer,
+            ..Default::default()
+        };
+        let p = theme.palette(true);
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             events,

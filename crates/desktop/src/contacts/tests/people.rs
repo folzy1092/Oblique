@@ -637,3 +637,58 @@ fn every_window_fits_a_narrow_and_low_screen() {
         }
     }
 }
+
+/// The name reaches neither the picture nor a screen reader, but the change
+/// still sends exactly what the window holds.
+#[test]
+fn streamer_mode_hides_the_person_in_the_result_and_in_both_windows() {
+    let everywhere = 1 | 1 << 2;
+    let mask = |page: &mut Page| {
+        let default = u32::from(crate::streamer::Streamer::default());
+        page.streamer = (default | everywhere).into();
+    };
+    let private = |page: &mut Page, part: &str| {
+        let mut texts: Vec<String> = page.texts().into_iter().map(|(text, _)| text).collect();
+        for node in page.nodes() {
+            texts.extend(node.label().map(str::to_owned));
+            texts.extend(node.value().map(str::to_owned));
+        }
+        texts.iter().any(|text| text.contains(part))
+    };
+    let mut page = Page::listed();
+    page.find(Ok(Answer::Found(Some(found(FoundKind::Person)))));
+    assert!(private(&mut page, "Вера"));
+    mask(&mut page);
+    assert!(!private(&mut page, "Вера") && !private(&mut page, "Тест"));
+    assert!(has(&page.texts(), "человек"));
+
+    let mut page = Page::form();
+    assert!(private(&mut page, "Вера"));
+    mask(&mut page);
+    assert!(!private(&mut page, "Вера") && !private(&mut page, "Тест"));
+    page.later();
+    page.press("Добавить");
+    let sent = page.m.commands.pop();
+    let Some(Command::Person {
+        ask:
+            Ask::Change {
+                change: Change::Add { first, last, .. },
+                ..
+            },
+        ..
+    }) = &sent
+    else {
+        panic!("expected one change")
+    };
+    assert_eq!((first.as_str(), last.as_str()), ("Вера", "Тест"));
+
+    let mut page = Page::listed();
+    page.m
+        .begin_removing(PeerId(2), page.row(PeerId(2)), page.field());
+    let name = page.m.contacts.listed(PeerId(2)).unwrap();
+    let name = name.name().unwrap().to_owned();
+    assert!(private(&mut page, &name));
+    mask(&mut page);
+    assert!(!private(&mut page, &name));
+    assert!(has(&page.texts(), "Удалить из контактов?"));
+}
