@@ -271,6 +271,8 @@ impl Account {
         // Connections in a row which have broken soon.
         let mut broken = 0u32;
         let mut issued = 0u64;
+        // The window was told that the connection comes back by itself.
+        let mut repairing = false;
         let mut lane = Lane::new(&self.wanted, self.events.clone(), self.wake.clone());
         self.emit(Event::Auth(Auth::Offline)).await?;
         loop {
@@ -344,6 +346,7 @@ impl Account {
                         }
                         Err(Failure::Revoked) => {
                             rejected = true;
+                            repairing = false;
                             self.emit(Event::Auth(Auth::RestoreRejected)).await?;
                             Err(Failure::Revoked)
                         }
@@ -353,6 +356,7 @@ impl Account {
                 Ok(Input::Command(Command::Reauthorize)) if live.is_none() && rejected => {
                     rejected = false;
                     refused = false;
+                    repairing = false;
                     attempts = 0;
                     repairs = Repairs::default();
                     reconnect = None;
@@ -370,6 +374,7 @@ impl Account {
                 Ok(Input::Command(Command::Disconnect)) if self.login.finish().is_ok() => {
                     rejected = false;
                     refused = false;
+                    repairing = false;
                     reconnect = None;
                     attempts = 0;
                     repairs = Repairs::default();
@@ -432,6 +437,7 @@ impl Account {
             // one Authorized before processing the next queued command.
             if !was_authorized && live.as_ref().is_some_and(|c| c.auth == Auth::Authorized) {
                 issued = issued.checked_add(1).ok_or(Failure::Stopped)?;
+                repairing = false;
                 repairs.online(Instant::now());
             }
             if self.login.cancelled()
@@ -444,6 +450,7 @@ impl Account {
                 restore_wait = wait.and_then(wait_over).or(restore_wait);
                 attempts = 0;
                 reconnect = None;
+                repairing = false;
                 continue;
             }
             if let Err(failure) = result {
@@ -537,7 +544,12 @@ impl Account {
                     // The window learns what follows together with the failure.
                     self.tell(Link::offline(reconnect, restore_wait, left, refused));
                 }
-                if lost {
+                if lost && authorized && reconnect.is_some() {
+                    repairing = true;
+                    self.emit(Event::Repairing).await?;
+                } else if lost || repairing && live.is_none() && reconnect.is_none() {
+                    // Nothing more happens by itself.
+                    repairing = false;
                     self.emit(Event::Auth(Auth::Offline)).await?;
                 }
                 if unconfirmed {

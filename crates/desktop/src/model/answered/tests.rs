@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::super::{Find, fixture};
+use super::super::{Auth, Find, fixture};
 use super::*;
 use oblique_telegram::{
     AccountId, Author, Byline, Event, Extra, Headers, Reply, Scope, Target, TextKind,
@@ -454,4 +454,45 @@ fn a_message_of_another_chat_is_never_asked_for() {
         ..Default::default()
     }));
     assert!(row.extra.answers().is_none());
+}
+
+/// The words stay on the screen, and the new connection is asked for them.
+#[test]
+fn a_break_asks_again_for_what_can_have_changed() {
+    let rows = vec![answer(50, 7), answer(51, 8), answer(52, 9), answer(53, 6)];
+    let mut m = model(rows);
+    m.want_answered(CHAT, ids([7, 8, 9]));
+    let request = m.asked().remove(0).0;
+    let known = vec![(7, Some(message(7, "Было"))), (8, None), (9, None)];
+    m.tell(request, Ok(known));
+    let deleted = Event::Deleted {
+        peer: Some(CHAT),
+        ids: vec![MessageId(9)],
+    };
+    m.ingest(m.scope, deleted);
+    m.want_answered(CHAT, ids([6]));
+    let lost = m.asked().remove(0).0;
+
+    m.ingest(m.scope, Event::Repairing);
+    assert_eq!(m.line(7).unwrap(), "Было");
+    m.want_answered(CHAT, ids([6, 7, 8, 9]));
+    assert!(m.asked().is_empty());
+
+    m.ingest(m.scope, Event::Auth(Auth::Authorized));
+    // This connection has not described the chat yet.
+    m.want_answered(CHAT, ids([6, 7, 8, 9]));
+    assert!(m.asked().is_empty());
+    m.untold.clear();
+    m.want_answered(CHAT, ids([6, 7, 8, 9]));
+    let (request, asked) = m.asked().remove(0);
+    assert_eq!(asked, [6, 7, 8]);
+    m.tell(lost, Ok(vec![(6, Some(message(6, "Поздно")))]));
+    assert!(m.line(6).is_none());
+    assert_eq!(m.line(7).unwrap(), "Было");
+    let t = &m.timelines[&CHAT];
+    assert!(matches!(t.told_original(MessageId(7)), Original::Unknown));
+    m.tell(request, Ok(vec![(6, None), (7, None), (8, None)]));
+    assert_eq!(m.line(7).unwrap(), "-");
+    m.want_answered(CHAT, ids([6, 7, 8, 9]));
+    assert!(m.asked().is_empty());
 }

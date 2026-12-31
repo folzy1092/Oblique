@@ -785,6 +785,31 @@ fn a_reason_to_wait_goes_together_with_the_reason() {
 }
 
 #[test]
+fn a_report_waits_for_its_reader_during_a_break_too() {
+    let mut m = prepared(ORDINARY);
+    press(&mut m);
+    m.ingest(m.scope, Event::Repairing);
+    assert!(m.invite.running.is_none() && m.invite.report().is_some());
+    assert_eq!(m.invite_unsettled(), Some(READ));
+    // The chats are gone, and nobody can read it any more.
+    m.ingest(m.scope, Event::Auth(Auth::Offline));
+    assert_eq!(m.invite_unsettled(), None);
+}
+
+#[test]
+fn a_reason_to_wait_fits_the_way_to_the_import_too() {
+    use crate::{chats::removal, model};
+    let others = [
+        removal::WAIT,
+        model::new_group::WAIT,
+        model::new_channel::WAIT,
+    ];
+    for reason in others.into_iter().chain([WAIT, READ]) {
+        assert!(!reason.contains("аккаунт"), "{reason}");
+    }
+}
+
+#[test]
 fn debug_output_names_nobody() {
     let mut m = prepared(ORDINARY);
     m.send_invites();

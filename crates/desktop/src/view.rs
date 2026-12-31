@@ -212,7 +212,7 @@ impl Model {
     }
 
     pub fn suspend_view(&mut self) {
-        if self.drafts_ready && self.auth == Auth::Authorized {
+        if self.drafts_ready && self.shows_chats() {
             self.capture_view();
             self.resume.staged = Some(std::mem::take(&mut self.drafts));
             self.resume.cancel();
@@ -261,7 +261,7 @@ impl Model {
     }
 
     pub fn capture_view(&mut self) {
-        if self.auth != Auth::Authorized || !self.drafts_ready || self.resume.staged.is_some() {
+        if !self.shows_chats() || !self.drafts_ready || self.resume.staged.is_some() {
             return;
         }
         if self.resume.waiting == Waiting::Primary {

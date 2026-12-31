@@ -105,6 +105,26 @@ impl Profiles {
         self.recent = Vec::new();
     }
 
+    /// Nobody is seen online without a connection. What was read stays.
+    pub(super) fn pause(&mut self) {
+        self.unanswered = None;
+        self.asked = Vec::new();
+        self.presence = HashMap::new();
+        // Without an answer they are asked for as if they were opened then.
+        self.shown.take_if(|details| details.data.is_none());
+        if let Some(details) = &mut self.shown {
+            details.pending = None;
+        }
+    }
+
+    /// Anything can have changed during the break.
+    pub(super) fn renew(&mut self) {
+        self.recent = Vec::new();
+        if let Some(details) = &mut self.shown {
+            details.pending = Some(Pending::Planned(0.));
+        }
+    }
+
     pub(super) fn suspend(&mut self) {
         self.forget();
         self.unanswered = None;
@@ -180,7 +200,8 @@ impl Model {
         let Some(details) = &mut profiles.shown else {
             return false;
         };
-        if profiles.unanswered.is_some() {
+        // A chat must have been described by this connection first.
+        if profiles.unanswered.is_some() || self.untold.contains(&details.peer) {
             return false;
         }
         profiles.issued += 1;
