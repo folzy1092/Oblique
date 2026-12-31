@@ -93,16 +93,33 @@ async fn pinned_final_rights_revocation_never_exposes_provisional_ids() {
 async fn pinned_fresh_closed_rights_revoke_both_panes() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut script = read(&[9]);
+    let global_reply = e::messages::Messages::Slice(t::messages::MessagesSlice {
+        inexact: false, count: 1, next_rate: None, offset_id_offset: None,
+        search_flood: None, messages: vec![text(20).into()], topics: vec![],
+        chats: vec![], users: vec![user(6, false)],
+    }).to_bytes();
+    script.push((f::messages::SearchGlobal::CONSTRUCTOR_ID, Ok(global_reply)));
     script.extend(read(&[7]));
     script.extend([(USER, Ok(documents::full(false))), (SEARCH, Ok(page(&[8]))), (USER, Ok(documents::full(true)))]);
     let mut c = authorized_fixture(&a, scripted(script)).await;
     let left = Arc::new(());
     let right = Arc::new(());
+    let global = Arc::new(());
     c.execute(open(0, 1, &left)).await.unwrap();
     snapshot(&mut events, 0, 1, Some(&[9]), true, false);
+    c.execute(Command::StartGlobalSearch {
+        scope:S, search:1, request:1, query:"fixture".into(), include_archive:false,
+        ticket:Arc::downgrade(&global),
+    }).await.unwrap();
+    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearch {
+        scope:S, search:1, request:1, status:crate::GlobalSearchStatus::Complete, hits,
+    } if hits == vec![(PeerId(6), MessageId(20))]));
     c.execute(open(1, 1, &right)).await.unwrap();
     snapshot(&mut events, 1, 1, Some(&[7]), true, false);
     assert_eq!(c.execute(open(0, 2, &left)).await, Err(Failure::Denied));
+    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearch {
+        scope:S, search:1, request:1, status:crate::GlobalSearchStatus::Partial, hits,
+    } if hits.is_empty()));
     snapshot(&mut events, 1, 1, None, false, true);
     snapshot(&mut events, 0, 2, None, false, true);
     assert!(!c.account.sharing.search_allowed(PeerId(6)));
