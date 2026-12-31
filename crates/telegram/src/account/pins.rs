@@ -524,12 +524,10 @@ impl Connected<'_> {
             if slot
                 .as_ref()
                 .is_some_and(|p| peer.is_none_or(|peer| peer == p.peer))
+                && let Some(intent) = slot.take()
+                && intent.lease.strong_count() != 0
             {
-                if let Some(intent) = slot.take()
-                    && intent.lease.strong_count() != 0
-                {
-                    self.account.emit(intent.unknown(true, false)).await?;
-                }
+                self.account.emit(intent.unknown(true, false)).await?;
             }
         }
         for slot in &mut self.pins {
