@@ -1,5 +1,7 @@
 use std::cell::Cell;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use grammers_client::client::PasswordToken;
@@ -138,23 +140,69 @@ impl Drop for Live {
     }
 }
 
+type Answer = Result<Vec<u8>, RpcFailure>;
+pub(crate) type Reply = Pin<Box<dyn Future<Output = Answer> + Send>>;
+/// The method, the seconds to wait and when the server said so.
+type Wait = (u32, u32, Instant);
+
+/// A request on its way. If nobody waits for the answer any more, it is still
+/// received: the server may demand a wait before the next such request.
+struct Call {
+    method: u32,
+    reply: Option<Reply>,
+    late: mpsc::UnboundedSender<Wait>,
+}
+
+impl Future for Call {
+    type Output = Answer;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Answer> {
+        let reply = self.reply.as_mut().expect("answered once");
+        let answer = ready!(reply.as_mut().poll(cx));
+        self.reply = None;
+        Poll::Ready(answer)
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        let Some(reply) = self.reply.take() else {
+            return;
+        };
+        let (method, late) = (self.method, self.late.clone());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                match reply.await {
+                    Err(RpcFailure::Other(Failure::FloodWait(seconds))) => {
+                        let _ = late.send((method, seconds, Instant::now()));
+                    }
+                    Ok(body) => drop(Zeroizing::new(body)),
+                    Err(_) => (),
+                }
+            });
+        }
+    }
+}
+
 #[cfg(test)]
-pub(crate) type Script = Box<dyn Fn(Vec<u8>) -> Result<Vec<u8>, RpcFailure>>;
+pub(crate) type Script = Box<dyn Fn(Vec<u8>) -> Answer>;
 
 enum Endpoint {
     Live(Live),
     #[cfg(test)]
     Fixture(Script),
     #[cfg(test)]
-    Stalled(std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>>),
+    Slow(Box<dyn Fn(Vec<u8>) -> Reply>),
 }
 
 pub(crate) struct Wire {
     pub(crate) session: Arc<AccountSession>,
     pub(crate) limits: crate::outbox::Limits,
+    pub(crate) statuses: crate::profile::Statuses,
     // A cached refusal is never a new server wait. Record only actual replies
     // and the precise RPC that failed, even for commands with several requests.
     refused: Cell<Option<(u32, bool)>>,
+    late: (mpsc::UnboundedSender<Wait>, mpsc::UnboundedReceiver<Wait>),
     /// When the last answer to a request came. See `within`.
     answered: Cell<Option<Instant>>,
     endpoint: Endpoint,
@@ -186,7 +234,9 @@ impl Wire {
         Self {
             session,
             limits: Default::default(),
+            statuses: Default::default(),
             refused: Cell::new(None),
+            late: mpsc::unbounded_channel(),
             answered: Cell::new(None),
             endpoint: Endpoint::Live(live),
             updates: pool.updates,
@@ -219,7 +269,9 @@ impl Wire {
         Self {
             session,
             limits: Default::default(),
+            statuses: Default::default(),
             refused: Cell::new(None),
+            late: mpsc::unbounded_channel(),
             answered: Cell::new(None),
             endpoint: Endpoint::Fixture(script),
             updates,
@@ -233,17 +285,45 @@ impl Wire {
         session: Arc<AccountSession>,
         started: tokio::sync::oneshot::Sender<()>,
     ) -> Self {
+        let started = Cell::new(Some(started));
+        Self::fixture_slow(
+            session,
+            Box::new(move |_| {
+                let started = started.take().expect("unexpected second RPC");
+                started.send(()).unwrap();
+                Box::pin(std::future::pending())
+            }),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_slow(
+        session: Arc<AccountSession>,
+        script: Box<dyn Fn(Vec<u8>) -> Reply>,
+    ) -> Self {
         let (tx, updates) = mpsc::channel(1);
         Self {
             session,
             limits: Default::default(),
+            statuses: Default::default(),
             refused: Cell::new(None),
+            late: mpsc::unbounded_channel(),
             answered: Cell::new(None),
-            endpoint: Endpoint::Stalled(std::cell::RefCell::new(Some(started))),
+            endpoint: Endpoint::Slow(script),
             updates,
             _keep_alive: Some(tx),
             delay: Duration::ZERO,
         }
+    }
+
+    /// Packets already received, but not taken yet.
+    pub(crate) fn waiting(&self) -> usize {
+        self.updates.len()
+    }
+
+    /// Whatever has been received so far is older than these people.
+    pub(crate) fn keep_statuses(&self, users: &[tl::enums::User]) {
+        self.statuses.keep(users, self.waiting());
     }
 
     pub(crate) async fn next(&mut self) -> Result<UpdatesLike, Failure> {
@@ -256,6 +336,13 @@ impl Wire {
     ) -> Option<(u32, Option<crate::PeerId>)> {
         let (method, slow) = self.refused.take()?;
         Some((method, if slow { destination } else { None }))
+    }
+
+    /// A wait demanded in an answer nobody waited for, and what is left of it.
+    pub(crate) fn late_wait(&mut self) -> Option<(u32, u32)> {
+        let (method, seconds, at) = self.late.1.try_recv().ok()?;
+        let passed = u32::try_from(at.elapsed().as_secs()).unwrap_or(u32::MAX);
+        Some((method, seconds.saturating_sub(passed)))
     }
 
     pub(crate) async fn invoke<R: tl::RemoteCall + tl::Identifiable>(
@@ -292,23 +379,24 @@ impl Wire {
         self.limits
             .check(R::CONSTRUCTOR_ID, None)
             .map_err(RpcFailure::Other)?;
-        let body = match &self.endpoint {
+        let reply: Reply = match &self.endpoint {
             Endpoint::Live(live) => {
                 let dc = self
                     .session
                     .home_dc_id()
                     .map_err(|e| RpcFailure::Other(e.into()))?;
-                timeout(
-                    RPC_TIMEOUT,
-                    live.handle.raw_invoke_in_dc(dc, request.to_bytes()),
-                )
-                .await
-                .map_err(|_| RpcFailure::Other(Failure::Timeout))?
-                .map_err(|err| {
-                    crate::group_invite::refusal(R::CONSTRUCTOR_ID, &err).map_or_else(
-                        || redact(err, live.proxy, Some(R::CONSTRUCTOR_ID)),
-                        RpcFailure::Invite,
-                    )
+                let (handle, proxy) = (live.handle.clone(), live.proxy);
+                let request = request.to_bytes();
+                Box::pin(async move {
+                    timeout(RPC_TIMEOUT, handle.raw_invoke_in_dc(dc, request))
+                        .await
+                        .map_err(|_| RpcFailure::Other(Failure::Timeout))?
+                        .map_err(|err| {
+                            crate::group_invite::refusal(R::CONSTRUCTOR_ID, &err).map_or_else(
+                                || redact(err, proxy, Some(R::CONSTRUCTOR_ID)),
+                                RpcFailure::Invite,
+                            )
+                        })
                 })
             }
             #[cfg(test)]
@@ -316,19 +404,17 @@ impl Wire {
                 if !self.delay.is_zero() {
                     tokio::time::sleep(self.delay).await;
                 }
-                script(request.to_bytes())
+                Box::pin(std::future::ready(script(request.to_bytes())))
             }
             #[cfg(test)]
-            Endpoint::Stalled(signal) => {
-                signal
-                    .borrow_mut()
-                    .take()
-                    .expect("unexpected second RPC")
-                    .send(())
-                    .unwrap();
-                std::future::pending().await
-            }
+            Endpoint::Slow(script) => script(request.to_bytes()),
         };
+        let body = Call {
+            method: R::CONSTRUCTOR_ID,
+            reply: Some(reply),
+            late: self.late.0.clone(),
+        }
+        .await;
         if let Err(error @ (RpcFailure::Other(Failure::FloodWait(_)) | RpcFailure::SlowMode(_))) =
             &body
         {
@@ -371,7 +457,7 @@ impl Wire {
                 live.handle.disconnect_from_dc(old);
             }
             #[cfg(test)]
-            Endpoint::Fixture(_) | Endpoint::Stalled(_) => {}
+            Endpoint::Fixture(_) | Endpoint::Slow(_) => {}
         }
         self.session.set_home_dc_id(dc).await?;
         Ok(())

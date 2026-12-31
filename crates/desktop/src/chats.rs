@@ -15,6 +15,7 @@ mod markers;
 mod mute_menu;
 mod pending;
 pub(crate) mod poll;
+mod presence;
 mod reaction_counts;
 pub(crate) mod schedule;
 pub(crate) mod shot;
@@ -1396,6 +1397,7 @@ fn pane(
 ) -> Option<Route> {
     let p = style.palette;
     let mut route = None;
+    m.drawn[usize::from(secondary)] = Some(peer);
     let title = m.dialog(peer).map(|d| {
         let hide = p.streamer.elsewhere(peer, d.group.as_deref());
         hide.name(&d.title).to_owned()
@@ -1427,34 +1429,7 @@ fn pane(
                     let width = (ui.available_width()
                         - if wide && !secondary { 133. } else { 48. })
                     .max(0.);
-                    let remaining = m.typing.remaining(peer, std::time::Instant::now());
-                    let hint = if remaining.is_some() && width >= 150. {
-                        78.
-                    } else {
-                        0.
-                    };
-                    let title_button = ui.add_sized(
-                        [(width - hint).max(0.), 33.],
-                        egui::Label::new(
-                            RichText::new(&title).size(16.).strong().color(p.chat_name),
-                        )
-                        .truncate()
-                        .sense(Sense::click()),
-                    );
-                    if let Some(ttl) = remaining {
-                        ui.ctx().request_repaint_after(ttl);
-                        if hint > 0. {
-                            ui.add_sized(
-                                [hint - ui.spacing().item_spacing.x, 33.],
-                                egui::Label::new(
-                                    RichText::new("печатает…").size(12.).color(p.primary),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
-                        }
-                    }
-                    let mut opener = title_button.clicked().then_some(title_button.id);
+                    let mut opener = presence::heading(ui, m, p, peer, &title, width);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if wide && !secondary {
                             let info = icon(
@@ -1761,13 +1736,17 @@ pub fn render(
         false
     });
     m.guard.enabled = s.paste_guard;
+    if let Some(wait) = m.settle_profile(s.profile, ui.input(|i| i.time)) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+    }
     if !active || m.primary.is_none() || !s.paste_guard {
         m.guard.pending = None;
     }
     if !active || m.primary.is_none() {
         m.typing.clear();
         forward::cancel(m);
-        m.shot = None;
+        shot::cancel(m);
     }
     calls::notice(ui, m, p);
     crate::attachment::status(ui, m);
@@ -1879,6 +1858,7 @@ pub fn render(
         wallpaper,
         dock_details: ui.available_width() >= 710. && !(split && m.secondary.is_some()),
     };
+    let panel = s.profile && style.dock_details;
     if let Some(other) = m.secondary.filter(|_| split) {
         let width = ui.available_width();
         Panel::right("second")
@@ -1889,7 +1869,7 @@ pub fn render(
             .show(ui, |ui| {
                 route = pane(ui, m, other, true, &mut style, s, true).or(route.take());
             });
-    } else if s.profile && style.dock_details {
+    } else if panel {
         Panel::right("profile")
             .resizable(false)
             .show_separator_line(false)
@@ -1904,7 +1884,7 @@ pub fn render(
     }
     let mut route = pane(ui, m, peer, false, &mut style, s, split).or(route);
     crate::attachment::show_preview(ui.ctx(), m, split, p.streamer);
-    details::modal(ui.ctx(), m, p, split);
+    details::modal(ui.ctx(), m, p, split, panel);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split, p.streamer);
     poll::show(ui.ctx(), m, split, p.streamer);

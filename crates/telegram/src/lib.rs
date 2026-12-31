@@ -40,6 +40,7 @@ pub mod people_search;
 mod poll_state;
 mod polls;
 pub use polls::PollView;
+pub mod profile;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 pub use server_clock::ServerClock;
@@ -62,7 +63,7 @@ use std::time::SystemTime;
 use once_cell as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Oblique-local slot, 1 through 100. Never a Telegram user identifier.
@@ -233,6 +234,12 @@ pub enum Command {
     /// Read the account's own contact list once. Changes nothing on the server.
     Contacts {
         request: u64,
+    },
+    /// Read the details of one chat once, while its details are on the screen.
+    Profile {
+        request: u64,
+        peer: PeerId,
+        ticket: std::sync::Weak<()>,
     },
     /// Find somebody by an exact public name, or add or remove one contact.
     Person {
@@ -428,6 +435,14 @@ pub enum Event {
         request: u64,
         error: Failure,
     },
+    Profile {
+        request: u64,
+        peer: PeerId,
+        result: Result<Box<profile::Profile>, Failure>,
+    },
+    /// Latest visits of people in the private chats on the screen, see
+    /// `Telegram::show`. Presentation only.
+    Presence(Vec<(PeerId, profile::Presence)>),
     /// The only answer to this request about a person.
     Person {
         request: u64,
@@ -807,6 +822,7 @@ pub struct Telegram {
     observed: u64,
     history_seen: u64,
     login: account::LoginControl,
+    shown: Arc<watch::Sender<profile::Shown>>,
     clock: ServerClock,
     cancelling: AtomicUsize,
     events: mpsc::Receiver<Event>,
@@ -867,6 +883,7 @@ impl Telegram {
         let mut actor = account::Account::new(scope.account, vault, credentials, network, outgoing);
         actor.wake = Some(wake.clone());
         let login = actor.login.clone();
+        let shown = actor.shown.clone();
         let clock = actor.clock.clone();
         let worker = std::thread::Builder::new()
             .name("oblique-telegram".into())
@@ -896,6 +913,7 @@ impl Telegram {
             observed: 0,
             history_seen: 0,
             login,
+            shown,
             clock,
             cancelling: AtomicUsize::new(0),
             events,
@@ -906,6 +924,19 @@ impl Telegram {
 
     pub fn scope(&self) -> Scope {
         self.scope
+    }
+
+    /// The chats on the screen. Only their visits are reported from now on.
+    pub fn show(&self, scope: Scope, chats: [Option<PeerId>; 2]) {
+        if scope == self.scope {
+            self.shown
+                .send_if_modified(|shown| std::mem::replace(shown, chats) != chats);
+        }
+    }
+
+    #[cfg(feature = "lab")]
+    pub fn shown(&self) -> [Option<PeerId>; 2] {
+        *self.shown.borrow()
     }
 
     pub fn submit(&self, scope: Scope, command: Command) -> Result<(), Failure> {
@@ -1034,6 +1065,7 @@ pub enum FailureScope {
     NotifyDefaults,
     Mute(u64, PeerId),
     Contacts(u64),
+    Profile(PeerId, u64),
     PeerDialog(u64),
     GroupCreation(u64),
     GroupInvitation(u64),
@@ -1087,6 +1119,11 @@ impl FailureScope {
                 result: Err(error),
             },
             Self::Contacts(request) => Event::ContactsFailed { request, error },
+            Self::Profile(peer, request) => Event::Profile {
+                request,
+                peer,
+                result: Err(error),
+            },
             Self::PeerDialog(request) => Event::PeerDialogFailed { request, error },
             Self::GroupCreation(request) => Event::GroupCreation {
                 request,
@@ -1122,6 +1159,7 @@ impl Command {
             Self::NotifyDefaults => FailureScope::NotifyDefaults,
             Self::Mute { request, peer, .. } => FailureScope::Mute(request, peer),
             Self::Contacts { request } => FailureScope::Contacts(request),
+            Self::Profile { peer, request, .. } => FailureScope::Profile(peer, request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
             Self::CreateGroup { request, .. } => FailureScope::GroupCreation(request),
             Self::InviteToGroup { request, .. } => FailureScope::GroupInvitation(request),
@@ -1196,6 +1234,7 @@ impl Command {
                     && *destination != source.peer
                     && shot::valid(std::slice::from_ref(source))
             }
+            Self::Profile { request, peer, .. } => *request > 0 && peer.0 != 0,
             Self::CheckShot { rows, request, .. } => *request > 0 && shot::valid(rows),
             Self::OpenPoll {
                 request, peer, id, ..

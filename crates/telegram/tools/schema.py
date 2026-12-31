@@ -32,6 +32,7 @@ ROUTES = {
     "notify_defaults.rs": "account.getNotifySettings",
     "mute_change.rs": "account.updateNotifySettings",
     "contacts.rs": "contacts.getContacts",
+    "profile.rs": "messages.getFullChat channels.getFullChannel updateUserStatus",
     "people_search.rs": "contacts.resolveUsername",
     "contact_edit.rs": "contacts.addContact contacts.deleteContacts",
     "peer_dialog.rs": "messages.getPeerDialogs",

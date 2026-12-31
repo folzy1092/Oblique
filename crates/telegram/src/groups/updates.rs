@@ -30,6 +30,12 @@ fn changed_peer(update: &e::Update, owner: i64) -> Option<PeerId> {
     id.bot_api_dialog_id().map(PeerId)
 }
 
+/// None for a number which no chat can have.
+fn dialog_of(chat: &e::Chat) -> Option<PeerId> {
+    let id = crate::session::checked_id(&PeerInfo::from(chat))?;
+    id.bot_api_dialog_id().map(PeerId)
+}
+
 fn snapshot(chat: &e::Chat) -> Option<GroupInfo> {
     let next = GroupInfo::project(chat);
     // An incidental min object does not invalidate a full record unless it
@@ -44,6 +50,16 @@ fn snapshot(chat: &e::Chat) -> Option<GroupInfo> {
 }
 
 impl Loaded {
+    /// The details told a newer size. Without it, a return to the size of the
+    /// chat list would not look like a change.
+    pub(crate) fn counted(&mut self, peer: PeerId, size: u32) {
+        if let Some(info) = self.0.get_mut(&peer)
+            && let GroupInfo::Active(details) = Arc::make_mut(info)
+        {
+            details.members = Some(size);
+        }
+    }
+
     // A page can carry fresher restrictions than the original dialog. It
     // cannot grant a role, restore access or turn protection off. Nor can it
     // bring `can_mute` back, only take it away. An incomplete object says
@@ -88,7 +104,7 @@ impl Loaded {
         let current = self.0.get_mut(&peer)?;
         let mut changed = false;
         for chat in chats {
-            if PeerInfo::from(chat).id().bot_api_dialog_id() != Some(peer.0) {
+            if dialog_of(chat) != Some(peer) {
                 continue;
             }
             if let Some(next) = snapshot(chat) {
@@ -153,7 +169,7 @@ impl Loaded {
             return None;
         }
         for chat in &batch.2 {
-            let Some(peer) = PeerInfo::from(chat).id().bot_api_dialog_id().map(PeerId) else {
+            let Some(peer) = dialog_of(chat) else {
                 continue;
             };
             let Some(record) = pending.get_mut(&peer) else {
