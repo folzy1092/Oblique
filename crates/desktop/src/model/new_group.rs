@@ -94,6 +94,8 @@ pub struct NewGroup {
     pub(super) gone: usize,
     /// The choice has changed by itself since it was last drawn.
     pub(super) unseen: bool,
+    /// People who may be in the chosen existing group already.
+    pub(super) doubt: Vec<PeerId>,
     /// The answer waits in the open step and has not been drawn yet.
     unread: bool,
     sending: Option<Sending>,
@@ -131,6 +133,10 @@ impl NewGroup {
 
     pub fn is_chosen(&self, peer: PeerId) -> bool {
         self.chosen.iter().any(|person| person.peer == peer)
+    }
+
+    pub fn in_doubt(&self, peer: PeerId) -> bool {
+        self.doubt.contains(&peer)
     }
 
     pub fn busy(&self) -> bool {
@@ -260,15 +266,18 @@ impl NewGroup {
             return;
         }
         let before = self.chosen.len();
+        let mut renamed = false;
         self.chosen.retain_mut(|person| {
             let Some(name) = names.get(&person.peer) else {
                 return false;
             };
             if **name != **person.name {
                 person.name = Zeroizing::new((*name).to_owned());
+                renamed = true;
             }
             true
         });
+        self.unseen |= renamed;
         let gone = before - self.chosen.len();
         if gone > 0 {
             self.gone += gone;

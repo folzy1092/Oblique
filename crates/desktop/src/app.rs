@@ -1010,6 +1010,23 @@ impl App {
         }
     }
 
+    /// A hidden window is not drawn. The people who have been confirmed must be
+    /// added now, not whenever it is opened again.
+    fn submit_invites(&mut self) {
+        if self.pending.is_some()
+            || self.protection.is_some()
+            || self.shield.is_some()
+            || self.joining
+        {
+            return;
+        }
+        let invite = |command: &mut Command| matches!(command, Command::InviteToGroup { .. });
+        let next: Vec<_> = self.model.commands.extract_if(.., invite).collect();
+        for command in next {
+            self.submit(command);
+        }
+    }
+
     fn worker_lost(&mut self, ctx: &egui::Context, error: tg::Failure) {
         // No more completions can arrive. Apply the offline transition before
         // exposing reconnect so cached rows, requests and consent are revoked.
@@ -2002,6 +2019,7 @@ impl eframe::App for App {
         if let Some(account) = account {
             account.apply(self, ctx);
         }
+        self.submit_invites();
         // An unlocked or imported profile may have brought its own choice.
         self.settings.theme.streamer.protect(ctx);
     }
@@ -2141,6 +2159,9 @@ impl eframe::App for App {
                         "Синхронизация задерживается. Часть сообщений может отсутствовать.",
                     );
                 });
+        }
+        if self.page != Page::Chats {
+            self.model.tell_invite();
         }
         if let Some(notice) = self.model.notice.clone().or_else(|| {
             (self.save_error || self.read_error).then(|| "Хранилище недоступно.".to_owned())

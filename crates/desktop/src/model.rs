@@ -806,6 +806,7 @@ impl Model {
             new_group::NO_ROOM,
             invite::PARTIAL,
             invite::ADDED,
+            invite::UNREAD,
         ];
         for advice in Self::DOUBTS.into_iter().chain(settled) {
             if shown.contains(advice) && !message.contains(advice) {

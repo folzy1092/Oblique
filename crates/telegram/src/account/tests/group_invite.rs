@@ -649,7 +649,7 @@ async fn only_a_definite_refusal_says_that_nobody_was_added() {
         (Failure::Timeout, Failure::Timeout),
         (Failure::Offline, Failure::Timeout),
         (Failure::Proxy, Failure::Timeout),
-        (Failure::Server, Failure::Timeout),
+        (Failure::Server, Failure::Unconfirmed),
         (Failure::Protocol, Failure::Unconfirmed),
     ] {
         for group in [ORDINARY, SUPER] {
@@ -871,10 +871,12 @@ async fn stopping_leaves_the_queued_requests_unsent() {
     assert_eq!(*sent.borrow(), [ADD, typing]);
 }
 
-/// The first connection loses the answer, the second one is restored by itself.
-/// The request is not repeated, and a queued one is void.
-#[tokio::test]
-async fn a_lost_answer_reconnects_without_a_repeat() {
+/// The whole loop of the worker. Every connection works, but each addition ends
+/// with this error. Returns how many additions and connections there were.
+async fn failing(
+    error: Failure,
+    ui: impl AsyncFnOnce(mpsc::Sender<Dispatch>, mpsc::Receiver<Event>),
+) -> (u32, u32) {
     let vault = Arc::new(TestVault::default());
     {
         let (a, _) = account(vault.clone());
@@ -897,7 +899,7 @@ async fn a_lost_answer_reconnects_without_a_repeat() {
                     f::messages::GetDialogs::CONSTRUCTOR_ID => Ok(page().to_bytes()),
                     ADD => {
                         trace.set(trace.get() + 1);
-                        Err(RpcFailure::Other(Failure::Offline))
+                        Err(RpcFailure::Other(error))
                     }
                     f::users::GetUsers::CONSTRUCTOR_ID => Ok(vec![user(OWNER, true)].to_bytes()),
                     f::updates::GetState::CONSTRUCTOR_ID => {
@@ -915,50 +917,77 @@ async fn a_lost_answer_reconnects_without_a_repeat() {
             ),
         )
     });
-    let ticket = Arc::new(());
     let ui = async {
-        let dispatch = |observed, command| Dispatch {
-            observed,
-            history_seen: 0,
-            command,
-        };
-        let mut next = async || loop {
-            match events.recv().await.unwrap() {
-                Event::Dialogs { .. } => (),
-                event => return event,
-            }
-        };
-        assert!(matches!(next().await, Event::Auth(Auth::Offline)));
+        assert!(matches!(
+            next(&mut events).await,
+            Event::Auth(Auth::Offline)
+        ));
         commands.send(dispatch(0, Command::Connect)).await.unwrap();
-        while !matches!(next().await, Event::Auth(Auth::Authorized)) {}
-        let archived = false;
-        let load = Command::Dialogs { archived };
+        while !matches!(next(&mut events).await, Event::Auth(Auth::Authorized)) {}
+        let load = Command::Dialogs { archived: false };
         commands.send(dispatch(1, load)).await.unwrap();
+        ui(commands, events).await;
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (result, ()) = tokio::join!(run, ui);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+    (sent.get(), starts.get())
+}
+
+fn dispatch(observed: u64, command: Command) -> Dispatch {
+    Dispatch {
+        observed,
+        history_seen: 0,
+        command,
+    }
+}
+
+async fn next(events: &mut mpsc::Receiver<Event>) -> Event {
+    loop {
+        match events.recv().await.unwrap() {
+            Event::Dialogs { .. } => (),
+            event => return event,
+        }
+    }
+}
+
+/// The first connection loses the answer, the second one is restored by itself.
+/// The request is not repeated, and a queued one is void.
+#[tokio::test]
+async fn a_lost_answer_reconnects_without_a_repeat() {
+    let ticket = Arc::new(());
+    let ui = async |commands: mpsc::Sender<Dispatch>, mut events| {
         for _ in 0..2 {
             let command = invite(ORDINARY, &[NEAR], &ticket);
             commands.send(dispatch(1, command)).await.unwrap();
         }
-        assert!(matches!(next().await, Event::Auth(Auth::Offline)));
         assert!(matches!(
-            next().await,
+            next(&mut events).await,
+            Event::Auth(Auth::Offline)
+        ));
+        assert!(matches!(
+            next(&mut events).await,
             Event::GroupInvitation {
                 request: REQUEST,
                 outcome: GroupInvitation::Unknown
             }
         ));
         assert!(matches!(
-            next().await,
+            next(&mut events).await,
             Event::GroupInvitation {
                 request: REQUEST,
                 outcome: GroupInvitation::Refused(Failure::Offline | Failure::Stale)
             }
         ));
-        while !matches!(next().await, Event::Auth(Auth::Authorized)) {}
+        while !matches!(next(&mut events).await, Event::Auth(Auth::Authorized)) {}
         // One more from before the loss, delivered late.
         let command = invite(ORDINARY, &[NEAR], &ticket);
         commands.send(dispatch(1, command)).await.unwrap();
         loop {
-            match next().await {
+            match next(&mut events).await {
                 Event::GroupInvitation { outcome, .. } => {
                     assert!(matches!(outcome, GroupInvitation::Refused(Failure::Stale)));
                     break;
@@ -967,15 +996,33 @@ async fn a_lost_answer_reconnects_without_a_repeat() {
                 _ => (),
             }
         }
-        drop(commands);
     };
-    tokio::time::timeout(Duration::from_secs(20), async {
-        let (result, ()) = tokio::join!(run, ui);
-        result.unwrap();
-    })
-    .await
-    .unwrap();
-    assert_eq!((sent.get(), starts.get()), (1, 2));
+    assert_eq!(failing(Failure::Offline, ui).await, (1, 2));
+}
+
+/// An error of the server itself has come through the connection, which stays
+/// for everything else. Only this result is unknown.
+#[tokio::test]
+async fn a_server_error_leaves_the_result_unknown_and_the_connection_alone() {
+    let ticket = Arc::new(());
+    let ui = async |commands: mpsc::Sender<Dispatch>, mut events| {
+        for _ in 0..2 {
+            let command = invite(ORDINARY, &[NEAR], &ticket);
+            commands.send(dispatch(1, command)).await.unwrap();
+        }
+        let mut answers = 0;
+        while answers < 2 {
+            match next(&mut events).await {
+                Event::GroupInvitation { outcome, .. } => {
+                    assert!(matches!(outcome, GroupInvitation::Unknown), "{outcome:?}");
+                    answers += 1;
+                }
+                Event::Auth(auth) => panic!("the connection must stay: {auth:?}"),
+                _ => (),
+            }
+        }
+    };
+    assert_eq!(failing(Failure::Server, ui).await, (2, 1));
 }
 
 /// One page of the chat list with the ordinary group.

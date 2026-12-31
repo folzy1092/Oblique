@@ -67,17 +67,24 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
 /// How long buttons that have just appeared ignore presses, in seconds.
 const SETTLE: f64 = 0.5;
 
+#[derive(Clone, Copy)]
+struct Shown {
+    what: u64,
+    since: f64,
+    /// The current press of the pointer began too early.
+    early: bool,
+}
+
+impl Shown {
+    fn id(place: &str) -> egui::Id {
+        egui::Id::unique(("settled", place))
+    }
+}
+
 /// Whether a press can already be meant for what is `shown` at this `place`.
 /// Otherwise it is the rest of the press that has opened it. The place of the
 /// buttons does not matter, and neither does how long a press is held.
 pub(super) fn settled(ctx: &egui::Context, place: &str, shown: impl std::hash::Hash) -> bool {
-    #[derive(Clone, Copy)]
-    struct Shown {
-        what: u64,
-        since: f64,
-        /// The current press of the pointer began too early.
-        early: bool,
-    }
     let what = egui::util::hash(shown);
     let (now, begins, held) = ctx.input(|i| {
         let pointer = &i.pointer;
@@ -90,7 +97,7 @@ pub(super) fn settled(ctx: &egui::Context, place: &str, shown: impl std::hash::H
             since: now,
             early: held,
         };
-        let state = data.get_temp_mut_or(egui::Id::unique(("settled", place)), new);
+        let state = data.get_temp_mut_or(Shown::id(place), new);
         if state.what != what {
             *state = new;
         }
@@ -102,6 +109,27 @@ pub(super) fn settled(ctx: &egui::Context, place: &str, shown: impl std::hash::H
         }
         !early && !state.early
     })
+}
+
+/// The pause at this `place` starts again.
+fn unsettle(ctx: &egui::Context, place: &str) {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|data| {
+        if let Some(mut state) = data.get_temp::<Shown>(Shown::id(place)) {
+            state.since = now;
+            data.insert_temp(Shown::id(place), state);
+        }
+    });
+}
+
+/// Someone is writing. Enter and Tab alone may also be meant for a button.
+fn typing(ctx: &egui::Context) -> bool {
+    let typed = |event: &Event| match event {
+        Event::Text(_) | Event::Ime(_) => true,
+        Event::Key { key, pressed, .. } => *pressed && *key == Key::Backspace,
+        _ => false,
+    };
+    ctx.input(|i| i.events.iter().any(typed))
 }
 
 /// Holding a key down must neither repeat a request nor dismiss its result.
@@ -279,11 +307,17 @@ fn choices(
                 let name = hide.name(row.name().unwrap_or(UNNAMED));
                 let chosen = group.is_chosen(row.peer);
                 let id = egui::Id::unique(("new-group-person", scope, row.peer));
-                let (r, response) = line(ui, id, row.peer, name, Sense::click(), p, 34.);
+                let doubt = group.in_doubt(row.peer);
+                let room = if doubt { 62. } else { 34. };
+                let (r, response) = line(ui, id, row.peer, name, Sense::click(), p, room);
                 response.widget_info(|| {
+                    let name = spoken(name, false, doubt);
                     egui::WidgetInfo::selected(egui::Role::CheckBox, true, chosen, name)
                 });
                 tick(ui, r, chosen, p);
+                if doubt {
+                    mark(ui, r, 50., "?", p);
+                }
                 if response.clicked() && settled {
                     clicked = Some((row.peer, row.name().unwrap_or_default().to_owned()));
                 }
@@ -311,8 +345,30 @@ fn tick(ui: &Ui, row: Rect, chosen: bool, p: Palette) {
     }
 }
 
+/// A sign in a circle, this far from the right edge of a row.
+fn mark(ui: &Ui, row: Rect, right: f32, sign: &str, p: Palette) {
+    let center = pos2(row.right() - right, row.center().y);
+    let painter = ui.painter();
+    painter.circle_filled(center, 10., p.danger);
+    let font = FontId::proportional(15.);
+    painter.text(center, Align2::CENTER_CENTER, sign, font, p.surface);
+}
+
+/// The name of a row and what its marks mean.
+fn spoken(name: &str, unreachable: bool, doubt: bool) -> String {
+    let mut label = name.to_owned();
+    if unreachable {
+        label.push_str(". Сейчас недоступен");
+    }
+    if doubt {
+        label.push_str(". Возможно, уже в группе");
+    }
+    label
+}
+
 /// One person, like a row of the contact list, with room for a mark. The name
-/// comes already hidden in the streamer mode.
+/// comes already hidden in the streamer mode. Different long names must not
+/// look the same, so they take two lines, and the pointer shows the rest.
 fn line(
     ui: &mut Ui,
     id: egui::Id,
@@ -342,17 +398,23 @@ fn line(
         crate::chats::avatar(ui, center, radius, peer, title, p);
     }
     let x = center.x + radius + 11.;
-    ui.painter_at(Rect::from_min_max(
-        pos2(x, r.top()),
-        pos2(r.right() - 8. - room, r.bottom()),
-    ))
-    .text(
-        pos2(x, center.y),
-        Align2::LEFT_CENTER,
-        name,
-        FontId::proportional(16.),
+    let font = FontId::proportional(16.);
+    let mut job = egui::text::LayoutJob::simple(
+        name.to_owned(),
+        font,
         p.chat_name,
+        r.right() - 8. - room - x,
     );
+    job.wrap.max_rows = 2;
+    let text = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let elided = text.elided;
+    let pos = pos2(x, center.y - text.size().y / 2.);
+    ui.painter_at(r).galley(pos, text, p.chat_name);
+    let response = if elided {
+        response.on_hover_text(name)
+    } else {
+        response
+    };
     (r, response)
 }
 
@@ -432,22 +494,20 @@ pub(super) fn members(ui: &mut Ui, scope: Scope, group: &NewGroup, p: Palette, t
                 let name = hide.name(shown(person));
                 let id = egui::Id::unique(("new-group-chosen", scope, person.peer));
                 let sense = Sense::focusable_noninteractive();
-                let room = if person.unreachable { 34. } else { 0. };
+                let doubt = group.in_doubt(person.peer);
+                let sign = match (person.unreachable, doubt) {
+                    (true, _) => Some("!"),
+                    (_, true) => Some("?"),
+                    _ => None,
+                };
+                let room = if sign.is_some() { 34. } else { 0. };
                 let (r, response) = line(ui, id, person.peer, name, sense, p, room);
                 response.widget_info(|| {
-                    let label = if person.unreachable {
-                        format!("{name}. Сейчас недоступен")
-                    } else {
-                        name.to_owned()
-                    };
+                    let label = spoken(name, person.unreachable, doubt);
                     egui::WidgetInfo::labeled(egui::Role::Label, true, label)
                 });
-                if person.unreachable {
-                    let center = pos2(r.right() - 22., r.center().y);
-                    let painter = ui.painter();
-                    painter.circle_filled(center, 10., p.danger);
-                    let font = FontId::proportional(15.);
-                    painter.text(center, Align2::CENTER_CENTER, "!", font, p.surface);
+                if let Some(sign) = sign {
+                    mark(ui, r, 22., sign, p);
                 }
             }
         });
@@ -534,7 +594,26 @@ impl Window<'_> {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
             return false;
         }
+        let typing = typing(ctx);
+        if top.is_none() && ctx.text_edit_focused() {
+            // It takes the keyboard, so it waits until nobody is writing.
+            let quiet = settled(ctx, "report-waits", (id, turn));
+            if typing {
+                unsettle(ctx, "report-waits");
+            }
+            if typing || !quiet {
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                return false;
+            }
+        }
+        if top.is_none() {
+            unsettle(ctx, "report");
+        }
         let settled = settled(ctx, "report", (id, turn));
+        if typing {
+            // The next Space or Enter still belongs to what is being written.
+            unsettle(ctx, "report");
+        }
         let frame = egui::Frame::new()
             .fill(p.surface)
             .corner_radius(p.round)
@@ -548,11 +627,32 @@ impl Window<'_> {
             ScrollArea::vertical()
                 .max_height((size.y - 330.).clamp(65., 350.))
                 .show(ui, |ui| {
-                    for (peer, name, note) in self.people {
+                    for (index, (peer, name, note)) in self.people.into_iter().enumerate() {
                         let name = if name.is_empty() { UNNAMED } else { name };
-                        ui.strong(p.streamer.elsewhere(peer, None).name(name));
-                        if !note.is_empty() {
-                            ui.weak(note);
+                        let name = p.streamer.elsewhere(peer, None).name(name);
+                        let under = ui.painter().add(egui::Shape::Noop);
+                        let text = ui.scope(|ui| {
+                            ui.strong(name);
+                            if !note.is_empty() {
+                                ui.weak(note);
+                            }
+                        });
+                        // The keyboard scrolls a long list from one to another.
+                        let mut rect = text.response.rect;
+                        rect.max.x = ui.max_rect().right();
+                        let sense = Sense::focusable_noninteractive();
+                        let row = ui.interact(rect, id.with(("person", index)), sense);
+                        row.widget_info(|| {
+                            let stop = if note.is_empty() { "" } else { ". " };
+                            let label = format!("{name}{stop}{note}");
+                            egui::WidgetInfo::labeled(egui::Role::Label, true, label)
+                        });
+                        if row.gained_focus() {
+                            row.scroll_to_me(None);
+                        }
+                        if row.has_focus() {
+                            let fill = egui::Shape::rect_filled(rect.expand(3.), 6, p.panel);
+                            ui.painter().set(under, fill);
                         }
                     }
                 });

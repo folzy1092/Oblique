@@ -11,7 +11,7 @@ use crate::model::{
 };
 use crate::theme::Palette;
 use eframe::egui::{self, Ui};
-use oblique_telegram::{Invited, SHOWN_MESSAGES};
+use oblique_telegram::{Invited, PeerId, SHOWN_MESSAGES};
 
 /// The open step in place of the contact list.
 pub(super) fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
@@ -41,12 +41,26 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
     choice
 }
 
+/// The name of a group as it may be shown now.
+fn name<'a>(m: &Model, group: PeerId, title: &'a str, p: Palette) -> &'a str {
+    let info = m.dialog(group).and_then(|dialog| dialog.group.as_deref());
+    p.streamer.elsewhere(group, info).name(title)
+}
+
+fn heading(ui: &mut Ui, m: &Model, p: Palette) {
+    if let Some(group) = m.invite.group() {
+        ui.strong(name(m, group, &m.invite.title, p));
+    }
+}
+
 fn choose(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool) -> Option<Choice> {
-    ui.strong(m.invite.title.as_str());
+    heading(ui, m, p);
     ui.weak(
         "Oblique не показывает, кто уже состоит в группе. Для таких людей ничего не изменится.",
     );
-    unsure(ui, m, p);
+    if m.invite.unsure() {
+        unsure(ui, p);
+    }
     let press = people(
         ui,
         m.scope,
@@ -68,19 +82,20 @@ fn choose(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool) -> Op
     None
 }
 
-fn unsure(ui: &mut Ui, m: &Model, p: Palette) {
-    if m.invite.unsure() {
-        ui.colored_label(
-            p.danger,
-            "Прошлое добавление в эту группу не подтверждено. Эти люди уже могут быть в ней.",
-        );
-    }
+fn unsure(ui: &mut Ui, p: Palette) {
+    ui.colored_label(
+        p.danger,
+        "Прошлое добавление в эту группу не подтверждено. Люди со знаком «?» уже могут быть в ней.",
+    );
 }
 
 fn confirm(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool, ordinary: bool) {
     ui.label("Добавить этих людей в группу?");
-    ui.strong(m.invite.title.as_str());
-    unsure(ui, m, p);
+    heading(ui, m, p);
+    let mut chosen = m.invite.pick.chosen().iter();
+    if chosen.any(|person| m.invite.pick.in_doubt(person.peer)) {
+        unsure(ui, p);
+    }
     notices(ui, &m.invite.pick, p);
     if ordinary {
         let mut shown = !m.invite.hidden;
@@ -115,7 +130,7 @@ fn running(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool) -> O
     let moved = m.invite.take_moved();
     let series = m.invite.running()?;
     let stopping = series.stop.is_some();
-    ui.strong(series.title.as_str());
+    ui.strong(name(m, series.group(), &series.title, p));
     let progress = format!("Обработано: {} из {}", series.done(), series.rows.len());
     ui.horizontal(|ui| {
         ui.spinner();
@@ -151,7 +166,7 @@ pub fn report(ctx: &egui::Context, m: &mut Model, p: Palette) {
     let added = report.added();
     let mut intro = format!(
         "Группа «{}». Добавлено: {added} из {}.",
-        report.title.as_str(),
+        name(m, report.group(), &report.title, p),
         report.rows.len()
     );
     if let Some(stop) = report.stop {
@@ -169,7 +184,7 @@ pub fn report(ctx: &egui::Context, m: &mut Model, p: Palette) {
     }
     let window = Window {
         heading: match added {
-            _ if report.unknown() => "Добавление не подтверждено",
+            _ if !report.confirmed() => "Добавление не подтверждено",
             0 => "Никто не добавлен",
             _ => "Добавлены не все",
         },

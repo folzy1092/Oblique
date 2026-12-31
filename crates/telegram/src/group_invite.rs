@@ -244,6 +244,9 @@ pub(crate) async fn send(
             return only(GroupInvitation::Answered(people.iter().map(told).collect()));
         }
         Err(RpcFailure::Invite(reason)) => return only(GroupInvitation::Declined(reason)),
+        // The server has answered, so the connection is fine. Only the result
+        // is unknown, and no new connection would tell more about it.
+        Err(RpcFailure::Other(Failure::Server)) => return Err(Failure::Unconfirmed),
         Err(error) => return Err(after_sending(error.into())),
     };
     let (told, joined) = read(group, &reachable, answer).ok_or(Failure::Unconfirmed)?;

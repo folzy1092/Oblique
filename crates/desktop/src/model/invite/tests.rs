@@ -1,8 +1,8 @@
 use super::*;
 use crate::model::fixture;
 use oblique_telegram::{
-    AccountId, Contact, Event, GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits,
-    Scope,
+    AccountId, Contact, Event, GroupAction, GroupCreation, GroupDetails, GroupInfo, GroupKind,
+    GroupRole, Limits, Scope,
 };
 use std::sync::Weak;
 
@@ -608,6 +608,180 @@ fn leaving_the_page_keeps_the_series_going_and_returns_to_it() {
     m.invite.stop();
     told(&mut m, &second, Invited::Added);
     assert_eq!(m.invite.step(), Step::Closed);
+}
+
+/// The answer and the loss come together. The next request has not left the
+/// queue of the interface, so nobody was asked for with it.
+#[test]
+fn a_request_which_has_never_left_leaves_no_doubt() {
+    let mut m = prepared(ORDINARY);
+    let first = press(&mut m);
+    told(&mut m, &first, Invited::Added);
+    assert_eq!(m.commands.len(), 1);
+    m.ingest(SCOPE, Event::Auth(Auth::Offline));
+    let waiting = Fate::Waiting;
+    assert_eq!(fates(&m), [Fate::Told(Invited::Added), waiting, waiting]);
+    let stop = m.invite.report().unwrap().stop;
+    assert_eq!(stop, Some(Stop::Failed(Failure::Offline)));
+    assert_eq!(ticked(&m), [ANNA, ELENA]);
+    assert!(!m.invite.unsure() && !shown(&m, UNCERTAIN));
+
+    // The same for a lock. Nothing is left to be sent after it.
+    let mut m = prepared(ORDINARY);
+    m.send_invites();
+    m.invite.stop();
+    assert_eq!(m.last_advice().as_deref(), Some(PARTIAL));
+    assert!(m.commands.is_empty());
+}
+
+#[test]
+fn silence_about_a_person_is_not_called_a_refusal() {
+    let mut m = prepared(SUPER);
+    let sent = press(&mut m);
+    told(&mut m, &sent, Invited::Unmentioned);
+    let report = m.invite.report().unwrap();
+    assert!(report.added() == 0 && !report.confirmed());
+    assert_eq!(m.last_advice().as_deref(), Some(UNCERTAIN));
+
+    // Also after a loss, when the advice is on the screen already.
+    let mut m = prepared(SUPER);
+    let sent = press(&mut m);
+    m.ingest(SCOPE, Event::Auth(Auth::Offline));
+    told(&mut m, &sent, Invited::Unmentioned);
+    assert!(shown(&m, UNCERTAIN) && !shown(&m, PARTIAL));
+    m.close_invite_report();
+    assert!(m.notice.is_none());
+}
+
+#[test]
+fn another_message_does_not_take_the_advice_away() {
+    let lost = || {
+        let mut m = prepared(SUPER);
+        press(&mut m);
+        m.drop_invite();
+        assert_eq!(m.notice.as_deref(), Some(UNCERTAIN));
+        m
+    };
+    // Another group is created meanwhile and refused.
+    let mut m = lost();
+    m.new_group();
+    m.new_group.toggle(ANNA, "Анна");
+    m.new_group.ask_name();
+    m.new_group.title = Zeroizing::new("Новая".into());
+    m.new_group.seen();
+    m.create_group();
+    let Some(Command::CreateGroup { request, .. }) = m.commands.pop() else {
+        panic!("no request")
+    };
+    m.leave_group();
+    let outcome = GroupCreation::Refused(Failure::Denied);
+    m.ingest(SCOPE, Event::GroupCreation { request, outcome });
+    assert!(shown(&m, crate::model::new_group::NOT_CREATED));
+    assert!(shown(&m, UNCERTAIN) && m.error);
+
+    let mut m = lost();
+    m.ingest(SCOPE, Event::HistoryReset { peer: None });
+    assert!(shown(&m, "Часть обновлений пропущена") && shown(&m, UNCERTAIN));
+
+    // A result which is known now replaces the line about an earlier one.
+    for (earlier, state, now) in [
+        (ADDED, MISSED, None),
+        (PARTIAL, Invited::Added, Some(ADDED)),
+    ] {
+        let mut m = prepared(SUPER);
+        m.say(earlier);
+        let sent = press(&mut m);
+        told(&mut m, &sent, state);
+        assert_eq!(m.notice.as_deref(), now);
+    }
+}
+
+/// The advice of an earlier session names neither the group nor the people, so
+/// a success with others does not settle it.
+#[test]
+fn a_recalled_advice_is_ended_only_by_the_user() {
+    let mut m = prepared(ORDINARY);
+    let first = press(&mut m);
+    answer(&mut m, first.request, GroupInvitation::Unknown);
+    m.close_invite_report();
+    // Read, but still in doubt.
+    let advice = m.last_advice().unwrap();
+    assert_eq!(advice, UNCERTAIN);
+    let mut m = prepared(SUPER);
+    m.recall_advice(advice);
+    let second = press(&mut m);
+    told(&mut m, &second, Invited::Added);
+    assert!(shown(&m, UNCERTAIN) && shown(&m, ADDED) && m.error);
+}
+
+#[test]
+fn an_unreachable_person_may_still_have_been_added_before() {
+    let unreachable = Invited::Missed(InviteRefusal::Unreachable);
+    for (state, doubt) in [(unreachable, true), (MISSED, false)] {
+        let mut m = prepared(SUPER);
+        let first = press(&mut m);
+        answer(&mut m, first.request, GroupInvitation::Unknown);
+        m.close_invite_report();
+        prepare(&mut m, SUPER);
+        let second = press(&mut m);
+        told(&mut m, &second, state);
+        m.close_invite_report();
+        assert_eq!(m.invite.unsure(), doubt, "{state:?}");
+    }
+}
+
+#[test]
+fn people_in_doubt_are_marked_in_their_group_only() {
+    let mut m = prepared(ORDINARY);
+    let first = press(&mut m);
+    told(&mut m, &first, Invited::Added);
+    let second = sent(&mut m);
+    answer(&mut m, second.request, GroupInvitation::Unknown);
+    let marked = |m: &mut Model, group| {
+        m.invite_to(group);
+        m.invite_target();
+        let pick = &m.invite.pick;
+        [NAMELESS, ANNA, ELENA].map(|person| pick.in_doubt(person))
+    };
+    assert_eq!(marked(&mut m, ORDINARY), [false, true, false]);
+    m.close_invite_report();
+    assert_eq!(marked(&mut m, ORDINARY), [false, true, false]);
+    assert_eq!(marked(&mut m, SUPER), [false; 3]);
+}
+
+#[test]
+fn another_name_of_a_chosen_person_must_be_seen_first() {
+    let mut m = prepared(ORDINARY);
+    let turn = m.invite.turn();
+    let mut contacts = fixture::contacts(&m);
+    let person = contacts.iter_mut().find(|c| c.peer == NAMELESS).unwrap();
+    person.name = "Пётр".into();
+    list(&mut m, contacts);
+    assert_eq!(ticked(&m).len(), 3);
+    m.send_invites();
+    assert!(m.commands.is_empty() && m.invite.turn() > turn);
+    drawn(&mut m);
+    let turn = m.invite.turn();
+    // The same list again changes nothing.
+    let mut contacts = fixture::contacts(&m);
+    let person = contacts.iter_mut().find(|c| c.peer == NAMELESS).unwrap();
+    person.name = "Пётр".into();
+    list(&mut m, contacts);
+    assert_eq!(m.invite.turn(), turn);
+    assert_eq!(press(&mut m).people, [NAMELESS]);
+}
+
+#[test]
+fn a_reason_to_wait_goes_together_with_the_reason() {
+    let mut m = prepared(ORDINARY);
+    let first = press(&mut m);
+    m.invite.stop();
+    m.fail(m.invite_unsettled().unwrap());
+    told(&mut m, &first, MISSED);
+    assert!(m.notice.is_none());
+    m.fail(m.invite_unsettled().unwrap());
+    m.close_invite_report();
+    assert!(m.notice.is_none() && m.invite_unsettled().is_none());
 }
 
 #[test]

@@ -20,6 +20,14 @@ mod tests;
 pub const UNCERTAIN: &str = "Добавление людей в группу не подтверждено. Перед повтором проверьте участников группы в другом приложении Telegram.";
 pub(super) const PARTIAL: &str = "Telegram добавил в группу не всех выбранных людей.";
 pub(super) const ADDED: &str = "Все выбранные люди добавлены в группу.";
+/// The names are shown only over the chats.
+pub(super) const UNREAD: &str =
+    "Добавление людей в группу закончено. Результат ждёт на странице чатов.";
+
+/// Another account cannot be opened before these are settled.
+const WAIT: &str =
+    "Добавление людей в группу остановлено. Дождитесь ответа Telegram и выберите аккаунт ещё раз.";
+const READ: &str = "Сначала посмотрите на странице чатов, кого Telegram не добавил в группу. Потом выберите аккаунт ещё раз.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Step {
@@ -70,6 +78,8 @@ pub struct Series {
     request: u64,
     /// The user is still on the page and expects to return to the chats.
     open: bool,
+    /// A line on another page has told that the names are waiting.
+    told: bool,
 }
 
 #[derive(Default)]
@@ -131,8 +141,14 @@ impl Series {
         self.count(untouched)
     }
 
-    pub fn unknown(&self) -> bool {
-        self.count(|fate| fate == Fate::Asked) > 0
+    /// Telegram has said about everyone whether they are in the group now.
+    pub fn confirmed(&self) -> bool {
+        let silent = Fate::Told(Invited::Unmentioned);
+        self.count(|fate| fate == Fate::Asked || fate == silent) == 0
+    }
+
+    pub fn group(&self) -> PeerId {
+        self.group
     }
 
     /// People who are through, for the progress.
@@ -227,12 +243,29 @@ impl Invite {
         }
     }
 
+    pub fn group(&self) -> Option<PeerId> {
+        self.group
+    }
+
     /// Someone may be in the chosen group already without a word about it.
     pub fn unsure(&self) -> bool {
-        let group = self.group;
-        let read = self.unsure.iter().any(|(in_, _)| Some(*in_) == group);
-        let unread = |series: &Series| Some(series.group) == group && series.unknown();
-        read || self.reports.iter().any(unread)
+        !self.doubt().is_empty()
+    }
+
+    fn doubt(&self) -> Vec<PeerId> {
+        let read = self.unsure.iter().copied();
+        let unread = self.reports.iter().flat_map(|series| {
+            let asked = series.rows.iter().filter(|row| row.fate == Fate::Asked);
+            asked.map(|row| (series.group, row.peer))
+        });
+        let known = read.chain(unread);
+        let here = known.filter(|(group, _)| Some(*group) == self.group);
+        here.map(|(_, person)| person).collect()
+    }
+
+    /// Whether `UNCERTAIN` still has something to say.
+    fn unsettled(&self) -> bool {
+        !self.unsure.is_empty() || !self.reports.iter().all(Series::confirmed)
     }
 
     /// Only an answer about the same person ends the doubt about an earlier
@@ -334,6 +367,7 @@ impl Model {
             self.invite.pick.unseen = true;
             self.invite.turn += 1;
         }
+        self.invite.pick.doubt = self.invite.doubt();
         self.portion(group)
     }
 
@@ -386,10 +420,14 @@ impl Model {
             portion,
             request: 0,
             open: true,
+            told: false,
         });
         invite.ticket = Some(Arc::new(()));
         invite.pick.gone = 0;
         invite.show(Step::Running);
+        // These lines were visible up to this press.
+        self.drop_advice(PARTIAL);
+        self.drop_advice(ADDED);
         self.next_invite();
     }
 
@@ -439,10 +477,10 @@ impl Model {
             let mut series = self.invite.reports.remove(index);
             self.invite.turn += 1;
             series.settle(outcome);
-            if series.added() < series.rows.len() && !series.unknown() {
+            if series.added() < series.rows.len() && series.confirmed() {
                 self.say(PARTIAL);
             }
-            self.conclude_invite(index, series);
+            self.conclude_invite(index, series, true);
         }
     }
 
@@ -451,26 +489,36 @@ impl Model {
             if series.open {
                 self.invite.show(Step::Done);
             }
-            self.conclude_invite(self.invite.reports.len(), series);
+            self.drop_advice(WAIT);
+            let doubted = self.invite.unsettled();
+            self.conclude_invite(self.invite.reports.len(), series, doubted);
             self.refresh_invite();
         }
     }
 
     /// Full success is one line. Anything else needs the names, and waits
     /// behind the reports which have not been read yet.
-    fn conclude_invite(&mut self, place: usize, series: Series) {
+    fn conclude_invite(&mut self, place: usize, series: Series, doubted: bool) {
         self.invite.learn(&series);
         let everyone = series.added() == series.rows.len();
         if !everyone {
             self.invite.reports.insert(place, series);
         }
-        // The advice goes together with the last doubt behind it.
-        let invite = &self.invite;
-        if invite.unsure.is_empty() && !invite.reports.iter().any(Series::unknown) {
-            self.drop_advice(UNCERTAIN);
-        }
+        self.settle_advice(doubted);
         if everyone {
             self.say(ADDED);
+        }
+    }
+
+    /// The advice goes together with the last doubt behind it. One from an
+    /// earlier session has no known doubt here, and only the user ends it.
+    fn settle_advice(&mut self, doubted: bool) {
+        if doubted && !self.invite.unsettled() {
+            self.drop_advice(UNCERTAIN);
+        }
+        if self.invite.reports.is_empty() {
+            self.drop_advice(UNREAD);
+            self.drop_advice(READ);
         }
     }
 
@@ -478,10 +526,26 @@ impl Model {
         if self.invite.reports.is_empty() {
             return;
         }
+        let doubted = self.invite.unsettled();
         let series = self.invite.reports.remove(0);
         self.invite.learn(&series);
         self.invite.turn += 1;
         self.new_group.returning = Some(series.group);
+        self.settle_advice(doubted);
+    }
+
+    /// Another page is open. Its line leads to the names, once.
+    pub fn tell_invite(&mut self) {
+        if self.auth != Auth::Authorized || self.invite.step != Step::Closed {
+            return;
+        }
+        let mut news = false;
+        for series in &mut self.invite.reports {
+            news |= !std::mem::replace(&mut series.told, true);
+        }
+        if news {
+            self.say(UNREAD);
+        }
     }
 
     /// Compare the choice with the contact list which has just arrived.
@@ -500,13 +564,9 @@ impl Model {
         if self.auth != Auth::Authorized {
             None
         } else if self.invite.running.is_some() {
-            Some(
-                "Добавление людей в группу остановлено. Дождитесь ответа Telegram и выберите аккаунт ещё раз.",
-            )
+            Some(WAIT)
         } else if !self.invite.reports.is_empty() {
-            Some(
-                "Сначала посмотрите на странице чатов, кого Telegram не добавил в группу. Потом выберите аккаунт ещё раз.",
-            )
+            Some(READ)
         } else {
             None
         }
@@ -524,26 +584,45 @@ impl Model {
     }
 
     /// Lock, sign-out and exit: nobody may be added any more. The names go,
-    /// and an unread result leaves one line without them.
+    /// and what is unread or in doubt leaves one line without them.
     pub fn drop_invite(&mut self) {
         self.give_up_invite();
         self.invite.lost = None;
+        if self.invite.unsettled() {
+            self.warn(UNCERTAIN);
+        }
         for series in std::mem::take(&mut self.invite.reports) {
             self.invite.learn(&series);
-            if series.unknown() {
-                self.warn(UNCERTAIN);
-            } else {
+            if series.confirmed() {
                 self.say(PARTIAL);
             }
         }
+        self.settle_advice(false);
         self.invite.forget();
     }
 
     fn give_up_invite(&mut self) {
-        if let Some(mut series) = self.invite.wind_up() {
-            self.invite.lost = Some(series.request);
+        let Some(series) = &mut self.invite.running else {
+            return;
+        };
+        let last = series.request;
+        let queued = self.commands.iter().position(
+            |command| matches!(command, Command::InviteToGroup { request, .. } if *request == last),
+        );
+        if let Some(index) = queued {
+            // It has not even reached the worker.
+            self.commands.remove(index);
+            series.mark(Fate::Waiting);
+            series.stop.get_or_insert(Stop::Failed(Failure::Offline));
+        } else {
+            self.invite.lost = Some(last);
             series.stop = Some(Stop::NoAnswer);
-            self.invite.reports.push(series);
+            series.told = true;
+        }
+        let series = self.invite.wind_up();
+        self.invite.reports.extend(series);
+        self.drop_advice(WAIT);
+        if queued.is_none() {
             self.warn(UNCERTAIN);
         }
     }
