@@ -120,7 +120,7 @@ async fn check_direct(
     owner: i64,
     ticket: &Weak<()>,
 ) -> Result<(), ReadError> {
-    if peer.0 <= 0 || owner <= 0 || wire.session.owner()? != Some(owner) {
+    if peer.0 <= 0 || owner <= 0 || wire.session.owner().map_err(Failure::from)? != Some(owner) {
         return Err(Failure::Denied.into());
     }
     active(wire, ticket).await?;
@@ -221,8 +221,7 @@ pub(crate) async fn fetch(
     if messages.len() > request.limit() as usize {
         return Err(ReadError::Scoped(Failure::Protocol));
     }
-    let rows =
-        project_rows(wire, peer, owner, request.kind(), messages).map_err(ReadError::Scoped)?;
+    let rows = project_rows(wire, peer, owner, request.kind(), messages)?;
     // Check peer restrictions again before any labels leave the worker. The
     // consuming page must still verify scope/revision/ticket at render/jump.
     check_direct(wire, peer, owner, ticket).await?;
@@ -237,14 +236,17 @@ fn project_rows(
     owner: i64,
     kind: Kind,
     messages: Vec<e::Message>,
-) -> Result<Vec<RawRow>, Failure> {
-    let dc = wire.session.home_dc_id()?;
+) -> Result<Vec<RawRow>, ReadError> {
+    let dc = wire.session.home_dc_id().map_err(Failure::from)?;
     let mut rows = Vec::with_capacity(messages.len());
     for raw in messages {
         let (source, id) = chats::row_key(&raw);
-        let source = source.map(chats::peer_id).transpose()?;
+        let source = source
+            .map(chats::peer_id)
+            .transpose()
+            .map_err(ReadError::Scoped)?;
         if source != Some(peer) || id <= 0 {
-            return Err(Failure::Protocol);
+            return Err(ReadError::Scoped(Failure::Protocol));
         }
         let label = match (kind, &raw) {
             (Kind::File, e::Message::Message(_)) => {
@@ -309,7 +311,7 @@ pub(crate) async fn open(
     if messages.len() > 21 {
         return Err(ReadError::Scoped(Failure::Protocol));
     }
-    let rows = project_rows(wire, peer, owner, jump.kind(), messages).map_err(ReadError::Scoped)?;
+    let rows = project_rows(wire, peer, owner, jump.kind(), messages)?;
     let context = Context::project(jump, rows)
         .map_err(|error| {
             if error == crate::shared_history::Error::Stale {
