@@ -2,6 +2,7 @@
 //! CR-T30 and CR-T36. Exercise the real common difference path with scripted TL only.
 use super::super::common_updates::NewIncoming;
 use super::*;
+use crate::wire::ROOM;
 
 const COMMON: u32 = f::updates::GetDifference::CONSTRUCTOR_ID;
 
@@ -421,4 +422,60 @@ fn an_oversized_page_cannot_supply_partial_evidence() {
         super::super::common_updates::reconcile(&mut page),
         Err(Failure::Protocol)
     );
+}
+
+/// While the worker waits for a slow answer, Grammers goes on receiving.
+#[tokio::test]
+async fn a_message_which_found_no_room_comes_with_the_missed_updates() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let (tx, updates) = mpsc::channel(ROOM);
+    let script = scripted(vec![(
+        COMMON,
+        Ok(reply(false, vec![text(62).into()], vec![])),
+    )]);
+    c.wire = Wire::fixture_with(c.wire.session.clone(), script, updates);
+    let packet = |update: e::Update| {
+        let date = state().date;
+        UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort { update, date }))
+    };
+    let (_keep, mut commands) = mpsc::channel(1);
+    let config = || packet(e::Update::Config);
+    // Almost full, nothing is lost and nothing is asked for.
+    for _ in 0..ROOM - 1 {
+        tx.try_send(config()).unwrap();
+    }
+    for _ in 0..ROOM - 1 {
+        let input = c.next(&mut commands, 0).await.unwrap();
+        c.process(input).await.unwrap();
+    }
+    assert!(c.boxes.get_difference().is_none());
+
+    for _ in 0..ROOM {
+        tx.try_send(config()).unwrap();
+    }
+    assert!(tx.try_send(packet(new(62, 14))).is_err());
+    for _ in 0..ROOM {
+        let input = c.next(&mut commands, 0).await.unwrap();
+        c.process(input).await.unwrap();
+        assert!(c.boxes.get_difference().is_none());
+    }
+    // These have room again, and the gap is asked for all the same.
+    for _ in 0..3 {
+        tx.try_send(config()).unwrap();
+    }
+    let gap = c.next(&mut commands, 0).await.unwrap();
+    assert!(matches!(&gap, Input::Update(u) if matches!(**u, UpdatesLike::ConnectionClosed)));
+    c.process(gap).await.unwrap();
+    c.recover().await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(62)));
+    // Once is enough.
+    for _ in 0..3 {
+        let input = c.next(&mut commands, 0).await.unwrap();
+        assert!(
+            !matches!(&input, Input::Update(u) if matches!(**u, UpdatesLike::ConnectionClosed))
+        );
+        c.process(input).await.unwrap();
+    }
+    assert!(c.boxes.get_difference().is_none());
 }
