@@ -360,6 +360,31 @@ mod tests {
     }
 
     #[test]
+    fn its_result_keeps_the_advice_about_a_new_group() {
+        use crate::model::new_group::{CREATED, UNCERTAIN as GROUP};
+        for (result, group, error) in [
+            (Ok(()), GROUP, true),
+            (Err(Failure::Denied), GROUP, true),
+            (Err(Failure::Unconfirmed), GROUP, true),
+            // Two good news are not a warning.
+            (Ok(()), CREATED, false),
+        ] {
+            let (mut m, mut f) = picked();
+            f.confirm(&mut m);
+            m.forward = Some(f);
+            let Some(Command::Forward { request, .. }) = m.commands.pop() else {
+                panic!()
+            };
+            m.notice = Some(group.into());
+            m.error = group != CREATED;
+            finished(&mut m, request, result);
+            let shown = m.notice.unwrap();
+            assert!(shown.ends_with(group) && shown.len() > group.len());
+            assert_eq!(m.error, error, "{shown}");
+        }
+    }
+
+    #[test]
     fn a_slow_check_is_reported_as_not_forwarded() {
         let (mut m, mut f) = picked();
         f.confirm(&mut m);

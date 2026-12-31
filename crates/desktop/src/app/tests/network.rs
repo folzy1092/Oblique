@@ -30,7 +30,7 @@ fn check_route(lab: &mut Lab, route: &str) {
 
 // Start an idle worker with synthetic material. Wait for its initial
 // Offline event before injecting a reply. Never submit Connect to it.
-fn attach_idle_worker(lab: &mut Lab) {
+pub(super) fn attach_idle_worker(lab: &mut Lab) {
     let scope = lab.app.model.scope;
     let mut client = Telegram::with_profile(
         scope,

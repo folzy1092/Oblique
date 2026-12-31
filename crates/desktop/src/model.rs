@@ -18,6 +18,7 @@ pub(crate) mod dialog_search;
 mod draft_versions;
 mod history;
 mod history_reset;
+pub(crate) mod new_group;
 mod paired_drafts;
 pub(crate) mod profile;
 mod reaction_counts;
@@ -361,6 +362,7 @@ pub struct Model {
     /// The chats drawn in this frame.
     pub drawn: [Option<PeerId>; 2],
     pub profile: profile::Profiles,
+    pub new_group: new_group::NewGroup,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -426,6 +428,7 @@ impl Model {
             contacts: contacts::Contacts::new(scope),
             drawn: [None; 2],
             profile: Default::default(),
+            new_group: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -776,11 +779,12 @@ impl Model {
         self.error = true;
         self.notice = Some(self.with_advice(message.into()));
     }
-    /// Good news keeps the advice as well.
+    /// Good news keeps the advice as well. It looks like an error only if
+    /// something of it is still in doubt.
     pub(crate) fn say(&mut self, message: impl Into<String>) {
         let message = message.into();
         let notice = self.with_advice(message.clone());
-        self.error = notice != message;
+        self.error = Self::doubtful(&notice);
         self.notice = Some(notice);
     }
     /// The result is known by now, so nothing is left to check.
@@ -797,14 +801,21 @@ impl Model {
         self.error &= !rest.is_empty();
         self.notice = (!rest.is_empty()).then_some(rest);
     }
+    const DOUBTS: [&str; 6] = [
+        crate::chats::forward::UNCERTAIN,
+        new_group::UNCERTAIN,
+        new_group::NOT_CREATED,
+        contacts::people::UNCERTAIN,
+        crate::attachment::DROPPED,
+        crate::attachment::UNKNOWN,
+    ];
+    fn doubtful(notice: &str) -> bool {
+        Self::DOUBTS.iter().any(|doubt| notice.contains(doubt))
+    }
     fn with_advice(&self, mut message: String) -> String {
         let shown = self.notice.as_deref().unwrap_or_default();
-        for advice in [
-            crate::chats::forward::UNCERTAIN,
-            contacts::people::UNCERTAIN,
-            crate::attachment::DROPPED,
-            crate::attachment::UNKNOWN,
-        ] {
+        let settled = [new_group::CREATED, new_group::PARTLY, new_group::NO_ROOM];
+        for advice in Self::DOUBTS.into_iter().chain(settled) {
             if shown.contains(advice) && !message.contains(advice) {
                 message.push(' ');
                 message.push_str(advice);
@@ -1259,6 +1270,7 @@ impl Model {
                     self.pages = Default::default();
                     self.suspend_contacts();
                     self.profile.suspend();
+                    self.suspend_group(auth);
                     self.change = None;
                     self.details = None;
                     self.guard = Default::default();
@@ -1326,7 +1338,11 @@ impl Model {
                 "{} Вход не подтверждён в Oblique. Проверьте «Устройства» в Telegram.",
                 crate::errors::network(err)
             )),
-            Event::Contacts { request, contacts } => self.contacts_loaded(request, &contacts),
+            Event::Contacts { request, contacts } => {
+                self.contacts_loaded(request, &contacts);
+                self.refresh_group();
+            }
+            Event::GroupCreation { request, outcome } => self.group_creation(request, outcome),
             Event::DialogsFailed { archived, error } => {
                 let page = &mut self.pages[usize::from(archived)];
                 if *page == DialogPage::Loading {
@@ -1839,6 +1855,39 @@ pub mod fixture {
             pinned: false,
             archived: false,
         }
+    }
+    /// A new group without messages. The nameless contact cannot be added.
+    #[cfg(any(test, feature = "lab"))]
+    pub fn group(request: u64, title: &str, people: &[PeerId]) -> oblique_telegram::GroupCreation {
+        use oblique_telegram::*;
+        let missing: Vec<_> = people
+            .iter()
+            .filter(|peer| peer.0 == 900_002)
+            .map(|&peer| NotAdded {
+                peer,
+                premium: false,
+            })
+            .collect();
+        let details = GroupDetails {
+            kind: GroupKind::Group,
+            // With the owner.
+            members: u32::try_from(people.len() - missing.len() + 1).ok(),
+            role: Some(GroupRole::Owner),
+            protected: false,
+            admin: Box::new([]),
+            personal: None,
+            defaults: None,
+            community: false,
+        };
+        GroupCreation::Created(Box::new(NewGroup {
+            dialog: Dialog {
+                group: Some(std::sync::Arc::new(GroupInfo::Active(details))),
+                peer: PeerId(-700_000 - request as i64),
+                title: title.into(),
+                ..contact_dialog(PeerId(900_002))
+            },
+            missing,
+        }))
     }
     pub fn load_at(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId) {
         load_rows(model, dialogs, messages, peer, false);
@@ -3083,7 +3132,10 @@ mod tests {
             m.ingest(m.scope, unrelated);
             assert_eq!(m.pending.len(), 1);
         }
+        // The advice about something unknown is not over with this receipt.
+        m.warn(new_group::UNCERTAIN);
         m.ingest(m.scope, receipt(peer, 7, date));
+        assert!(m.error && m.notice.as_ref().unwrap().ends_with(new_group::UNCERTAIN));
         assert!(m.pending.is_empty());
         assert_eq!(m.timelines[&peer].rows.len(), rows);
         assert_eq!(m.dialog(peer).unwrap().preview, preview);
