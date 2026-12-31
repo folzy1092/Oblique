@@ -1,0 +1,351 @@
+
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Scoped read-only pin-bar worker adapter. Not registered in the actor yet.
+//! The caller owns the current authenticated Scope, the ordered update stream,
+//! the known restrictions and the desktop's visibility policy. Never hold a
+//! strong view ticket across an await and never mark history as read.
+//! No message bodies, raw totals, channel/forum threads or mutation RPCs leave
+//! this adapter. A visible panel may explicitly refresh after a delta/failure.
+
+use super::{Delta, Key, Kind, Pins, Snapshot, UpdateKind, wire::{self, Pages, Step}};
+use crate::{Failure, GroupAction, GroupInfo, GroupKind, PeerId, Scope, chats, content::Restriction, wire::Wire};
+use grammers_client::tl::{enums as e, functions as f};
+use grammers_session::types::PeerInfo;
+use std::{sync::Weak, time::Duration};
+
+const READ_BUDGET: Duration = Duration::from_secs(12);
+
+pub(crate) struct Actor {
+    scope: Scope,
+    peer: PeerId,
+    owner: i64,
+    ticket: Weak<()>,
+    pins: Pins,
+}
+
+fn key(scope: Scope, peer: PeerId) -> Option<Key> {
+    let kind = if peer.0 > 0 {
+        Kind::User
+    } else if peer.0 > -1_000_000_000_000 {
+        Kind::BasicGroup
+    } else {
+        Kind::Channel
+    };
+    Key::new(scope.account.0, scope.generation, peer.0, kind)
+}
+
+fn transient(error: &Failure) -> bool {
+    matches!(error, Failure::Timeout | Failure::Slow | Failure::FloodWait(_))
+}
+
+fn allowed_user(raw: &e::User, peer: PeerId) -> bool {
+    matches!(raw, e::User::User(u)
+        if u.id == peer.0 && !u.is_self && !u.bot && !u.min && !u.deleted
+        && !u.restricted && u.restriction_reason.is_none()
+        && !u.contact_require_premium && u.send_paid_messages_stars.is_none())
+}
+
+fn readable_group(raw: &e::Chat, kind: Kind) -> bool {
+    let GroupInfo::Active(g) = GroupInfo::project(raw) else { return false };
+    let expected_kind = match kind {
+        Kind::User => false,
+        Kind::BasicGroup => g.kind == GroupKind::Group,
+        Kind::Channel => matches!(g.kind, GroupKind::Supergroup | GroupKind::Broadcast | GroupKind::Gigagroup),
+    };
+    expected_kind && !g.protected && !g.community && g.role.is_some()
+        && [&g.personal, &g.defaults].into_iter().flatten()
+            .all(|limits| !limits.actions.contains(&GroupAction::ViewMessages))
+}
+
+fn exact_group(chats: &[e::Chat], peer: PeerId, kind: Kind) -> Result<&e::Chat, Failure> {
+    if chats.len() > 10_000 { return Err(Failure::Protocol); }
+    let mut matched = chats.iter().filter(|c| PeerInfo::from(*c).id().bot_api_dialog_id() == Some(peer.0));
+    let raw = matched.next().ok_or(Failure::Denied)?;
+    if matched.next().is_some() || !readable_group(raw, kind) { return Err(Failure::Denied); }
+    Ok(raw)
+}
+
+fn visible(raw: &e::Message, known: &chats::PrivateRestrictions) -> bool {
+    let e::Message::Message(m) = raw else { return false };
+    let Ok(peer) = chats::peer_id(&m.peer_id) else { return false };
+    m.id > 0 && m.date >= 0 && !m.offline && !m.from_scheduled
+        && m.saved_peer_id.is_none() && m.paid_message_stars.is_none()
+        && !Restriction::of_any(raw).any()
+        && !known.get(&(peer.0, m.id)).is_some_and(|(_, r)| r.any())
+}
+
+/// A page can revoke evidence, but missing participants do not grant rights.
+/// A full rights read is still required before and after the bounded search.
+fn page_rights(response: &e::messages::Messages, peer: PeerId, kind: Kind) -> Result<(), Failure> {
+    let (users, chats) = match response {
+        e::messages::Messages::Messages(p) => (&p.users, &p.chats),
+        e::messages::Messages::Slice(p) => (&p.users, &p.chats),
+        e::messages::Messages::ChannelMessages(p) if kind == Kind::Channel => (&p.users, &p.chats),
+        _ => return Err(Failure::Protocol),
+    };
+    if users.len().saturating_add(chats.len()) > 10_000 { return Err(Failure::Protocol); }
+    if kind == Kind::User {
+        let mut matching = users.iter().filter(|u| u.id() == peer.0);
+        if let Some(raw) = matching.next() {
+            if matching.next().is_some() || !allowed_user(raw, peer) { return Err(Failure::Denied); }
+        }
+    } else {
+        let mut matching = chats.iter().filter(|c| PeerInfo::from(*c).id().bot_api_dialog_id() == Some(peer.0));
+        if let Some(raw) = matching.next() {
+            if matching.next().is_some() || !readable_group(raw, kind) { return Err(Failure::Denied); }
+        }
+    }
+    Ok(())
+}
+
+impl Actor {
+    pub(crate) fn new(scope: Scope, peer: PeerId, owner: i64, ticket: Weak<()>) -> Option<Self> {
+        if owner <= 0 || owner > 0xffffffffff || ticket.strong_count() == 0 || owner == peer.0 { return None; }
+        Some(Self { scope, peer, owner, ticket, pins: Pins::new(key(scope, peer)?) })
+    }
+
+    fn admitted(&self, current: Scope, admitted: bool) -> bool {
+        current == self.scope && admitted && self.ticket.strong_count() > 0
+    }
+
+    fn require(&self, wire: &Wire, current: Scope, admitted: bool) -> Result<(), Failure> {
+        if !self.admitted(current, admitted) || wire.session.owner()? != Some(self.owner) {
+            return Err(Failure::Stale);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn revoke(&mut self) { self.pins.revoke(); }
+
+    pub(crate) fn snapshot(&mut self, current: Scope, admitted: bool) -> Option<&Snapshot> {
+        let allowed = self.admitted(current, admitted);
+        let key = self.pins.key;
+        self.pins.shown(key, allowed)
+    }
+
+    pub(crate) fn needs_refresh(&self) -> bool { self.pins.needs_refresh() }
+
+    /// The caller passes only ordered, authenticated updates. Grammers uses an
+    /// empty delete update for pts accounting; it must not invalidate pins.
+    pub(crate) fn update(&mut self, current: Scope, admitted: bool, raw: &e::Update) -> Result<bool, Failure> {
+        if !self.admitted(current, admitted) {
+            self.revoke();
+            return Ok(false);
+        }
+        if matches!(raw, e::Update::DeleteMessages(u) if u.messages.is_empty())
+            || matches!(raw, e::Update::DeleteChannelMessages(u) if u.messages.is_empty()) {
+            return Ok(false);
+        }
+        wire::update(&mut self.pins, key(current, self.peer).ok_or(Failure::Stale)?, true, raw)
+    }
+
+    /// A known newly hidden/withdrawn/protected row must disappear immediately.
+    /// The caller supplies the exact authenticated peer and positive ID.
+    pub(crate) fn redact(&mut self, current: Scope, admitted: bool, peer: PeerId, id: i32) -> bool {
+        if !self.admitted(current, admitted) {
+            self.revoke();
+            return false;
+        }
+        if peer != self.peer { return false; }
+        let kind = if self.pins.key.kind == Kind::Channel { UpdateKind::Channel } else { UpdateKind::Ordinary };
+        let key = self.pins.key;
+        self.pins.apply_delta(key, kind, Delta::Delete, &[id])
+    }
+
+    async fn rights(&self, wire: &Wire, current: Scope, admitted: bool) -> Result<e::InputPeer, Failure> {
+        self.require(wire, current, admitted)?;
+        let target = chats::resolve(wire, self.peer).await?;
+        self.require(wire, current, admitted)?;
+        let input: e::InputPeer = target.into();
+        // Validate the resolved kind & ID even before fetching full rights.
+        wire::request(self.pins.key, input.clone(), 0)?;
+        match self.pins.key.kind {
+            Kind::User => {
+                let e::users::UserFull::Full(full) = wire.checked(&f::users::GetFullUser { id: target.into() }).await?;
+                self.require(wire, current, admitted)?;
+                let e::UserFull::Full(info) = full.full_user;
+                let e::PeerSettings::Settings(settings) = info.settings;
+                let mut matching = full.users.iter().filter(|u| u.id() == self.peer.0);
+                if full.users.len() > 10_000 || !matching.next().is_some_and(|u| allowed_user(u, self.peer))
+                    || matching.next().is_some() || info.id != self.peer.0 || info.blocked
+                    || info.bot_info.is_some() || info.contact_require_premium
+                    || info.noforwards_my_enabled || info.noforwards_peer_enabled
+                    || info.ttl_period.is_some() || info.send_paid_messages_stars.is_some()
+                    || settings.charge_paid_message_stars.is_some()
+                { return Err(Failure::Denied); }
+            }
+            Kind::BasicGroup => {
+                let chat_id = self.peer.0.checked_neg().ok_or(Failure::Denied)?;
+                let e::messages::ChatFull::Full(full) = wire.checked(&f::messages::GetFullChat { chat_id }).await?;
+                self.require(wire, current, admitted)?;
+                exact_group(&full.chats, self.peer, Kind::BasicGroup)?;
+                let e::ChatFull::Full(info) = full.full_chat else { return Err(Failure::Denied) };
+                let e::ChatParticipants::Participants(participants) = info.participants else { return Err(Failure::Denied) };
+                if info.id != chat_id || info.ttl_period.is_some() || participants.chat_id != chat_id
+                    || participants.participants.len() > 10_000
+                    || participants.participants.iter().filter(|p| match p {
+                        e::ChatParticipant::Participant(p) => p.user_id == self.owner,
+                        e::ChatParticipant::Creator(p) => p.user_id == self.owner,
+                        e::ChatParticipant::Admin(p) => p.user_id == self.owner,
+                    }).count() != 1
+                { return Err(Failure::Denied); }
+            }
+            Kind::Channel => {
+                let channel = target.into();
+                let e::messages::ChatFull::Full(full) = wire.checked(&f::channels::GetFullChannel { channel }).await?;
+                self.require(wire, current, admitted)?;
+                let e::Chat::Channel(chat) = exact_group(&full.chats, self.peer, Kind::Channel)? else { return Err(Failure::Denied) };
+                let e::ChatFull::ChannelFull(info) = full.full_chat else { return Err(Failure::Denied) };
+                if info.id != chat.id || info.ttl_period.is_some() { return Err(Failure::Denied); }
+            }
+        }
+        self.require(wire, current, admitted)?;
+        Ok(input)
+    }
+
+    /// At most three 50-row typed read-only pages; no retry or read receipt.
+    /// The real worker supplies current policy and keeps the weak ticket revocable.
+    /// On a transient page failure retain only already admitted IDs, never
+    /// expose a new candidate until the final rights check succeeds.
+    pub(crate) async fn refresh(
+        &mut self, wire: &Wire, current: Scope, admitted: bool,
+        known: &chats::PrivateRestrictions,
+    ) -> Result<(), Failure> {
+        match tokio::time::timeout(READ_BUDGET, self.refresh_inner(wire, current, admitted, known)).await {
+            Ok(result) => result,
+            Err(_) => {
+                // A provisional final projection has no pending ticket. Do
+                // not expose it if the final rights read exhausted the budget.
+                if let Some(ticket) = self.pins.pending
+                    && self.require(wire, current, admitted).is_ok()
+                {
+                    self.pins.fail(ticket);
+                } else {
+                    self.revoke();
+                }
+                Err(Failure::Timeout)
+            }
+        }
+    }
+
+    async fn refresh_inner(
+        &mut self, wire: &Wire, current: Scope, admitted: bool,
+        known: &chats::PrivateRestrictions,
+    ) -> Result<(), Failure> {
+        let input = match self.rights(wire, current, admitted).await {
+            Ok(input) => input,
+            Err(error) => { self.revoke(); return Err(error); }
+        };
+        let key = self.pins.key;
+        let mut pages = Pages::start(&mut self.pins, key, true).ok_or(Failure::Stale)?;
+        let mut offset = 0;
+        loop {
+            let result = async {
+                self.require(wire, current, admitted)?;
+                let request = wire::request(key, input.clone(), offset)?;
+                let response = wire.checked(&request).await?;
+                self.require(wire, current, admitted)?;
+                page_rights(&response, self.peer, key.kind)?;
+                // Accept the validated page before another await, so any
+                // newly hidden row is removed from the previous snapshot now.
+                pages.accept(&mut self.pins, key, true, offset, &response, |raw| visible(raw, known))
+            }.await;
+            match result {
+                Ok(step) => {
+                    // Verify rights again between pages and before returning
+                    // the final projection. The worker exclusively borrows
+                    // this actor; no provisional final IDs can be emitted.
+                    match self.rights(wire, current, admitted).await {
+                        Ok(current_input) if current_input == input => (),
+                        Ok(_) => { self.revoke(); return Err(Failure::Changed); }
+                        Err(error) => {
+                            if step != Step::Finished && transient(&error)
+                                && self.require(wire, current, admitted).is_ok() {
+                                pages.fail(&mut self.pins, key, true);
+                            } else { self.revoke(); }
+                            return Err(error);
+                        }
+                    }
+                    match step {
+                        Step::Continue(next) => offset = next,
+                        Step::Finished => return Ok(()),
+                    }
+                }
+                Err(error) => {
+                    // Only a certified transient read failure under the still
+                    // current lease can preserve the last validated snapshot.
+                    if transient(&error) && self.require(wire, current, admitted).is_ok() {
+                        pages.fail(&mut self.pins, key, true);
+                    } else { self.revoke(); }
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AccountId;
+    use grammers_client::tl::types as t;
+    use std::sync::Arc;
+    fn scope(n: u64) -> Scope { Scope { account: AccountId(1), generation: n } }
+    fn actor(peer: i64) -> (Arc<()>, Actor) {
+        let ticket = Arc::new(());
+        let mut actor = Actor::new(scope(1), PeerId(peer), 77, Arc::downgrade(&ticket)).unwrap();
+        let k = actor.pins.key;
+        let t = actor.pins.begin(k, true).unwrap();
+        assert!(actor.pins.finish(t, &[9, 7], true));
+        (ticket, actor)
+    }
+    fn remove(ids: Vec<i32>) -> e::Update {
+        e::Update::DeleteMessages(t::UpdateDeleteMessages { messages: ids, pts: 2, pts_count: 1 })
+    }
+    #[test]
+    fn pts_empty_delete_never_removes_bar_or_requests_refresh() {
+        let (_ticket, mut a) = actor(42);
+        assert!(!a.update(scope(1), true, &remove(vec![])).unwrap());
+        assert_eq!(a.snapshot(scope(1), true).unwrap().ids(), &[9, 7]);
+        assert!(!a.needs_refresh());
+        assert!(a.update(scope(1), true, &remove(vec![7])).unwrap());
+        assert_eq!(a.snapshot(scope(1), true).unwrap().ids(), &[9]);
+        assert!(a.needs_refresh());
+    }
+    #[test]
+    fn exact_channel_not_ordinary_and_late_scope_revoke() {
+        let (_ticket, mut a) = actor(-1_000_000_000_004);
+        assert!(!a.update(scope(1), true, &remove(vec![9])).unwrap());
+        let delete = |channel_id| e::Update::DeleteChannelMessages(t::UpdateDeleteChannelMessages {
+            channel_id, messages: vec![9], pts: 3, pts_count: 1,
+        });
+        assert!(!a.update(scope(1), true, &delete(5)).unwrap());
+        assert!(a.update(scope(1), true, &delete(4)).unwrap());
+        assert_eq!(a.snapshot(scope(1), true).unwrap().ids(), &[7]);
+        assert!(a.snapshot(scope(2), true).is_none());
+        assert!(a.snapshot(scope(1), true).is_none());
+    }
+    #[test]
+    fn denied_view_dropped_ticket_and_known_redaction() {
+        let (ticket, mut a) = actor(42);
+        assert!(!a.redact(scope(1), true, PeerId(43), 9));
+        assert!(a.redact(scope(1), true, PeerId(42), 9));
+        assert_eq!(a.snapshot(scope(1), true).unwrap().ids(), &[7]);
+        drop(ticket);
+        assert!(!a.update(scope(1), true, &remove(vec![7])).unwrap());
+        assert!(a.snapshot(scope(1), true).is_none());
+        let (_ticket, mut a) = actor(42);
+        assert!(a.snapshot(scope(1), false).is_none());
+        assert!(a.snapshot(scope(1), true).is_none());
+    }
+    #[test]
+    fn rights_unknown_and_nontransient_errors_fail_closed() {
+        assert!(!allowed_user(&e::User::Empty(t::UserEmpty { id: 42 }), PeerId(42)));
+        for e in [Failure::Denied, Failure::Revoked, Failure::Protocol, Failure::Changed, Failure::Server, Failure::Offline] {
+            assert!(!transient(&e));
+        }
+        for e in [Failure::Timeout, Failure::Slow, Failure::FloodWait(4)] {
+            assert!(transient(&e));
+        }
+    }
+}
