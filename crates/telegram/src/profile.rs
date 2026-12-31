@@ -253,6 +253,10 @@ impl Loaded {
     /// The next shown person of whom only a full record can tell more. The
     /// messages of the chat are asked for first.
     pub(crate) fn unread(&self, known: impl Fn(PeerId) -> bool) -> Option<(PeerId, Instant)> {
+        // Such a change comes first, and its time begins with it.
+        if self.shown.has_changed().unwrap_or(true) {
+            return None;
+        }
         let mut shown = self.shown.borrow().into_iter().flatten();
         let peer = shown.find(|peer| peer.0 > 0 && !self.asked.contains(peer) && !known(*peer))?;
         Some((peer, self.since + OPENED))
