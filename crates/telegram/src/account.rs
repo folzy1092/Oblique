@@ -1332,7 +1332,10 @@ impl<'a> Connected<'a> {
                     .await;
             }
             Command::ReadPins { scope, pane, request, peer, ref ticket } => {
-                return self.read_pins(scope, pane, request, peer, ticket).await;
+                // The full typed rights/search sequence contains several TL
+                // response futures. Keep it out of the enum-sized command
+                // future, including reconnect paths that never read pins.
+                return Box::pin(self.read_pins(scope, pane, request, peer, ticket)).await;
             }
             Command::ClosePins { scope, pane, request, peer, ref ticket } => {
                 return self.close_pins(scope, pane, request, peer, ticket).await;
