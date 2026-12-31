@@ -253,7 +253,6 @@ fn groups_show_their_size_and_never_a_visit() {
     let mut header = Header::new();
     header.tell(Presence::Recently);
     let index = header.m.indices[&PERSON];
-    header.m.dialogs[index].group = Some(GroupInfo::Partial.into());
     let group = |kind, members| {
         GroupInfo::Active(GroupDetails {
             kind,
@@ -277,6 +276,8 @@ fn groups_show_their_size_and_never_a_visit() {
         (GroupInfo::Partial, None),
         (GroupInfo::Unavailable, None),
     ] {
+        // Without a size from an earlier update.
+        header.m.dialogs[index].group = Some(GroupInfo::Partial.into());
         let event = Event::Groups(vec![(PERSON, info.into())]);
         header.m.ingest(header.m.scope, event);
         let (text, delay) = header.line(300.);

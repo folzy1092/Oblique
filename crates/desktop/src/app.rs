@@ -231,6 +231,7 @@ impl App {
         }
         if page != Page::Chats {
             self.model.typing.clear();
+            self.model.profile.forget();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
@@ -576,7 +577,7 @@ impl App {
         self.model.change = None;
         self.model.save_document = None;
         self.model.typing.clear();
-        self.model.profile.close();
+        self.model.profile.forget();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
         crate::chats::poll::cancel(&mut self.model);
@@ -2174,6 +2175,13 @@ impl eframe::App for App {
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.model.request_notify_defaults();
+        if let Some(client) = &self.client {
+            let shown = match self.page {
+                Page::Chats => [self.model.primary, self.model.secondary],
+                _ => [None; 2],
+            };
+            client.show(self.model.scope, shown);
+        }
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);

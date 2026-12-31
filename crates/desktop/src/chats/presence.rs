@@ -7,7 +7,7 @@ use egui::{Align, Id, Label, Layout, RichText, Sense, Ui, vec2};
 use jiff::{Timestamp, ToSpan, tz::TimeZone};
 use oblique_telegram::profile::Presence;
 use oblique_telegram::{GroupDetails, GroupInfo, GroupKind};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 #[cfg(test)]
 mod tests;
@@ -122,9 +122,8 @@ pub(super) fn person(
     form: Form,
 ) -> Option<String> {
     let presence = m.profile.presence(peer)?;
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |time| time.as_secs() as i64);
+    // The only place where visits meet the current time.
+    let now = Timestamp::now().as_second();
     let (text, change) = describe(presence, now, form, p.seconds, &TimeZone::system());
     if let Some(change) = change {
         ctx.request_repaint_after(Duration::from_secs(change.clamp(1, DAY) as u64));
@@ -132,20 +131,14 @@ pub(super) fn person(
     Some(text)
 }
 
-fn group(m: &Model, peer: PeerId, info: &GroupDetails) -> String {
+fn group(info: &GroupDetails) -> String {
     let broadcast = info.kind == GroupKind::Broadcast;
-    match size(m, peer, info) {
+    match info.members {
         Some(n) => members(broadcast, n),
         None if broadcast => "канал".into(),
         None if info.kind == GroupKind::Community => "сообщество".into(),
         None => "группа".into(),
     }
-}
-
-/// Open details are the more recent answer.
-pub(super) fn size(m: &Model, peer: PeerId, info: &GroupDetails) -> Option<u32> {
-    let told = m.profile.room(peer).and_then(|room| room.members);
-    told.or(info.members)
 }
 
 /// The title and the line under it. Returns the title if it was activated.
@@ -164,7 +157,7 @@ pub(super) fn heading(
     } else {
         let text = match m.dialog(peer).and_then(|d| d.group.clone()).as_deref() {
             None => person(ui.ctx(), m, p, peer, Form::Header),
-            Some(GroupInfo::Active(info)) => Some(group(m, peer, info)),
+            Some(GroupInfo::Active(info)) => Some(group(info)),
             Some(_) => None,
         };
         text.map(|text| RichText::new(text).color(p.muted))

@@ -57,7 +57,7 @@ pub(crate) fn chat_id(id: i64) -> Option<Id> {
     Id::chat(id)
 }
 
-fn checked_id(peer: &PeerInfo) -> Option<Id> {
+pub(crate) fn checked_id(peer: &PeerInfo) -> Option<Id> {
     match peer {
         PeerInfo::Chat { id } => chat_id(*id),
         PeerInfo::Channel { id, .. } => channel_id(*id),
@@ -195,6 +195,12 @@ impl AccountSession {
 
     pub(crate) fn owner(&self) -> Result<Option<i64>, VaultError> {
         Ok(self.lock()?.owner.and_then(Id::bare_id))
+    }
+
+    /// Nothing else can replace a known owner.
+    #[cfg(test)]
+    pub(crate) fn replace_owner(&self, id: i64) {
+        self.lock().unwrap().owner = Id::user(id);
     }
 
     fn encode(&self) -> Result<Checkpoint, VaultError> {

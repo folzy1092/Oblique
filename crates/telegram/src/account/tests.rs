@@ -432,6 +432,7 @@ async fn qr_authorization_to_dialog_history_and_restart() {
     assert_eq!(list[0].unread, 1);
     assert_eq!(list[0].top_message, MessageId(43));
     assert_eq!(list[0].read_inbox_max_id, MessageId(42));
+    account.shown.send_replace([Some(list[0].peer), None]);
     c.command(Command::History {
         request: 1,
         peer: list[0].peer,

@@ -1198,7 +1198,7 @@ impl Model {
                 request,
                 peer,
                 result,
-            } => return self.profile.answered(peer, request, result),
+            } => return self.profile_answered(peer, request, result),
             Event::EditChecked { peer, id, request } => {
                 crate::actions::edit_checked(self, peer, id, request)
             }
@@ -1337,7 +1337,7 @@ impl Model {
                             self.change = None;
                         }
                     }
-                    dialog.group = Some(info);
+                    dialog.group = Some(profile::keep_size(dialog.group.as_deref(), info));
                     if dialog.archived == self.archived
                         && (included != self.dialog_filter.includes(dialog)
                             || (clear_preview && !self.filter_lower.is_empty()))

@@ -6,7 +6,7 @@ use grammers_client::tl::{Identifiable, enums as e, functions as f};
 use grammers_session::Session;
 use grammers_session::types::{PeerId as Id, UpdateState};
 use grammers_session::updates::{MessageBoxes, PrematureEndReason, UpdateAndPeers, UpdatesLike};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
 use crate::actions::{self, Targets};
@@ -35,6 +35,7 @@ pub(crate) struct Account {
     // Restoring a socket for the same session preserves its unresolved gap.
     common_retry: std::cell::Cell<Option<CommonRetry>>,
     pub(crate) login: LoginControl,
+    pub(crate) shown: Arc<watch::Sender<crate::profile::Shown>>,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -111,6 +112,8 @@ enum Input {
     Command(Command),
     Stale(crate::FailureScope),
     Update(Box<UpdatesLike>),
+    /// Other chats are on the screen now.
+    Shown,
     Deadline,
 }
 
@@ -130,6 +133,7 @@ impl Account {
             events,
             common_retry: Default::default(),
             login: LoginControl::new(),
+            shown: Default::default(),
             wake: None,
         }
     }
@@ -449,7 +453,7 @@ impl<'a> Connected<'a> {
             notify_defaults: Default::default(),
             unread_marks: Default::default(),
             typing: Default::default(),
-            presence: Default::default(),
+            presence: crate::profile::Loaded::new(&account.shown),
             reactions: Default::default(),
             poll_watch: None,
             restrictions: Default::default(),
@@ -522,6 +526,7 @@ impl<'a> Connected<'a> {
                 }
             }).ok_or(Failure::Stopped),
             received = self.wire.next() => received.map(|x| Input::Update(Box::new(x))),
+            Ok(()) = self.presence.shown.changed() => Ok(Input::Shown),
             _ = wait_until(deadline) => Ok(Input::Deadline),
         }
     }
@@ -536,7 +541,7 @@ impl<'a> Connected<'a> {
             self.notify_defaults = Default::default();
             self.unread_marks = Default::default();
             self.typing = Default::default();
-            self.presence = Default::default();
+            self.presence = crate::profile::Loaded::new(&self.account.shown);
             self.reactions = Default::default();
             self.restrictions = Default::default();
             self.calls = Default::default();
@@ -615,6 +620,11 @@ impl<'a> Connected<'a> {
     }
 
     async fn process(&mut self, input: Input) -> Result<(), Failure> {
+        while let Some((method, seconds)) = self.wire.late_wait() {
+            if seconds > 0 {
+                self.defer_rpc(method, None, seconds)?;
+            }
+        }
         match input {
             Input::Command(cmd) => self.command(cmd).await,
             Input::Stale(scope) => {
@@ -656,6 +666,10 @@ impl<'a> Connected<'a> {
                 self.renew_qr().await
             }
             Input::Update(_) => Ok(()),
+            Input::Shown => match self.presence.unseen() {
+                Some(event) => self.account.emit(event).await,
+                None => Ok(()),
+            },
             Input::Deadline if self.auth == Auth::Qr => self.renew_qr().await,
             Input::Deadline => self.sync().await,
         }
@@ -668,12 +682,21 @@ impl<'a> Connected<'a> {
     }
 
     fn scoped_wait(&mut self, seconds: u32, destination: Option<PeerId>) -> Result<(), Failure> {
-        if let Some((method, peer)) = self.wire.take_wait(destination) {
-            let persisted = self.outbox.defer_rpc(method, peer, seconds);
-            self.wire.limits = self.outbox.limits().clone();
-            persisted?;
+        match self.wire.take_wait(destination) {
+            Some((method, peer)) => self.defer_rpc(method, peer, seconds),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    fn defer_rpc(
+        &mut self,
+        method: u32,
+        peer: Option<PeerId>,
+        seconds: u32,
+    ) -> Result<(), Failure> {
+        let persisted = self.outbox.defer_rpc(method, peer, seconds);
+        self.wire.limits = self.outbox.limits().clone();
+        persisted
     }
 
     async fn command(&mut self, command: Command) -> Result<(), Failure> {
@@ -820,7 +843,8 @@ impl<'a> Connected<'a> {
                 if self.groups.unavailable(peer) {
                     return Ok(());
                 }
-                if let Some(presence) = self.presence.open(peer) {
+                // Before the messages, which can take much longer.
+                if let Some(presence) = self.presence.unseen() {
                     self.account.emit(presence).await?;
                 }
                 let page = self
@@ -1134,8 +1158,8 @@ impl<'a> Connected<'a> {
 
     /// Collect the people from an answer before anything else is awaited.
     async fn visits(&mut self) -> Result<(), Failure> {
-        let people = self.wire.statuses.take();
-        match self.presence.answer(people, self.wire.waiting()) {
+        let (people, waiting) = self.wire.statuses.take();
+        match self.presence.answer(people, waiting) {
             Some(event) => self.account.emit(event).await,
             None => Ok(()),
         }

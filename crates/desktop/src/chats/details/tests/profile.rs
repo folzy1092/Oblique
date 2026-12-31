@@ -17,6 +17,8 @@ struct Screen {
     m: Model,
     s: Settings,
     size: Vec2,
+    now: f64,
+    focused: bool,
 }
 
 impl Screen {
@@ -48,18 +50,57 @@ impl Screen {
             m,
             s: Settings::default(),
             size,
+            now: 0.,
+            focused: true,
         }
     }
 
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
-        draw_with_actions(&self.ctx, &mut self.m, &mut self.s, self.size, events)
+        self.now += 1. / 60.;
+        let input = egui::RawInput {
+            time: Some(self.now),
+            focused: self.focused,
+            events,
+            ..Default::default()
+        };
+        draw_input(&self.ctx, &mut self.m, &mut self.s, self.size, input)
     }
 
+    /// Long enough for a request, but a closed answer is still remembered.
     fn settled(&mut self) -> FullOutput {
-        for _ in 0..3 {
+        self.frame(vec![]);
+        self.now += 0.4;
+        for _ in 0..2 {
             self.frame(vec![]);
         }
         self.frame(vec![])
+    }
+
+    /// Open another chat whose history is already there.
+    fn visit(&mut self, peer: PeerId) {
+        self.m.open(peer);
+        self.m.commands.clear();
+        let t = self.m.timelines.get_mut(&peer).unwrap();
+        (t.end, t.passive, t.loading) = (true, true, false);
+    }
+
+    fn live(&mut self, members: Option<u32>) {
+        let mut info = forum();
+        info.members = members;
+        let live = Network::Groups(vec![(FIRST, GroupInfo::Active(info).into())]);
+        self.m.ingest(self.m.scope, live);
+    }
+
+    fn click(&mut self, at: Pos2) {
+        self.frame(vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            self.frame(vec![Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
     }
 
     /// The one request made since the last call.
@@ -504,5 +545,204 @@ fn open_details_let_the_window_sleep_until_the_text_changes() {
             let delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
             assert!(delay > Duration::from_secs(5), "{delay:?} at {size:?}");
         }
+    }
+}
+
+/// Every place where this text is painted.
+fn places(out: &FullOutput, label: &str) -> Vec<Pos2> {
+    out.shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == label => {
+                Some(crate::text_layout_bounds(t).center())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The window was opened in a narrow chat, then the panel joined it.
+fn both() -> Screen {
+    let mut screen = Screen::new(WINDOW, PERSON);
+    screen.settled();
+    screen.answer(PERSON, Ok(fixture::person(PERSON)));
+    screen.settled();
+    screen.size = DOCK;
+    // The window appears and moves gradually.
+    for _ in 0..30 {
+        screen.frame(vec![]);
+    }
+    screen
+}
+
+#[test]
+fn the_window_works_over_the_panel_with_the_same_chat() {
+    let mut screen = both();
+    let mut buttons = places(&screen.frame(vec![]), "Обновить");
+    assert_eq!(buttons.len(), 2);
+    let middle = DOCK.x / 2.;
+    buttons.sort_by(|a, b| (a.x - middle).abs().total_cmp(&(b.x - middle).abs()));
+    screen.click(buttons[0]);
+    screen.asked();
+}
+
+#[test]
+fn closing_the_window_keeps_what_the_panel_shows() {
+    let mut screen = both();
+    screen.key(Key::Escape);
+    assert!(screen.m.details.is_none());
+    let out = screen.settled();
+    assert_eq!(places(&out, "Обновить").len(), 1);
+    assert!(screen.m.commands.is_empty());
+    // Also a request which is still on its way.
+    let mut screen = both();
+    screen.m.request_profile(PERSON);
+    screen.key(Key::Escape);
+    screen.answer(PERSON, Ok(full(PERSON)));
+    screen.shows(&["Люблю горы"]);
+    // Another dialog takes the window's place.
+    let mut screen = both();
+    screen.m.request_profile(PERSON);
+    screen.m.guard.pending = Some(crate::paste_guard::Prompt::new(&screen.m, PERSON, false));
+    screen.settled();
+    assert!(screen.m.details.is_none());
+    screen.answer(PERSON, Ok(full(PERSON)));
+    screen.shows(&["Люблю горы"]);
+}
+
+/// The spinner keeps the window awake only where it can be seen.
+#[test]
+fn a_request_is_made_in_time_even_out_of_view() {
+    let mut screen = Screen::new(vec2(1440., 240.), PERSON);
+    // The scroll bar appears gradually first.
+    for _ in 0..18 {
+        screen.frame(vec![]);
+    }
+    let out = screen.frame(vec![]);
+    let delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+    assert!(delay > Duration::ZERO && delay < Duration::from_millis(400));
+    screen.now += delay.as_secs_f64();
+    screen.frame(vec![]);
+    screen.asked();
+}
+
+#[test]
+fn the_newest_size_wins_and_a_missing_one_keeps_the_last() {
+    let mut screen = Screen::new(DOCK, FIRST);
+    screen.settled();
+    screen.answer(FIRST, Ok(room(false, Some(120), Some(7))));
+    screen.shows(&["Форум · 120 участников", "120 участников"]);
+    for (live, line, number) in [
+        (Some(125), "Форум · 125 участников", "125"),
+        (None, "Форум · 125 участников", "125"),
+    ] {
+        screen.live(live);
+        screen.shows(&[line, "125 участников", number]);
+        let seen = everything(&screen.settled());
+        assert!(!seen.iter().any(|s| s.contains("120")));
+    }
+    screen.s.profile = false;
+    screen.live(None);
+    screen.shows(&["125 участников"]);
+}
+
+/// Hold the arrow key across chats whose history is already loaded.
+#[test]
+fn passing_many_chats_asks_only_about_the_last() {
+    for size in [DOCK, WINDOW] {
+        let mut screen = Screen::new(size, PERSON);
+        crate::model::fixture::load(&mut screen.m, 60, 3);
+        screen.m.commands.clear();
+        for id in (1..=20).rev() {
+            screen.visit(PeerId(id));
+            if size == WINDOW {
+                screen.m.details = Some((PeerId(id), egui::Id::unique("opener")));
+            }
+            for _ in 0..3 {
+                screen.frame(vec![]);
+            }
+            assert!(screen.m.commands.is_empty(), "chat {id}");
+        }
+        // The window wakes up by itself for the request.
+        let out = screen.frame(vec![]);
+        let delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+        assert!(delay < Duration::from_millis(400));
+        screen.now += 0.4;
+        screen.frame(vec![]);
+        screen.answer(PeerId(1), Ok(full(PeerId(1))));
+        screen.shows(&["Люблю горы"]);
+    }
+}
+
+#[test]
+fn going_to_and_fro_asks_once_per_chat() {
+    const OTHER: PeerId = PeerId(3);
+    let mut screen = Screen::new(DOCK, PERSON);
+    screen.settled();
+    screen.answer(PERSON, Ok(full(PERSON)));
+    screen.settled();
+    screen.visit(OTHER);
+    screen.settled();
+    screen.answer(OTHER, Ok(fixture::person(OTHER)));
+    screen.settled();
+    for peer in [PERSON, OTHER, PERSON] {
+        screen.visit(peer);
+        let seen = everything(&screen.settled());
+        assert_eq!(seen.iter().any(|s| s == "Люблю горы"), peer == PERSON);
+        assert!(screen.m.commands.is_empty());
+    }
+    // The window wakes up to forget the other chat, then sleeps.
+    let mut out = screen.frame(vec![]);
+    for _ in 0..60 {
+        out = screen.frame(vec![]);
+    }
+    let delay = |out: &FullOutput| out.viewport_output[&ViewportId::ROOT].repaint_delay;
+    assert!(delay(&out) < Duration::from_secs(5));
+    screen.now += 5.;
+    assert!(delay(&screen.frame(vec![])) > Duration::from_secs(5));
+    screen.visit(OTHER);
+    screen.settled();
+    screen.asked();
+}
+
+#[test]
+fn copying_is_off_behind_another_dialog_and_in_an_inactive_window() {
+    use crate::actions::{Change, Operation};
+    type Prepare = fn(&mut Screen);
+    let cases: [(Prepare, bool); 5] = [
+        (|_| (), true),
+        (|screen| screen.focused = false, false),
+        (|screen| screen.m.split_pick = true, false),
+        (
+            |Screen { m, .. }| {
+                m.guard.pending = Some(crate::paste_guard::Prompt::new(m, PERSON, false));
+            },
+            false,
+        ),
+        (
+            |Screen { m, .. }| {
+                crate::model::fixture::populate(m, PERSON, 5);
+                let mut rows = m.timelines[&PERSON].rows.iter();
+                m.change = rows.find_map(|row| Change::new(m.scope, row, Operation::Edit));
+                assert!(m.change.is_some());
+            },
+            false,
+        ),
+    ];
+    for (index, (prepare, expected)) in cases.into_iter().enumerate() {
+        let mut screen = Screen::new(DOCK, PERSON);
+        screen.settled();
+        screen.answer(PERSON, Ok(full(PERSON)));
+        screen.settled();
+        prepare(&mut screen);
+        let update = screen.frame(vec![]).platform_output.accesskit_update;
+        let buttons: Vec<_> = update
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label().is_some_and(|l| l.starts_with("Копировать")))
+            .map(|(_, node)| !node.is_disabled())
+            .collect();
+        assert_eq!(buttons, [expected; 4], "case {index}");
     }
 }

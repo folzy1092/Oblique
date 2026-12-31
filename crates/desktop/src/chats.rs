@@ -1626,7 +1626,10 @@ pub fn render(
         false
     });
     m.guard.enabled = s.paste_guard;
-    m.settle_profile(s.profile);
+    if let Some(wait) = m.settle_profile(s.profile, ui.input(|i| i.time)) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+    }
     if !active || m.primary.is_none() || !s.paste_guard {
         m.guard.pending = None;
     }
@@ -1742,6 +1745,7 @@ pub fn render(
         wallpaper,
         dock_details: ui.available_width() >= 710. && !(split && m.secondary.is_some()),
     };
+    let panel = s.profile && style.dock_details;
     if let Some(other) = m.secondary.filter(|_| split) {
         let width = ui.available_width();
         Panel::right("second")
@@ -1752,7 +1756,7 @@ pub fn render(
             .show(ui, |ui| {
                 route = pane(ui, m, other, true, &mut style, s, true).or(route.take());
             });
-    } else if s.profile && style.dock_details {
+    } else if panel {
         Panel::right("profile")
             .resizable(false)
             .show_separator_line(false)
@@ -1767,7 +1771,7 @@ pub fn render(
     }
     let mut route = pane(ui, m, peer, false, &mut style, s, split).or(route);
     crate::attachment::show_preview(ui.ctx(), m, split);
-    details::modal(ui.ctx(), m, p, split);
+    details::modal(ui.ctx(), m, p, split, panel);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split);
     poll::show(ui.ctx(), m, split);

@@ -9,12 +9,16 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Weak;
+use std::time::Duration;
 
 use grammers_client::tl::{enums as e, functions as f, types as t};
 use grammers_session::types::{PeerInfo, PeerKind, PeerRef};
 use grammers_session::updates::{UpdateAndPeers, UpdatesLike};
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
+use crate::groups::members;
+use crate::session::checked_id;
 use crate::wire::{RpcFailure, Wire};
 use crate::{Dialog, Event, Failure, GroupInfo, PeerId, chats};
 
@@ -23,7 +27,9 @@ pub const MAX_ABOUT_CHARS: usize = 2048;
 pub const MAX_USERNAMES: usize = 100;
 const MAX_USERNAME: usize = 64;
 // Matches the session's own bound on known peers.
-const MAX_WATCHED: usize = 40_000;
+pub(crate) const MAX_WATCHED: usize = 40_000;
+/// The worker does nothing else meanwhile. Forwarding has the same limit.
+const LIMIT: Duration = Duration::from_secs(12);
 
 /// The server's answer about one chat. `None` always means "not told".
 pub struct Profile {
@@ -147,16 +153,17 @@ fn seen(user: &e::User) -> Option<(i64, Presence)> {
     }
 }
 
-/// People from the latest answer, until the account worker collects them.
+/// People from the latest answer, until the account worker collects them, and
+/// the number of packets which were waiting when it came.
 #[derive(Default)]
-pub(crate) struct Statuses(RefCell<Vec<(i64, Presence)>>);
+pub(crate) struct Statuses(RefCell<(Vec<(i64, Presence)>, usize)>);
 
 impl Statuses {
-    pub(crate) fn keep(&self, users: &[e::User]) {
-        *self.0.borrow_mut() = users.iter().filter_map(seen).collect();
+    pub(crate) fn keep(&self, users: &[e::User], waiting: usize) {
+        *self.0.borrow_mut() = (users.iter().filter_map(seen).collect(), waiting);
     }
 
-    pub(crate) fn take(&self) -> Vec<(i64, Presence)> {
+    pub(crate) fn take(&self) -> (Vec<(i64, Presence)>, usize) {
         self.0.take()
     }
 }
@@ -174,22 +181,33 @@ struct Visit {
     /// Packets up to this number were on the way before a newer answer.
     settled: u64,
     date: i32,
-    /// This chat was opened, so its changes concern the UI.
-    open: bool,
     told: Option<Presence>,
 }
 
-/// Presence of people in loaded private chats during one connection. Only
-/// opened chats are reported, so other people's visits never wake the UI.
-#[derive(Default)]
+/// The chats on the screen. The window sets them without a command, so that
+/// passing many chats cannot fill the queue.
+pub(crate) type Shown = [Option<PeerId>; 2];
+
+/// Presence of people in loaded private chats during one connection. Only the
+/// shown ones are reported, so other people's visits never wake the UI.
 pub(crate) struct Loaded {
     people: HashMap<i64, Visit>,
+    pub(crate) shown: watch::Receiver<Shown>,
     packets: u64,
     /// The packet the next batch was made from. A recovered one has none.
     pub(crate) live: Option<Packet>,
 }
 
 impl Loaded {
+    pub(crate) fn new(shown: &watch::Sender<Shown>) -> Self {
+        Self {
+            people: HashMap::new(),
+            shown: shown.subscribe(),
+            packets: 0,
+            live: None,
+        }
+    }
+
     pub(crate) fn arrived(&mut self, packet: &UpdatesLike) -> Option<Packet> {
         self.packets += 1;
         let date = match packet {
@@ -212,9 +230,10 @@ impl Loaded {
         }
     }
 
-    pub(crate) fn open(&mut self, peer: PeerId) -> Option<Event> {
-        self.people.get_mut(&peer.0)?.open = true;
-        self.report([peer.0])
+    /// What the window does not know yet about the chats it shows now.
+    pub(crate) fn unseen(&mut self) -> Option<Event> {
+        let shown = *self.shown.borrow_and_update();
+        self.report(shown.into_iter().flatten().map(|peer| peer.0))
     }
 
     /// `waiting` is the number of packets received before this answer, but not
@@ -265,10 +284,11 @@ impl Loaded {
 
     /// One event per packet or answer, without intermediate states.
     fn report(&mut self, touched: impl IntoIterator<Item = i64>) -> Option<Event> {
+        let shown = *self.shown.borrow();
         let mut changes = Vec::new();
         for id in touched {
-            if let Some(visit) = self.people.get_mut(&id)
-                && visit.open
+            if shown.contains(&Some(PeerId(id)))
+                && let Some(visit) = self.people.get_mut(&id)
                 && visit.told != visit.presence
                 && let Some(presence) = visit.presence
             {
@@ -335,7 +355,7 @@ fn person(peer: PeerId, owner: i64, info: t::UserFull, user: t::User) -> Profile
         fake: user.fake,
         subject: Subject::Person(Person {
             phone: phone(user.phone).filter(|_| !own),
-            contact: user.contact,
+            contact: user.contact || user.mutual_contact,
             bot: user.bot,
             deleted: user.deleted,
             own,
@@ -382,7 +402,7 @@ async fn load(wire: &Wire, peer: PeerId, ticket: &Weak<()>) -> Result<Profile, F
             if info.id != peer.0 {
                 return Err(Failure::Unsupported);
             }
-            wire.statuses.keep(std::slice::from_ref(&user));
+            wire.keep_statuses(std::slice::from_ref(&user));
             match user {
                 e::User::User(user) if !user.min => person(peer, owner, info, user),
                 _ => return Err(Failure::Unsupported),
@@ -410,18 +430,21 @@ async fn room(
         let chat_id = target.id.bare_id().ok_or(Failure::UnknownPeer)?;
         readable(wire.invoke(&f::messages::GetFullChat { chat_id }).await)?
     };
-    let same = |chat: &e::Chat| PeerInfo::from(chat).id().bot_api_dialog_id() == Some(peer.0);
+    // The answer may also describe other chats, even with impossible numbers.
+    let same = |chat: &e::Chat| checked_id(&PeerInfo::from(chat)) == Some(target.id);
     let chat = only(full.chats.into_iter().filter(same))?;
     if matches!(GroupInfo::project(&chat), GroupInfo::Unavailable) {
         return Err(Failure::Denied);
     }
     match (full.full_chat, chat) {
         (e::ChatFull::Full(info), e::Chat::Chat(chat)) if info.id == chat.id => {
-            let members = match info.participants {
+            let listed = match info.participants {
                 e::ChatParticipants::Participants(list) if list.chat_id == chat.id => {
-                    u32::try_from(list.participants.len()).ok()
+                    i32::try_from(list.participants.len())
+                        .ok()
+                        .and_then(members)
                 }
-                _ => count(chat.participants_count),
+                _ => None,
             };
             Ok(Profile {
                 peer,
@@ -432,7 +455,7 @@ async fn room(
                 fake: false,
                 subject: Subject::Room(Room {
                     broadcast: false,
-                    members,
+                    members: listed.or_else(|| members(chat.participants_count)),
                     online: None,
                 }),
             })
@@ -450,7 +473,7 @@ async fn room(
                     members: info
                         .participants_count
                         .or(chat.participants_count)
-                        .and_then(count),
+                        .and_then(members),
                     online: info.online_count.and_then(count),
                 }),
             })
@@ -459,15 +482,30 @@ async fn room(
     }
 }
 
+/// Until the details are closed. A weak pointer wakes nobody by itself.
+async fn closed(ticket: &Weak<()>) {
+    while ticket.strong_count() > 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Failures which concern only this answer stay inside it. A wait limit is
 /// recorded by the account worker, and a lost connection is not this chat's.
+/// Closing the details frees the worker without waiting for the answer.
 pub(crate) async fn read(
     wire: &Wire,
     peer: PeerId,
     request: u64,
     ticket: &Weak<()>,
 ) -> Result<Event, Failure> {
-    let result = match load(wire, peer, ticket).await {
+    let result = tokio::select! {
+        biased;
+        result = tokio::time::timeout(LIMIT, load(wire, peer, ticket)) => {
+            result.unwrap_or(Err(Failure::Timeout))
+        }
+        _ = closed(ticket) => Err(Failure::Stale),
+    };
+    let result = match result {
         Err(error @ (Failure::Timeout | Failure::Server)) => Err(error),
         other => Ok(other?),
     };

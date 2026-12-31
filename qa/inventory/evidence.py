@@ -103,7 +103,7 @@ def progress(features, project):
            "direct chat protection checks for documents, message snapshots and forwarding, synthetic replies, "
            "read-only details of the open chat in crates/telegram/src/profile.rs")
     record("RPC.api.messages.getFullChat RPC.api.channels.getFullChannel", "crates/telegram/src/profile.rs",
-           "read-only details of the open chat, one request when they open, scripted replies, no live acceptance")
+           "read-only details of the open chat, one request once they stay open, scripted replies, no live acceptance")
     record("RPC.api.updates.getDifference RPC.api.updates.getChannelDifference",
            "crates/telegram/src/account.rs", "gap recovery requests, live synchronization unverified")
     record("RPC.api.auth.logOut", "crates/telegram/src/account.rs", "explicit logout, live verification pending")

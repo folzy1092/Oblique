@@ -4,6 +4,7 @@
 use super::*;
 use crate::profile::{Person, Presence, Profile, Room, Subject};
 use Presence::{LastMonth, LastSeen, LastWeek, LongAgo, Online, Recently};
+use tokio::sync::oneshot;
 
 const REQUEST: u64 = 7;
 const PERSON: PeerId = PeerId(6);
@@ -12,6 +13,7 @@ const CHANNEL: PeerId = PeerId(-1_000_000_000_074);
 const NOW: i32 = 1_900_000_000;
 
 type Reply = (u32, Result<Vec<u8>, RpcFailure>);
+type Later = oneshot::Receiver<Result<Vec<u8>, RpcFailure>>;
 
 fn person(id: i64) -> t::User {
     let e::User::User(user) = user(id, false) else {
@@ -194,10 +196,10 @@ fn username(name: &str, active: bool) -> e::Username {
 #[tokio::test]
 async fn a_person_is_described_only_by_what_the_server_sent() {
     let mut info = about_person(6);
-    info.about = Some(" Люблю\u{202e} горы\u{7}\nи море ".into());
+    info.about = Some(" Люблю\u{202e} горы\u{7}\nи море\u{2068}\u{2069}\u{61c} ".into());
     let mut row = person(6);
     row.phone = Some("79990001122".into());
-    row.contact = true;
+    row.mutual_contact = true;
     row.verified = true;
     row.username = Some("ignored_when_a_list_exists".into());
     row.usernames = Some(vec![
@@ -289,7 +291,12 @@ async fn a_basic_group_counts_its_listed_members_or_repeats_the_servers_number()
         chat_id: 73,
         self_participant: None,
     });
-    for (list, expected) in [(members(73, 4), 4), (forbidden, 12), (members(99, 4), 12)] {
+    for (list, expected) in [
+        (members(73, 4), 4),
+        (members(73, 0), 12),
+        (forbidden, 12),
+        (members(99, 4), 12),
+    ] {
         let info = about_group(73, list).into();
         let profile = ask(GROUP, group_reply(info, vec![group(73).into()]))
             .await
@@ -309,6 +316,7 @@ async fn a_channel_tells_members_and_online_only_if_the_server_does() {
         (None, Some(31), None, (Some(31), None)),
         (None, None, None, (None, None)),
         (Some(-1), Some(31), Some(-1), (None, None)),
+        (Some(0), None, Some(0), (None, Some(0))),
     ] {
         let mut info = about_channel(74);
         info.participants_count = members;
@@ -379,6 +387,18 @@ async fn a_linked_chat_in_the_answer_is_not_mistaken_for_the_channel() {
         let reply = channel_reply(about_channel(74).into(), chats);
         let profile = ask(CHANNEL, reply).await.unwrap();
         assert_eq!(about(&profile), Some("Новости стенда"));
+    }
+}
+
+#[tokio::test]
+async fn an_impossible_number_of_another_chat_does_no_harm() {
+    for id in [0, -5, 998_000_000_000, i64::MAX, i64::MIN] {
+        let chats = vec![channel(74).into(), channel(id).into()];
+        let reply = channel_reply(about_channel(74).into(), chats);
+        assert!(ask(CHANNEL, reply).await.is_ok());
+        let chats = vec![group(73).into(), group(id).into(), channel(id).into()];
+        let reply = group_reply(about_group(73, members(73, 1)).into(), chats);
+        assert!(ask(GROUP, reply).await.is_ok());
     }
 }
 
@@ -489,6 +509,223 @@ async fn an_answer_for_details_closed_meanwhile_is_dropped() {
     )
     .await;
     assert_eq!(c.command(command).await, Err(Failure::Stale));
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_the_details_frees_the_worker_at_once() {
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let mut c = known(&a, vec![]).await;
+    let (started, waiting) = oneshot::channel();
+    c.wire = Wire::fixture_pending(c.wire.session.clone(), started);
+    let open = Arc::new(());
+    let work = c.command(request(PERSON, &open));
+    tokio::pin!(work);
+    tokio::select! {
+        _ = &mut work => panic!("answered without an answer"),
+        _ = waiting => (),
+    }
+    let long = tokio::time::timeout(Duration::from_secs(5), &mut work).await;
+    assert!(long.is_err(), "open details do wait");
+    drop(open);
+    let closed = tokio::time::Instant::now();
+    assert_eq!(work.await, Err(Failure::Stale));
+    assert!(closed.elapsed() <= Duration::from_millis(100));
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_server_costs_twelve_seconds_and_not_the_connection() {
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let mut c = known(&a, vec![]).await;
+    let (started, _waiting) = oneshot::channel();
+    c.wire = Wire::fixture_pending(c.wire.session.clone(), started);
+    let asked = tokio::time::Instant::now();
+    // An error here would end the connection.
+    c.command(request(PERSON, &Arc::new(()))).await.unwrap();
+    assert_eq!(asked.elapsed().as_secs(), 12);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Event::Profile {
+            result: Err(Failure::Timeout),
+            ..
+        })
+    ));
+}
+
+/// Every request waits for its own answer.
+fn slow(session: Arc<AccountSession>, script: Vec<(u32, Later)>) -> Wire {
+    let queue = RefCell::new(VecDeque::from(script));
+    Wire::fixture_slow(
+        session,
+        Box::new(move |bytes| {
+            let (method, answer) = queue.borrow_mut().pop_front().expect("unexpected RPC");
+            assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), method);
+            Box::pin(async move { answer.await.unwrap() })
+        }),
+    )
+}
+
+fn ready((method, answer): Reply) -> (u32, Later) {
+    let (tx, rx) = oneshot::channel();
+    tx.send(answer).unwrap();
+    (method, rx)
+}
+
+#[tokio::test]
+async fn an_answer_too_late_changes_nothing_and_the_worker_goes_on() {
+    let late = [
+        user_reply(about_person(6), vec![person(6).into()]).1,
+        Ok(vec![1, 2, 3]),
+        Err(RpcFailure::Other(Failure::Revoked)),
+    ];
+    let method = f::users::GetFullUser::CONSTRUCTOR_ID;
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    drop(authorized_fixture(&a, scripted(vec![])).await);
+    let (tx, commands) = mpsc::channel(8);
+    let (holders, held): (Vec<_>, Vec<_>) = late.iter().map(|_| oneshot::channel()).unzip();
+    let mut held = Some(held);
+    let worker = a.run_with_transport(commands, move |session, _, _| {
+        let difference =
+            e::updates::Difference::Empty(t::updates::DifferenceEmpty { date: 6, seq: 3 });
+        let mut script = vec![
+            ready((
+                f::users::GetUsers::CONSTRUCTOR_ID,
+                Ok(vec![user(5, true)].to_bytes()),
+            )),
+            ready((
+                f::updates::GetDifference::CONSTRUCTOR_ID,
+                Ok(difference.to_bytes()),
+            )),
+        ];
+        for answer in held.take().expect("the connection was lost") {
+            script.push((method, answer));
+            script.push(ready(user_reply(about_person(6), vec![person(6).into()])));
+        }
+        slow(session, script)
+    });
+    let ui = async move {
+        let submit = async |command| {
+            tx.send(Dispatch {
+                observed: 1,
+                history_seen: 0,
+                command,
+            })
+            .await
+            .unwrap();
+        };
+        tx.send(disconnected(Command::Connect)).await.unwrap();
+        for expected in [Auth::Offline, Auth::Authorized] {
+            assert!(matches!(events.recv().await, Some(Event::Auth(auth)) if auth == expected));
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        for (holder, answer) in holders.into_iter().zip(late) {
+            let ticket = Arc::new(());
+            submit(request(PERSON, &ticket)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(events.try_recv().is_err());
+            drop(ticket);
+            let Some(Event::Profile { result, .. }) = events.recv().await else {
+                panic!("expected the end of this request only")
+            };
+            assert_eq!(result.err(), Some(Failure::Stale));
+            holder.send(answer).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(events.try_recv().is_err());
+            let ticket = Arc::new(());
+            submit(request(PERSON, &ticket)).await;
+            assert!(matches!(
+                events.recv().await,
+                Some(Event::Profile { result: Ok(_), .. })
+            ));
+        }
+    };
+    tokio::select! {
+        result = worker => panic!("actor stopped early: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(8), ui) => result.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_wait_demanded_in_a_late_answer_is_respected() {
+    let (a, _rx) = account(Arc::new(TestVault::default()));
+    let mut c = known(&a, vec![]).await;
+    let (holder, answer) = oneshot::channel();
+    // Any second request panics.
+    c.wire = slow(
+        c.wire.session.clone(),
+        vec![(f::users::GetFullUser::CONSTRUCTOR_ID, answer)],
+    );
+    let open = Arc::new(());
+    let work = c.command(request(PERSON, &open));
+    let close = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(open);
+    };
+    assert_eq!(tokio::join!(work, close).0, Err(Failure::Stale));
+    holder
+        .send(Err(RpcFailure::Other(Failure::FloodWait(900))))
+        .unwrap();
+    tokio::task::yield_now().await;
+    let open = Arc::new(());
+    let again = Input::Command(request(PERSON, &open));
+    let Err(Failure::FloodWait(left)) = c.process(again).await else {
+        panic!("the server asked to wait")
+    };
+    assert!((890..=900).contains(&left));
+    drop(c);
+    let mut c = known(&a, vec![]).await;
+    assert!(matches!(
+        c.command(request(PERSON, &open)).await,
+        Err(Failure::FloodWait(_))
+    ));
+}
+
+/// Details and the checks before forwarding use the same method, so a wait
+/// after the one holds back the other, also after a restart.
+#[tokio::test]
+async fn a_wait_for_details_holds_for_the_whole_method() {
+    let (a, _rx) = account(Arc::new(TestVault::default()));
+    let method = f::users::GetFullUser::CONSTRUCTOR_ID;
+    let refusal = (method, Err(RpcFailure::Other(Failure::FloodWait(900))));
+    let mut c = known(&a, vec![refusal]).await;
+    let open = Arc::new(());
+    let check = || Command::CheckShot {
+        request: 1,
+        rows: vec![chats::project(text(12).into(), None).unwrap().unwrap()],
+        ticket: Arc::downgrade(&open),
+    };
+    assert_eq!(
+        c.command(request(PERSON, &open)).await,
+        Err(Failure::FloodWait(900))
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            c.command(check()).await,
+            Err(Failure::FloodWait(_))
+        ));
+        drop(c);
+        c = authorized_fixture(&a, scripted(vec![])).await;
+    }
+}
+
+#[tokio::test]
+async fn an_answer_for_another_owner_is_dropped() {
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let mut c = known(&a, vec![]).await;
+    let session = c.wire.session.clone();
+    let reply = scripted(vec![user_reply(about_person(6), vec![person(6).into()])]);
+    c.wire = Wire::fixture(
+        session.clone(),
+        Box::new(move |bytes| {
+            session.replace_owner(9);
+            reply(bytes)
+        }),
+    );
+    assert_eq!(
+        c.command(request(PERSON, &Arc::new(()))).await,
+        Err(Failure::Stale)
+    );
     assert!(rx.try_recv().is_err());
 }
 
@@ -686,6 +923,7 @@ fn with_status(id: i64, status: e::UserStatus) -> t::User {
 }
 
 async fn open(c: &mut Connected<'_>, peer: PeerId) {
+    c.account.shown.send_replace([Some(peer), None]);
     c.command(Command::History {
         peer,
         request: 1,
@@ -861,6 +1099,110 @@ async fn only_people_with_an_open_chat_are_reported() {
     .await
     .unwrap();
     assert!(told(&mut rx) == [(8, LastSeen { at: NOW })]);
+}
+
+#[tokio::test]
+async fn a_chat_left_by_the_person_wakes_nobody_and_is_brought_up_to_date_on_return() {
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let (mut c, _) = opened(&a, &mut rx, person(8), vec![]).await;
+    c.wire = Wire::fixture_active(c.wire.session.clone(), scripted(vec![]));
+    let (_commands, mut commands) = mpsc::channel(1);
+    let client = super::cancel::handle(&a, mpsc::channel(1).1).0;
+    let scope = client.scope();
+    for (shown, expected) in [
+        ([Some(PeerId(9)), None], vec![]),
+        ([None, None], vec![]),
+        // Beside another chat.
+        (
+            [Some(PeerId(9)), Some(PeerId(8))],
+            vec![(8, LastSeen { at: NOW + 3 })],
+        ),
+        ([Some(PeerId(8)), None], vec![]),
+    ] {
+        client.show(scope, shown);
+        let next = c.next(&mut commands, 0);
+        let input = tokio::time::timeout(Duration::from_secs(1), next).await;
+        let input = input.expect("nobody was woken").unwrap();
+        assert!(matches!(input, Input::Shown));
+        c.process(input).await.unwrap();
+        assert!(told(&mut rx) == expected);
+        if !shown.contains(&Some(PeerId(8))) {
+            for step in 1..=3 {
+                let up = status(8, online(NOW + step + 300));
+                c.process(packet(NOW + step, vec![up], vec![]))
+                    .await
+                    .unwrap();
+                let down = status(8, offline(NOW + step));
+                c.process(packet(NOW + step, vec![down], vec![]))
+                    .await
+                    .unwrap();
+            }
+            assert!(told(&mut rx).is_empty());
+        }
+    }
+    // Neither the same chats nor those of another account wake the worker.
+    client.show(scope, [Some(PeerId(8)), None]);
+    let other = Scope {
+        generation: scope.generation + 1,
+        ..scope
+    };
+    client.show(other, [None, None]);
+    assert!(!c.presence.shown.has_changed().unwrap());
+}
+
+#[tokio::test]
+async fn a_packet_right_after_an_answer_is_newer_than_it() {
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let (mut c, _) = opened(&a, &mut rx, person(8), vec![]).await;
+    let (tx, updates) = mpsc::channel(4);
+    let reply = scripted(vec![user_reply(
+        about_person(8),
+        vec![with_status(8, offline(NOW)).into()],
+    )]);
+    let script = Box::new(move |bytes| {
+        let Input::Update(up) = packet(NOW, vec![status(8, online(NOW + 300))], vec![]) else {
+            unreachable!()
+        };
+        // Received as soon as the worker lets the connection run again.
+        let tx = tx.clone();
+        tokio::spawn(async move { tx.try_send(*up).unwrap() });
+        reply(bytes)
+    });
+    c.wire = Wire::fixture_with(c.wire.session.clone(), script, updates);
+    c.command(request(PeerId(8), &Arc::new(()))).await.unwrap();
+    assert!(told(&mut rx) == [(8, LastSeen { at: NOW })]);
+    let up = c.wire.next().await.unwrap();
+    c.process(Input::Update(Box::new(up))).await.unwrap();
+    assert!(told(&mut rx) == [(8, Online { expires: NOW + 300 })]);
+}
+
+#[test]
+fn the_number_of_watched_people_is_bounded() {
+    let shown = tokio::sync::watch::channel([None; 2]).0;
+    let mut loaded = crate::profile::Loaded::new(&shown);
+    let last = i64::try_from(crate::profile::MAX_WATCHED).unwrap();
+    let rows: Vec<_> = (1..=last + 1).map(row).collect();
+    loaded.watch(&rows, None);
+    for (id, known) in [(last, true), (last + 1, false)] {
+        shown.send_replace([Some(PeerId(id)), None]);
+        assert_eq!(loaded.answer(vec![(id, Recently)], 0).is_some(), known);
+    }
+}
+
+fn row(id: i64) -> crate::Dialog {
+    crate::Dialog {
+        group: None,
+        peer: PeerId(id),
+        title: String::new(),
+        preview: String::new(),
+        top_message: MessageId(0),
+        read_inbox_max_id: MessageId(0),
+        unread: 0,
+        unread_mark: None,
+        pinned: false,
+        mute: crate::dialog_mute::DialogMute::Unknown,
+        archived: false,
+    }
 }
 
 #[tokio::test]

@@ -12,6 +12,7 @@ use eframe::egui::{self, Align, Frame, Layout, RichText, ScrollArea, Sense, Ui, 
 use oblique_telegram::{
     Auth, GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits, PeerId,
 };
+use std::time::Duration;
 
 fn action_label(action: GroupAction) -> &'static str {
     use GroupAction::*;
@@ -138,7 +139,10 @@ fn permissions(ui: &mut Ui, p: Palette, info: &GroupDetails) {
 }
 
 fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) -> bool {
-    m.open_profile(peer);
+    if let Some(wait) = m.open_profile(peer, ui.input(|i| i.time)) {
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f64(wait));
+    }
     let Some(d) = m.dialog(peer) else { return true };
     let close = ui
         .allocate_ui_with_layout(
@@ -162,7 +166,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 if let Some(group) = group {
                     match group {
                         GroupInfo::Active(info) => {
-                            ui.colored_label(p.muted, profile::group(m, peer, info));
+                            ui.colored_label(p.muted, summary(info));
                             if info.protected {
                                 ui.colored_label(p.muted, "Пересылка ограничена");
                             }
@@ -245,7 +249,8 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) -> boo
     content(ui, m, p, peer, false)
 }
 
-pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool) {
+/// `panel` tells whether the side panel shows the details of this chat too.
+pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool, panel: bool) {
     let Some((peer, opener)) = m.details.take() else {
         return;
     };
@@ -254,7 +259,9 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
         || m.guard.pending.is_some()
         || !(m.primary == Some(peer) || (split && m.secondary == Some(peer)))
     {
-        m.profile.close();
+        if !panel {
+            m.profile.close();
+        }
         shared::dismiss(ctx);
         return;
     }
@@ -275,7 +282,9 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
             content(ui, m, p, peer, true)
         });
     if result.inner || result.should_close() {
-        m.profile.close();
+        if !panel {
+            m.profile.close();
+        }
         shared::dismiss(ctx);
         ctx.memory_mut(|mem| mem.request_focus(opener));
         ctx.request_repaint();

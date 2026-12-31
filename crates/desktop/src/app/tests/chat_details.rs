@@ -8,8 +8,20 @@ fn stand(temp: &tempfile::TempDir) -> Lab {
     let mut lab = Lab::new(crate::lab_dir(temp).unwrap().join("profile"), true);
     lab.app.model.notice = None;
     lab.draw(vec![]);
-    lab.draw(vec![]);
+    stay(&mut lab);
     lab
+}
+
+/// Details are asked about after a moment in the same chat.
+fn stay(lab: &mut Lab) -> egui::FullOutput {
+    for pause in [0., 0.5, 0.] {
+        let time = Some(lab.ctx.input(|i| i.time) + pause);
+        lab.draw_input(RawInput {
+            time,
+            ..Default::default()
+        });
+    }
+    lab.draw(vec![])
 }
 
 fn has(out: &egui::FullOutput, label: &str) -> bool {
@@ -31,9 +43,7 @@ fn the_stand_answers_for_people_groups_channels_and_a_refusal() {
         (10, ["Повторить", "поддержка"]),
     ] {
         lab.app.model.open(PeerId(id));
-        lab.draw(vec![]);
-        lab.draw(vec![]);
-        let out = lab.draw(vec![]);
+        let out = stay(&mut lab);
         for label in expected {
             assert!(has(&out, label), "{label} in chat {id}");
         }
@@ -91,6 +101,33 @@ fn switching_and_locking_leave_nothing_for_the_next_account() {
     lab.app.lock(&lab.ctx);
     assert!(ticket.upgrade().is_none());
     assert!(lab.app.model.profile.details(HERE).is_none());
+    // Nor is the answer kept for a quick return.
+    let now = lab.ctx.input(|i| i.time);
+    assert!(lab.app.model.open_profile(HERE, now).is_some());
     lab.app.lock_saved(&lab.ctx);
     assert!(lab.app.model.profile.presence(HERE).is_none());
+}
+
+#[test]
+fn other_pages_forget_the_details_and_recall_the_request() {
+    for page in [Page::Settings, Page::Contacts] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lab = stand(&temp);
+        lab.app.model.open(PeerId(2));
+        stay(&mut lab);
+        lab.app.model.request_profile(PeerId(2));
+        let Some(Command::Profile { ticket, .. }) = lab.app.model.commands.first() else {
+            panic!("expected a request")
+        };
+        let ticket = ticket.clone();
+        lab.app.go(page);
+        assert!(ticket.upgrade().is_none());
+        lab.app.go(Page::Chats);
+        for peer in [HERE, PeerId(2)] {
+            lab.app.model.open(peer);
+            lab.draw(vec![]);
+            let details = lab.app.model.profile.details(peer).unwrap();
+            assert!(details.data().is_none());
+        }
+    }
 }

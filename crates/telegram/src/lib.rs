@@ -50,7 +50,7 @@ use std::time::SystemTime;
 use once_cell as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Oblique-local slot, 1 through 100. Never a Telegram user identifier.
@@ -385,7 +385,8 @@ pub enum Event {
         peer: PeerId,
         result: Result<Box<profile::Profile>, Failure>,
     },
-    /// Latest visits of people in loaded private chats. Presentation only.
+    /// Latest visits of people in the private chats on the screen, see
+    /// `Telegram::show`. Presentation only.
     Presence(Vec<(PeerId, profile::Presence)>),
     /// Presentation only. Never changes notification delivery or send options.
     DialogMute {
@@ -724,6 +725,7 @@ pub struct Telegram {
     observed: u64,
     history_seen: u64,
     login: account::LoginControl,
+    shown: Arc<watch::Sender<profile::Shown>>,
     cancelling: AtomicUsize,
     events: mpsc::Receiver<Event>,
     stop: Option<oneshot::Sender<()>>,
@@ -783,6 +785,7 @@ impl Telegram {
         let mut actor = account::Account::new(scope.account, vault, credentials, network, outgoing);
         actor.wake = Some(wake.clone());
         let login = actor.login.clone();
+        let shown = actor.shown.clone();
         let worker = std::thread::Builder::new()
             .name("oblique-telegram".into())
             .stack_size(8 * 1024 * 1024)
@@ -811,6 +814,7 @@ impl Telegram {
             observed: 0,
             history_seen: 0,
             login,
+            shown,
             cancelling: AtomicUsize::new(0),
             events,
             stop: Some(stop),
@@ -820,6 +824,19 @@ impl Telegram {
 
     pub fn scope(&self) -> Scope {
         self.scope
+    }
+
+    /// The chats on the screen. Only their visits are reported from now on.
+    pub fn show(&self, scope: Scope, chats: [Option<PeerId>; 2]) {
+        if scope == self.scope {
+            self.shown
+                .send_if_modified(|shown| std::mem::replace(shown, chats) != chats);
+        }
+    }
+
+    #[cfg(feature = "lab")]
+    pub fn shown(&self) -> [Option<PeerId>; 2] {
+        *self.shown.borrow()
     }
 
     pub fn submit(&self, scope: Scope, command: Command) -> Result<(), Failure> {

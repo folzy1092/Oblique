@@ -332,7 +332,7 @@ pub(crate) async fn dialogs(
     }
     let peers = peer_infos(&users, &chats)?;
     wire.session.validate_peers(&peers)?;
-    wire.statuses.keep(&users);
+    wire.keep_statuses(&users);
     let mut titles = names(users, chats);
     let mut latest = HashMap::new();
     for message in messages {
@@ -545,7 +545,7 @@ pub(crate) async fn history(
         }
     }
     cache(wire, &users, &chats).await?;
-    wire.statuses.keep(&users);
+    wire.keep_statuses(&users);
     targets.names.learn(&users, &chats);
     // Keep only aggregate snapshots until the normal projection, revocation
     // and deduplication steps determine which rows actually reach the UI.

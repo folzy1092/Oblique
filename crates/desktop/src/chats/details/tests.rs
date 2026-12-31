@@ -104,19 +104,26 @@ fn draw_with_actions(
     size: Vec2,
     events: Vec<Event>,
 ) -> FullOutput {
-    let mut output = ctx.run_ui(
-        egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-            focused: true,
-            events,
-            ..Default::default()
-        },
-        |ui| {
-            let p = s.theme.palette(false);
-            p.apply(ui);
-            chats::render(ui, m, s, p, &mut Default::default());
-        },
-    );
+    let input = egui::RawInput {
+        events,
+        ..Default::default()
+    };
+    draw_input(ctx, m, s, size, input)
+}
+
+fn draw_input(
+    ctx: &Context,
+    m: &mut Model,
+    s: &mut Settings,
+    size: Vec2,
+    mut input: egui::RawInput,
+) -> FullOutput {
+    input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
+    let mut output = ctx.run_ui(input, |ui| {
+        let p = s.theme.palette(false);
+        p.apply(ui);
+        chats::render(ui, m, s, p, &mut Default::default());
+    });
     output.textures_delta.clear();
     output
 }

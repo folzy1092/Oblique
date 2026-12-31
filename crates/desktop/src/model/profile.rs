@@ -1,32 +1,64 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Details of the one chat whose details are open, and presence of people in
-//! opened chats. Held in memory only, for one connection of one account.
+//! Details of the one chat whose details are open, and for a moment of those
+//! just closed, and presence of people in opened chats. Held in memory only,
+//! for one connection of one account. All times are the window's own, in
+//! seconds.
 use super::Model;
 use oblique_telegram::profile::{Presence, Profile, Room, Subject};
-use oblique_telegram::{Auth, Command, Failure, PeerId};
+use oblique_telegram::{Auth, Command, Failure, GroupInfo, PeerId};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
 
+/// Nobody is asked about a chat which is only passed by.
+const PAUSE: f64 = 0.4;
+/// A return to the chat shows the same answer. MawGram repeats a full request
+/// no sooner either, see kUpdateFullPeerTimeout in data_peer.cpp.
+const REUSE: f64 = 5.;
+
 #[derive(Default)]
 pub struct Profiles {
     presence: HashMap<PeerId, Presence>,
     /// Counts on across connections, so a late answer never fits a new request.
     issued: u64,
+    /// Not answered by the worker yet, even if nobody needs it any more. The
+    /// next request waits for that, so only one can ever be in the queue.
+    unanswered: Option<u64>,
     shown: Option<Details>,
+    recent: Vec<Details>,
 }
 
 pub struct Details {
     peer: PeerId,
     data: Option<Box<Profile>>,
     error: Option<Failure>,
-    /// Dropping the ticket recalls a request which was not sent yet.
-    pending: Option<(u64, Arc<()>)>,
+    pending: Option<Pending>,
+    /// The end of `REUSE`, once this answer has been seen.
+    until: Option<f64>,
+}
+
+enum Pending {
+    Planned(f64),
+    Sent {
+        request: u64,
+        /// Dropping it recalls the request.
+        _ticket: Arc<()>,
+    },
 }
 
 impl Details {
+    fn new(peer: PeerId) -> Self {
+        Self {
+            peer,
+            data: None,
+            error: None,
+            pending: None,
+            until: None,
+        }
+    }
+
     pub fn data(&self) -> Option<&Profile> {
         self.data.as_deref()
     }
@@ -37,6 +69,10 @@ impl Details {
 
     pub fn loading(&self) -> bool {
         self.pending.is_some()
+    }
+
+    fn fresh(&self, now: f64) -> bool {
+        self.until.is_some_and(|until| until > now)
     }
 }
 
@@ -49,102 +85,166 @@ impl Profiles {
         self.shown.as_ref().filter(|details| details.peer == peer)
     }
 
-    pub fn room(&self, peer: PeerId) -> Option<&Room> {
-        match &self.details(peer)?.data()?.subject {
-            Subject::Room(room) => Some(room),
-            Subject::Person(_) => None,
-        }
-    }
-
     pub(super) fn told(&mut self, changes: Vec<(PeerId, Presence)>) {
         self.presence.extend(changes);
     }
 
-    pub(super) fn answered(
+    /// Recall the request and keep a recent answer for a quick return.
+    pub fn close(&mut self) {
+        if let Some(mut details) = self.shown.take() {
+            details.pending = None;
+            self.recent.push(details);
+        }
+    }
+
+    pub fn forget(&mut self) {
+        self.shown = None;
+        self.recent = Vec::new();
+    }
+
+    pub(super) fn suspend(&mut self) {
+        self.forget();
+        self.unanswered = None;
+        self.presence = HashMap::new();
+    }
+}
+
+impl Model {
+    /// Call on every frame while this chat's details are drawn. Asks once,
+    /// after the chat has stayed open for a moment. Returns the time to that.
+    pub fn open_profile(&mut self, peer: PeerId, now: f64) -> Option<f64> {
+        let unavailable = self.group_unavailable(peer);
+        let profiles = &mut self.profile;
+        if unavailable {
+            // Do not keep showing what this account may no longer see.
+            profiles.recent.retain(|details| details.peer != peer);
+            profiles.shown = Some(Details {
+                error: Some(Failure::UnknownPeer),
+                ..Details::new(peer)
+            });
+            return None;
+        }
+        if self.auth != Auth::Authorized {
+            return None;
+        }
+        if profiles.details(peer).is_none() {
+            profiles.close();
+            let known = |details: &Details| details.peer == peer && details.fresh(now);
+            profiles.shown = Some(match profiles.recent.iter().position(known) {
+                Some(index) => profiles.recent.swap_remove(index),
+                None => Details {
+                    pending: Some(Pending::Planned(now + PAUSE)),
+                    ..Details::new(peer)
+                },
+            });
+        }
+        let details = profiles.shown.as_mut()?;
+        match details.pending {
+            None => {
+                details.until.get_or_insert(now + REUSE);
+            }
+            Some(Pending::Planned(at)) if at > now => return Some(at - now),
+            Some(Pending::Planned(_)) => self.send_profile(),
+            Some(Pending::Sent { .. }) => (),
+        }
+        None
+    }
+
+    /// The person wants to read the open details again, without any pause.
+    pub fn request_profile(&mut self, peer: PeerId) {
+        if self.auth == Auth::Authorized
+            && let Some(details) = &mut self.profile.shown
+            && details.peer == peer
+            && !details.loading()
+        {
+            details.error = None;
+            details.pending = Some(Pending::Planned(0.));
+            self.send_profile();
+        }
+    }
+
+    fn send_profile(&mut self) {
+        let profiles = &mut self.profile;
+        if let Some(details) = &mut profiles.shown
+            && profiles.unanswered.is_none()
+        {
+            profiles.issued += 1;
+            profiles.unanswered = Some(profiles.issued);
+            let ticket = Arc::new(());
+            self.commands.push(Command::Profile {
+                request: profiles.issued,
+                peer: details.peer,
+                ticket: Arc::downgrade(&ticket),
+            });
+            details.pending = Some(Pending::Sent {
+                request: profiles.issued,
+                _ticket: ticket,
+            });
+        }
+    }
+
+    pub(super) fn profile_answered(
         &mut self,
         peer: PeerId,
         request: u64,
         result: Result<Box<Profile>, Failure>,
     ) {
-        let Some(details) = self.shown.as_mut().filter(|details| {
+        let profiles = &mut self.profile;
+        profiles.unanswered.take_if(|issued| *issued == request);
+        let Some(details) = profiles.shown.as_mut().filter(|details| {
             details.peer == peer
-                && matches!(&details.pending, Some((pending, _)) if *pending == request)
+                && matches!(&details.pending, Some(Pending::Sent { request: sent, .. }) if *sent == request)
         }) else {
             return;
         };
         details.pending = None;
+        details.until = None;
         // Older details may be exactly what a refusal has just withdrawn.
         (details.data, details.error) = match result {
             Ok(profile) if profile.peer == peer => (Some(profile), None),
             Ok(_) => (None, Some(Failure::Unsupported)),
             Err(error) => (None, Some(error)),
         };
-    }
-
-    pub fn close(&mut self) {
-        self.shown = None;
-    }
-
-    pub(super) fn suspend(&mut self) {
-        self.close();
-        self.presence = HashMap::new();
-    }
-}
-
-impl Model {
-    /// Call on every frame while this chat's details are drawn. Asks once.
-    pub fn open_profile(&mut self, peer: PeerId) {
-        if self.group_unavailable(peer) {
-            // Do not keep showing what this account may no longer see.
-            self.profile.shown = Some(Details {
-                peer,
-                data: None,
-                error: Some(Failure::UnknownPeer),
-                pending: None,
-            });
-        } else if self.profile.details(peer).is_none() {
-            self.request_profile(peer);
+        // From here on a live update can be newer than this answer.
+        if let Some(Subject::Room(Room { members, .. })) = details.data().map(|data| &data.subject)
+            && members.is_some()
+            && let Some(&index) = self.indices.get(&peer)
+            && let Some(group) = &mut self.dialogs[index].group
+            && let GroupInfo::Active(info) = Arc::make_mut(group)
+        {
+            info.members = *members;
         }
     }
 
-    /// Another chat's details are dropped together with their request.
-    pub fn request_profile(&mut self, peer: PeerId) {
-        let previous = self.profile.shown.take_if(|details| details.peer == peer);
-        if previous.as_ref().is_some_and(Details::loading) || self.auth != Auth::Authorized {
-            self.profile.shown = previous;
-            return;
-        }
-        self.profile.issued += 1;
-        let ticket = Arc::new(());
-        self.commands.push(Command::Profile {
-            request: self.profile.issued,
-            peer,
-            ticket: Arc::downgrade(&ticket),
-        });
-        self.profile.shown = Some(Details {
-            peer,
-            data: previous.and_then(|details| details.data),
-            error: None,
-            pending: Some((self.profile.issued, ticket)),
-        });
-    }
-
-    /// Forget details which the person has closed or left. `docked` tells
-    /// whether the side panel is on, even if the window has no room for it.
-    pub fn settle_profile(&mut self, docked: bool) {
+    /// Call before drawing. Forgets the details which the person has closed or
+    /// left some time ago, and returns the time to the next such moment.
+    /// `docked` tells whether the side panel is on, even if the window has no
+    /// room for it.
+    pub fn settle_profile(&mut self, docked: bool, now: f64) -> Option<f64> {
         let open = |peer| match self.details {
             Some((shown, _)) => shown == peer,
             None => docked && self.primary == Some(peer),
         };
-        if self
-            .profile
-            .shown
-            .as_ref()
-            .is_some_and(|details| !open(details.peer))
-        {
-            self.profile.close();
+        let profiles = &mut self.profile;
+        if profiles.shown.as_ref().is_some_and(|d| !open(d.peer)) {
+            profiles.close();
         }
+        profiles.recent.retain(|details| details.fresh(now));
+        let ends = profiles.recent.iter().filter_map(|d| d.until);
+        ends.reduce(f64::min).map(|end| end - now)
     }
+}
+
+/// A live update may leave out the size. The last known one is still right.
+pub(super) fn keep_size(old: Option<&GroupInfo>, mut new: Arc<GroupInfo>) -> Arc<GroupInfo> {
+    if let Some(GroupInfo::Active(old)) = old
+        && old.members.is_some()
+        && matches!(&*new, GroupInfo::Active(info) if info.members.is_none())
+        && let GroupInfo::Active(info) = Arc::make_mut(&mut new)
+    {
+        info.members = old.members;
+    }
+    new
 }
 
 /// Answers about invented chats which tell nothing yet.
@@ -185,7 +285,7 @@ pub mod fixture {
 pub mod stand {
     use super::fixture::{person, room};
     use super::*;
-    use oblique_telegram::{Event, GroupInfo};
+    use oblique_telegram::Event;
     use zeroize::Zeroizing;
 
     /// The groups of `fixture::demo`: number in the list, members, online.

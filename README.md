@@ -142,8 +142,9 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 пользователя, телефон, если Telegram его сообщает, и число общих групп
 или участников. Чего Telegram не сообщил, то названо неизвестным.
 
-Сведения запрашиваются один раз при открытии и ещё раз по кнопке
-«Обновить». Они хранятся только в памяти, пока открыты. Время посещения
+Сведения запрашиваются один раз, когда чат остаётся открытым дольше
+мгновения, и ещё раз по кнопке «Обновить». Они хранятся только в памяти:
+пока открыты и ещё несколько секунд на случай возврата. Время посещения
 отсчитывается по часам компьютера. Изменить профиль, посмотреть его
 фотографии и список участников пока нельзя.
 
@@ -382,9 +383,10 @@ contacts in memory only. Adding and removing are not available.
 The line under an open chat's title shows when the person was last seen, or
 the number of members. Select the title or the information button for the
 description, usernames, the phone number if Telegram gives one, and counts.
-Oblique asks for these once when they open and again on **Обновить**, keeps
-them in memory only and calls missing values unknown. Profile editing, photos
-and member lists are not available.
+Oblique asks for these once a chat stays open for a moment and again on
+**Обновить**, keeps them in memory only, until a few seconds after they close,
+and calls missing values unknown. Profile editing, photos and member lists are
+not available.
 
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded

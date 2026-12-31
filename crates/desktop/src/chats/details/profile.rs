@@ -2,17 +2,10 @@
 //! What Telegram told about the open chat. Read once when the details open,
 //! and again only if the person asks. Unknown values are named as such.
 use super::super::{active_window, presence};
-use super::{Model, Palette, PeerId, card, egui, summary};
+use super::{Model, Palette, PeerId, card, egui};
 use egui::{Button, Id, Label, RichText, Ui, UiBuilder};
 use oblique_telegram::profile::{Person, Profile, Room, Subject};
-use oblique_telegram::{Failure, GroupDetails};
-
-/// A group's kind and size, by the most recent answer.
-pub(super) fn group(m: &Model, peer: PeerId, info: &GroupDetails) -> String {
-    let mut info = info.clone();
-    info.members = presence::size(m, peer, &info);
-    summary(&info)
-}
+use oblique_telegram::{Failure, GroupInfo};
 
 /// A person's exact last visit under the name.
 pub(super) fn visit(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) {
@@ -47,7 +40,12 @@ pub(super) fn show(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
                 && m.guard.pending.is_none()
                 && !m.split_pick
                 && ui.input(active_window);
-            Fields { p, copy }.all(ui, profile);
+            // A live update may already know a newer number.
+            let members = match m.dialog(peer).and_then(|d| d.group.as_deref()) {
+                Some(GroupInfo::Active(info)) => info.members,
+                _ => None,
+            };
+            Fields { p, copy, members }.all(ui, profile);
         } else if let Some(error) = details.error() {
             ui.colored_label(p.danger, refusal(error));
         }
@@ -59,7 +57,8 @@ pub(super) fn show(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
         };
         // One lasting widget: neither the answer nor its length may take the
         // keyboard focus away from the person who pressed it.
-        let id = Id::unique(("details-again", m.scope, peer));
+        // The window may be open over the side panel with the same chat.
+        let id = Id::unique(("details-again", m.scope, peer, ui.layer_id()));
         ui.scope_builder(UiBuilder::new().scope_id(id), |ui| {
             ui.horizontal(|ui| {
                 again = ui.button(label).clicked() && !details.loading();
@@ -75,6 +74,7 @@ pub(super) fn show(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId) -> bool {
 struct Fields {
     p: Palette,
     copy: bool,
+    members: Option<u32>,
 }
 
 impl Fields {
@@ -215,7 +215,7 @@ impl Fields {
         } else {
             "Участники"
         };
-        match room.members {
+        match self.members.or(room.members) {
             Some(n) => self.line(ui, title, &n.to_string()),
             None => self.unknown(ui, title, "Неизвестно"),
         }

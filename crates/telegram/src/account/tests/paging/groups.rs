@@ -283,12 +283,14 @@ fn absent_counts_and_member_restrictions_do_not_grant_rights() {
     c.admin_rights = Some(t::ChatAdminRights::from_bytes(&[0; 4]).unwrap().into());
     c.broadcast = true;
     c.megagroup = false;
-    c.participants_count = Some(-1);
-    let GroupInfo::Active(info) = GroupInfo::project(&c.into()) else {
-        panic!()
-    };
-    assert!(info.kind == GroupKind::Broadcast && info.role.is_none());
-    assert!(info.admin.is_empty() && info.members.is_none());
+    for count in [-1, 0] {
+        c.participants_count = Some(count);
+        let GroupInfo::Active(info) = GroupInfo::project(&c.clone().into()) else {
+            panic!()
+        };
+        assert!(info.kind == GroupKind::Broadcast && info.role.is_none());
+        assert!(info.admin.is_empty() && info.members.is_none());
+    }
 }
 
 #[test]
