@@ -1468,16 +1468,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 ui.scope_id().with(("message", m.scope, peer, message.id)),
                 Sense::click(),
             );
-            let photo_ready = place.is_some_and(|rect| rect.intersect(visible).is_positive())
-                && state.viewer_ready
-                && state.action.is_none()
-                && !veiled
-                && can_copy
-                && !message.extra.protected
-                && message.extra.expires.is_none()
-                && !message.extra.scheduled
-                && message.document.is_none()
-                && matches!(message.extra.kind, oblique_telegram::Kind::Photo);
+            // The picture itself is only there if it is on the screen and
+            // neither a spoiler nor the streamer mode covers it.
+            let photo_ready =
+                sharp.is_some() && can_copy && crate::photo_viewer_integration::may_open(message);
             let keyboard_caption = (message.extra.marks.has_spoiler() && !open)
                 || (links_seen && links::has_links(message));
             // Preserve Enter on a caption's own interactive text. Shift+Enter
@@ -1568,7 +1562,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 text.spot(at - origin)
             };
             let spot = spot_at(response.hover_pos());
-            if spot.is_some() {
+            let over = place.filter(|_| photo_ready).zip(response.hover_pos());
+            if spot.is_some() || over.is_some_and(|(rect, at)| rect.contains(at)) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             // What is pressed belongs to the link and not to its message.
@@ -1746,9 +1741,6 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             let on_picture = place
                 .zip(pressed)
                 .is_none_or(|(rect, at)| rect.contains(at));
-            if photo_ready {
-                crate::photo_viewer_integration::note_opener(&response);
-            }
             if let Some(action) = state.action
                 && chosen(&response)
                 && on_picture

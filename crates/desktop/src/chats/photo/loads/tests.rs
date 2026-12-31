@@ -60,6 +60,20 @@ impl Screen {
         wanted
     }
 
+    /// The large view of one row, and nothing else.
+    fn enlarge(&mut self, id: i32, picture: &Arc<Picture>, width: f32) -> Vec<WantedPicture> {
+        let (ctx, mut wanted) = (self.ctx.clone(), vec![]);
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            self.loads.begin(ui.ctx());
+            let (row, area) = ((PeerId(7), MessageId(id)), vec2(width, width * 0.75));
+            let texture = self.loads.enlarge(ui.ctx(), row, picture, area);
+            self.sizes = vec![texture.map(|t| t.resolution())];
+            wanted = self.loads.wanted(ui.ctx());
+        });
+        out.textures_delta.clear();
+        wanted
+    }
+
     fn click(&mut self, picture: &Arc<Picture>, id: i32, action: Action) {
         let row = (PeerId(7), MessageId(id));
         self.loads.click(picture.id(), row, action);
@@ -645,6 +659,106 @@ fn a_decoder_takes_no_giant_and_keeps_proportions() {
     assert!(decode(&jpeg((1280, 1280)), (10, 10)).is_some());
     assert!(decode(&jpeg((1281, 10)), (10, 10)).is_none());
     assert!(decode(&jpeg((10, 1281)), (10, 10)).is_none());
+}
+
+const WHOLE: (u16, u16) = (1280, 960);
+
+fn whole(id: i64) -> Arc<Picture> {
+    let files = [file(b'x', LARGE), file(b'y', WHOLE)];
+    Picture::lab_with_files(id, WHOLE, &[], false, &files)
+}
+
+#[test]
+fn a_look_at_each_photograph_in_large_leaves_all_of_them_sharp() {
+    let all: Vec<_> = (1..=7).map(whole).collect();
+    let rows: Vec<_> = all.iter().collect();
+    let (small, large) = (jpeg(LARGE), jpeg(WHOLE));
+    let mut s = Screen::new();
+    let answer = |s: &mut Screen, want: &WantedPicture, bytes: &[u8]| {
+        let loaded = Ok(LoadedPicture::lab(bytes.to_vec()));
+        s.loads.told(want.picture.id(), want.file, loaded);
+    };
+    for want in s.look(&rows, 430.) {
+        answer(&mut s, &want, &small);
+    }
+    for _ in 0..7 {
+        s.settle(&rows, 430.);
+    }
+    assert_eq!(s.sizes, [Some([431, 323]); 7]);
+    // Five of the large textures fill the whole memory. The next photograph is
+    // opened before the chat had the time to do anything about it, and the
+    // lowest ones have lost their textures in the end.
+    for (id, one) in (1..8).zip(&all).rev() {
+        s.enlarge(id, one, 1280.);
+        // Until then there is the texture of the chat.
+        assert!(id < 7 || s.sizes == [Some([431, 323])]);
+        s.loads.click_large(one.id(), (PeerId(7), MessageId(id)));
+        let wanted = s.enlarge(id, one, 1280.);
+        assert!(wanted.len() == 1 && wanted[0].file == file(b'y', WHOLE));
+        answer(&mut s, &wanted[0], &large);
+        while s.sizes != [Some([1280, 960])] {
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(s.enlarge(id, one, 1280.).is_empty());
+        }
+        assert!(s.held().1 <= TEXTURES);
+    }
+    for _ in 0..14 {
+        assert!(s.settle(&rows, 430.).is_empty());
+    }
+    s.draw(&rows, 430.);
+    assert_eq!(s.sizes, [Some([431, 323]); 7]);
+}
+
+#[test]
+fn a_large_file_which_does_not_come_leaves_the_small_one() {
+    for readable in [true, false] {
+        let a = picture(1, false);
+        let mut s = Screen::new();
+        let wanted = s.look(&[&a], 200.);
+        s.answer(&wanted[0]);
+        s.settle(&[&a], 200.);
+        s.enlarge(1, &a, 700.);
+        s.wait(200);
+        let wanted = s.enlarge(1, &a, 700.);
+        assert!(wanted[0].file == file(b'x', LARGE));
+        if readable {
+            s.fail(&wanted[0], PictureFailure::Gone);
+        } else {
+            let loaded = Ok(LoadedPicture::lab(vec![1, 2, 3]));
+            s.loads.told(a.id(), wanted[0].file, loaded);
+        }
+        while !s.enlarge(1, &a, 700.).is_empty() || s.loads.decoding.is_some() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.enlarge(1, &a, 700.);
+        assert_eq!(s.sizes, [Some([200, 150])]);
+        // Later nothing of it is left in the memory, and the chat asks for the
+        // file which it has had before.
+        let photo = s.loads.photos.values_mut().next().unwrap();
+        (photo.bytes, photo.texture) = (None, None);
+        let wanted = s.look(&[&a], 200.);
+        assert!(wanted[0].file == file(b'm', SMALL));
+        s.answer(&wanted[0]);
+        s.settle(&[&a], 200.);
+        assert_eq!(s.sizes, [Some([200, 150])]);
+        // Another click tries the large one once more, if that has a point.
+        s.loads.click_large(a.id(), (PeerId(7), MessageId(1)));
+        assert_eq!(s.enlarge(1, &a, 700.).len(), usize::from(readable));
+    }
+}
+
+#[test]
+fn by_hand_the_click_which_opens_the_large_view_loads_its_file() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.);
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 200.);
+    s.loads.by_hand = true;
+    // A wider window is no click.
+    assert!(s.look(&[&a], 700.).is_empty());
+    s.loads.click_large(a.id(), (PeerId(7), MessageId(1)));
+    assert!(s.enlarge(1, &a, 700.)[0].file == file(b'x', LARGE));
 }
 
 /// The small pictures of a list are drawn before the messages.

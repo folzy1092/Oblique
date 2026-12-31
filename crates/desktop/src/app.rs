@@ -281,13 +281,6 @@ impl App {
             && !self.model.split_pick
             && (self.local.is_some() || self.startup.lab)
     }
-    fn photo_texture<'a>(
-        m: &'a Model,
-        row: (tg::PeerId, tg::MessageId),
-        picture: &'a std::sync::Arc<tg::Picture>,
-    ) -> Option<&'a egui::TextureHandle> {
-        m.loads.viewer_texture(row, picture)
-    }
     fn go(&mut self, page: Page) {
         if self.page == Page::Wizard && page != Page::Wizard && !self.wizard.leave() {
             return;
@@ -2330,20 +2323,10 @@ impl eframe::App for App {
         self.model.loads.begin(&ctx);
         let revoked = std::mem::take(&mut self.photo_viewer_revoke);
         let allowed = !revoked && self.photo_can_show(&ctx);
-        let drawn = self.photo_viewer.draw(
-            &ctx,
-            &self.model,
-            self.settings.theme.streamer,
-            allowed,
-            Self::photo_texture,
-        );
-        if drawn.outcome != crate::photo_viewer_egui::Outcome::Hidden {
-            if let Some(keep) = drawn.keep.filter(|keep| keep.scope == self.model.scope) {
-                self.model
-                    .loads
-                    .touch_viewer((keep.peer, keep.message), keep.photo, keep.texture);
-                ctx.request_repaint_after(Duration::from_secs(10));
-            }
+        let outcome =
+            self.photo_viewer
+                .draw(&ctx, &mut self.model, self.settings.theme.streamer, allowed);
+        if outcome != crate::photo_viewer_egui::Outcome::Hidden {
             self.model.typing.clear();
             self.tell_drawn(&ctx);
             return;
@@ -2578,10 +2561,9 @@ impl eframe::App for App {
             let allowed = self.photo_can_show(&ctx);
             if !self.photo_viewer.begin(
                 &ctx,
-                &self.model,
+                &mut self.model,
                 self.settings.theme.streamer,
                 allowed,
-                Self::photo_texture,
             ) {
                 self.photo_viewer.restore_focus(
                     &ctx,
