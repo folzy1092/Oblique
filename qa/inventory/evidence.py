@@ -145,7 +145,8 @@ def progress(features, project):
            "one request for one press, checked before the clipboard, no threads or comments, scripted replies only")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",
            "explicit UTF-8 saves or PNG and JPEG previews up to 256 KiB, no CDN or resume, "
-           "photographs on the screen from the home data centre in crates/telegram/src/picture/lane.rs")
+           "photographs and small pictures of chats on the screen from the home data centre in "
+           "crates/telegram/src/picture/lane.rs")
     record("RPC.api.users.getFullUser", "crates/telegram/src/documents.rs",
            "direct chat protection checks for documents, message snapshots and forwarding, contact changes, synthetic replies, "
            "read-only details of the open chat in crates/telegram/src/profile.rs")

@@ -384,7 +384,11 @@ pub mod stand {
     }
 
     /// Every kind of visit, and the size of each group.
-    pub fn load(model: &mut Model, now: i64) {
+    pub fn load(model: &mut Model) {
+        // The stand's own clock is up to a second behind the computer's.
+        let local = || jiff::Timestamp::now().as_second();
+        let now = model.clock.now();
+        let now = now.map_or_else(local, |now| now.as_secs() as i64);
         let at = |ago: i64| i32::try_from(now - ago).unwrap_or(i32::MAX);
         let presence = [
             (1, Presence::Online { expires: at(-120) }),

@@ -41,7 +41,7 @@ impl Timeline {
         self.next_expiry = sooner(self.next_expiry, row.extra.expires);
     }
 
-    pub(super) fn has(&self, id: MessageId) -> bool {
+    pub(crate) fn has(&self, id: MessageId) -> bool {
         let row = self.rows.binary_search_by_key(&id.0, |row| row.id.0);
         row.is_ok()
     }
@@ -58,6 +58,7 @@ impl Timeline {
                     self.upsert(row);
                 }
             }
+            self.renew_answered(hit);
             self.watch(hit);
         }
     }
@@ -66,9 +67,11 @@ impl Timeline {
         let mut gone = Vec::new();
         self.next_expiry = None;
         let copies = self.results.iter().chain(&self.search.neighbors);
-        for row in self.rows.iter().chain(copies) {
-            match row.extra.expires {
-                Some(end) if end <= date => gone.push(row.id),
+        let rows = self.rows.iter().chain(copies);
+        let rows = rows.map(|row| (row.id, row.extra.expires));
+        for (id, end) in rows.chain(self.answers.expiries()) {
+            match end {
+                Some(end) if end <= date => gone.push(id),
                 end => self.next_expiry = sooner(self.next_expiry, end),
             }
         }
@@ -84,6 +87,17 @@ impl Model {
             self.loads.told(one.picture.id(), one.file, result);
         }
     }
+
+    pub(crate) fn stand_answers(
+        &self,
+        ids: &[MessageId],
+    ) -> Vec<(MessageId, Option<oblique_telegram::Answered>)> {
+        let answer = |id: &MessageId| {
+            let row = stand::unloaded().into_iter().find(|row| row.id == *id);
+            (*id, row.map(|row| row.answered()))
+        };
+        ids.iter().map(answer).collect()
+    }
 }
 
 impl Model {
@@ -92,12 +106,20 @@ impl Model {
     }
 
     /// Show this message in the list.
-    pub(super) fn describe(&mut self, index: usize, preview: String, head: Head) {
+    pub(super) fn describe(&mut self, index: usize, preview: String, mut head: Head) {
+        use oblique_telegram::Who;
         let dialog = &mut self.dialogs[index];
+        if head.id.is_some()
+            && head.id == dialog.head.id
+            && matches!(&head.who, Who::Person(name, _) if name.is_empty())
+        {
+            head.who = dialog.head.who.clone();
+        }
         let hidden = dialog.group.as_deref().is_some_and(GroupInfo::hide_preview);
         dialog.preview = if hidden { String::new() } else { preview };
+        let expires = head.expires;
         dialog.head = head;
-        self.watch_preview(head.expires);
+        self.watch_preview(expires);
     }
 
     /// An answer can bring a stricter copy of the message in the list.

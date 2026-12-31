@@ -4,7 +4,7 @@
 //! their way, and only for these. No trouble with a picture ends the
 //! connection. Only from the home data centre: another one needs an
 //! authorization there.
-use super::{PhotoId, Picture, PictureFile};
+use super::{MAX_PICTURE_FILE, PhotoId, Picture, PictureFile};
 use crate::{
     Event, Failure, MessageId, PeerId, chats,
     wire::{Courier, FileRefusal, RpcFailure},
@@ -43,8 +43,10 @@ const SLOW: Duration = Duration::from_secs(5);
 /// During a longer wait the window hears that it goes on later.
 const LONG: Duration = Duration::from_secs(5);
 /// After this time without an answer a picture which nobody sees loses its
-/// place. On a slow connection the answer comes earlier.
+/// place. Its answer can still come, so only `LOADING` places are given away.
 const LOST: Duration = Duration::from_secs(10);
+/// After this time no answer is expected any more.
+const GONE: Duration = Duration::from_secs(60);
 const FILE: u32 = f::upload::GetFile::CONSTRUCTOR_ID;
 /// The methods whose waits concern the pictures.
 pub(crate) const METHODS: [u32; 3] = [
@@ -113,6 +115,8 @@ impl Deref for LoadedPicture {
 pub enum PictureFailure {
     /// The network or the server. A later try can succeed.
     Later,
+    /// Telegram demands a wait of so many seconds. Then it can be loaded.
+    Wait(u32),
     /// Telegram does not give this file, or it is not what it should be.
     Gone,
     /// It is kept in another data centre, where Oblique does not sign in.
@@ -165,6 +169,9 @@ pub(crate) struct Lane {
     room: Arc<Semaphore>,
     courier: Option<Courier>,
     running: Vec<Running>,
+    /// Without a place, and since when. Their answers still take time on the
+    /// connection, and one of them can demand a wait.
+    lost: Vec<(Instant, Work)>,
     /// Told to the window, which has not yet taken them from its list.
     told: Vec<Key>,
     ready: Option<Event>,
@@ -185,6 +192,7 @@ impl Lane {
             room: Arc::new(Semaphore::new(AHEAD)),
             courier: None,
             running: Vec::new(),
+            lost: Vec::new(),
             told: Vec::new(),
             ready: None,
             pace: Default::default(),
@@ -203,6 +211,7 @@ impl Lane {
             None => {
                 self.courier = None;
                 self.running.clear();
+                self.lost.clear();
                 self.told.clear();
                 self.ready = None;
             }
@@ -238,10 +247,13 @@ impl Lane {
         self.start(paused.is_some());
         let next = self.next();
         if let Some(until) = paused
-            && until - Instant::now() > LONG
+            && let rest = until - Instant::now()
+            && rest > LONG
             && let Some(want) = next
         {
-            self.tell(want.key(), Err(PictureFailure::Later));
+            let rest = rest.as_secs().saturating_add(1);
+            let wait = PictureFailure::Wait(rest.try_into().unwrap_or(u32::MAX));
+            self.tell(want.key(), Err(wait));
             return;
         }
         let open = next.is_some();
@@ -249,6 +261,8 @@ impl Lane {
         let short = open && self.running.len() < LOADING;
         let room = self.room.clone();
         let lost = self.running.iter().filter_map(|one| one.left).min();
+        let lost = lost.filter(|_| self.lost.len() < LOADING);
+        let gone = self.lost.iter().map(|(since, _)| *since + GONE).min();
         tokio::select! {
             changed = self.wanted.changed() => if changed.is_err() {
                 // The window has gone. The account ends in a moment.
@@ -257,6 +271,8 @@ impl Lane {
             (index, result) = finished(&mut self.running) => self.finish(index, result),
             _ = until(paused), if open && paused.is_some() => (),
             _ = until(lost.map(|left| left + LOST)) => (),
+            _ = until(gone) => (),
+            _ = answered(&mut self.lost) => (),
             _ = room.acquire(), if short && paused.is_none() => (),
         }
     }
@@ -280,8 +296,16 @@ impl Lane {
                 one.left = one.left.filter(|_| stop).or(stop.then(Instant::now));
             }
         }
-        self.running
-            .retain(|one| one.left.is_none_or(|left| left.elapsed() < LOST));
+        self.lost.retain(|(since, _)| since.elapsed() < GONE);
+        let lost = |one: &Running| one.left.is_some_and(|left| left.elapsed() >= LOST);
+        while self.lost.len() < LOADING
+            && let Some(index) = self.running.iter().position(lost)
+        {
+            // Whatever takes so long is not fast.
+            self.pace.set(FIRST);
+            let work = self.running.swap_remove(index).work;
+            self.lost.push((Instant::now(), work));
+        }
         while !paused
             && self.running.len() < LOADING
             && let Some(want) = self.next()
@@ -338,6 +362,19 @@ async fn until(deadline: Option<Instant>) {
     }
 }
 
+/// One of them has got its answer, or its request has failed.
+async fn answered(lost: &mut Vec<(Instant, Work)>) {
+    poll_fn(|cx| {
+        let before = lost.len();
+        lost.retain_mut(|(_, work)| work.as_mut().poll(cx).is_pending());
+        match lost.len() < before {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        }
+    })
+    .await
+}
+
 async fn finished(running: &mut [Running]) -> (usize, Result<Zeroizing<Vec<u8>>, Trouble>) {
     poll_fn(|cx| {
         for (index, one) in running.iter_mut().enumerate() {
@@ -377,9 +414,18 @@ impl Order {
         if home.map_err(|_| PictureFailure::Later)? != source.dc {
             return Err(PictureFailure::Elsewhere.into());
         }
-        let size = want.file.size();
-        let mut bytes = Zeroizing::new(Vec::with_capacity(size));
-        while bytes.len() < size {
+        let peer = match source.face {
+            Some(peer) => Some(self.owner(peer).await?),
+            None => None,
+        };
+        // The file of a face has the length which its last part gives it.
+        let size = match want.file.size() {
+            0 => MAX_PICTURE_FILE as usize,
+            size => size,
+        };
+        let mut bytes = Zeroizing::new(Vec::new());
+        let mut whole = false;
+        while bytes.len() < size && !whole {
             if self.stop.get() {
                 return Err(Trouble::Stopped);
             }
@@ -393,13 +439,21 @@ impl Order {
                 // Then the server answers with the file and not with the
                 // address of a cache for popular ones.
                 cdn_supported: false,
-                location: t::InputPhotoFileLocation {
-                    id: want.picture.id.0,
-                    access_hash: source.access_hash,
-                    file_reference: source.reference().clone(),
-                    thumb_size: char::from(want.file.letter).into(),
-                }
-                .into(),
+                location: match &peer {
+                    Some(peer) => t::InputPeerPhotoFileLocation {
+                        big: false,
+                        peer: peer.clone(),
+                        photo_id: want.picture.id.0,
+                    }
+                    .into(),
+                    None => t::InputPhotoFileLocation {
+                        id: want.picture.id.0,
+                        access_hash: source.access_hash,
+                        file_reference: source.reference().clone(),
+                        thumb_size: char::from(want.file.letter).into(),
+                    }
+                    .into(),
+                },
                 offset: bytes.len() as i64,
                 limit: part as i32,
             };
@@ -413,13 +467,18 @@ impl Order {
                 return Err(PictureFailure::Gone.into());
             };
             let answer = Zeroizing::new(answer.bytes);
-            if answer.len() != part.min(size - bytes.len()) {
+            whole = peer.is_some() && answer.len() < part;
+            if !whole && answer.len() != part.min(size - bytes.len()) {
                 return Err(PictureFailure::Gone.into());
             }
             bytes.extend_from_slice(&answer);
             if answer.len() == part && time < QUICK {
                 self.pace.set(PART);
             }
+        }
+        // Without its last part it is too long.
+        if peer.is_some() && !whole {
+            return Err(PictureFailure::Gone.into());
         }
         // The type which the server names is not looked at, as in MawGram.
         if !bytes.starts_with(b"\xff\xd8\xff") {
@@ -428,10 +487,25 @@ impl Order {
         Ok(bytes)
     }
 
+    /// The person or the chat of a small photograph, by which it is asked for.
+    async fn owner(&self, peer: PeerId) -> Result<e::InputPeer, Trouble> {
+        let id = grammers_session::types::PeerId::from_bot_api_dialog_id(peer.0);
+        let known = self
+            .courier
+            .session
+            .peer_ref(id.ok_or(PictureFailure::Gone)?);
+        let known = known.await.map_err(|_| PictureFailure::Later)?;
+        Ok(known.ok_or(PictureFailure::Gone)?.into())
+    }
+
     /// Read the message again. It must still show this photograph openly.
     async fn renew(&self) -> Result<(), Trouble> {
         let Self { courier, want, .. } = self;
         let source = want.picture.source.as_ref().ok_or(PictureFailure::Gone)?;
+        // There is no message to read again.
+        if source.face.is_some() {
+            return Err(PictureFailure::Gone.into());
+        }
         let peer = grammers_session::types::PeerId::from_bot_api_dialog_id(want.peer.0);
         let peer = peer.ok_or(PictureFailure::Gone)?;
         let channel = peer.kind() == PeerKind::Channel;
@@ -450,8 +524,8 @@ impl Order {
             Ok(e::messages::Messages::ChannelMessages(batch)) => batch.messages,
             Ok(e::messages::Messages::NotModified(_)) => Vec::new(),
             // This wait does not concern the pictures with a good reference.
-            Err(RpcFailure::Other(Failure::FloodWait(_))) => {
-                return Err(PictureFailure::Later.into());
+            Err(RpcFailure::Other(Failure::FloodWait(seconds))) => {
+                return Err(PictureFailure::Wait(seconds).into());
             }
             Err(error) => return Err(error.into()),
         };

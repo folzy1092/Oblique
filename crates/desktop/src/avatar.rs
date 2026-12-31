@@ -1,6 +1,10 @@
 //! AvatarShapePath adapted from MawGram, extera/maw_glass.cpp at 005e8da.
 //! GPL-3.0-or-later. The shape is painted by an antialiased radial fan.
-use eframe::egui::{self, Color32, Mesh, Pos2, Ui, Vec2, vec2};
+use eframe::egui::{
+    self, Color32, Mesh, Pos2, TextureHandle, Ui, Vec2,
+    epaint::{Vertex, WHITE_UV},
+    pos2, vec2,
+};
 use std::{
     f32::consts::{FRAC_PI_2, PI, TAU},
     sync::OnceLock,
@@ -123,16 +127,34 @@ fn shape(kind: u8) -> &'static [Vec2] {
         .map_or(&[], Vec::as_slice)
 }
 
-fn fan(points: &[Vec2], center: Pos2, r: f32, angle: f32, aa: f32, color: Color32) -> Mesh {
+/// With a picture instead of one colour. Only the outline turns.
+fn fan(
+    points: &[Vec2],
+    (center, r): (Pos2, f32),
+    angle: f32,
+    aa: f32,
+    color: Color32,
+    face: Option<&TextureHandle>,
+) -> Mesh {
     let rotation = egui::emath::Rot2::from_angle(angle);
-    let mut mesh = Mesh::default();
+    let mut mesh = Mesh::with_texture(face.map_or(Default::default(), |face| face.id()));
     mesh.reserve_triangles(points.len() * 3);
     mesh.reserve_vertices(1 + points.len() * 2);
-    mesh.colored_vertex(center, color);
+    // The middle of one which is not square.
+    let part = face.map(|face| {
+        let size = face.resolution_vec2();
+        Vec2::splat(size.min_elem() / (2. * r)) / size
+    });
+    let mut vertex = |place: Vec2, color| {
+        let uv = part.map_or(WHITE_UV, |part| pos2(0.5, 0.5) + place * part);
+        let pos = center + place;
+        mesh.vertices.push(Vertex { pos, uv, color });
+    };
+    vertex(Vec2::ZERO, color);
     for v in points {
         let dir = rotation * *v;
-        mesh.colored_vertex(center + dir * (r - aa * 0.5), color);
-        mesh.colored_vertex(center + dir * (r + aa * 0.5), Color32::TRANSPARENT);
+        vertex(dir * (r - aa * 0.5), color);
+        vertex(dir * (r + aa * 0.5), Color32::TRANSPARENT);
     }
     for i in 0..points.len() as u32 {
         let a = 2 * i + 1;
@@ -162,14 +184,36 @@ pub fn draw(
         return;
     }
     let angle = rotation.and_then(|rate| rate.request(ui)).unwrap_or(0.);
-    ui.painter().add(fan(
-        points,
-        center,
-        r,
-        angle,
-        1. / ui.ctx().pixels_per_point(),
-        color,
-    ));
+    let aa = 1. / ui.ctx().pixels_per_point();
+    ui.painter()
+        .add(fan(points, (center, r), angle, aa, color, None));
+}
+
+/// A square picture in the shape which the person has chosen.
+pub fn picture(
+    ui: &Ui,
+    (center, r): (Pos2, f32),
+    kind: u8,
+    corners: u8,
+    rotation: Option<crate::theme::Cadence>,
+    face: &TextureHandle,
+) {
+    static CIRCLE: OnceLock<Vec<Vec2>> = OnceLock::new();
+    if !ui.is_rect_visible(egui::Rect::from_center_size(center, Vec2::splat(2. * r))) {
+        return;
+    }
+    let mut points = outline(kind, corners);
+    let mut angle = 0.;
+    if points.is_empty() {
+        let point = |i| Vec2::angled(i as f32 * TAU / 64.);
+        points = CIRCLE.get_or_init(|| (0..64).map(point).collect());
+    } else {
+        angle = rotation.and_then(|rate| rate.request(ui)).unwrap_or(0.);
+    }
+    let aa = 1. / ui.ctx().pixels_per_point();
+    let place = (center, r);
+    ui.painter()
+        .add(fan(points, place, angle, aa, Color32::WHITE, Some(face)));
 }
 
 #[cfg(test)]
@@ -236,7 +280,7 @@ mod tests {
             }
             let points = outline(0, corners);
             assert!(points.iter().all(|p| p.x.abs() <= 1. && p.y.abs() <= 1.));
-            let mesh = fan(points, Pos2::ZERO, 20., PI, 1., Color32::BLUE);
+            let mesh = fan(points, (Pos2::ZERO, 20.), PI, 1., Color32::BLUE, None);
             assert!(mesh.is_valid());
         }
     }
@@ -252,7 +296,7 @@ mod tests {
                 assert!(a.length() > 0.65 && a.length() <= 1.5);
                 assert!(a.x * b.y - a.y * b.x > 0.);
             }
-            let mesh = fan(points, Pos2::ZERO, 20., PI, 1., Color32::WHITE);
+            let mesh = fan(points, (Pos2::ZERO, 20.), PI, 1., Color32::WHITE, None);
             assert!(mesh.is_valid());
             assert_eq!(mesh.indices.len(), points.len() * 9);
         }

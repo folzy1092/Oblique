@@ -755,7 +755,7 @@ impl Model {
         if !self.folders.order.outdated.contains(&peer) {
             return again;
         }
-        let last = |row: &Dialog| (row.top_message, row.head);
+        let last = |row: &Dialog| (row.top_message, row.head.clone());
         let latest = last(&told);
         again |= take(&mut row.title, &before.title, told.title);
         let newest = live.map_or(0, |(id, _)| id).max(row.top_message.0);
@@ -769,8 +769,8 @@ impl Model {
             row.top_message = told.top_message;
             let hidden = row.group.as_deref().is_some_and(GroupInfo::hide_preview);
             row.preview = if hidden { String::new() } else { told.preview };
-            row.head = told.head;
             self.next_expiry = content::sooner(self.next_expiry, told.head.expires);
+            row.head = told.head;
             if self.timelines.get(&peer).is_none_or(|t| !t.refreshing_head) {
                 self.live_heads.remove(&peer);
             }

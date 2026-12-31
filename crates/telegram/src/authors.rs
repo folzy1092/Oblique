@@ -3,7 +3,7 @@
 //! Element::computeIsAttachToPrevious, Message::hasFromName and
 //! Message::countMessageRounding. For drawing only: nothing here can address
 //! a request, and a forwarded message's hidden origin is never looked up.
-use crate::{Author, Byline, MessageId, PeerId, RowEnd, chats::peer_id};
+use crate::{Author, Brief, Byline, MessageId, PeerId, RowEnd, chats::peer_id};
 use grammers_client::tl::{enums as e, types as t};
 use grammers_session::updates::UpdatesLike;
 use std::{
@@ -37,6 +37,8 @@ type Named = (i64, String);
 
 struct Known {
     author: Author,
+    /// The bytes of the first name.
+    first: u16,
     /// The number of the last reply which described this author.
     reply: u64,
     /// A channel that shows who wrote each post.
@@ -57,12 +59,17 @@ impl Names {
         if self.known.len() + new > LIMIT {
             self.known.clear();
         }
+        self.meet(users, chats);
+    }
+
+    /// Someone for whom there is no room is left out, and nobody else goes.
+    pub(crate) fn meet(&mut self, users: &[e::User], chats: &[e::Chat]) {
         for user in users {
             let e::User::User(user) = user else { continue };
             // Any other number could take the place of a group or a channel.
             let Some(id) = person(user.id) else { continue };
             if user.deleted {
-                self.add(id, DELETED, None, false);
+                self.add(id, DELETED, "", None, false);
                 continue;
             }
             // A reduced record can lack the name this account sees.
@@ -73,7 +80,8 @@ impl Names {
                 continue;
             }
             let name = full_name(user);
-            self.add(id, &name, user.color.as_ref(), false);
+            let first = clean(user.first_name.as_deref().unwrap_or_default());
+            self.add(id, &name, &first, user.color.as_ref(), false);
         }
         for chat in chats {
             let (title, color, profiles) = match chat {
@@ -85,12 +93,20 @@ impl Names {
                 _ => continue,
             };
             if let Some(id) = chat_id(chat) {
-                self.add(id, title, color, profiles);
+                self.add(id, title, "", color, profiles);
             }
         }
     }
 
-    fn add(&mut self, id: PeerId, name: &str, color: Option<&e::PeerColor>, profiles: bool) {
+    /// `first` is empty if the whole name is short.
+    fn add(
+        &mut self,
+        id: PeerId,
+        name: &str,
+        first: &str,
+        color: Option<&e::PeerColor>,
+        profiles: bool,
+    ) {
         if self.known.len() < LIMIT || self.known.contains_key(&id) {
             let color = match color {
                 Some(e::PeerColor::Color(c)) => c.color.and_then(|n| u8::try_from(n % 7).ok()),
@@ -98,11 +114,14 @@ impl Names {
             };
             let color = color.unwrap_or_else(|| default_color(id));
             let name = clean(name);
+            let first = if name.starts_with(first) { first } else { "" };
+            let first = bytes(if first.is_empty() { &name } else { first });
             // Rows share one allocation until the name really changes.
             if let Some(known) = self.known.get_mut(&id)
                 && *known.author.name == *name
                 && known.author.color == color
             {
+                known.first = first;
                 known.profiles = profiles;
                 known.reply = self.reply;
                 return;
@@ -113,11 +132,33 @@ impl Names {
             };
             let known = Known {
                 author,
+                first,
                 reply: self.reply,
                 profiles,
             };
             self.known.insert(id, known);
         }
+    }
+
+    /// A short packet describes nobody. If it is from a stranger, or forwards
+    /// something of one, only the difference tells the name (api_updates.cpp).
+    pub(crate) fn strange(&self, packet: &UpdatesLike) -> bool {
+        let UpdatesLike::Updates(packet) = packet else {
+            return false;
+        };
+        let (from, forward) = match packet {
+            e::Updates::UpdateShortChatMessage(m) => {
+                (person(m.from_id).filter(|_| !m.out), &m.fwd_from)
+            }
+            e::Updates::UpdateShortMessage(m) => (None, &m.fwd_from),
+            _ => return false,
+        };
+        let origin = forward.as_ref().and_then(|header| {
+            let e::MessageFwdHeader::Header(header) = header;
+            header.from_id.as_ref().and_then(|id| peer_id(id).ok())
+        });
+        let mut people = from.into_iter().chain(origin);
+        people.any(|id| !self.known.contains_key(&id))
     }
 
     /// Before the message box, which can hold the packet back.
@@ -177,7 +218,7 @@ impl Names {
         (known.reply == self.reply && !name.is_empty()).then_some(name)
     }
 
-    fn author(&self, id: PeerId) -> Author {
+    pub(crate) fn author(&self, id: PeerId) -> Author {
         match self.known.get(&id) {
             Some(known) => known.author.clone(),
             None => Author {
@@ -185,6 +226,17 @@ impl Names {
                 color: default_color(id),
             },
         }
+    }
+
+    /// An account, or else the bare name of someone who hides the account.
+    pub(crate) fn who(&self, id: Option<PeerId>, hidden: Option<&str>) -> Author {
+        id.map(|id| self.author(id)).unwrap_or_else(|| {
+            let name = hidden.unwrap_or_default();
+            Author {
+                name: clean(name).into(),
+                color: hidden_color(name),
+            }
+        })
     }
 
     /// The server's date and the author of a message that this reply confirms.
@@ -201,8 +253,11 @@ impl Names {
             // sender's own account as the author.
             e::Updates::UpdateShortSentMessage(m) if m.id == id.0 => {
                 let own = key(&(false, Some(PeerId(owner)), None::<&str>, 1, None::<&str>));
+                let group = peer.0 < 0;
                 let byline = Byline {
                     group: own.max(1),
+                    speaker: Some(self.author(PeerId(owner))),
+                    brief: if group { Brief::You } else { Brief::Nobody },
                     ..Default::default()
                 };
                 return (m.date > 0).then_some((m.date, byline));
@@ -251,8 +306,7 @@ impl Names {
         };
         let guest = m.guestchat_via_from.is_some();
         let forwarded = m.fwd_from.as_ref().map(|e::MessageFwdHeader::Header(f)| f);
-        let foreign =
-            forwarded.filter(|f| f.imported || [owner, REPLIES, VERIFY_CODES].contains(&peer.0));
+        let foreign = forwarded.filter(|f| foreign(f, peer, owner));
         let known = |id: &Option<e::Peer>| id.as_ref().and_then(|id| peer_id(id).ok());
         // A header that names nobody leaves the message to its own sender.
         let origin = foreign.and_then(|f| match (&f.from_id, f.from_name.as_deref()) {
@@ -283,16 +337,17 @@ impl Names {
         } else {
             foreign.is_some_and(|f| !(f.imported && origin == Some(peer)))
         };
-        let author = shown.then(|| match (sender, hidden) {
-            (Some(id), _) => self.author(id),
-            (None, name) => {
-                let name = name.unwrap_or_default();
-                Author {
-                    name: clean(name).into(),
-                    color: hidden_color(name),
-                }
-            }
-        });
+        let speaker = self.who(sender, hidden);
+        // HistoryItem::toPreview. A chat with one person needs no name.
+        let mixed = [owner, VERIFY_CODES].contains(&peer.0) && foreign.is_some();
+        let brief = if hiding || direct && !guest && !mixed {
+            Brief::Nobody
+        } else if is(sender, owner) {
+            Brief::You
+        } else {
+            let first = sender.and_then(|id| self.known.get(&id));
+            Brief::Speaker(first.map_or_else(|| bytes(&speaker.name), |known| known.first))
+        };
         // A post that hides its author never joins its neighbours, nor does a
         // reply through a guest bot or a message sent as a channel.
         let alone = hiding
@@ -310,7 +365,9 @@ impl Names {
         };
         Byline {
             group,
-            author,
+            author: shown.then(|| speaker.clone()),
+            speaker: Some(speaker),
+            brief,
             end: end(m),
         }
     }
@@ -325,6 +382,10 @@ fn full_name(user: &t::User) -> String {
         ["", last] => last.to_owned(),
         [first, last] => format!("{first} {last}"),
     }
+}
+
+fn bytes(name: &str) -> u16 {
+    u16::try_from(name.len()).unwrap_or(u16::MAX)
 }
 
 fn person(user_id: i64) -> Option<PeerId> {
@@ -347,9 +408,14 @@ fn key(value: &impl Hash) -> u64 {
     hasher.finish()
 }
 
-/// One line without direction controls. Empty if nothing would be visible.
+/// The name of a person or a chat.
 pub(crate) fn clean(name: &str) -> String {
-    let line: String = name
+    one_line(name, NAME)
+}
+
+/// One line without direction controls. Empty if nothing would be visible.
+pub(crate) fn one_line(text: &str, limit: usize) -> String {
+    let line: String = text
         .chars()
         .filter(|c| {
             !matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
@@ -360,7 +426,7 @@ pub(crate) fn clean(name: &str) -> String {
             c if c.is_control() => ' ',
             c => c,
         })
-        .take(NAME)
+        .take(limit)
         .collect();
     let blank = |c: char| {
         c.is_whitespace()
@@ -374,7 +440,12 @@ pub(crate) fn clean(name: &str) -> String {
     line.trim().to_owned()
 }
 
-fn channel_id(id: PeerId) -> bool {
+/// Whether the byline names the origin of the forward instead of who sent it.
+pub(crate) fn foreign(f: &t::MessageFwdHeader, peer: PeerId, owner: i64) -> bool {
+    f.imported || [owner, REPLIES, VERIFY_CODES].contains(&peer.0)
+}
+
+pub(crate) fn channel_id(id: PeerId) -> bool {
     id.0 <= -CHANNELS
 }
 
@@ -443,4 +514,4 @@ fn end(m: &t::Message) -> RowEnd {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

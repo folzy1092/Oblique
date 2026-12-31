@@ -241,6 +241,7 @@ fn pending_reads_sends_and_both_panes_survive_pressure() {
     m.ingest(
         m.scope,
         Event::Pending {
+            reply_to: None,
             options: Default::default(),
             peer: a,
             request: Some(2),

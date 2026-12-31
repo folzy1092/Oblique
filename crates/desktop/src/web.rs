@@ -15,28 +15,122 @@ pub(crate) struct Address {
 }
 
 /// Letters which look like Latin ones.
-const LIKE_LATIN: &str = "асеорхуіѕјӏһԁԛԝ";
+const LIKE_LATIN: &str = "асеорхуіѕјӏһԁԛԝм";
 
 fn foreign(label: &str) -> bool {
     label.starts_with("xn--")
 }
 
+/// The alphabet of a small letter. None for everything else, and for a letter
+/// which can be taken for a sign: a slash, a bar, a dot, a colon or a question
+/// mark would seem to end the name.
+fn alphabet(c: char) -> Option<u8> {
+    Some(match c {
+        // A country with its own letters has no others from the Latin ones.
+        'a'..='z' => 0,
+        '\u{390}' | '\u{3ac}'..='\u{3ce}' => 1,
+        '\u{430}'..='\u{45f}' | 'ґ' | 'ғ' | 'қ' | 'ң' | 'ү' | 'ұ' | 'һ' | 'ә' | 'ө' => 2,
+        // The apostrophe inside of Ukrainian words.
+        '\u{2bc}' => 2,
+        '\u{561}'..='\u{587}' => 3,
+        '\u{5d0}'..='\u{5ea}' => 4,
+        '\u{621}'..='\u{63a}' | '\u{641}'..='\u{64a}' => 5,
+        'ٹ' | 'پ' | 'چ' | 'ڈ' | 'ڑ' | 'ژ' | 'ک' | 'گ' | 'ں' | 'ھ' | 'ہ' | 'ی' | 'ے' | 'ۃ' => {
+            5
+        }
+        // A zero is like a dot, and a one like a bar.
+        '\u{670}' | '\u{6f2}'..='\u{6f9}' => 5,
+        // The vowels of Hindi and Thai are not letters by themselves.
+        '\u{901}' | '\u{902}' | '\u{905}'..='\u{939}' | '\u{93c}' | '\u{93e}'..='\u{94d}' => 6,
+        '\u{967}'..='\u{96f}' | '\u{972}' => 6,
+        '\u{e01}'..='\u{e2e}' | '\u{e30}'..='\u{e3a}' | '\u{e40}'..='\u{e4e}' => 7,
+        '\u{10d0}'..='\u{10f0}' => 8,
+        '\u{ac00}'..='\u{d7a3}' => 9,
+        'ノ' | '丨' | '丶' | '丿' | '亅' | '乀' | '乁' => return None,
+        '々' | '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' | 'ー' => 10,
+        '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' => 10,
+        _ => return None,
+    })
+}
+
+/// Whether nobody takes a letter in front of an address for a sign.
+pub(crate) fn letter(c: char) -> bool {
+    let small = || c.to_lowercase().all(|c| alphabet(c).is_some());
+    // Words from the west and the middle of Europe, and from Vietnam.
+    let accent = matches!(c, '\u{c0}'..='\u{17f}' | 'ơ' | 'Ơ' | 'ư' | 'Ư' | '\u{1ea0}'..='\u{1ef9}')
+        && c.is_alphabetic();
+    c.is_ascii_digit() || accent || small()
+}
+
+/// The scheme of an address with its whole beginning. Another address can
+/// stand in the later parts of this one.
+pub(crate) fn scheme(text: &str) -> Option<&str> {
+    let (scheme, _) = text.split_once("://")?;
+    (!scheme.contains(['/', '?', '#'])).then_some(scheme)
+}
+
+/// Whether the name on the screen is the one which opens. The standard drops
+/// blank letters without a word and turns others into new ones.
+fn written(named: &str, host: &str) -> bool {
+    let typed = named.rsplit('@').next().unwrap_or(named);
+    let typed = typed.split(':').next().unwrap_or(typed);
+    let lower = typed.to_lowercase();
+    !reads_twice(typed) && (lower == host || lower == idna::domain_to_unicode(host).0)
+}
+
+/// Nicaragua and the Netherlands differ in these two letters only. Nobody else
+/// has the ones of Poland.
+fn reads_twice(host: &str) -> bool {
+    let known = host.strip_suffix(".Pl").unwrap_or(host);
+    known.split(['.', '-', '_']).any(two_faced)
+}
+
+/// A capital I and a small l look the same. The other letters say which of
+/// them a person reads.
+fn two_faced(label: &str) -> bool {
+    // The one known name with a capital I among small letters.
+    if label == "LinkedIn" {
+        return false;
+    }
+    let small = |c: char| c.is_lowercase();
+    let among_small = label.contains(small) && label.chars().skip(1).any(|c| c == 'I');
+    // Before most consonants everybody reads an I, as in Instagram, and no
+    // word begins with "ln", but Lnk and lnkd stand for a link.
+    let first = label
+        .strip_prefix('I')
+        .is_some_and(|rest| rest.starts_with(['a', 'e', 'i', 'l', 'o', 'u', 'y']))
+        || label.starts_with("ln") && !label.starts_with("lnk");
+    let among_capital = label.contains('l')
+        && label.contains(char::is_uppercase)
+        && !label.contains(|c| c != 'l' && small(c));
+    among_small || first || among_capital
+}
+
+/// Whether a part of a name has only letters of one alphabet.
+fn plain(label: &str) -> bool {
+    let label = idna::domain_to_unicode(label).0;
+    let neutral = |c: &char| c.is_ascii_digit() || matches!(c, '-' | '_');
+    let mut letters = label.chars().filter(|c| !neutral(c)).map(alphabet);
+    match letters.next() {
+        Some(first) => first.is_some() && letters.all(|next| next == first),
+        None => true,
+    }
+}
+
 /// Whether a host in the encoded form can be taken for another one.
 fn imitates(host: &str) -> bool {
-    let mixed = |label: &str| {
-        let label = idna::domain_to_unicode(label).0;
-        let latin = label.contains(|c: char| c.is_ascii_alphabetic());
-        latin && !label.is_ascii()
-    };
-    let mut labels = host.trim_end_matches('.').rsplit('.');
-    let country = labels.next().unwrap_or_default();
+    let labels = || host.trim_end_matches('.').rsplit('.');
+    if !labels().all(plain) {
+        return true;
+    }
+    let country = labels().next().unwrap_or_default();
     if !foreign(country) {
-        return labels.any(foreign);
+        return labels().any(foreign);
     }
     // A country with its own letters has names in these letters. In other
     // places they can imitate a known name.
     let shown = idna::domain_to_unicode(country).0;
-    shown.chars().all(|c| LIKE_LATIN.contains(c)) || mixed(country) || labels.any(mixed)
+    shown != "рус" && shown.chars().all(|c| LIKE_LATIN.contains(c))
 }
 
 impl Address {
@@ -47,9 +141,8 @@ impl Address {
         if text.is_empty() || text.contains(|c: char| c.is_control() || c.is_whitespace()) {
             return None;
         }
-        // Another address can stand in the later parts of this one.
-        let scheme = text.find("://").map(|end| &text[..end]);
-        let whole = scheme.is_some_and(|scheme| !scheme.contains(['/', '?', '#']));
+        let scheme = scheme(text);
+        let whole = scheme.is_some();
         let url = if whole {
             Url::parse(text)
         } else if let Some(mail) = strip(text, "mailto:") {
@@ -65,9 +158,14 @@ impl Address {
             .host_str()
             .filter(|host| !host.is_empty() && (whole || host.contains('.')))?;
         // A computer can be written as one number, which tells nobody anything.
-        let number = matches!(url.host(), Some(Host::Ipv4(ip)) if !text.contains(&ip.to_string()));
-        let doubtful =
-            number || imitates(host) || !url.username().is_empty() || url.password().is_some();
+        let named = scheme.map_or(text, |scheme| &text[scheme.len() + 3..]);
+        let named = named.split(['/', '?', '#', '\\']).next()?;
+        let unclear = match url.host()? {
+            Host::Ipv4(ip) => !named.contains(&ip.to_string()),
+            Host::Ipv6(_) => false,
+            Host::Domain(_) => imitates(host) || !written(named, host),
+        };
+        let doubtful = unclear || !url.username().is_empty() || url.password().is_some();
         Self::short(url, doubtful)
     }
 
@@ -83,7 +181,8 @@ impl Address {
             return None;
         }
         let url = Url::parse(&format!("mailto:{name}@{host}")).ok()?;
-        Self::short(url, false)
+        // Before the sign stands the name of a person, such as IvanIvanov.
+        Self::short(url, reads_twice(host))
     }
 
     fn short(mut url: Url, doubtful: bool) -> Option<Self> {
@@ -105,10 +204,13 @@ impl Address {
         self.url.as_str()
     }
 
-    /// The site as a person reads it, or nothing for e-mail. One which can
-    /// mislead stays in the encoded form.
+    /// The site as a person reads it, or nothing for ordinary e-mail. One
+    /// which can mislead stays in the encoded form.
     pub fn site(&self) -> Option<String> {
-        let host = self.url.host_str()?;
+        let Some(host) = self.url.host_str() else {
+            let host = self.url.path().rsplit('@').next()?;
+            return self.doubtful.then(|| host.to_lowercase());
+        };
         Some(match idna::domain_to_unicode(host) {
             (shown, Ok(())) if !self.doubtful => shown,
             _ => host.to_owned(),
@@ -281,14 +383,88 @@ mod tests {
             "https://google.со/",
             "https://gооgle.рф/",
             "http://2130706433/",
+            "http://2130706433/?127.0.0.1",
             "http://0x7f.1/",
+            "2130706433/?u=https://127.0.0.1/",
+            // Blank letters, which the name of the site loses.
+            "https://bank.ru\u{3164}\u{3164}.example.org/",
+            "https://bank.ru\u{ffa0}\u{ffa0}.example.org/",
+            "https://bank.ru\u{115f}\u{1160}.example.org/",
+            "https://банк.рф\u{3164}\u{3164}.пример.рф/",
+            "https://bank.ru\u{ad}.example.org/",
+            // Letters which become other ones.
+            "https://ſacebook.com/login",
+            "https://bank.ru。example.org/",
+            "https://%65xample.org/",
+            // They look like a slash.
+            "https://银行.中国ⳇ登录.例子.中国/",
+            "https://银行.中国ノ登录.例子.中国/",
+            // A capital I looks like a small l.
+            "https://www.paypaI.com/",
+            "https://Iinkedin.com/login",
+            "Iedger.com",
+            "https://BlNANCE.COM/login",
+            "HTTPS://WWW.GOOGLE.СОМ/",
+            // Letters like a question mark, a bar, a colon and a dot.
+            "https://google.com\u{241}next.пример.рф/",
+            "https://google.com\u{242}next.пример.рф/",
+            "https://google.com\u{1c0}login.пример.рф/",
+            "https://банк.рф\u{4cf}вход.пример.рф/",
+            "https://उदाहरण.भारत\u{97d}उदाहरण.भारत/",
+            "https://उदाहरण.भारत\u{903}443.उदाहरण.भारत/",
+            "https://دخول\u{660}بنك.مصر/",
+            "https://银行.中国\u{4e28}登录.例子.中国/",
+            // Letters of two alphabets.
+            "https://сбербαнк.рф/",
+            "https://globaInews.ca/login",
+            "viInius.lt",
+            "https://ing.nI/login",
+            "https://Example.Al/",
+            "https://my-paypaI.com/",
+            "https://Iloydsbank.com/",
+            "https://lnstagram.com/login",
+            "https://bank.example=login.example.org/",
         ] {
             assert!(page(text).unwrap().1, "{text}");
+        }
+        // Whatever looks like a slash here does not end the name of the site.
+        for sign in
+            "\u{2215}\u{2044}\u{29f8}\u{2571}\u{27cb}\u{3033}ノ丿\u{a7f7}\u{338}\u{337}".chars()
+        {
+            for (name, site) in [("банк.рф", "пример.рф"), ("банк.онлайн", "пример.онлайн")]
+            {
+                let text = format!("https://{name}{sign}вход.{site}/");
+                assert!(page(&text).is_none_or(|(_, doubtful)| doubtful), "{text}");
+            }
         }
         for text in [
             "https://xn--80aesfpebagmfblc0a.xn--p1ai/",
             "https://www.пример.укр/",
             "https://пример.онлайн/",
+            "https://банк-24.рф/",
+            "https://Example.ORG:443/",
+            "https://Instagram.com/a",
+            "https://IBM.com/",
+            "https://www.LinkedIn.com/in/a",
+            "https://lnkd.in/a",
+            "https://Allegro.Pl/",
+            "https://Smart-Internet.org/",
+            "https://ॲप२.भारत/",
+            "https://شبکه۳.ایران/",
+            "https://ПРИМЕР.РУС/",
+            "https://қазақ.қаз/",
+            "https://ПРИМЕР.РФ/",
+            "https://обʼєкт.укр/",
+            "https://παράδειγμα.ελ/",
+            "https://דוגמה.קום/",
+            "https://مثال.مصر/",
+            "https://हिन्दी.भारत/",
+            "https://รถยนต์.ไทย/",
+            "https://例子.中国/",
+            "https://例え.コム/",
+            "https://예시.한국/",
+            "https://my_site.example.org/",
+            "http://[::1]/",
         ] {
             assert!(!page(text).unwrap().1, "{text}");
         }
@@ -332,6 +508,19 @@ mod tests {
         ] {
             assert_eq!(mail(text), None, "{text}");
         }
+        let doubtful = |text| Address::mail(text).unwrap().doubtful;
+        for text in ["support@paypaI.com", "a@Iinkedin.com", "office@koeIn.de"] {
+            assert!(doubtful(text), "{text}");
+        }
+        for text in [
+            "Igor.I@Example.ORG",
+            "Info@Onet.Pl",
+            "IvanIvanov@Example.org",
+        ] {
+            assert!(!doubtful(text), "{text}");
+        }
+        let site = Address::mail("support@paypaI.com").unwrap().site();
+        assert_eq!(site.as_deref(), Some("paypai.com"));
         assert_eq!(Address::mail("a@b.org").unwrap().site(), None);
     }
 

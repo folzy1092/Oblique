@@ -216,6 +216,10 @@ mod windows {
                 popup: notice.popup,
                 sound: notice.sound,
                 expires: notice.expires,
+                sent: notice.date.and_then(|date| {
+                    let sent = jiff::Timestamp::from_second(date.into()).ok()?;
+                    Some(sent.to_string())
+                }),
             });
         }
         fn remove(&mut self, key: u64) {

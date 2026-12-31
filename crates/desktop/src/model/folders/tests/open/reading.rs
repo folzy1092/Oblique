@@ -383,6 +383,7 @@ fn a_deleted_last_message_gives_way_to_the_one_before_it() {
 
 fn write_to(m: &mut Model, peer: PeerId) {
     m.pending.push(crate::model::Pending {
+        reply_to: None,
         options: Default::default(),
         request: None,
         peer,
@@ -851,6 +852,7 @@ fn the_timer_of_the_last_message_comes_with_the_answer() {
             expires: ends.then_some(END),
             people: false,
             counts: true,
+            ..Default::default()
         };
         answer_chats(&mut m, ticket, Ok((vec![row.clone()], vec![facts])));
         assert!(m.dialog(peer).unwrap() == &row);

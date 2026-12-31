@@ -362,6 +362,7 @@ fn an_ordinary_group_stays_in_the_list_after_leaving() {
 #[test]
 fn an_unsent_message_keeps_its_chat() {
     let pending = || Event::Pending {
+        reply_to: None,
         request: None,
         peer: PERSON,
         random_id: 4,

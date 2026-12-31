@@ -117,12 +117,18 @@ fn neighbours_stay_apart_among_words_from_right_to_left() {
             ("https://b.example/other", Some(Style::Address)),
         ],
     )]);
-    for site in ["https://a.example/first", "https://b.example/other"] {
-        let at = s.letters(site);
-        s.time += 5.;
-        s.click(at);
-        assert_eq!(s.chosen(), [site]);
-    }
+    // The first one shows its whole site. The other one could also be a part of
+    // it, so its address is shown first.
+    let [first, other] = ["https://a.example/first", "https://b.example/other"];
+    let at = s.letters(first);
+    s.click(at);
+    assert_eq!(s.chosen(), [first]);
+    let at = s.letters(other);
+    s.time += 5.;
+    s.click(at);
+    let question = s.m.links.question.take().unwrap();
+    assert_eq!(question.links[0].address, other);
+    assert!(s.chosen().is_empty());
 }
 
 #[test]
@@ -249,6 +255,27 @@ fn a_lost_connection_covers_nothing_again_and_a_sign_out_does() {
     assert!(s.m.links.uncovered(&row));
     s.m.ingest(s.m.scope, Network::Auth(Auth::Login));
     assert!(!s.m.links.uncovered(&row));
+}
+
+/// The chat or the message can be closed while the question is open.
+#[test]
+fn an_open_question_stops_offering_the_copy() {
+    let row = message(1, &[("Вот ", None), ("здесь адрес", hidden(SHOWN))]);
+    let mut closed = row.clone();
+    closed.extra.protected = true;
+    for news in [
+        Network::Sharing(vec![(PEER, true)]),
+        Network::Message(closed),
+    ] {
+        let mut s = Stand::new(vec![row.clone()]);
+        let at = s.part(1, "здесь адрес");
+        s.click(at);
+        s.rest();
+        assert!(s.text("Скопировать").is_some());
+        s.m.ingest(s.m.scope, news);
+        s.rest();
+        assert!(s.text("Открыть").is_some() && s.text("Скопировать").is_none());
+    }
 }
 
 #[test]

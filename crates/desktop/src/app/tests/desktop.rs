@@ -117,6 +117,37 @@ fn an_unseen_window_loads_its_chats_after_a_reconnect() {
 }
 
 #[test]
+fn an_unseen_window_loads_no_photographs() {
+    for how in UNSEEN {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lab = lab(&temp);
+        lab.app.model.open(PEER);
+        seen(&mut lab);
+        let mut message = incoming(next_id(&lab, PEER));
+        let file = tg::PictureFile::lab(b'x', 800, 600, 1000);
+        let picture = tg::Picture::lab_with_files(1, (800, 600), &[], false, &[file]);
+        message.extra.picture = Some(picture);
+        tell(&mut lab, Update::Message(message));
+        // It has been seen, but not for long enough. The list needs a frame to
+        // move to the new row.
+        while lab.app.model.loads.drawn() == 0 {
+            lab.draw(vec![]);
+        }
+        assert_eq!(lab.app.model.loads.answered(), 0);
+        lab.app.model.loads.ahead += Duration::from_secs(1);
+        for _ in 0..3 {
+            unseen(&mut lab, how);
+        }
+        assert_eq!(lab.app.model.loads.answered(), 0, "{how:?}");
+        // A new look begins when the window comes back.
+        seen(&mut lab);
+        lab.app.model.loads.ahead += Duration::from_secs(1);
+        seen(&mut lab);
+        assert_eq!(lab.app.model.loads.answered(), 1, "{how:?}");
+    }
+}
+
+#[test]
 fn an_unseen_window_neither_reads_nor_types() {
     for how in UNSEEN {
         let temp = tempfile::tempdir().unwrap();

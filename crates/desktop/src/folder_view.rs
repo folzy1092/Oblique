@@ -1171,6 +1171,7 @@ mod tests {
             model.ingest(
                 scope,
                 Event::Pending {
+                    reply_to: None,
                     peer: b,
                     random_id: 17,
                     request: None,

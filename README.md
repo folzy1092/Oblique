@@ -247,7 +247,8 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 текст. В списке чатов, поиске и окне пересылки спойлер остаётся закрытым.
 
 Щёлкните ссылку, чтобы открыть сайт или письмо в программе, выбранной
-в системе. Если за словами скрыт другой адрес или имя сайта похоже на чужое,
+в системе. Если за словами скрыт другой адрес, имя сайта похоже на чужое, в нём
+есть невидимые буквы или ссылка может быть частью более длинного адреса,
 Oblique сначала покажет адрес и спросит. Другие адреса, например `tg://`
 и `file://`, он не открывает, их можно только скопировать. В меню сообщения
 для ссылки под указателем есть «Открыть ссылку» и «Скопировать ссылку».
@@ -260,6 +261,36 @@ Oblique сначала покажет адрес и спросит. Другие
 выбрал размер или адрес карточки сайта. Сами карточки Oblique пока не
 показывает, поэтому сообщение с карточкой другого сайта, чем в тексте, можно
 только прочитать.
+
+## Ответы и пересланные сообщения
+
+Над текстом ответа стоят имя автора и одна строка сообщения, на которое
+ответили. Если отправитель выделил цитату, вместо строки видна она, не длиннее
+двух строк. Щелчок по этому месту или клавиша Enter показывает само сообщение
+и ненадолго выделяет его. Если оно ещё не загружено, Oblique найдёт его
+вместе с соседними и покажет их над перепиской, но пока только словами,
+без фотографий. Открытый поиск при этом не закрывается. Удалённое сообщение так
+и называется. То же место есть у вашего ответа сразу после отправки,
+а над полем ввода видно, на что вы отвечаете.
+
+Для незагруженных сообщений Oblique сам запрашивает у Telegram строку, но
+только для ответов на экране. Если запрос не удался, он повторит его позже.
+В пересланном разговоре над ответом стоит имя того, кто написал эти слова,
+а не того, кто их переслал.
+
+После такого перехода в углу чата появляется круглая кнопка: она возвращает
+к ответу, причём чат встаёт так же, как стоял. Из цепочки ответов можно
+вернуться по шагам. Если возвращаться некуда, та же кнопка ведёт к первому
+непрочитанному сообщению, а затем к последнему, и показывает число
+непрочитанных. С клавишей Ctrl она сразу ведёт вниз. До кнопки можно дойти
+клавишей Tab.
+Сообщение из другого чата или историю отсюда открыть нельзя: видно только
+то, что пришло вместе с ответом. Ответить с цитатой пока нельзя.
+
+У пересланного сообщения видно, от кого оно, а у публикации канала ещё
+и подпись. Скрытое имя остаётся просто именем. Режим стримера скрывает эти
+имена и строки вместе с именами и текстами чата. На снимок сообщения они
+не попадают. В автономном стенде примеры есть в чате «Поход выходного дня».
 
 ## Фотографии, стикеры и другие сообщения без текста
 
@@ -286,6 +317,14 @@ Oblique хранит загруженные фотографии только в
 в разных центрах данных, а Oblique загружает только из того, где находится
 ваш аккаунт. Для остальных виден размытый предпросмотр и подсказка с причиной.
 Открыть фотографию на весь экран, сохранить её или скопировать пока нельзя.
+
+Вместо букв в списке чатов, в сведениях о чате и в контактах видны фотографии
+людей, групп и каналов. Сначала появляется размытый предпросмотр, затем сама
+фотография, если строка на экране. Для них действуют те же пределы памяти
+и то же правило о центре данных, а выключатель автоматической загрузки на них
+не влияет: они маленькие. Буквы остаются, если фотографии нет или автор её
+скрыл. Режим стримера закрывает эти фотографии и не запрашивает их. Рядом
+с сообщениями в группах лиц пока нет.
 
 События чата, например новый участник, другое название или закреплённое
 сообщение, стоят короткой строкой посередине. Звонок показан сообщением
@@ -810,15 +849,36 @@ Messages show the look their author has given them: bold, italic, underlined and
 struck text, code, quotations and spoilers. A click opens all spoilers of one
 message. The chat list, the search and the forwarding dialog keep them closed. A
 click on a link opens the site or the e-mail in the program chosen in the
-system. If other words hide the address, or the name of the site can mislead,
-Oblique shows the address first and asks. Other addresses, such as `tg://` and
-`file://`, can only be copied. The menu of a message has the same choices for
+system. If other words hide the address, the name of the site can mislead or has
+invisible letters, or the link can be a part of a longer address, Oblique shows
+the address first and asks. Other addresses, such as `tg://` and `file://`, can
+only be copied. The menu of a message has the same choices for
 the link below the pointer, and Enter does it for the message chosen with Tab.
 Hashtags, @names and `t.me` links do not work inside Oblique yet. A message with
 such a look can be forwarded and deleted, but not edited or put into a snapshot,
 because it would lose its look. The same goes for a message whose author has
 chosen the size or the address of the card of a site. Oblique shows no cards yet,
 so a message with a card of another site than its text can only be read.
+
+An answer shows the name and one line of the message it answers above its text,
+or the part which the sender has quoted, in at most two lines. A click there, or
+Enter, shows that message and marks it for a moment. If it is not loaded yet,
+Oblique finds it with its neighbours and shows them above the conversation, in
+words only and without photos. An open search stays open. A deleted message is
+called so. In a forwarded conversation an answer names the first author of the
+words, not the person who forwarded them. After such a jump a round button in the
+corner leads back to the answer, and the chat stands as it did. A chain of answers
+is walked back step by step. Without a way back the same button leads to the first
+unread message, then to the last one, and shows the number of unread messages.
+With Ctrl it leads down at once. Your own answer has the same place right after
+sending, and the line above the message field says what you are answering. For
+messages which are not loaded, Oblique asks Telegram for that line by itself, but
+only for the answers on the screen, and tries again later if this fails. A
+message of another chat or a story cannot be opened from here, only what came
+with the answer is shown. You cannot answer with a quote yet. A forwarded message
+says from whom it is, and a channel post also its signature. A hidden name stays
+only a name. Streamer mode hides these names and lines together with the names
+and texts of the chat. A snapshot of a message does not contain them.
 
 Every message has a row in the chat, a line in the chat list and, if it is
 incoming, a place in the unread count. A video, voice message, sticker, file,
@@ -832,7 +892,11 @@ after a click. A spoiler needs a click to open first. Loaded photos stay in memo
 8 MiB of files and 24 MiB of pictures. Oblique loads them only from the data
 centre of your account, the others keep their preview and say why. There is no
 larger view, saving or copying yet. Streamer mode hides photos together with the
-texts of a chat and requests nothing for them. Service events stand in the
+texts of a chat and requests nothing for them. The chat list, the details of a
+chat and the contacts show the pictures of people, groups and channels in place
+of letters. They have the same limits and need no click, because they are small.
+Streamer mode covers them and does not ask for them. There are none beside the
+messages of a group yet. Service events stand in the
 middle as one short line, and rare ones are only called **Служебное сообщение**.
 One-time media, paid media, stories and restricted messages stay a neutral line.
 A protected message can be read, but not copied, forwarded or put into a

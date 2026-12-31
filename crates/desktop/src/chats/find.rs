@@ -17,7 +17,8 @@ pub(super) fn panel(
     can_copy: bool,
     hide: bool,
 ) -> Option<Pick> {
-    if !t.search.shown && !t.finding && t.search.retry.is_none() {
+    let answered = t.search.answered();
+    if !t.search.shown && !t.finding && t.search.retry.is_none() && !answered {
         return None;
     }
     let mut pick = None;
@@ -29,11 +30,18 @@ pub(super) fn panel(
             if t.finding {
                 ui.spinner();
                 close = ui.small_button("Отмена").clicked();
-            } else if context.is_some() {
+            } else if context.is_some() && t.search.shown {
                 back = ui.small_button("К результатам").clicked();
+            } else if context.is_some() {
+                close = ui.small_button("Закрыть").clicked();
             } else {
                 if let Some(intent) = t.search.retry {
-                    if ui.small_button("Повторить поиск").clicked() {
+                    let again = if answered {
+                        "Повторить"
+                    } else {
+                        "Повторить поиск"
+                    };
+                    if ui.small_button(again).clicked() {
                         pick = Some(Pick::Request(intent));
                     }
                 } else if t.search.unavailable {
@@ -85,8 +93,10 @@ pub(super) fn panel(
         }
         let height =
             (ui.available_height() * 0.55).clamp(64., if context.is_some() { 320. } else { 170. });
+        // Another page begins at its top, but not the message in front of it.
+        let revision = context.is_none().then_some(t.search.revision);
         ScrollArea::vertical()
-            .id_salt(("results", scope, peer, t.search.revision, context))
+            .id_salt(("results", scope, peer, revision, context))
             .max_height(height)
             .show(ui, |ui| {
                 for row in rows {
@@ -140,7 +150,11 @@ pub(super) fn panel(
                 }
             });
     });
-    if back {
+    if super::header_echo(ui).is_some() {
+        return None;
+    }
+    // An answered message can stand in front of the results of a search.
+    if back || close && answered && t.search.searched() {
         t.leave_context();
         return None;
     }

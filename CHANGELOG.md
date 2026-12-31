@@ -71,9 +71,16 @@
   размытый предпросмотр. Затем загружается сама фотография, если она на экране
   и хранится в том же центре данных Telegram, что и аккаунт. Автоматическую
   загрузку можно отключить в настройках, тогда фотография загрузится по щелчку.
+* В списке чатов, в сведениях о чате и в контактах вместо букв видны фотографии
+  людей, групп и каналов.
 * В сообщениях работают ссылки и видно оформление: жирный текст, курсив,
   код, цитаты и спойлеры. Если за словами скрыт другой адрес, Oblique сначала
   покажет его и спросит. Открываются только сайты и почта.
+* Ответ показывает имя и строку сообщения, на которое ответили, или цитату
+  из него. По щелчку Oblique покажет само сообщение. У пересланного сообщения
+  видно, от кого оно.
+* Над полем ввода видно, на какое сообщение вы отвечаете. Раньше там был
+  только его номер.
 * Своё сообщение со ссылкой теперь можно изменить, а сообщение с оформлением
   переслать и удалить.
 * Чат сразу открывается на последнем сообщении. Раньше окно несколько кадров
@@ -106,6 +113,9 @@ keep Ctrl+Enter until the choice is changed under **Ввод и правки**.
 The next message can be sent while the one before is still being prepared.
 A click on a chat puts the cursor into the message field, and Enter unlocks.
 Older messages load while scrolling up, and tall rows no longer push the text away.
+An answer shows the name and a line of the message it answers, or the quoted part.
+A click there shows the message itself. A forwarded message says from whom it is.
+The line above the message field names the answered message instead of its number.
 The profile can lock itself after 1 minute to 5 hours without input. This is
 off by default, because a locked Oblique is not connected and gets no messages.
 Drafts keep their replies, times and other choices over a lock.

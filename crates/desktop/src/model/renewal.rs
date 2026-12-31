@@ -69,6 +69,7 @@ impl Timeline {
         self.loading = false;
         self.history_followups = 0;
         self.interrupt_search();
+        self.answers.interrupt();
         let Some(renewal) = self.renewal.take() else {
             return;
         };
@@ -235,6 +236,7 @@ impl Model {
             told.is_err()
         });
         let gone: Vec<_> = gone.collect();
+        t.lose_answered(&gone);
         t.remove_rows(&gone, None, &mut self.recent);
         for mut row in messages {
             // An equal row is replaced too: the access to its photograph is new.
@@ -242,6 +244,7 @@ impl Model {
             if let Ok(i) = t.rows.binary_search_by_key(&row.id.0, |old| old.id.0) {
                 row.extra.expires = content::sooner(row.extra.expires, t.rows[i].extra.expires);
             }
+            t.renew_answered(&row);
             t.upsert(row);
         }
         t.restore = true;

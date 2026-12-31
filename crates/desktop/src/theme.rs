@@ -182,6 +182,8 @@ pub struct Palette {
     pub outline: Color,
     pub text: Color,
     pub chat_name: Color,
+    /// `primary` for words on every row of a list.
+    pub list_accent: Color,
     pub muted: Color,
     pub danger: Color,
     pub round: u8,
@@ -190,6 +192,8 @@ pub struct Palette {
     pub outgoing: Bubble,
     /// Author names above incoming groups, by the server's color index.
     pub names: [Color; 7],
+    /// The same in an own bubble, whose answers name other people.
+    pub own_names: [Color; 7],
     author_accent: Option<Color>,
     pub streamer: crate::streamer::Streamer,
     pub expressive: bool,
@@ -664,6 +668,7 @@ impl Theme {
             outline: hsl(h, a * 1.15, if dark { 0.46 } else { 0.52 }),
             text,
             chat_name: text,
+            list_accent: text,
             muted,
             danger: if dark {
                 Color::from_rgb(255, 183, 167)
@@ -685,6 +690,7 @@ impl Theme {
             incoming: Bubble::new(incoming, surface, text, muted, primary),
             outgoing: Bubble::new(outgoing, surface, text, muted, primary),
             names: names(surface.blend(incoming), text, author_accent),
+            own_names: names(surface.blend(outgoing), text, author_accent),
             author_accent,
             streamer: self.streamer,
             shape: self.shape.min(8),
@@ -725,19 +731,20 @@ impl Theme {
                 );
             }
         }
+        // Choose one legible tone for both headings and virtualized rows.
+        // The same name can move between an idle, hovered and selected row.
+        let backgrounds = [
+            low,
+            selected,
+            low.blend(pal.panel),
+            surface.blend(pal.panel),
+        ];
+        pal.list_accent = (0..5)
+            .map(|step| primary.lerp_to_gamma(text, step as f32 / 5.))
+            .find(|&ink| backgrounds.iter().all(|&bg| contrast(ink, bg) >= 4.5))
+            .unwrap_or(text);
         if self.name_accent {
-            // Choose one legible tone for both headings and virtualized rows.
-            // The same name can move between an idle, hovered and selected row.
-            let backgrounds = [
-                low,
-                selected,
-                low.blend(pal.panel),
-                surface.blend(pal.panel),
-            ];
-            pal.chat_name = (0..5)
-                .map(|step| primary.lerp_to_gamma(text, step as f32 / 5.))
-                .find(|&ink| backgrounds.iter().all(|&bg| contrast(ink, bg) >= 4.5))
-                .unwrap_or(text);
+            pal.chat_name = pal.list_accent;
         }
         pal
     }
@@ -746,19 +753,21 @@ impl Palette {
     pub fn over_wallpaper(mut self, active: bool) -> Self {
         if active {
             self.incoming = self.incoming.over_wallpaper(self.dark);
-            if self.incoming.fill.a() < 255 {
-                let backdrop = if self.dark {
-                    Color::WHITE
-                } else {
-                    Color::BLACK
-                };
-                self.names = names(
-                    backdrop.blend(self.incoming.fill),
-                    self.incoming.text,
-                    self.author_accent,
-                );
-            }
             self.outgoing = self.outgoing.over_wallpaper(self.dark);
+            let backdrop = if self.dark {
+                Color::WHITE
+            } else {
+                Color::BLACK
+            };
+            for (tones, bubble) in [
+                (&mut self.names, self.incoming),
+                (&mut self.own_names, self.outgoing),
+            ] {
+                if bubble.fill.a() < 255 {
+                    let limit = backdrop.blend(bubble.fill);
+                    *tones = names(limit, bubble.text, self.author_accent);
+                }
+            }
         }
         self
     }
@@ -1088,6 +1097,8 @@ mod tests {
                             contrast(p.chat_name, bg) >= 4.5,
                             "{mode:?} {dark} {accent:?}"
                         );
+                        // Names and drafts have it without the switch as well.
+                        assert_eq!(p.chat_name, p.list_accent);
                     }
                 }
             }
@@ -1111,17 +1122,24 @@ mod tests {
                     let studio = p.over_wallpaper(true);
                     let backdrop = if dark { Color::WHITE } else { Color::BLACK };
                     for (p, under) in [(p, p.surface), (studio, backdrop)] {
-                        let bubble = under.blend(p.incoming.fill);
-                        for (i, ink) in p.names.iter().enumerate() {
-                            assert!(
-                                contrast(*ink, bubble) >= 4.5,
-                                "{mode:?} {dark} {opacity} {i}"
-                            );
+                        for (bubble, names) in [(p.incoming, p.names), (p.outgoing, p.own_names)] {
+                            let bubble = under.blend(bubble.fill);
+                            for (i, ink) in names.iter().enumerate() {
+                                assert!(
+                                    contrast(*ink, bubble) >= 4.5,
+                                    "{mode:?} {dark} {opacity} {i}"
+                                );
+                            }
                         }
                     }
                     // Over a wallpaper this holds only for the denser bubbles.
                     // Thin ones leave fewer readable tones, down to one.
-                    assert!((1..7).all(|i| !p.names[..i].contains(&p.names[i])));
+                    let distinct =
+                        |names: [Color; 7]| (1..7).all(|i| !names[..i].contains(&names[i]));
+                    assert!(distinct(p.names));
+                    // The thickest dark glass is a middle gray in an own bubble.
+                    let gray = (mode, dark, opacity) == (Mode::Glass, true, 100);
+                    assert_eq!(distinct(p.own_names), !gray);
                 }
             }
         }
@@ -1140,9 +1158,11 @@ mod tests {
                 let studio = p.over_wallpaper(true);
                 let backdrop = if dark { Color::WHITE } else { Color::BLACK };
                 for (p, under) in [(p, p.surface), (studio, backdrop)] {
-                    let bubble = under.blend(p.incoming.fill);
-                    assert!(p.names.iter().all(|&ink| ink == p.names[0]));
-                    assert!(contrast(p.names[0], bubble) >= 4.5, "{mode:?} {dark}");
+                    for (bubble, names) in [(p.incoming, p.names), (p.outgoing, p.own_names)] {
+                        let bubble = under.blend(bubble.fill);
+                        assert!(names.iter().all(|&ink| ink == names[0]));
+                        assert!(contrast(names[0], bubble) >= 4.5, "{mode:?} {dark}");
+                    }
                 }
                 assert_ne!(p.names[0], p.incoming.text, "{mode:?} {dark}");
                 assert_ne!(p.names, theme(false).palette(dark).names);

@@ -193,7 +193,14 @@ impl Model {
             submitted.preedit = Zeroizing::new(text);
             return;
         }
-        let typed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_))));
+        use egui::Event::{Ime, MiddleClickPaste, Paste, Text};
+        let typed = |e: &egui::Event| {
+            matches!(
+                e,
+                Text(_) | Paste(_) | MiddleClickPaste { .. } | Ime(egui::ImeEvent::Commit(_))
+            )
+        };
+        let typed = ctx.input(|i| i.events.iter().any(typed));
         let text = match self.next_sends.next_line(peer, &text).filter(|_| typed) {
             Some(text) => {
                 if let Some(t) = self.timelines.get_mut(&peer) {

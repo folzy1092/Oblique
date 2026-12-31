@@ -426,7 +426,7 @@ impl App {
         } else {
             crate::model::fixture::demo(&mut self.model, 10_000, 100_000);
         }
-        crate::model::profile::stand::load(&mut self.model, jiff::Timestamp::now().as_second());
+        crate::model::profile::stand::load(&mut self.model);
         if view.is_none() {
             self.model.ingest(
                 self.model.scope,
@@ -621,7 +621,7 @@ impl App {
         let store = local.store.clone();
         let add = !self.settings.slots.contains(&prepared.settings.active);
         // Even a panic while joining must leave no authorized screen behind.
-        self.model.forget_facts();
+        self.model.forget_account_facts();
         self.desk.submitted(&Command::Disconnect);
         self.desk
             .deliver(&mut self.model, tg::Event::Auth(Auth::Offline));
@@ -777,8 +777,9 @@ impl App {
             return Default::default();
         }
         // An old address of a file may be refused, so its message comes first.
+        // That of a face does not grow old.
         let model = &self.model;
-        pictures.retain(|picture| model.confirmed(picture.peer, picture.message));
+        pictures.retain(|p| p.file.is_face() || model.confirmed(p.peer, p.message));
         let told = |peer: &tg::PeerId| !model.untold.contains(peer);
         (model.drawn.map(|peer| peer.filter(told)), pictures)
     }
@@ -1028,6 +1029,7 @@ impl App {
                     peer,
                     request,
                     ref text,
+                    reply_to,
                     ..
                 } => {
                     if let Err(error) = options.check_schedule() {
@@ -1048,6 +1050,7 @@ impl App {
                     self.model.ingest(
                         scope,
                         tg::Event::Pending {
+                            reply_to,
                             options,
                             request: Some(request),
                             peer,
@@ -1224,6 +1227,21 @@ impl App {
                     request,
                     around,
                 } => self.model.fixture_find(peer, request, None, Some(around)),
+                Command::Answered {
+                    request,
+                    peer,
+                    ref ids,
+                } => {
+                    let result = Ok(self.model.stand_answers(ids));
+                    self.model.ingest(
+                        scope,
+                        tg::Event::Answered {
+                            request,
+                            peer,
+                            result,
+                        },
+                    );
+                }
                 _ => (),
             }
             return;
@@ -1314,6 +1332,8 @@ impl App {
                         self.start.opened();
                     }
                     Ok(Completion::Connected(client)) => {
+                        let closed = self.model.closed_sharing.iter().copied();
+                        client.closed(self.model.scope, closed);
                         self.client = Some(client);
                     }
                     Ok(Completion::Switched(selection)) => {
@@ -4611,6 +4631,7 @@ mod tests {
         m.ingest(
             m.scope,
             tg::Event::Pending {
+                reply_to: None,
                 options: Default::default(),
                 request: Some(request),
                 peer,
@@ -4888,6 +4909,7 @@ mod tests {
         lab.app.model.ingest(
             scope,
             tg::Event::Pending {
+                reply_to: None,
                 options: Default::default(),
                 request: Some(request),
                 peer,
@@ -5047,6 +5069,7 @@ mod tests {
         m.ingest(
             m.scope,
             tg::Event::Pending {
+                reply_to: None,
                 peer,
                 request: Some(request),
                 text: text.clone(),

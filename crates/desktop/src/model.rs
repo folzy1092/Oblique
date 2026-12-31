@@ -1,13 +1,14 @@
 //! Presentation state belongs to exactly one generation of one local account.
 use crate::profile::Drafts;
 use oblique_telegram::{
-    Auth, Command, Dialog, Event, Failure, Message, MessageId, NotifyDefaults, PeerId, QrImage,
-    Scope, SendOptions,
+    Auth, Author, Byline, Command, Dialog, Event, Failure, Message, MessageId, NotifyDefaults,
+    PeerId, QrImage, Scope, SendOptions,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
+pub(crate) mod answered;
 mod chat_menu;
 pub(crate) mod contacts;
 mod content;
@@ -77,7 +78,7 @@ pub struct Sending {
     selected: SendOptions,
     request: u64,
     text: String,
-    reply: Option<MessageId>,
+    pub(crate) reply: Option<MessageId>,
     was_reply: bool,
     restored_reply: bool,
     // IME text in the otherwise blank field is not a committed replacement.
@@ -114,11 +115,13 @@ pub struct Pending {
     pub peer: PeerId,
     pub id: i64,
     pub text: String,
+    pub reply_to: Option<MessageId>,
 }
 
 #[derive(Default)]
 pub struct Timeline {
     pub rows: VecDeque<Message>,
+    answers: answered::Answers,
     reactions: HashMap<MessageId, oblique_telegram::ReactionCounts>,
     // Only confirmed history pages advance the cursor. Live edits can arrive first.
     pub before: Option<MessageId>,
@@ -147,6 +150,8 @@ pub struct Timeline {
     history_followups: u8,
     pub(crate) older: crate::chats::older::Older,
     pub(crate) renewal: Option<renewal::Renewal>,
+    /// The answers from which the person has gone up to other messages.
+    pub(crate) returns: crate::chats::corner::Returns,
     pub end: bool,
     pub passive: bool,
     pub restore_cursor: Option<usize>,
@@ -216,6 +221,9 @@ impl Timeline {
         }
         // A history page can reveal an edit to a previously unloaded hit.
         // Never offer a jump from stale text to a different revision.
+        for row in incoming.iter() {
+            self.renew_shown(row);
+        }
         self.remove_matches(|hit| {
             incoming
                 .binary_search_by_key(&hit.id.0, |row| row.id.0)
@@ -231,7 +239,10 @@ impl Timeline {
             return;
         }
         self.confirm_before(incoming[0].id);
-        incoming.iter().for_each(|row| self.watch(row));
+        for row in &incoming {
+            self.watch(row);
+            self.renew_answered(row);
+        }
         if self.rows.is_empty() {
             self.text_bytes = incoming.iter().map(content::row_bytes).sum();
             self.rows = incoming.into();
@@ -269,12 +280,7 @@ impl Timeline {
                 self.text_bytes -= content::row_bytes(&self.rows[index]);
                 let old = std::mem::replace(&mut self.rows[index], m);
                 let row = &mut self.rows[index].byline;
-                // An update can omit the users that the page described.
-                if row.group == old.byline.group
-                    && row.author.as_ref().is_some_and(|a| a.name.is_empty())
-                {
-                    row.author = old.byline.author;
-                }
+                keep_names(row, old.byline);
             }
             Err(index) => {
                 let anchor = self.anchor_index();
@@ -282,6 +288,25 @@ impl Timeline {
                 self.rows.insert(index, m);
                 self.reindex(anchor);
             }
+        }
+    }
+}
+
+/// An update can omit the users that the page described.
+fn keep_names(row: &mut Byline, old: Byline) {
+    if row.group != old.group {
+        return;
+    }
+    let unnamed = |author: &Option<Author>| author.as_ref().is_some_and(|a| a.name.is_empty());
+    if unnamed(&row.speaker) && old.speaker.is_some() {
+        row.brief = old.brief;
+    }
+    for (name, old) in [
+        (&mut row.author, old.author),
+        (&mut row.speaker, old.speaker),
+    ] {
+        if unnamed(name) {
+            *name = old;
         }
     }
 }
@@ -409,6 +434,7 @@ pub struct Model {
     pub(crate) stale_passes: u8,
     pub(crate) previews: crate::chats::photo::Previews,
     pub(crate) loads: crate::chats::photo::Loads,
+    pub(crate) faces: crate::chats::faces::Faces,
     pub(crate) links: crate::chats::links::Links,
     /// Private chats whose messages may only be read, by `Event::Sharing`.
     pub(crate) closed_sharing: HashSet<PeerId>,
@@ -508,6 +534,7 @@ impl Model {
             stale_passes: 0,
             previews: Default::default(),
             loads: Default::default(),
+            faces: Default::default(),
             links: Default::default(),
             closed_sharing: HashSet::new(),
             sounds: HashMap::new(),
@@ -1251,6 +1278,7 @@ impl Model {
         };
         let text = self.composer(peer).to_owned();
         self.next_sends.forget(peer);
+        self.made_up(peer);
         self.next_request += 1;
         let request = self.next_request;
         let reply_to = self.replies.get(&peer).copied();
@@ -1307,6 +1335,9 @@ impl Model {
             // The first persistent text stays in drafts until staging. Its
             // identity is independent of the bytes typed into the next field.
             submitted.replaced = !submitted.persistent || self.resume.view.second(peer).is_some();
+        }
+        if self.composer(peer).trim().is_empty() {
+            self.made_up(peer);
         }
     }
     pub fn read_failed(&self, peer: PeerId) -> bool {
@@ -1448,6 +1479,7 @@ impl Model {
         request: Option<u64>,
         random_id: i64,
         text: String,
+        reply_to: Option<MessageId>,
         options: SendOptions,
     ) {
         if self.pending.iter().any(|p| p.id == random_id) {
@@ -1491,6 +1523,7 @@ impl Model {
             peer,
             id: random_id,
             text,
+            reply_to,
         });
     }
 
@@ -1565,9 +1598,16 @@ impl Model {
     }
 
     /// What a worker tells only when it changes. Another worker begins anew.
+    /// A chat which was closed for sharing stays so until it says otherwise.
     pub(crate) fn forget_facts(&mut self) {
-        self.closed_sharing.clear();
         self.sounds.clear();
+        self.faces.clear();
+    }
+
+    /// Another account begins, or nobody is signed in.
+    pub(crate) fn forget_account_facts(&mut self) {
+        self.forget_facts();
+        self.closed_sharing.clear();
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1590,7 +1630,7 @@ impl Model {
             Event::Auth(auth) => {
                 if auth == Auth::Login {
                     // The worker forgets them too. They outlive a connection.
-                    self.forget_facts();
+                    self.forget_account_facts();
                 }
                 if auth != Auth::Authorized {
                     self.sync_delayed = false;
@@ -1798,6 +1838,9 @@ impl Model {
             }
             | Event::FolderChats {
                 result: Err(error), ..
+            }
+            | Event::Answered {
+                result: Err(error), ..
             } if self.auth == Auth::Offline
                 && matches!(
                     error,
@@ -1828,6 +1871,10 @@ impl Model {
                         self.closed_sharing.remove(&peer);
                     }
                 }
+            }
+            Event::Faces(news) => {
+                let listed = |peer: PeerId| self.indices.contains_key(&peer);
+                self.faces.told(news, listed);
             }
             Event::Sounds(news) => {
                 for (whose, sound) in news {
@@ -2030,8 +2077,14 @@ impl Model {
                 messages,
             } => {
                 if let Some(t) = self.timelines.get_mut(&peer) {
-                    t.search_page(peer, request, next, messages);
+                    let missing = t.search_page(peer, request, next, messages);
+                    if let Some(id) = missing {
+                        t.note_answered(id, Err(answered::Gone::Missing));
+                    }
                     self.renew_preview(peer);
+                    if missing.is_some() {
+                        self.say(answered::GONE);
+                    }
                 }
             }
             Event::SearchFailed {
@@ -2039,6 +2092,11 @@ impl Model {
                 request,
                 error,
             } => self.find_failed(peer, request, error),
+            Event::Answered {
+                request,
+                peer,
+                result,
+            } => self.receive_answered(peer, request, result),
             Event::DialogUnreadMark { peer, marked } => self.unread_marked(peer, marked),
             Event::UnreadMarked {
                 request,
@@ -2155,7 +2213,9 @@ impl Model {
                 }
                 self.update_preview(&m);
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
-                    t.remove_matches(|r| r.id == m.id);
+                    t.renew_answered(&m);
+                    t.renew_shown(&m);
+                    t.remove_matches(|r| r.id == m.id && *r != m);
                     t.live(m);
                 }
             }
@@ -2178,8 +2238,9 @@ impl Model {
                 peer,
                 random_id,
                 text,
+                reply_to,
             } => {
-                self.staged(peer, request, random_id, text, options);
+                self.staged(peer, request, random_id, text, reply_to, options);
             }
             Event::ScheduleAccepted {
                 peer,
@@ -2215,7 +2276,10 @@ impl Model {
                         text_kind: oblique_telegram::TextKind::Acknowledged,
                         edited: false,
                         byline: Default::default(),
-                        extra: Default::default(),
+                        extra: oblique_telegram::Extra {
+                            above: sent.reply_to.map(oblique_telegram::Headers::answer),
+                            ..Default::default()
+                        },
                     };
                     // A live projection at the same ID may already include an edit.
                     if self.dialog(peer).is_some_and(|d| d.top_message.0 < id.0) {
@@ -2240,6 +2304,14 @@ impl Model {
                 // The chat may be ordered by it without a loaded timeline.
                 if self.dialog(peer).is_some_and(|d| d.top_message == id) {
                     self.arrived(peer, id, date);
+                }
+                if let Some(&index) = self.indices.get(&peer)
+                    && let head = &mut self.dialogs[index].head
+                    && head.id == Some(id)
+                    && head.date == 0
+                {
+                    head.date = date;
+                    head.who = oblique_telegram::Who::of(&byline);
                 }
                 // Complete only the row that `Sent` created. A projection that
                 // came first has its own date and may include an edit.
@@ -2407,6 +2479,9 @@ pub mod fixture {
     pub fn demo(model: &mut Model, dialogs: usize, messages: usize) {
         content::stand::start(&model.clock);
         load_rows(model, dialogs, messages, PeerId(1), true);
+        let face = |d: &Dialog| (d.peer, content::stand::face(d.peer));
+        let faces = model.dialogs.iter().map(face).collect();
+        model.ingest(model.scope, Event::Faces(faces));
     }
 
     fn load_rows(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId, demo: bool) {
@@ -2439,6 +2514,8 @@ pub mod fixture {
             "Саша и Лена тоже придут.",
             "Тогда до встречи!",
         ];
+        #[cfg(feature = "lab")]
+        let clock = model.clock.clone();
         let (archive, inbox): (Vec<_>, Vec<_>) = (0..dialogs)
             .map(|i| Dialog {
                 head: Default::default(),
@@ -2467,6 +2544,8 @@ pub mod fixture {
             .map(|mut row| {
                 use oblique_telegram::{GroupDetails, GroupInfo, GroupKind, GroupRole};
                 if demo {
+                    #[cfg(feature = "lab")]
+                    content::stand::written(&mut row, &clock);
                     let kind = match row.peer.0 {
                         3 => GroupKind::Group,
                         5 => GroupKind::Supergroup,
@@ -3630,6 +3709,7 @@ mod tests {
         m.ingest(
             m.scope,
             Event::Pending {
+                reply_to: None,
                 request: None,
                 peer,
                 random_id: 7,
@@ -3690,6 +3770,7 @@ mod tests {
         assert_eq!(m.send_options(peer), selected);
         m.request_send(peer);
         let pending = |options| Event::Pending {
+            reply_to: None,
             request: Some(2),
             peer,
             random_id: 7,
@@ -3726,6 +3807,7 @@ mod tests {
         m.ingest(
             m.scope,
             Event::Pending {
+                reply_to: None,
                 options: Default::default(),
                 request: Some(1),
                 peer,
@@ -3772,6 +3854,7 @@ mod tests {
         let first = m.commands[0].failure_scope();
         let other = m.commands[1].failure_scope();
         let pending = |request, random_id| Event::Pending {
+            reply_to: None,
             options: Default::default(),
             peer: a,
             request,

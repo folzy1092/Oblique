@@ -355,6 +355,7 @@ pub(super) mod tests {
 
     fn sent(m: &mut Model, id: i32) {
         m.pending.push(Pending {
+            reply_to: None,
             options: Default::default(),
             request: None,
             peer: PEER,

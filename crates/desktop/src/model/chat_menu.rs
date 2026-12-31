@@ -217,6 +217,7 @@ impl Model {
             Command::History { peer: p, .. }
             | Command::Search { peer: p, .. }
             | Command::SearchContext { peer: p, .. }
+            | Command::Answered { peer: p, .. }
             | Command::Read { peer: p, .. }
             | Command::MarkUnread { peer: p, .. }
             | Command::Mute { peer: p, .. }

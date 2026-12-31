@@ -115,7 +115,7 @@ mod tests {
     }
 
     #[test]
-    fn dot_shares_the_row_with_pin_and_mute_and_yields_to_real_counts() {
+    fn dot_shares_the_row_with_mute_takes_the_place_of_the_pin_and_yields_to_real_counts() {
         let mut m = model();
         let dialog = m.dialogs.iter_mut().find(|d| d.peer == PEER).unwrap();
         dialog.title = "Очень длинное название переписки".into();
@@ -183,7 +183,7 @@ mod tests {
                             _ => None,
                         })
                     };
-                    let pin = circle(3.).unwrap();
+                    assert!(circle(3.).is_none(), "the pin has no place of its own");
                     let dot = circle(6.);
                     let preview = out
                         .shapes
@@ -216,8 +216,8 @@ mod tests {
                     } else {
                         assert!(badge.is_none());
                         let dot = dot.unwrap();
-                        assert_eq!(dot.x, pin.x);
-                        assert!(dot.y - 6. > pin.y + 3. && row.bottom() > dot.y + 6.);
+                        assert!((row.right() - 19. - dot.x).abs() < 0.6);
+                        assert!(dot.y - 6. > row.center().y && row.bottom() > dot.y + 6.);
                         assert!(preview.clip_rect.right() < dot.x - 6.);
                     }
                 }

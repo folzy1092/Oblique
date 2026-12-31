@@ -44,7 +44,8 @@ pub(crate) struct Account {
     pub(crate) wanted: Arc<watch::Sender<Vec<crate::WantedPicture>>>,
     pub(crate) link: Arc<watch::Sender<Link>>,
     pub(crate) clock: crate::ServerClock,
-    sharing: crate::sharing::Loaded,
+    pub(crate) sharing: crate::sharing::Loaded,
+    faces: crate::faces::Loaded,
     sounds: crate::sounds::Loaded,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -138,6 +139,8 @@ enum Input {
     Update(Box<UpdatesLike>),
     /// Other chats are on the screen now.
     Shown,
+    /// Time to read the full record of this person.
+    Record(PeerId),
     Deadline,
 }
 
@@ -162,6 +165,7 @@ impl Account {
             link: Default::default(),
             clock: Default::default(),
             sharing: Default::default(),
+            faces: Default::default(),
             sounds: Default::default(),
             wake: None,
         }
@@ -432,14 +436,17 @@ impl Account {
             if self.login.cancelled()
                 && let Some(connection) = live.take()
             {
-                self.cancel_login(connection, &mut commands, in_flight, result.err())
+                let response = result.err();
+                let wait = self
+                    .cancel_login(connection, &mut commands, in_flight, response)
                     .await?;
+                restore_wait = wait.and_then(wait_over).or(restore_wait);
                 attempts = 0;
                 reconnect = None;
                 repairing = false;
                 continue;
             }
-            if let Err(mut failure) = result {
+            if let Err(failure) = result {
                 if failure == Failure::Stopped {
                     return Err(failure);
                 }
@@ -451,9 +458,9 @@ impl Account {
                     if let Failure::FloodWait(seconds) = failure
                         && !authorized
                     {
-                        if let Err(err) = connection.outbox.defer(seconds) {
-                            failure = err;
-                        }
+                        // As after a refused start: the disk may not keep it.
+                        let _ = connection.outbox.defer(seconds);
+                        restore_wait = wait_over(seconds);
                     } else if failure == Failure::Expired && !unconfirmed {
                         connection.transition(Auth::Login).await?;
                     }
@@ -508,8 +515,7 @@ impl Account {
                 if live.is_none()
                     && let Failure::FloodWait(seconds) = failure
                 {
-                    let delay = Duration::from_secs(u64::from(seconds.max(1)));
-                    let due = Instant::now().checked_add(delay).ok_or(Failure::Protocol)?;
+                    let due = wait_over(seconds).ok_or(Failure::Protocol)?;
                     restore_wait = Some(due);
                     if restoring {
                         reconnect = Some(due);
@@ -549,6 +555,11 @@ impl Account {
     }
 }
 
+/// When a wait which Telegram has demanded ends.
+fn wait_over(seconds: u32) -> Option<Instant> {
+    Instant::now().checked_add(Duration::from_secs(u64::from(seconds.max(1))))
+}
+
 // Keep recovery alive through long outages. Cap the interval, not the
 // number of attempts. Manual disconnect cancels the outstanding timer.
 fn reconnect_delay(attempts: u32) -> Duration {
@@ -564,11 +575,14 @@ async fn wait_until(deadline: Option<Instant>) {
     }
 }
 
-/// The folders are read by themselves, so the commands of the user go first.
+/// These are read by themselves, so the commands of the user go first.
 fn unasked(command: &Command) -> bool {
     matches!(
         command,
-        Command::Folders { .. } | Command::FolderChats { .. } | Command::FolderPage { .. }
+        Command::Folders { .. }
+            | Command::FolderChats { .. }
+            | Command::FolderPage { .. }
+            | Command::Answered { .. }
     )
 }
 
@@ -674,6 +688,11 @@ impl<'a> Connected<'a> {
         } else {
             self.refresh
         };
+        let record = self.unread_record().filter(|_| commands.is_empty());
+        let record = async {
+            wait_until(record.map(|(_, at)| at)).await;
+            record.map(|(peer, _)| peer)
+        };
         let later = &mut self.later;
         let command = async {
             loop {
@@ -702,6 +721,7 @@ impl<'a> Connected<'a> {
             }).ok_or(Failure::Stopped),
             received = self.wire.next() => received.map(|x| Input::Update(Box::new(x))),
             Ok(()) = self.presence.shown.changed() => Ok(Input::Shown),
+            Some(peer) = record => Ok(Input::Record(peer)),
             _ = wait_until(deadline) => Ok(Input::Deadline),
         }
     }
@@ -729,6 +749,7 @@ impl<'a> Connected<'a> {
         if state == Auth::Login {
             // Another person can sign in now.
             self.account.sharing.clear();
+            self.account.faces.clear();
             self.account.sounds.clear();
         }
         if state != Auth::Code {
@@ -835,6 +856,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::GroupInvitation(..)
                     | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..)
+                    | crate::FailureScope::Answered(..)
                     | crate::FailureScope::Folders(..)
                     | crate::FailureScope::FolderChats(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
@@ -856,8 +878,42 @@ impl<'a> Connected<'a> {
                 Some(event) => self.account.emit(event).await,
                 None => Ok(()),
             },
+            Input::Record(peer) => self.record(peer).await,
             Input::Deadline if self.auth == Auth::Qr => self.renew_qr().await,
             Input::Deadline => self.sync().await,
+        }
+    }
+
+    /// Whether an open private chat may be copied stands only in the full
+    /// record of the person, and nobody has read that yet.
+    fn unread_record(&self) -> Option<(PeerId, Instant)> {
+        if self.auth != Auth::Authorized || self.outbox.check_wait().is_err() {
+            return None;
+        }
+        let owner = self.wire.session.owner().ok()?;
+        let known = |peer: PeerId| Some(peer.0) == owner || self.account.sharing.knows(peer);
+        self.presence.unread(known)
+    }
+
+    /// As the reference does with every chat which is opened. Nobody has asked
+    /// for it, so a refusal is not told.
+    async fn record(&mut self, peer: PeerId) -> Result<(), Failure> {
+        self.presence.asked.insert(peer);
+        let open = Arc::new(());
+        let ticket = Arc::downgrade(&open);
+        let read = crate::profile::read(&self.wire, peer, 0, &ticket);
+        let read = tokio::time::timeout(crate::profile::QUIET_LIMIT, read).await;
+        let answer = read.unwrap_or(Err(Failure::Timeout));
+        self.visits().await?;
+        match answer {
+            Err(Failure::FloodWait(seconds)) => {
+                // The limit in memory holds anyway.
+                let _ = self.scoped_wait(seconds, None);
+                Ok(())
+            }
+            Err(Failure::UnknownPeer | Failure::Denied) => Ok(()),
+            Err(error) if !passing(error) => Err(error),
+            _ => Ok(()),
         }
     }
 
@@ -876,6 +932,9 @@ impl<'a> Connected<'a> {
         let observed = self.typing.observed(&update, now, wall);
         let stamp = self.mutes.stamp(wall, now).live(&update);
         self.targets.names.arrived(&update);
+        if self.targets.names.strange(&update) {
+            *update = UpdatesLike::Updates(e::Updates::TooLong);
+        }
         chats::check_socket_update(&update, &mut self.restrictions)?;
         channel_updates::socket(&self.boxes, &mut update, &mut self.inboxes)?;
         if let Some(batch) = self.recovery.process(&mut self.boxes, *update)? {
@@ -1057,7 +1116,9 @@ impl<'a> Connected<'a> {
                     chats::PAGE
                 };
                 let boxes = &mut self.boxes;
-                let page = chats::dialogs_with_metadata(&self.wire, archived, limit, cursor, boxes);
+                let names = &mut self.targets.names;
+                let page =
+                    chats::dialogs_with_metadata(&self.wire, archived, limit, cursor, boxes, names);
                 let page = if unasked {
                     let page = tokio::time::timeout(crate::notify_defaults::PATIENCE, page);
                     page.await.unwrap_or(Err(Failure::Timeout))
@@ -1239,6 +1300,21 @@ impl<'a> Connected<'a> {
                     request,
                     next,
                     messages,
+                }
+            }
+            Command::Answered {
+                request,
+                peer,
+                ref ids,
+            } => {
+                let result = match self.answered(peer, ids).await {
+                    Err(error) if !passing(error) => return Err(error),
+                    result => result,
+                };
+                Event::Answered {
+                    request,
+                    peer,
+                    result,
                 }
             }
             Command::Contacts { request } => match crate::contacts::load(&self.wire).await {
@@ -1669,6 +1745,29 @@ impl<'a> Connected<'a> {
         Ok(page)
     }
 
+    async fn answered(
+        &mut self,
+        peer: PeerId,
+        ids: &[MessageId],
+    ) -> Result<Vec<(MessageId, Option<crate::Answered>)>, Failure> {
+        if self.groups.unavailable(peer) {
+            return Err(Failure::UnknownPeer);
+        }
+        let names = &mut self.targets.names;
+        let answer = chats::answered(&self.wire, names, &self.restrictions, peer, ids);
+        let answer = tokio::time::timeout(crate::notify_defaults::PATIENCE / 2, answer).await;
+        self.visits().await?;
+        let (answers, chats) = answer.unwrap_or(Err(Failure::Timeout))?;
+        if let Some(event) = self.groups.restrict_page(peer, &chats) {
+            self.group_update(event, self.mutes.stamp(SystemTime::now(), Instant::now()))
+                .await?;
+        }
+        if self.groups.unavailable(peer) {
+            return Err(Failure::UnknownPeer);
+        }
+        Ok(answers)
+    }
+
     /// Collect the people from an answer before anything else is awaited.
     async fn visits(&mut self) -> Result<(), Failure> {
         // The window closes a chat before its rows arrive.
@@ -1683,7 +1782,8 @@ impl<'a> Connected<'a> {
     async fn sharing(&mut self) -> Result<(), Failure> {
         let sharing = self.account.sharing.answer(&self.wire.sharing);
         let sounds = self.account.sounds.answer(&self.wire.sounds);
-        for event in sharing.into_iter().chain(sounds) {
+        let faces = self.account.faces.answer(&self.wire.faces);
+        for event in sharing.into_iter().chain(sounds).chain(faces) {
             self.account.emit(event).await?;
         }
         Ok(())
@@ -1745,6 +1845,9 @@ impl<'a> Connected<'a> {
         self.typing.inspect(users, observed.map(|(date, _)| date));
         chats::cache(&self.wire, users, chats).await?;
         self.targets.names.learn(users, chats);
+        if let Some(event) = self.account.faces.answer(&self.wire.faces) {
+            self.account.emit(event).await?;
+        }
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
         let (metadata, changed_folders) = self
             .folder_metadata

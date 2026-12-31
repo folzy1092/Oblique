@@ -4,7 +4,7 @@ use crate::{
     theme::Palette,
 };
 use eframe::egui::{Button, Frame, Label, Margin, Panel, RichText, ScrollArea, TextStyle, Ui};
-use oblique_telegram::{Command, PeerId};
+use oblique_telegram::{Command, MessageId, PeerId};
 
 pub(super) fn row_height(ui: &Ui) -> f32 {
     ui.text_style_height(&TextStyle::Body)
@@ -23,6 +23,12 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
     }
     let group = m.dialog(peer).and_then(|d| d.group.as_deref());
     let hide = p.streamer.elsewhere(peer, group);
+    let answer = |id: Option<MessageId>| {
+        let line = id.and_then(|id| super::reply_line(m, peer, id, &p));
+        line.map_or_else(String::new, |line| {
+            format!(" · ответ на «{}»", short_line(&line, 24))
+        })
+    };
     // Reserve at most two rows even when the server is unreachable. The
     // preview is display-only. Retry always refers to the complete intent.
     let row = row_height(ui);
@@ -42,6 +48,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
     } else {
         height
     };
+    let mut command = None;
     // Lay out this strip above the editor. An arriving or acknowledged
     // intent must not move the editor or its send button under the pointer.
     Panel::bottom(("pending", m.scope, peer))
@@ -54,7 +61,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
         )
         .show(ui, |ui| {
             if let Some(submitted) = preparing {
-                let mut status = String::from("Подготовка…");
+                let mut status = "Подготовка…".to_owned();
                 if follows {
                     status.push_str(" Следующее уйдёт сразу за ним.");
                 }
@@ -64,6 +71,8 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                     status.push_str("  ");
                     status.push_str(hide.text(&short_line(text, 36)));
                 }
+                // The own words tell two answers apart, so they come first.
+                status.push_str(&answer(submitted.reply));
                 ui.add(
                     Label::new(RichText::new(status).color(p.muted))
                         .truncate()
@@ -104,8 +113,9 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                             ui.add(
                                 Label::new(
                                     RichText::new(format!(
-                                        "{time}{status}  {}",
-                                        hide.text(&short_line(&item.text, 36))
+                                        "{time}{status}  {}{}",
+                                        hide.text(&short_line(&item.text, 36)),
+                                        answer(item.reply_to)
                                     ))
                                     .color(p.muted),
                                 )
@@ -121,19 +131,20 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                                 }
                                 if retry.clicked()
                                 {
-                                    m.commands.push(Command::Retry(item.id));
+                                    command = Some(Command::Retry(item.id));
                                 }
                                 if ui.add_enabled(online, Button::new("Отменить повтор").small())
                                     .on_disabled_hover_text(OFFLINE)
                                     .on_hover_text("Убрать из локальной очереди. Это не отменяет отправку, уже принятую Telegram.")
                                     .clicked() {
-                                    m.commands.push(Command::Abort(item.id));
+                                    command = Some(Command::Abort(item.id));
                                 }
                             });
                         });
                     }
                 });
         });
+    m.commands.extend(command);
 }
 
 #[cfg(test)]
@@ -158,6 +169,7 @@ mod tests {
             model.ingest(
                 model.scope,
                 Event::Pending {
+                    reply_to: None,
                     options: Default::default(),
                     request: None,
                     peer: CHAT,
@@ -292,6 +304,7 @@ mod tests {
         m.ingest(
             m.scope,
             Event::Pending {
+                reply_to: None,
                 options: *options,
                 request: Some(*request),
                 peer: CHAT,
@@ -417,6 +430,7 @@ mod tests {
         model.ingest(
             model.scope,
             Event::Pending {
+                reply_to: None,
                 options: SendOptions {
                     silent: true,
                     no_webpage: false,

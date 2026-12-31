@@ -2,11 +2,16 @@
 //! Contact list, after MawGram 0.7.0 boxes/contacts_box.cpp. People are found
 //! by an exact public name, added and removed only after a confirmation.
 use crate::{
-    model::{Model, contacts::State, new_group::Step},
+    chats::faces::Album,
+    model::{
+        Model,
+        contacts::{Contacts, State},
+        new_group::Step,
+    },
     theme::Palette,
 };
 use eframe::egui::{self, Align2, FontId, Key, ScrollArea, Sense, Ui, pos2, vec2};
-use oblique_telegram::PeerId;
+use oblique_telegram::{PeerId, Scope};
 
 pub mod invite;
 #[cfg(feature = "lab")]
@@ -151,15 +156,17 @@ fn list(ui: &mut Ui, m: &mut Model, p: Palette, above: f32) -> Option<Choice> {
     // The page scrolls as a whole. Leave room for its title, buttons and notices.
     let height = (ui.ctx().content_rect().height() - 260. - above - notice).max(least);
     let mut remove = None;
+    let (scope, contacts) = (m.scope, &m.contacts);
+    let mut album = Album::new(&m.faces, &mut m.loads, &mut m.previews, p);
     ScrollArea::vertical()
-        .id_salt(("contacts", m.scope))
+        .id_salt(("contacts", scope))
         .max_height(height)
         // Inside the page's own scrolling the default minimum is one row.
         .min_scrolled_height(height)
         .auto_shrink([false, true])
         .show_rows(ui, ROW, count, |ui, range| {
-            for row in range.filter_map(|index| m.contacts.row(index)) {
-                match entry(ui, m, row.peer, row.name(), p) {
+            for row in range.filter_map(|index| contacts.row(index)) {
+                match entry(ui, scope, contacts, (row.peer, row.name()), &mut album) {
                     Some(Pick::Open) => choice = Some(Choice::Open(row.peer)),
                     Some(Pick::Remove(id)) => remove = Some((row.peer, id)),
                     None => (),
@@ -178,16 +185,23 @@ enum Pick {
     Remove(egui::Id),
 }
 
-fn entry(ui: &mut Ui, m: &Model, peer: PeerId, name: Option<&str>, p: Palette) -> Option<Pick> {
+fn entry(
+    ui: &mut Ui,
+    scope: Scope,
+    contacts: &Contacts,
+    (peer, name): (PeerId, Option<&str>),
+    album: &mut Album,
+) -> Option<Pick> {
+    let p = album.p;
     let hide = p.streamer.elsewhere(peer, None);
     let name = hide.name(name.unwrap_or(UNNAMED));
     let (_, r) = ui.allocate_space(vec2(ui.available_width(), ROW));
-    let id = egui::Id::unique(("contact", m.scope, peer));
+    let id = egui::Id::unique(("contact", scope, peer));
     let response = ui.interact(r, id, Sense::click());
-    let removable = !m.contacts.people.blocked();
-    let state = if m.contacts.people.changing(peer).is_some() {
+    let removable = !contacts.people.blocked();
+    let state = if contacts.people.changing(peer).is_some() {
         Some(REMOVING)
-    } else if m.contacts.opening() == Some(peer) {
+    } else if contacts.opening() == Some(peer) {
         Some(LOADING)
     } else if response.has_focus() && removable {
         Some("Enter откроет чат, Delete удалит из контактов")
@@ -210,13 +224,7 @@ fn entry(ui: &mut Ui, m: &Model, peer: PeerId, name: Option<&str>, p: Palette) -
     }
     let radius = 19.;
     let center = pos2(r.left() + radius + 7., r.center().y);
-    if hide.avatar {
-        crate::streamer::avatar(ui, center, radius, p);
-    } else {
-        // The letter would tell the first one of a hidden name.
-        let title = if hide.name { "" } else { name };
-        crate::chats::avatar(ui, center, radius, peer, title, p);
-    }
+    album.avatar(ui, (center, radius), (peer, name), hide);
     let x = center.x + radius + 11.;
     let painter = ui.painter_at(egui::Rect::from_min_max(
         pos2(x, r.top()),

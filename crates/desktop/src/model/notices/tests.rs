@@ -206,6 +206,7 @@ fn missed(setting: MuteSetting) -> [Vec<crate::notices::Act>; 2] {
     let arrival = Arrival {
         peer: LISTED,
         id: MessageId(50),
+        date: 1_000,
         content: Content {
             kind: "Новое сообщение".into(),
             text: None,

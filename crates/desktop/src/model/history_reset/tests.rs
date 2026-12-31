@@ -83,6 +83,7 @@ fn reset_in_split_preserves_drafts_and_outbox_and_replaces_the_whole_interval() 
     m.ingest(
         m.scope,
         Event::Pending {
+            reply_to: None,
             peer: A,
             request: None,
             random_id: 7,

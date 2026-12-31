@@ -333,6 +333,7 @@ fn hidden_volatile_input_edit_requests_and_inflight_sends_survive_a_shortcut() {
     lab.app.model.ingest(
         source,
         tg::Event::Pending {
+            reply_to: None,
             options: Default::default(),
             peer,
             request: Some(request),

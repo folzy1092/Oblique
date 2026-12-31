@@ -5,8 +5,8 @@
 //! can read no file references or addresses for a request in it, and no bytes
 //! besides the tiny preview of a photograph.
 use crate::{
-    Document, Failure, Marks, Message, MessageId, Picture, TextKind, authors, chats, entities,
-    picture,
+    Brief, Document, Failure, Headers, Marks, Message, MessageId, Picture, TextKind, authors,
+    chats, entities, headers, picture,
 };
 use grammers_client::tl::{enums as e, types as t};
 use std::{borrow::Cow, sync::Arc};
@@ -30,11 +30,13 @@ pub struct Extra {
     pub picture: Option<Arc<Picture>>,
     /// How the text is marked.
     pub marks: Marks,
+    /// None for a message which answers nothing and was not forwarded.
+    pub above: Option<Arc<Headers>>,
     pub delivery: crate::Delivery,
 }
 
 /// What the chat list has to know about the message which its preview shows.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Head {
     /// None without a preview.
     pub id: Option<MessageId>,
@@ -44,6 +46,40 @@ pub struct Head {
     pub people: bool,
     /// `Message::counts`.
     pub counts: bool,
+    /// Zero if it is not known.
+    pub date: i32,
+    pub who: Who,
+}
+
+/// Who has written the last message of a chat with more than one person.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum Who {
+    #[default]
+    Nobody,
+    You,
+    /// The whole name, shared with the rows, and the bytes of the first name.
+    Person(Arc<str>, u16),
+}
+
+impl Who {
+    pub fn of(byline: &crate::Byline) -> Self {
+        match (byline.brief, &byline.speaker) {
+            (Brief::You, _) => Who::You,
+            (Brief::Speaker(first), Some(author)) => Who::Person(author.name.clone(), first),
+            _ => Who::Nobody,
+        }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Nobody => None,
+            Self::You => Some("Вы"),
+            Self::Person(name, first) => {
+                let name = name.get(..usize::from(*first)).unwrap_or(name);
+                (!name.is_empty()).then_some(name)
+            }
+        }
+    }
 }
 
 /// A one-time attachment is never opened here.
@@ -270,7 +306,8 @@ impl Extra {
     /// What it adds to the size of a row in memory.
     pub fn heap_bytes(&self) -> usize {
         let picture = self.picture.as_ref().map_or(0, |p| p.heap_bytes());
-        self.kind.details().len() + picture + self.marks.heap_bytes()
+        let above = self.above.as_ref().map_or(0, |a| a.heap_bytes());
+        self.kind.details().len() + picture + self.marks.heap_bytes() + above
     }
 }
 
@@ -311,6 +348,8 @@ impl Message {
             expires: self.extra.expires,
             people: self.extra.kind.names_people(),
             counts: self.counts(),
+            date: self.date,
+            who: Who::of(&self.byline),
         }
     }
 
@@ -343,7 +382,7 @@ pub(crate) struct Restriction {
 impl Restriction {
     pub(crate) fn of(m: &t::Message) -> Self {
         Self {
-            withheld: unavailable(m) || once(m) || closed(m).is_some(),
+            withheld: unavailable(m) || once(m) || closed(m),
             protected: m.noforwards,
             period: m.ttl_period,
         }
@@ -421,12 +460,9 @@ fn once(m: &t::Message) -> bool {
     }
 }
 
-fn closed(m: &t::Message) -> Option<Kind> {
-    match &m.media {
-        Some(e::MessageMedia::PaidMedia(_)) => Some(Kind::Paid),
-        Some(e::MessageMedia::Story(_)) => Some(Kind::Story),
-        _ => None,
-    }
+fn closed(m: &t::Message) -> bool {
+    use e::MessageMedia::{PaidMedia, Story};
+    matches!(m.media, Some(PaidMedia(_) | Story(_)))
 }
 
 fn short(text: &str) -> Box<str> {
@@ -512,9 +548,6 @@ fn kind(m: &t::Message) -> Kind {
     if unavailable(m) {
         return Kind::Unavailable;
     }
-    if let Some(kind) = closed(m) {
-        return kind;
-    }
     let plainly = |text: &str| {
         if m.rich_message.is_some() && text.is_empty() || text.len() > TEXT {
             Kind::Unsupported
@@ -524,17 +557,27 @@ fn kind(m: &t::Message) -> Kind {
             Kind::Text
         }
     };
-    match m.media.as_ref() {
-        Some(M::WebPage(link)) if m.message.is_empty() => Kind::Link {
+    match &m.media {
+        None | Some(M::Empty) => plainly(&m.message),
+        Some(M::WebPage(_)) if !m.message.is_empty() => plainly(&m.message),
+        Some(media) => attached(media),
+    }
+}
+
+/// The kind of a message which has nothing but this.
+pub(crate) fn attached(media: &e::MessageMedia) -> Kind {
+    use e::MessageMedia as M;
+    match media {
+        M::Empty => Kind::Empty,
+        M::WebPage(link) => Kind::Link {
             page: page(&link.webpage),
         },
-        None | Some(M::Empty | M::WebPage(_)) => plainly(&m.message),
-        Some(M::Photo(photo)) if photo.ttl_seconds.is_some() => Kind::Once {
+        M::Photo(photo) if photo.ttl_seconds.is_some() => Kind::Once {
             of: Once::Photo,
             gone: !matches!(photo.photo, Some(e::Photo::Photo(_))),
         },
-        Some(M::Photo(_)) => Kind::Photo,
-        Some(M::Document(media)) if media.ttl_seconds.is_some() => Kind::Once {
+        M::Photo(_) => Kind::Photo,
+        M::Document(media) if media.ttl_seconds.is_some() => Kind::Once {
             of: match file(media) {
                 Kind::Voice { .. } | Kind::Audio { .. } => Once::Voice,
                 Kind::Round { .. } => Once::Round,
@@ -542,46 +585,46 @@ fn kind(m: &t::Message) -> Kind {
             },
             gone: !matches!(media.document, Some(e::Document::Document(_))),
         },
-        Some(M::Document(media)) => file(media),
-        Some(M::Geo(_)) => Kind::Location,
-        Some(M::GeoLive(_)) => Kind::LiveLocation,
-        Some(M::Venue(venue)) => Kind::Venue {
+        M::Document(media) => file(media),
+        M::Geo(_) => Kind::Location,
+        M::GeoLive(_) => Kind::LiveLocation,
+        M::Venue(venue) => Kind::Venue {
             title: short(&venue.title),
         },
-        Some(M::Contact(person)) => Kind::Contact {
+        M::Contact(person) => Kind::Contact {
             name: short(&format!("{} {}", person.first_name, person.last_name)),
         },
-        Some(M::Poll(poll)) => {
+        M::Poll(poll) => {
             let e::Poll::Poll(poll) = &poll.poll;
             Kind::Poll {
                 question: plain(&poll.question),
             }
         }
-        Some(M::ToDo(list)) => {
+        M::ToDo(list) => {
             let e::TodoList::List(list) = &list.todo;
             Kind::Checklist {
                 title: plain(&list.title),
             }
         }
-        Some(M::Dice(dice)) => Kind::Dice {
+        M::Dice(dice) => Kind::Dice {
             emoji: short(&dice.emoticon),
             value: dice.value,
         },
-        Some(M::Game(game)) => {
+        M::Game(game) => {
             let e::Game::Game(game) = &game.game;
             Kind::Game {
                 title: short(&game.title),
             }
         }
-        Some(M::Invoice(invoice)) => Kind::Invoice {
+        M::Invoice(invoice) => Kind::Invoice {
             title: short(&invoice.title),
         },
-        Some(M::Giveaway(_)) => Kind::Giveaway,
-        Some(M::GiveawayResults(_)) => Kind::GiveawayResults,
-        Some(M::VideoStream(_)) => Kind::Stream,
-        // Both returned above.
-        Some(M::PaidMedia(_) | M::Story(_)) => Kind::Unavailable,
-        Some(M::Unsupported | M::Widget(_)) => Kind::Unsupported,
+        M::Giveaway(_) => Kind::Giveaway,
+        M::GiveawayResults(_) => Kind::GiveawayResults,
+        M::VideoStream(_) => Kind::Stream,
+        M::PaidMedia(_) => Kind::Paid,
+        M::Story(_) => Kind::Story,
+        M::Unsupported | M::Widget(_) => Kind::Unsupported,
     }
 }
 
@@ -602,6 +645,7 @@ pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
         scheduled: m.out && m.from_scheduled,
         picture,
         marks: Marks::default(),
+        above: None,
         delivery: Default::default(),
     };
     (extra, text)
@@ -620,14 +664,19 @@ pub(crate) fn row(
     owner: i64,
 ) -> Result<Option<Message>, Failure> {
     let byline = names.byline(&raw, owner);
-    let (line, scheduled) = match &raw {
-        e::Message::Service(m) => (Some(service(m, Some((names, owner)))), false),
-        e::Message::Message(m) => (None, m.from_scheduled),
-        e::Message::Empty(_) => (None, false),
+    let (line, scheduled, above) = match &raw {
+        e::Message::Service(m) => (Some(service(m, Some((names, owner)))), false, None),
+        e::Message::Message(m) => {
+            let withheld = Restriction::of(m).withheld;
+            let above = headers::of(m, names, owner, byline.speaker.as_ref(), withheld);
+            (None, m.from_scheduled, above)
+        }
+        e::Message::Empty(_) => (None, false, None),
     };
     let mut row = chats::project(raw, document)?;
     if let Some(row) = &mut row {
         row.byline = byline;
+        row.extra.above = above;
         // The server does not mark own notes as outgoing.
         row.extra.scheduled |= scheduled && row.peer.0 == owner;
         if let Some(kind) = line {

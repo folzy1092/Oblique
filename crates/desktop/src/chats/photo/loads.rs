@@ -33,17 +33,24 @@ const RETRIES: [Duration; 3] = [
     Duration::from_secs(120),
 ];
 
+/// A message can show the photograph of a person as well, in another shape.
+type Key = (PhotoId, bool);
+
+fn key(picture: &Picture) -> Key {
+    (picture.id(), picture.is_face())
+}
+
 #[derive(Default)]
 pub(crate) struct Loads {
-    /// Only after a click.
+    /// Only after a click. The small photographs of people come anyway.
     pub by_hand: bool,
     frame: u64,
     /// Pictures drawn in this frame.
     places: usize,
     now: Option<Instant>,
-    photos: HashMap<PhotoId, Photo>,
+    photos: HashMap<Key, Photo>,
     /// Not shown by a chat in this frame. Another one can show them.
-    hidden: Vec<PhotoId>,
+    hidden: Vec<Key>,
     /// There is no memory for all photographs on the screen.
     crowded: bool,
     decoding: Option<Decoding>,
@@ -52,7 +59,7 @@ pub(crate) struct Loads {
 }
 
 struct Decoding {
-    photo: PhotoId,
+    photo: Key,
     file: PictureFile,
     pixels: (u32, u32),
     image: mpsc::Receiver<Option<ColorImage>>,
@@ -77,6 +84,7 @@ struct Photo {
     fits: (u32, u32),
     /// `WantedPicture::answers`.
     answers: u32,
+    /// With the number of failures before it.
     failed: Option<(PictureFailure, usize, Instant)>,
     /// The file has come and is no picture.
     unreadable: bool,
@@ -145,6 +153,9 @@ impl Photo {
     fn retry(&self) -> Option<Instant> {
         match self.failed? {
             (PictureFailure::Later, tries, at) => at.checked_add(*RETRIES.get(tries)?),
+            (PictureFailure::Wait(rest), _, at) => {
+                at.checked_add(Duration::from_secs(u64::from(rest.max(1))))
+            }
             _ => None,
         }
     }
@@ -196,6 +207,11 @@ impl Photo {
             Some((PictureFailure::Gone, ..)) => {
                 only("Виден только предпросмотр: Telegram не отдал эту фотографию.")
             }
+            Some((PictureFailure::Wait(_), ..)) => State {
+                word: Some("Позже"),
+                hint: Some("Telegram просит подождать. Потом фотография загрузится сама."),
+                ..Default::default()
+            },
             Some((PictureFailure::Later, ..)) => of(
                 Action::Again,
                 "Повторить",
@@ -221,6 +237,17 @@ impl Loads {
         return Instant::now() + self.ahead;
         #[cfg(not(test))]
         Instant::now()
+    }
+
+    #[cfg(all(test, feature = "lab"))]
+    pub fn drawn(&self) -> usize {
+        self.photos.len()
+    }
+
+    /// How many answers have come.
+    #[cfg(all(test, feature = "lab"))]
+    pub fn answered(&self) -> u32 {
+        self.photos.values().map(|photo| photo.answers).sum()
     }
 
     /// Once before anything is drawn.
@@ -298,7 +325,7 @@ impl Loads {
         let place = self.places;
         self.places += 1;
         let (frame, by_hand, crowded) = (self.frame, self.by_hand, self.crowded);
-        let photo = self.photos.entry(picture.id()).or_insert_with(|| Photo {
+        let photo = self.photos.entry(key(picture)).or_insert_with(|| Photo {
             picture: Arc::downgrade(picture),
             peer,
             message,
@@ -344,7 +371,7 @@ impl Loads {
         row: (PeerId, MessageId),
         action: Action,
     ) {
-        let Some(photo) = self.photos.get_mut(&photo) else {
+        let Some(photo) = self.photos.get_mut(&(photo, false)) else {
             return;
         };
         match action {
@@ -360,7 +387,7 @@ impl Loads {
     /// Hidden by the streamer mode. Not even a texture stays, unless another
     /// chat shows it.
     pub(in crate::chats) fn hide(&mut self, picture: &Picture) {
-        self.hidden.push(picture.id());
+        self.hidden.push(key(picture));
     }
 
     /// After the chats have been drawn: what the worker shall load now.
@@ -375,13 +402,13 @@ impl Loads {
         let now = self.now.unwrap_or_else(|| self.clock());
         let mut soon = None;
         let mut list = Vec::new();
-        for photo in self.photos.values() {
+        for ((_, face), photo) in &self.photos {
             if photo.frame != self.frame
                 || photo.sharp()
                 || photo.has_bytes()
                 || !photo.plain
                 || photo.unreadable
-                || self.by_hand && !photo.asked
+                || self.by_hand && !photo.asked && !face
             {
                 continue;
             }
@@ -410,14 +437,18 @@ impl Loads {
                     file,
                     answers: photo.answers,
                 };
-                list.push((photo.place, want));
+                list.push(((*face, photo.place), want));
             }
         }
         if let Some(rest) = soon {
             ctx.request_repaint_after(rest);
         }
-        // The newest message is the lowest one, and it goes first.
-        list.sort_by_key(|(place, _)| std::cmp::Reverse(*place));
+        // The newest message is the lowest one, and it goes first. The lists
+        // with people are read from the top, and after the messages.
+        list.sort_by_key(|((face, place), _)| match face {
+            true => (1, *place),
+            false => (0, usize::MAX - place),
+        });
         list.into_iter().map(|(_, want)| want).collect()
     }
 
@@ -429,7 +460,11 @@ impl Loads {
         result: Result<LoadedPicture, PictureFailure>,
     ) {
         let now = self.clock();
-        let Some(photo) = self.photos.get_mut(&id).filter(|p| p.alive()) else {
+        let Some(photo) = self
+            .photos
+            .get_mut(&(id, file.is_face()))
+            .filter(|p| p.alive())
+        else {
             return;
         };
         photo.answers = photo.answers.wrapping_add(1);
@@ -439,7 +474,12 @@ impl Loads {
                 photo.bytes = Some((file, Arc::new(loaded.take())));
             }
             Err(failure) => {
-                let tries = photo.failed.map_or(0, |(_, tries, _)| tries + 1);
+                // A demanded wait is no failure of this picture.
+                let tries = match photo.failed {
+                    Some((PictureFailure::Wait(_), tries, _)) => tries,
+                    Some((_, tries, _)) => tries + 1,
+                    None => 0,
+                };
                 photo.failed = Some((failure, tries, now));
             }
         }
@@ -460,7 +500,7 @@ impl Loads {
         let Some((id, need)) = next.and_then(|p| {
             let need = p.pixels.0 as usize * p.pixels.1 as usize * 4;
             Some((
-                p.picture.upgrade()?.id(),
+                key(&*p.picture.upgrade()?),
                 need.saturating_sub(p.texture_bytes()),
             ))
         }) else {

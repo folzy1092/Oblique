@@ -21,6 +21,7 @@ pub(super) fn handle(
         shown: actor.shown.clone(),
         wanted: Default::default(),
         link: actor.link.clone(),
+        closed: Default::default(),
         clock: Default::default(),
         cancelling: std::sync::atomic::AtomicUsize::new(0),
         events,
@@ -154,21 +155,26 @@ async fn cancellation_hides_a_queued_qr_image_even_after_an_older_offline_event(
 
 #[tokio::test]
 async fn flood_wait_during_request_cancel_code_or_verification_survives_reconnect() {
-    for limited_rpc in [
+    // With a full disk only the worker remembers the wait.
+    for (limited_rpc, full) in [
         f::auth::SendCode::CONSTRUCTOR_ID,
         f::auth::CancelCode::CONSTRUCTOR_ID,
         f::users::GetUsers::CONSTRUCTOR_ID,
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|rpc| [(rpc, false), (rpc, true)])
+    {
         let during_cancel_code = limited_rpc == f::auth::CancelCode::CONSTRUCTOR_ID;
         let vault = Arc::new(TestVault::default());
         let (actor, events) = account(vault.clone());
         let (mut client, commands) = handle(&actor, events);
         let login = actor.login.clone();
+        let disk = vault.clone();
         let mut opened = false;
         let worker = actor.run_with_transport(commands, move |session, _, _| {
             assert!(!opened, "reconnected while rate limited");
             opened = true;
-            let login = login.clone();
+            let (login, disk) = (login.clone(), disk.clone());
             Wire::fixture_active(
                 session,
                 Box::new(move |bytes| {
@@ -190,6 +196,7 @@ async fn flood_wait_during_request_cancel_code_or_verification_survives_reconnec
                         });
                         return Ok(accepted.to_bytes());
                     }
+                    disk.reject.store(full, Ordering::Relaxed);
                     if !during_cancel_code {
                         login.cancel().unwrap();
                     }
@@ -451,3 +458,52 @@ async fn shutdown_or_drop_during_a_ready_login_reply_prevents_publication() {
     }
 }
 mod reconnect;
+
+/// Telegram demands a wait at the sign-in, and the disk is full.
+#[tokio::test]
+async fn a_wait_at_the_sign_in_is_kept_on_a_full_disk() {
+    for full in [false, true] {
+        let vault = Arc::new(TestVault::default());
+        let (actor, events) = account(vault.clone());
+        let (mut client, commands) = handle(&actor, events);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let worker = actor.run_with_transport(commands, move |session, _, _| {
+            let count = count.clone();
+            Wire::fixture_active(
+                session,
+                Box::new(move |bytes| {
+                    let id = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                    assert_eq!(id, f::auth::SendCode::CONSTRUCTOR_ID);
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Err(RpcFailure::Other(Failure::FloodWait(3600)))
+                }),
+            )
+        });
+        let seen = asked.clone();
+        let ui = async move {
+            let scope = client.scope();
+            expect_auth(&mut client, Auth::Offline).await;
+            for attempt in 0..3 {
+                let _ = client.submit(scope, Command::Connect);
+                for _ in 0..200 {
+                    tokio::task::yield_now().await;
+                }
+                if attempt == 0 {
+                    vault.reject.store(full, Ordering::Relaxed);
+                }
+                let _ = client.submit(scope, Command::RequestCode("00000".into()));
+                for _ in 0..200 {
+                    tokio::task::yield_now().await;
+                }
+                let mut waits = 0;
+                while let Ok(Some(event)) = client.poll_scoped(scope) {
+                    waits += u32::from(matches!(event, Event::Failed(Failure::FloodWait(_))));
+                }
+                assert!(waits > 0, "full disk {full}, attempt {attempt}");
+            }
+        };
+        exercise(worker, ui).await;
+        assert_eq!(seen.load(Ordering::Relaxed), 1, "full disk {full}");
+    }
+}

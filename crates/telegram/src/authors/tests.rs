@@ -2,18 +2,18 @@
 use super::*;
 use grammers_client::tl::{Deserializable, Serializable};
 
-const OWNER: i64 = 42;
+pub(crate) const OWNER: i64 = 42;
 
-fn user(id: i64) -> e::Peer {
+pub(crate) fn user(id: i64) -> e::Peer {
     t::PeerUser { user_id: id }.into()
 }
 
-fn supergroup(id: i64) -> e::Peer {
+pub(crate) fn supergroup(id: i64) -> e::Peer {
     t::PeerChannel { channel_id: id }.into()
 }
 
 /// A message with no optional fields.
-fn text(peer: e::Peer) -> t::Message {
+pub(crate) fn text(peer: e::Peer) -> t::Message {
     let mut bare = vec![0; 8];
     bare.extend_from_slice(&7i32.to_le_bytes());
     bare.extend_from_slice(&peer.to_bytes());
@@ -22,13 +22,13 @@ fn text(peer: e::Peer) -> t::Message {
     t::Message::from_bytes(&bare).unwrap()
 }
 
-fn header() -> t::MessageFwdHeader {
+pub(crate) fn header() -> t::MessageFwdHeader {
     let mut bare = vec![0; 4];
     bare.extend_from_slice(&5i32.to_le_bytes());
     t::MessageFwdHeader::from_bytes(&bare).unwrap()
 }
 
-fn person(id: i64, first: &str, last: &str) -> e::User {
+pub(crate) fn person(id: i64, first: &str, last: &str) -> e::User {
     let mut bare = vec![0; 8];
     bare.extend_from_slice(&id.to_le_bytes());
     let mut user = t::User::from_bytes(&bare).unwrap();
@@ -368,7 +368,7 @@ fn only_the_confirmed_message_completes_a_sent_row() {
     assert_eq!((date, quick), (456, byline));
 }
 
-fn channel(id: i64, title: &str, profiles: bool) -> t::Channel {
+pub(crate) fn channel(id: i64, title: &str, profiles: bool) -> t::Channel {
     let mut bare = vec![0; 8];
     bare.extend_from_slice(&id.to_le_bytes());
     bare.extend_from_slice(&title.to_owned().to_bytes());
@@ -594,5 +594,66 @@ fn a_waiting_service_line_has_the_names_of_its_packet_only() {
     for id in 2..2 + 2 * WAITING as i32 {
         names.arrived(&packet(id, vec![]));
         assert!(names.packets.len() <= WAITING);
+    }
+}
+
+/// HistoryItem::toPreview, the name before the line in the chat list.
+#[test]
+fn the_list_names_whoever_wrote_the_last_message_of_a_group() {
+    let mut names = Names::default();
+    let people = [
+        person(6, " Анна Мария ", "Ильина"),
+        person(7, "", "Ильин"),
+        person(OWNER, "Я", "Сам"),
+    ];
+    names.learn(&people, &[]);
+    let brief = |m: &t::Message| {
+        let row = row(&names, m);
+        let who = match (row.brief, row.speaker) {
+            (Brief::Nobody, _) => crate::Who::Nobody,
+            (Brief::You, _) => crate::Who::You,
+            (Brief::Speaker(first), author) => crate::Who::Person(author.unwrap().name, first),
+        };
+        who.name().map(str::to_owned)
+    };
+    let mut m = text(supergroup(9));
+    for (id, wanted) in [
+        (6, Some("Анна Мария")),
+        (7, Some("Ильин")),
+        (8, None),
+        (OWNER, Some("Вы")),
+    ] {
+        m.from_id = Some(user(id));
+        m.out = id == OWNER;
+        assert_eq!(brief(&m).as_deref(), wanted, "{id}");
+    }
+    // A post, and a chat with one person.
+    m.post = true;
+    assert_eq!(brief(&m), None);
+    let mut m = text(user(6));
+    assert_eq!(brief(&m), None);
+    m.out = true;
+    assert_eq!(brief(&m), None);
+    // Saved Messages name the origin of a forward.
+    let mut m = text(user(OWNER));
+    assert_eq!(brief(&m), None);
+    let mut origin = header();
+    origin.from_id = Some(user(6));
+    m.fwd_from = Some(origin.into());
+    assert_eq!(brief(&m).as_deref(), Some("Анна Мария"));
+    let mut hidden = header();
+    hidden.from_name = Some("Пётр Ильин".into());
+    m.fwd_from = Some(hidden.into());
+    assert_eq!(brief(&m).as_deref(), Some("Пётр Ильин"));
+}
+
+#[test]
+fn a_new_first_name_counts_even_if_the_whole_name_stays() {
+    let mut names = Names::default();
+    let mut m = text(supergroup(9));
+    m.from_id = Some(user(6));
+    for (first, last, bytes) in [("Ann Mary", "Lee", 8), ("Ann", "Mary Lee", 3)] {
+        names.learn(&[person(6, first, last)], &[]);
+        assert_eq!(row(&names, &m).brief, Brief::Speaker(bytes));
     }
 }

@@ -197,6 +197,7 @@ impl Desk {
                 ..
             } => {
                 self.notices.forget(*peer);
+                self.count.before.retain(|(left, ..)| left != peer);
                 return None;
             }
             tg::Event::Elsewhere(date) => {
@@ -215,6 +216,7 @@ impl Desk {
         Some(Arrival {
             peer,
             id,
+            date: message.date,
             content: policy::content(message),
             call: Call {
                 silent: news.silent,

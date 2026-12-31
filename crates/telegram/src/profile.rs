@@ -2,14 +2,15 @@
 //! Read-only details about the open chat, and when its person was last seen
 //! (OB-PROFILE-01).
 //!
-//! Details are read once per explicit request. Presence comes only from people
+//! Details are read once per explicit request, and those of a person also once
+//! when the chat is opened (`sharing.rs`). Presence comes only from people
 //! Telegram has already sent and from live updates. Nothing here is persisted
 //! or logged: phone numbers, descriptions and visits are personal data.
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Weak;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use grammers_client::tl::{enums as e, functions as f, types as t};
 use grammers_session::types::{PeerInfo, PeerKind, PeerRef};
@@ -30,6 +31,11 @@ const MAX_USERNAME: usize = 64;
 pub(crate) const MAX_WATCHED: usize = 40_000;
 /// The worker does nothing else meanwhile. Forwarding has the same limit.
 const LIMIT: Duration = Duration::from_secs(12);
+/// For a record which only the program wants.
+pub(crate) const QUIET_LIMIT: Duration = Duration::from_secs(4);
+/// The messages of an opened chat go first, and nobody stays in a chat which is
+/// only passed on the way to another one.
+const OPENED: Duration = Duration::from_millis(300);
 
 /// The server's answer about one chat. `None` always means "not told".
 pub struct Profile {
@@ -193,6 +199,10 @@ pub(crate) type Shown = [Option<PeerId>; 2];
 pub(crate) struct Loaded {
     people: HashMap<i64, Visit>,
     pub(crate) shown: watch::Receiver<Shown>,
+    /// When the window has last changed `shown`.
+    since: Instant,
+    /// Shown people whose records have been asked for.
+    pub(crate) asked: HashSet<PeerId>,
     packets: u64,
     /// The packet the next batch was made from. A recovered one has none.
     pub(crate) live: Option<Packet>,
@@ -203,6 +213,8 @@ impl Loaded {
         Self {
             people: HashMap::new(),
             shown: shown.subscribe(),
+            since: Instant::now(),
+            asked: HashSet::new(),
             packets: 0,
             live: None,
         }
@@ -233,7 +245,21 @@ impl Loaded {
     /// What the window does not know yet about the chats it shows now.
     pub(crate) fn unseen(&mut self) -> Option<Event> {
         let shown = *self.shown.borrow_and_update();
+        self.since = Instant::now();
+        self.asked.retain(|peer| shown.contains(&Some(*peer)));
         self.report(shown.into_iter().flatten().map(|peer| peer.0))
+    }
+
+    /// The next shown person of whom only a full record can tell more. The
+    /// messages of the chat are asked for first.
+    pub(crate) fn unread(&self, known: impl Fn(PeerId) -> bool) -> Option<(PeerId, Instant)> {
+        // Such a change comes first, and its time begins with it.
+        if self.shown.has_changed().unwrap_or(true) {
+            return None;
+        }
+        let mut shown = self.shown.borrow().into_iter().flatten();
+        let peer = shown.find(|peer| peer.0 > 0 && !self.asked.contains(peer) && !known(*peer))?;
+        Some((peer, self.since + OPENED))
     }
 
     /// `waiting` is the number of packets received before this answer, but not
@@ -403,6 +429,7 @@ async fn load(wire: &Wire, peer: PeerId, ticket: &Weak<()>) -> Result<Profile, F
                 return Err(Failure::Unsupported);
             }
             wire.keep_statuses(std::slice::from_ref(&user));
+            wire.faces.learn(std::slice::from_ref(&user), &[]);
             wire.sharing.full(&info);
             match user {
                 e::User::User(user) if !user.min => person(peer, owner, info, user),

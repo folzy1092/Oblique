@@ -265,6 +265,7 @@ fn approval_is_single_use_and_bound_to_revision_reply_chat_and_scope() {
     m.ingest(
         m.scope,
         Event::Pending {
+            reply_to: None,
             options: Default::default(),
             request: Some(2),
             peer: B,
@@ -292,6 +293,7 @@ fn stage_last_send(m: &mut Model) {
     m.ingest(
         m.scope,
         Event::Pending {
+            reply_to: None,
             options: Default::default(),
             peer,
             request: Some(request),

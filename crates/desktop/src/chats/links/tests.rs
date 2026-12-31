@@ -393,6 +393,10 @@ fn the_keyboard_opens_spoilers_first_and_links_then() {
     s.key(egui::Key::Enter);
     assert!(s.m.links.question.is_none() && s.chosen().is_empty());
     assert!(s.m.links.uncovered(&s.m.timelines[&PEER].rows[0]));
+    // Too soon: nobody can have read the address.
+    s.key(egui::Key::Enter);
+    assert!(s.m.links.question.is_none());
+    s.time += 1.;
     s.key(egui::Key::Enter);
     s.rest();
     assert_eq!(s.m.links.question.as_ref().unwrap().links.len(), 2);

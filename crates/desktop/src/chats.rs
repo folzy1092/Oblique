@@ -1,12 +1,15 @@
+mod above;
 mod bubbles;
 mod calls;
 mod chat_menu;
 pub(crate) mod content;
+pub(crate) mod corner;
 mod details;
 pub(crate) use details::forget_filter;
 mod dialog_mute;
 mod double_click;
 pub(crate) mod emoji;
+pub(crate) mod faces;
 mod filters;
 mod find;
 pub(crate) mod forward;
@@ -31,12 +34,13 @@ pub(crate) mod schedule;
 pub(crate) mod shot;
 pub(crate) mod typing;
 mod unread_mark;
+mod when;
 
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
 use crate::heights;
 use crate::model::renewal::{self, UNTOLD};
-use crate::model::{DialogPage, Model, held::OFFLINE, text_prefix};
+use crate::model::{DialogPage, Model, answered::Original, held::OFFLINE, text_prefix};
 use crate::profile::Settings;
 use crate::streamer;
 use crate::theme::{Hover, Palette};
@@ -44,7 +48,8 @@ use eframe::egui::{
     self, Align, Align2, Button, Color32, FontId, Frame, Layout, Panel, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
 };
-use oblique_telegram::{Command, MessageLink, PeerId};
+use faces::Album;
+use oblique_telegram::{Command, MessageId, MessageLink, PeerId, Scope};
 use std::borrow::Cow;
 
 pub enum Route {
@@ -675,6 +680,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let mut menu: Option<(PeerId, egui::Popup<'static>)> = None;
     let n = m.filtered.len();
     let mut mutes = dialog_mute::Badges::new(&m.clock);
+    let times = when::Times::new(mutes.now());
     let rows = n + usize::from(page != DialogPage::End);
     let salt = crate::folder_view::ScrollSalt {
         scope: m.scope,
@@ -799,13 +805,13 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     let x = if s.theme.hide_avatars {
                         r.left() + 11.
                     } else {
-                        if hide.avatar {
-                            streamer::avatar(ui, center, radius, p);
-                        } else if hide.name {
-                            avatar(ui, center, radius, d.peer, "", p);
-                        } else {
-                            avatar(ui, center, radius, d.peer, &d.title, p);
-                        }
+                        let who = (d.peer, &*d.title);
+                        Album::new(&m.faces, &mut m.loads, &mut m.previews, p).avatar(
+                            ui,
+                            (center, radius),
+                            who,
+                            hide,
+                        );
                         center.x + radius + 11.
                     };
                     let mut painter = ui.painter_at(Rect::from_min_max(
@@ -818,27 +824,34 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         streamer::line(&painter, pos2(x, center.y + 12.), 0.66, p.muted);
                         continue;
                     }
-                    if pinned {
-                        ui.painter().circle_filled(
-                            pos2(r.right() - 19., center.y - 11.),
-                            3.,
-                            p.primary,
-                        );
-                    }
                     let mut preview_clip = painter.clip_rect();
+                    // Without a line the message itself is not known.
+                    let end = pos2(r.right() - 10., center.y - 10.);
+                    let end = if d.preview.is_empty() {
+                        end.x
+                    } else {
+                        times.paint(&painter, end, &d.head, &p)
+                    };
+                    let mut upper = preview_clip;
+                    upper.max.x = end;
+                    painter.shrink_clip_rect(upper);
                     if ui.is_rect_visible(r)
                         && let Some(until) = mutes
                             .now()
                             .and_then(|now| m.dialog_muted_until(d.peer, now))
                     {
-                        mutes.paint(ui, &response, pinned, p.muted, until, &mut painter);
+                        mutes.paint(ui, &response, end, p.muted, until, &mut painter);
                     }
                     if let Some(label) =
                         crate::model::unread_label(d, s.theme.disable_number_rounding)
                     {
                         let right = unread_mark::paint(ui, &response, &p, label);
                         preview_clip.max.x = preview_clip.max.x.min(right);
-                        painter.shrink_clip_rect(preview_clip);
+                    } else if pinned {
+                        // The number of new messages takes this place.
+                        let pin = pos2(r.right() - 16., center.y + 12.);
+                        ui.painter().circle_filled(pin, 3., p.primary);
+                        preview_clip.max.x = preview_clip.max.x.min(pin.x - 9.);
                     }
                     if hide.name {
                         streamer::line(&painter, pos2(x, center.y - 10.), 0.6, p.muted);
@@ -867,12 +880,21 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     } else {
                         preview_line(draft.unwrap_or(&d.preview), draft.is_some())
                     };
+                    let mut line = pos2(x, center.y + 12.);
+                    let message = !preparing && !m.guard.transient(d.peer) && draft.is_none();
+                    if message && !d.preview.is_empty() && !p.streamer.names() {
+                        line = when::paint_name(&painter, line, &d.head, &p);
+                    }
                     painter.text(
-                        pos2(x, center.y + 12.),
+                        line,
                         Align2::LEFT_CENTER,
                         preview,
                         FontId::proportional(14.),
-                        if draft.is_some() { p.primary } else { p.muted },
+                        if draft.is_some() {
+                            p.list_accent
+                        } else {
+                            p.muted
+                        },
                     );
                 }
             },
@@ -1060,6 +1082,98 @@ pub(crate) fn may_copy(m: &Model, peer: PeerId) -> bool {
         && !m.closed_sharing.contains(&peer)
 }
 
+/// Search navigation is local and passive. The row is highlighted for a moment.
+fn show_row(
+    ctx: &egui::Context,
+    t: &mut crate::model::Timeline,
+    scope: Scope,
+    peer: PeerId,
+    id: MessageId,
+) {
+    t.passive = true;
+    t.leave_context();
+    t.begin_at(id);
+    let end = ctx.input(|i| i.time) + 2.0;
+    ctx.data_mut(|d| d.insert_temp(found_row(scope, peer), (id.0, end)));
+    ctx.request_repaint();
+}
+
+fn header_click() -> egui::Id {
+    egui::Id::unique("history-header-click")
+}
+
+/// Where a series of quick clicks has begun.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Series {
+    Header,
+    /// Each of them is a step of its own there.
+    Corner,
+}
+
+fn moved_by_click(ui: &Ui, series: Series) {
+    let now = ui.input(|i| i.time);
+    ui.data_mut(|d| d.insert_temp(header_click(), (now, series)));
+}
+
+/// A click on a header can move the history. The second click of the same
+/// gesture would then hit whatever is under the pointer now.
+fn header_echo(ui: &Ui) -> Option<Series> {
+    let now = ui.input(|i| i.time);
+    let last = ui.data(|d| d.get_temp::<(f64, Series)>(header_click()));
+    let delay = ui.options(|o| o.input_options.max_double_click_delay);
+    let (_, series) = last.filter(|(at, _)| now - at < delay)?;
+    // An impatient person clicks more than twice.
+    if ui.input(|i| i.pointer.primary_clicked()) {
+        moved_by_click(ui, series);
+    }
+    Some(series)
+}
+
+fn found_row(scope: Scope, peer: PeerId) -> egui::Id {
+    egui::Id::unique(("found-row", scope, peer))
+}
+
+/// The title of a direct chat, which is the name of the other person.
+fn person(m: &Model, peer: PeerId) -> String {
+    let dialog = m.dialog(peer).filter(|_| peer.0 > 0);
+    dialog.map(|d| d.title.clone()).unwrap_or_default()
+}
+
+/// The answered message in one line.
+fn reply_line(m: &Model, peer: PeerId, id: MessageId, p: &Palette) -> Option<String> {
+    let group = m.dialog(peer).and_then(|d| d.group.as_deref());
+    let title = person(m, peer);
+    let view = above::View {
+        title: &title,
+        hide_text: p.streamer.elsewhere(peer, group).text,
+        palette: p,
+    };
+    let original = m.timelines.get(&peer)?.original(id);
+    Some(view.original(original).whole())
+}
+
+/// A person has chosen the header of an answer.
+fn show_answered(
+    ctx: &egui::Context,
+    m: &mut Model,
+    peer: PeerId,
+    (answer, id): (MessageId, MessageId),
+    room: corner::Room,
+) {
+    let Some(t) = m.timelines.get_mut(&peer) else {
+        return;
+    };
+    if t.has(id) {
+        t.leave_answer(answer, id, room);
+        show_row(ctx, t, m.scope, peer, id);
+    } else if matches!(t.original(id), Original::Gone(_)) {
+        m.say(crate::model::answered::GONE);
+    } else {
+        m.find(peer, crate::model::Find::Answered(id));
+        ctx.request_repaint();
+    }
+}
+
 fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::theme::Theme) {
     if m.group_unavailable(peer) {
         ui.centered_and_justified(|ui| {
@@ -1078,7 +1192,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     // A public link names the chat.
     let link = (!hide.name && !hide.text)
         .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
-    let read = dialog.filter(|d| d.unread > 0).map(|d| d.read_inbox_max_id);
+    let unread = dialog.filter(|d| d.unread > 0);
+    let read = unread.map(|d| d.read_inbox_max_id);
+    let count = unread.and_then(|d| crate::model::unread_label(d, theme.disable_number_rounding));
+    let title = person(m, peer);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
     let waits = match (online, untold) {
         (false, _) => older::Waits::Connection,
@@ -1094,10 +1211,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
-    let highlight = egui::Id::unique(("found-row", m.scope, peer));
+    let now = ui.input(|i| i.time);
+    let series = header_echo(ui);
+    let echo = series.is_some();
     let mut jump = None;
-    if chat_keys::search_open(ui.ctx(), m.scope, peer) {
-        t.passive = true;
+    if chat_keys::search_open(ui.ctx(), m.scope, peer) || t.search.answered() {
+        t.passive = !t.returns.arriving;
         match find::panel(ui, t, m.scope, peer, p, can_copy, hide.text) {
             Some(find::Pick::Jump(id)) => jump = Some(id),
             Some(find::Pick::Request(action)) => {
@@ -1124,19 +1243,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         // below still decides whether the chat may become active for reads.
         t.cancel_saved_anchor();
     }
-    // Search navigation is local and passive. Never insert sparse server
-    // results into the continuous history or acknowledge unseen messages.
-    let now = ui.input(|i| i.time);
+    // Never insert sparse server results into the continuous history or
+    // acknowledge unseen messages.
     if let Some(id) = jump {
-        t.passive = true;
         t.reset_search();
-        t.begin_at(id);
         chat_keys::show_search(ui.ctx(), m.scope, peer, false);
-        ui.data_mut(|d| d.insert_temp(highlight, (id.0, now + 2.0)));
-        ui.ctx().request_repaint();
+        show_row(ui.ctx(), t, m.scope, peer, id);
     }
     let highlighted = ui
-        .data(|d| d.get_temp::<(i32, f64)>(highlight))
+        .data(|d| d.get_temp::<(i32, f64)>(found_row(m.scope, peer)))
         .filter(|(_, end)| *end > now)
         .map(|(id, end)| {
             ui.ctx()
@@ -1168,6 +1283,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let links_seen = m.links.seen(ui.ctx());
     let mut uncover = None;
     let mut snapshot = None;
+    let mut answered = None;
+    let mut wanted = Vec::new();
+    let chosen = |response: &egui::Response| {
+        response.clicked() && !(echo && response.interact_pointer_pos().is_some())
+    };
     let width = ui.available_width();
     // MawGram 005e8da8, ui/chat/chat.style msgMaxWidth. The history
     // renders text, without the wide-post and media layout exceptions.
@@ -1193,15 +1313,17 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     if renews && missed.is_none() {
         ui.ctx().request_repaint_after(renewal::SOON);
     }
+    let first_unread = read.and_then(|read| markers::first_unread(&t.rows, read, t.end));
     let rows = row::Rows {
         peer,
         reactions: direct,
         hide_text: hide.text,
+        title: &title,
         width,
         bubble_width,
         markers: markers::Markers {
             complete: t.end,
-            unread: read.and_then(|read| markers::first_unread(&t.rows, read, t.end)),
+            unread: first_unread,
             missed,
             zone: &zone,
             palette: p,
@@ -1292,6 +1414,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 veiled,
                 heading,
                 name,
+                above,
                 text,
                 open,
                 text_top,
@@ -1352,12 +1475,14 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if message.counts() && !t.restore {
                 last = Some(message.id);
             }
+            wanted.extend(message.extra.answers());
             let place = picture.map(|rect| rect.translate(bubble.min.to_vec2()));
             let (mut sharp, mut state) = (None, photo::State::default());
             if let (Some(rect), Some(picture)) = (place, photo::of(message)) {
                 if veiled {
                     m.loads.hide(picture);
-                } else {
+                } else if rect.intersect(visible).is_positive() {
+                    // Not while only its long caption is on the screen.
                     let row = (peer, message.id);
                     (sharp, state) = m.loads.draw(ui.ctx(), row, picture, rect.size());
                 }
@@ -1374,6 +1499,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     "Скрытое сообщение".to_owned()
                 } else {
                     content::label(message, open)
+                };
+                let origin = above::View {
+                    title: &title,
+                    hide_text: hide.text,
+                    palette: &p,
+                };
+                let text = match origin.origin(message) {
+                    Some((name, before)) => format!("{before}{name}\n{text}"),
+                    None => text,
                 };
                 let text = match (state.word, state.hint) {
                     (Some(word), Some(hint)) => format!("{text}. {word}. {hint}"),
@@ -1399,7 +1533,29 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     label,
                 )
             });
-            let hovered = response.hovered();
+            let below_name = bubble.top() + 9. + name.as_ref().map_or(0., |name| name.size().y);
+            let header = above
+                .as_ref()
+                .and_then(|above| above.link(bubble, below_name));
+            let header = header.map(|link| {
+                let id = ui.scope_id().with(("answered", m.scope, peer, message.id));
+                // Nothing can be opened from here, so the keyboard passes it by.
+                let (sense, role) = match link.to {
+                    Some(_) => (Sense::click(), egui::Role::Button),
+                    None => (Sense::CLICK, egui::Role::Label),
+                };
+                let header = ui.interact(link.rect, id, sense);
+                header.widget_info(|| egui::WidgetInfo::labeled(role, true, link.label));
+                if chosen(&header) && !menu {
+                    moved_by_click(ui, Series::Header);
+                    answered = link.to.map(|to| (message.id, to));
+                }
+                match link.to {
+                    Some(_) => header.on_hover_cursor(egui::CursorIcon::PointingHand),
+                    None => header.on_hover_text("Открыть это сообщение отсюда нельзя."),
+                }
+            });
+            let hovered = response.hovered() || header.as_ref().is_some_and(|h| h.hovered());
             let words = !service && (picture.is_none() || !message.text.is_empty());
             let origin = bubble.min + vec2(13., text_top);
             let spot_at = |at: Option<egui::Pos2>| {
@@ -1411,7 +1567,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             // What is pressed belongs to the link and not to its message.
-            let pressed_spot = if response.clicked() {
+            let pressed_spot = if chosen(&response) {
                 spot_at(response.interact_pointer_pos())
             } else {
                 None
@@ -1426,16 +1582,22 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 Some(rich_text::Spot::Link(_)) => (),
                 Some(rich_text::Spot::Spoiler) => uncover = Some(message.id),
                 // From the keyboard there is no point in the text.
-                None if response.clicked()
+                None if chosen(&response)
                     && !taken
                     && !veiled
                     && response.interact_pointer_pos().is_none()
                     && state.action.is_none()
                     && message.document.is_none() =>
                 {
-                    if message.extra.marks.has_spoiler() && !open {
+                    // A key which is held goes on pressing.
+                    let held = ui.input(|i| {
+                        let held = |e: &egui::Event| matches!(e, egui::Event::Key { repeat, .. } if *repeat);
+                        i.events.iter().any(held)
+                    });
+                    let spoiler = message.extra.marks.has_spoiler() && !open;
+                    if spoiler && !held {
                         uncover = Some(message.id);
-                    } else if links::has_links(message) {
+                    } else if links_seen && !held && links::has_links(message) {
                         link_press = Some((message.id, None));
                     }
                 }
@@ -1467,7 +1629,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             }
             if let Some(file) = &message.document
                 && !hide.text
-                && response.clicked()
+                && chosen(&response)
                 && !taken
             {
                 save = Some(file.clone());
@@ -1475,14 +1637,19 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if can_copy
                 && !hide.text
                 && message.text_kind == oblique_telegram::TextKind::Poll
-                && response.clicked()
+                && chosen(&response)
             {
                 open_poll = Some(message.id);
             }
             // The menu stays open while the pointer goes away from the link.
             let below = response.id.with("link");
-            if response.secondary_clicked() {
-                let link = match spot_at(response.interact_pointer_pos()) {
+            // A header belongs to its message, also for the menu.
+            let whole = match &header {
+                Some(header) => response.union(header.clone()),
+                None => response.clone(),
+            };
+            if whole.secondary_clicked() {
+                let link = match spot_at(whole.interact_pointer_pos()) {
                     Some(rich_text::Spot::Link(index)) => {
                         links::Link::number(message, index).map(|link| (index, link.address))
                     }
@@ -1490,7 +1657,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 };
                 ui.data_mut(|data| data.insert_temp(below, link));
             }
-            response.context_menu(|ui| {
+            whole.context_menu(|ui| {
                 let under = ui.data(|data| data.get_temp::<Option<(usize, String)>>(below));
                 if !veiled
                     && let Some((index, chosen)) = under.flatten()
@@ -1587,13 +1754,14 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 .zip(pressed)
                 .is_none_or(|(rect, at)| rect.contains(at));
             if let Some(action) = state.action
-                && response.clicked()
+                && chosen(&response)
                 && on_picture
                 && !menu
                 && let Some(picture) = photo::of(message)
             {
                 press = Some((picture.id(), (peer, message.id), action));
-            } else if response.clicked_by(egui::PointerButton::Primary)
+            } else if chosen(&response)
+                && response.clicked_by(egui::PointerButton::Primary)
                 && !taken
                 && message.text_kind != oblique_telegram::TextKind::Poll
             {
@@ -1637,6 +1805,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if let Some(name) = name {
                 painter.galley(bubble.min + vec2(13., 9.), name, colors.text);
             }
+            if let Some(above) = above {
+                let focused = header.is_some_and(|header| header.has_focus());
+                above.paint(&painter, bubble, below_name, colors, focused);
+            }
             if words && veiled {
                 streamer::lines(&painter, origin, &text.galley, colors.text);
             } else if words {
@@ -1671,12 +1843,59 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             t.anchor = visible;
         }
     }
+    let view = corner::View {
+        id: egui::Id::unique(("history-corner", m.scope, peer)),
+        area: scroll.inner_rect,
+        y,
+        content: scroll.content_size.y,
+        unread: first_unread,
+        count: count.as_deref(),
+        width: bubble_width,
+        deaf: series == Some(Series::Header) || menu,
+    };
+    let room = corner::Room {
+        width: bubble_width,
+        height: view.area.height(),
+    };
+    t.returns.arriving &= t.restore;
+    if let Some(way) = corner::show(ui, t, &view, &p) {
+        match way {
+            corner::Way::Back(back) => {
+                show_row(ui.ctx(), t, m.scope, peer, back.answer);
+                t.go_back(back, room);
+            }
+            corner::Way::Unread(id) => {
+                t.leave_context();
+                t.begin_at(id);
+            }
+            corner::Way::End => {
+                t.leave_context();
+                t.go_to_end();
+            }
+        }
+        // Whoever asks for the new messages reads them.
+        t.activate_history();
+        t.returns.arriving = true;
+        // Another row can lie under the pointer now.
+        moved_by_click(ui, Series::Corner);
+        ui.ctx().request_repaint();
+    }
     let older = older::wanted(ui, t, &scroll, wheel);
     if older {
         m.request_history(peer);
     }
     if let Some(id) = reply {
         m.replies.insert(peer, id);
+    }
+    if let Some(way) = answered {
+        show_answered(ui.ctx(), m, peer, way, room);
+    }
+    wanted.extend(m.replies.get(&peer));
+    wanted.extend(m.send_requested.get(&peer).and_then(|sent| sent.reply));
+    let waiting = m.pending.iter().filter(|item| item.peer == peer);
+    wanted.extend(waiting.filter_map(|item| item.reply_to));
+    if let Some(wait) = m.want_answered(peer, wanted.into_iter()) {
+        ui.ctx().request_repaint_after(wait);
     }
     if let Some(id) = open_poll {
         poll::begin(m, peer, id);
@@ -1920,12 +2139,21 @@ fn pane(
         .frame(frame)
         .show(ui, |ui| {
             let top = ui.available_rect_before_wrap().top();
-            if let Some(reply) = m.replies.get(&peer).copied() {
-                ui.horizontal(|ui| {
-                    ui.label(format!("Ответ на сообщение №{}", reply.0));
+            if let Some(line) = m
+                .replies
+                .get(&peer)
+                .and_then(|id| reply_line(m, peer, *id, &p))
+            {
+                let row = Layout::right_to_left(Align::Center);
+                let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+                ui.allocate_ui_with_layout(size, row, |ui| {
                     if ui.button("Отменить").clicked() {
                         m.replies.remove(&peer);
                     }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let line = RichText::new(format!("Ответ · {line}")).color(p.text);
+                        ui.add(egui::Label::new(line).truncate().selectable(false));
+                    });
                 });
             }
             ui.add_enabled_ui(m.drafts_ready, |ui| {

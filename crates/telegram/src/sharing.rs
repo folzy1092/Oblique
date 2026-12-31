@@ -5,8 +5,11 @@
 //! UserData::allowsForwarding and History::applyServiceChanges.
 use crate::{Event, PeerId};
 use grammers_client::tl::{enums as e, types as t};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 /// Matches the session's own bound on known peers.
 const LIMIT: usize = 40_000;
@@ -60,9 +63,15 @@ fn fact(raw: &e::Message, live: bool) -> Option<Fact> {
     })
 }
 
+/// Chats which the window knows as closed from an earlier worker.
+pub(crate) type Earlier = Arc<Mutex<HashSet<PeerId>>>;
+
 /// For one owner, across connections, like the copy which the window has.
 #[derive(Default)]
-pub(crate) struct Loaded(RefCell<HashMap<i64, (bool, i32)>>);
+pub(crate) struct Loaded {
+    known: RefCell<HashMap<i64, (bool, i32)>>,
+    pub(crate) earlier: Earlier,
+}
 
 impl Loaded {
     /// The lines of a packet or of a gap, in their order.
@@ -81,15 +90,17 @@ impl Loaded {
     }
 
     fn learn(&self, facts: impl Iterator<Item = Fact>) -> Option<Event> {
-        let mut known = self.0.borrow_mut();
-        // The state before and after. An unknown chat is open in the window.
+        let mut known = self.known.borrow_mut();
+        let earlier = self.earlier.lock().unwrap_or_else(PoisonError::into_inner);
+        // The state before and after. Another unknown chat is open in the window.
         let mut seen = HashMap::<i64, (bool, bool)>::new();
         for fact in facts {
             let state = known.get(&fact.person).copied();
             if !fact.live && fact.at != NOW && state.is_some_and(|(_, at)| at >= fact.at) {
                 continue;
             }
-            let before = state.is_some_and(|(closed, _)| closed);
+            let earlier = || earlier.contains(&PeerId(fact.person));
+            let before = state.map_or_else(earlier, |(closed, _)| closed);
             seen.entry(fact.person).or_insert((before, before)).1 = fact.closed;
             // Without room for it the window still hears that a chat is closed.
             if state.is_some() || known.len() < LIMIT {
@@ -103,12 +114,22 @@ impl Loaded {
         (!news.is_empty()).then_some(Event::Sharing(news))
     }
 
+    pub(crate) fn knows(&self, peer: PeerId) -> bool {
+        let known = self.known.borrow();
+        known.get(&peer.0).is_some_and(|(_, at)| *at != 0)
+    }
+
     /// Lines can be missing now. The next ones of any age may say what is true.
     pub(crate) fn missed(&self) {
-        self.0.borrow_mut().values_mut().for_each(|(_, at)| *at = 0);
+        self.known
+            .borrow_mut()
+            .values_mut()
+            .for_each(|(_, at)| *at = 0);
     }
 
     pub(crate) fn clear(&self) {
-        self.0.borrow_mut().clear();
+        let mut earlier = self.earlier.lock().unwrap_or_else(PoisonError::into_inner);
+        earlier.clear();
+        self.known.borrow_mut().clear();
     }
 }

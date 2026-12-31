@@ -36,6 +36,7 @@ fn stage(m: &mut Model, options: SendOptions) {
     m.ingest(
         m.scope,
         Event::Pending {
+            reply_to: None,
             peer: CHAT,
             request: Some(1),
             random_id: 71,

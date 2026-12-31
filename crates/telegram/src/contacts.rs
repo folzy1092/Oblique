@@ -85,6 +85,7 @@ pub(crate) async fn load(wire: &Wire) -> Result<(Vec<Contact>, References), Fail
         return Err(Failure::Unsupported);
     }
     let owner = wire.session.owner()?;
+    wire.faces.learn(&reply.users, &[]);
     let mut known: HashMap<i64, PeerRef> = reply
         .users
         .iter()

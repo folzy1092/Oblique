@@ -302,6 +302,7 @@ mod tests {
             m.ingest(
                 m.scope,
                 Network::Pending {
+                    reply_to: None,
                     options: Default::default(),
                     peer: PEER,
                     request: None,

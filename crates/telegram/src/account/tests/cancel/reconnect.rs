@@ -94,6 +94,7 @@ async fn send_from_the_previous_frame_cannot_cross_an_unpolled_restore() {
             peer: PeerId(6),
             random_id,
             text,
+            reply_to: None,
             options,
         } = next(&mut client).await
         else {

@@ -314,6 +314,9 @@ fn a_spoiler_says_so() {
     row.extra.picture = Some(Picture::lab(800, 600, &STRIPPED, true));
     let stand = Stand::new(vec![row]);
     assert!(stand.pictures[0].contains_rect(stand.text("Спойлер").unwrap()));
+    // A screen reader hears the same.
+    let says = |name: &str| name.contains("Спойлер. Нажмите, чтобы показать.");
+    assert!(stand.names.iter().any(|(name, _)| says(name)));
 }
 
 #[test]
@@ -507,6 +510,41 @@ fn a_loaded_picture_takes_the_place_of_its_preview() {
     assert_eq!((stand.sharp(), stand.m.previews.0.len()), (2, 0));
     assert!(stand.pictures == places && stand.heights() == heights);
     assert!(stand.wanted.is_empty());
+}
+
+#[test]
+fn a_caption_alone_on_the_screen_loads_no_picture() {
+    for spoiler in [false, true] {
+        let caption = "Строка подписи\n".repeat(120);
+        let mut stand = Stand::new(vec![loadable(1, caption.trim_end(), spoiler)]);
+        let look = |stand: &mut Stand| {
+            for _ in 0..3 {
+                stand.m.loads.ahead += std::time::Duration::from_secs(1);
+                stand.draw(vec![]);
+            }
+            stand.wanted.len()
+        };
+        assert_eq!(look(&mut stand), 0);
+        // Nor does a click on the words open what nobody sees.
+        let middle = pos2(500., 400.);
+        stand.click(middle);
+        assert_eq!(look(&mut stand), 0);
+        for _ in 0..10 {
+            stand.draw(vec![
+                Event::PointerMoved(middle),
+                Event::MouseWheel {
+                    unit: eframe::egui::MouseWheelUnit::Point,
+                    delta: vec2(0., 1000.),
+                    phase: eframe::egui::TouchPhase::Move,
+                    modifiers: Default::default(),
+                    source: eframe::egui::MouseWheelSource::Unknown,
+                },
+            ]);
+        }
+        stand.rest();
+        assert!(stand.text("Спойлер").is_some() == spoiler);
+        assert_eq!(look(&mut stand), usize::from(!spoiler));
+    }
 }
 
 #[test]

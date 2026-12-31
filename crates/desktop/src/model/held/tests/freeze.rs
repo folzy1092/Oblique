@@ -42,6 +42,7 @@ fn stored(peer: PeerId, request: Option<u64>, text: &str) -> Event {
         peer,
         random_id: 77,
         text: text.into(),
+        reply_to: None,
     }
 }
 

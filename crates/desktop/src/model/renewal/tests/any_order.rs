@@ -74,6 +74,7 @@ fn answer(s: &mut Stand, stores: bool, left: &mut usize) {
                     peer: *peer,
                     random_id: *left as i64,
                     text: text.clone(),
+                    reply_to: None,
                 }
             }
             Command::Send { .. } => command.failure_scope().failed(Failure::Denied),
