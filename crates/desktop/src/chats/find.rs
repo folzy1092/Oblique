@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{Align, Button, Palette, PeerId, ScrollArea, Ui, egui};
+use super::{Align, Button, Palette, PeerId, ScrollArea, Ui, content, egui};
 use crate::model::{Find, Timeline};
 use oblique_telegram::{MessageId, Scope};
 
@@ -124,10 +124,12 @@ pub(super) fn panel(
                                     .to_string();
                                 ui.weak(stamp);
                             }
-                            if hide {
+                            if content::veiled(row, hide, &p) {
                                 ui.weak(crate::streamer::HIDDEN);
                             } else {
-                                ui.add(egui::Label::new(&row.text).wrap().selectable(can_copy));
+                                let selectable = can_copy && content::free(row);
+                                let label = egui::Label::new(content::label(row));
+                                ui.add(label.wrap().selectable(selectable));
                             }
                         });
                     });

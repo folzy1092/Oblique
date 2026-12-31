@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A difference gap invalidates the entire loaded interval, even in a hidden pane.
-use super::{Command, Message, MessageId, Model, PeerId, Timeline, text_prefix};
+use super::{Command, Message, MessageId, Model, PeerId, Timeline, content};
 
 impl Timeline {
     // A snapshot edit supersedes an unedited row. Two edits have no comparable
@@ -10,11 +10,17 @@ impl Timeline {
             if row.peer == peer
                 && let Ok(i) = self.rows.binary_search_by_key(&row.id.0, |m| m.id.0)
                 && self.rows[i].edited
-                && self.rows[i].outgoing == row.outgoing
-                && self.rows[i].text_kind == row.text_kind
-                && self.rows[i].document.is_none()
-                && row.document.is_none()
             {
+                // The edit can also carry a limit that the page does not know.
+                content::tighten(row, &self.rows[i]);
+                if self.rows[i].outgoing != row.outgoing
+                    || self.rows[i].text_kind != row.text_kind
+                    || self.rows[i].extra != row.extra
+                    || self.rows[i].document.is_some()
+                    || row.document.is_some()
+                {
+                    continue;
+                }
                 let mut live = self.rows[i].clone();
                 // The edit may have come without its author's name.
                 if live.byline.group == row.byline.group
@@ -143,18 +149,24 @@ impl Model {
         }
         dialog.top_message = head;
         dialog.preview.clear();
+        dialog.head = Default::default();
         // The worker emits history before processing updates queued during
         // its RPC. At equal IDs use the merged row: a preview from an evicted
         // pane predates this request and cannot reconstruct a full revision.
         if visible
-            && !dialog
-                .group
-                .as_deref()
-                .is_some_and(oblique_telegram::GroupInfo::hide_preview)
             && let Some(latest) = self.timelines[&peer].rows.back()
             && latest.id == head
         {
-            dialog.preview.push_str(text_prefix(&latest.text, 256));
+            if !dialog
+                .group
+                .as_deref()
+                .is_some_and(oblique_telegram::GroupInfo::hide_preview)
+            {
+                dialog.preview = latest.preview();
+            }
+            dialog.head = latest.head();
+            let expires = dialog.head.expires;
+            self.watch_preview(expires);
         }
         if !self.filter_lower.is_empty() {
             self.refresh_filter_row(index);

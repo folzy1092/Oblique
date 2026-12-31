@@ -23,6 +23,7 @@ fn message(peer: PeerId, id: i32) -> Message {
         outgoing: id % 4 == 0,
         text_kind: oblique_telegram::TextKind::Plain,
         edited: false,
+        extra: Default::default(),
     }
 }
 

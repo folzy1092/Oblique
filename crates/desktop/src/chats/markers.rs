@@ -6,11 +6,11 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use oblique_telegram::{GroupInfo, Message, MessageId, PeerId};
 
 pub fn may_copy(peer: PeerId, group: Option<&GroupInfo>) -> bool {
-    // The transport already filters TTL, protected and restricted rows.
-    // Require a current full group record for the separate chat-level flag.
+    // Whether the chat allows it. A single message can forbid it by itself,
+    // so everything that takes a text also asks `content::free`.
     match group {
         None => peer.0 > 0,
-        Some(info) => !info.hide_preview(),
+        Some(info) => info.may_copy(),
     }
 }
 
@@ -57,7 +57,7 @@ fn boundary(
     let date = day(row.date, zone)
         .filter(|date| previous.map_or(complete, |before| day(before.date, zone) != Some(*date)));
     // Do not invent a boundary when the preceding page has not loaded.
-    let unread = !row.outgoing
+    let unread = row.counts()
         && read.is_some_and(|id| {
             id.0 >= 0 && row.id.0 > id.0 && previous.map_or(complete, |prev| prev.id.0 <= id.0)
         });
@@ -130,6 +130,7 @@ mod tests {
             text_kind: oblique_telegram::TextKind::Plain,
             edited: false,
             document: None,
+            extra: Default::default(),
         }
     }
 
@@ -154,6 +155,13 @@ mod tests {
             boundary(&later, Some(&earlier), false, read, &shifted),
             None
         );
+        // An own message which the server has sent at a chosen time is news.
+        later.extra.scheduled = true;
+        assert_eq!(
+            boundary(&later, Some(&earlier), false, read, &shifted).as_deref(),
+            Some("Непрочитанные")
+        );
+        later.extra.scheduled = false;
         assert_eq!(
             boundary(&later, None, true, read, &utc).as_deref(),
             Some("2 января 1970")

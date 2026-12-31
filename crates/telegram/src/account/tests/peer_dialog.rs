@@ -265,12 +265,12 @@ async fn an_empty_chat_and_an_archived_one_are_answers() {
     let mut inbox = answer();
     row(&mut inbox).folder_id = Some(0);
     let mut hidden = answer();
-    message(&mut hidden).noforwards = true;
+    message(&mut hidden).restriction_reason = Some(vec![]);
     for (reply_with, folder, top, preview) in [
         (empty, false, 0, ""),
         (archived, true, ROW, "test"),
         (inbox, false, ROW, "test"),
-        (hidden, false, ROW, ""),
+        (hidden, false, ROW, "Сообщение недоступно"),
     ] {
         let (a, mut rx) = account(Arc::new(TestVault::default()));
         let mut c = after_contacts(&a, &mut rx, vec![reply(reply_with)]).await;

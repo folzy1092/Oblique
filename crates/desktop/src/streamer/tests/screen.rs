@@ -3,7 +3,7 @@ use super::*;
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
 use eframe::egui::{Event, PointerButton, Vec2, accesskit::Role};
-use oblique_telegram::{Author, Byline, Event as Telegram, GroupDetails};
+use oblique_telegram::{Author, Byline, Event as Telegram, GroupDetails, Kind};
 
 const GROUP: PeerId = PeerId(-1_000_000_000_003);
 const CHANNEL: PeerId = PeerId(-1_000_000_000_004);
@@ -81,6 +81,17 @@ impl Screen {
                 }
             }
         }
+        // Kinds and service lines say as much as a text does.
+        let kind = |m: &mut Model, peer, kind| {
+            let rows = &mut m.timelines.get_mut(&peer).unwrap().rows;
+            rows[3].text_kind = oblique_telegram::TextKind::Other;
+            rows[3].extra.kind = kind;
+        };
+        let name = "Файл-секрет.pdf".into();
+        kind(&mut m, PEER, Kind::File { name });
+        kind(&mut m, GROUP, Kind::Service("Автор-секрет здесь".into()));
+        let name = "Песня-секрет".into();
+        kind(&mut m, CHANNEL, Kind::Audio { name });
         m.primary = Some(PEER);
         m.secondary = None;
         m.drafts.insert(GROUP.0, "Черновик-секрет".into());

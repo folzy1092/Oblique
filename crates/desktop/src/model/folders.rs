@@ -174,6 +174,27 @@ impl Plan {
         }
     }
 
+    /// Neither a message which waits for the answer nor a row from the time of
+    /// the question may outlive its timer. Returns the date of the next one.
+    pub(super) fn expire(&mut self, date: i32) -> Option<i32> {
+        let over = |end: Option<i32>| end.is_some_and(|end| end <= date);
+        for want in self.wanted.values_mut() {
+            want.last.take_if(|last| over(last.extra.expires));
+        }
+        for Asked { row, .. } in self.before.values_mut() {
+            if over(row.head.expires) {
+                row.preview.clear();
+                row.head = Default::default();
+            }
+        }
+        let waiting = self.wanted.values().filter_map(|want| want.last.as_ref());
+        let waiting = waiting.filter_map(|last| last.extra.expires);
+        let asked = self.before.values();
+        waiting
+            .chain(asked.filter_map(|asked| asked.row.head.expires))
+            .min()
+    }
+
     /// A page which was under way starts the list over, so it counts as failed.
     pub(crate) fn disconnected(&mut self) {
         if let Some(archived) = self.reading {
@@ -630,6 +651,8 @@ impl Model {
         if !self.folders.order.outdated.contains(&peer) {
             return again;
         }
+        let last = |row: &Dialog| (row.top_message, row.head);
+        let latest = last(&told);
         again |= take(&mut row.title, &before.title, told.title);
         let newest = live.map_or(0, |(id, _)| id).max(row.top_message.0);
         let news = told.top_message.0 >= newest;
@@ -637,16 +660,18 @@ impl Model {
         let read = told.read_inbox_max_id.0.max(count.0.0);
         let counted = count == (before.read_inbox_max_id, before.unread)
             || news && told.read_inbox_max_id.0 == read;
-        let same = row.top_message == before.top_message && row.preview == before.preview;
+        let same = last(row) == last(before) && row.preview == before.preview;
         if same && live == was || news && told.top_message != row.top_message {
             row.top_message = told.top_message;
             let hidden = row.group.as_deref().is_some_and(GroupInfo::hide_preview);
             row.preview = if hidden { String::new() } else { told.preview };
+            row.head = told.head;
+            self.next_expiry = content::sooner(self.next_expiry, told.head.expires);
             if self.timelines.get(&peer).is_none_or(|t| !t.refreshing_head) {
                 self.live_heads.remove(&peer);
             }
         } else {
-            again |= row.top_message != told.top_message || row.preview != told.preview;
+            again |= last(row) != latest || row.preview != told.preview;
         }
         let place = (row.pinned, row.archived);
         if place != (before.pinned, before.archived) {

@@ -10,6 +10,7 @@ use zeroize::Zeroize;
 
 mod chat_menu;
 pub(crate) mod contacts;
+mod content;
 mod deleted;
 pub(crate) mod dialog_order;
 mod find;
@@ -114,8 +115,10 @@ pub struct Timeline {
     reactions: HashMap<MessageId, oblique_telegram::ReactionCounts>,
     // Only confirmed history pages advance the cursor. Live edits can arrive first.
     pub before: Option<MessageId>,
-    // Sum of retained String capacities, maintained at the row mutation sites.
+    // Sum of `content::row_bytes`, maintained at the row mutation sites.
     text_bytes: usize,
+    // The earliest date in any copy below, or one that has left them since.
+    next_expiry: Option<i32>,
     // The shared history index tracks changes at the ends separately.
     pub(crate) shared_revision: u64,
     pub heights: crate::heights::Heights,
@@ -206,11 +209,15 @@ impl Timeline {
         self.remove_matches(|hit| {
             incoming
                 .binary_search_by_key(&hit.id.0, |row| row.id.0)
-                .is_ok_and(|i| incoming[i].text != hit.text)
+                .is_ok_and(|i| {
+                    let row = &incoming[i];
+                    row.text != hit.text || row.extra != hit.extra
+                })
         });
         self.confirm_before(incoming[0].id);
+        incoming.iter().for_each(|row| self.watch(row));
         if self.rows.is_empty() {
-            self.text_bytes = incoming.iter().map(|m| m.text.capacity()).sum();
+            self.text_bytes = incoming.iter().map(content::row_bytes).sum();
             self.rows = incoming.into();
             return;
         }
@@ -218,7 +225,7 @@ impl Timeline {
             let anchor = self.anchor_index();
             self.reserve_rows(incoming.len());
             for row in incoming.into_iter().rev() {
-                self.text_bytes += row.text.capacity();
+                self.text_bytes += content::row_bytes(&row);
                 self.rows.push_front(row);
             }
             self.reindex(anchor);
@@ -229,7 +236,8 @@ impl Timeline {
         }
     }
     pub fn upsert(&mut self, m: Message) {
-        self.text_bytes += m.text.capacity();
+        self.watch(&m);
+        self.text_bytes += content::row_bytes(&m);
         if self.rows.back().is_none_or(|last| last.id.0 < m.id.0) {
             self.reserve_rows(1);
             self.rows.push_back(m);
@@ -241,7 +249,7 @@ impl Timeline {
                 // A fresh projection supersedes the whole row. Its optional
                 // aggregates can arrive separately or be omitted altogether.
                 self.reactions.remove(&m.id);
-                self.text_bytes -= self.rows[index].text.capacity();
+                self.text_bytes -= content::row_bytes(&self.rows[index]);
                 let old = std::mem::replace(&mut self.rows[index], m);
                 let row = &mut self.rows[index].byline;
                 // An update can omit the users that the page described.
@@ -368,6 +376,8 @@ pub struct Model {
     /// The same for the manual unread mark.
     marking: HashMap<PeerId, u64>,
     pub(crate) clock: oblique_telegram::ServerClock,
+    /// Like `Timeline::next_expiry`, for the previews of the list.
+    next_expiry: Option<i32>,
     pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
@@ -444,6 +454,7 @@ impl Model {
             muting: Default::default(),
             marking: Default::default(),
             clock: Default::default(),
+            next_expiry: None,
             typing: Default::default(),
             incoming_call: None,
             dialogs: vec![],
@@ -785,6 +796,7 @@ impl Model {
             }
             let mut dialog = self.contacts.place(&mut found, dialog);
             self.revoke_unavailable(&mut dialog);
+            self.watch_preview(dialog.head.expires);
             self.indices.insert(dialog.peer, self.dialogs.len());
             self.dialogs.push(dialog);
         }
@@ -1226,13 +1238,22 @@ impl Model {
                 .filter(|m| self.recent.countable(m))
                 .take(unread)
                 .count();
+            // The loaded rows reach the newest message. If they begin after
+            // the old position, only the rows below can still be unread.
+            // MawGram 005e8da8, History::countStillUnreadLocal.
+            let beyond = start == 0 && end > 0 && !t.end && !t.refreshing_head;
             let read = t
                 .rows
                 .range(start..end)
                 .filter(|m| self.recent.countable(m))
                 .take(unread - later)
                 .count();
-            dialog.unread -= read as u32;
+            let known = beyond && t.before.is_some() && !self.recent.unassigned(peer);
+            dialog.unread = if known {
+                later as u32
+            } else {
+                dialog.unread - read as u32
+            };
         }
         if self.folders.custom(self.scope)
             || (self.dialog_filter == DialogFilter::Unread && was_unread != has_unread(dialog))
@@ -1268,8 +1289,10 @@ impl Model {
                 .as_deref()
                 .is_some_and(oblique_telegram::GroupInfo::hide_preview)
             {
-                dialog.preview = text_prefix(&m.text, 256).to_owned();
+                dialog.preview = m.preview();
             }
+            dialog.head = m.head();
+            self.watch_preview(m.extra.expires);
             if self.folders.custom(self.scope)
                 || !self.filter_lower.is_empty()
                 || self.dialog_filter == DialogFilter::Unread
@@ -2025,6 +2048,7 @@ impl Model {
                         text_kind: oblique_telegram::TextKind::Acknowledged,
                         edited: false,
                         byline: Default::default(),
+                        extra: Default::default(),
                     };
                     // A live projection at the same ID may already include an edit.
                     if self.dialog(peer).is_some_and(|d| d.top_message.0 < id.0) {
@@ -2107,6 +2131,7 @@ pub mod fixture {
     pub fn contact_dialog(peer: PeerId) -> Dialog {
         let written = peer == PeerId(900_001);
         Dialog {
+            head: Default::default(),
             unread_mark: Some(false),
             mute: oblique_telegram::dialog_mute::DialogMute::Inherit,
             group: None,
@@ -2202,6 +2227,7 @@ pub mod fixture {
     // lab can replace individual positions with group or channel peers.
     #[cfg(feature = "lab")]
     pub fn demo(model: &mut Model, dialogs: usize, messages: usize) {
+        content::stand::start(&model.clock);
         load_rows(model, dialogs, messages, PeerId(1), true);
     }
 
@@ -2237,6 +2263,7 @@ pub mod fixture {
         ];
         let (archive, inbox): (Vec<_>, Vec<_>) = (0..dialogs)
             .map(|i| Dialog {
+                head: Default::default(),
                 unread_mark: None,
                 mute: if i == 1 {
                     oblique_telegram::dialog_mute::DialogMute::Explicit(
@@ -2354,7 +2381,8 @@ pub mod fixture {
             "Договорились, до встречи.",
         ];
         let shift = peer.0.rem_euclid(words.len() as i64) as usize;
-        let messages = (0..n)
+        #[cfg_attr(not(feature = "lab"), allow(unused_mut))]
+        let mut messages: Vec<_> = (0..n)
             .map(|i| Message {
                 document: None,
                 peer,
@@ -2368,8 +2396,13 @@ pub mod fixture {
                     group: 1 + u64::from(i % 5 == 1 || i % 5 == 2),
                     ..Default::default()
                 },
+                extra: Default::default(),
             })
             .collect();
+        #[cfg(feature = "lab")]
+        if peer == PeerId(-3) && n == 35 {
+            content::stand::mix(&mut messages, &model.clock);
+        }
         history(model, peer, None, messages);
         if let Some(t) = model.timelines.get_mut(&peer) {
             t.end = true;
@@ -2377,7 +2410,8 @@ pub mod fixture {
                 && let Some(&index) = model.indices.get(&peer)
             {
                 let dialog = &mut model.dialogs[index];
-                dialog.preview.clone_from(&last.text);
+                dialog.preview = last.preview();
+                dialog.head = last.head();
                 dialog.top_message = last.id;
                 if !model.filter_lower.is_empty() {
                     model.refresh_filter_row(index);
@@ -2671,6 +2705,7 @@ mod tests {
             archived,
             dialogs: range
                 .map(|id| Dialog {
+                    head: Default::default(),
                     unread_mark: None,
                     mute: oblique_telegram::dialog_mute::DialogMute::Unknown,
                     group: None,

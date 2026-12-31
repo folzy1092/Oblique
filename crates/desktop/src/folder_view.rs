@@ -712,6 +712,7 @@ mod tests {
             model.ingest(
                 scope,
                 Event::Message(Message {
+                    extra: Default::default(),
                     peer,
                     id: MessageId(id),
                     text: "Синтетика".into(),

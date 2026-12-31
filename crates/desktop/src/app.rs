@@ -2160,6 +2160,10 @@ impl eframe::App for App {
         }
         let account = self.account_key(ctx);
         self.poll(ctx);
+        // Before anything of the new events is drawn.
+        if let Some(wait) = self.model.expire() {
+            ctx.request_repaint_after(wait);
+        }
         if let Some(account) = account {
             account.apply(self, ctx);
         }
@@ -2485,6 +2489,7 @@ mod tests {
     mod chat_removal;
     mod contacts;
     mod dialog_order;
+    mod expiry;
     mod invite;
     mod login;
     mod migration_layout;

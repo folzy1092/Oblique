@@ -198,6 +198,26 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 с именем чата. Изменить профиль, посмотреть его фотографии и список
 участников пока нельзя.
 
+## Фотографии, стикеры и другие сообщения без текста
+
+У каждого сообщения есть строка в чате и в списке чатов, и каждое входящее
+входит в число непрочитанных. Для фотографии, видео, голосового сообщения,
+стикера, файла, места, контакта или опроса это название вида, длительность
+или имя, а ниже подпись. Сами вложения пока не загружаются и не открываются.
+Обычные опросы и небольшие файлы, которые можно было открыть раньше,
+работают как прежде.
+
+События чата, например новый участник, другое название или закреплённое
+сообщение, стоят короткой строкой посередине. Звонок показан сообщением
+с результатом и длительностью. Редкие события называются «Служебное
+сообщение». Исчезающие фото и видео, платные публикации, истории
+и сообщения с ограничением доступа обозначены только нейтральной строкой.
+
+Защищённое сообщение можно прочитать, но нельзя скопировать, переслать
+или добавить на снимок. Сообщение с автоудалением исчезает из окна
+и из памяти Oblique в свой срок по часам Telegram. В автономном стенде
+примеры есть в чате «Поход выходного дня».
+
 ## Счётчики реакций
 
 У обычных текстовых сообщений в личных чатах Oblique показывает доступные
@@ -604,6 +624,17 @@ another attempt. Without an answer the channel may exist, so Oblique calls the
 result unknown and never repeats the request by itself: reconnect and check the
 chat list first. The texts stay in memory only, until you lock the profile, sign
 out or change the account, which has to wait for a running request.
+
+Every message has a row in the chat, a line in the chat list and, if it is
+incoming, a place in the unread count. A photo, video, voice message, sticker,
+file, location, contact or poll shows the name of its kind, its length or name,
+and its caption. Nothing of it is downloaded or opened yet, except for the
+ordinary polls and small files that already worked. Service events stand in the
+middle as one short line, and rare ones are only called **Служебное сообщение**.
+One-time media, paid media, stories and restricted messages stay a neutral line.
+A protected message can be read, but not copied, forwarded or put into a
+snapshot. A message with an auto-delete timer leaves the window and the memory
+of Oblique in time, by Telegram's clock.
 
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded

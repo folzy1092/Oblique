@@ -158,6 +158,7 @@ fn a_group_shows_each_author_once_inside_the_bubble() {
                 author,
                 end: RowEnd::Text,
             },
+            extra: Default::default(),
         })
         .collect();
     m.open(GROUP);

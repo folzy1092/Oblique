@@ -191,6 +191,7 @@ mod tests {
             text: format!("text {id}"),
             document: None,
             text_kind: oblique_telegram::TextKind::Plain,
+            extra: Default::default(),
         }
     }
 
@@ -373,7 +374,7 @@ mod tests {
             };
             (
                 find("Предыдущие сообщения"),
-                find("В загруженной части истории нет текста"),
+                find("В загруженной части истории нет сообщений"),
                 find("text 330"),
             )
         };

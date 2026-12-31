@@ -144,6 +144,8 @@ impl Model {
         let query = self.filter_lower.as_str();
         let mut clear = |d: &mut Dialog| {
             d.preview.clear();
+            // Its timer must not take a second unit later.
+            d.head = Default::default();
             // A live top deleted before the replacement page arrives can no
             // longer take precedence over that page's authoritative head.
             if let Some(live) = self.live_heads.get_mut(&d.peer) {

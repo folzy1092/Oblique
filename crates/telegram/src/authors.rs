@@ -18,18 +18,21 @@ const NAME: usize = 128;
 const CHANNELS: i64 = 1_000_000_000_000;
 const DELETED: &str = "Удалённый аккаунт";
 
-/// Names from the latest replies of this account.
+/// Names from the latest replies of this account, and the number of replies.
 #[derive(Default)]
-pub(crate) struct Names(HashMap<PeerId, Known>);
+pub(crate) struct Names(HashMap<PeerId, Known>, u64);
 
 struct Known {
     author: Author,
+    /// The number of the last reply which described this author.
+    reply: u64,
     /// A channel that shows who wrote each post.
     profiles: bool,
 }
 
 impl Names {
     pub(crate) fn learn(&mut self, users: &[e::User], chats: &[e::Chat]) {
+        self.1 += 1;
         let people = users.iter().filter_map(|user| match user {
             e::User::User(user) => person(user.id),
             e::User::Empty(_) => None,
@@ -50,7 +53,10 @@ impl Names {
                 continue;
             }
             // A reduced record can lack the name this account sees.
-            if user.min && self.0.contains_key(&id) {
+            if user.min
+                && let Some(known) = self.0.get_mut(&id)
+            {
+                known.reply = self.1;
                 continue;
             }
             let full = [&user.first_name, &user.last_name]
@@ -96,14 +102,28 @@ impl Names {
                 && known.author.color == color
             {
                 known.profiles = profiles;
+                known.reply = self.1;
                 return;
             }
             let author = Author {
                 name: name.into(),
                 color,
             };
-            self.0.insert(id, Known { author, profiles });
+            let known = Known {
+                author,
+                reply: self.1,
+                profiles,
+            };
+            self.0.insert(id, known);
         }
+    }
+
+    /// The name of a person whom the latest reply describes. A service line
+    /// stays as it is, so it must not take an old name.
+    pub(crate) fn person(&self, user_id: i64) -> Option<&str> {
+        let known = self.0.get(&person(user_id)?)?;
+        let name = &*known.author.name;
+        (known.reply == self.1 && !name.is_empty()).then_some(name)
     }
 
     fn author(&self, id: PeerId) -> Author {
@@ -266,7 +286,7 @@ fn key(value: &impl Hash) -> u64 {
 }
 
 /// One line without direction controls. Empty if nothing would be visible.
-fn clean(name: &str) -> String {
+pub(crate) fn clean(name: &str) -> String {
     let line: String = name
         .chars()
         .filter(|c| {
