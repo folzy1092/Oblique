@@ -1116,7 +1116,7 @@ mod tests {
                     activity: Some((d.top_message.0, 900_000 - d.peer.0 as i32)),
                 });
             }
-            m.folders.update(facts);
+            m.folders.update(facts, |_| None);
             m.folders.book.activate(scope);
             let ticket = m.folders.book.begin(scope).unwrap();
             let folders = lab_folders(&[("Новые", &[], unread)]);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! When the Telegram folders are read and which chats an open one still lacks.
-//! As in MawGram, nobody has to ask for either.
+//! When the Telegram folders are read, and which chats the list or an open
+//! folder still lacks. As in MawGram, nobody has to ask for either.
 use super::*;
 use crate::folder_view::Action;
 use oblique_telegram::dialog_mute::UnixTime;
@@ -14,22 +14,30 @@ use std::collections::HashSet;
 /// this time, and after twice as long whenever nothing came of it.
 const REVISIT: Duration = Duration::from_secs(5);
 const RAREST_REVISIT: Duration = Duration::from_secs(300);
-/// The pause after a page for a folder has failed, twice as long each time.
-const PAGE_PAUSE: Duration = Duration::from_secs(60);
-const LONGEST_PAGE_PAUSE: Duration = Duration::from_secs(3600);
+/// The pause after a failure. For a page, or a chat which Telegram does not
+/// show, it is twice as long each time.
+const PAUSE: Duration = Duration::from_secs(60);
+const LONGEST_PAUSE: Duration = Duration::from_secs(3600);
+/// Commands of the user wait for each request, so there is a pause after so
+/// many of them which look for the closed chats.
+const SEARCHES: u8 = 20;
 
 #[derive(Default)]
 pub(crate) struct Plan {
     asked: bool,
-    /// The next attempt after a refusal, and how many there have been.
-    retry: (Option<Instant>, u8),
-    /// The chats of the request under way.
+    /// The next attempt to read the folders, and the one to read chats.
+    retry: Attempts,
+    chats: Attempts,
+    /// The chats of the request under way, and what the list says about them.
     sent: Vec<PeerId>,
-    /// The chats of a refused request. A single closed one is enough for that,
-    /// so half of them are asked about at a time until it is found.
-    suspects: Vec<PeerId>,
-    /// Chats which Telegram did not show. The next definitions try them again.
+    before: HashMap<PeerId, Asked>,
+    search: Option<Search>,
+    /// Chats which Telegram does not show to this account.
     settled: HashSet<PeerId>,
+    /// Single chats about which it did not answer.
+    skipped: HashSet<PeerId>,
+    /// Chats with news which are not in the list.
+    pub(super) wanted: HashMap<PeerId, Want>,
     /// Every chat which the open folder names is loaded or settled.
     complete: bool,
     revisit: Option<Revisit>,
@@ -37,6 +45,69 @@ pub(crate) struct Plan {
     reading: Option<bool>,
     /// When the next such page may follow a failure, and the pause before it.
     page: Option<(Instant, Duration)>,
+}
+
+/// When the next attempt may follow a refusal, and how many there have been.
+#[derive(Default)]
+struct Attempts(Option<Instant>, u8);
+
+impl Attempts {
+    fn refused(&self) -> bool {
+        self.1 >= 3
+    }
+
+    fn refuse(&mut self, error: Failure, now: Instant) {
+        let wait = match error {
+            Failure::FloodWait(seconds) => Duration::from_secs(u64::from(seconds) + 1),
+            _ => PAUSE,
+        };
+        self.1 = (self.1 + 1).min(3);
+        self.0 = now.checked_add(wait.max(PAUSE)).filter(|_| self.1 < 3);
+    }
+
+    fn ready(&self, now: Instant) -> bool {
+        self.0.map_or(!self.refused(), |at| at <= now)
+    }
+}
+
+/// A chat of the list at the time of the question.
+struct Asked {
+    row: Dialog,
+    facts: Option<DialogMetadata>,
+}
+
+/// A single closed chat can have a request for a hundred refused.
+#[derive(Default)]
+struct Search {
+    /// The chats of the refused request. Half of them are asked about at a time
+    /// until the closed one is found.
+    suspects: Vec<PeerId>,
+    /// How many chats are clear, and how many of them are closed. The next
+    /// request is so small that it probably meets no further one.
+    clear: usize,
+    closed: usize,
+    /// More of them took too long.
+    most: Option<usize>,
+    /// Requests since the last pause.
+    requests: u8,
+}
+
+impl Search {
+    fn size(&self) -> usize {
+        let size = self.clear.checked_div(2 * self.closed);
+        let size = size.unwrap_or(FOLDER_CHATS).min(FOLDER_CHATS);
+        size.min(self.most.unwrap_or(size)).max(1)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Want {
+    /// Something has happened since the last question.
+    news: bool,
+    /// Telegram did not show the chat, so the next question waits.
+    after: Option<(Instant, Duration)>,
+    /// The last message since the question. The answer may not know it.
+    last: Option<Message>,
 }
 
 struct Revisit {
@@ -52,6 +123,55 @@ impl Plan {
     pub(crate) fn outdated(&mut self) {
         self.asked = false;
         self.retry = Default::default();
+        self.chats = Default::default();
+        self.skipped = Default::default();
+    }
+
+    /// Something has happened in a chat which no list has brought.
+    fn want(&mut self, peer: PeerId, message: Option<&Message>, now: Instant) {
+        let want = self.wanted.entry(peer).or_default();
+        want.news = true;
+        if let Some(message) = message
+            && self.sent.contains(&peer)
+            && want
+                .last
+                .as_ref()
+                .is_none_or(|last| last.id.0 < message.id.0)
+        {
+            want.last = Some(message.clone());
+        }
+        // It is worth one more attempt.
+        if self.chats.refused() && self.chats.0.is_none() {
+            self.chats.0 = now.checked_add(PAUSE);
+        }
+    }
+
+    /// The wanted chats of the next request.
+    fn next_wanted(&mut self, size: usize, now: Instant) -> Vec<PeerId> {
+        let due = |want: &Want| want.news && want.after.is_none_or(|(at, _)| at <= now);
+        let due = self.wanted.iter().filter(|(_, want)| due(want));
+        let peers: Vec<_> = due.map(|(peer, _)| *peer).take(size).collect();
+        for peer in &peers {
+            self.settled.remove(peer);
+        }
+        peers
+    }
+
+    fn postpone(&mut self, peer: PeerId, now: Instant) {
+        if let Some(want) = self.wanted.get_mut(&peer) {
+            let pause = want.after.map_or(PAUSE, |(_, pause)| pause * 2);
+            let pause = pause.min(LONGEST_PAUSE);
+            want.after = now.checked_add(pause).map(|at| (at, pause));
+        }
+    }
+
+    pub(super) fn deleted(&mut self, peer: Option<PeerId>, ids: &[MessageId]) {
+        for want in self.wanted.values_mut() {
+            want.last.take_if(|last| {
+                peer.map_or(last.peer.0 > -1_000_000_000_000, |peer| peer == last.peer)
+                    && ids.contains(&last.id)
+            });
+        }
     }
 
     /// A page which was under way starts the list over, so it counts as failed.
@@ -67,49 +187,76 @@ impl Plan {
 
     /// A folder may still name a chat which the account has left or deleted.
     pub(crate) fn forget(&mut self, peer: PeerId) {
-        self.suspects.retain(|p| *p != peer);
+        if let Some(search) = &mut self.search {
+            search.suspects.retain(|p| *p != peer);
+        }
+        self.wanted.remove(&peer);
         self.settled.insert(peer);
     }
 
     /// No attempt is left. Only the user, a change or a new connection helps.
     pub(crate) fn refused(&self) -> bool {
-        matches!(self.retry, (None, 3..))
-    }
-
-    fn refuse(&mut self, error: Failure, now: Instant) {
-        let wait = match error {
-            Failure::FloodWait(seconds) => u64::from(seconds) + 1,
-            _ => 60,
-        };
-        let refused = self.retry.1 + 1;
-        let again = (refused < 3).then(|| now.checked_add(Duration::from_secs(wait.max(60))));
-        self.retry = (again.flatten(), refused.min(3));
-    }
-
-    fn ready(&self, now: Instant) -> bool {
-        !self.refused() && self.retry.0.is_none_or(|at| at <= now)
+        self.retry.refused() || self.chats.refused()
     }
 
     /// The answer about some chats. Returns those about which there is nothing
     /// more to learn.
     fn answered(&mut self, error: Option<Failure>, now: Instant) -> Vec<PeerId> {
+        use Failure::{Denied, Protocol, Server, Timeout, UnknownPeer};
         let sent = std::mem::take(&mut self.sent);
-        match error {
-            None => self.suspects.retain(|peer| !sent.contains(peer)),
-            Some(Failure::Denied | Failure::UnknownPeer) if sent.len() > 1 => {
-                self.suspects = sent;
-                return Vec::new();
-            }
-            Some(Failure::Denied | Failure::UnknownPeer) => {
-                self.suspects.clear();
-                self.settled.extend(&sent);
-            }
-            Some(error) => {
-                self.refuse(error, now);
-                return Vec::new();
+        let single = sent.len() == 1;
+        let closed = single && matches!(error, Some(Denied | UnknownPeer | Protocol));
+        if let Some(error) = error {
+            let search = self.search.get_or_insert_default();
+            match error {
+                _ if closed => {
+                    search.suspects.clear();
+                    search.closed += 1;
+                }
+                Denied | UnknownPeer | Protocol | Server if !single => {
+                    search.suspects.clone_from(&sent);
+                }
+                Timeout if !single => search.most = Some(sent.len().div_ceil(2)),
+                _ => {
+                    if matches!(error, Server | Timeout) {
+                        // This one was the reason, not the number of them.
+                        search.suspects.clear();
+                        search.most = None;
+                        self.skipped.insert(sent[0]);
+                        self.postpone(sent[0], now);
+                    }
+                    self.chats.refuse(error, now);
+                }
             }
         }
-        self.retry = Default::default();
+        if error.is_none() || closed {
+            self.chats = Default::default();
+        }
+        if let Some(search) = &mut self.search {
+            if error.is_none() || closed {
+                search.suspects.retain(|peer| !sent.contains(peer));
+                search.clear += sent.len();
+                // It may have been slow only for a moment.
+                let most = search.most.map(|most| most + most.div_ceil(8));
+                search.most = most.filter(|most| *most < FOLDER_CHATS);
+            }
+            search.requests += 1;
+            if search.requests >= SEARCHES && !self.chats.refused() {
+                search.requests = 0;
+                self.chats.0 = self.chats.0.max(now.checked_add(PAUSE));
+            }
+        }
+        if closed {
+            self.settled.insert(sent[0]);
+            self.postpone(sent[0], now);
+        } else if error.is_some() {
+            for peer in &sent {
+                if let Some(want) = self.wanted.get_mut(peer) {
+                    want.news = true;
+                }
+            }
+            return Vec::new();
+        }
         if let Some(revisit) = &mut self.revisit {
             revisit.tried.extend(&sent);
         }
@@ -148,18 +295,19 @@ impl Plan {
     }
 
     /// The chats of the next such request.
-    fn turn(&mut self, doubtful: impl Iterator<Item = PeerId>) -> Vec<PeerId> {
+    fn turn(&mut self, size: usize, doubtful: impl Iterator<Item = PeerId>) -> Vec<PeerId> {
         let Some(Revisit { tried, .. }) = &mut self.revisit else {
             return Vec::new();
         };
         let mut seen = HashSet::new();
-        let open = doubtful.filter(|peer| !self.settled.contains(peer) && seen.insert(*peer));
+        let done = |peer: &PeerId| self.settled.contains(peer) || self.skipped.contains(peer);
+        let open = doubtful.filter(|peer| !done(peer) && seen.insert(*peer));
         let mut open: Vec<_> = open.collect();
         if open.iter().all(|peer| tried.contains(peer)) {
             tried.clear();
         }
         open.retain(|peer| !tried.contains(peer));
-        open.truncate(FOLDER_CHATS);
+        open.truncate(size);
         open
     }
 
@@ -172,8 +320,8 @@ impl Plan {
         {
             return false;
         }
-        let pause = self.page.map_or(PAGE_PAUSE, |(_, pause)| pause * 2);
-        let pause = pause.min(LONGEST_PAGE_PAUSE);
+        let pause = self.page.map_or(PAUSE, |(_, pause)| pause * 2);
+        let pause = pause.min(LONGEST_PAUSE);
         let wait = match error {
             Failure::FloodWait(seconds) => pause.max(Duration::from_secs(u64::from(seconds) + 1)),
             _ => pause,
@@ -183,17 +331,28 @@ impl Plan {
     }
 }
 
-/// Whether the list shows this chat, which only a folder names. As in MawGram
+/// The answer about one value of a chat. What has changed since the question
+/// stays. If it is something else, the chat has to be asked about again.
+fn take<T: PartialEq>(now: &mut T, before: &T, told: T) -> bool {
+    if now == before {
+        *now = told;
+        return false;
+    }
+    *now != told
+}
+
+/// Whether the list shows this chat, which no page has brought. As in MawGram
 /// (History::shouldBeInChatList), a channel which the account has left and a
 /// chat whose history is deleted are not there, however old the folder is.
 fn listed(dialog: &Dialog) -> bool {
     let channel = dialog.peer.0 < -1_000_000_000_000;
     let empty = dialog.top_message.0 == 0;
     match dialog.group.as_deref() {
-        Some(GroupInfo::Active(_) | GroupInfo::Partial) => true,
         Some(GroupInfo::Migrated) => false,
+        _ if dialog.pinned => true,
+        Some(GroupInfo::Active(_) | GroupInfo::Partial) => true,
         Some(_) => !channel && !empty,
-        None => dialog.pinned || !empty,
+        None => !empty,
     }
 }
 
@@ -207,37 +366,82 @@ impl Model {
     pub(super) fn request_folders_at(&mut self, now: Instant) {
         // One request at a time. A change in the meantime needs one more.
         if self.auth != Auth::Authorized
-            || self.dialogs.is_empty()
+            || self.dialogs.is_empty() && self.pages[0] != DialogPage::End
             || self.folders.book.loading(self.scope)
-            || !self.folders.plan.ready(now)
         {
             return;
         }
-        // Nobody in particular means the folders themselves.
-        let mut peers = Vec::new();
-        if self.folders.plan.asked {
-            let suspects = &self.folders.plan.suspects;
-            peers.extend(&suspects[..suspects.len().div_ceil(2)]);
-            if peers.is_empty() {
-                peers = self.missing_folder_chats();
+        let missing = self.missing_folder_chats();
+        let plan = &mut self.folders.plan;
+        if !plan.asked && plan.retry.ready(now) {
+            if let Some(ticket) = self.folders.book.begin(self.scope) {
+                plan.asked = true;
+                self.commands.push(Command::Folders { ticket });
             }
-            if peers.is_empty() {
-                peers = self.doubtful_chats(now);
-            }
-            if peers.is_empty() {
-                return;
-            }
+            return;
         }
-        let Some(ticket) = self.folders.book.begin(self.scope) else {
+        // The list needs its chats even if the folders cannot be read.
+        if !plan.chats.ready(now) {
+            return;
+        }
+        let peers = self.next_chats(missing, now);
+        if peers.is_empty() {
+            return;
+        }
+        let Some(ticket) = self.folders.book.begin_chats(self.scope) else {
             return;
         };
-        self.folders.plan.asked = true;
-        self.folders.plan.sent = peers.clone();
-        self.commands.push(if peers.is_empty() {
-            Command::Folders { ticket }
-        } else {
-            Command::FolderChats { ticket, peers }
+        let known = peers.iter().filter_map(|peer| self.dialog(*peer));
+        let known = known.map(|row| {
+            let facts = self.folders.facts(row.peer);
+            let row = row.clone();
+            (row.peer, Asked { row, facts })
         });
+        self.folders.plan.before = known.collect();
+        let plan = &mut self.folders.plan;
+        for peer in &peers {
+            if let Some(want) = plan.wanted.get_mut(peer) {
+                (want.news, want.last) = (false, None);
+            }
+        }
+        plan.sent.clone_from(&peers);
+        self.commands.push(Command::FolderChats { ticket, peers });
+    }
+
+    /// Those with news come first, then the ones which the open folder names.
+    fn next_chats(&mut self, missing: Vec<PeerId>, now: Instant) -> Vec<PeerId> {
+        let plan = &mut self.folders.plan;
+        let size = plan.search.as_ref().map_or(FOLDER_CHATS, Search::size);
+        if let Some(search) = &plan.search
+            && !search.suspects.is_empty()
+        {
+            let half = search.suspects.len().div_ceil(2);
+            return search.suspects[..half.min(search.most.unwrap_or(half))].to_vec();
+        }
+        let mut peers = plan.next_wanted(size, now);
+        if peers.is_empty() {
+            let missing = missing.into_iter();
+            let missing = missing.filter(|peer| !plan.skipped.contains(peer));
+            peers = missing.take(size).collect();
+        }
+        if peers.is_empty() {
+            peers = self.doubtful_chats(size, now);
+        }
+        let plan = &mut self.folders.plan;
+        if peers.is_empty() && plan.revisit.is_none() {
+            plan.search = None;
+        }
+        peers
+    }
+
+    /// Something has happened in this chat. If no page has brought it yet, it
+    /// is read by itself, because its row belongs above the others now.
+    pub(super) fn want_chat(&mut self, peer: PeerId, message: Option<&Message>) {
+        let plan = &mut self.folders.plan;
+        if !self.indices.contains_key(&peer) && self.dialogs.len() + plan.wanted.len() < MAX_DIALOGS
+        {
+            plan.want(peer, message, Instant::now());
+        }
     }
 
     /// How long a window where nothing else happens may sleep until then.
@@ -246,15 +450,18 @@ impl Model {
         let plan = &self.folders.plan;
         let revisit = plan.revisit.as_ref().map(|revisit| revisit.due);
         let page = plan.page.filter(|_| self.folders.custom(self.scope));
-        let times = [plan.retry.0, revisit, page.map(|(at, _)| at)];
-        let waits = times.into_iter().flatten();
+        let page = page.map(|(at, _)| at);
+        let wanted = plan.wanted.values().filter(|want| want.news);
+        let wanted = wanted.filter_map(|want| want.after.map(|(at, _)| at));
+        let times = [plan.retry.0, plan.chats.0, revisit, page];
+        let waits = times.into_iter().flatten().chain(wanted);
         let waits = waits.map(|at| at.saturating_duration_since(now));
         waits.filter(|wait| !wait.is_zero()).min()
     }
 
     /// Chats which only Telegram can describe again, those on the screen first.
     /// The order of every list depends on the last messages.
-    fn doubtful_chats(&mut self, now: Instant) -> Vec<PeerId> {
+    fn doubtful_chats(&mut self, size: usize, now: Instant) -> Vec<PeerId> {
         let folder = self.folders.custom(self.scope);
         let folders = &mut self.folders;
         let uncertain = if folder { &folders.uncertain[..] } else { &[] };
@@ -271,7 +478,7 @@ impl Model {
         let all = self.dialogs.iter().map(|d| d.peer);
         let outdated = |peer: &PeerId| outdated.contains(peer);
         let first = shown.filter(outdated).chain(uncertain.iter().copied());
-        folders.plan.turn(first.chain(all.filter(outdated)))
+        folders.plan.turn(size, first.chain(all.filter(outdated)))
     }
 
     /// Chats which the open folder names and no page has brought yet. MawGram
@@ -285,7 +492,6 @@ impl Model {
         let named = self.folders.book.named(self.scope);
         let missing: Vec<_> = named
             .filter(|peer| !self.indices.contains_key(peer) && !plan.settled.contains(peer))
-            .take(FOLDER_CHATS)
             .collect();
         plan.complete = missing.is_empty();
         missing
@@ -306,11 +512,9 @@ impl Model {
         let plan = &mut self.folders.plan;
         if let Some(error) = error {
             plan.asked = false;
-            plan.refuse(error, Instant::now());
+            plan.retry.refuse(error, Instant::now());
         } else {
             plan.retry = Default::default();
-            plan.suspects = Vec::new();
-            plan.settled = HashSet::new();
             plan.complete = false;
         }
         self.learn_folder_facts(metadata);
@@ -328,27 +532,143 @@ impl Model {
         if !self.folders.book.finish(ticket) {
             return;
         }
+        let now = Instant::now();
         let error = result.as_ref().err().copied();
-        if let Ok((mut dialogs, mut metadata)) = result {
-            // The chat may have been left or deleted since it was asked about.
-            let settled = &self.folders.plan.settled;
-            dialogs.retain(|dialog| !settled.contains(&dialog.peer) && listed(dialog));
+        let before = std::mem::take(&mut self.folders.plan.before);
+        // Chats in which something else has happened since the question.
+        let mut again = Vec::new();
+        let mut late = Vec::new();
+        if let Ok((dialogs, mut metadata)) = result {
+            let mut found = Vec::new();
+            let mut pins = false;
+            for told in dialogs {
+                let peer = told.peer;
+                if self.indices.contains_key(&peer) {
+                    let facts = metadata.iter_mut().find(|facts| facts.peer == peer);
+                    // Or has a page brought it in the meantime?
+                    if before
+                        .get(&peer)
+                        .is_none_or(|asked| self.renew(asked, told, facts, &mut pins))
+                    {
+                        again.push(peer);
+                    }
+                } else if !self.folders.plan.settled.contains(&peer) && listed(&told) {
+                    // It has not been left or deleted since the question.
+                    found.push(told);
+                }
+            }
             metadata.retain(|row| {
-                self.indices.contains_key(&row.peer) || dialogs.iter().any(|d| d.peer == row.peer)
+                self.indices.contains_key(&row.peer) || found.iter().any(|d| d.peer == row.peer)
             });
             self.learn_folder_facts(metadata);
-            self.insert_found(dialogs);
+            self.insert_found(found);
+            if pins {
+                self.arrange_pins();
+            } else if !before.is_empty() {
+                self.refilter_after_event();
+            }
             let plan = &mut self.folders.plan;
-            let missing = plan.sent.iter().filter(|p| !self.indices.contains_key(p));
-            plan.settled.extend(missing);
+            for peer in plan.sent.clone() {
+                if self.indices.contains_key(&peer) {
+                    late.extend(plan.wanted.remove(&peer).and_then(|want| want.last));
+                } else {
+                    plan.settled.insert(peer);
+                    plan.postpone(peer, now);
+                }
+            }
         }
-        for peer in self.folders.plan.answered(error, Instant::now()) {
+        for peer in self.folders.plan.answered(error, now) {
             self.folders.order.outdated.remove(&peer);
         }
+        for message in late {
+            let row = self.dialog(message.peer);
+            if row.is_some_and(|row| message.id.0 > row.top_message.0) {
+                self.count_incoming(&message, false);
+                self.arrived(message.peer, message.id, message.date);
+                self.update_preview(&message);
+                // There may have been others before it.
+                again.push(message.peer);
+            }
+        }
+        self.folders.order.outdated.extend(again);
+    }
+
+    /// The answer about a chat which the list has already. Returns whether
+    /// something else has happened there since the question.
+    fn renew(
+        &mut self,
+        asked: &Asked,
+        told: Dialog,
+        facts: Option<&mut DialogMetadata>,
+        pins: &mut bool,
+    ) -> bool {
+        let peer = told.peer;
+        if self.group_unavailable(peer) {
+            return false;
+        }
+        let known = self.folders.facts(peer);
+        let live = known.and_then(|facts| facts.activity);
+        let was = asked.facts.and_then(|facts| facts.activity);
+        let before = &asked.row;
+        let row = &mut self.dialogs[self.indices[&peer]];
+        let mut again = take(&mut row.mute, &before.mute, told.mute);
+        again |= take(&mut row.unread_mark, &before.unread_mark, told.unread_mark);
+        if let Some(facts) = facts {
+            // An own message on its way has no number yet.
+            let mut unsent = self.pending.iter().filter(|p| p.peer == peer);
+            let unsent = unsent.any(|p| p.options.schedule_date.is_none());
+            if unsent || live != was && live > facts.activity {
+                again |= live != facts.activity;
+                facts.activity = live;
+            }
+            let mention = known.and_then(|facts| facts.has_unread_mention);
+            if mention != asked.facts.and_then(|facts| facts.has_unread_mention) {
+                again |= mention != facts.has_unread_mention;
+                facts.has_unread_mention = mention;
+            }
+        }
+        if !self.folders.order.outdated.contains(&peer) {
+            return again;
+        }
+        again |= take(&mut row.title, &before.title, told.title);
+        let newest = live.map_or(0, |(id, _)| id).max(row.top_message.0);
+        let news = told.top_message.0 >= newest;
+        let count = (row.read_inbox_max_id, row.unread);
+        let read = told.read_inbox_max_id.0.max(count.0.0);
+        let counted = count == (before.read_inbox_max_id, before.unread)
+            || news && told.read_inbox_max_id.0 == read;
+        let same = row.top_message == before.top_message && row.preview == before.preview;
+        if same && live == was || news && told.top_message != row.top_message {
+            row.top_message = told.top_message;
+            let hidden = row.group.as_deref().is_some_and(GroupInfo::hide_preview);
+            row.preview = if hidden { String::new() } else { told.preview };
+            if self.timelines.get(&peer).is_none_or(|t| !t.refreshing_head) {
+                self.live_heads.remove(&peer);
+            }
+        } else {
+            again |= row.top_message != told.top_message || row.preview != told.preview;
+        }
+        let place = (row.pinned, row.archived);
+        if place != (before.pinned, before.archived) {
+            again |= place != (told.pinned, told.archived);
+        } else if place != (told.pinned, told.archived) {
+            (row.pinned, row.archived) = (told.pinned, told.archived);
+            *pins = true;
+            self.hold_view(|moving| moving == peer);
+            self.folders.order.listed(peer);
+        }
+        if counted {
+            self.inbox(peer, MessageId(read), Some(told.unread));
+            self.recent.headed(peer);
+        } else {
+            again |= count != (told.read_inbox_max_id, told.unread);
+        }
+        again
     }
 
     pub(super) fn learn_folder_facts(&mut self, metadata: Vec<DialogMetadata>) {
-        self.folders.update(metadata);
+        let top = |peer| Some(self.dialogs[*self.indices.get(&peer)?].top_message.0);
+        self.folders.update(metadata, top);
         self.folders.dirty |= self.folders.custom(self.scope);
     }
 
@@ -357,7 +677,11 @@ impl Model {
             return;
         }
         match action {
-            Action::Refresh(scope) if scope == self.scope => self.folders.plan.outdated(),
+            Action::Refresh(scope) if scope == self.scope => {
+                self.folders.plan.outdated();
+                self.folders.plan.settled = HashSet::new();
+                self.folders.plan.complete = false;
+            }
             Action::Choose(scope, id) if scope == self.scope => {
                 if self.folders.book.selected(scope) != Some(id) {
                     self.folders.release(&[]);
@@ -411,6 +735,13 @@ impl Model {
     /// Whether the open folder may have chats which are not shown.
     pub(crate) fn folder_incomplete(&self) -> bool {
         self.folder_limited() || self.folders.unknown > 0 || !self.folders.plan.complete
+    }
+
+    /// Whether chats which the open folder names are not even on their way.
+    pub(crate) fn folder_waits(&self) -> bool {
+        let plan = &self.folders.plan;
+        let paused = !plan.skipped.is_empty() || !plan.chats.ready(Instant::now());
+        self.folders.custom(self.scope) && !plan.complete && paused
     }
 
     /// A folder is only a view of the whole list. Read one page after another

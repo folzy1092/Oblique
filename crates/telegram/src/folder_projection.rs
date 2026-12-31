@@ -25,7 +25,7 @@
 //! SOFTWARE.
 
 use crate::{PeerId, Scope};
-use grammers_client::tl::{enums as e, functions as f};
+use grammers_client::tl::{enums as e, functions as f, types as t};
 use grammers_session::types::PeerId as Id;
 use std::collections::{HashMap, HashSet};
 
@@ -549,6 +549,16 @@ impl FolderBook {
         self.folder(scope).is_some_and(|f| f.rules.exclude_muted)
     }
 
+    /// Whether this chat may be in the open folder only by its unread mention.
+    pub fn needs_mention(&self, scope: Scope, facts: DialogFacts) -> bool {
+        let unknown = DialogFacts {
+            has_unread_mention: None,
+            ..facts
+        };
+        self.folder(scope)
+            .is_some_and(|f| f.membership(unknown) == Membership::Unknown)
+    }
+
     /// Whether pages of the list, or of the archive, can bring chats of the
     /// open folder. Those which it names are read by themselves.
     pub fn needs_pages(&self, scope: Scope, archived: bool) -> bool {
@@ -585,6 +595,14 @@ impl FolderBook {
         if self.snapshot.is_none() {
             self.status = LoadStatus::Loading;
         }
+        Some(ticket)
+    }
+
+    /// The same for chats, which says nothing about the folders themselves.
+    pub fn begin_chats(&mut self, scope: Scope) -> Option<Ticket> {
+        let status = self.status;
+        let ticket = self.begin(scope)?;
+        self.status = status;
         Some(ticket)
     }
 
@@ -682,6 +700,8 @@ pub struct DialogMetadata {
 #[derive(Default)]
 pub(crate) struct MetadataCache {
     rows: HashMap<PeerId, DialogMetadata>,
+    /// Chats with news which no list has shown yet.
+    unlisted: HashSet<PeerId>,
 }
 
 impl MetadataCache {
@@ -703,6 +723,10 @@ impl MetadataCache {
     /// The account has left or deleted this chat. It may come back as new.
     pub(crate) fn forget(&mut self, peer: PeerId) {
         self.rows.remove(&peer);
+    }
+
+    pub(crate) fn take_unlisted(&mut self) -> Vec<PeerId> {
+        std::mem::take(&mut self.unlisted).into_iter().collect()
     }
 
     pub(crate) fn snapshot(&self) -> Vec<DialogMetadata> {
@@ -753,6 +777,13 @@ impl MetadataCache {
         fresh
     }
 
+    /// The own deletion comes back without its numbers.
+    pub(crate) fn deleted(&mut self, peer: PeerId, id: i32) -> Option<DialogMetadata> {
+        let row = self.rows.get_mut(&peer)?;
+        row.activity.take_if(|(last, _)| *last == id)?;
+        Some(*row)
+    }
+
     /// The UI sees only loaded metadata. Unmentioned new messages cannot
     /// invalidate known mention state; reads/deletions cannot create an
     /// unread mention, so only existing positive facts can become unknown.
@@ -799,7 +830,11 @@ impl MetadataCache {
                         user_kinds.entry(peer).or_insert(Kind::Unknown);
                     }
                 }
+                // The account may have joined it on another device.
+                Channel(u) => self.unlisted.extend(metadata_channel(u.channel_id)),
                 ReadMessagesContents(_) => clear_nonchannel = true,
+                // Only the receipt of an own request, which names no messages.
+                DeleteMessages(u) if u.messages.is_empty() => {}
                 DeleteMessages(u) => {
                     clear_nonchannel = true;
                     if u.messages.len().saturating_add(deleted_nonchannel.len()) <= MAX_REFS {
@@ -834,9 +869,10 @@ impl MetadataCache {
                         }
                     }
                 }
-                NewMessage(u) => self.observe_message(&u.message, false, &mut changed, &mut clear),
-                NewChannelMessage(u) => {
-                    self.observe_message(&u.message, false, &mut changed, &mut clear)
+                NewMessage(t::UpdateNewMessage { message, .. })
+                | NewChannelMessage(t::UpdateNewChannelMessage { message, .. }) => {
+                    self.unlisted.extend(self.without_row(message));
+                    self.observe_message(message, false, &mut changed, &mut clear)
                 }
                 EditMessage(u) => self.observe_message(&u.message, true, &mut changed, &mut clear),
                 EditChannelMessage(u) => {
@@ -886,6 +922,17 @@ impl MetadataCache {
                 .collect(),
             filters_changed,
         )
+    }
+
+    /// The chat of this message, if no list has shown it with a last message.
+    /// Every kind of message counts, also one which gets no row of its own.
+    fn without_row(&self, raw: &e::Message) -> Option<PeerId> {
+        let (peer, ..) = raw_message_fact(raw)?;
+        let known = self
+            .rows
+            .get(&peer)
+            .is_some_and(|row| row.activity.is_some());
+        (!known).then_some(peer)
     }
 
     fn observe_message(

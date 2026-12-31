@@ -1009,14 +1009,16 @@ impl<'a> Connected<'a> {
                     Err(error) if passing(error) => Err(error),
                     Err(error) => return Err(error),
                 };
-                let mut metadata = Vec::new();
+                // The dates order the whole list too, and a change is worth
+                // another attempt even if this one has failed.
+                self.folders_requested = true;
+                self.name_unlisted().await?;
+                let metadata = self.folder_metadata.snapshot();
                 let result = result.map(|(mut set, references)| {
                     if !self.premium {
                         set.all_first();
                     }
                     self.folder_references = references;
-                    self.folders_requested = true;
-                    metadata = self.folder_metadata.snapshot();
                     set
                 });
                 Event::Folders {
@@ -1036,6 +1038,12 @@ impl<'a> Connected<'a> {
                 let result = match rows.await.unwrap_or(Err(Failure::Timeout)) {
                     Ok((mut dialogs, metadata)) => {
                         self.dirty |= !dialogs.is_empty();
+                        // This answer ends a doubt, which a page must not.
+                        let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
+                        for row in &dialogs {
+                            self.mutes.settle(row.peer, row.mute, stamp);
+                            self.unread_marks.settle(row.peer, row.unread_mark, stamp);
+                        }
                         self.listed(&mut dialogs).await?;
                         Ok((dialogs, self.folder_metadata.answered(metadata)))
                     }
@@ -1366,6 +1374,11 @@ impl<'a> Connected<'a> {
                 self.targets
                     .delete_for_me(&self.wire, peer, id, expected)
                     .await?;
+                if let Some(row) = self.folder_metadata.deleted(peer, id.0)
+                    && self.folders_requested
+                {
+                    self.account.emit(Event::FolderMetadata(vec![row])).await?;
+                }
                 Event::Deleted {
                     peer: Some(peer),
                     ids: vec![id],
@@ -1837,6 +1850,7 @@ impl<'a> Connected<'a> {
         for event in counts.events(false) {
             self.account.emit(event).await?;
         }
+        self.name_unlisted().await?;
         // After the messages, because this already knows which of them are
         // deleted again. Their chats must not move up.
         if self.folders_requested && !metadata.is_empty() {
@@ -1930,6 +1944,18 @@ impl<'a> Connected<'a> {
             }
             other => other,
         }
+    }
+
+    /// The window asks about such chats, but not before it has read the first
+    /// page and asked for the folders.
+    async fn name_unlisted(&mut self) -> Result<(), Failure> {
+        if self.folders_requested {
+            let peers = self.folder_metadata.take_unlisted();
+            if !peers.is_empty() {
+                self.account.emit(Event::Unlisted(peers)).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn reset_history(&mut self, peer: Option<PeerId>) -> Result<(), Failure> {

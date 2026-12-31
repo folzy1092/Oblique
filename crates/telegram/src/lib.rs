@@ -247,8 +247,9 @@ pub enum Command {
     Folders {
         ticket: folder_projection::Ticket,
     },
-    /// Read some chats by themselves: those which the open folder names, or
-    /// whose facts are in doubt. At most `FOLDER_CHATS`.
+    /// Read some chats by themselves: those which have news and no row, which
+    /// the open folder names, or whose facts are in doubt. At most
+    /// `FOLDER_CHATS`.
     FolderChats {
         ticket: folder_projection::Ticket,
         peers: Vec<PeerId>,
@@ -490,6 +491,8 @@ pub enum Event {
     },
     FolderMetadata(Vec<folder_projection::DialogMetadata>),
     FoldersInvalidated,
+    /// Something is new in these chats, and no list has brought them yet.
+    Unlisted(Vec<PeerId>),
     /// Membership and permissions for dialogs already loaded by this generation.
     Groups(Vec<(PeerId, Arc<GroupInfo>)>),
     DialogsFailed {

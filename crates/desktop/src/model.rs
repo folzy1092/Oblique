@@ -590,16 +590,24 @@ impl Model {
             self.request_dialogs();
         }
     }
-    pub fn prefetch_dialogs(&mut self, visible_end: usize) {
+    pub fn prefetch_dialogs(&mut self, visible: std::ops::Range<usize>) {
         // A sparse local view must not walk the entire account.
         if self.folders.custom(self.scope) {
-            return self.prefetch_folder(visible_end);
+            return self.prefetch_folder(visible.end);
         }
+        // Chats which have been read by themselves can stand below the pages,
+        // and those in between are not there yet.
+        let paged = |rows: std::ops::Range<usize>| {
+            let rows = self.filtered.get(rows).unwrap_or_default();
+            rows.iter().any(|&i| self.paged(self.dialogs[i].peer))
+        };
+        let rows = self.filtered.len();
+        let end = visible.end + 5;
         if self.page() == DialogPage::More
             && self.dialog_filter == DialogFilter::All
             && self.filter.trim().is_empty()
-            && !self.filtered.is_empty()
-            && visible_end >= self.filtered.len().saturating_sub(5)
+            && rows > 0
+            && (end >= rows || !paged(end..rows) && paged(visible.start..end))
         {
             self.request_dialogs();
         }
@@ -755,8 +763,12 @@ impl Model {
     }
     fn append_dialogs(&mut self, archived: bool, dialogs: Vec<Dialog>, more: bool) {
         let mut found = self.lift_found(archived, &dialogs);
+        let pins = dialogs.iter().filter(|dialog| dialog.pinned);
+        self.folders
+            .order
+            .pins_listed(pins.map(|dialog| dialog.peer));
         let start = self.dialogs.len();
-        let mut pinned = !found.is_empty();
+        let pinned = !found.is_empty() || dialogs.iter().any(|dialog| dialog.pinned);
         for dialog in dialogs {
             // A waiting row has its place already, even in a full list.
             if self.dialogs.len() + found.len() == MAX_DIALOGS
@@ -770,7 +782,6 @@ impl Model {
             }
             let mut dialog = self.contacts.place(&mut found, dialog);
             self.revoke_unavailable(&mut dialog);
-            pinned |= dialog.pinned;
             self.indices.insert(dialog.peer, self.dialogs.len());
             self.dialogs.push(dialog);
         }
@@ -788,7 +799,7 @@ impl Model {
         };
         self.dialogs.extend(found);
         if pinned {
-            self.reorder();
+            self.arrange_pins();
         } else if self.folders.custom(self.scope) {
             self.folders.dirty = true;
         } else if archived == self.archived {
@@ -1660,6 +1671,10 @@ impl Model {
                 dialogs,
                 more,
             } => {
+                if self.dialogs.is_empty() {
+                    // What was new before is in this page or below it.
+                    self.folders.plan.wanted.clear();
+                }
                 self.append_dialogs(archived, dialogs, more);
                 self.folder_page_read(archived);
             }
@@ -1675,6 +1690,11 @@ impl Model {
             Event::FolderChats { ticket, result } => self.receive_folder_chats(ticket, result),
             Event::FolderMetadata(metadata) => self.learn_folder_facts(metadata),
             Event::FoldersInvalidated => self.folders.plan.outdated(),
+            Event::Unlisted(peers) => {
+                for peer in peers {
+                    self.want_chat(peer, None);
+                }
+            }
             Event::NotifyDefaults(defaults) => {
                 let known = |d: NotifyDefaults| [d.users, d.groups, d.channels];
                 // An update may only say that a value is no longer certain.
@@ -1764,7 +1784,10 @@ impl Model {
                 }
             }
             Event::HistoryReset { peer } => {
-                self.folders.history_reset(self.scope, peer);
+                if let Some(peer) = peer {
+                    self.want_chat(peer, None);
+                }
+                self.folders.history_reset(self.scope, peer, &self.dialogs);
                 self.recent.reset(peer);
                 self.pairs.revoke(peer, None);
                 for &p in self.replies.keys() {
@@ -1861,14 +1884,22 @@ impl Model {
                 {
                     self.hold_view(|moving| moving == peer);
                     self.dialogs[i].pinned = pinned;
-                    // The newest pin is the first one, as in MawGram.
                     self.dialogs[..=i].rotate_right(1);
-                    self.folders.order.happened(peer, None);
+                    self.folders.order.pin(peer, pinned);
                     self.reorder();
+                } else if pinned {
+                    self.folders.order.pin(peer, true);
+                }
+                self.want_chat(peer, None);
+            }
+            Event::PinnedOrder { archived, peers } => {
+                self.pinned_in_order(archived, &peers);
+                for peer in peers {
+                    self.want_chat(peer, None);
                 }
             }
-            Event::PinnedOrder { archived, peers } => self.pinned_in_order(archived, &peers),
             Event::Archived { peer, archived } => {
+                self.want_chat(peer, None);
                 if let Some(&i) = self.indices.get(&peer)
                     && self.dialogs[i].archived != archived
                 {
@@ -1906,6 +1937,7 @@ impl Model {
                 self.count_incoming(&m, recovered);
                 if recovered || !m.edited {
                     self.arrived(m.peer, m.id, m.date);
+                    self.want_chat(m.peer, Some(&m));
                 }
                 self.update_preview(&m);
                 if let Some(t) = self.timelines.get_mut(&m.peer) {
@@ -1926,6 +1958,7 @@ impl Model {
                 }
             }
             Event::Deleted { peer, ids } => {
+                self.folders.plan.deleted(peer, &ids);
                 self.pairs.revoke(peer, Some(&ids));
                 let active: Vec<_> = self
                     .replies
@@ -3010,7 +3043,7 @@ mod tests {
         );
         m.filter = "dialog 4".into();
         m.refilter();
-        m.prefetch_dialogs(1);
+        m.prefetch_dialogs(0..1);
         assert!(m.commands.is_empty());
         m.request_dialogs();
         m.request_dialogs();
@@ -3023,11 +3056,11 @@ mod tests {
         assert_eq!(m.dialogs[0].peer, PeerId(3));
         m.filter.clear();
         m.refilter();
-        m.prefetch_dialogs(3);
+        m.prefetch_dialogs(0..3);
         assert_eq!(m.commands.len(), 1);
         m.commands.clear();
         m.ingest(m.scope, page(false, 2..=4, true));
-        m.prefetch_dialogs(3);
+        m.prefetch_dialogs(0..3);
         assert!(m.commands.is_empty());
         assert_eq!(m.page(), DialogPage::Manual);
     }
@@ -3073,7 +3106,7 @@ mod tests {
         assert_eq!(m.filtered, [m.indices[&PeerId(2)]]);
         m.filter = " DiAlog 1 ".into();
         m.edit_filter();
-        m.prefetch_dialogs(1);
+        m.prefetch_dialogs(0..1);
         assert!(m.filtered.is_empty() && m.commands.is_empty());
         let stale = Scope {
             generation: 7,
@@ -3088,7 +3121,7 @@ mod tests {
         m.ingest(m.scope, pin(10, false));
         m.filter.clear();
         m.edit_filter();
-        m.prefetch_dialogs(1);
+        m.prefetch_dialogs(0..1);
         assert!(m.filtered.is_empty() && m.commands.is_empty());
         m.request_dialogs();
         m.request_dialogs();
@@ -3098,7 +3131,7 @@ mod tests {
         ));
         m.commands.clear();
         m.ingest(m.scope, page(true, 12..=13, true));
-        m.prefetch_dialogs(1);
+        m.prefetch_dialogs(0..1);
         assert!(m.filtered.is_empty() && m.commands.is_empty());
         m.ingest(m.scope, pin(12, true));
         assert_eq!(m.filtered, [m.indices[&PeerId(12)]]);

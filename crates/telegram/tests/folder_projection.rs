@@ -509,6 +509,49 @@ fn the_named_chats_need_no_pages_and_begin_with_the_pinned_ones() {
 }
 
 #[test]
+fn a_mention_matters_only_where_nothing_else_decides() {
+    let a = scope(1, 1);
+    let mut book = FolderBook::default();
+    book.activate(a);
+    let ticket = book.begin(a).unwrap();
+    let mut unread = filter(2);
+    unread.exclude_peers = vec![peer(9)];
+    book.complete(ticket, Ok(project(vec![e::DialogFilter::Filter(unread)])));
+    let read = |id| DialogFacts {
+        read: Some(true),
+        has_unread_mention: Some(true),
+        ..facts(id, Kind::Contact)
+    };
+    assert!(!book.needs_mention(a, read(3)), "every chat is shown");
+    assert!(book.choose(a, TabId::Folder(2)));
+    assert!(book.needs_mention(a, read(3)));
+    // It is unread anyway, of another kind or excluded by its name.
+    assert!(!book.needs_mention(a, facts(3, Kind::Contact)));
+    assert!(!book.needs_mention(
+        a,
+        DialogFacts {
+            kind: Kind::Bot,
+            ..read(3)
+        }
+    ));
+    assert!(!book.needs_mention(a, read(9)));
+}
+
+#[test]
+fn a_question_about_chats_says_nothing_about_the_folders() {
+    let a = scope(1, 1);
+    let mut book = FolderBook::default();
+    book.activate(a);
+    let ticket = book.begin(a).unwrap();
+    assert!(book.complete(ticket, Err(Invalid::Malformed)));
+    let failed = LoadStatus::Failed;
+    assert_eq!(book.status(a), failed);
+    let ticket = book.begin_chats(a).unwrap();
+    assert!(book.loading(a) && book.status(a) == failed);
+    assert!(book.finish(ticket) && !book.loading(a) && book.status(a) == failed);
+}
+
+#[test]
 fn the_open_folder_returns_after_a_lost_connection_unless_another_view_was_chosen() {
     let a = scope(1, 1);
     let folders = || Ok(project(vec![e::DialogFilter::Filter(filter(2))]));
@@ -574,6 +617,9 @@ fn metadata_page_overlap_and_live_invalidation_do_not_guess_mentions() {
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].has_unread_mention, None);
     assert_eq!(cache.snapshot()[0].kind, Kind::Contact);
+    assert!(cache.deleted(PeerId(7), 2).is_none());
+    assert_eq!(cache.deleted(PeerId(7), 1).unwrap().activity, None);
+    assert!(cache.take_unlisted().is_empty());
 }
 
 #[cfg(feature = "lab")]

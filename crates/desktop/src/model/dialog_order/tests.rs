@@ -376,7 +376,8 @@ fn a_chat_which_loses_its_last_message_waits_for_the_date_of_the_one_before() {
     // An ID below the deleted one, and only now is it believed.
     frame(&mut m, [news(6, Some((3, 350)))]);
     order(&m, &[1, 2, 3, 4, 6, 5, 7]);
-    assert!(m.folders.order.outdated.is_empty());
+    // The answer about the chat ends the doubt.
+    m.folders.order.outdated.clear();
     frame(&mut m, [news(6, Some((2, 900)))]);
     order(&m, &[1, 2, 3, 4, 6, 5, 7]);
 
@@ -396,17 +397,57 @@ fn the_first_date_after_a_gap_places_a_chat_and_any_other_first_date_does_not() 
     let facts = [(2, 600), (3, 500), (4, 400), (5, 300)];
     let facts = facts.map(|(peer, date)| fact(peer, Some((3, date))));
     m.ingest(m.scope, Event::FolderMetadata(facts.into()));
-    let nothing = [fact(6, None), fact(7, None)];
-    m.ingest(m.scope, Event::FolderMetadata(nothing.into()));
     frame(&mut m, [news(6, Some((3, 450)))]);
     order(&m, &[1, 2, 3, 4, 5, 6, 7]);
-    let reset = Event::HistoryReset {
-        peer: Some(PeerId(7)),
-    };
-    frame(&mut m, [reset]);
+    // The worker has lost the date before anybody has asked for it.
+    frame(&mut m, [news(7, None)]);
+    order(&m, &[1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(m.folders.order.outdated, [PeerId(7)].into());
     frame(&mut m, [news(7, Some((3, 550)))]);
     order(&m, &[1, 2, 7, 3, 4, 5, 6]);
-    assert!(m.folders.order.outdated.is_empty());
+}
+
+/// Nothing may have happened in any of them, but nobody knows.
+#[test]
+fn a_gap_before_the_first_date_puts_every_chat_in_doubt() {
+    let mut m = model();
+    frame(&mut m, [Event::HistoryReset { peer: None }]);
+    assert_eq!(m.folders.order.outdated.len(), 7);
+    // The first date is not an answer about the chat.
+    frame(&mut m, [news(6, Some((3, 200)))]);
+    assert_eq!(m.folders.order.outdated.len(), 7);
+}
+
+#[test]
+fn a_chat_in_doubt_still_goes_to_its_place_in_the_other_list() {
+    let message = Event::Message(row(3, 4, 700));
+    for message in [None, Some(message)] {
+        let mut m = dated(&KNOWN);
+        frame(&mut m, page(8, &[900, 100], true));
+        let gone = [archive(3, true), news(3, None)];
+        frame(&mut m, message.into_iter().chain(gone));
+        m.select_folder(true);
+        order(&m, &[8, 3, 9]);
+    }
+    // Without a date there is no place yet, so Telegram is asked for one.
+    let mut m = model();
+    frame(&mut m, page(8, &[900, 100], true));
+    frame(&mut m, [archive(3, true)]);
+    assert_eq!(m.folders.order.outdated, [PeerId(3)].into());
+    frame(&mut m, [news(3, Some((3, 500)))]);
+    m.select_folder(true);
+    order(&m, &[8, 3, 9]);
+}
+
+#[test]
+fn a_message_which_the_row_does_not_know_places_a_chat_without_a_date() {
+    let mut m = model();
+    let facts = [(2, 600), (3, 500), (4, 400), (5, 300)];
+    let facts = facts.map(|(peer, date)| fact(peer, Some((3, date))));
+    m.ingest(m.scope, Event::FolderMetadata(facts.into()));
+    // A photo or a service message comes only with the facts.
+    frame(&mut m, [news(7, Some((4, 450)))]);
+    order(&m, &[1, 2, 3, 7, 4, 5, 6]);
 }
 
 #[test]
