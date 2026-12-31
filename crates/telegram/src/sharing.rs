@@ -119,6 +119,22 @@ impl Loaded {
         known.get(&peer.0).is_some_and(|(_, at)| *at != 0)
     }
 
+    /// Search admits no private peer until the cached conversation policy
+    /// positively says sharing is open and no earlier closed fact remains.
+    pub(crate) fn search_allowed(&self, peer: PeerId) -> bool {
+        peer.0 > 0
+            && self
+                .known
+                .borrow()
+                .get(&peer.0)
+                .is_some_and(|(closed, at)| !closed && *at != 0)
+            && !self
+                .earlier
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&peer)
+    }
+
     /// Lines can be missing now. The next ones of any age may say what is true.
     pub(crate) fn missed(&self) {
         self.known
