@@ -223,6 +223,12 @@ fn only_a_neighbour_which_can_mislead_leads_to_a_question() {
         "цена 100₽:[https://example.org/a]",
         "官网\u{3000}[example.org]。",
         "See [example.org]'s page and [https://example.org]’s",
+        "ℹ\u{fe0f}[example.org] ℹ[https://example.org/a]",
+        "Сайт|[https://example.org/a]| ·[https://example.org/a]",
+        "\u{200e}[https://example.org/a] Voir «\u{202f}[https://example.org/a]\u{202f}».",
+        "+20°C:[https://example.org/a] Liên kết:[https://example.org/a]",
+        "🇷🇺[https://example.org/a] ⏸[https://example.org/a] 谢谢。[https://example.org/a]",
+        "1)[name@example.org] -[name@example.org]",
     ] {
         assert!(!asks(text), "{text}");
     }
@@ -264,6 +270,19 @@ fn only_a_neighbour_which_can_mislead_leads_to_a_question() {
         "[https://example.co]\u{1f67c}uk/login",
         "[https://example.co]。uk/login",
         "[https://example.co]'show",
+        "[https://example.co]⚫uk/login",
+        "google⚫[com.example.org]",
+        "mercedes➖[benz.example]",
+        // Signs like a letter.
+        "w\u{2139}[kipedia.org]",
+        "\u{2139}[nstagram.com]",
+        "\u{2758}[nstagram.com]",
+        "🅱[ank.example]",
+        "🇬[oogle.com]",
+        "bank\u{200b}[example.org]",
+        // They belong to the name of a mailbox.
+        "_[ivan@example.org]",
+        "007.[bond@example.org]",
     ] {
         assert!(asks(text), "{text}");
     }
