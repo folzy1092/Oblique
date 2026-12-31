@@ -32,6 +32,8 @@ mod reaction_counts;
 pub(crate) mod removal;
 mod rich_text;
 mod row;
+#[cfg(test)]
+mod text_selection;
 mod ticks;
 pub(crate) use row::Look;
 pub(crate) mod schedule;

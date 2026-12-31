@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+use eframe::egui::{Color32, Context, FontId, RawInput, text::CCursor, vec2};
+use oblique_telegram::{AccountId, Auth, Byline, Extra, TextKind};
+
+fn key() -> RowKey {
+    RowKey {
+        scope: Scope {
+            account: AccountId(1),
+            generation: 1,
+        },
+        peer: PeerId(1),
+        pane: Pane::Primary,
+        history_epoch: 0,
+        revision: 1,
+        message: MessageId(3),
+    }
+}
+fn row(text: &str) -> Message {
+    Message {
+        peer: key().peer,
+        id: key().message,
+        text: text.to_owned(),
+        text_kind: TextKind::Plain,
+        outgoing: false,
+        date: 1,
+        edited: false,
+        document: None,
+        byline: Byline::default(),
+        extra: Extra::default(),
+    }
+}
+fn gate() -> FrameGate {
+    FrameGate {
+        focused: true,
+        visible: true,
+        unobscured: true,
+        streamer: false,
+    }
+}
+fn geometry(g: &Galley) -> Geometry {
+    Geometry {
+        origin: pos2(20., 30.),
+        clip: g.rect.translate(vec2(20., 30.)).expand(1.),
+    }
+}
+fn galley(ctx: &Context, value: &str, width: f32) -> Arc<Galley> {
+    let mut result = None;
+    let mut out = ctx.run_ui(
+        RawInput {
+            focused: true,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600., 1200.))),
+            ..Default::default()
+        },
+        |ui| {
+            result = Some(ui.painter().layout(
+                value.to_owned(),
+                FontId::proportional(15.),
+                Color32::WHITE,
+                width,
+            ));
+        },
+    );
+    out.textures_delta.clear();
+    result.unwrap()
+}
+fn witness<'a>(k: RowKey, row: &'a Message, g: &'a Arc<Galley>) -> Witness<'a> {
+    Witness::admit(k, row, g, gate(), geometry(g)).unwrap()
+}
+fn point(g: &Galley, index: usize) -> Pos2 {
+    g.pos_from_cursor(CCursor::new(index)).center() + geometry(g).origin.to_vec2()
+}
+
+#[test]
+fn scalar_boundaries_never_split_graphemes_or_miscount_utf16() {
+    let text = "A😀e\u{301}👩‍👩‍👧‍👦🇱🇻Z";
+    let parts: Vec<_> = text.grapheme_indices(true).collect();
+    assert_eq!(parts.len(), 6);
+    assert_eq!(boundary(text, 3), Some(parts[2].0)); // between e and acute
+    assert_eq!(boundary(text, 2), Some(parts[2].0)); // after surrogate pair
+    assert_eq!(boundary(text, text.chars().count() + 1), None);
+    let bytes = parts[2].0..parts[5].0;
+    let (quote, offset, length) = selected(text, bytes).unwrap();
+    assert_eq!(quote, "e\u{301}👩‍👩‍👧‍👦🇱🇻");
+    assert_eq!(offset, 3);
+    assert_eq!(length, 17); // combining pair 2, family 11, flag 4
+    assert!(selected(text, 2..parts[2].0).is_none());
+    assert!(selected(text, parts[2].0 + 1..parts[3].0).is_none());
+    assert!(selected(text, 0..usize::MAX).is_none());
+}
+
+#[test]
+fn exact_reverse_drag_highlight_then_explicit_quote_only() {
+    let ctx = Context::default();
+    let row = row("A😀 café");
+    let g = galley(&ctx, &row.text, 500.);
+    let w = witness(key(), &row, &g);
+    let mut selection = Selection::default();
+    let strong = Arc::strong_count(&g);
+    assert!(selection.begin(&w, point(&g, row.text.chars().count())));
+    assert!(selection.highlight(&w).is_none()); // no accidental cancel at press
+    assert!(selection.extend(&w, point(&g, 1)));
+    assert_eq!(selection.highlight(&w), Some(1..row.text.len()));
+    assert_eq!(Arc::strong_count(&g), strong); // no retained source allocation
+    assert!(selection.release(&w));
+    let quote = selection.take_quote(&w).unwrap();
+    assert_eq!(quote.text, "😀 café");
+    assert_eq!(quote.offset_utf16, 1);
+    assert_eq!(quote.length_utf16, 7);
+    assert_eq!(quote.bytes, 1..row.text.len());
+    assert_eq!(quote.key.scope(), key().scope);
+    assert_eq!(quote.key.peer(), row.peer);
+    assert_eq!(quote.key.message(), row.id);
+    assert_eq!(quote.key.revision(), 1);
+    assert!(selection.take_quote(&w).is_none());
+    assert!(selection.begin_scalar(&w, 0));
+    assert!(selection.extend_scalar(&w, 1));
+    assert!(selection.take_quote(&w).is_none()); // no release, no quote
+}
+
+#[test]
+fn bounded_range_preserves_spaces_and_rejects_oversize_or_empty() {
+    let text = format!(" {} ", "😀".repeat(512));
+    assert_eq!(selected(&text, 1..text.len() - 1).unwrap().2, 1024);
+    assert!(selected(&text, 0..text.len()).is_none());
+    let ctx = Context::default();
+    let row = row(" x ");
+    let g = galley(&ctx, &row.text, 500.);
+    let w = witness(key(), &row, &g);
+    let mut selection = Selection::default();
+    assert!(selection.begin_scalar(&w, 0));
+    assert!(selection.extend_scalar(&w, 1)); // whitespace can be intermediate
+    assert!(selection.extend_scalar(&w, 3));
+    assert!(selection.release(&w));
+    assert_eq!(selection.take_quote(&w).unwrap().text, " x ");
+    assert!(selection.begin_scalar(&w, 0));
+    assert!(selection.extend_scalar(&w, 1));
+    assert!(!selection.release(&w)); // whitespace-only is not a quote
+    assert!(selection.take_quote(&w).is_none());
+}
+
+#[test]
+fn current_row_gate_denies_hidden_protected_unknown_and_bad_text() {
+    let ctx = Context::default();
+    let base = row("ordinary");
+    let g = galley(&ctx, &base.text, 500.);
+    for case in 0..9 {
+        let mut row = base.clone();
+        let mut gate = gate();
+        match case {
+            0 => row.extra.protected = true,
+            1 => row.extra.expires = Some(i32::MAX),
+            2 => row.extra.scheduled = true,
+            3 => row.text_kind = TextKind::Other,
+            4 => row.text_kind = TextKind::Acknowledged,
+            5 => gate.focused = false,
+            6 => gate.visible = false,
+            7 => gate.unobscured = false,
+            8 => gate.streamer = true,
+            _ => unreachable!(),
+        }
+        assert!(Witness::admit(key(), &row, &g, gate, geometry(&g)).is_none());
+    }
+    let prefixed = galley(&ctx, "synthetic\nordinary", 500.);
+    assert!(Witness::admit(key(), &base, &prefixed, gate(), geometry(&prefixed)).is_none());
+    assert!(!allowed_chat(PeerId(-1), None));
+    assert!(allowed_chat(PeerId(1), None));
+    #[cfg(feature = "lab")]
+    {
+        let mut row = base.clone();
+        row.extra.marks = oblique_telegram::Marks::lab(vec![oblique_telegram::Mark::lab(
+            0..3,
+            oblique_telegram::Style::Spoiler,
+        )]);
+        assert!(Witness::admit(key(), &row, &g, gate(), geometry(&g)).is_none());
+    }
+}
+
+#[test]
+fn stale_scope_pane_row_revision_allocation_or_clip_revokes() {
+    let ctx = Context::default();
+    let row = row("visible text");
+    let g = galley(&ctx, &row.text, 500.);
+    let w = witness(key(), &row, &g);
+    let mut state = Selection::default();
+    for case in 0..4 {
+        assert!(state.begin_scalar(&w, 0));
+        assert!(state.extend_scalar(&w, 7));
+        assert!(state.release(&w));
+        let mut k = key();
+        match case {
+            0 => k.scope.generation += 1,
+            1 => k.pane = Pane::Secondary,
+            2 => k.history_epoch += 1,
+            3 => k.revision += 1,
+            _ => unreachable!(),
+        }
+        let other = witness(k, &row, &g);
+        assert!(state.take_quote(&other).is_none());
+    }
+    assert!(state.begin_scalar(&w, 0));
+    assert!(state.extend_scalar(&w, 7));
+    assert!(state.release(&w));
+    let different = galley(&ctx, &row.text, 80.);
+    assert!(!Arc::ptr_eq(&g, &different));
+    assert!(
+        state
+            .take_quote(&witness(key(), &row, &different))
+            .is_none()
+    );
+    assert!(state.begin_scalar(&w, 0));
+    assert!(state.extend_scalar(&w, 7));
+    assert!(state.release(&w));
+    let mut clipped = geometry(&g);
+    clipped.clip.set_left(clipped.clip.right() - 3.);
+    let w_clip = Witness::admit(key(), &row, &g, gate(), clipped).unwrap();
+    assert!(state.take_quote(&w_clip).is_none());
+    assert!(state.begin_scalar(&w, 0));
+    state.reconcile(None);
+    assert!(!state.extend_scalar(&w, 2));
+}
+
+#[test]
+fn model_current_pane_and_repairing_revoke_without_network() {
+    let ctx = Context::default();
+    let mut model = crate::model::Model::new(key().scope);
+    crate::model::fixture::load(&mut model, 3, 5);
+    let peer = model.primary.unwrap();
+    let target = model.timelines[&peer].rows.back().unwrap().id;
+    let g = galley(
+        &ctx,
+        &model.timelines[&peer].rows.back().unwrap().text,
+        500.,
+    );
+    let mut state = Selection::default();
+    {
+        let w = Witness::current(&model, Pane::Primary, target, &g, gate(), geometry(&g)).unwrap();
+        assert!(state.begin_scalar(&w, 0));
+        assert!(state.extend_scalar(&w, 2));
+        assert!(state.release(&w));
+    }
+    assert!(Witness::current(&model, Pane::Secondary, target, &g, gate(), geometry(&g)).is_none());
+    model.ingest(model.scope, oblique_telegram::Event::Repairing);
+    assert!(!model.online());
+    state.reconcile(
+        Witness::current(&model, Pane::Primary, target, &g, gate(), geometry(&g)).as_ref(),
+    );
+    model.ingest(model.scope, oblique_telegram::Event::Auth(Auth::Authorized));
+    assert!(model.waits_for(peer, target).is_some());
+    assert!(Witness::current(&model, Pane::Primary, target, &g, gate(), geometry(&g)).is_none());
+    assert!(state.drag.is_none());
+}
+
+#[test]
+fn sticky_revocation_on_each_event_and_group_rights() {
+    use oblique_telegram::{Event, GroupDetails, GroupRole, Limits};
+    let allowed = GroupDetails {
+        kind: GroupKind::Group,
+        members: Some(3),
+        role: Some(GroupRole::Member),
+        protected: false,
+        admin: Box::new([]),
+        personal: None,
+        defaults: None,
+        community: false,
+    };
+    assert!(allowed_chat(
+        PeerId(-1),
+        Some(&GroupInfo::Active(allowed.clone()))
+    ));
+    assert!(!allowed_chat(PeerId(-1), Some(&GroupInfo::Partial)));
+    let mut denied = allowed.clone();
+    denied.personal = Some(Limits {
+        actions: Box::new([GroupAction::ViewMessages]),
+        until_date: 0,
+    });
+    assert!(!allowed_chat(
+        PeerId(-1),
+        Some(&GroupInfo::Active(denied.clone()))
+    ));
+    let ctx = Context::default();
+    let row = row("visible text");
+    let g = galley(&ctx, &row.text, 500.);
+    let w = witness(key(), &row, &g);
+    let mut selection = Selection::default();
+    for event in [
+        Event::Repairing,
+        Event::SyncDelayed(true),
+        Event::Sharing(vec![(row.peer, true), (row.peer, false)]),
+        Event::HistoryReset {
+            peer: Some(row.peer),
+        },
+        Event::Deleted {
+            peer: None,
+            ids: vec![row.id],
+        },
+        Event::Message(row.clone()), // even same text is a new projection
+        Event::Groups(vec![
+            (row.peer, Arc::new(GroupInfo::Active(denied.clone()))),
+            (row.peer, Arc::new(GroupInfo::Active(allowed.clone()))),
+        ]),
+    ] {
+        assert!(selection.begin_scalar(&w, 0));
+        assert!(selection.extend_scalar(&w, 7));
+        assert!(selection.release(&w));
+        selection.before_event(&event);
+        // No old selection after a later authorization/visibility restoration.
+        selection.before_event(&Event::Auth(Auth::Authorized));
+        assert!(selection.take_quote(&w).is_none());
+    }
+}
