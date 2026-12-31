@@ -959,10 +959,9 @@ impl State {
             .pending
             .as_ref()
             .is_some_and(|q| q.current(model, q.key.peer).is_none())
+            && let Some(q) = self.pending.take()
         {
-            if let Some(q) = self.pending.take() {
-                self.mark_revoked(q.key.peer);
-            }
+            self.mark_revoked(q.key.peer);
         }
         self.revoke_flights(|key| !flight_current(model, key));
     }
@@ -1074,10 +1073,10 @@ impl State {
         let Some(quote) = self.selection.take_quote(witness) else {
             return false;
         };
-        if let Some(old) = self.pending.take() {
-            if old.key.peer != quote.key.peer {
-                self.mark_revoked(old.key.peer);
-            }
+        if let Some(old) = self.pending.take()
+            && old.key.peer != quote.key.peer
+        {
+            self.mark_revoked(old.key.peer);
         }
         self.revoked.remove(&quote.key.peer);
         self.changed(quote.key.peer);
