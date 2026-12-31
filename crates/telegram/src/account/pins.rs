@@ -4,7 +4,10 @@ use super::Connected;
 use crate::pinned_state::actor::{self, Actor};
 use crate::{Event, Failure, GroupAction, GroupInfo, GroupKind, MessageId, PeerId, Scope, chats};
 use grammers_client::tl::enums as e;
-use std::sync::Weak;
+use std::{
+    sync::Weak,
+    time::{Duration, Instant},
+};
 
 pub(super) struct ActivePins {
     scope: Scope,
@@ -13,6 +16,35 @@ pub(super) struct ActivePins {
     peer: PeerId,
     lease: Weak<()>,
     state: Actor,
+    // One bounded revalidation after an ordered gap for this explicit open.
+    recoverable: bool,
+}
+
+pub(super) struct PinIntent {
+    scope: Scope,
+    pane: u8,
+    request: u64,
+    peer: PeerId,
+    lease: Weak<()>,
+    deadline: Instant,
+    retried: bool,
+}
+impl PinIntent {
+    fn matching(&self, scope: Scope, peer: PeerId, ticket: &Weak<()>) -> bool {
+        self.scope == scope && self.peer == peer && Weak::ptr_eq(&self.lease, ticket)
+    }
+    fn unknown(&self, refresh: bool) -> Event {
+        Event::Pins {
+            scope: self.scope,
+            pane: self.pane,
+            request: self.request,
+            peer: self.peer,
+            ids: None,
+            rows: Vec::new(),
+            complete: false,
+            needs_refresh: refresh,
+        }
+    }
 }
 
 fn allowed_group(info: &GroupInfo) -> bool {
@@ -111,8 +143,116 @@ impl Connected<'_> {
     }
 
     pub(super) async fn pins_sync_barrier(&mut self) -> Result<(), Failure> {
-        if self.search_sync_uncertain() {
-            self.pins_reset(None).await?;
+        if !self.search_sync_uncertain() {
+            return Ok(());
+        }
+        // Never keep positive content across an unresolved update gap. Keep
+        // the weak panel's existing intent for at most one fresh revalidation.
+        for i in 0..self.pins.len() {
+            if let Some(mut active) = self.pins[i].take() {
+                active.state.revoke();
+                if active.lease.strong_count() != 0 {
+                    self.account.emit(active.snapshot()).await?;
+                    if active.recoverable && self.pins_pending[i].is_none() {
+                        self.pins_pending[i] = Some(PinIntent {
+                            scope: active.scope,
+                            pane: active.pane,
+                            request: active.request,
+                            peer: active.peer,
+                            lease: active.lease.clone(),
+                            deadline: Instant::now() + Duration::from_secs(12),
+                            retried: true,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn pins_ready_at(&self) -> Option<Instant> {
+        if self.auth != crate::Auth::Authorized {
+            return None;
+        }
+        let deadline = self
+            .pins_pending
+            .iter()
+            .flatten()
+            .map(|p| p.deadline)
+            .min()?;
+        if self.wire.waiting() == 0 && !self.search_sync_uncertain() {
+            Some(Instant::now())
+        } else {
+            Some(deadline)
+        }
+    }
+
+    pub(super) async fn resume_pins(&mut self) -> Result<(), Failure> {
+        let now = Instant::now();
+        for index in 0..self.pins_pending.len() {
+            let Some(intent) = self.pins_pending[index].take() else {
+                continue;
+            };
+            if intent.lease.strong_count() == 0 || self.auth != crate::Auth::Authorized {
+                continue;
+            }
+            if self.pins_serial[index] != Some((intent.scope, intent.request)) {
+                continue;
+            }
+            if now >= intent.deadline {
+                self.pins[index] = None;
+                self.account.emit(intent.unknown(true)).await?;
+                self.account
+                    .emit(Event::PinsFailed {
+                        scope: intent.scope,
+                        pane: intent.pane,
+                        request: intent.request,
+                        peer: intent.peer,
+                        error: Failure::Busy,
+                    })
+                    .await?;
+                continue;
+            }
+            if self.wire.waiting() != 0 || self.search_sync_uncertain() {
+                self.pins_pending[index] = Some(intent);
+                continue;
+            }
+            // This is one previously accepted intent, not another UI command,
+            // and cannot bypass its weak lease or monotone request serial.
+            let (scope, pane, request, peer) =
+                (intent.scope, intent.pane, intent.request, intent.peer);
+            match Box::pin(self.run_pins(intent)).await {
+                Err(
+                    error @ (Failure::Denied
+                    | Failure::UnknownPeer
+                    | Failure::Changed
+                    | Failure::Stale
+                    | Failure::Unconfirmed),
+                ) => {
+                    self.account
+                        .emit(Event::PinsFailed {
+                            scope,
+                            pane,
+                            request,
+                            peer,
+                            error,
+                        })
+                        .await?;
+                }
+                Err(error @ Failure::FloodWait(seconds)) => {
+                    self.scoped_wait(seconds, None)?;
+                    self.account
+                        .emit(Event::PinsFailed {
+                            scope,
+                            pane,
+                            request,
+                            peer,
+                            error,
+                        })
+                        .await?;
+                }
+                other => other?,
+            }
         }
         Ok(())
     }
@@ -126,9 +266,6 @@ impl Connected<'_> {
         ticket: &Weak<()>,
     ) -> Result<(), Failure> {
         self.pins_sync_barrier().await?;
-        if self.search_sync_uncertain() {
-            return Err(Failure::Busy);
-        }
         let index = usize::from(pane);
         if index >= self.pins.len()
             || request == 0
@@ -140,9 +277,44 @@ impl Connected<'_> {
         {
             return Err(Failure::Stale);
         }
+        self.pins_serial[index] = Some((scope, request));
+        self.pins_pending[index] = None;
+        let intent = PinIntent {
+            scope,
+            pane,
+            request,
+            peer,
+            lease: ticket.clone(),
+            deadline: Instant::now() + Duration::from_secs(12),
+            retried: false,
+        };
+        if self.wire.waiting() != 0 || self.search_sync_uncertain() {
+            self.pins_pending[index] = Some(intent);
+            return Ok(());
+        }
+        Box::pin(self.run_pins(intent)).await
+    }
+
+    async fn run_pins(&mut self, intent: PinIntent) -> Result<(), Failure> {
+        let PinIntent {
+            scope,
+            pane,
+            request,
+            peer,
+            lease,
+            deadline,
+            retried,
+        } = intent;
+        let index = usize::from(pane);
+        let ticket = &lease;
+        if ticket.strong_count() == 0
+            || self.auth != crate::Auth::Authorized
+            || self.pins_serial[index] != Some((scope, request))
+        {
+            return Err(Failure::Stale);
+        }
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
         let old = self.pins[index].take();
-        self.pins_serial[index] = Some((scope, request));
         if !self.pins_peer_allowed(owner, peer, false) {
             self.pins_reset(Some(peer)).await?;
             self.account
@@ -169,9 +341,11 @@ impl Connected<'_> {
                 peer,
                 lease: ticket.clone(),
                 state: Actor::new(scope, peer, owner, ticket.clone()).ok_or(Failure::Denied)?,
+                recoverable: !retried,
             }
         };
         active.request = request;
+        active.recoverable = !retried;
 
         // Allocate the nested TL read sequence only for this command instead
         // of reserving its maximum future in every Connected::execute frame.
@@ -206,12 +380,32 @@ impl Connected<'_> {
             .await
             .map_err(|_| Failure::Stopped)?;
         tokio::task::yield_now().await;
-        let current = active.lease.strong_count() != 0
+        let same = active.lease.strong_count() != 0
             && self.auth == crate::Auth::Authorized
-            && self.wire.session.owner()? == Some(owner)
-            && self.wire.waiting() == 0
-            && !self.search_sync_uncertain()
-            && self.pins_peer_allowed(owner, peer, true);
+            && self.wire.session.owner()? == Some(owner);
+        let pending_updates = self.wire.waiting() != 0 || self.search_sync_uncertain();
+        if same
+            && pending_updates
+            && !retried
+            && Instant::now() < deadline
+            && matches!(&result, Ok(()) | Err(Failure::Stale))
+        {
+            // Ordered updates must run before a fresh proof. A single
+            // deferred rerun is allowed; do not publish provisional content.
+            active.state.revoke();
+            drop(permit);
+            self.pins_pending[index] = Some(PinIntent {
+                scope,
+                pane,
+                request,
+                peer,
+                lease: active.lease.clone(),
+                deadline,
+                retried: true,
+            });
+            return Ok(());
+        }
+        let current = same && !pending_updates && self.pins_peer_allowed(owner, peer, true);
         if !current {
             active.state.revoke();
             if result.is_ok() {
@@ -264,6 +458,32 @@ impl Connected<'_> {
         if index >= self.pins.len() || scope.account != self.account.id {
             return Err(Failure::Stale);
         }
+        if self.pins_pending[index]
+            .as_ref()
+            .is_some_and(|p| p.matching(scope, peer, ticket) && request > p.request)
+        {
+            self.pins_pending[index] = None;
+            self.pins_serial[index] = Some((scope, request));
+            if self.pins[index]
+                .as_ref()
+                .is_some_and(|a| a.matching(scope, peer, ticket))
+            {
+                self.pins[index] = None;
+            }
+            return self
+                .account
+                .emit(Event::Pins {
+                    scope,
+                    pane,
+                    request,
+                    peer,
+                    ids: None,
+                    rows: Vec::new(),
+                    complete: false,
+                    needs_refresh: false,
+                })
+                .await;
+        }
         let Some(mut active) = self.pins[index].take() else {
             return Err(Failure::Stale);
         };
@@ -276,6 +496,18 @@ impl Connected<'_> {
     }
 
     pub(super) async fn pins_reset(&mut self, peer: Option<PeerId>) -> Result<(), Failure> {
+        for slot in &mut self.pins_pending {
+            if slot
+                .as_ref()
+                .is_some_and(|p| peer.is_none_or(|peer| peer == p.peer))
+            {
+                if let Some(intent) = slot.take()
+                    && intent.lease.strong_count() != 0
+                {
+                    self.account.emit(intent.unknown(true)).await?;
+                }
+            }
+        }
         for slot in &mut self.pins {
             if slot
                 .as_ref()

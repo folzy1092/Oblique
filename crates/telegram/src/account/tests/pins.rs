@@ -308,6 +308,7 @@ async fn pinned_split_scopes_close_and_history_gap() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut script = read(&[9]);
     script.extend(read(&[7]));
+    script.extend(read(&[6]));
     let mut c = authorized_fixture(&a, scripted(script)).await;
     let left = Arc::new(());
     let right = Arc::new(());
@@ -335,8 +336,11 @@ async fn pinned_split_scopes_close_and_history_gap() {
     c.recovery.missing_seq = true;
     c.pins_sync_barrier().await.unwrap();
     snapshot(&mut events, 1, 1, None, false, true);
-    assert_eq!(c.execute(open(1, 2, &right)).await, Err(Failure::Busy));
+    c.execute(open(1, 2, &right)).await.unwrap();
     assert!(events.try_recv().is_err());
+    c.recovery.missing_seq = false;
+    c.resume_pins().await.unwrap();
+    snapshot(&mut events, 1, 2, Some(&[6]), true, false);
 }
 
 #[tokio::test]
@@ -492,4 +496,33 @@ async fn anonymous_duplicate_never_keeps_earlier_visible_pin() {
         ));
         assert_eq!(c.auth, Auth::Authorized);
     }
+}
+
+#[tokio::test]
+async fn pin_intent_waits_for_ordered_gap_and_weak_close_cancels() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(read(&[9]))).await;
+    c.recovery.missing_seq = true;
+    let first = Arc::new(());
+    c.execute(open(0, 1, &first)).await.unwrap();
+    assert!(events.try_recv().is_err());
+    c.execute(Command::ClosePins {
+        scope: S,
+        pane: 0,
+        request: 2,
+        peer: PeerId(6),
+        ticket: Arc::downgrade(&first),
+    })
+    .await
+    .unwrap();
+    snapshot(&mut events, 0, 2, None, false, false);
+    let expired = Arc::new(());
+    c.execute(open(0, 3, &expired)).await.unwrap();
+    drop(expired);
+    c.recovery.missing_seq = false;
+    c.resume_pins().await.unwrap();
+    assert!(events.try_recv().is_err());
+    let last = Arc::new(());
+    c.execute(open(0, 4, &last)).await.unwrap();
+    snapshot(&mut events, 0, 4, Some(&[9]), true, false);
 }

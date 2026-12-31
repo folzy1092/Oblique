@@ -120,6 +120,7 @@ struct Connected<'a> {
     global_search: Option<global_search::ActiveGlobalSearch>,
     global_search_serial: Option<(crate::Scope, u64)>,
     pins: [Option<pins::ActivePins>; 2],
+    pins_pending: [Option<pins::PinIntent>; 2],
     pins_serial: [Option<(crate::Scope, u64)>; 2],
     // Exact peers whose previously known search authority failed a fresh
     // pin rights check. Does not change normal history or sharing policy.
@@ -149,6 +150,7 @@ enum Input {
     Shown,
     /// Time to read the full record of this person.
     Record(PeerId),
+    PinsReady,
     Deadline,
 }
 
@@ -640,6 +642,7 @@ impl<'a> Connected<'a> {
             global_search: None,
             global_search_serial: None,
             pins: Default::default(),
+            pins_pending: Default::default(),
             pins_serial: Default::default(),
             pin_search_denied: Default::default(),
             restrictions: Default::default(),
@@ -701,6 +704,7 @@ impl<'a> Connected<'a> {
         } else {
             self.refresh
         };
+        let pin_deadline = self.pins_ready_at();
         let record = self.unread_record().filter(|_| commands.is_empty());
         let record = async {
             wait_until(record.map(|(_, at)| at)).await;
@@ -735,6 +739,7 @@ impl<'a> Connected<'a> {
             received = self.wire.next() => received.map(|x| Input::Update(Box::new(x))),
             Ok(()) = self.presence.shown.changed() => Ok(Input::Shown),
             Some(peer) = record => Ok(Input::Record(peer)),
+            _ = wait_until(pin_deadline) => Ok(Input::PinsReady),
             _ = wait_until(deadline) => Ok(Input::Deadline),
         }
     }
@@ -744,6 +749,7 @@ impl<'a> Connected<'a> {
             self.global_search = None;
             self.global_search_serial = None;
             self.pins = Default::default();
+            self.pins_pending = Default::default();
             self.pins_serial = Default::default();
             self.pin_search_denied.clear();
             self.reads = ReadBarrier::default();
@@ -899,6 +905,7 @@ impl<'a> Connected<'a> {
                 None => Ok(()),
             },
             Input::Record(peer) => self.record(peer).await,
+            Input::PinsReady => Box::pin(self.resume_pins()).await,
             Input::Deadline if self.auth == Auth::Qr => self.renew_qr().await,
             Input::Deadline => self.sync().await,
         }
