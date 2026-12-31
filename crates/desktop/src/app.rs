@@ -2532,18 +2532,28 @@ mod tests {
             }
         }
         fn click(&mut self, label: &str) {
-            self.draw(vec![]);
-            let out = self.draw(vec![]);
-            let pos = out
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
+            let start = Instant::now();
+            let pos = loop {
+                self.draw(vec![]);
+                let out = self.draw(vec![]);
+                let found = out.shapes.iter().find_map(|s| match &s.shape {
                     Shape::Text(text) if text.galley.text() == label => {
                         Some(crate::text_layout_bounds(text).center())
                     }
                     _ => None,
-                })
-                .unwrap_or_else(|| panic!("{label} absent in {:?}", self.app.page));
+                });
+                if let Some(pos) = found {
+                    break pos;
+                }
+                // The program can start some work by itself. The page has no
+                // buttons until that is done.
+                assert!(
+                    self.app.job.is_some() && start.elapsed() < Duration::from_secs(20),
+                    "{label} absent in {:?}",
+                    self.app.page
+                );
+                thread::sleep(Duration::from_millis(5));
+            };
             assert!(
                 Rect::from_min_size(Pos2::ZERO, self.viewport).contains(pos),
                 "offscreen {label}"
