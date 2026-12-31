@@ -262,10 +262,81 @@ fn an_import_which_does_not_match_the_profile_waits_for_the_person() {
     });
     let step = serde_json::from_value(step).unwrap();
     lab.app.settings.import_undo.push(step);
-    open(&mut lab, 4);
+    lab.app.switch(&lab.ctx, 4);
+    wait_for_slot(&mut lab);
+    lab.wait_for_labels(CONNECT, &[(STOP, 0)]);
+    for _ in 0..40 {
+        lab.draw(vec![]);
+        thread::sleep(Duration::from_millis(3));
+    }
     assert!(lab.app.wizard.mismatch(&lab.app.settings));
     assert!(count(&dials) == 0 && lab.app.client.is_none());
-    lab.wait_for_labels(CONNECT, &[(STOP, 0)]);
+    // Once it is settled, nobody has to ask for the connection.
+    lab.app.settings.import_undo.clear();
+    assert!(!lab.app.wizard.mismatch(&lab.app.settings));
+    settle(&mut lab);
+    assert_eq!(*dials.lock().unwrap(), [(4, None, true)]);
+    finish(lab);
+}
+
+#[test]
+fn the_way_to_the_import_closes_the_connection_and_brings_it_back() {
+    const IMPORT: &str = "Перенос настроек";
+    const CLOSE: &str = "Закрыть подключение и открыть перенос";
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, dials) = stand(&crate::lab_dir(&temp).unwrap().join("way"));
+    lab.app.go(Page::Settings);
+    lab.wait_for_labels(IMPORT, &[(CLOSE, 0)]);
+    lab.app.go(Page::Login);
+    open(&mut lab, 4);
+    lab.app.model.auth = Auth::Authorized;
+    lab.app.go(Page::Settings);
+    let hint = "Перенос настроек возможен только без подключения к Telegram. Когда вы закончите, Oblique подключится сам.";
+    lab.wait_for_labels(CLOSE, &[(hint, 1), (IMPORT, 0)]);
+    // A message which is just leaving must not lose its answer.
+    lab.app.model.dialogs.clear();
+    crate::model::fixture::load(&mut lab.app.model, 3, 3);
+    lab.app.model.primary = Some(tg::PeerId(1));
+    let ctx = lab.ctx.clone();
+    lab.app
+        .model
+        .update_composer(&ctx, tg::PeerId(1), "Текст".into());
+    lab.app.model.request_send(tg::PeerId(1));
+    assert!(!lab.app.model.send_requested.is_empty());
+    lab.app.model.commands.clear();
+    lab.app.defer(AfterSave::Import);
+    assert!(lab.app.pending.is_none() && lab.app.client.is_some());
+    lab.app.model.send_requested.clear();
+    lab.app.model.drafts.clear();
+    lab.app.model.draft_changed = false;
+
+    lab.click(CLOSE);
+    wait_for_slot(&mut lab);
+    assert!(lab.app.page == Page::Wizard && lab.app.client.is_none());
+    assert_eq!(lab.app.model.auth, Auth::Offline);
+    for _ in 0..40 {
+        lab.draw(vec![]);
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(count(&dials), 1);
+    lab.app.back();
+    settle(&mut lab);
+    assert_eq!(count(&dials), 2);
+
+    // Whoever went offline before stays offline after it.
+    lab.app.model.auth = Auth::Authorized;
+    lab.app.go(Page::Settings);
+    lab.click("Отключиться от сети");
+    lab.app.go(Page::Settings);
+    lab.click(CLOSE);
+    wait_for_slot(&mut lab);
+    assert_eq!(lab.app.page, Page::Wizard);
+    lab.app.back();
+    for _ in 0..40 {
+        lab.draw(vec![]);
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert!(count(&dials) == 2 && lab.app.client.is_none());
     finish(lab);
 }
 

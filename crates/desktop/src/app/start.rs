@@ -122,6 +122,8 @@ impl App {
             || self.save_error
             || self.read_error
             || self.proxy_edited()
+            // The person settles an import first and need not ask again.
+            || self.wizard.mismatch(&self.settings)
         {
             return;
         }
@@ -133,7 +135,6 @@ impl App {
         self.start.opened = false;
         if !self.start.held
             && !self.start.refused.contains(&slot)
-            && !self.wizard.mismatch(&self.settings)
             && matches!(status, OfflineStatus::Known(LocalStatus::SessionRecord))
         {
             self.dial(ctx, Command::Resume);
@@ -157,6 +158,40 @@ impl App {
             client.shutdown().map_err(crate::errors::network)?;
             Ok(super::Completion::Stopped)
         });
+    }
+
+    /// The import changes what a connection is made of, so it needs the
+    /// profile alone. The way to it stays visible all the same.
+    pub(super) fn import_entry(&mut self, ui: &mut Ui, p: Palette) {
+        if self.client.is_none() {
+            if p.action(ui, "Перенос настроек", false).clicked() {
+                self.go(Page::Wizard);
+            }
+            return;
+        }
+        let returns = matches!(self.model.auth, Auth::Authorized | Auth::Offline)
+            && !self.start.held
+            && !self.start.refused.contains(&self.settings.active);
+        ui.weak(if returns {
+            "Перенос настроек возможен только без подключения к Telegram. Когда вы закончите, Oblique подключится сам."
+        } else {
+            "Перенос настроек возможен только без подключения к Telegram."
+        });
+        if p.action(ui, "Закрыть подключение и открыть перенос", false)
+            .clicked()
+        {
+            self.defer(super::AfterSave::Import);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Whoever was online before the import need not connect again by hand.
+    pub(super) fn disconnect_for_import(&mut self, ctx: &egui::Context) {
+        let held = self.start.held;
+        self.stop_connection(ctx);
+        self.start.held = held;
+        self.start.opened = !held;
+        self.go(Page::Wizard);
     }
 
     /// What the worker does by itself. False if it waits for the person.

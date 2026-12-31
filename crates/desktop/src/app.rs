@@ -62,7 +62,16 @@ enum AfterSave {
     Add(u64),
     ConfirmProfile,
     Lock,
+    /// The settings import, which needs the profile without a connection.
+    Import,
     Close,
+}
+
+impl AfterSave {
+    /// The answers to what is under way would find nobody.
+    fn leaves(self) -> bool {
+        matches!(self, Self::Switch(_) | Self::Add(_) | Self::Import)
+    }
 }
 
 fn clear_undo(response: egui::Response) {
@@ -464,33 +473,31 @@ impl App {
             self.model.invite.stop();
         }
         // The answer is told to the account which has asked for it.
-        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_)) && self.removing() {
+        if action.leaves() && self.removing() {
             self.model.fail(crate::chats::removal::WAIT);
             return;
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
-        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
-            && !self.model.send_requested.is_empty()
-        {
-            self.model
-                .fail("Дождитесь подтверждения отправки и выберите аккаунт ещё раз.");
+        if action.leaves() && !self.model.send_requested.is_empty() {
+            self.model.fail(if action == AfterSave::Import {
+                "Дождитесь подтверждения отправки и откройте перенос ещё раз."
+            } else {
+                "Дождитесь подтверждения отправки и выберите аккаунт ещё раз."
+            });
             return;
         }
         // The answer would find neither its account nor its screen.
-        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_)) && self.model.new_group.busy()
-        {
+        if action.leaves() && self.model.new_group.busy() {
             self.model.fail(crate::model::new_group::WAIT);
             return;
         }
-        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
-            && self.model.new_channel.busy()
-        {
+        if action.leaves() && self.model.new_channel.busy() {
             self.model.fail(crate::model::new_channel::WAIT);
             return;
         }
         // Nor must the next account take the place of an unread result.
-        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
+        if action.leaves()
             && let Some(reason) = self.model.invite_unsettled()
         {
             self.model.fail(reason);
@@ -508,7 +515,10 @@ impl App {
             let barrier = match action {
                 AfterSave::Switch(slot) => local.prepare(&self.settings, slot, false),
                 AfterSave::Add(slot) => local.prepare(&self.settings, slot, true),
-                AfterSave::ConfirmProfile | AfterSave::Lock | AfterSave::Close => local.flush(),
+                AfterSave::ConfirmProfile
+                | AfterSave::Lock
+                | AfterSave::Import
+                | AfterSave::Close => local.flush(),
             };
             if barrier.is_ok() {
                 self.pending = Some(action);
@@ -572,6 +582,7 @@ impl App {
         self.player = Default::default();
         match action {
             AfterSave::Lock => return self.lock_saved(ctx),
+            AfterSave::Import => return self.disconnect_for_import(ctx),
             AfterSave::Close => {
                 self.joining = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1682,7 +1693,7 @@ impl App {
                     self.go(Page::Wizard);
                 }
             } else {
-                ui.weak("Наборы настроек доступны в мастере переноса до подключения к Telegram.");
+                ui.weak("Наборы настроек находятся в мастере переноса. Его открывает кнопка ниже.");
             }
         }
         if !self.startup.lab {
@@ -1708,10 +1719,7 @@ impl App {
         if p.action(ui, "Готово", true).clicked() {
             self.back();
         }
-        if self.client.is_none() && p.action(ui, "Перенос настроек", false).clicked()
-        {
-            self.go(Page::Wizard);
-        }
+        self.import_entry(ui, p);
         if p.action(ui, "О программе", false).clicked() {
             self.go(Page::About);
         }
