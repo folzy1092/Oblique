@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! OB-PIN-BAR-02: bounded TL adapter. No RPC, read marker or UI mutation.
+//! The actor must supply the actual current access and display policy at every
+//! call, capture the page request offset before awaiting, and invalidate on
+//! HistoryReset, logout, route change and rights loss.
+
+use super::{Key, Kind, MAX_PINS, Pins, Ticket, UpdateKind};
+use crate::{
+    Failure, PeerId, chats,
+    content::Restriction,
+    session::{channel_id, chat_id},
+};
+use grammers_client::tl::{enums as e, functions as f};
+use grammers_session::types::PeerId as Id;
+use std::collections::BTreeSet;
+
+const PAGE: usize = 50;
+const MAX_PAGES: usize = 3;
+
+pub(crate) fn request(
+    key: Key,
+    peer: e::InputPeer,
+    offset: i32,
+) -> Result<f::messages::Search, Failure> {
+    let target = match (&peer, key.kind) {
+        (e::InputPeer::User(u), Kind::User) => Id::user(u.user_id),
+        (e::InputPeer::Chat(c), Kind::BasicGroup) => chat_id(c.chat_id),
+        (e::InputPeer::Channel(c), Kind::Channel) => channel_id(c.channel_id),
+        _ => None,
+    }
+    .and_then(Id::bot_api_dialog_id);
+    if offset < 0 || target != Some(key.peer) {
+        return Err(Failure::Protocol);
+    }
+    Ok(f::messages::Search {
+        peer,
+        q: String::new(),
+        from_id: None,
+        saved_peer_id: None,
+        saved_reaction: None,
+        top_msg_id: None,
+        filter: e::MessagesFilter::InputMessagesFilterPinned,
+        min_date: 0,
+        max_date: 0,
+        offset_id: offset,
+        add_offset: 0,
+        limit: PAGE as i32,
+        max_id: 0,
+        min_id: 0,
+        hash: 0,
+    })
+}
+
+pub(crate) fn update(pins: &mut Pins, current: Key, raw: &e::Update) -> Result<bool, Failure> {
+    let (peer, kind) = match raw {
+        e::Update::PinnedMessages(u) => {
+            if matches!(u.peer, e::Peer::Channel(_)) {
+                return Err(Failure::Protocol);
+            }
+            (chats::peer_id(&u.peer)?, UpdateKind::Ordinary)
+        }
+        e::Update::PinnedChannelMessages(u) => (
+            channel_id(u.channel_id)
+                .and_then(|id| id.bot_api_dialog_id())
+                .map(PeerId)
+                .ok_or(Failure::Protocol)?,
+            UpdateKind::Channel,
+        ),
+        _ => return Ok(false),
+    };
+    Ok(peer.0 == current.peer && pins.update(current, kind))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Step {
+    Continue(i32),
+    Finished,
+}
+
+pub(crate) struct Pages {
+    key: Key,
+    ticket: Ticket,
+    offset: i32,
+    pages: usize,
+    seen: BTreeSet<i32>,
+    visible: Vec<i32>,
+    omitted: bool,
+}
+
+impl Pages {
+    pub(crate) fn start(pins: &mut Pins, current: Key, admitted: bool) -> Option<Self> {
+        Some(Self {
+            key: current,
+            ticket: pins.begin(current, admitted)?,
+            offset: 0,
+            pages: 0,
+            seen: BTreeSet::new(),
+            visible: Vec::new(),
+            omitted: false,
+        })
+    }
+
+    /// The caller must pass the saved offset from this exact RPC and
+    /// authoritative row admission (including current streamer policy).
+    /// Hidden rows can advance the internal cursor but never become pin IDs.
+    pub(crate) fn accept(
+        &mut self,
+        pins: &mut Pins,
+        current: Key,
+        admitted: bool,
+        requested: i32,
+        response: &e::messages::Messages,
+        eligible: impl Fn(&e::Message) -> bool,
+    ) -> Result<Step, Failure> {
+        if pins.pending != Some(self.ticket) {
+            return Err(Failure::Protocol);
+        }
+        if current != self.key || !admitted || requested != self.offset {
+            pins.revoke();
+            return Err(Failure::Protocol);
+        }
+        let result = self
+            .project(response, eligible)
+            .and_then(|(rows, total, full)| self.add(pins, &rows, total, full));
+        if result.is_err() && pins.pending == Some(self.ticket) {
+            pins.revoke();
+        }
+        result
+    }
+
+    fn project(
+        &self,
+        response: &e::messages::Messages,
+        eligible: impl Fn(&e::Message) -> bool,
+    ) -> Result<(Vec<(i32, bool)>, Option<usize>, bool), Failure> {
+        let (raw, total, full) = match response {
+            e::messages::Messages::Messages(m) => (&m.messages, None, true),
+            e::messages::Messages::Slice(m) => {
+                (&m.messages, checked_count(m.count, m.inexact)?, false)
+            }
+            e::messages::Messages::ChannelMessages(m) if self.key.kind == Kind::Channel => {
+                (&m.messages, checked_count(m.count, m.inexact)?, false)
+            }
+            _ => return Err(Failure::Protocol),
+        };
+        if raw.len() > PAGE {
+            return Err(Failure::Protocol);
+        }
+        let mut rows = Vec::with_capacity(raw.len());
+        for message in raw {
+            let (peer, id) = chats::row_key(message);
+            if chats::peer_id(peer.ok_or(Failure::Protocol)?)?.0 != self.key.peer {
+                return Err(Failure::Protocol);
+            }
+            let visible = matches!(message, e::Message::Message(_))
+                && !Restriction::of_any(message).any()
+                && eligible(message);
+            rows.push((id, visible));
+        }
+        Ok((rows, total, full))
+    }
+
+    fn add(
+        &mut self,
+        pins: &mut Pins,
+        rows: &[(i32, bool)],
+        total: Option<usize>,
+        full: bool,
+    ) -> Result<Step, Failure> {
+        if rows.len() > PAGE || self.pages >= MAX_PAGES {
+            return Err(Failure::Protocol);
+        }
+        let mut previous = if self.offset == 0 {
+            None
+        } else {
+            Some(self.offset)
+        };
+        let mut page_ids = BTreeSet::new();
+        for &(id, _) in rows {
+            // Search uses offset_id in descending message order. Fail closed
+            // rather than guess a continuation for an anomalous response.
+            if id <= 0
+                || previous.is_some_and(|p| id >= p)
+                || self.seen.contains(&id)
+                || !page_ids.insert(id)
+            {
+                return Err(Failure::Protocol);
+            }
+            previous = Some(id);
+        }
+        if total.is_some_and(|count| count < self.seen.len() + rows.len()) {
+            return Err(Failure::Protocol);
+        }
+        self.pages += 1;
+        self.seen.extend(page_ids);
+        for &(id, visible) in rows {
+            if !visible || self.visible.len() == MAX_PINS {
+                self.omitted = true;
+            } else {
+                self.visible.push(id);
+            }
+        }
+        let exact_end = full || total == Some(self.seen.len());
+        if exact_end || rows.is_empty() || self.pages == MAX_PAGES || self.visible.len() == MAX_PINS
+        {
+            let complete = exact_end && !self.omitted;
+            if pins.finish(self.ticket, &self.visible, complete) {
+                return Ok(Step::Finished);
+            }
+            return Err(Failure::Protocol);
+        }
+        self.offset = previous.ok_or(Failure::Protocol)?;
+        Ok(Step::Continue(self.offset))
+    }
+}
+
+fn checked_count(count: i32, inexact: bool) -> Result<Option<usize>, Failure> {
+    let count = usize::try_from(count).map_err(|_| Failure::Protocol)?;
+    Ok((!inexact).then_some(count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn state() -> (Pins, Key) {
+        let key = Key::new(1, 1, 42, Kind::User).unwrap();
+        (Pins::new(key), key)
+    }
+    #[test]
+    fn typed_peer_and_filter_are_exact() {
+        let (_, key) = state();
+        let user = |id| {
+            e::InputPeer::User(grammers_client::tl::types::InputPeerUser {
+                user_id: id,
+                access_hash: 1,
+            })
+        };
+        let q = request(key, user(42), 7).unwrap();
+        assert_eq!(q.offset_id, 7);
+        assert!(matches!(
+            q.filter,
+            e::MessagesFilter::InputMessagesFilterPinned
+        ));
+        assert!(request(key, user(43), 0).is_err());
+        assert!(request(key, user(42), -1).is_err());
+    }
+
+    #[test]
+    fn typed_update_invalidates_only_matching_peer() {
+        use grammers_client::tl::types as t;
+        let (mut pins, key) = state();
+        let mut p = Pages::start(&mut pins, key, true).unwrap();
+        let raw = |id| {
+            e::Update::PinnedMessages(t::UpdatePinnedMessages {
+                pinned: true,
+                peer: e::Peer::User(t::PeerUser { user_id: id }),
+                messages: vec![9],
+                pts: 1,
+                pts_count: 1,
+            })
+        };
+        assert!(!update(&mut pins, key, &raw(43)).unwrap());
+        assert!(update(&mut pins, key, &raw(42)).unwrap());
+        assert!(p.add(&mut pins, &[(9, true)], Some(1), true).is_err());
+        assert!(pins.shown(key, true).is_none());
+    }
+
+    #[test]
+    fn bounded_pages_keep_raw_cursor_and_never_show_hidden_ids() {
+        let (mut pins, key) = state();
+        let mut p = Pages::start(&mut pins, key, true).unwrap();
+        assert_eq!(
+            p.add(&mut pins, &[(9, true), (8, false)], Some(3), false)
+                .unwrap(),
+            Step::Continue(8)
+        );
+        assert_eq!(
+            p.add(&mut pins, &[(7, true)], Some(3), false).unwrap(),
+            Step::Finished
+        );
+        let s = pins.shown(key, true).unwrap();
+        assert_eq!(s.ids(), &[9, 7]);
+        assert!(!s.complete());
+    }
+    #[test]
+    fn explicit_empty_is_distinct_from_unknown() {
+        let (mut pins, key) = state();
+        let mut p = Pages::start(&mut pins, key, true).unwrap();
+        assert_eq!(
+            p.add(&mut pins, &[], Some(0), false).unwrap(),
+            Step::Finished
+        );
+        assert!(pins.shown(key, true).unwrap().complete());
+        let mut p = Pages::start(&mut pins, key, true).unwrap();
+        assert_eq!(p.add(&mut pins, &[], None, false).unwrap(), Step::Finished);
+        assert!(!pins.shown(key, true).unwrap().complete());
+    }
+    #[test]
+    fn duplicate_or_ascending_rows_are_rejected_before_publication() {
+        let (mut pins, key) = state();
+        let mut p = Pages::start(&mut pins, key, true).unwrap();
+        assert!(
+            p.add(&mut pins, &[(8, true), (8, true)], None, false)
+                .is_err()
+        );
+        assert!(
+            p.add(&mut pins, &[(7, true), (8, true)], None, false)
+                .is_err()
+        );
+        assert!(pins.shown(key, true).is_none());
+        assert!(p.seen.is_empty());
+    }
+    #[test]
+    fn caps_never_claim_complete_results() {
+        let (mut pins, key) = state();
+        let mut p = Pages::start(&mut pins, key, true).unwrap();
+        for page in 0..MAX_PAGES {
+            let rows: Vec<_> = (0..PAGE)
+                .map(|i| (1000 - (page * PAGE + i) as i32, true))
+                .collect();
+            p.add(&mut pins, &rows, Some(500), false).unwrap();
+        }
+        let s = pins.shown(key, true).unwrap();
+        assert_eq!(s.ids().len(), MAX_PINS);
+        assert!(!s.complete());
+    }
+    #[test]
+    fn exact_count_rejects_negative_and_too_small() {
+        assert!(checked_count(-1, false).is_err());
+        assert_eq!(checked_count(12, true).unwrap(), None);
+        let (mut pins, key) = state();
+        let mut p = Pages::start(&mut pins, key, true).unwrap();
+        assert!(p.add(&mut pins, &[(8, true)], Some(0), false).is_err());
+        assert!(p.seen.is_empty());
+    }
+}
