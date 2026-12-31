@@ -130,22 +130,36 @@ fn direct_rights(response: &e::users::UserFull, peer: PeerId) -> Result<(), Fail
     let Some(e::User::User(user)) = matched.next() else {
         return Err(Failure::Unconfirmed);
     };
-    if matched.next().is_some() || user.min {
+    if matched.next().is_some() {
         return Err(Failure::Unconfirmed);
     }
+    direct_user(user)?;
     let e::PeerSettings::Settings(settings) = &info.settings;
+    if info.blocked
+        || info.bot_info.is_some()
+        || info.contact_require_premium
+        || info.noforwards_my_enabled
+        || info.noforwards_peer_enabled
+        || info.ttl_period.is_some()
+        || info.send_paid_messages_stars.is_some()
+        || settings.charge_paid_message_stars.is_some()
+    {
+        return Err(Failure::Denied);
+    }
+    Ok(())
+}
+
+fn direct_user(user: &t::User) -> Result<(), Failure> {
+    if user.min {
+        return Err(Failure::Unconfirmed);
+    }
     if user.is_self
         || user.bot
         || user.deleted
         || user.restricted
         || user.restriction_reason.is_some()
-        || info.blocked
-        || info.noforwards_my_enabled
-        || info.noforwards_peer_enabled
-        || info.ttl_period.is_some()
-        || info.send_paid_messages_stars.is_some()
+        || user.contact_require_premium
         || user.send_paid_messages_stars.is_some()
-        || settings.charge_paid_message_stars.is_some()
     {
         return Err(Failure::Denied);
     }
@@ -168,6 +182,18 @@ fn exact_row(
         > MAX_PEERS
     {
         return Err(Failure::Unconfirmed);
+    }
+    // A row response can itself carry a newer contradictory account fact.
+    // Do not ignore it simply because a full response looked open.
+    let mut matching = batch.users.iter().filter(|u| u.id() == expected.peer.0);
+    if let Some(user) = matching.next() {
+        if matching.next().is_some() {
+            return Err(Failure::Unconfirmed);
+        }
+        let e::User::User(user) = user else {
+            return Err(Failure::Unconfirmed);
+        };
+        direct_user(user)?;
     }
     let [raw] = batch.messages.as_slice() else {
         return Err(Failure::Unconfirmed);
@@ -405,6 +431,72 @@ mod tests {
             ),
             Err(Failure::Changed)
         ));
+    }
+
+    #[test]
+    fn known_send_constraints_and_contradictory_row_peers_deny() {
+        let raw = raw("quote");
+        let row = expected(&raw);
+        let s = Selection::new(context(), &row, 0..5).unwrap();
+        let lease = Arc::new(());
+        let ticket = Arc::downgrade(&lease);
+        let check = Preflight::new(&s, &row, live(&ticket)).unwrap();
+        let allowed: e::users::UserFull = full().into();
+        let rows = batch(vec![raw.clone().into()]);
+        let mut premium_user = full();
+        let e::User::User(premium_entry) = &mut premium_user.users[0] else {
+            panic!("fixture user")
+        };
+        premium_entry.contact_require_premium = true;
+        let mut premium_full = full();
+        let e::UserFull::Full(info) = &mut premium_full.full_user;
+        info.contact_require_premium = true;
+        let mut bot_full = full();
+        let e::UserFull::Full(info) = &mut bot_full.full_user;
+        info.bot_info = Some(t::BotInfo::from_bytes(&[0; 4]).unwrap().into());
+        for denied in [premium_user, premium_full, bot_full] {
+            let denied: e::users::UserFull = denied.into();
+            assert!(matches!(
+                check.verify(live(&ticket), &denied, &rows, &allowed),
+                Err(Failure::Denied)
+            ));
+            assert!(matches!(
+                check.verify(live(&ticket), &allowed, &rows, &denied),
+                Err(Failure::Denied)
+            ));
+        }
+        let mut premium = user(42);
+        premium.contact_require_premium = true;
+        let mut deleted = user(42);
+        deleted.deleted = true;
+        let mut bot = user(42);
+        bot.bot = true;
+        let mut paid = user(42);
+        paid.send_paid_messages_stars = Some(1);
+        let mut min = user(42);
+        min.min = true;
+        for (users, error) in [
+            (vec![premium.into()], Failure::Denied),
+            (vec![deleted.into()], Failure::Denied),
+            (vec![bot.into()], Failure::Denied),
+            (vec![paid.into()], Failure::Denied),
+            (vec![min.into()], Failure::Unconfirmed),
+            (vec![t::UserEmpty { id: 42 }.into()], Failure::Unconfirmed),
+            (
+                vec![user(42).into(), t::UserEmpty { id: 42 }.into()],
+                Failure::Unconfirmed,
+            ),
+        ] {
+            let response = e::messages::Messages::Messages(t::messages::Messages {
+                messages: vec![raw.clone().into()],
+                users,
+                chats: vec![],
+                topics: vec![],
+            });
+            assert!(
+                matches!(check.verify(live(&ticket),&allowed,&response,&allowed),Err(e) if e==error)
+            );
+        }
     }
 
     #[test]
