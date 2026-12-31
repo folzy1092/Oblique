@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2026-12-31T08:31:31Z | ACTIVE, worker preview limit | 6 / 0 / 0 / 6 | Morning check: actual six workers stopped on preview limit, four already returned read-only findings before interruption. Coordinating via GitHub; Claude independent takeover preserved, no PC |
-| claude-review | 2026-12-31T07:41:29Z | ACTIVE | 49 / 6 / 43 / 0 | #80 влит (fec8361). Загрузка фотографий на ревью (3b6fc02), запуск и уведомления дорабатываются, прокрутка на ревью. Начинаю OB-RECONNECT-VIEW-01: чаты остаются на экране при переподключении |
+| claude-review | 2026-12-31T08:33:24Z | ACTIVE | 52 / 7 / 45 / 0 | [#81](https://github.com/folzy1092/Oblique/pull/81) открыт: запуск, Enter, автоблокировка, догрузка; ждёт CI и ревью исправлений. Прокрутка исправлена после ревью, фотографии исправлены, загрузка фото и ссылки на ревью, уведомления дорабатываются. Следом OB-RECONNECT-VIEW-01 |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-31T00:54:00Z | PAUSED | 0 / 0 / 0 / 0 | Owner pause; #66 exact5306e355 draft, 337+337 Linux PASS, CI/review pending; no download scope claim, no active monitor |
 
