@@ -379,7 +379,7 @@ fn a_timer_removes_the_message_and_its_preview_during_a_break() {
 
 #[test]
 fn a_timer_counts_the_sleep_of_the_computer_during_a_break() {
-    let day = Duration::from_secs(86_400);
+    let day = 86_400;
     let mut m = setup();
     m.clock.set(1_900_000_000, Instant::now());
     let mut row = message(A, 21);
@@ -387,12 +387,12 @@ fn a_timer_counts_the_sleep_of_the_computer_during_a_break() {
     tell(&mut m, Event::Message(row));
     m.hold();
     // The clock which was set back says nothing.
-    m.held.as_mut().unwrap().wall += day;
+    m.clock.sleep(-day);
     let wait = m.expire().unwrap();
     assert!(wait > Duration::from_secs(85_000));
     assert!(m.timelines[&A].has(MessageId(21)));
     // Only the clock of the computer has gone on.
-    m.held.as_mut().unwrap().wall -= 2 * day;
+    m.clock.sleep(2 * day);
     m.expire();
     assert!(!m.timelines[&A].has(MessageId(21)));
     // The next connection tells the time before it lets the chats go on. The
@@ -401,6 +401,26 @@ fn a_timer_counts_the_sleep_of_the_computer_during_a_break() {
     m.clock.set(now, Instant::now());
     let shown = m.server_now().unwrap().as_secs();
     assert!((now as u64..=now as u64 + 5).contains(&shown));
+}
+
+#[test]
+fn a_timer_counts_a_sleep_before_the_break_is_noticed() {
+    for held in [false, true] {
+        let mut m = setup();
+        m.clock.set(1_900_000_000, Instant::now());
+        let mut row = message(A, 21);
+        row.text = "Скоро исчезнет".into();
+        row.extra.expires = Some(1_900_000_600);
+        tell(&mut m, Event::Message(row));
+        // The connection has died meanwhile, and nobody knows it yet.
+        m.clock.sleep(3600);
+        if held {
+            m.hold();
+        }
+        m.expire();
+        assert!(!m.timelines[&A].has(MessageId(21)), "held {held}");
+        assert_ne!(m.dialog(A).unwrap().preview, "Скоро исчезнет");
+    }
 }
 
 #[test]

@@ -5,7 +5,7 @@
 //! writes for themselves asks for `shows_chats` instead.
 use super::{Auth, DialogPage, Model, PeerId};
 use oblique_telegram::Failure;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 /// Shown over what waits for the connection.
 pub(crate) const OFFLINE: &str = "Нет соединения";
@@ -17,9 +17,6 @@ const REFUSED: Duration = Duration::from_secs(4);
 
 pub(crate) struct Held {
     pub(crate) since: Instant,
-    wall: SystemTime,
-    /// Telegram's time at the break.
-    clock: Option<Duration>,
     /// Somebody has pressed for sending in vain.
     refused: Option<Instant>,
     /// Where the line about it is drawn: at the foot of the list, or of the
@@ -28,11 +25,9 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    fn new(clock: Option<Duration>) -> Self {
+    fn new() -> Self {
         Self {
             since: Instant::now(),
-            wall: SystemTime::now(),
-            clock,
             refused: None,
             place: None,
         }
@@ -73,7 +68,7 @@ impl Model {
         let asked = self.guard.pending.take().is_some();
         let waiting = asked || self.next_sends.promised(self);
         self.auth = Auth::Offline;
-        self.held = Some(Held::new(self.clock.now()));
+        self.held = Some(Held::new());
 
         // What the worker had stored it has told before this, and it tells it
         // again after the return. It refuses everything else.
@@ -148,14 +143,13 @@ impl Model {
         self.held.is_some() && matches!(error, Offline | Timeout | Proxy | Server | FloodWait(_))
     }
 
-    /// Telegram's time. The clock of a lost connection may stop while the
-    /// computer sleeps, and nothing corrects it before the next one.
+    /// Telegram's time. Its clock may stop while the computer sleeps, and
+    /// without a connection nothing corrects it.
     pub(crate) fn server_now(&self) -> Option<Duration> {
-        let slept = self.held.as_ref().and_then(|held| {
-            let passed = held.wall.elapsed().unwrap_or_default();
-            held.clock?.checked_add(passed)
-        });
-        self.clock.now().max(slept)
+        match self.held {
+            Some(_) => self.clock.after_sleep(),
+            None => self.clock.now(),
+        }
     }
 
     pub(super) fn is_open(&self, peer: PeerId) -> bool {
