@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Read-only, bounded presentation of a currently received inline keyboard.
-//! Never exposes an address for an RPC, authentication data, or raw bytes.
+//! No RPC address or auth payload. Ordinary text callback bytes are retained
+//! only in bounded zeroizing row memory for an explicit local copy action.
 use crate::content::Restriction;
 use grammers_client::tl::{enums as e, types as t};
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 const ROWS: usize = 8;
 const BUTTONS: usize = 6;
@@ -29,10 +31,14 @@ impl Keyboard {
                             target: "example.test".into(),
                             redacted: true,
                         },
+                        copy: CallbackCopy::None,
                     },
                     Button {
                         label: "Далее".into(),
-                        effect: Effect::CallbackCommand("menu:next".into()),
+                        effect: Effect::HiddenCallback,
+                        copy: CallbackCopy::Text(CallbackText(Zeroizing::new(
+                            b"confirm:123".to_vec(),
+                        ))),
                     },
                 ]
                 .into_boxed_slice(),
@@ -63,6 +69,7 @@ impl Keyboard {
                             .iter()
                             .map(|button| {
                                 button.label.len()
+                                    + button.copy.heap_bytes()
                                     + match &button.effect {
                                         Effect::WebLink { target, .. }
                                         | Effect::CallbackCommand(target) => target.len(),
@@ -79,6 +86,39 @@ impl Keyboard {
 pub struct Button {
     label: Box<str>,
     effect: Effect,
+    copy: CallbackCopy,
+}
+
+/// Private transient callback text. No Debug/Serde or raw value in hover.
+#[derive(Clone)]
+struct CallbackText(Zeroizing<Vec<u8>>);
+impl PartialEq for CallbackText {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_slice() == other.0.as_slice()
+    }
+}
+impl Eq for CallbackText {}
+
+#[derive(Clone, PartialEq, Eq)]
+enum CallbackCopy {
+    None,
+    Text(CallbackText),
+    Unsupported,
+}
+impl CallbackCopy {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Text(t) => t.0.capacity(),
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CallbackCopyKind {
+    None,
+    Text,
+    Unsupported,
 }
 
 impl Button {
@@ -89,11 +129,28 @@ impl Button {
     pub fn effect(&self) -> &Effect {
         &self.effect
     }
+
+    pub fn callback_copy_kind(&self) -> CallbackCopyKind {
+        match &self.copy {
+            CallbackCopy::None => CallbackCopyKind::None,
+            CallbackCopy::Text(_) => CallbackCopyKind::Text,
+            CallbackCopy::Unsupported => CallbackCopyKind::Unsupported,
+        }
+    }
+
+    /// Local clipboard only after an explicit current-row UI authorization.
+    /// No replacement characters or Base64 presented as original data.
+    pub fn callback_copy_text(&self) -> Option<&str> {
+        match &self.copy {
+            CallbackCopy::Text(t) => std::str::from_utf8(&t.0).ok(),
+            _ => None,
+        }
+    }
 }
 
 /// A display description, not a clickable URL or a serializable bot request.
-/// In particular, auth, copy, opaque callback and other actions contain no
-/// underlying payload at all.
+/// In particular, auth, copy and other sensitive actions contain no underlying
+/// payload in the display description; ordinary callback copy is separate.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Effect {
     WebLink { target: Box<str>, redacted: bool },
@@ -279,6 +336,17 @@ fn callback(data: &[u8], password: bool) -> Effect {
     Effect::CallbackCommand(text.into())
 }
 
+fn copy_callback(data: &[u8], password: bool) -> CallbackCopy {
+    if password || data.is_empty() || data.len() > 64 {
+        return CallbackCopy::None;
+    }
+    // Windows UTF-16 clipboard strings cannot faithfully carry embedded NUL.
+    if std::str::from_utf8(data).is_err() || data.contains(&0) {
+        return CallbackCopy::Unsupported;
+    }
+    CallbackCopy::Text(CallbackText(Zeroizing::new(data.to_vec())))
+}
+
 fn button(raw: &t::KeyboardInlineButton) -> Button {
     use e::InlineButtonType as B;
     let effect = match &raw.r#type {
@@ -293,9 +361,14 @@ fn button(raw: &t::KeyboardInlineButton) -> Button {
         B::UserProfile(_) | B::InputInlineButtonTypeUserProfile(_) => Effect::UserProfile,
         B::Disabled => Effect::Disabled,
     };
+    let copy = match &raw.r#type {
+        B::Callback(c) => copy_callback(&c.data, c.requires_password),
+        _ => CallbackCopy::None,
+    };
     Button {
         label: label(&raw.text),
         effect,
+        copy,
     }
 }
 
@@ -458,6 +531,34 @@ mod tests {
                 Effect::HiddenCallback
             ));
         }
+    }
+
+    #[test]
+    fn exact_copy_text_is_separate_from_hidden_hover_and_bounded() {
+        let callback = |data: &[u8], password| t::KeyboardInlineButton {
+            style: None,
+            text: "Test".into(),
+            r#type: t::InlineButtonTypeCallback {
+                requires_password: password,
+                data: data.to_vec(),
+            }
+            .into(),
+        };
+        let b = button(&callback("confirm:123 / точно".as_bytes(), false));
+        assert!(matches!(b.effect(), Effect::HiddenCallback));
+        assert!(b.callback_copy_kind() == CallbackCopyKind::Text);
+        assert_eq!(b.callback_copy_text(), Some("confirm:123 / точно"));
+        for data in [b"\xff".as_slice(), b"nul\0text"] {
+            let b = button(&callback(data, false));
+            assert!(b.callback_copy_kind() == CallbackCopyKind::Unsupported);
+            assert!(b.callback_copy_text().is_none());
+        }
+        let b = button(&callback(b"menu:next", true));
+        assert!(b.callback_copy_kind() == CallbackCopyKind::None);
+        assert!(b.callback_copy_text().is_none());
+        let b = button(&callback(&[b'x'; 65], false));
+        assert!(b.callback_copy_kind() == CallbackCopyKind::None);
+        assert!(b.callback_copy_text().is_none());
     }
 
     #[test]

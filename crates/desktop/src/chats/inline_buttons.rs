@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Passive inline button labels with bounded, non-executable tooltip text.
 //! The caller owns authorization, visible row identity, and row hit folding.
-//! Nothing here sends a command, opens a URL, copies text or remembers a hover.
+//! Nothing here sends a command or opens a URL. An explicitly chosen, current
+//! secondary context menu may copy exact ordinary UTF-8 callback text locally.
 use crate::theme::Palette;
 use eframe::egui::{self, FontId, Galley, Id, Pos2, Rect, Sense, Ui, pos2, vec2};
 use oblique_telegram::{
     GroupAction, GroupInfo, GroupKind, Message, PeerId,
-    inline_buttons::{Effect, Keyboard},
+    inline_buttons::{Button, CallbackCopyKind, Effect, Keyboard},
 };
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 const GAP: f32 = 3.;
 const HEIGHT: f32 = 28.;
@@ -39,7 +40,11 @@ pub(super) fn allowed_chat(peer: PeerId, group: Option<&GroupInfo>) -> bool {
     }
 }
 
-pub(super) fn current_keyboard(row: &Message, peer: PeerId, allowed: bool) -> Option<&Keyboard> {
+pub(super) fn current_keyboard(
+    row: &Message,
+    peer: PeerId,
+    allowed: bool,
+) -> Option<&Arc<Keyboard>> {
     (allowed
         && row.peer == peer
         && row.id.0 > 0
@@ -49,7 +54,7 @@ pub(super) fn current_keyboard(row: &Message, peer: PeerId, allowed: bool) -> Op
         && !row.extra.scheduled
         && !row.extra.marks.has_spoiler()
         && !row.extra.kind.withheld())
-    .then_some(row.extra.inline.as_deref())
+    .then_some(row.extra.inline.as_ref())
     .flatten()
 }
 
@@ -68,6 +73,155 @@ fn description(effect: &Effect) -> String {
         Effect::UserProfile => "Открытие профиля".into(),
         Effect::Disabled => "Недоступная кнопка".into(),
     }
+}
+
+/// Menu leases keep only weak identity and widget IDs, never callback text.
+/// The Arc allocation stays distinct even when a row is edited/replaced.
+#[derive(Clone)]
+struct CopyLease {
+    widget: Id,
+    keyboard: Weak<Keyboard>,
+    seen: u64,
+}
+impl CopyLease {
+    fn matches(&self, widget: Id, keyboard: &Arc<Keyboard>) -> bool {
+        self.widget == widget && self.keyboard.ptr_eq(&Arc::downgrade(keyboard))
+    }
+}
+fn menu_key() -> Id {
+    Id::unique("inline-copy-menu-lease")
+}
+fn press_key() -> Id {
+    Id::unique("inline-copy-right-press")
+}
+fn lease(ctx: &egui::Context, key: Id) -> Option<CopyLease> {
+    ctx.data(|d| d.get_temp(key))
+}
+fn remember(ctx: &egui::Context, key: Id, lease: CopyLease) {
+    ctx.data_mut(|d| d.insert_temp(key, lease));
+}
+fn forget(ctx: &egui::Context, key: Id) {
+    ctx.data_mut(|d| d.remove::<CopyLease>(key));
+}
+fn close_copy(ctx: &egui::Context) {
+    if let Some(l) = lease(ctx, menu_key()) {
+        egui::Popup::close_id(ctx, l.widget.with("popup"));
+    }
+    forget(ctx, menu_key());
+}
+
+/// A render-pass guard closes a menu on any absent current row, route,
+/// authorization, streamer, raw focus or viewport loss. It never keeps
+/// a strong reference or callback text between frames.
+pub(super) struct CopyFrame {
+    ctx: egui::Context,
+    pass: u64,
+}
+impl CopyFrame {
+    pub(super) fn begin(ctx: &egui::Context, allowed: bool) -> Self {
+        let pass = ctx.cumulative_pass_nr();
+        if !allowed
+            || lease(ctx, menu_key())
+                .is_some_and(|l| l.seen.saturating_add(1) < pass || l.keyboard.strong_count() == 0)
+        {
+            close_copy(ctx);
+        }
+        if !allowed
+            || lease(ctx, press_key())
+                .is_some_and(|l| l.seen.saturating_add(1) < pass || l.keyboard.strong_count() == 0)
+        {
+            forget(ctx, press_key());
+        }
+        Self {
+            ctx: ctx.clone(),
+            pass,
+        }
+    }
+}
+impl Drop for CopyFrame {
+    fn drop(&mut self) {
+        if lease(&self.ctx, menu_key()).is_some_and(|l| {
+            l.seen != self.pass || !egui::Popup::is_id_open(&self.ctx, l.widget.with("popup"))
+        }) {
+            close_copy(&self.ctx);
+        }
+        if lease(&self.ctx, press_key()).is_some_and(|l| l.seen != self.pass)
+            || self
+                .ctx
+                .input(|i| !i.pointer.button_down(egui::PointerButton::Secondary))
+        {
+            forget(&self.ctx, press_key());
+        }
+    }
+}
+
+fn copy_context(response: &egui::Response, keyboard: &Arc<Keyboard>, button: &Button, hit: Rect) {
+    let kind = button.callback_copy_kind();
+    if kind == CallbackCopyKind::None {
+        return;
+    }
+    let ctx = &response.ctx;
+    let pass = ctx.cumulative_pass_nr();
+    let (pressed, down) = ctx.input(|i| {
+        (
+            i.pointer.button_pressed(egui::PointerButton::Secondary)
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|pos| hit.contains(pos)),
+            i.pointer.button_down(egui::PointerButton::Secondary),
+        )
+    });
+    if pressed && response.contains_pointer() && !egui::Popup::is_any_open(ctx) {
+        remember(
+            ctx,
+            press_key(),
+            CopyLease {
+                widget: response.id,
+                keyboard: Arc::downgrade(keyboard),
+                seen: pass,
+            },
+        );
+    } else if down
+        && let Some(mut l) = lease(ctx, press_key()).filter(|l| l.matches(response.id, keyboard))
+    {
+        l.seen = pass;
+        remember(ctx, press_key(), l);
+    }
+    let right_release = response.clicked_by(egui::PointerButton::Secondary)
+        && lease(ctx, press_key()).is_some_and(|l| l.matches(response.id, keyboard));
+    if right_release && !egui::Popup::is_any_open(ctx) {
+        forget(ctx, press_key());
+        remember(
+            ctx,
+            menu_key(),
+            CopyLease {
+                widget: response.id,
+                keyboard: Arc::downgrade(keyboard),
+                seen: pass,
+            },
+        );
+    }
+    let Some(mut l) = lease(ctx, menu_key()).filter(|l| l.matches(response.id, keyboard)) else {
+        return;
+    };
+    l.seen = pass;
+    remember(ctx, menu_key(), l);
+    response.context_menu(|ui| {
+        if kind == CallbackCopyKind::Unsupported {
+            ui.add_enabled(
+                false,
+                egui::Button::new("Callback недоступен: не текст UTF-8"),
+            );
+        } else if ui.button("Скопировать callback").clicked()
+            && !super::global_search::privacy_lost(ui.ctx())
+            && lease(ui.ctx(), menu_key()).is_some_and(|l| l.matches(response.id, keyboard))
+            && let Some(text) = button.callback_copy_text()
+        {
+            ui.ctx().copy_text(text.to_owned());
+            ui.close();
+            close_copy(ui.ctx());
+        }
+    });
 }
 
 struct Chip {
@@ -140,7 +294,7 @@ impl Strip {
     pub(super) fn paint(
         &self,
         ui: &Ui,
-        keyboard: Option<&Keyboard>,
+        keyboard: Option<&Arc<Keyboard>>,
         placement: Placement,
         p: Palette,
         inspect: bool,
@@ -176,15 +330,19 @@ impl Strip {
                 ui.painter_at(text_area)
                     .galley(pos2(x.max(text_area.left()), y), text, p.text);
             }
-            // Focusable without clicks: keyboard users can inspect, but Space,
-            // Enter, a mouse click and a hover never execute the button.
+            // No activation path: primary click and keyboard only focus.
+            // Ordinary callbacks opt into a secondary-only explicit copy menu.
             if !inspect {
                 continue;
             }
             let response = ui.interact(
                 hit,
                 id.with((chip.row, chip.column)),
-                Sense::focusable_noninteractive(),
+                if button.callback_copy_kind() == CallbackCopyKind::None {
+                    Sense::focusable_noninteractive()
+                } else {
+                    Sense::click()
+                },
             );
             response
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, button.label()));
@@ -194,10 +352,11 @@ impl Strip {
                     data.insert_temp(Id::unique("inline-test-focus"), response.id)
                 });
             }
+            copy_context(&response, keyboard, button, hit);
             let focused = response.has_focus();
             let hovered = response.hovered()
                 && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| hit.contains(pos)));
-            if hovered || focused {
+            if (hovered || focused) && !egui::Popup::is_any_open(ui.ctx()) {
                 let tip = description(button.effect());
                 let tip = format!("{tip}\nДействие пока недоступно");
                 // Render only from this frame's witness; no persistent app
@@ -453,6 +612,200 @@ mod tests {
                 .any(|(t, _)| t == "Открыть" || t.contains("example.test"))
         );
         assert_ne!(target, MessageId(0));
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn right_click_explicitly_copies_exact_callback_and_stale_menu_dies() {
+        use crate::{
+            model::{Model, fixture},
+            profile::Settings,
+        };
+        use eframe::egui::{Context, Event, OutputCommand, RawInput, Shape};
+        use oblique_telegram::{AccountId, Scope};
+        let ctx = Context::default();
+        let mut m = Model::new(Scope {
+            account: AccountId(1),
+            generation: 1,
+        });
+        fixture::load(&mut m, 3, 6);
+        let peer = PeerId(1);
+        let t = m.timelines.get_mut(&peer).unwrap();
+        let row = t.rows.back_mut().unwrap();
+        let target = row.id;
+        row.extra.inline = Some(Arc::new(Keyboard::lab()));
+        row.byline.end = oblique_telegram::RowEnd::Buttons;
+        t.passive = true;
+        let mut settings = Settings::default();
+        let mut time = 0.;
+        let mut draw = |m: &mut Model, settings: &mut Settings, events: Vec<Event>| {
+            time += 1.;
+            let p = settings.theme.palette(false);
+            let mut out = ctx.run_ui(
+                RawInput {
+                    focused: true,
+                    time: Some(time),
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1500., 760.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    p.apply(ui);
+                    crate::chats::render(ui, m, settings, p, &mut Default::default());
+                },
+            );
+            let copies: Vec<_> = out
+                .platform_output
+                .commands
+                .drain(..)
+                .filter_map(|command| match command {
+                    OutputCommand::CopyText(text) => Some(text),
+                    _ => panic!("unexpected output operation"),
+                })
+                .collect();
+            let labels: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => {
+                        Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.))
+                    }
+                    _ => None,
+                })
+                .collect();
+            out.textures_delta.clear();
+            (labels, copies)
+        };
+        let mut labels = Vec::new();
+        for _ in 0..3 {
+            let frame = draw(&mut m, &mut settings, vec![]);
+            assert!(frame.1.is_empty());
+            labels = frame.0;
+        }
+        let pos = labels
+            .iter()
+            .find(|(t, _)| t == "Далее")
+            .expect("inline callback label")
+            .1;
+        let input = |button, pressed, pos| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = draw(&mut m, &mut settings, vec![Event::PointerMoved(pos)]);
+        let frame = draw(&mut m, &mut settings, vec![]);
+        assert!(frame.0.iter().all(|(t, _)| !t.contains("confirm:123")));
+        assert!(frame.1.is_empty());
+        // Ordinary click never copies or executes a callback.
+        for pressed in [true, false] {
+            assert!(
+                draw(
+                    &mut m,
+                    &mut settings,
+                    vec![input(egui::PointerButton::Primary, pressed, pos)]
+                )
+                .1
+                .is_empty()
+            );
+        }
+        m.commands.clear();
+        // Right click merely opens the menu. Actual selection is a separate click.
+        for pressed in [true, false] {
+            assert!(
+                draw(
+                    &mut m,
+                    &mut settings,
+                    vec![input(egui::PointerButton::Secondary, pressed, pos)]
+                )
+                .1
+                .is_empty()
+            );
+        }
+        assert!(lease(&ctx, menu_key()).is_some());
+        let frame = draw(&mut m, &mut settings, vec![]);
+        assert!(frame.1.is_empty());
+        let menu = frame
+            .0
+            .iter()
+            .find(|(t, _)| t == "Скопировать callback")
+            .expect("actual menu item")
+            .1;
+        let _ = draw(&mut m, &mut settings, vec![Event::PointerMoved(menu)]);
+        assert!(
+            draw(
+                &mut m,
+                &mut settings,
+                vec![input(egui::PointerButton::Primary, true, menu)]
+            )
+            .1
+            .is_empty()
+        );
+        assert_eq!(
+            draw(
+                &mut m,
+                &mut settings,
+                vec![input(egui::PointerButton::Primary, false, menu)]
+            )
+            .1,
+            ["confirm:123"]
+        );
+        assert!(m.commands.iter().all(|c| !matches!(
+            c,
+            oblique_telegram::Command::Send { .. }
+                | oblique_telegram::Command::Read { .. }
+                | oblique_telegram::Command::CopyMessageLink { .. }
+                | oblique_telegram::Command::Typing(_)
+        )));
+        assert!(m.timelines.get(&peer).unwrap().passive);
+        assert!(lease(&ctx, menu_key()).is_none());
+
+        // Re-opening then replacing even an identical-looking row invalidates
+        // the weak identity; the old context menu cannot copy the new payload.
+        let _ = draw(&mut m, &mut settings, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            assert!(
+                draw(
+                    &mut m,
+                    &mut settings,
+                    vec![input(egui::PointerButton::Secondary, pressed, pos)]
+                )
+                .1
+                .is_empty()
+            );
+        }
+        assert!(lease(&ctx, menu_key()).is_some());
+        m.timelines
+            .get_mut(&peer)
+            .unwrap()
+            .rows
+            .iter_mut()
+            .find(|r| r.id == target)
+            .unwrap()
+            .extra
+            .inline = Some(Arc::new(Keyboard::lab()));
+        let frame = draw(&mut m, &mut settings, vec![]);
+        assert!(frame.1.is_empty() && lease(&ctx, menu_key()).is_none());
+        assert!(frame.0.iter().all(|(t, _)| t != "Скопировать callback"));
+
+        // Permission revocation also destroys a live menu before copy.
+        let _ = draw(&mut m, &mut settings, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            assert!(
+                draw(
+                    &mut m,
+                    &mut settings,
+                    vec![input(egui::PointerButton::Secondary, pressed, pos)]
+                )
+                .1
+                .is_empty()
+            );
+        }
+        assert!(lease(&ctx, menu_key()).is_some());
+        settings.theme.streamer.set(crate::streamer::MODE, true);
+        let frame = draw(&mut m, &mut settings, vec![]);
+        assert!(frame.1.is_empty() && lease(&ctx, menu_key()).is_none());
+        assert!(frame.0.iter().all(|(t, _)| t != "Скопировать callback"));
     }
 
     #[cfg(feature = "lab")]

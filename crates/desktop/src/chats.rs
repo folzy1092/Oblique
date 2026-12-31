@@ -1463,7 +1463,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if let Some(strip) = &inline {
                 let origin = bubble.left_bottom() + vec2(0., reactions.as_ref().map_or(0., |r| r.height));
                 let keyboard = inline_buttons::current_keyboard(message, peer, inline_allowed && !veiled);
-                let inspect = !global_search::privacy_lost(ui.ctx()) && !menu;
+                let inspect = !global_search::privacy_lost(ui.ctx());
                 strip.paint(ui, keyboard, inline_buttons::Placement {
                     origin,
                     visible,
@@ -2384,6 +2384,12 @@ pub fn render(
     p: Palette,
     wallpaper: &mut oblique_wallpaper::Wallpaper,
 ) -> Option<Route> {
+    let _inline_copy_frame = inline_buttons::CopyFrame::begin(
+        ui.ctx(),
+        m.auth == oblique_telegram::Auth::Authorized
+            && !p.streamer.on()
+            && !global_search::privacy_lost(ui.ctx()),
+    );
     // The editor can keep its widget focus after the window loses focus.
     // Discard late clipboard deliveries before shortcut handling and either
     // split pane. Space and Enter can also activate a focused button.
