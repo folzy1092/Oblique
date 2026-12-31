@@ -2,6 +2,7 @@
 //! Volatile topic-specific text history; an explicit page is the only RPC intent.
 //! General (topic 1) has different membership rules and is deliberately absent.
 use crate::{PeerId, Scope};
+use zeroize::Zeroize;
 
 pub const PAGE_SIZE: usize = 40;
 pub const MAX_PAGES: usize = 10;
@@ -42,6 +43,12 @@ pub struct Row {
     pub date: i32,
     pub outgoing: bool,
     pub text: String,
+}
+
+impl Drop for Row {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
 }
 
 pub struct Page {

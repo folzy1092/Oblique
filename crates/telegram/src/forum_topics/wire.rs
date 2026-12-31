@@ -5,7 +5,7 @@
 //! at 4c0445b14c6d3fb0b205690aef258637c3e23508. No source was copied.
 //! Do not return or cache messages, users, chats, access hashes, drafts or pts.
 use std::collections::BTreeSet;
-use std::sync::Weak;
+use std::{sync::Weak, time::Duration};
 
 use grammers_client::tl::{enums as e, functions as f, types as t};
 
@@ -25,9 +25,18 @@ fn active(ticket: &Weak<()>) -> Result<(), Failure> {
         .ok_or(Failure::Stale)
 }
 
+async fn gate(wire: &Wire, owner: i64, ticket: &Weak<()>) -> Result<(), Failure> {
+    tokio::task::yield_now().await;
+    active(ticket)?;
+    if wire.session.owner()? != Some(owner) || wire.waiting() != 0 {
+        return Err(Failure::Stale);
+    }
+    Ok(())
+}
+
 pub(crate) fn allowed(info: &GroupInfo) -> bool {
     matches!(info, GroupInfo::Active(g) if g.kind == GroupKind::Forum
-        && g.role.is_some() && !g.protected
+        && g.role.is_some() && !g.protected && !g.community
         && ![g.personal.as_ref(), g.defaults.as_ref()].into_iter().flatten()
             .any(|limits| limits.actions.contains(&GroupAction::ViewMessages)))
 }
@@ -54,53 +63,53 @@ pub(crate) async fn fetch(
         return Err(Failure::Denied);
     }
     let raw = ordinary_channel_id(key.peer).ok_or(Failure::UnknownPeer)?;
-    let input: e::InputPeer = chats::resolve(wire, key.peer).await?.into();
-    active(ticket)?;
-    if !matches!(&input, e::InputPeer::Channel(ch) if ch.channel_id == raw) {
-        return Err(Failure::UnknownPeer);
-    }
-    let result = wire
-        .checked(&f::messages::GetForumTopics {
-            peer: input,
-            q: None,
-            offset_date: key.cursor.offset_date,
-            offset_id: key.cursor.offset_id,
-            offset_topic: key.cursor.offset_topic,
-            limit: MAX_PAGE_ROWS as i32,
-        })
-        .await;
-    // The RPC has already run: revocation, conflicts, flood waits and other
-    // real transport errors still belong to the account actor regardless of
-    // whether the initiating view remains open. None contains topic data.
-    let e::messages::ForumTopics::Topics(found) = result?;
-    if ticket.strong_count() == 0 {
-        // Cancellation drops every positive result, including all titles.
-        // A bounded definite restriction for this exact peer is still binding.
+    let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
+    wire.within(Duration::from_secs(20), async {
+        gate(wire, owner, ticket).await?;
+        let input: e::InputPeer = chats::resolve(wire, key.peer).await?.into();
+        gate(wire, owner, ticket).await?;
+        if !matches!(&input, e::InputPeer::Channel(ch) if ch.channel_id == raw) {
+            return Err(Failure::UnknownPeer);
+        }
+        let e::messages::ForumTopics::Topics(found) = wire
+            .checked(&f::messages::GetForumTopics {
+                peer: input,
+                q: None,
+                offset_date: key.cursor.offset_date,
+                offset_id: key.cursor.offset_id,
+                offset_topic: key.cursor.offset_topic,
+                limit: MAX_PAGE_ROWS as i32,
+            })
+            .await?;
+        // Negative evidence is binding even if the initiating panel closed.
+        // Never publish titles over an unprocessed update or changed owner.
         if found.chats.len() <= AUX_LIMIT {
             check_evidence(&found.chats, raw)?;
         }
-        return Err(Failure::Stale);
-    }
-    // Cursor evidence may disappear while browsing (e.g. a deleted final
-    // topic). This invalidates only this directory, not the Telegram session.
-    // The checked transport's decode/protocol failures above remain unchanged.
-    let page = project(key, raw, found).map_err(|error| match error {
-        Failure::Protocol => Failure::Changed,
-        other => other,
-    })?;
-    active(ticket)?;
-    Ok(page)
+        gate(wire, owner, ticket).await?;
+        let page = project(key, raw, found).map_err(|error| match error {
+            Failure::Protocol => Failure::Changed,
+            other => other,
+        })?;
+        gate(wire, owner, ticket).await?;
+        Ok(page)
+    })
+    .await
 }
 
 fn check_evidence(chats: &[e::Chat], channel: i64) -> Result<(), Failure> {
     // Incidental objects from other peers never grant or revoke access here;
     // a conflicting/min/protected target cannot be used to publish old grants.
+    let mut matched = false;
+    let mut duplicate = false;
     for object in chats {
         match object {
             e::Chat::Channel(c) if c.id == channel => {
                 if !allowed(&GroupInfo::project(object)) {
                     return Err(Failure::Denied);
                 }
+                duplicate |= matched;
+                matched = true;
             }
             e::Chat::ChannelForbidden(c) if c.id == channel => return Err(Failure::Denied),
             // Community variants share the channel peer namespace; a matching
@@ -109,6 +118,9 @@ fn check_evidence(chats: &[e::Chat], channel: i64) -> Result<(), Failure> {
             e::Chat::CommunityForbidden(c) if c.id == channel => return Err(Failure::Denied),
             _ => {}
         }
+    }
+    if duplicate {
+        return Err(Failure::Changed);
     }
     Ok(())
 }
@@ -279,6 +291,7 @@ mod tests {
             admin: Box::new([]),
             personal: None,
             defaults: None,
+            community: false,
         })
     }
 
@@ -463,6 +476,7 @@ mod tests {
 
     async fn fixture(script: Script) -> Wire {
         let session = Arc::new(AccountSession::fresh(AccountId(1), 1));
+        session.replace_owner(77);
         session
             .cache_peer(PeerInfo::Channel {
                 id: RAW,
@@ -562,5 +576,62 @@ mod tests {
             fetch(&wire, k.scope, k, (PEER, &forum()), &weak).await,
             Err(Failure::Stale)
         ));
+    }
+
+    #[tokio::test]
+    async fn queued_update_before_result_never_publishes_topic_names() {
+        use grammers_session::updates::UpdatesLike;
+        let session = Arc::new(AccountSession::fresh(AccountId(1), 1));
+        session.replace_owner(77);
+        session
+            .cache_peer(PeerInfo::Channel {
+                id: RAW,
+                auth: Some(PeerAuth::from_hash(7)),
+                kind: Some(ChannelKind::Megagroup),
+            })
+            .await
+            .unwrap();
+        let (tx, updates) = tokio::sync::mpsc::channel(2);
+        let wire = Wire::fixture_with(
+            session,
+            Box::new(move |_| {
+                tx.try_send(UpdatesLike::ConnectionClosed).unwrap();
+                let mut r = packet(vec![topic(4).into()]);
+                r.count = 1;
+                Ok(e::messages::ForumTopics::Topics(r).to_bytes())
+            }),
+            updates,
+        );
+        let k = key();
+        let ticket = Arc::new(());
+        assert!(matches!(
+            fetch(
+                &wire,
+                k.scope,
+                k,
+                (PEER, &forum()),
+                &Arc::downgrade(&ticket)
+            )
+            .await,
+            Err(Failure::Stale)
+        ));
+        assert_eq!(wire.waiting(), 1);
+    }
+    #[test]
+    fn duplicate_positive_forum_metadata_is_scoped_changed() {
+        let mut bare = vec![0; 8];
+        bare.extend_from_slice(&RAW.to_le_bytes());
+        bare.extend_from_slice(&"fixture forum".to_owned().to_bytes());
+        bare.extend_from_slice(&e::ChatPhoto::Empty.to_bytes());
+        bare.extend_from_slice(&1_i32.to_le_bytes());
+        let mut channel = t::Channel::from_bytes(&bare).unwrap();
+        channel.megagroup = true;
+        channel.forum = true;
+        let object: e::Chat = channel.into();
+        assert!(check_evidence(&[object.clone()], RAW).is_ok());
+        assert_eq!(
+            check_evidence(&[object.clone(), object], RAW),
+            Err(Failure::Changed)
+        );
     }
 }

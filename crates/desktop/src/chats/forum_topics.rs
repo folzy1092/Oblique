@@ -46,6 +46,7 @@ fn can_display(info: Option<&GroupInfo>) -> bool {
     };
     group.kind == GroupKind::Forum
         && !group.protected
+        && !group.community
         && group.role.is_some()
         && ![group.personal.as_ref(), group.defaults.as_ref()]
             .into_iter()
@@ -58,8 +59,14 @@ fn can_display(info: Option<&GroupInfo>) -> bool {
 pub(crate) fn active_frame(input: &eframe::egui::InputState) -> bool {
     super::active_window(input)
         && input.raw.viewport_id == eframe::egui::ViewportId::ROOT
+        && input.raw.focused
         && input.viewport().focused != Some(false)
+        && input.viewport().minimized != Some(true)
         && !input.viewport().close_requested()
+        && !input
+            .events
+            .iter()
+            .any(|e| matches!(e, eframe::egui::Event::WindowFocused(false)))
         && !input
             .raw
             .events
@@ -311,6 +318,10 @@ fn target_for(m: &crate::model::Model, peer: PeerId, display_allowed: bool) -> O
     let d = m.dialog(peer)?;
     let allowed = display_allowed
         && m.auth == oblique_telegram::Auth::Authorized
+        && !m.sync_delayed
+        && m.waits(peer).is_none()
+        && !m.closed_sharing.contains(&peer)
+        && !m.removing(peer)
         && (m.primary == Some(peer) || m.secondary == Some(peer))
         && m.change.is_none()
         && m.guard.pending.is_none()
@@ -326,6 +337,15 @@ fn target_for(m: &crate::model::Model, peer: PeerId, display_allowed: bool) -> O
 pub(crate) fn close(m: &mut crate::model::Model) {
     m.forum_topics.close();
     m.forum_history.close();
+    // Dropping weak view authority is sufficient; do not retain network work
+    // for a hidden or retired forum in the model's pending command queue.
+    m.commands.retain(|command| {
+        !matches!(
+            command,
+            oblique_telegram::Command::ForumTopics { .. }
+                | oblique_telegram::Command::ForumHistory { .. }
+        )
+    });
 }
 
 /// Streamer privacy is a current display authorization, not peer permission.
@@ -452,7 +472,15 @@ pub(crate) fn before_event(m: &mut crate::model::Model, event: &oblique_telegram
         return;
     };
     let revoked = match event {
+        oblique_telegram::Event::Repairing | oblique_telegram::Event::SyncDelayed(true) => true,
         oblique_telegram::Event::Auth(auth) => *auth != oblique_telegram::Auth::Authorized,
+        oblique_telegram::Event::Sharing(rows) => rows
+            .iter()
+            .any(|(peer, closed)| *peer == source.peer && *closed),
+        oblique_telegram::Event::ChatRemoved { peer, .. } => *peer == source.peer,
+        oblique_telegram::Event::PeerDialog { dialog, .. } => {
+            dialog.peer == source.peer && !can_display(dialog.group.as_deref())
+        }
         oblique_telegram::Event::Qr(_) => true,
         oblique_telegram::Event::Groups(rows) => rows
             .iter()
@@ -563,6 +591,7 @@ pub(crate) mod lab {
                         peer: PEER,
                         title: TITLE.into(),
                         preview: String::new(),
+                        head: Default::default(),
                         group: Some(
                             GroupInfo::Active(GroupDetails {
                                 kind: GroupKind::Forum,
@@ -572,6 +601,7 @@ pub(crate) mod lab {
                                 admin: Box::new([]),
                                 personal: None,
                                 defaults: None,
+                                community: false,
                             })
                             .into(),
                         ),
@@ -736,6 +766,7 @@ mod tests {
             admin: Box::new([]),
             personal: None,
             defaults: None,
+            community: false,
         }
     }
 
@@ -745,6 +776,7 @@ mod tests {
             title: "Тест".into(),
             group: Some(info.into()),
             preview: String::new(),
+            head: Default::default(),
             top_message: MessageId(0),
             read_inbox_max_id: MessageId(0),
             unread: 0,
@@ -1252,5 +1284,33 @@ mod tests {
             m.dialog(A).unwrap().group.as_deref(),
             Some(GroupInfo::Active(_))
         ));
+    }
+
+    #[test]
+    fn repairing_and_unknown_dialog_revoke_both_forum_leases() {
+        use oblique_telegram::{Auth, Command, Event};
+        let mut m = model();
+        let a = target(A);
+        let (key, lease) = load(m.forum_topics.fresh(a));
+        assert!(m.forum_topics.finish(Some(a), key, Some(page(7, false))));
+        assert!(matches!(
+            m.forum_topics.select(a, 7),
+            Some(Action::Selected(_))
+        ));
+        let selected = history_current(&m).unwrap();
+        let history = m.forum_history.begin(selected).unwrap();
+        m.commands.push(Command::ForumHistory {
+            key: history.key,
+            ticket: history.ticket.clone(),
+        });
+        m.commands.push(Command::NotifyDefaults);
+        before_event(&mut m, &Event::Repairing);
+        assert!(lease.strong_count() == 0 && history.ticket.strong_count() == 0);
+        assert!(matches!(m.commands.as_slice(), [Command::NotifyDefaults]));
+        assert!(m.forum_topics.source.is_none());
+        m.ingest(SCOPE, Event::Repairing);
+        m.ingest(SCOPE, Event::Auth(Auth::Authorized));
+        assert!(m.waits(A).is_some());
+        assert!(target_for(&m, A, true).is_none());
     }
 }

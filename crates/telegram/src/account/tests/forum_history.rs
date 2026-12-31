@@ -34,6 +34,7 @@ fn forum() -> GroupInfo {
         admin: Box::new([]),
         personal: None,
         defaults: None,
+        community: false,
     })
 }
 fn peer(id: i64) -> e::Peer {
@@ -495,6 +496,7 @@ async fn live_topic_edit_and_create_revoke_only_loaded_forum_without_rpc() {
         group: Some(Arc::new(forum())),
         title: "Synthetic".into(),
         preview: String::new(),
+        head: Default::default(),
         top_message: MessageId(0),
         read_inbox_max_id: MessageId(0),
         unread: 0,

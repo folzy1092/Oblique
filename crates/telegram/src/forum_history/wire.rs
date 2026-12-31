@@ -18,8 +18,17 @@ fn active(ticket: &Weak<()>) -> Result<(), Failure> {
         .ok_or(Failure::Stale)
 }
 
+async fn gate(wire: &Wire, owner: i64, ticket: &Weak<()>) -> Result<(), Failure> {
+    tokio::task::yield_now().await;
+    active(ticket)?;
+    if wire.session.owner()? != Some(owner) || wire.waiting() != 0 {
+        return Err(Failure::Stale);
+    }
+    Ok(())
+}
+
 pub(crate) fn allowed(info: &GroupInfo) -> bool {
-    matches!(info, GroupInfo::Active(g) if g.kind == GroupKind::Forum && g.role.is_some() && !g.protected
+    matches!(info, GroupInfo::Active(g) if g.kind == GroupKind::Forum && g.role.is_some() && !g.protected && !g.community
         && ![g.personal.as_ref(),g.defaults.as_ref()].into_iter().flatten()
             .any(|l| l.actions.contains(&GroupAction::ViewMessages)))
 }
@@ -32,6 +41,7 @@ fn group_evidence(groups: &[e::Chat], channel: i64) -> Result<bool, Failure> {
         return Err(Failure::Changed);
     }
     let mut matched = false;
+    let mut duplicate = false;
     for object in groups {
         let same = match object {
             e::Chat::Channel(c) => c.id == channel,
@@ -41,14 +51,15 @@ fn group_evidence(groups: &[e::Chat], channel: i64) -> Result<bool, Failure> {
             _ => false,
         };
         if same {
-            if matched
-                || !matches!(object, e::Chat::Channel(_))
-                || !allowed(&GroupInfo::project(object))
-            {
+            if !matches!(object, e::Chat::Channel(_)) || !allowed(&GroupInfo::project(object)) {
                 return Err(Failure::Denied);
             }
+            duplicate |= matched;
             matched = true;
         }
+    }
+    if duplicate {
+        return Err(Failure::Changed);
     }
     Ok(matched)
 }
@@ -82,9 +93,10 @@ async fn preflight(
     wire: &Wire,
     input: e::InputPeer,
     target: Target,
+    owner: i64,
     ticket: &Weak<()>,
 ) -> Result<(), Failure> {
-    active(ticket)?;
+    gate(wire, owner, ticket).await?;
     let e::messages::ForumTopics::Topics(found) = wire
         .checked(&f::messages::GetForumTopicsById {
             peer: input,
@@ -99,7 +111,7 @@ async fn preflight(
             e
         }
     })?;
-    active(ticket)
+    gate(wire, owner, ticket).await
 }
 
 fn belongs(reply: Option<&e::MessageReplyHeader>, peer: PeerId, topic: i32) -> bool {
@@ -247,14 +259,15 @@ pub(crate) async fn fetch(
     let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
     let channel =
         crate::forum_topics::ordinary_channel_id(key.target.peer).ok_or(Failure::Input)?;
-    tokio::time::timeout(Duration::from_secs(20), async {
+    wire.within(Duration::from_secs(20), async {
+        gate(wire, owner, ticket).await?;
         let input: e::InputPeer = chats::resolve(wire, key.target.peer).await?.into();
-        active(ticket)?;
+        gate(wire, owner, ticket).await?;
         if !matches!(&input,e::InputPeer::Channel(ch) if ch.channel_id==channel) {
             return Err(Failure::UnknownPeer);
         }
-        preflight(wire, input.clone(), key.target, ticket).await?;
-        active(ticket)?;
+        preflight(wire, input.clone(), key.target, owner, ticket).await?;
+        gate(wire, owner, ticket).await?;
         let found = wire
             .checked(&f::messages::GetReplies {
                 peer: input.clone(),
@@ -276,14 +289,10 @@ pub(crate) async fn fetch(
                 e
             }
         })?;
-        active(ticket)?;
-        preflight(wire, input, key.target, ticket).await?;
-        if wire.session.owner()? != Some(owner) {
-            return Err(Failure::Stale);
-        }
-        active(ticket)?;
+        gate(wire, owner, ticket).await?;
+        preflight(wire, input, key.target, owner, ticket).await?;
+        gate(wire, owner, ticket).await?;
         Ok(page)
     })
     .await
-    .map_err(|_| Failure::Timeout)?
 }
