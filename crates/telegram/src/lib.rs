@@ -279,6 +279,7 @@ pub enum Command {
     },
     /// The native view holds the only strong ticket until cancellation or completion.
     Download {
+        request: u64,
         document: Document,
         ticket: std::sync::Weak<()>,
     },
@@ -542,6 +543,11 @@ pub enum Event {
         ticket: std::sync::Weak<()>,
         bytes: Zeroizing<Vec<u8>>,
     },
+    /// Only this file. Another command may have started in the meantime.
+    DownloadFailed {
+        request: u64,
+        error: Failure,
+    },
     /// Evict deleted rows and rows made ineligible for display by an edit.
     /// A missing peer denotes account-global non-channel message IDs.
     Deleted {
@@ -723,6 +729,10 @@ pub enum Failure {
     Proxy,
     #[error("The request timed out. Check for a result before retrying")]
     Timeout,
+    /// Several reads in a row took too long, although some were answered.
+    /// Nothing was changed, and the connection still works.
+    #[error("The server answers too slowly. Try again")]
+    Slow,
     #[error("Wait {0} seconds before trying again")]
     FloodWait(u32),
     #[error("The login code is incorrect")]
@@ -1006,6 +1016,7 @@ pub enum FailureScope {
     General,
     Forward(u64),
     Shot(u64),
+    Download(u64),
     Poll(u64),
     Dialogs(bool),
     NotifyDefaults,
@@ -1037,6 +1048,7 @@ impl FailureScope {
                 request,
                 result: Err(error),
             },
+            Self::Download(request) => Event::DownloadFailed { request, error },
             Self::History(peer, request) => Event::HistoryFailed {
                 peer,
                 request,
@@ -1105,6 +1117,7 @@ impl Command {
             } => FailureScope::Edit(peer, id, request),
             Self::Forward { request, .. } => FailureScope::Forward(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
+            Self::Download { request, .. } => FailureScope::Download(request),
             Self::OpenPoll { request, .. } | Self::VotePoll { request, .. } => {
                 FailureScope::Poll(request)
             }

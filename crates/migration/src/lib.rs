@@ -8,7 +8,7 @@
 
 mod attachment;
 mod diagnostics;
-pub use attachment::export_text_attachment;
+pub use attachment::{check_text_destination, export_text_attachment};
 mod export;
 #[cfg(feature = "fixtures")]
 mod fixtures;

@@ -757,7 +757,10 @@ impl Model {
     fn fail_action(&mut self, message: impl Into<String>) {
         crate::chats::forward::cancel(self);
         self.shot = None;
-        self.save_document = None;
+        let mut message = message.into();
+        if let Some(left) = crate::attachment::abandon(self) {
+            message = format!("{message} {left}");
+        }
         self.warn(message);
     }
     /// Worker loss can arrive as Offline followed by a generic failure. Keep
@@ -792,6 +795,8 @@ impl Model {
         for advice in [
             crate::chats::forward::UNCERTAIN,
             contacts::people::UNCERTAIN,
+            crate::attachment::DROPPED,
+            crate::attachment::UNKNOWN,
         ] {
             if shown.contains(advice) && !message.contains(advice) {
                 message.push(' ');
@@ -838,6 +843,21 @@ impl Model {
         self.commands.push(Command::CheckShot {
             request,
             rows,
+            ticket,
+        });
+        request
+    }
+
+    pub(crate) fn download(
+        &mut self,
+        document: oblique_telegram::Document,
+        ticket: std::sync::Weak<()>,
+    ) -> u64 {
+        self.next_request += 1;
+        let request = self.next_request;
+        self.commands.push(Command::Download {
+            request,
+            document,
             ticket,
         });
         request
@@ -1158,6 +1178,11 @@ impl Model {
                     crate::chats::forward::cancel(self);
                     crate::chats::poll::cancel(self);
                     self.shot = None;
+                    if let Some(left) = crate::attachment::abandon(self)
+                        && auth == Auth::Offline
+                    {
+                        self.warn(left);
+                    }
                     self.typing.clear();
                     self.incoming_call = None;
                     self.settle_consumed(None);
@@ -1261,6 +1286,7 @@ impl Model {
                 result: Err(error), ..
             }
             | Event::PeerDialogFailed { error, .. }
+            | Event::DownloadFailed { error, .. }
             | Event::Muted {
                 result: Err(error), ..
             } if self.auth == Auth::Offline => self.network_error(error),
@@ -1558,6 +1584,9 @@ impl Model {
                 ticket,
                 bytes,
             } => crate::attachment::received(self, document, ticket, bytes),
+            Event::DownloadFailed { request, error } => {
+                crate::attachment::failed(self, request, error)
+            }
             Event::Message(m) | Event::RecoveredMessage(m) => {
                 if (recovered || !m.edited) && self.recent.removed(m.peer, m.id) {
                     return;

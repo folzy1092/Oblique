@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use grammers_client::client::PasswordToken;
 use grammers_client::sender::{ConnectionParams, NoRetries, SenderPoolHandle};
@@ -11,7 +11,7 @@ use grammers_session::Session;
 use grammers_session::updates::UpdatesLike;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use zeroize::Zeroizing;
 
 use crate::session::AccountSession;
@@ -174,10 +174,15 @@ pub(crate) struct Wire {
     // and the precise RPC that failed, even for commands with several requests.
     refused: Cell<Option<(u32, bool)>>,
     late: (mpsc::UnboundedSender<Wait>, mpsc::UnboundedReceiver<Wait>),
+    /// When the last answer to a request came. See `within`.
+    answered: Cell<Option<Instant>>,
     endpoint: Endpoint,
     updates: mpsc::Receiver<UpdatesLike>,
     #[cfg(test)]
     _keep_alive: Option<mpsc::Sender<UpdatesLike>>,
+    /// The time a scripted server takes for every answer.
+    #[cfg(test)]
+    pub(crate) delay: Duration,
 }
 
 impl Wire {
@@ -203,10 +208,13 @@ impl Wire {
             statuses: Default::default(),
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),
+            answered: Cell::new(None),
             endpoint: Endpoint::Live(live),
             updates: pool.updates,
             #[cfg(test)]
             _keep_alive: None,
+            #[cfg(test)]
+            delay: Duration::ZERO,
         }
     }
 
@@ -235,9 +243,11 @@ impl Wire {
             statuses: Default::default(),
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),
+            answered: Cell::new(None),
             endpoint: Endpoint::Fixture(script),
             updates,
             _keep_alive: None,
+            delay: Duration::ZERO,
         }
     }
 
@@ -269,9 +279,11 @@ impl Wire {
             statuses: Default::default(),
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),
+            answered: Cell::new(None),
             endpoint: Endpoint::Slow(script),
             updates,
             _keep_alive: Some(tx),
+            delay: Duration::ZERO,
         }
     }
 
@@ -354,7 +366,12 @@ impl Wire {
                 })
             }
             #[cfg(test)]
-            Endpoint::Fixture(script) => Box::pin(std::future::ready(script(request.to_bytes()))),
+            Endpoint::Fixture(script) => {
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                Box::pin(std::future::ready(script(request.to_bytes())))
+            }
             #[cfg(test)]
             Endpoint::Slow(script) => script(request.to_bytes()),
         };
@@ -372,7 +389,28 @@ impl Wire {
                 matches!(error, RpcFailure::SlowMode(_)),
             )));
         }
+        if body.is_ok() {
+            self.answered.set(Some(Instant::now()));
+        }
         body.map(Zeroizing::new)
+    }
+
+    /// One limit for several reads in a row. Running out of it soon after an
+    /// answer means a slow server, not a broken connection, which must stay
+    /// usable. Silence during the last half of the limit counts as a broken
+    /// one, even if the first requests went well.
+    /// Only reads: the result of an interrupted change would be unknown.
+    pub(crate) async fn within<T>(
+        &self,
+        limit: Duration,
+        reads: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
+        let half = Instant::now() + limit / 2;
+        match timeout(limit, reads).await {
+            Ok(result) => result,
+            Err(_) if self.answered.get().is_some_and(|at| at >= half) => Err(Failure::Slow),
+            Err(_) => Err(Failure::Timeout),
+        }
     }
 
     pub(crate) async fn migrate(&self, dc: i32) -> Result<(), Failure> {
