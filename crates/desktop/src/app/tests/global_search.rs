@@ -517,6 +517,28 @@ fn the_panel_says_whether_the_results_are_everything() {
     assert!(says(&mut lab, hidden));
 }
 
+/// Tab does not get to the button behind fifty rows.
+#[test]
+fn the_key_down_on_the_last_row_asks_for_the_next_page() {
+    let (_dir, mut lab) = fixture();
+    ask(&mut lab, "чай");
+    let rows = vec![found(1, 3, "первый чай"), found(2, 7, "второй чай")];
+    answer(&mut lab, rows, more());
+    lab.draw(vec![]);
+    for _ in 0..2 {
+        plain(&mut lab, Key::ArrowDown);
+        assert!(waits(&lab).is_none());
+    }
+    plain(&mut lab, Key::ArrowDown);
+    assert!(waits(&lab).is_some());
+    answer(&mut lab, vec![found(3, 1, "третий чай")], End::Complete);
+    plain(&mut lab, Key::ArrowDown);
+    let chosen = lab.app.model.global_search.chosen;
+    assert_eq!(chosen, Some((PeerId(3), MessageId(1))));
+    plain(&mut lab, Key::ArrowDown);
+    assert!(waits(&lab).is_none(), "these are all");
+}
+
 fn focused(lab: &Lab, id: egui::Id) -> bool {
     lab.ctx.memory(|memory| memory.has_focus(id))
 }

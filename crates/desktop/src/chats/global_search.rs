@@ -164,11 +164,14 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Model, s: &Settings, p: &Palette) -> bo
         return true;
     }
     let mut reveal = None;
-    if let Some(down) = down.map(|_| true).or(up.map(|_| false)) {
+    if down == Some(false) && search.at_end() {
+        // The button behind the last row.
+        m.search_on();
+    } else if let Some(down) = down.map(|_| true).or(up.map(|_| false)) {
         reveal = search.step(down);
     }
     let mut picked = None;
-    if enter && let Some(key) = search.chosen {
+    if enter && let Some(key) = m.global_search.chosen {
         picked = Some(key);
         enter = false;
     }

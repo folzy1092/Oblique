@@ -780,11 +780,17 @@ fn a_refused_result_does_not_hold_back_the_chats_of_the_list() {
 }
 
 #[test]
-fn who_opens_another_chat_meanwhile_is_not_taken_away_from_it() {
-    let mut m = results();
-    m.open_found((PeerId(900_001), MessageId(35)));
-    m.open(PeerId(3));
-    assert_eq!(m.global_search.awaits(), None);
+fn who_goes_on_somewhere_else_is_not_taken_away_from_there() {
+    let steps: [fn(&mut Model); 2] = [
+        |m| m.open(PeerId(3)),
+        |m| m.update_composer(&Default::default(), PeerId(1), "при".into()),
+    ];
+    for step in steps {
+        let mut m = results();
+        m.open_found((PeerId(900_001), MessageId(35)));
+        step(&mut m);
+        assert_eq!(m.global_search.awaits(), None);
+    }
 }
 
 #[test]

@@ -180,6 +180,10 @@ impl Search {
         )
     }
 
+    pub(crate) fn at_end(&self) -> bool {
+        self.rows.last().map(|row| row.key) == self.chosen
+    }
+
     /// Choose the next or the previous row. Returns its place.
     pub(crate) fn step(&mut self, down: bool) -> Option<usize> {
         let last = self.rows.len().checked_sub(1)?;
@@ -203,8 +207,8 @@ impl Search {
         self.opening.is_some()
     }
 
-    /// The person has gone somewhere else.
-    pub(super) fn leave(&mut self) {
+    /// The person has gone somewhere else, or writes in a chat.
+    pub(crate) fn leave(&mut self) {
         self.opening = None;
     }
 
