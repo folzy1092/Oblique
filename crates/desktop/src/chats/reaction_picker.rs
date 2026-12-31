@@ -1034,7 +1034,7 @@ mod integration_tests {
             vec![click(PointerButton::Secondary, false, body)],
             false,
         );
-        let labels = draw(&mut model, vec![], false);
+        let mut labels = draw(&mut model, vec![], false);
         let menu = point(&labels, "Реакция…");
         draw(
             &mut model,
