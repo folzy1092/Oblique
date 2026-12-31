@@ -25,6 +25,7 @@ mod history_reset;
 pub(crate) mod invite;
 pub(crate) mod new_channel;
 pub(crate) mod new_group;
+mod next_send;
 mod paired_drafts;
 pub(crate) mod profile;
 mod reaction_counts;
@@ -425,6 +426,7 @@ pub struct Model {
     pub commands: Vec<Command>,
     send_options: HashMap<PeerId, SendOptions>,
     reconnect: reconnect::Reconnect,
+    next_sends: next_send::NextSends,
     pairs: paired_drafts::Pairs,
     pub send_requested: HashMap<PeerId, Sending>,
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
@@ -503,6 +505,7 @@ impl Model {
             commands: vec![],
             send_options: HashMap::new(),
             reconnect: Default::default(),
+            next_sends: Default::default(),
             pairs: Default::default(),
             send_requested: HashMap::new(),
             draft_versions: HashMap::new(),
@@ -1080,13 +1083,15 @@ impl Model {
             || !self.drafts_ready
             || self.change.is_some()
             || self.guard.pending.is_some()
-            || self.send_requested.contains_key(&peer)
             || (self.primary != Some(peer) && self.secondary != Some(peer))
             || self.composer(peer).trim().is_empty()
         {
             return;
         }
-        if !self.pair_allows_send(peer) || !self.check_restored_send(peer) {
+        if self.send_later(peer, force_silent)
+            || !self.pair_allows_send(peer)
+            || !self.check_restored_send(peer)
+        {
             return;
         }
         if self.needs_warning(peer) {
@@ -1121,6 +1126,7 @@ impl Model {
             ..selected
         };
         let text = self.composer(peer).to_owned();
+        self.next_sends.forget(peer);
         self.next_request += 1;
         let request = self.next_request;
         let reply_to = self.replies.get(&peer).copied();
@@ -1345,6 +1351,7 @@ impl Model {
                 }
             }
             self.send_requested.remove(&peer);
+            self.next_sends.staged(peer, request);
             if options.schedule_date.is_none() {
                 self.sending(peer);
             }

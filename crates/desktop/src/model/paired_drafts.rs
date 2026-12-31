@@ -64,6 +64,10 @@ impl Model {
         Some((self.drafts.get(&peer.0)?, self.resume.view.second(peer)?))
     }
 
+    pub(super) fn pair_is_being_saved(&self, peer: PeerId) -> bool {
+        self.pairs.saving.contains(&peer) && self.resume.view.second(peer).is_none()
+    }
+
     pub(super) fn pair_allows_send(&mut self, peer: PeerId) -> bool {
         let warning = if self.resume.view.second(peer).is_some() {
             "В этом чате два черновика. Перед отправкой выберите, какой оставить."

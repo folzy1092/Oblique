@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Enter alone as the key for sending, if the person has chosen it. In the
-//! composer it then never adds a line, not even where nothing may be sent.
+//! composer it then adds no line, not even where nothing may be sent.
 use super::composer_id;
 use crate::model::Model;
 use eframe::egui::{Context, Event, Id, Key, Modifiers, Ui};
@@ -12,6 +12,8 @@ enum Press {
     Now,
     /// The rest of the text comes in this very frame.
     Later,
+    /// Text on both sides of it has come in one slow frame.
+    Between,
     Lost,
 }
 
@@ -78,6 +80,7 @@ fn judge(events: &[Event], waiting: bool) -> Press {
     match (found, before, after) {
         (true, false, _) => Press::Now,
         (true, true, false) => Press::Later,
+        (true, true, true) => Press::Between,
         _ => Press::Lost,
     }
 }
@@ -101,7 +104,9 @@ pub(super) fn take(ctx: &Context, m: &Model, free: bool) -> Option<PeerId> {
         .find(|&peer| focus == composer_id(m.scope, peer))?;
     let press = ctx.input_mut(|input| {
         let press = judge(&input.events, waiting == Some(focus));
-        input.events.retain(|event| !plain(event));
+        if !free || press != Press::Between {
+            input.events.retain(|event| !plain(event));
+        }
         press
     });
     match press {
@@ -112,7 +117,9 @@ pub(super) fn take(ctx: &Context, m: &Model, free: bool) -> Option<PeerId> {
             ctx.request_repaint();
             None
         }
-        Press::Lost => None,
+        // Too late to cut the text there. As a new line the key keeps the
+        // two parts apart, and the next one sends them.
+        Press::Between | Press::Lost => None,
     }
 }
 

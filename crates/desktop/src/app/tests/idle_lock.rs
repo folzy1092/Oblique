@@ -186,7 +186,7 @@ fn a_file_ends_before_the_lock_but_cannot_hold_it_for_ever() {
 }
 
 /// eframe draws nothing in a minimised window and calls `logic` alone.
-fn minimised(lab: &mut Lab) {
+pub(super) fn minimised(lab: &mut Lab) {
     let mut raw = RawInput::default();
     let root = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
     root.minimized = Some(true);

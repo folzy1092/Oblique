@@ -2,7 +2,7 @@
 use super::*;
 use crate::{chat_keys, chats, model::fixture, profile::Settings};
 use eframe::egui::{self, ImeEvent};
-use oblique_telegram::{AccountId, Command, Scope, SendOptions};
+use oblique_telegram::{AccountId, Command, Event as Reply, Scope, SendOptions};
 
 const PEER: PeerId = PeerId(1);
 const CTRL: Modifiers = Modifiers::CTRL.plus(Modifiers::COMMAND);
@@ -42,6 +42,10 @@ fn stand(enter_sends: bool, draft: &str) -> Stand {
 
 impl Stand {
     fn draw(&mut self, events: Vec<Event>) {
+        self.pass(events).drop_without_applying_deltas();
+    }
+
+    fn pass(&mut self, events: Vec<Event>) -> egui::FullOutput {
         let input = egui::RawInput {
             focused: true,
             screen_rect: Some(egui::Rect::from_min_size(
@@ -51,14 +55,22 @@ impl Stand {
             events,
             ..Default::default()
         };
+        // As in every pass of the program.
+        self.m.send_next();
         let mut wallpaper = Default::default();
         let (m, settings) = (&mut self.m, &mut self.settings);
-        self.ctx
-            .run_ui(input, |ui| {
-                let palette = settings.theme.palette(false);
-                chats::render(ui, m, settings, palette, &mut wallpaper);
-            })
-            .drop_without_applying_deltas();
+        self.ctx.run_ui(input, |ui| {
+            let palette = settings.theme.palette(false);
+            chats::render(ui, m, settings, palette, &mut wallpaper);
+        })
+    }
+
+    fn shows(&mut self, words: &str) -> bool {
+        let mut out = self.pass(vec![]);
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(words)))
     }
 
     /// Texts which have left, and nothing may leave twice.
@@ -200,7 +212,7 @@ fn text_of_the_same_frame_belongs_to_the_message_only_before_enter() {
     assert_eq!(s.sent(), ["Раз"]);
     assert_eq!(s.m.composer(PEER), "два");
 
-    // Nobody can tell where to cut a text which has already joined.
+    // Too late to cut the text there, but its parts stay apart.
     let mut s = stand(true, "");
     let mut events = vec![text("раз")];
     events.extend(enter(Modifiers::NONE));
@@ -208,7 +220,7 @@ fn text_of_the_same_frame_belongs_to_the_message_only_before_enter() {
     s.draw(events);
     s.draw(vec![]);
     assert!(s.sent().is_empty());
-    assert_eq!(s.m.composer(PEER), "раздва");
+    assert_eq!(s.m.composer(PEER), "раз\nдва");
 }
 
 #[test]
@@ -366,3 +378,269 @@ fn a_modifier_which_went_down_in_the_same_frame_is_not_a_plain_enter() {
     assert_eq!(judge(&[], false), Press::Lost);
     assert_eq!(judge(&[], true), Press::Now);
 }
+
+impl Stand {
+    fn request(&self, value: &str) -> u64 {
+        let request = self.m.commands.iter().rev().find_map(|c| match c {
+            Command::Send { request, text, .. } if text == value => Some(*request),
+            _ => None,
+        });
+        request.unwrap()
+    }
+
+    /// The worker has put this message into its queue.
+    fn staged(&mut self, value: &str) {
+        let request = self.request(value);
+        let options = self.m.commands.iter().find_map(|c| match c {
+            Command::Send {
+                request: r,
+                options,
+                ..
+            } if *r == request => Some(*options),
+            _ => None,
+        });
+        let event = Reply::Pending {
+            options: options.unwrap(),
+            request: Some(request),
+            peer: PEER,
+            random_id: 70 + request as i64,
+            text: value.into(),
+        };
+        self.m.ingest(self.m.scope, event);
+    }
+
+    /// Two messages, the first of which is still being prepared.
+    fn two(&mut self) {
+        self.draw(vec![text("раз")]);
+        self.draw(enter(Modifiers::NONE));
+        self.draw(vec![text("два")]);
+        self.draw(enter(Modifiers::NONE));
+        assert_eq!(self.sent(), ["раз"]);
+        assert_eq!(self.m.composer(PEER), "два");
+        assert!(self.m.sends_next(PEER) && self.m.notice.is_none());
+    }
+}
+
+#[test]
+fn quick_messages_leave_one_by_one() {
+    const NEXT: &str = "Следующее уйдёт сразу за ним";
+    let mut s = stand(true, "");
+    s.draw(vec![text("раз")]);
+    s.draw(enter(Modifiers::NONE));
+    assert!(s.shows("Подготовка…") && !s.shows(NEXT));
+    let mut s = stand(true, "");
+    s.two();
+    assert!(s.shows(NEXT));
+    // An impatient second press belongs to the same message.
+    s.draw(enter(Modifiers::NONE));
+    s.draw(vec![]);
+    assert_eq!(s.sent(), ["раз"]);
+    s.staged("раз");
+    s.draw(vec![]);
+    assert_eq!(s.sent(), ["раз", "два"]);
+    assert_eq!(s.m.composer(PEER), "");
+    s.draw(vec![text("три")]);
+    s.draw(enter(Modifiers::NONE));
+    assert_eq!(s.sent(), ["раз", "два"]);
+    s.staged("два");
+    for _ in 0..3 {
+        s.draw(vec![]);
+    }
+    s.staged("три");
+    for _ in 0..3 {
+        s.draw(vec![]);
+    }
+    assert_eq!(s.sent(), ["раз", "два", "три"]);
+    assert_eq!(s.m.composer(PEER), "");
+    assert_eq!(s.m.pending.len(), 3);
+}
+
+#[test]
+fn a_waiting_press_keeps_the_choices_of_its_message() {
+    let mut s = stand(true, "");
+    s.two();
+    s.draw(enter(CTRL | Modifiers::SHIFT));
+    s.staged("раз");
+    s.draw(vec![]);
+    let quiet = |c: &Command| match c {
+        Command::Send { options, .. } => Some(options.silent),
+        _ => None,
+    };
+    let sent: Vec<_> = s.m.commands.iter().filter_map(quiet).collect();
+    assert_eq!(sent, [false, true]);
+}
+
+#[test]
+fn a_waiting_press_dies_with_everything_it_was_meant_for() {
+    let other = PeerId(2);
+    type Change = fn(&mut Stand);
+    let changes: [(&str, Change); 9] = [
+        ("text", |s| s.draw(vec![text("!")])),
+        ("choices", |s| {
+            let options = SendOptions {
+                silent: true,
+                ..Default::default()
+            };
+            s.m.set_send_options(PEER, options);
+        }),
+        ("reply", |s| {
+            s.m.replies.insert(PEER, oblique_telegram::MessageId(3));
+        }),
+        ("chat", |s| s.m.open(PeerId(2))),
+        ("correction", |s| {
+            let row = s.m.timelines[&PEER]
+                .rows
+                .iter()
+                .find(|row| crate::actions::Change::eligible(row, crate::actions::Operation::Edit));
+            let row = row.unwrap().clone();
+            s.m.change =
+                crate::actions::Change::new(s.m.scope, &row, crate::actions::Operation::Edit);
+            assert!(s.m.change.is_some());
+        }),
+        ("lock", |s| s.m.forget_next_sends()),
+        ("failure", |s| {
+            let request = s.request("раз");
+            let error = oblique_telegram::Failure::Server;
+            let event = Reply::SendFailed {
+                peer: PEER,
+                request,
+                error,
+            };
+            s.m.ingest(s.m.scope, event);
+        }),
+        ("connection", |s| {
+            let (scope, dialogs) = (s.m.scope, s.m.dialogs.clone());
+            s.m.ingest(scope, Reply::Auth(oblique_telegram::Auth::Offline));
+            s.m.ingest(scope, Reply::Auth(oblique_telegram::Auth::Authorized));
+            let event = Reply::Dialogs {
+                archived: false,
+                dialogs,
+                more: false,
+            };
+            s.m.ingest(scope, event);
+        }),
+        ("nothing", |_| ()),
+    ];
+    for (what, change) in changes {
+        let mut s = stand(true, "");
+        s.m.timelines.entry(other).or_default().passive = true;
+        s.two();
+        let first = s.request("раз");
+        change(&mut s);
+        // Back to what it was does not bring the press back.
+        s.draw(vec![]);
+        if what == "text" {
+            s.draw(vec![press(Key::Backspace, Modifiers::NONE)]);
+            assert_eq!(s.m.composer(PEER), "два");
+        }
+        s.m.change = None;
+        s.m.open(PEER);
+        s.m.commands.retain(|c| matches!(c, Command::Send { .. }));
+        let event = Reply::Pending {
+            options: Default::default(),
+            request: Some(first),
+            peer: PEER,
+            random_id: 77,
+            text: "раз".into(),
+        };
+        s.m.ingest(s.m.scope, event);
+        for _ in 0..3 {
+            s.draw(vec![]);
+        }
+        let left = s.sent().contains(&"два");
+        assert_eq!(left, what == "nothing", "{what}");
+        assert!(!s.m.sends_next(PEER), "{what}");
+    }
+}
+
+#[test]
+fn a_waiting_press_still_meets_the_paste_guard() {
+    let mut s = stand(true, "");
+    s.draw(vec![text("раз")]);
+    s.draw(enter(Modifiers::NONE));
+    s.draw(vec![text("пароль: А3бв")]);
+    s.draw(enter(Modifiers::NONE));
+    assert!(s.m.guard.pending.is_none());
+    s.staged("раз");
+    s.draw(vec![]);
+    assert!(s.m.guard.pending.is_some());
+    assert_eq!(s.sent(), ["раз"]);
+}
+
+#[test]
+fn a_draft_which_is_being_saved_waits_for_the_disk() {
+    let stand = || {
+        #[cfg_attr(not(feature = "lab"), allow(unused_mut))]
+        let mut s = stand(true, "");
+        #[cfg(feature = "lab")]
+        {
+            // The fixture has no disk to wait for.
+            s.m.offline_fixture = false;
+        }
+        s
+    };
+    let mut s = stand();
+    s.draw(vec![text("раз")]);
+    s.draw(enter(Modifiers::NONE));
+    s.draw(vec![text("два")]);
+    // Both texts are on their way to the disk.
+    s.m.draft_marks().unwrap();
+    s.draw(enter(Modifiers::NONE));
+    s.staged("раз");
+    for _ in 0..3 {
+        s.draw(vec![]);
+    }
+    assert_eq!(s.sent(), ["раз"]);
+    s.m.confirm_saved_pairs();
+    s.draw(vec![]);
+    assert_eq!(s.sent(), ["раз", "два"]);
+
+    // The key can also come in the middle of it.
+    let mut s = stand();
+    s.draw(vec![text("раз")]);
+    s.draw(enter(Modifiers::NONE));
+    s.draw(vec![text("два")]);
+    s.m.draft_marks().unwrap();
+    s.staged("раз");
+    s.draw(enter(Modifiers::NONE));
+    s.draw(vec![]);
+    assert!(s.sent() == ["раз"] && s.m.notice.is_none());
+    s.m.confirm_saved_pairs();
+    for _ in 0..3 {
+        s.draw(vec![]);
+    }
+    assert_eq!(s.sent(), ["раз", "два"]);
+}
+
+/// Three messages, one in each state, and a connection which breaks.
+#[test]
+fn a_break_loses_neither_a_text_nor_sends_one_twice() {
+    let mut s = stand(true, "");
+    s.two();
+    s.staged("раз");
+    s.draw(vec![]);
+    let second = s.request("два");
+    s.draw(vec![text("три")]);
+    s.draw(enter(Modifiers::NONE));
+    let (scope, dialogs) = (s.m.scope, s.m.dialogs.clone());
+    s.m.ingest(scope, Reply::Auth(oblique_telegram::Auth::Offline));
+    let failed = Reply::SendFailed {
+        peer: PEER,
+        request: second,
+        error: oblique_telegram::Failure::Offline,
+    };
+    s.m.ingest(scope, failed);
+    s.m.ingest(scope, Reply::Auth(oblique_telegram::Auth::Authorized));
+    let event = Reply::Dialogs {
+        archived: false,
+        dialogs,
+        more: false,
+    };
+    s.m.ingest(scope, event);
+    for _ in 0..3 {
+        s.draw(vec![]);
+    }
+    assert!(s.sent().is_empty());
+    assert_eq!(s.m.draft_pair(PEER), Some(("два", "три")));
+}
+

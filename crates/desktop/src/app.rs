@@ -1142,17 +1142,28 @@ impl App {
     }
 
     /// A hidden window is not drawn. The people who have been confirmed must be
-    /// added now, not whenever it is opened again.
-    fn submit_invites(&mut self) {
+    /// added now, not whenever it is opened again. The same goes for a message
+    /// whose key was pressed while the one before it was still being prepared.
+    fn submit_unseen(&mut self) {
         if self.pending.is_some()
             || self.protection.is_some()
             || self.shield.is_some()
             || self.joining
         {
+            self.model.forget_next_sends();
             return;
         }
-        let invite = |command: &mut Command| matches!(command, Command::InviteToGroup { .. });
-        let next: Vec<_> = self.model.commands.extract_if(.., invite).collect();
+        if self.save_error {
+            self.model.forget_next_sends();
+        }
+        self.model.send_next();
+        let unseen = |command: &mut Command| {
+            matches!(
+                command,
+                Command::InviteToGroup { .. } | Command::Send { .. }
+            )
+        };
+        let next: Vec<_> = self.model.commands.extract_if(.., unseen).collect();
         for command in next {
             self.submit(command);
         }
@@ -2173,7 +2184,7 @@ impl eframe::App for App {
             account.apply(self, ctx);
         }
         self.connect_by_itself(ctx);
-        self.submit_invites();
+        self.submit_unseen();
         crate::contacts::tidy(ctx, &mut self.model);
         // An unlocked or imported profile may have brought its own choice.
         self.settings.theme.streamer.protect(ctx);
@@ -2506,6 +2517,7 @@ mod tests {
     mod new_channel;
     mod new_forms;
     mod new_group;
+    mod next_send;
     mod notify_defaults;
     mod start;
     mod streamer;
