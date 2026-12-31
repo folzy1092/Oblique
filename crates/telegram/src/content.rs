@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What a row says about a message besides its text: the kind of an attachment
 //! or a service line. MawGram 005e8da8, data/data_media_types.cpp (the names in
-//! the chat list) and history/history_item.cpp (the service lines). No bytes,
-//! file references or addresses for a request leave the worker with it.
+//! the chat list) and history/history_item.cpp (the service lines). No file
+//! references or addresses for a request leave the worker with it, and no bytes
+//! besides the tiny preview of a photograph.
 use crate::{Document, Failure, Message, MessageId, Picture, TextKind, authors, chats, picture};
 use grammers_client::tl::{enums as e, types as t};
 use std::{borrow::Cow, sync::Arc};
@@ -362,6 +363,14 @@ fn unavailable(m: &t::Message) -> bool {
     reasons.is_some_and(|list| list.is_empty() || list.iter().any(closes))
 }
 
+/// Not for everyone. MawGram shows such media behind a spoiler until the person
+/// turns that off for the account.
+fn sensitive(m: &t::Message) -> bool {
+    let reasons = m.restriction_reason.iter().flatten();
+    let mut names = reasons.map(|e::RestrictionReason::Reason(r)| r.reason.as_str());
+    names.any(|name| name == "sensitive")
+}
+
 fn once(m: &t::Message) -> bool {
     match &m.media {
         Some(e::MessageMedia::Photo(photo)) => photo.ttl_seconds.is_some(),
@@ -541,7 +550,7 @@ pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
     let kind = kind(m);
     let text = !limits.withheld && !matches!(kind, Kind::Unsupported) && m.message.len() <= TEXT;
     let picture = match (&kind, &m.media) {
-        (Kind::Photo, Some(e::MessageMedia::Photo(photo))) => picture::of(photo),
+        (Kind::Photo, Some(e::MessageMedia::Photo(photo))) => picture::of(photo, sensitive(m)),
         _ => None,
     };
     let extra = Extra {

@@ -20,7 +20,7 @@ pub struct Picture {
     height: u16,
     /// Without the header, which is the same for all.
     preview: Box<[u8]>,
-    /// The author wants to be asked before it is shown.
+    /// The author or the server wants the person to be asked before it is shown.
     pub spoiler: bool,
 }
 
@@ -71,7 +71,7 @@ impl Picture {
 }
 
 /// None for a photograph which has been deleted or has no usable size.
-pub(crate) fn of(media: &t::MessageMediaPhoto) -> Option<Arc<Picture>> {
+pub(crate) fn of(media: &t::MessageMediaPhoto, covered: bool) -> Option<Arc<Picture>> {
     let Some(e::Photo::Photo(photo)) = &media.photo else {
         return None;
     };
@@ -85,7 +85,7 @@ pub(crate) fn of(media: &t::MessageMediaPhoto) -> Option<Arc<Picture>> {
         width,
         height,
         preview: preview.map(|b| b.as_slice().into()).unwrap_or_default(),
-        spoiler: media.spoiler,
+        spoiler: media.spoiler || covered,
     }))
 }
 

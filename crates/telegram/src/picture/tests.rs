@@ -60,7 +60,7 @@ fn media(sizes: Vec<e::PhotoSize>) -> t::MessageMediaPhoto {
 }
 
 fn shape_of(sizes: Vec<e::PhotoSize>) -> Option<(u16, u16)> {
-    of(&media(sizes)).map(|p| p.size())
+    of(&media(sizes), false).map(|p| p.size())
 }
 
 #[test]
@@ -98,14 +98,18 @@ fn a_size_which_cannot_be_painted_is_passed_over() {
     assert_eq!(shape_of(vec![]), None);
     let mut gone = media(vec![size("y", 10, 10)]);
     gone.photo = Some(t::PhotoEmpty { id: 1 }.into());
-    assert!(of(&gone).is_none());
+    assert!(of(&gone, false).is_none());
     gone.photo = None;
-    assert!(of(&gone).is_none());
+    assert!(of(&gone, false).is_none());
 }
 
 #[test]
 fn the_preview_becomes_a_whole_file_with_its_size() {
-    let photo = of(&media(vec![stripped(&STRIPPED), size("x", 800, 600)])).unwrap();
+    let photo = of(
+        &media(vec![stripped(&STRIPPED), size("x", 800, 600)]),
+        false,
+    )
+    .unwrap();
     let file = photo.preview().unwrap();
     assert!(file.starts_with(&[0xff, 0xd8, 0xff]) && file.ends_with(&[0x31, 0x3f, 0xff, 0xd9]));
     // Height and width stand in the frame header.
@@ -121,7 +125,7 @@ fn a_strange_preview_is_left_out_without_losing_the_shape() {
     other_version[0] = 2;
     let long = [&[1, 30, 40][..], &[0; PREVIEW]].concat();
     for bytes in [&[][..], &[1], &[1, 30, 40], &other_version, &long] {
-        let photo = of(&media(vec![size("x", 800, 600), stripped(bytes)])).unwrap();
+        let photo = of(&media(vec![size("x", 800, 600), stripped(bytes)]), false).unwrap();
         assert_eq!(photo.size(), (800, 600));
         assert!(photo.preview().is_none(), "{}", bytes.len());
         assert_eq!(photo.heap_bytes(), size_of::<Picture>());

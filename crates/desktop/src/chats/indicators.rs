@@ -77,6 +77,19 @@ pub(super) fn paint_stamp(ui: &Ui, bubble: Rect, stamp: Arc<Galley>, p: Palette)
     self::stamp(&ui.painter_at(bubble), right, stamp, p.edited_icon, p.muted);
 }
 
+/// The pencil and the gap after it.
+const PENCIL: f32 = 14.;
+
+/// How much less room the pencil takes than the word for an edited message.
+pub(super) fn narrower(painter: &Painter, stamp: &Galley, icon: bool) -> f32 {
+    let Some(clock) = stamp.text().strip_prefix(EDITED).filter(|_| icon) else {
+        return 0.;
+    };
+    let font = FontId::proportional(11.5);
+    let clock = painter.layout_no_wrap(clock.to_owned(), font, Color32::WHITE);
+    (stamp.size().x - clock.size().x - PENCIL).max(0.)
+}
+
 pub(super) fn stamp(painter: &Painter, right: Pos2, stamp: Arc<Galley>, icon: bool, ink: Color32) {
     if icon && let Some(clock) = stamp.text().strip_prefix(EDITED) {
         let bounds = painter.text(

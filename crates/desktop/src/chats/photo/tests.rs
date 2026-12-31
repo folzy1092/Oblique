@@ -48,6 +48,8 @@ struct Stand {
     /// Painted with a texture.
     pictures: Vec<Rect>,
     names: Vec<(String, Rect)>,
+    /// Lines in the main colour, around a row which has been found.
+    frames: Vec<Rect>,
 }
 
 impl Stand {
@@ -71,6 +73,7 @@ impl Stand {
             texts: vec![],
             pictures: vec![],
             names: vec![],
+            frames: vec![],
         };
         stand.rest();
         stand
@@ -93,6 +96,7 @@ impl Stand {
         });
         out.textures_delta.clear();
         (self.texts, self.pictures) = (vec![], vec![]);
+        self.frames.clear();
         for shape in &out.shapes {
             match &shape.shape {
                 Shape::Text(t) => self
@@ -100,6 +104,9 @@ impl Stand {
                     .push((t.galley.text().to_owned(), crate::text_layout_bounds(t))),
                 Shape::Rect(r) if r.fill_texture_id() != TextureId::default() => {
                     self.pictures.push(r.rect);
+                }
+                Shape::Rect(r) if r.stroke.color == p.primary && r.stroke.width == 2. => {
+                    self.frames.push(r.rect);
                 }
                 _ => (),
             }
@@ -346,4 +353,86 @@ fn a_preview_goes_with_its_message_and_with_the_screen() {
     stand.m.ingest(stand.m.scope, deleted);
     stand.rest();
     assert_eq!(kept(&stand), 0);
+}
+
+#[test]
+fn a_long_name_is_cut_and_not_the_picture() {
+    let mut row = photo(1, "");
+    row.extra.picture = Some(Picture::lab(600, 1200, &STRIPPED, false));
+    let bare = Stand::new(vec![row.clone()]).pictures[0].size();
+    for name in ["Анна", "Константин Константинопольский | Дизайн и печать"]
+    {
+        row.byline.author = Some(Author {
+            name: name.into(),
+            color: 0,
+        });
+        let stand = Stand::new(vec![row.clone()]);
+        assert_eq!(stand.pictures[0].size(), bare, "{name}");
+        let shown = stand.text(name).unwrap();
+        assert!(shown.right() <= stand.pictures[0].right() - 12., "{name}");
+    }
+    // Every long caption takes the same whole room.
+    let words = [
+        "Длинная подпись к снимку ".repeat(9),
+        "Другая подпись ".repeat(17),
+    ];
+    let widths = words.map(|text| {
+        row.text = text;
+        Stand::new(vec![row.clone()]).pictures[0].width()
+    });
+    assert_eq!(widths, [430.; 2]);
+}
+
+#[test]
+fn a_preview_does_not_wait_for_the_next_look_at_the_chats() {
+    let mut stand = Stand::new(vec![photo(1, ""), photo(2, "")]);
+    let bytes = |stand: &Stand, id: usize| {
+        let row = &stand.m.timelines[&PEER].rows[id];
+        Arc::downgrade(row.extra.picture.as_ref().unwrap())
+    };
+    let (first, second) = (bytes(&stand, 0), bytes(&stand, 1));
+    let deleted = oblique_telegram::Event::Deleted {
+        peer: Some(PEER),
+        ids: vec![MessageId(1)],
+    };
+    stand.m.ingest(stand.m.scope, deleted);
+    assert_eq!((first.strong_count(), second.strong_count()), (0, 1));
+    stand.m.previews.tidy();
+    assert_eq!(stand.m.previews.0.len(), 1);
+    let offline = oblique_telegram::Event::Auth(oblique_telegram::Auth::Offline);
+    stand.m.ingest(stand.m.scope, offline);
+    stand.m.previews.tidy();
+    assert!(second.strong_count() == 0 && stand.m.previews.0.is_empty());
+}
+
+#[test]
+fn a_photograph_at_the_end_is_read_like_a_text() {
+    for caption in ["", "Закат"] {
+        let mut stand = Stand::new((1..=9).map(|id| photo(id, caption)).collect());
+        let i = stand.m.indices[&PEER];
+        stand.m.dialogs[i].unread = 3;
+        stand.m.dialogs[i].read_inbox_max_id = MessageId(6);
+        stand.m.timelines.get_mut(&PEER).unwrap().passive = false;
+        stand.m.commands.clear();
+        stand.rest();
+        let read = stand.m.commands.iter().filter_map(|c| match c {
+            oblique_telegram::Command::Read { through, .. } => Some(through.0),
+            _ => None,
+        });
+        assert_eq!(read.collect::<Vec<_>>(), [9]);
+    }
+}
+
+#[test]
+fn a_found_photograph_gets_the_same_frame_as_a_text() {
+    let mut stand = Stand::new(vec![photo(1, ""), photo(2, "Закат")]);
+    let id = eframe::egui::Id::unique(("found-row", stand.m.scope, PEER));
+    for target in [1, 2] {
+        let end = stand.time + 100.;
+        stand.ctx.data_mut(|d| d.insert_temp(id, (target, end)));
+        stand.draw(vec![]);
+        let label = ["Фотография", "Фотография\nЗакат"][target as usize - 1];
+        let bubble = stand.named(label).unwrap();
+        assert!(stand.frames.contains(&bubble), "{target}");
+    }
 }

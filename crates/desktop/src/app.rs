@@ -255,6 +255,7 @@ impl App {
             self.model.qr = None;
         }
         if page != Page::Chats {
+            self.model.previews = Default::default();
             self.model.typing.clear();
             self.model.profile.forget();
             crate::chats::shot::cancel(&mut self.model);
@@ -2162,6 +2163,7 @@ impl eframe::App for App {
         if let Some(wait) = self.model.expire() {
             ctx.request_repaint_after(wait);
         }
+        self.model.previews.tidy();
         if self.model.stale_passes > 0 {
             // egui forgets the text of a row at the start of the second pass
             // without it. A hidden window has no pass unless it asks for one.

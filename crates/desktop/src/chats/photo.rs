@@ -10,7 +10,11 @@ use eframe::egui::{
 };
 use image::{DynamicImage, ImageDecoder, Limits, codecs::jpeg::JpegDecoder};
 use oblique_telegram::{Message, Picture, RowEnd};
-use std::{collections::HashMap, io::Cursor, sync::Arc};
+use std::{
+    collections::HashMap,
+    io::Cursor,
+    sync::{Arc, Weak},
+};
 
 /// chat.style: maxMediaSize, minPhotoSize, historyPhotoBubbleMinWidth,
 /// mediaInBubbleSkip, msgDateImgDelta and msgDateImgPadding.
@@ -35,7 +39,7 @@ pub(super) fn ends(row: &Message) -> bool {
 }
 
 /// The room for a picture of this size. `stamp` is the width of the time and
-/// `bubble` the width which the name and the caption need in a bubble.
+/// `bubble` the width which the caption needs, zero for a name alone.
 /// Photo::countCurrentSize.
 pub(super) fn area(size: (u16, u16), room: f32, stamp: f32, bubble: Option<f32>) -> Vec2 {
     let whole = vec2(size.0.into(), size.1.into());
@@ -70,13 +74,14 @@ fn cover(area: Vec2, texture: Vec2) -> Rect {
 }
 
 /// The previews on the screen. One is 40 points wide and quickly decoded, so
-/// none is kept after it has left the screen or its message has gone.
+/// none is kept after it has left the screen.
 #[derive(Default)]
 pub(crate) struct Previews(HashMap<usize, Preview>);
 
 struct Preview {
-    /// Keeps the address, which is the key, from being used again.
-    _picture: Arc<Picture>,
+    /// Keeps the address, which is the key, from being used again. The bytes go
+    /// together with the message.
+    picture: Weak<Picture>,
     /// None if it cannot be decoded.
     texture: Option<TextureHandle>,
     shown: bool,
@@ -89,10 +94,16 @@ impl Previews {
             .retain(|_, preview| std::mem::take(&mut preview.shown));
     }
 
+    /// Without the messages which have gone. Also while no chat is drawn.
+    pub fn tidy(&mut self) {
+        self.0
+            .retain(|_, preview| preview.picture.strong_count() > 0);
+    }
+
     fn get(&mut self, ctx: &Context, picture: &Arc<Picture>) -> Option<&TextureHandle> {
         let entry = self.0.entry(Arc::as_ptr(picture).addr());
         let preview = entry.or_insert_with(|| Preview {
-            _picture: picture.clone(),
+            picture: Arc::downgrade(picture),
             texture: decode(picture)
                 .map(|image| ctx.load_texture("photo-preview", image, TextureOptions::LINEAR)),
             shown: true,
@@ -168,7 +179,8 @@ impl Framed<'_> {
 
 /// The time over a picture. Data::drawInfo, InfoDisplayType::Image.
 pub(super) fn paint_stamp(painter: &Painter, rect: Rect, stamp: Arc<Galley>, icon: bool) {
-    let size = stamp.size() + 2. * PAD;
+    let mut size = stamp.size() + 2. * PAD;
+    size.x -= indicators::narrower(painter, &stamp, icon);
     let place = Rect::from_min_size(rect.max - size - Vec2::splat(EDGE), size);
     painter.rect_filled(place, size.y * 0.5, PILL);
     let right = place.right_top() + vec2(-PAD.x, PAD.y);

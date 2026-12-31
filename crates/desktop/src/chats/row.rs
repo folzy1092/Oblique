@@ -64,27 +64,34 @@ impl Rows<'_> {
             self.bubble_width - space
         };
         let text = content::layout(ui, message, colors, &p, limit);
-        let name = bubbles::name(ui, message, upper.joined, self.bubble_width - 26., &p);
+        let named = |width| bubbles::name(ui, message, upper.joined, width - 26., &p);
+        let mut name = named(self.bubble_width);
         let name_size = name.as_ref().map_or(Vec2::ZERO, |n| n.size());
-        let inner = (text.size().x + space).max(name_size.x + 26.);
         let mut text_top = name_size.y + 9.;
         let mut picture = None;
         let size = if service {
             text.size() + content::PILL
         } else if let Some(shown) = photo::of(message) {
-            let caption = if message.text.is_empty() {
-                0.
-            } else {
-                text.size().y
+            // As in MawGram, only the caption makes the picture wider, with
+            // more than one line up to the whole room. A name is cut instead.
+            let (caption, wide) = match (message.text.is_empty(), text.rows.len()) {
+                (true, _) => (0., 0.),
+                (false, 1) => (text.size().y, text.size().x + space),
+                (false, _) => (text.size().y, self.bubble_width),
             };
-            let bubble = (caption > 0. || name.is_some()).then_some(inner);
+            let bubble = (caption > 0. || name.is_some()).then_some(wide);
             let area = photo::area(shown.size(), self.bubble_width, stamp.size().x, bubble);
             let place = photo::place(message, area, name_size.y, caption);
             (text_top, picture) = (place.text, Some(place.picture));
+            if name_size.x > area.x - 26. {
+                name = named(area.x);
+            }
             place.size
         } else {
             vec2(
-                inner.min(self.bubble_width),
+                (text.size().x + space)
+                    .max(name_size.x + 26.)
+                    .min(self.bubble_width),
                 (name_size.y + text.size().y + 18.)
                     .max(heights::BODY)
                     .ceil(),

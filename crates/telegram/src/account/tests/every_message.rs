@@ -592,6 +592,39 @@ fn only_a_reason_for_this_program_closes_a_message() {
 }
 
 #[test]
+fn a_photograph_is_covered_by_its_author_or_by_the_server() {
+    let size = t::PhotoSize {
+        r#type: "x".into(),
+        w: 800,
+        h: 600,
+        size: 1000,
+    };
+    let whole = t::Photo {
+        has_stickers: false,
+        id: 1,
+        access_hash: 2,
+        file_reference: vec![3],
+        date: 4,
+        sizes: vec![size.into()],
+        video_sizes: None,
+        dc_id: 2,
+    };
+    let covered = |spoiler, reasons: Vec<e::RestrictionReason>| {
+        let mut m = with(photo(None));
+        if let Some(e::MessageMedia::Photo(media)) = &mut m.media {
+            media.spoiler = spoiler;
+            media.photo = Some(whole.clone().into());
+        }
+        m.restriction_reason = (!reasons.is_empty()).then_some(reasons);
+        row(m).extra.picture.unwrap().spoiler
+    };
+    assert!(!covered(false, vec![]));
+    assert!(covered(true, vec![]));
+    assert!(covered(false, vec![reason("all", "sensitive")]));
+    assert!(!covered(false, vec![reason("ios", "porn")]));
+}
+
+#[test]
 fn a_caption_has_the_same_limit_as_a_text() {
     let mut m = with(photo(None));
     m.message = "a".repeat(64 * 1024);
