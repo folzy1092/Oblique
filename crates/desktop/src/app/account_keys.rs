@@ -143,7 +143,8 @@ fn chat_busy(m: &Model, ctx: &Context) -> bool {
         || !m.replies.is_empty()
         || m.split_pick
         || !m.filter.is_empty()
-        || ctx.text_edit_focused()
+        // A click on a chat has only lent the focus to its empty field.
+        || (ctx.text_edit_focused() && m.lent_focus.is_none())
         || ctx.memory(|mem| mem.top_modal_layer().is_some())
         || egui::Popup::is_any_open(ctx)
         || [m.primary, m.secondary]

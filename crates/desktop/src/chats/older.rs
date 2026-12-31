@@ -72,8 +72,12 @@ pub(super) fn wanted<R>(
     let finger = ui.input(|i| {
         let start = i.pointer.press_origin().filter(|_| i.any_touches())?;
         let down = i.pointer.is_decidedly_dragging() && i.pointer.delta().y > 0.;
-        scroll.inner_rect.contains(start).then_some(down)
+        scroll.inner_rect.contains(start).then_some((start, down))
     });
+    // A window above the history has fingers of its own.
+    let finger = finger
+        .filter(|&(start, _)| ui.ctx().layer_id_at(start) == Some(ui.layer_id()))
+        .map(|(_, down)| down);
     let held = [scroll.id.with(1_usize), scroll.id.with("area")];
     // It takes the pointer before the first points count as a drag.
     let bar = ui.ctx().read_response(held[0]);

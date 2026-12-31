@@ -26,6 +26,8 @@ pub(super) struct Desk {
     pub(super) shell: Option<Box<dyn Shell>>,
     /// The window has been put away into the tray.
     pub(super) hidden: bool,
+    /// Windows itself shows its lock screen.
+    pub(super) screen_locked: bool,
     pub(super) notices: Notices,
     /// Everything up to `here` belongs to this account and connection.
     scope: Option<tg::Scope>,
@@ -58,9 +60,11 @@ pub(super) struct Count {
     /// Events have come since the last count.
     pub(super) changed: bool,
     last: Option<(Instant, bool)>,
+    /// A chat gets its sound back then, and counts.
+    due: Option<Instant>,
     result: (u32, bool),
-    /// The number before a break, until the list has been read again.
-    before: Option<(u32, bool)>,
+    /// What each chat had before a break, until the list has been read again.
+    before: Vec<(PeerId, u32, bool)>,
 }
 
 /// What the person has asked for ends the connection too.
@@ -109,6 +113,13 @@ impl Desk {
         self.follow(&event);
         let news = self.overhear(model, &mut event);
         self.count.changed = true;
+        if matches!(event, tg::Event::Auth(tg::Auth::Offline)) && model.auth == tg::Auth::Authorized
+        {
+            let now = server_time(model);
+            let missing = |(peer, ..): &(PeerId, u32, bool)| model.dialog(*peer).is_none();
+            self.count.before.retain(missing);
+            self.count.before.extend(model.unread_chats(now));
+        }
         model.ingest(model.scope, event);
         self.hear(model, news);
     }
@@ -328,6 +339,7 @@ impl App {
                     self.dirty(ctx);
                 }
                 Signal::Notices | Signal::Streamer => (),
+                Signal::Locked(on) => self.desk.screen_locked = on,
                 Signal::Quit => self.request_protection(ctx, AfterSave::Close),
             }
         }
@@ -380,29 +392,34 @@ impl App {
         {
             let wait = if count.changed { COUNTING } else { RECOUNT };
             let passed = at.saturating_duration_since(last);
-            if passed < wait {
-                if count.changed {
-                    ctx.request_repaint_after(wait - passed);
+            let next = if count.changed {
+                Some(wait.saturating_sub(passed))
+            } else {
+                count.due.map(|due| due.saturating_duration_since(at))
+            };
+            if passed < wait && next.is_none_or(|next| !next.is_zero()) {
+                if let Some(next) = next {
+                    ctx.request_repaint_after(next);
                 }
                 return count.result;
             }
         }
         count.changed = false;
         count.last = Some((at, with_muted));
-        let counted = self.model.unread_total(now.time, with_muted);
-        count.result = if self.model.list_read() {
-            count.before = None;
-            counted
-        } else {
-            // After a break the list comes in parts. Until it is complete the
-            // number from before is nearer to the truth than a smaller one.
-            let before = *count.before.get_or_insert(count.result);
-            if counted.0 >= before.0 {
-                counted
-            } else {
-                before
-            }
-        };
+        let sound = self.model.next_sound(now.time);
+        count.due = sound.and_then(|rest| at.checked_add(rest));
+        if let Some(due) = count.due {
+            ctx.request_repaint_after(due - at);
+        }
+        if self.model.list_read() {
+            count.before.clear();
+        }
+        // After a break the list comes in parts. A chat which has not come yet
+        // keeps what it had.
+        let model = &self.model;
+        let before = count.before.iter().copied();
+        let before = before.filter(|(peer, ..)| model.dialog(*peer).is_none());
+        count.result = Model::unread_sum(model.unread_chats(now.time).chain(before), with_muted);
         count.result
     }
 
@@ -434,11 +451,12 @@ impl App {
             choices: self.settings.notices,
             time: server_time(&self.model),
             locked: self.locked(),
-            streamer: self.settings.theme.streamer.on(),
+            // Others can read the lock screen of the computer.
+            streamer: self.settings.theme.streamer.on() || self.desk.screen_locked,
         };
         let unseen = self.unseen(ctx);
         // The focus of a skipped frame is known only to the raw input.
-        let active = !unseen && ctx.input(|i| i.raw.focused);
+        let active = !unseen && ctx.input(|i| i.raw.focused) && !self.model.away;
         if active {
             self.desk.here = Some(now.time.seconds());
         }
@@ -467,7 +485,7 @@ impl App {
             unlocked: !now.locked,
             unseen,
             notices: now.choices.enabled,
-            streamer: now.streamer,
+            streamer: self.settings.theme.streamer.on(),
             link,
         };
         let model = &self.model;

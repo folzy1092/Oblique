@@ -73,13 +73,12 @@ impl Repairs {
     }
 
     /// The connection is over, whatever the reason. Returns how long it held.
-    pub(crate) fn offline(&mut self, now: Instant) -> Duration {
-        let since = self.online.take().unwrap_or(now);
-        let held = now.saturating_duration_since(since);
+    pub(crate) fn offline(&mut self, now: Instant) -> Option<Duration> {
+        let held = now.saturating_duration_since(self.online.take()?);
         if held >= PROVEN {
             self.used = 0;
         }
-        held
+        Some(held)
     }
 
     /// The pause before the next attempt and how many are left with it.

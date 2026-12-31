@@ -2,7 +2,7 @@
 //! What the chat list knows for a notification (OB-NOTIFY-01).
 use super::{DialogPage, Model};
 use crate::notification_policy::{Chat, Chats, Place};
-use oblique_telegram::dialog_mute::{MuteSetting, UnixTime};
+use oblique_telegram::dialog_mute::{MuteSetting, MuteState, UnixTime};
 use oblique_telegram::{Auth, Dialog, GroupInfo, GroupKind, MessageId, PeerId, Whose};
 use std::time::{Duration, Instant};
 
@@ -99,19 +99,47 @@ impl Model {
     /// The number for the taskbar button, and whether all of it is muted. A
     /// marked chat counts as one message. The archive stays out: it is loaded
     /// only when the person opens it, and the number must not jump then.
+    #[cfg(all(test, feature = "lab"))]
     pub(crate) fn unread_total(&self, now: UnixTime, with_muted: bool) -> (u32, bool) {
-        let mut total = 0_u32;
-        let mut loud = false;
-        for dialog in self.dialogs.iter().filter(|dialog| !dialog.archived) {
+        Self::unread_sum(self.unread_chats(now), with_muted)
+    }
+
+    /// The chats with unread messages, their number and whether they are muted.
+    pub(crate) fn unread_chats(&self, now: UnixTime) -> impl Iterator<Item = (PeerId, u32, bool)> {
+        let open = self.dialogs.iter().filter(|dialog| !dialog.archived);
+        open.filter_map(move |dialog| {
             let unread = match dialog.unread {
                 0 => u32::from(dialog.unread_mark == Some(true)),
                 count => count,
             };
             if unread == 0 || self.group_unavailable(dialog.peer) {
-                continue;
+                return None;
             }
             let mute = dialog.mute.effective(self.mute_default(dialog), now);
-            let muted = mute.is_muted() == Some(true);
+            Some((dialog.peer, unread, mute.is_muted() == Some(true)))
+        })
+    }
+
+    /// How long until the first muted chat with unread messages gets its sound
+    /// back.
+    pub(crate) fn next_sound(&self, now: UnixTime) -> Option<Duration> {
+        let unread = self.dialogs.iter().filter(|d| !d.archived && d.unread > 0);
+        let ends = unread.filter_map(|dialog| {
+            match dialog.mute.effective(self.mute_default(dialog), now) {
+                MuteState::MutedUntil(end) => Some(end.seconds() - now.seconds()),
+                _ => None,
+            }
+        });
+        u64::try_from(ends.min()?).ok().map(Duration::from_secs)
+    }
+
+    pub(crate) fn unread_sum(
+        chats: impl Iterator<Item = (PeerId, u32, bool)>,
+        with_muted: bool,
+    ) -> (u32, bool) {
+        let mut total = 0_u32;
+        let mut loud = false;
+        for (_, unread, muted) in chats {
             if with_muted || !muted {
                 total = total.saturating_add(unread);
                 loud |= !muted;

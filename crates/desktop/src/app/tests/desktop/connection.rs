@@ -203,8 +203,13 @@ fn the_number_does_not_depend_on_the_loaded_pages() {
     for dialog in &mut all {
         dialog.unread = 0;
     }
-    (all[3].unread, all[50].unread) = (1, 40);
-    let rest = all.split_off(30);
+    let read = all[10].peer;
+    (all[10].unread, all[50].unread) = (2, 40);
+    let mut rest = all.split_off(30);
+    // It had 7 messages. Meanwhile 5 have been read, and the chat comes late.
+    let late = lab.app.model.dialogs[3].peer;
+    rest.push(all.remove(all.iter().position(|d| d.peer == late).unwrap()));
+    rest[30].unread = 2;
     deliver(&mut lab, Update::Auth(Auth::Offline));
     deliver(&mut lab, Update::Auth(Auth::Authorized));
     let mut numbers = vec![number(&mut lab, &stand)];
@@ -218,12 +223,12 @@ fn the_number_does_not_depend_on_the_loaded_pages() {
         deliver(&mut lab, page);
         numbers.push(number(&mut lab, &stand));
     }
-    // The old one until everything has been counted again.
-    assert_eq!(numbers, [8, 8, 41]);
-    // Now it can go down as well.
-    lab.app.model.dialogs[3].unread = 0;
+    // What a chat had stays until the chat has come again.
+    assert_eq!(numbers, [8, 2 + 7, 2 + 40 + 2]);
+    let dialogs = &mut lab.app.model.dialogs;
+    dialogs.iter_mut().find(|d| d.peer == read).unwrap().unread = 0;
     deliver(&mut lab, Update::Elsewhere(1));
-    assert_eq!(number(&mut lab, &stand), 40);
+    assert_eq!(number(&mut lab, &stand), 42);
 }
 
 #[test]

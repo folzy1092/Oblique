@@ -259,6 +259,8 @@ impl Account {
         let mut reconnect = None;
         let mut restore_wait: Option<Instant> = None;
         let mut attempts = 0u32;
+        // Connections in a row which have broken soon.
+        let mut broken = 0u32;
         let mut issued = 0u64;
         let mut lane = Lane::new(&self.wanted, self.events.clone(), self.wake.clone());
         self.emit(Event::Auth(Auth::Offline)).await?;
@@ -485,19 +487,26 @@ impl Account {
                 if live.is_none() {
                     // An answer alone proves little. A connection which breaks
                     // right after it must not be repeated at full speed.
-                    if repairs.offline(Instant::now()) >= link::HELD {
-                        attempts = 0;
+                    // The attempts of an outage before it say nothing here.
+                    match repairs.offline(Instant::now()) {
+                        Some(held) if held >= link::HELD => (attempts, broken) = (0, 1),
+                        Some(_) => (attempts, broken) = (broken, broken.saturating_add(1)),
+                        None => (),
                     }
                     left = None;
                 }
                 // Only a previously authorized session can have a pending
                 // reconnect. Restore has already persisted the server wait.
                 // Keep it separate from the capped transport backoff.
-                if restoring && let Failure::FloodWait(seconds) = failure {
+                if live.is_none()
+                    && let Failure::FloodWait(seconds) = failure
+                {
                     let delay = Duration::from_secs(u64::from(seconds.max(1)));
                     let due = Instant::now().checked_add(delay).ok_or(Failure::Protocol)?;
                     restore_wait = Some(due);
-                    reconnect = Some(due);
+                    if restoring {
+                        reconnect = Some(due);
+                    }
                 } else if transient && !unconfirmed && (authorized || restoring || attempts > 0) {
                     reconnect = Some(Instant::now() + reconnect_delay(attempts));
                     attempts = attempts.saturating_add(1);
