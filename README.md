@@ -178,8 +178,8 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 ваши настройки скрывают номер телефона от этого человека, окно предложит его
 показать. По умолчанию эта отметка снята. Крестик в строке или клавиша Delete
 удаляет контакт после подтверждения, чат при этом остаётся. Если Telegram не
-подтвердил изменение, Oblique ничего не повторит сам: обновите список или нажмите
-**Проверить этот контакт** в сведениях.
+подтвердил изменение, Oblique ничего не повторит сам: обновите список контактов.
+Если список не загружается, в сведениях чата есть **Проверить этот контакт**.
 
 Oblique не читает адресную книгу компьютера и не сохраняет список контактов на
 диск. Если вы запросили чат с человеком, его ID и ключ доступа без имени
@@ -397,7 +397,8 @@ Distribution builds reject lab flags. Standard builds run with
 `cargo run --locked -p oblique`.
 
 The address book button in the side rail lists this account's Telegram
-contacts, with a search by name. Choosing a contact opens its chat. If the
+contacts, with a search by name. The details of a private chat load this list as
+well. Choosing a contact opens its chat. If the
 loaded part of the list does not contain that chat, Oblique asks Telegram for
 this one chat and puts it after the loaded ones. Without any messages yet, an
 empty chat opens for the first one. A failure is explained on the page and
@@ -413,7 +414,7 @@ your phone number from this person, it offers to show the number, and this choic
 is off at first. The cross in a contact's row or the Delete key removes one
 contact after a confirmation, and the chat stays. An unconfirmed change is never
 repeated by itself: Oblique calls the result unknown and offers to load the list
-again. Oblique never reads the computer's address book and keeps the contact list
+again. If the list cannot be loaded, the details of the chat can check this person. Oblique never reads the computer's address book and keeps the contact list
 in memory only. Once you ask for a person's chat, that person's ID and access key,
 without the name, stay in the session file as for any loaded chat, even if you then
 choose another one. Last seen times and adding by phone number are not available.

@@ -525,6 +525,8 @@ fn the_advice_after_an_unknown_result_outlives_later_messages() {
     assert_eq!(both(&m), (true, true));
     m.fail("Сбой.");
     assert_eq!(both(&m), (true, true));
+    m.network_error(Failure::Offline);
+    assert_eq!(both(&m), (true, true));
     m.ingest(SCOPE, Event::HistoryReset { peer: None });
     assert_eq!(both(&m), (true, true));
     m.notice = None;
@@ -538,6 +540,44 @@ fn the_advice_after_an_unknown_result_outlives_later_messages() {
     settle(&mut m, request, Outcome::Done(contact(ANNA, "Аня")));
     assert_eq!(both(&m), (true, false));
     assert!(m.notice.unwrap().starts_with("Контакт добавлен."));
+}
+
+/// Nothing is left to check once the user has seen a newer state.
+#[test]
+fn the_advice_goes_away_when_the_result_is_known() {
+    let forward = crate::chats::forward::UNCERTAIN;
+    let unclear = || {
+        let mut m = model();
+        m.notice = Some(forward.into());
+        added(&mut m);
+        m.revoke_contact_change();
+        assert_eq!(m.notice, Some(format!("{UNCERTAIN} {forward}")));
+        m
+    };
+    // The list which the user has asked for.
+    let mut m = unclear();
+    list(&mut m, &[(2, "Елена")]);
+    assert_eq!((m.notice.as_deref(), m.error), (Some(forward), true));
+    // One which loads by itself after a new connection says nothing yet.
+    let mut m = unclear();
+    for auth in [Auth::Offline, Auth::Authorized] {
+        m.ingest(SCOPE, Event::Auth(auth));
+    }
+    m.commands.clear();
+    list(&mut m, &[(2, "Елена")]);
+    assert!(m.notice.as_deref().unwrap().contains(UNCERTAIN));
+    // The next change can only start from a known state.
+    let (request, _) = added(&mut m);
+    settle(&mut m, request, Outcome::Done(contact(ANNA, "Аня")));
+    let notice = m.notice.unwrap();
+    assert!(notice.starts_with("Контакт добавлен.") && !notice.contains(UNCERTAIN));
+    // A look at the person.
+    let mut m = unclear();
+    m.notice = Some(UNCERTAIN.into());
+    m.begin_adding(ANNA, "Анна", opener(), fallback());
+    let request = m.next_request;
+    reply(&mut m, request, Ok(Answer::Card(card())));
+    assert!(m.notice.is_none() && !m.error);
 }
 
 #[test]
@@ -604,6 +644,13 @@ fn a_lost_connection_voids_the_confirmation_and_calls_the_result_unknown() {
         list(&mut m, &[(2, "Елена")]);
         assert!(!m.contacts.people.blocked());
     }
+    // A window which has already said so may be gone before it was read.
+    let mut m = model();
+    let (request, _) = added(&mut m);
+    settle(&mut m, request, Outcome::Unknown);
+    assert!(m.notice.is_none() && m.contacts.people.window.is_some());
+    m.ingest(SCOPE, Event::Auth(Auth::Offline));
+    assert_eq!(m.notice.as_deref(), Some(UNCERTAIN));
     // An open window which has sent nothing disappears silently.
     let mut m = model();
     adding(&mut m);

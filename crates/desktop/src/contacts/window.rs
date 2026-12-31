@@ -110,7 +110,9 @@ pub fn show(ctx: &Context, m: &mut Model, p: Palette) {
         forget(ctx, fields());
         // One frame later: until then the closed window still keeps the focus
         // away from everything below it.
-        if let Some(id) = m.contacts.people.take_focus() {
+        if !crate::chat_keys::held(ctx)
+            && let Some(id) = m.contacts.people.take_focus()
+        {
             ctx.memory_mut(|memory| memory.request_focus(id));
             ctx.request_repaint();
         }
@@ -202,6 +204,9 @@ fn add(ui: &mut Ui, form: &mut Form, p: Palette, id: Id, fresh: bool, hide: bool
     if fresh {
         forget(ui.ctx(), id);
     }
+    if form.removed {
+        ui.label("Проверка показала, что этого человека уже нет в ваших контактах.");
+    }
     if let Some(note) = form.note {
         warning(ui, note, true, p);
     }
@@ -226,10 +231,14 @@ fn add(ui: &mut Ui, form: &mut Form, p: Palette, id: Id, fresh: bool, hide: bool
         last.request_focus();
     }
     if form.asks_phone {
-        ui.checkbox(
+        let before = form.share_phone;
+        let choice = ui.checkbox(
             &mut form.share_phone,
             "Показывать этому человеку мой номер телефона",
         );
+        if repeated(ui) && !choice.clicked_by(egui::PointerButton::Primary) {
+            form.share_phone = before;
+        }
     } else {
         ui.colored_label(
             p.muted,
@@ -354,8 +363,8 @@ fn buttons(ui: &mut Ui, stage: &Stage, focus: Focus, early: bool, action: &mut O
     // Neither a held key nor the second click of the pair which has opened
     // this window is a choice in it.
     let chosen = |button: &egui::Response| {
-        let same = early && (button.double_clicked() || button.triple_clicked());
-        button.clicked() && !same && (!held || button.clicked_by(egui::PointerButton::Primary))
+        let pointer = button.clicked_by(egui::PointerButton::Primary);
+        button.clicked() && if pointer { !early } else { !held }
     };
     ui.horizontal_wrapped(|ui| {
         let close = ui.button(close);

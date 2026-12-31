@@ -23,7 +23,9 @@ pub struct People {
     sent: Option<Sent>,
     /// Nobody knows what became of the last change, which was about this
     /// person. A new list can tell, and so can a new look at the person.
-    unsure: Option<PeerId>,
+    unsure: Option<Unsure>,
+    /// Whether the user has asked for the list which is on its way.
+    pub(super) asked: bool,
     /// Where the keyboard focus belongs after the window.
     focus: Option<Id>,
     /// What the offline stand has added or removed. None is a removal.
@@ -41,6 +43,12 @@ pub enum Progress {
     Found(Found),
     Nobody,
     Failed(Failure),
+}
+
+#[derive(Clone, Copy)]
+struct Unsure {
+    peer: PeerId,
+    adding: bool,
 }
 
 struct Sent {
@@ -94,16 +102,19 @@ pub struct Form {
     pub share_phone: bool,
     /// Whether this choice exists for this person at all.
     pub asks_phone: bool,
+    /// This look at the person has shown that the removal did happen.
+    pub removed: bool,
     pub note: Option<Note>,
 }
 
 impl Form {
-    fn new(card: Card) -> Self {
+    fn new(card: Card, removed: bool) -> Self {
         Self {
             first: Zeroizing::new(card.first),
             last: Zeroizing::new(card.last),
             share_phone: false,
             asks_phone: card.asks_phone,
+            removed,
             note: None,
         }
     }
@@ -119,6 +130,15 @@ impl Form {
 
     pub fn complete(&self) -> bool {
         self.change().valid()
+    }
+}
+
+impl Sent {
+    fn unsure(&self) -> Unsure {
+        Unsure {
+            peer: self.peer,
+            adding: self.adding,
+        }
     }
 }
 
@@ -160,7 +180,7 @@ impl People {
     /// The account, its connection or the unlocked profile is going away.
     pub fn revoke(&mut self) {
         self.leave();
-        self.unsure = self.sent.take().map(|sent| sent.peer).or(self.unsure);
+        self.unsure = self.sent.take().map(|sent| sent.unsure()).or(self.unsure);
     }
 
     /// A complete new list shows what the last change has led to.
@@ -243,7 +263,7 @@ impl Model {
         self.auth == Auth::Authorized
             && peer.0 > 0
             && people.sent.is_none()
-            && people.unsure.is_none_or(|other| other == peer)
+            && people.unsure.is_none_or(|unsure| unsure.peer == peer)
             && self.contacts.state() != State::Loading
     }
 
@@ -288,8 +308,7 @@ impl Model {
         let window = self.contacts.people.window.as_ref();
         if window.is_some_and(|window| !window.current(&self.contacts)) {
             self.contacts.people.close(false);
-            self.error = true;
-            self.notice = Some(OUTDATED.into());
+            self.warn(OUTDATED);
         }
     }
 
@@ -356,6 +375,7 @@ impl Model {
         result: Result<Answer, Failure>,
     ) {
         let people = &mut self.contacts.people;
+        let mut settled = false;
         if let Some(search) = &mut people.search
             && matches!(search.progress, Progress::Asking(asked) if asked == request)
         {
@@ -370,9 +390,13 @@ impl Model {
         {
             window.stage = match result {
                 Ok(Answer::Card(card)) if card.peer == window.peer => {
-                    people.unsure.take_if(|unsure| *unsure == card.peer);
+                    let known = people.unsure.take_if(|unsure| unsure.peer == card.peer);
+                    settled = known.is_some();
                     match card.standing {
-                        Standing::Stranger => Stage::Add(Form::new(card)),
+                        Standing::Stranger => {
+                            let removed = known.is_some_and(|unsure| !unsure.adding);
+                            Stage::Add(Form::new(card, removed))
+                        }
                         standing => Stage::Barred(standing),
                     }
                 }
@@ -382,6 +406,9 @@ impl Model {
             window.fresh = true;
         } else if let Some(sent) = people.sent.take_if(|sent| sent.request == request) {
             self.contact_settled(sent, result);
+        }
+        if settled {
+            self.drop_advice(UNCERTAIN);
         }
     }
 
@@ -398,9 +425,9 @@ impl Model {
                 } else {
                     "Контакт удалён. Чат с ним остался."
                 };
-                let notice = self.with_advice(done.into());
-                self.error = notice != done;
-                self.notice = Some(notice);
+                // A change starts only when nothing about the last one is open.
+                self.drop_advice(UNCERTAIN);
+                self.say(done);
                 return;
             }
             Ok(Answer::Changed(Outcome::Unsent)) => Some(Note::Unsent),
@@ -418,7 +445,7 @@ impl Model {
             _ => None,
         };
         if note.is_none() {
-            self.contacts.people.unsure = Some(sent.peer);
+            self.contacts.people.unsure = Some(sent.unsure());
         }
         let Some(window) = self.contacts.people.changing_window(sent.peer) else {
             // The window was closed, so the answer appears above the page.
@@ -483,9 +510,12 @@ impl Model {
     /// The profile is about to be locked or left. A request which waits in the
     /// queue is not sent any more. One already sent stays unknown.
     pub fn revoke_contact_change(&mut self) {
-        let sent = self.contacts.people.sent.is_some();
+        let people = &self.contacts.people;
+        // A window which says so disappears, perhaps before it was read.
+        let unread = |window: &Window| matches!(window.stage, Stage::Unknown);
+        let unclear = people.sent.is_some() || people.window.as_ref().is_some_and(unread);
         self.contacts.people.revoke();
-        if sent {
+        if unclear {
             self.warn(UNCERTAIN);
         }
     }

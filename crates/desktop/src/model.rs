@@ -730,6 +730,27 @@ impl Model {
         self.error = true;
         self.notice = Some(self.with_advice(message.into()));
     }
+    /// Good news keeps the advice as well.
+    pub(crate) fn say(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        let notice = self.with_advice(message.clone());
+        self.error = notice != message;
+        self.notice = Some(notice);
+    }
+    /// The result is known by now, so nothing is left to check.
+    pub(crate) fn drop_advice(&mut self, advice: &str) {
+        let Some(shown) = self
+            .notice
+            .as_deref()
+            .filter(|shown| shown.contains(advice))
+        else {
+            return;
+        };
+        let rest: Vec<_> = shown.split(advice).map(str::trim).collect();
+        let rest = rest.join(" ").trim().to_owned();
+        self.error &= !rest.is_empty();
+        self.notice = (!rest.is_empty()).then_some(rest);
+    }
     fn with_advice(&self, mut message: String) -> String {
         let shown = self.notice.as_deref().unwrap_or_default();
         for advice in [
@@ -1068,8 +1089,7 @@ impl Model {
     }
 
     pub(crate) fn network_error(&mut self, error: oblique_telegram::Failure) {
-        self.error = true;
-        self.notice = Some(crate::errors::network(error));
+        self.warn(crate::errors::network(error));
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1175,7 +1195,7 @@ impl Model {
                 "{} Вход не подтверждён в Oblique. Проверьте «Устройства» в Telegram.",
                 crate::errors::network(err)
             )),
-            Event::Contacts { request, contacts } => self.contacts.loaded(request, &contacts),
+            Event::Contacts { request, contacts } => self.contacts_loaded(request, &contacts),
             Event::DialogsFailed { archived, error } => {
                 let page = &mut self.pages[usize::from(archived)];
                 if *page == DialogPage::Loading {
@@ -1521,8 +1541,7 @@ impl Model {
                 }) {
                     self.pending.remove(idx);
                     let time = crate::chats::schedule::label(schedule_date);
-                    self.error = false;
-                    self.notice = Some(format!("Запрос на отправку {time} принят."));
+                    self.say(format!("Запрос на отправку {time} принят."));
                 }
             }
             Event::Sent {

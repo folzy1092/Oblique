@@ -65,7 +65,7 @@ async fn only_listed_users_become_contacts_and_names_fall_back_to_usernames() {
     let e::User::User(mut nameless) = user(12, false) else {
         unreachable!()
     };
-    nameless.first_name = Some(" \u{200f}\u{202e}".into());
+    nameless.first_name = Some(" \u{200f}\u{202e}\u{3164}\u{2800}".into());
     nameless.username = Some("synthetic".into());
     let (result, mut rx) = ask(list(
         &[10, 11, 12, 13],

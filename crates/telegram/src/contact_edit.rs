@@ -23,23 +23,9 @@ pub const MAX_NAME: usize = 64;
 /// For the check before a change. The window and the next command wait for it.
 const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 12_000 });
 
-/// Characters which draw nothing, or only an empty space.
-fn blank(ch: char) -> bool {
-    ch.is_whitespace()
-        || ch.is_control()
-        || matches!(ch,
-            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-            | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
-}
-
 /// One line without control characters, as it will be sent and stored. Empty
 /// when nothing of it could be seen. Emoji need the joiners inside a name.
 pub fn name_part(text: &str) -> Zeroizing<String> {
-    if text.chars().all(blank) {
-        return Default::default();
-    }
     let clean = Zeroizing::new(clean_name(text).unwrap_or_default());
     let short: String = clean.chars().take(MAX_NAME).collect();
     Zeroizing::new(short.trim_end().to_owned())

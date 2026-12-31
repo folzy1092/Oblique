@@ -1,6 +1,7 @@
 //! One details view, docked when space allows and modal in a narrow window or
-//! split chat. Drawing it never queues a Telegram command. Its only action
-//! opens the window which adds or removes a contact.
+//! split chat. Drawing the details of a person asks for the contact list once
+//! per connection and queues no other command. The only action opens the window
+//! which adds or removes a contact.
 mod shared;
 pub(crate) use shared::dismiss as forget_filter;
 
@@ -266,10 +267,12 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
     let returning = egui::Id::unique("details-return-focus");
     let Some((peer, opener)) = m.details.take() else {
         // One frame later: until then the closed window still keeps the focus
-        // away from everything below it.
-        if let Some(opener) = ctx
-            .data_mut(|d| d.remove_temp::<Option<egui::Id>>(returning))
-            .flatten()
+        // away from everything below it. The key which has closed the window
+        // would also press the button again while it is held down.
+        if !crate::chat_keys::held(ctx)
+            && let Some(opener) = ctx
+                .data_mut(|d| d.remove_temp::<Option<egui::Id>>(returning))
+                .flatten()
         {
             ctx.memory_mut(|mem| mem.request_focus(opener));
             ctx.request_repaint();

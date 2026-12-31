@@ -42,7 +42,9 @@ impl Page {
         self.frame(vec![]).0
     }
 
+    /// Reads the page first, as a person does.
     fn press(&mut self, text: &str) -> Option<Choice> {
+        self.later();
         let texts = self.texts();
         self.click(at(&texts, text))
     }
@@ -428,16 +430,24 @@ fn the_click_which_opens_a_window_never_confirms_it() {
         pressed,
         modifiers: Modifiers::NONE,
     };
-    page.frame(vec![Event::PointerMoved(button)]);
-    page.frame(vec![press(true)]);
-    page.frame(vec![press(false)]);
-    page.m.commands.clear();
-    page.m.begin_removing(PeerId(2), opener, field);
-    page.texts();
-    page.frame(vec![press(true)]);
-    page.frame(vec![press(false)]);
-    assert!(page.m.commands.is_empty());
-    assert!(has(&page.texts(), "Удалить из контактов?"));
+    // The second one also comes too late for a double click of egui.
+    for wait in [0, 22] {
+        page.m.close_contact_window();
+        page.later();
+        page.frame(vec![Event::PointerMoved(button)]);
+        page.frame(vec![press(true)]);
+        page.frame(vec![press(false)]);
+        page.m.commands.clear();
+        page.m.begin_removing(PeerId(2), opener, field);
+        page.texts();
+        for _ in 0..wait {
+            page.frame(vec![]);
+        }
+        page.frame(vec![press(true)]);
+        page.frame(vec![press(false)]);
+        assert!(page.m.commands.is_empty(), "{wait}");
+        assert!(has(&page.texts(), "Удалить из контактов?"));
+    }
     // The same place accepts a click of its own.
     page.later();
     page.click(button);
@@ -513,10 +523,57 @@ fn a_held_key_counts_as_one_press() {
         hold(&mut page, key);
         assert!(has(&page.texts(), "Удалить из контактов?"));
         page.frame(vec![event(key, false)]);
-        page.key(key);
+        // Nor does the one which closes it open the chat of the row below.
+        hold(&mut page, key);
         assert!(!has(&page.texts(), "Удалить из контактов?"));
+        assert_ne!(page.focused(), Some(page.row(PeerId(2))));
+        page.frame(vec![event(key, false)]);
+        page.frame(vec![]);
+        assert_eq!(page.focused(), Some(page.row(PeerId(2))));
         assert!(page.m.commands.is_empty());
+        let choice = page.key(key);
+        assert!(matches!(choice, Some(Choice::Open(PeerId(2)))));
     }
+
+    // The choice about the number changes once.
+    let mut page = Page::form();
+    page.key(Key::Tab);
+    page.key(Key::Tab);
+    for _ in 0..2 {
+        hold(&mut page, Key::Space);
+        page.frame(vec![event(Key::Space, false)]);
+    }
+    hold(&mut page, Key::Space);
+    let toggled = |page: &mut Page| {
+        let nodes = page.nodes();
+        let share = nodes
+            .iter()
+            .find(|n| n.role() == egui::accesskit::Role::CheckBox);
+        share.unwrap().toggled() == Some(egui::accesskit::Toggled::True)
+    };
+    assert!(toggled(&mut page));
+}
+
+/// The list cannot be loaded, so the person was looked at instead.
+#[test]
+fn the_form_says_that_an_unclear_removal_did_happen() {
+    let mut page = Page::listed();
+    let peer = PeerId(2);
+    page.m.begin_removing(peer, page.row(peer), page.field());
+    page.press("Удалить");
+    page.reply(Ok(Answer::Changed(Outcome::Unknown)));
+    page.press("Закрыть");
+    page.m.request_contacts();
+    let Some(Command::Contacts { request }) = page.m.commands.pop() else {
+        panic!("expected a request for the list");
+    };
+    let error = Failure::Timeout;
+    page.m
+        .ingest(page.m.scope, Telegram::ContactsFailed { request, error });
+    let opener = page.field();
+    page.m.begin_adding(peer, "Елена", opener, opener);
+    page.reply(Ok(Answer::Card(Card { peer, ..card() })));
+    assert!(shown(&page.texts(), "уже нет в ваших контактах"));
 }
 
 /// egui keeps the text of a field for its undo history.

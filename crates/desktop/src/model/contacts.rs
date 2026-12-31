@@ -221,10 +221,22 @@ impl Model {
         }
     }
 
+    pub(in crate::model) fn contacts_loaded(&mut self, request: u64, contacts: &[Contact]) {
+        self.contacts.loaded(request, contacts);
+        let people = &self.contacts.people;
+        // Otherwise the user may not have read yet that something was unclear.
+        if people.asked && !people.unsure() {
+            self.drop_advice(people::UNCERTAIN);
+        }
+    }
+
     pub fn request_contacts(&mut self) {
+        // The first list of a connection loads by itself.
+        let asked = self.contacts.state() != State::Idle;
         if self.auth == Auth::Authorized
             && let Some(request) = self.contacts.begin()
         {
+            self.contacts.people.asked = asked;
             self.commands.push(Command::Contacts { request });
         }
     }
