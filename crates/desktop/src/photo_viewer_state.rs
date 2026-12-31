@@ -136,6 +136,11 @@ impl<P: Copy + Eq, T: Copy + Eq> Viewer<P, T> {
         true
     }
 
+    /// Whether a viewer needs its input fenced even if admission is revoked.
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     /// The caller can consume Esc/background dismissal without forwarding
     /// that same event into the history. Also invoke on lock/route change.
     pub(crate) fn close(&mut self) -> bool {
@@ -267,7 +272,9 @@ mod tests {
     fn fit_uses_current_handle_and_keeps_proportions() {
         let mut viewer = Viewer::default();
         let c = current(KEY);
+        assert!(!viewer.is_open());
         assert!(viewer.open(Some(&c)));
+        assert!(viewer.is_open());
         let f = viewer.frame(Some(&c), VIEW).unwrap();
         assert_eq!(*f.handle, "synthetic-image");
         assert_eq!(f.image.min, [0.0, 100.0]);
