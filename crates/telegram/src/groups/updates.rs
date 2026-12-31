@@ -46,10 +46,11 @@ fn snapshot(chat: &e::Chat) -> Option<GroupInfo> {
 impl Loaded {
     // A page can carry fresher restrictions than the original dialog. It
     // cannot grant a role, restore access or turn protection off. Nor can it
-    // bring `can_mute` back, only take it away.
+    // bring `can_mute` back, only take it away. An incomplete object says
+    // nothing about the kind of the group.
     fn tighten(current: &mut Arc<GroupInfo>, next: &GroupInfo) -> bool {
         let hidden = !current.hide_preview() && next.hide_preview();
-        let fixed = current.can_mute() && !next.can_mute();
+        let fixed = current.can_mute() && !next.can_mute() && !matches!(next, GroupInfo::Partial);
         if matches!(next, GroupInfo::Unavailable) && **current != *next {
             *current = Arc::new(GroupInfo::Unavailable);
         } else if hidden || fixed {

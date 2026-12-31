@@ -1496,11 +1496,9 @@ impl Model {
                 let mute = match result {
                     Ok(mute) => mute,
                     Err(Failure::Unconfirmed) => {
-                        self.error = true;
-                        self.notice = Some(
+                        self.warn(
                             "Telegram не подтвердил изменение уведомлений. \
-                             Выберите нужное в меню чата ещё раз."
-                                .into(),
+                             Выберите нужное в меню чата ещё раз.",
                         );
                         oblique_telegram::dialog_mute::DialogMute::Unknown
                     }

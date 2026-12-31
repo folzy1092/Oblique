@@ -217,6 +217,21 @@ fn a_later_page_takes_the_mute_away_and_never_gives_it_back() {
             assert!(loaded.restrict_page(peer, &page).is_none());
             assert!(!loaded.can_mute(peer));
         }
+        // An incomplete object of a protected group is not such a statement.
+        if protected {
+            let mut loaded = crate::groups::Loaded::default();
+            let mut first = supergroup.clone();
+            first.noforwards = true;
+            loaded.watch(&[row(&first)]);
+            first.min = true;
+            assert!(matches!(
+                GroupInfo::project(&first.clone().into()),
+                GroupInfo::Partial
+            ));
+            assert!(loaded.watch(&[row(&first)]).is_none());
+            assert!(loaded.restrict_page(peer, &[first.into()]).is_none());
+            assert!(loaded.can_mute(peer));
+        }
         // The objects of a history page say the same.
         let mut loaded = crate::groups::Loaded::default();
         let mut first = supergroup.clone();

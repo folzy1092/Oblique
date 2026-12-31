@@ -529,6 +529,18 @@ fn the_advice_after_an_unknown_result_outlives_later_messages() {
     assert_eq!(both(&m), (true, true));
     m.ingest(SCOPE, Event::HistoryReset { peer: None });
     assert_eq!(both(&m), (true, true));
+    m.change_mute(ELENA, oblique_telegram::MuteChange::Forever);
+    let request = m.next_request;
+    let result = Err(Failure::Unconfirmed);
+    m.ingest(
+        SCOPE,
+        Event::Muted {
+            request,
+            peer: ELENA,
+            result,
+        },
+    );
+    assert_eq!(both(&m), (true, true));
     m.notice = None;
     m.fail("Сбой.");
     assert_eq!(m.notice.as_deref(), Some("Сбой."));
