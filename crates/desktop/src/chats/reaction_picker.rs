@@ -879,10 +879,8 @@ pub(crate) fn before_event(model: &mut Model, event: &Event) {
     }
     match event {
         Event::ReactionCounts { peer, id, .. } => model.reaction_picker.changed(*peer, *id),
-        Event::PageReactionCounts { peer, rows } => {
-            if rows.iter().any(|(id, _)| *id == key.id) {
-                model.reaction_picker.changed(*peer, key.id);
-            }
+        Event::PageReactionCounts { peer, rows } if rows.iter().any(|(id, _)| *id == key.id) => {
+            model.reaction_picker.changed(*peer, key.id);
         }
         _ => (),
     }
@@ -1029,10 +1027,31 @@ mod integration_tests {
             ],
             false,
         );
+        assert!(
+            model.timelines[&peer].passive,
+            "right press must remain passive"
+        );
+        assert!(
+            model
+                .commands
+                .iter()
+                .all(|c| !matches!(c, Command::Read { .. })),
+            "right press must not acknowledge history"
+        );
         draw(
             &mut model,
             vec![click(PointerButton::Secondary, false, body)],
             false,
+        );
+        assert!(
+            model.timelines[&peer].passive,
+            "right release must remain passive"
+        );
+        assert!(
+            model
+                .commands
+                .iter()
+                .all(|c| !matches!(c, Command::Read { .. }))
         );
         let mut labels = draw(&mut model, vec![], false);
         let menu = point(&labels, "Реакция…");
@@ -1043,6 +1062,16 @@ mod integration_tests {
                 click(PointerButton::Primary, true, menu),
             ],
             false,
+        );
+        assert!(
+            model.timelines[&peer].passive,
+            "menu press must remain passive"
+        );
+        assert!(
+            model
+                .commands
+                .iter()
+                .all(|c| !matches!(c, Command::Read { .. }))
         );
         draw(
             &mut model,

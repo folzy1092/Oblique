@@ -1288,12 +1288,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     // Merely opening an authorized session, restoring its layout, or
     // focusing the window is not an interaction with either conversation.
+    // Context-menu opening and menu clicks are inspection, not reading.
+    // An ordinary primary history click or wheel gesture still activates it.
+    let menu = egui::Popup::is_any_open(ui.ctx());
     let mut activate_history = t.passive
         && jump.is_none()
+        && !menu
         && ui.rect_contains_pointer(ui.available_rect_before_wrap())
         && ui.input(|i| {
             active_window(i)
-                && (i.pointer.any_pressed()
+                && (i.pointer.button_pressed(egui::PointerButton::Primary)
                     || i.events
                         .iter()
                         .any(|e| matches!(e, egui::Event::MouseWheel { .. })))
@@ -1337,8 +1341,6 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut selection_owned = m.text_selection.gesture();
     let mut clicked = None;
     let mut press = None;
-    // Such a click only closes it.
-    let menu = egui::Popup::is_any_open(ui.ctx());
     let mut open_poll = None;
     let mut save = None;
     let mut forward_id = None;
