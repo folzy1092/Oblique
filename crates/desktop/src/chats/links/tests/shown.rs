@@ -257,6 +257,27 @@ fn a_lost_connection_covers_nothing_again_and_a_sign_out_does() {
     assert!(!s.m.links.uncovered(&row));
 }
 
+/// The chat or the message can be closed while the question is open.
+#[test]
+fn an_open_question_stops_offering_the_copy() {
+    let row = message(1, &[("Вот ", None), ("здесь адрес", hidden(SHOWN))]);
+    let mut closed = row.clone();
+    closed.extra.protected = true;
+    for news in [
+        Network::Sharing(vec![(PEER, true)]),
+        Network::Message(closed),
+    ] {
+        let mut s = Stand::new(vec![row.clone()]);
+        let at = s.part(1, "здесь адрес");
+        s.click(at);
+        s.rest();
+        assert!(s.text("Скопировать").is_some());
+        s.m.ingest(s.m.scope, news);
+        s.rest();
+        assert!(s.text("Открыть").is_some() && s.text("Скопировать").is_none());
+    }
+}
+
 #[test]
 fn the_question_says_why_an_address_does_not_open() {
     const OTHER: &str = "Открываются только сайты и почта.";

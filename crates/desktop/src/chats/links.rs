@@ -45,8 +45,6 @@ struct Question {
     peer: PeerId,
     id: MessageId,
     links: Vec<Link>,
-    /// Copying is allowed for this message.
-    free: bool,
     /// When it has appeared.
     since: Option<f64>,
     /// What had the keyboard before it.
@@ -187,7 +185,6 @@ pub(super) fn press(m: &mut Model, peer: PeerId, id: MessageId, index: Option<us
             .filter_map(|mark| Link::of(row, mark))
             .collect(),
     };
-    let free = content::free(row) && super::may_copy(m, peer);
     if let [link] = links.as_mut_slice()
         && !link.unclear
         && let Some(page) = link.page.take()
@@ -199,7 +196,6 @@ pub(super) fn press(m: &mut Model, peer: PeerId, id: MessageId, index: Option<us
             peer,
             id,
             links,
-            free,
             since: None,
             focus: None,
         });
@@ -207,6 +203,12 @@ pub(super) fn press(m: &mut Model, peer: PeerId, id: MessageId, index: Option<us
 }
 
 impl Question {
+    /// Copying is allowed now. That can end while the question is open.
+    fn free(&self, m: &Model) -> bool {
+        super::may_copy(m, self.peer)
+            && super::shot::loaded(m, self.peer, self.id).is_some_and(|(_, row)| content::free(row))
+    }
+
     /// The message is still there, and nobody has hidden its chat.
     fn valid(&self, m: &Model, p: &Palette) -> bool {
         self.scope == m.scope
@@ -249,6 +251,7 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
     if !question.valid(m, &p) {
         return;
     }
+    let free = question.free(m);
     let (now, escape) = ctx.input(|i| (i.time, i.key_pressed(egui::Key::Escape)));
     let first = question.since.is_none();
     let since = *question.since.get_or_insert(now);
@@ -281,7 +284,7 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
             if link.page.is_some() && ui.button("Открыть").clicked() && settled {
                 chosen = Some(index);
             }
-            if question.free && ui.button("Скопировать").clicked() && settled {
+            if free && ui.button("Скопировать").clicked() && settled {
                 ui.ctx().copy_text(link.address.clone());
                 copied = true;
             }
