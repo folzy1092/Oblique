@@ -78,11 +78,11 @@ fn written(named: &str, host: &str) -> bool {
     !reads_twice(typed) && (lower == host || lower == idna::domain_to_unicode(host).0)
 }
 
-/// The last part is one of the known countries, whose names differ in more
-/// than these two letters.
+/// Nicaragua and the Netherlands differ in these two letters only. Nobody else
+/// has the ones of Poland.
 fn reads_twice(host: &str) -> bool {
-    let parts = host.rsplit_once('.').map_or(host, |(parts, _)| parts);
-    parts.split('.').any(two_faced)
+    let known = host.strip_suffix(".Pl").unwrap_or(host);
+    known.split(['.', '-', '_']).any(two_faced)
 }
 
 /// A capital I and a small l look the same. The other letters say which of
@@ -181,7 +181,8 @@ impl Address {
             return None;
         }
         let url = Url::parse(&format!("mailto:{name}@{host}")).ok()?;
-        Self::short(url, reads_twice(host) || name.split('.').any(two_faced))
+        // Before the sign stands the name of a person, such as IvanIvanov.
+        Self::short(url, reads_twice(host))
     }
 
     fn short(mut url: Url, doubtful: bool) -> Option<Self> {
@@ -417,6 +418,9 @@ mod tests {
             "https://сбербαнк.рф/",
             "https://globaInews.ca/login",
             "viInius.lt",
+            "https://ing.nI/login",
+            "https://Example.Al/",
+            "https://my-paypaI.com/",
             "https://Iloydsbank.com/",
             "https://lnstagram.com/login",
             "https://bank.example=login.example.org/",
@@ -444,6 +448,7 @@ mod tests {
             "https://www.LinkedIn.com/in/a",
             "https://lnkd.in/a",
             "https://Allegro.Pl/",
+            "https://Smart-Internet.org/",
             "https://ॲप२.भारत/",
             "https://شبکه۳.ایران/",
             "https://ПРИМЕР.РУС/",
@@ -504,15 +509,16 @@ mod tests {
             assert_eq!(mail(text), None, "{text}");
         }
         let doubtful = |text| Address::mail(text).unwrap().doubtful;
-        for text in [
-            "support@paypaI.com",
-            "a@Iinkedin.com",
-            "office@koeIn.de",
-            "aIice@example.org",
-        ] {
+        for text in ["support@paypaI.com", "a@Iinkedin.com", "office@koeIn.de"] {
             assert!(doubtful(text), "{text}");
         }
-        assert!(!doubtful("Igor.I@Example.ORG") && !doubtful("Info@Onet.Pl"));
+        for text in [
+            "Igor.I@Example.ORG",
+            "Info@Onet.Pl",
+            "IvanIvanov@Example.org",
+        ] {
+            assert!(!doubtful(text), "{text}");
+        }
         let site = Address::mail("support@paypaI.com").unwrap().site();
         assert_eq!(site.as_deref(), Some("paypai.com"));
         assert_eq!(Address::mail("a@b.org").unwrap().site(), None);
