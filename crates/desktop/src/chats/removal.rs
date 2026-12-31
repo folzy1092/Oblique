@@ -227,7 +227,7 @@ pub(super) fn ask(m: &mut Model, peer: PeerId, kind: Kind) {
 }
 
 /// The request about a chat and its ticket, after a question and its answer.
-#[cfg(test)]
+#[cfg(all(test, feature = "lab"))]
 pub(crate) fn confirmed(m: &mut Model, peer: PeerId) -> (u64, std::sync::Weak<()>) {
     let Some(Offer::Ask(kind)) = m.dialog(peer).and_then(|d| offer(m, d)) else {
         panic!("nothing to ask")
