@@ -97,7 +97,7 @@ impl Keys {
                     modifiers,
                     ..
                 } if modifiers.is_none() => {
-                    choose |= !repeat && !composes;
+                    choose |= !repeat;
                     false
                 }
                 _ => true,

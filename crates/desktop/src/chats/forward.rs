@@ -1152,6 +1152,16 @@ mod tests {
             told(&mut m, second, outcome);
             assert_eq!(notice(&m), own);
 
+            // The second one has got as far as its line.
+            let (mut m, first, _) = sent();
+            cancel(&mut m);
+            let (second, _) = confirmed(&mut m, 5, PeerId(2));
+            writes(&mut m, second, 71);
+            cancel(&mut m);
+            assert_eq!(notice(&m), format!("{WAITING} {EARLIER}"));
+            told(&mut m, first, outcome);
+            assert_eq!(notice(&m), format!("{own} {EARLIER_WAITING}"));
+
             // The person has read about the first one and put that away.
             let (mut m, _, _) = sent();
             cancel(&mut m);

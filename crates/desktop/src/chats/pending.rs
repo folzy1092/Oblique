@@ -727,8 +727,9 @@ mod tests {
         };
         let shown = |m: &mut Model, text: &str| {
             let frame = render(&ctx, m, vec![]);
-            hit(&frame, text);
+            let found = labels(&frame).any(|label| label == text);
             frame.drop_without_applying_deltas();
+            assert!(found, "{text}");
         };
         shown(&mut m, "Пересылка · 3 сообщения · Ожидает · без звука");
         assert!(m.commands.is_empty());

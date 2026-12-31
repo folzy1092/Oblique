@@ -194,6 +194,55 @@ fn right_after_a_name_only_escape_does_something() {
     }
 }
 
+/// What stands under the pointer or the key has just changed.
+#[test]
+fn no_step_hears_what_was_meant_for_the_one_before() {
+    // The list comes back below the second click.
+    let mut chat = Chat::open_picker();
+    chat.click("2 · Елена");
+    let back = chat.place("Назад");
+    let outside = Pos2::new(5., 475.);
+    chat.step = 0.016;
+    for pos in [back, outside] {
+        for pressed in [true, false] {
+            chat.press(pos, pressed, PointerButton::Primary);
+        }
+    }
+    assert!(chat.recipient().is_none() && chat.model.forward.is_some());
+
+    // The answer to the question, and then the refusal of the worker.
+    let mut chat = Chat::open_picker();
+    chat.click("2 · Елена");
+    let answer = chat.place("Переслать");
+    chat.click("Переслать");
+    let close = chat.place("Закрыть");
+    let Some(Command::Forward { request, .. }) = chat.model.commands.pop() else {
+        panic!("expected a forward");
+    };
+    let failed = ForwardOutcome::NotSent(ForwardStop::Failed(Failure::Offline));
+    finished(&mut chat.model, request, failed);
+    chat.step = 0.016;
+    for pos in [close, answer] {
+        for pressed in [true, false] {
+            chat.press(pos, pressed, PointerButton::Primary);
+        }
+    }
+    let mods = Modifiers::COMMAND | Modifiers::CTRL;
+    chat.key(Key::Enter, mods, false);
+    assert!(chat.model.forward.is_some() && chat.model.commands.is_empty());
+
+    let mut chat = Chat::open_picker();
+    chat.click("2 · Елена");
+    chat.texts();
+    chat.step = 0.016;
+    chat.key(Key::Enter, mods, false);
+    let close = chat.place("Закрыть");
+    for pressed in [true, false] {
+        chat.press(close, pressed, PointerButton::Primary);
+    }
+    assert!(chat.model.forward.is_some() && chat.forwards() == 1);
+}
+
 /// Another program in front, or a narrow window in which the chat has no place.
 #[test]
 fn a_chat_out_of_sight_ends_the_question_but_not_a_confirmed_forward() {
@@ -477,10 +526,17 @@ fn a_chat_which_cannot_take_it_is_grey_for_the_pointer_and_the_keys() {
     chat.click("2 · Елена");
     assert_eq!(chat.recipient(), None);
     // The keys step over it, and the first row does not come after the last.
-    chat.key(Key::ArrowDown, Modifiers::NONE, false);
-    chat.key(Key::ArrowDown, Modifiers::NONE, true);
-    chat.key(Key::Enter, Modifiers::NONE, false);
-    assert_eq!(chat.recipient(), Some(PeerId(3)));
+    for steps in 1..=2 {
+        for _ in 0..steps {
+            chat.key(Key::ArrowDown, Modifiers::NONE, false);
+        }
+        chat.key(Key::Enter, Modifiers::NONE, false);
+        assert_eq!(chat.recipient(), Some(PeerId(3)), "{steps}");
+        if steps == 1 {
+            chat.click("Назад");
+            chat.key(Key::ArrowUp, Modifiers::NONE, false);
+        }
+    }
     // It is closed for pictures while the question is open.
     let closed = group(GroupKind::Supergroup, &mute);
     chat.model.dialogs[2].group = Some(closed.into());
@@ -520,7 +576,10 @@ fn the_keys_search_choose_and_send_once() {
             active_range_chars: None,
         })
     };
-    chat.draw(vec![preedit("й")]).drop_without_applying_deltas();
+    // What it shows so far still finds the chat.
+    chat.draw(vec![preedit(" в")])
+        .drop_without_applying_deltas();
+    assert_eq!(chat.list(), ["3 · Поход выходного дня"]);
     chat.key(Key::Enter, Modifiers::NONE, false);
     chat.key(Key::Escape, Modifiers::NONE, false);
     assert!(chat.recipient().is_none() && chat.model.forward.is_some());
@@ -532,21 +591,25 @@ fn the_keys_search_choose_and_send_once() {
     chat.draw(vec![]).drop_without_applying_deltas();
     let end = Event::Text(" выходного".into());
     chat.draw(vec![end]).drop_without_applying_deltas();
+    assert!(chat.texts().iter().any(|t| t == "поход выходного"));
     assert_eq!(chat.list(), ["3 · Поход выходного дня"]);
     chat.key(Key::Enter, Modifiers::NONE, false);
     assert_eq!(chat.recipient(), Some(PeerId(3)));
     chat.texts();
+    let mods = Modifiers::COMMAND | Modifiers::CTRL;
     // Neither the same key nor a held one confirms.
     chat.key(Key::Enter, Modifiers::NONE, true);
-    chat.key(Key::Enter, Modifiers::COMMAND, true);
+    chat.key(Key::Enter, mods, true);
     chat.ctx.input_mut(|i| i.keys_down.clear());
     chat.key(Key::Enter, Modifiers::NONE, false);
     assert!(chat.model.commands.is_empty());
-    let mods = Modifiers::COMMAND | Modifiers::CTRL;
     chat.key(Key::Enter, mods, false);
     chat.key(Key::Enter, mods, false);
     let silent = |c: &Chat| match c.model.commands[..] {
-        [Command::Forward { options, .. }] => options.silent,
+        [Command::Forward { options, .. }] => {
+            assert_eq!(options.hide, Hide::Nothing);
+            options.silent
+        }
         _ => panic!("expected one forward"),
     };
     assert!(!silent(&chat));
