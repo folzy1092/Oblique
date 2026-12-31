@@ -413,6 +413,11 @@ Oblique этот файл не откроют. **Экспортировать н
 у получателя. Второй убирает карточку сайта, сохраняя текст ссылки.
 В стенде отправка имитируется локально.
 
+**Enter** отправляет сообщение, **Shift+Enter** начинает новую строку.
+В «Настройки» → «Ввод и правки» можно выбрать отправку по Ctrl+Enter,
+тогда Enter начинает новую строку. Профиль, созданный в прежней сборке,
+сохраняет Ctrl+Enter, пока вы не измените выбор.
+
 В Windows **Ctrl+Shift+Enter** отправляет одно сообщение без звука,
 а **Ctrl+Shift+P** переключает показ превью. На Mac используйте Command
 вместо Ctrl. [Все сочетания в чатах](docs/CHAT_KEYS.md).
@@ -567,6 +572,10 @@ Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded
 dialogs. Use **Ещё диалоги** at the end of the list when available to
 load another page.
+
+**Enter** sends and **Shift+Enter** starts a line. Under **Ввод и правки**
+you can choose Ctrl+Enter instead, so that Enter starts a line. Profiles from
+earlier builds keep Ctrl+Enter until you change it.
 
 The composer can silence a notification and suppress a link preview
 independently. Ctrl+Shift+Enter sends silently once. Ctrl+Shift+P toggles

@@ -386,6 +386,8 @@ pub struct Model {
     pub split_pick: bool,
     pub drafts: Drafts,
     pub guard: crate::paste_guard::Guard,
+    /// The person sends with Enter alone. The settings decide in every frame.
+    pub enter_sends: bool,
     pub resume: crate::view::Resume,
     pub drafts_ready: bool,
     pub draft_changed: bool,
@@ -456,6 +458,7 @@ impl Model {
             secondary: None,
             split_pick: false,
             drafts: Drafts::default(),
+            enter_sends: false,
             guard: Default::default(),
             resume: Default::default(),
             drafts_ready: false,

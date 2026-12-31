@@ -28,7 +28,13 @@ fn stand(root: &std::path::Path) -> (Lab, Dials) {
         let mut seen = seen.lock().unwrap();
         seen.push((scope.account.0, network.socks5, resumed));
         let credentials = tg::Credentials::new(1, "0".repeat(32)).unwrap();
-        Telegram::with_profile(scope, store, credentials, network, Arc::new(|| {}))
+        let mut client =
+            Telegram::with_profile(scope, store, credentials, network, Arc::new(|| {}))?;
+        // Its first event would undo what a test puts into the model.
+        while client.poll_scoped(scope)?.is_none() {
+            thread::yield_now();
+        }
+        Ok(client)
     });
     (lab, dials)
 }

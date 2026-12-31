@@ -47,6 +47,9 @@ pub struct Settings {
     pub quick: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub account_keys: bool,
+    /// Missing in the profiles which used to send only with Ctrl+Enter.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enter_sends: bool,
     #[serde(default = "crate::paste_guard::default_enabled")]
     pub paste_guard: bool,
     pub profile: bool,
@@ -64,6 +67,7 @@ impl Default for Settings {
             compact: false,
             quick: true,
             account_keys: false,
+            enter_sends: true,
             paste_guard: crate::paste_guard::default_enabled(),
             profile: true,
             use_ipv6: false,

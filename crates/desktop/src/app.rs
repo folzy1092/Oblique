@@ -1550,6 +1550,7 @@ impl App {
             )
             .changed();
         ui.collapsing("Ввод и правки", |ui| {
+            dirty |= crate::chat_keys::enter::controls(ui, &mut self.settings.enter_sends);
             dirty |= ui
                 .checkbox(
                     &mut self.settings.theme.chars_counter,
@@ -2433,6 +2434,7 @@ mod tests {
     mod chat_details;
     mod chat_removal;
     mod contacts;
+    mod enter;
     mod invite;
     mod login;
     mod migration_layout;

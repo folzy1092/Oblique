@@ -4,6 +4,8 @@ use crate::model::{Find, Model};
 use eframe::egui::{self, Context, Event, Id, ImeEvent, Key, Modifiers};
 use oblique_telegram::{Auth, PeerId, Scope};
 
+pub mod enter;
+
 pub fn list_id(scope: Scope) -> Id {
     Id::unique(("search", scope))
 }
@@ -182,6 +184,10 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
     let caret_press = owner
         .and_then(|id| ctx.read_response(id))
         .is_some_and(|response| response.is_pointer_button_down_on());
+    let free = !overlay && owner.is_none() && ctx.input(crate::chats::active_window);
+    if let Some(peer) = enter::take(ctx, m, free) {
+        return Some(Action::Compose(peer, Compose::Submit));
+    }
     let mac = ctx.os().is_mac();
     let pressed = ctx.input_mut(|input| {
         let mut blocked = overlay || !crate::chats::active_window(input) || owner.is_some();
@@ -588,6 +594,8 @@ mod tests {
         // The side panel reads the details of every chat it shows.
         let mut settings = Settings {
             profile: false,
+            // The other choice has its own tests next to its code.
+            enter_sends: false,
             ..Default::default()
         };
         let mut wallpaper = Default::default();

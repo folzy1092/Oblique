@@ -46,6 +46,9 @@
 * Добавлены фильтры по непрочитанным и закреплённым среди загруженных
   диалогов. При прокрутке обновление закреплений и непрочитанных оставляет
   верхний видимый чат на месте, если он сохранился в списке.
+* Сообщение отправляет Enter, а Shift+Enter начинает новую строку. В «Ввод
+  и правки» можно вернуть отправку по Ctrl+Enter. Существующие профили
+  сохраняют Ctrl+Enter, пока вы не измените выбор.
 * По желанию можно включить переключение мест в сохранённом порядке
   через Cmd+1…9 на Mac или Ctrl+1…9 на Windows.
 * Группировка сообщений учитывает интервалы. В «Ввод и правки» можно убрать
@@ -69,6 +72,8 @@ account slots, optional switching shortcuts, current appearance exports,
 interrupted undo recovery, source-specific avatar previews and filters for
 loaded chats. Saved-set reports separate retained main settings from
 collection entries. The builds improve dialog search and the measured row index.
+Enter sends in new profiles and Shift+Enter starts a line. Existing profiles
+keep Ctrl+Enter until the choice is changed under **Ввод и правки**.
 The [benchmarks](BENCHMARKS.md) include regressions and device limitations.
 
 Oblique connects by itself after unlocking and after a switch of the account

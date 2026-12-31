@@ -1775,6 +1775,7 @@ pub fn render(
         false
     });
     m.guard.enabled = s.paste_guard;
+    m.enter_sends = s.enter_sends;
     if let Some(wait) = m.settle_profile(s.profile, ui.input(|i| i.time)) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(wait));
