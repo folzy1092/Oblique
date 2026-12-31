@@ -654,6 +654,19 @@ fn a_double_click_never_reaches_the_answer() {
     x.choose(DELETE);
     x.sent();
 
+    // The first of the two came too early, so the second one means nothing.
+    let mut x = Screen::new(PERSON);
+    let request = x.ask(OWN);
+    x.offer(request, Ok(offer(both(1))));
+    x.at(x.time + 0.35, vec![]);
+    x.click(danger, PointerButton::Primary);
+    assert_eq!(x.enabled(DELETE), Some(false));
+    x.at(x.time + 0.12, vec![]);
+    x.draw(vec![]);
+    assert_eq!(x.enabled(DELETE), Some(true));
+    x.click(danger, PointerButton::Primary);
+    assert!(x.asking() && x.m.commands.is_empty());
+
     // The second click of the one in the menu can also land outside.
     let mut x = Screen::new(PERSON);
     x.ask(OWN);
@@ -720,8 +733,17 @@ fn only_a_fresh_key_on_the_right_button_answers() {
     x.tap(Key::Tab);
     x.tap(Key::Tab);
     assert_eq!(x.focus(), Some(x.area(ALSO).center()));
-    x.tap(Key::Space);
+    x.key(Key::Space, true, false);
     assert_eq!(x.spot(ALSO).map(|spot| spot.on), Some(false));
+    // It is still down when the focus moves on.
+    x.tap(Key::Tab);
+    x.tap(Key::Tab);
+    assert_eq!(x.focus(), Some(x.area(DELETE).center()));
+    for _ in 0..40 {
+        x.key(Key::Space, true, true);
+    }
+    x.key(Key::Space, false, false);
+    assert!(x.asking() && x.m.commands.is_empty());
     x.tap(Key::Escape);
     assert!(x.m.deletion.is_none() && x.m.commands.is_empty() && x.m.notice.is_none());
 }
@@ -731,6 +753,9 @@ fn a_message_stays_until_telegram_has_deleted_it() {
     let mut x = Screen::new(PERSON);
     let request = x.delete(OWN, both(1));
     assert!(x.has(OWN) && x.m.notice.is_none());
+    // Another question would take the ticket of this one.
+    ask(&mut x.m, PERSON, FOREIGN);
+    assert!(x.m.commands.is_empty());
     // Closing the message neither stops the request nor hides the result.
     x.choose("Закрыть");
     assert!(x.m.deletion.as_ref().is_some_and(|d| d.busy()));
@@ -921,6 +946,19 @@ fn whatever_changes_below_an_open_question_closes_it() {
             assert!(!x.asking(), "{name}");
         }
     }
+}
+
+/// A minimised window draws nothing, but the check must not go on.
+#[test]
+fn an_event_closes_the_question_without_a_frame() {
+    let mut x = Screen::new(PERSON);
+    x.ask(OWN);
+    let gone = Event::Deleted {
+        peer: Some(PERSON),
+        ids: vec![OWN],
+    };
+    x.m.ingest(x.m.scope, gone);
+    assert!(x.m.deletion.is_none() && x.notice() == GONE);
 }
 
 #[test]

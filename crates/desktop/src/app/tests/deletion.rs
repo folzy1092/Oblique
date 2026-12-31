@@ -37,13 +37,14 @@ fn there(lab: &Lab) -> bool {
 }
 
 fn key(key: egui::Key, modifiers: egui::Modifiers) -> Vec<Event> {
-    vec![Event::Key {
+    let press = |pressed| Event::Key {
         key,
         physical_key: None,
-        pressed: true,
+        pressed,
         repeat: false,
         modifiers,
-    }]
+    };
+    vec![press(true), press(false)]
 }
 
 #[test]
@@ -69,6 +70,12 @@ fn no_key_reaches_the_chat_below_the_question() {
     lab.draw(vec![]);
     assert!(lab.app.model.deletion.is_none() && there(&lab));
     assert!(lab.app.page == Page::Chats && lab.app.model.primary == primary);
+    // Neither does one in the very frame in which the question appears.
+    deletion::ask(&mut lab.app.model, PEER, ID);
+    lab.draw(key(egui::Key::PageDown, CTRL));
+    assert_eq!(lab.app.model.primary, primary);
+    lab.draw(key(egui::Key::Escape, Default::default()));
+    lab.draw(vec![]);
     lab.draw(key(egui::Key::PageDown, CTRL));
     assert_ne!(lab.app.model.primary, primary);
 }
@@ -143,6 +150,27 @@ fn another_account_waits_for_the_answer_about_a_message() {
     wait_for_slot(&mut lab);
     assert_eq!((lab.app.settings.active, notice(&lab)), (1, UNKNOWN));
     assert!(lab.app.model.error);
+    lab.app.local.take().unwrap().finish();
+}
+
+/// Another account would stop the request, and the box can be out of sight.
+#[test]
+fn a_key_for_another_account_does_nothing_before_the_answer() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, request, ticket) = sent(&temp);
+    lab.ctx.set_os(egui::os::OperatingSystem::Windows);
+    lab.app.settings.account_keys = true;
+    lab.app.model.auth = Auth::Authorized;
+    lab.app.go(Page::Chats);
+    lab.click("Закрыть");
+    lab.draw(vec![]);
+    assert!(!shown(&mut lab, "Удаляем…"));
+    lab.draw(key(egui::Key::Num2, CTRL));
+    assert_eq!((ticket.strong_count(), notice(&lab)), (1, ""));
+    arrives(&mut lab, request, Ok(gone(false)));
+    lab.draw(key(egui::Key::Num2, CTRL));
+    assert!(lab.app.pending.is_some());
+    wait_for_slot(&mut lab);
     lab.app.local.take().unwrap().finish();
 }
 

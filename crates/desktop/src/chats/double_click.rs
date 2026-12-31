@@ -35,7 +35,6 @@ pub(super) fn handle(m: &mut Model, peer: PeerId, index: usize, response: &Respo
         || m.guard.pending.is_some()
         || m.details.is_some()
         || m.split_pick
-        || m.deletion.as_ref().is_some_and(|d| d.visible())
         || !ctx.input(super::active_window)
         || ctx.memory(|mem| mem.top_modal_layer().is_some())
         || egui::Popup::is_any_open(ctx)
