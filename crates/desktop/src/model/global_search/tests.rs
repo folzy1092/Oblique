@@ -745,6 +745,28 @@ fn a_found_chat_which_cannot_be_read_is_told_and_asked_for_only_by_a_person() {
     }
 }
 
+/// The chats of the list are read with the same requests.
+#[test]
+fn a_refused_result_does_not_hold_back_the_chats_of_the_list() {
+    for error in [Failure::Timeout, Failure::FloodWait(30), Failure::Denied] {
+        let mut m = results();
+        for _ in 0..3 {
+            m.open_found((PeerId(900_001), MessageId(35)));
+            let ticket = chat_asked(&mut m, PeerId(900_001));
+            let result = Err(error);
+            m.ingest(SCOPE, Event::FolderChats { ticket, result });
+        }
+        m.commands.clear();
+        let news = [PeerId(5_000), PeerId(5_001)];
+        for peer in news {
+            m.ingest(SCOPE, Event::Message(message(peer.0, 1, "привет")));
+        }
+        let (_, mut asked) = chats_asked(&mut m, Instant::now()).expect("at once");
+        asked.sort_unstable_by_key(|peer| peer.0);
+        assert_eq!(asked, news, "{error:?}");
+    }
+}
+
 #[test]
 fn who_opens_another_chat_meanwhile_is_not_taken_away_from_it() {
     let mut m = results();

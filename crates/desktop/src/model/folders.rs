@@ -35,6 +35,8 @@ pub(crate) struct Plan {
     seldom: Option<Instant>,
     /// The chats of the request under way, and what the list says about them.
     sent: Vec<PeerId>,
+    /// It is for the only chat which a person has chosen among found messages.
+    chosen: bool,
     before: HashMap<PeerId, Asked>,
     search: Option<Search>,
     /// Chats which Telegram does not show to this account.
@@ -274,10 +276,35 @@ impl Plan {
     /// The answer about some chats. Returns those about which there is nothing
     /// more to learn.
     fn answered(&mut self, error: Option<Failure>, now: Instant) -> Vec<PeerId> {
-        use Failure::{Denied, Protocol, Server, Timeout, UnknownPeer};
+        use Failure::{Denied, Protocol, UnknownPeer};
         let sent = std::mem::take(&mut self.sent);
         let single = sent.len() == 1;
         let closed = single && matches!(error, Some(Denied | UnknownPeer | Protocol));
+        // The others need not wait because of what a person has chosen.
+        if error.is_none() || !self.chosen {
+            self.pace(&sent, error, closed, now);
+        }
+        if closed {
+            self.settled.insert(sent[0]);
+            self.postpone(sent[0], now);
+        } else if error.is_some() {
+            for peer in &sent {
+                if let Some(want) = self.wanted.get_mut(peer) {
+                    want.news = true;
+                }
+            }
+            return Vec::new();
+        }
+        if let Some(revisit) = &mut self.revisit {
+            revisit.tried.extend(&sent);
+        }
+        sent
+    }
+
+    /// How many chats the next request is about, and when it may follow.
+    fn pace(&mut self, sent: &[PeerId], error: Option<Failure>, closed: bool, now: Instant) {
+        use Failure::{Denied, Protocol, Server, Timeout, UnknownPeer};
+        let single = sent.len() == 1;
         if let Some(error) = error {
             let search = self.search.get_or_insert_default();
             match error {
@@ -286,7 +313,7 @@ impl Plan {
                     search.closed += 1;
                 }
                 Denied | UnknownPeer | Protocol | Server if !single => {
-                    search.suspects.clone_from(&sent);
+                    search.suspects = sent.to_vec();
                 }
                 Timeout if !single => search.most = Some(sent.len().div_ceil(2)),
                 _ => {
@@ -320,21 +347,6 @@ impl Plan {
                 self.chats.0 = self.chats.0.max(now.checked_add(PAUSE));
             }
         }
-        if closed {
-            self.settled.insert(sent[0]);
-            self.postpone(sent[0], now);
-        } else if error.is_some() {
-            for peer in &sent {
-                if let Some(want) = self.wanted.get_mut(peer) {
-                    want.news = true;
-                }
-            }
-            return Vec::new();
-        }
-        if let Some(revisit) = &mut self.revisit {
-            revisit.tried.extend(&sent);
-        }
-        sent
     }
 
     /// Whether it is time to read some of these chats again.
@@ -498,6 +510,7 @@ impl Model {
             }
         }
         plan.sent.clone_from(&peers);
+        plan.chosen = found.is_some();
         self.commands.push(Command::FolderChats { ticket, peers });
     }
 
