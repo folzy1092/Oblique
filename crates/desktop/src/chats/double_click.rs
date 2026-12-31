@@ -363,7 +363,7 @@ mod tests {
             };
             assert!(visible("Ответить"));
             assert_eq!(visible("Изменить…"), kind != TextKind::Other);
-            assert_eq!(visible("Удалить у меня…"), kind != TextKind::Other);
+            assert!(visible("Удалить…"));
             assert!(chat.model.replies.is_empty() && chat.model.change.is_none());
         }
     }

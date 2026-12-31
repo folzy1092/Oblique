@@ -16,7 +16,7 @@ fn editing() -> Model {
     m.commands.clear();
     let row = &m.timelines[&A].rows[1];
     let mut change = Change::new(m.scope, row, Operation::Edit).unwrap();
-    change.replacement = Some("Новый текст".into());
+    change.replacement = "Новый текст".into();
     m.change = Some(change);
     m
 }
@@ -81,7 +81,7 @@ fn edit_keeps_the_entire_text_on_refusal_and_never_resubmits_automatically() {
         let ctx = Context::default();
         let mut m = editing();
         let text = "Я".repeat(4096);
-        m.change.as_mut().unwrap().replacement = Some(text.clone());
+        m.change.as_mut().unwrap().replacement = text.clone();
         click(&ctx, &mut m, SAVE);
         let scope = m.commands.pop().unwrap().failure_scope();
         assert!(draw(&ctx, &mut m, vec![], SAVE).is_none());
@@ -89,7 +89,7 @@ fn edit_keeps_the_entire_text_on_refusal_and_never_resubmits_automatically() {
         m.ingest(m.scope, scope.failed(error));
         draw(&ctx, &mut m, vec![], "");
         let change = m.change.as_ref().unwrap();
-        assert_eq!(change.replacement.as_ref(), Some(&text));
+        assert_eq!(change.replacement, text);
         assert!(matches!(change.state, EditState::Rejected(e) if e == error));
         assert!(!change.confirmed && change.pending().is_none());
         if !matches!(error, Failure::Timeout | Failure::Unconfirmed) {
@@ -314,7 +314,7 @@ fn failed_or_stale_edit_checks_never_enable_a_write_and_closing_revokes_the_chec
     m.ingest(m.scope, first.failure_scope().failed(Failure::Changed));
     assert!(ticket.upgrade().is_none());
     assert_eq!(
-        m.change.as_ref().unwrap().replacement.as_deref(),
+        m.change.as_ref().map(|change| change.replacement.as_str()),
         Some("Новый текст")
     );
     assert!(draw(&ctx, &mut m, vec![], SAVE).is_none());
@@ -466,7 +466,7 @@ fn a_lock_tells_what_happens_to_a_correction() {
     assert!(m.change.as_ref().unwrap().unconfirmed_write);
     assert_eq!(told(m).as_deref(), Some(UNKNOWN));
     // Nothing has been typed here.
-    for operation in [Operation::Edit, Operation::Replace, Operation::Delete] {
+    for operation in [Operation::Edit, Operation::Replace] {
         let mut m = editing();
         let row = m.timelines[&A].rows[1].clone();
         m.change = Change::new(m.scope, &row, operation);
@@ -476,7 +476,7 @@ fn a_lock_tells_what_happens_to_a_correction() {
 }
 
 /// Telegram describes the chat again and then its messages.
-fn renewed(m: &mut Model) {
+fn renewed(m: &mut Model, before: impl FnOnce(&mut Model)) {
     let rows = m.timelines[&A].rows.iter().cloned().collect();
     let row = m.dialog(A).unwrap().clone();
     m.ingest(m.scope, Event::Auth(Auth::Authorized));
@@ -496,6 +496,7 @@ fn renewed(m: &mut Model) {
     };
     let request = m.commands.iter().find_map(history).expect("a page");
     m.commands.clear();
+    before(m);
     let page = Event::History {
         peer: A,
         request,
@@ -519,7 +520,7 @@ fn a_typed_correction_survives_the_break() {
         }
         m.ingest(m.scope, Event::Repairing);
         draw(&ctx, &mut m, vec![], "");
-        let typed = |m: &Model| m.change.as_ref().and_then(|c| c.replacement.clone());
+        let typed = |m: &Model| m.change.as_ref().map(|c| c.replacement.clone());
         assert_eq!(typed(&m).as_deref(), Some("Новый текст"));
         // What was on its way may still arrive, so it is checked first.
         let button = if saving { CHECK } else { SAVE };
@@ -532,7 +533,10 @@ fn a_typed_correction_survives_the_break() {
         click(&ctx, &mut m, button);
         assert!(m.commands.is_empty());
         m.ingest(m.scope, Event::Failed(Failure::Offline));
-        renewed(&mut m);
+        renewed(&mut m, |m| {
+            click(&ctx, m, button);
+            assert!(m.commands.is_empty(), "the old text is not confirmed");
+        });
         assert_eq!(typed(&m).as_deref(), Some("Новый текст"));
         click(&ctx, &mut m, button);
         assert_eq!(m.commands.len(), 1);

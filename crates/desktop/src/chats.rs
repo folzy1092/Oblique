@@ -4,6 +4,7 @@ mod calls;
 mod chat_menu;
 pub(crate) mod content;
 pub(crate) mod corner;
+pub(crate) mod deletion;
 mod details;
 pub(crate) use details::forget_filter;
 mod dialog_mute;
@@ -25,6 +26,7 @@ mod pending;
 pub(crate) mod photo;
 pub(crate) mod poll;
 mod presence;
+pub(crate) mod question;
 mod reaction_counts;
 pub(crate) mod removal;
 mod rich_text;
@@ -1192,6 +1194,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     // A public link names the chat.
     let link = (!hide.name && !hide.text)
         .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
+    let rights = deletion::Rights::of(m, peer);
+    let deleting = m.deletion.is_some();
     let unread = dialog.filter(|d| d.unread > 0);
     let read = unread.map(|d| d.read_inbox_max_id);
     let count = unread.and_then(|d| crate::model::unread_label(d, theme.disable_number_rounding));
@@ -1279,6 +1283,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut save = None;
     let mut forward_id = None;
     let mut link_id = None;
+    let mut delete_id = None;
     let mut link_press = None;
     let links_seen = m.links.seen(ui.ctx());
     let mut uncover = None;
@@ -1705,18 +1710,13 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                         .on_disabled_hover_text(why)
                         .clicked()
                 };
-                if Change::eligible(message, Operation::Edit) && act(ui, "Изменить…") {
+                if Change::eligible(message) && act(ui, "Изменить…") {
                     let op = if can_copy {
                         Operation::Edit
                     } else {
                         Operation::Replace
                     };
                     m.change = Change::new(m.scope, message, op);
-                    ui.close();
-                }
-                if Change::eligible(message, Operation::Delete) && act(ui, "Удалить у меня…")
-                {
-                    m.change = Change::new(m.scope, message, Operation::Delete);
                     ui.close();
                 }
                 if can_copy && shot::sendable(message) && act(ui, "Переслать…") {
@@ -1746,6 +1746,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     && ui.button("Копировать").clicked()
                 {
                     ui.ctx().copy_text(message.text.clone());
+                    ui.close();
+                }
+                if rights.cover(message)
+                    && ui
+                        .add_enabled(ready && !deleting, Button::new("Удалить…"))
+                        .on_disabled_hover_text(if ready { deletion::BUSY } else { why })
+                        .clicked()
+                {
+                    delete_id = Some(message.id);
                     ui.close();
                 }
             });
@@ -1940,6 +1949,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     if let Some(id) = link_id {
         message_link::begin(ui.ctx(), m, peer, id);
+    }
+    if let Some(id) = delete_id {
+        deletion::ask(m, peer, id);
     }
     // After the receipts: what this renewal has covered counts as seen only
     // when it has been drawn.

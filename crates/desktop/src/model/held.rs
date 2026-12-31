@@ -91,7 +91,7 @@ impl Model {
 
         // Each of them tells what it leaves in doubt.
         crate::chats::forward::cancel(self);
-        crate::chats::removal::cancel(self);
+        crate::chats::question::cancel(self);
         crate::chats::poll::cancel(self);
         crate::chats::message_link::cancel(self);
         crate::chats::shot::cancel(self);
@@ -158,7 +158,7 @@ impl Model {
         self.clock.now().max(slept)
     }
 
-    pub(super) fn is_open(&self, peer: PeerId) -> bool {
+    pub(crate) fn is_open(&self, peer: PeerId) -> bool {
         self.primary == Some(peer) || self.secondary == Some(peer)
     }
 

@@ -438,13 +438,6 @@ pub enum Command {
         expected: String,
         text: String,
     },
-    /// Confirm in the native UI first. Removes one own text message from
-    /// this user's cloud history only. No channel, Saved Messages or revoke.
-    DeleteForMe {
-        peer: PeerId,
-        id: MessageId,
-        expected: String,
-    },
     /// Read these messages of one chat and tell for whom they can go. Nothing is
     /// deleted. At most `DELETED_AT_ONCE`, each of them once. A dropped ticket
     /// stops a command which is still waiting.
@@ -1597,11 +1590,9 @@ impl Command {
             Self::CreateChannel { request, .. } => FailureScope::ChannelCreation(request),
             Self::InviteToGroup { request, .. } => FailureScope::GroupInvitation(request),
             Self::Person { request, .. } => FailureScope::Person(request),
-            Self::Retry(_)
-            | Self::Abort(_)
-            | Self::Archive { .. }
-            | Self::PinDialog { .. }
-            | Self::DeleteForMe { .. } => FailureScope::Action,
+            Self::Retry(_) | Self::Abort(_) | Self::Archive { .. } | Self::PinDialog { .. } => {
+                FailureScope::Action
+            }
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {
                 peer, id, request, ..
@@ -1740,7 +1731,6 @@ impl Command {
                 expected,
                 ..
             } => *request > 0 && id.0 > 0 && valid_text(expected),
-            Self::DeleteForMe { id, expected, .. } => id.0 > 0 && valid_text(expected),
             Self::DeleteMessages { request, peer, .. } => *request > 0 && peer.0 != 0,
             Self::CheckDeletion {
                 request, peer, ids, ..
@@ -1776,9 +1766,6 @@ impl Drop for Command {
             | Self::SubmitPassword(value)
             | Self::Search { query: value, .. }
             | Self::CheckEdit {
-                expected: value, ..
-            }
-            | Self::DeleteForMe {
                 expected: value, ..
             }
             | Self::CreateGroup { title: value, .. }

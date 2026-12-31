@@ -11,10 +11,10 @@ fn own(id: i32) -> Message {
 
 #[test]
 fn a_formatted_message_is_deleted_and_forwarded_but_not_edited() {
-    let mut s = Stand::new(vec![own(1)]);
-    let at = s.part(1, "сегодня");
+    let mut s = Stand::new(vec![own(2)]);
+    let at = s.part(2, "сегодня");
     s.press(at, PointerButton::Secondary);
-    for label in ["Ответить", "Переслать…", "Удалить у меня…"] {
+    for label in ["Ответить", "Переслать…", "Удалить…"] {
         assert!(s.text(label).is_some(), "{label}");
     }
     // Both would lose the look of the text.
@@ -25,8 +25,8 @@ fn a_formatted_message_is_deleted_and_forwarded_but_not_edited() {
     for operation in [Operation::Edit, Operation::Replace] {
         assert!(Change::new(s.m.scope, &row, operation).is_none());
     }
-    s.button("Удалить у меня…");
-    assert!(s.m.change.is_some());
+    s.button("Удалить…");
+    assert!(s.m.deletion.is_some());
 }
 
 #[test]

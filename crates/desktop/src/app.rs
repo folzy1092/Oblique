@@ -290,7 +290,7 @@ impl App {
             self.model.profile.forget();
             crate::chats::shot::cancel(&mut self.model);
             crate::chats::forward::cancel(&mut self.model);
-            crate::chats::removal::close(&mut self.model);
+            crate::chats::question::close(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
             crate::chats::message_link::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
@@ -367,8 +367,9 @@ impl App {
         self.model.draft_changed = false;
         true
     }
-    fn removing(&self) -> bool {
-        self.model.removal.as_ref().is_some_and(|r| r.busy())
+    /// Why the account has to stay until an answer arrives.
+    fn unanswered(&self) -> Option<&'static str> {
+        crate::chats::question::busy(&self.model)
     }
     fn keep_advice(&mut self) {
         if let Some(advice) = self.model.last_advice() {
@@ -482,7 +483,7 @@ impl App {
             self.model.typing.clear();
             crate::chats::shot::cancel(&mut self.model);
             crate::chats::forward::cancel(&mut self.model);
-            crate::chats::removal::withdraw(&mut self.model);
+            crate::chats::question::withdraw(&mut self.model);
             self.model.revoke_contact_change();
             crate::chats::poll::cancel(&mut self.model);
             crate::chats::message_link::cancel(&mut self.model);
@@ -491,8 +492,10 @@ impl App {
             self.model.invite.stop();
         }
         // The answer is told to the account which has asked for it.
-        if action.leaves() && self.removing() {
-            self.model.fail(crate::chats::removal::WAIT);
+        if action.leaves()
+            && let Some(reason) = self.unanswered()
+        {
+            self.model.fail(reason);
             return;
         }
         // Do not snapshot the still-editable composer while the worker may
@@ -653,7 +656,7 @@ impl App {
         self.entry.zeroize();
         self.repeat.zeroize();
         self.model.qr = None;
-        crate::chats::removal::cancel(&mut self.model);
+        crate::chats::question::cancel(&mut self.model);
         self.model.commands.clear();
         self.player = Default::default();
         forget_inputs(ctx);
@@ -700,7 +703,7 @@ impl App {
         self.model.profile.forget();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
-        crate::chats::removal::withdraw(&mut self.model);
+        crate::chats::question::withdraw(&mut self.model);
         self.model.revoke_contact_change();
         crate::chats::poll::cancel(&mut self.model);
         crate::chats::message_link::cancel(&mut self.model);
@@ -721,7 +724,8 @@ impl App {
             || self.job.is_some()
             || self.wizard.busy()
             || self.updates.busy()
-            || (self.client.is_some() && (!self.model.send_requested.is_empty() || self.removing()))
+            || (self.client.is_some()
+                && (!self.model.send_requested.is_empty() || self.unanswered().is_some()))
         {
             return;
         }
@@ -824,7 +828,7 @@ impl App {
         self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
-        crate::chats::removal::cancel(&mut self.model);
+        crate::chats::question::cancel(&mut self.model);
         crate::paste_guard::lock(&mut self.model);
         self.keep_advice();
         self.keep_choices();
@@ -1095,10 +1099,7 @@ impl App {
                                 row.peer == peer
                                     && row.id == id
                                     && row.text == *expected
-                                    && crate::actions::Change::eligible(
-                                        row,
-                                        crate::actions::Operation::Edit,
-                                    )
+                                    && crate::actions::Change::eligible(row)
                             })
                         });
                     let result = if valid {
@@ -1131,24 +1132,8 @@ impl App {
                         self.model.ingest(scope, tg::Event::Message(row));
                     }
                 }
-                Command::DeleteForMe {
-                    peer,
-                    id,
-                    ref expected,
-                } => {
-                    if self.model.timelines.get(&peer).is_some_and(|t| {
-                        t.rows
-                            .iter()
-                            .any(|v| v.id == id && v.outgoing && v.text == *expected)
-                    }) {
-                        self.model.ingest(
-                            scope,
-                            tg::Event::Deleted {
-                                peer: Some(peer),
-                                ids: vec![id],
-                            },
-                        );
-                    }
+                Command::CheckDeletion { .. } | Command::DeleteMessages { .. } => {
+                    crate::chats::deletion::stand(&mut self.model, &command);
                 }
                 Command::Archive { peer, archived } => self
                     .model
@@ -1835,7 +1820,7 @@ impl App {
                     // The worker answers only between two attempts.
                     self.stop_connection(ui.ctx());
                 } else {
-                    crate::chats::removal::withdraw(&mut self.model);
+                    crate::chats::question::withdraw(&mut self.model);
                     self.start.hold();
                     self.submit(Command::Disconnect);
                 }
@@ -2268,7 +2253,7 @@ impl App {
                     } else if p.action(ui, "Завершить этот сеанс", false).clicked()
                     {
                         self.model.drop_group();
-                        crate::chats::removal::withdraw(&mut self.model);
+                        crate::chats::question::withdraw(&mut self.model);
                         self.model.drop_channel();
                         self.model.drop_invite();
                         self.submit(Command::Logout);
@@ -2564,6 +2549,7 @@ impl eframe::App for App {
             self.connection_line(&ctx, p);
             crate::actions::confirm(&ctx, &mut self.model, p);
             crate::chats::removal::show(&ctx, &mut self.model, p);
+            crate::chats::deletion::show(&ctx, &mut self.model, p);
             crate::chats::links::show(&ctx, &mut self.model, p);
             crate::chats::links::open_chosen(&ctx, &mut self.model, self.startup.lab);
             crate::contacts::new_group::report(&ctx, &mut self.model, p);
@@ -2671,6 +2657,7 @@ mod tests {
     mod chat_details;
     mod chat_removal;
     mod contacts;
+    mod deletion;
     mod desktop;
     mod dialog_order;
     mod enter;

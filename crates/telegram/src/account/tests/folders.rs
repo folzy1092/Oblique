@@ -938,60 +938,6 @@ async fn an_own_read_says_nothing_about_mentions_elsewhere() {
     assert!(told(&mut events).is_empty());
 }
 
-#[tokio::test]
-async fn an_own_deletion_of_the_last_message_is_reported() {
-    let peer = PeerId(6);
-    let mut own = text(43);
-    own.out = true;
-    let rows = || {
-        let messages = t::messages::Messages {
-            messages: vec![own.clone().into()],
-            chats: vec![],
-            topics: vec![],
-            users: vec![],
-        };
-        Ok(e::messages::Messages::Messages(messages).to_bytes())
-    };
-    let receipt = t::messages::AffectedMessages {
-        pts: 11,
-        pts_count: 1,
-    };
-    let receipt = e::messages::AffectedMessages::Messages(receipt).to_bytes();
-    for (last, doubt) in [(43, true), (44, false)] {
-        let script = scripted(vec![
-            (f::messages::GetHistory::CONSTRUCTOR_ID, rows()),
-            (f::messages::GetMessages::CONSTRUCTOR_ID, rows()),
-            (
-                f::messages::DeleteMessages::CONSTRUCTOR_ID,
-                Ok(receipt.clone()),
-            ),
-        ]);
-        let (a, mut events) = account(Arc::new(TestVault::default()));
-        let mut c = authorized_fixture(&a, script).await;
-        c.folders_requested = true;
-        c.folder_metadata.page(vec![known(peer, (last, 123))]);
-        c.command(Command::History {
-            request: 1,
-            peer,
-            before: None,
-        })
-        .await
-        .unwrap();
-        told(&mut events);
-        c.command(Command::DeleteForMe {
-            peer,
-            id: MessageId(43),
-            expected: "test".into(),
-        })
-        .await
-        .unwrap();
-        let told = told(&mut events);
-        let lost = |event: &Event| matches!(event, Event::FolderMetadata(rows) if rows[0].activity.is_none());
-        assert_eq!(told.iter().any(lost), doubt);
-        assert_eq!(c.folder_metadata.snapshot()[0].activity.is_none(), doubt);
-    }
-}
-
 /// The dates order the whole list, and a change is worth another attempt.
 #[tokio::test]
 async fn a_refused_reading_of_the_folders_still_brings_the_dates_and_later_changes() {

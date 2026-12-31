@@ -74,10 +74,11 @@ impl Model {
             | Command::Read { peer, .. }
             | Command::Edit { peer, .. }
             | Command::CheckEdit { peer, .. }
-            | Command::DeleteForMe { peer, .. } => !affected(*peer),
+            | Command::CheckDeletion { peer, .. } => !affected(*peer),
             Command::Download { document, .. } => !affected(document.message().0),
             Command::Forward { source, .. } => !affected(*source),
             Command::CheckShot { rows, .. } => !rows.iter().any(|row| affected(row.peer)),
+            // A confirmed deletion keeps its numbers, and it needs an answer.
             _ => true,
         });
 

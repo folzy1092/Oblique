@@ -42,7 +42,7 @@ fn ask(lab: &mut Lab) {
     });
 }
 
-fn shown(lab: &mut Lab, label: &str) -> bool {
+pub(super) fn shown(lab: &mut Lab, label: &str) -> bool {
     let out = lab.draw(vec![]);
     let mut shapes = out.shapes.iter();
     shapes.any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label))
@@ -121,19 +121,19 @@ fn arrives(lab: &mut Lab, request: u64, result: Result<bool, Failure>) {
     lab.app.model.ingest(lab.app.model.scope, event);
 }
 
-fn notice(lab: &Lab) -> &str {
+pub(super) fn notice(lab: &Lab) -> &str {
     lab.app.model.notice.as_deref().unwrap_or_default()
 }
 
 /// Several rounds, in which a real worker could also report something.
-fn poll(lab: &mut Lab) {
+pub(super) fn poll(lab: &mut Lab) {
     for _ in 0..20 {
         lab.app.poll(&lab.ctx);
         thread::sleep(Duration::from_millis(3));
     }
 }
 
-fn unlock(lab: &mut Lab) {
+pub(super) fn unlock(lab: &mut Lab) {
     assert!(lab.app.page == Page::Unlock && lab.app.local.is_none());
     // A locked profile tells nothing.
     assert_eq!(notice(lab), "");
@@ -251,7 +251,7 @@ fn a_lock_which_cannot_wait_leaves_a_doubt() {
 }
 
 /// One click without a further frame, in which the worker could answer it.
-fn press(lab: &mut Lab, label: &str) {
+pub(super) fn press(lab: &mut Lab, label: &str) {
     lab.draw(vec![]);
     let out = lab.draw(vec![]);
     let place = out.shapes.iter().find_map(|s| match &s.shape {

@@ -127,8 +127,8 @@ def progress(features, project):
            "crates/telegram/src/auth.rs, scripted replies only")
     record("RPC.api.messages.deleteMessages RPC.api.channels.deleteMessages",
            "crates/telegram/src/account/message_delete.rs",
-           "up to a hundred messages after one offer and one confirmation, not in the window yet, which "
-           "deletes one own text through crates/telegram/src/actions.rs, scripted replies only")
+           "up to a hundred messages after one offer and one confirmation, one at a time in "
+           "crates/desktop/src/chats/deletion.rs, scripted replies, no live acceptance")
     record("RPC.api.contacts.getContacts", "crates/telegram/src/contacts.rs",
            "read-only list in memory, search and opening a chat, scripted replies, no live acceptance")
     record("RPC.api.contacts.resolveUsername", "crates/telegram/src/people_search.rs",
