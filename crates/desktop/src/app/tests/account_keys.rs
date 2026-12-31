@@ -602,3 +602,44 @@ fn account_keys_work_after_a_click_on_a_chat() {
         "Ctrl+7 did nothing, opened with a click: {wrong:?}"
     );
 }
+
+#[test]
+fn account_switch_revokes_the_pending_automatic_pin_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = crate::lab_dir(&dir).unwrap().join("pin-switch");
+    let mut lab = slot_lab(&root, true);
+    lab.ctx.set_os(OperatingSystem::Windows);
+    lab.app.settings.account_keys = true;
+    let store = &lab.app.local.as_ref().unwrap().store;
+    assert!(store.lease(1).unwrap().bind_owner(101).unwrap());
+    chats(&mut lab);
+    lab.app.settings.quick = false;
+    lab.app.model.open(PeerId(4));
+    lab.app.model.commands.clear();
+    lab.draw(vec![]);
+    use crate::chats::pinned_bar::{self, Demand, Pane};
+    let streamer = lab.app.settings.theme.streamer;
+    let key = pinned_bar::current_key(&lab.app.model, streamer, Pane::Primary, true)
+        .expect("actual current pane");
+    pinned_bar::close_all(&mut lab.app.model);
+    lab.app.model.commands.clear();
+    let demands = lab.app.model.pinned_bars.auto_open(key, true);
+    let [Demand::Read { ticket, .. }] = demands.as_slice() else {
+        panic!("no actual automatic demand");
+    };
+    let ticket = ticket.clone();
+    for demand in demands {
+        pinned_bar::dispatch(&lab.ctx, &mut lab.app.model, streamer, demand, true);
+    }
+    assert!(matches!(
+        lab.app.model.commands.as_slice(),
+        [oblique_telegram::Command::ReadPins { .. }]
+    ));
+    assert_eq!(ticket.strong_count(), 1);
+    lab.draw(chord(Key::Num7, CTRL));
+    assert_eq!(lab.app.pending, Some(AfterSave::Switch(3)));
+    assert_eq!(ticket.strong_count(), 0);
+    wait_for_slot(&mut lab);
+    lab.app.model.draft_changed = false;
+    lab.app.local.take().unwrap().finish();
+}

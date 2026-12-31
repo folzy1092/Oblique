@@ -31,6 +31,7 @@ mod link;
 mod mute;
 mod mute_change;
 mod notify_defaults;
+mod pinned_state;
 pub use calls::IncomingCall;
 pub use channel_create::{ChannelCreation, ChannelRefusal, MAX_CHANNEL_ABOUT, channel_about};
 pub use contacts::Contact;
@@ -374,6 +375,21 @@ pub enum Command {
         request: u64,
         ticket: std::sync::Weak<()>,
     },
+    /// Explicit read of a visible pinned bar. Each pane owns one strong lease.
+    ReadPins {
+        scope: Scope,
+        pane: u8,
+        request: u64,
+        peer: PeerId,
+        ticket: std::sync::Weak<()>,
+    },
+    ClosePins {
+        scope: Scope,
+        pane: u8,
+        request: u64,
+        peer: PeerId,
+        ticket: std::sync::Weak<()>,
+    },
     /// A bounded, read-only window. Its rows must not advance the history cursor.
     SearchContext {
         peer: PeerId,
@@ -547,6 +563,21 @@ pub enum Auth {
     Qr,
     Password,
     Authorized,
+}
+
+/// Text-only, bounded presentation for an admitted pinned ID. No sender, media,
+/// entities, actions or peer metadata cross this separate read-only boundary.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PinPreview {
+    pub id: MessageId,
+    pub text: String,
+}
+impl std::fmt::Debug for PinPreview {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("PinPreview")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 pub enum Event {
@@ -758,6 +789,27 @@ pub enum Event {
         request: u64,
         error: Failure,
         retryable: bool,
+    },
+    /// Read-only pin IDs with bounded admitted text previews. Unknown differs from empty.
+    /// Ordered invalidations carry the last request ID, not a new request.
+    Pins {
+        scope: Scope,
+        pane: u8,
+        request: u64,
+        peer: PeerId,
+        ids: Option<Vec<MessageId>>,
+        rows: Vec<PinPreview>,
+        complete: bool,
+        needs_refresh: bool,
+        /// True only while a bounded same-request revalidation is queued. No IDs or text.
+        deferred: bool,
+    },
+    PinsFailed {
+        scope: Scope,
+        pane: u8,
+        request: u64,
+        peer: PeerId,
+        error: Failure,
     },
     /// The answer to one `Command::Answered`, with every message it asked for.
     /// None for one which is deleted or cannot be reached.
@@ -1285,6 +1337,7 @@ impl Telegram {
             || matches!(&command, Command::StartGlobalSearch { scope: sent, .. }
                 | Command::ContinueGlobalSearch { scope: sent, .. }
                 | Command::CancelGlobalSearch { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::ReadPins { scope: sent, .. } | Command::ClosePins { scope: sent, .. } if *sent != scope)
         {
             return Err(Failure::Stale);
         }
@@ -1447,6 +1500,7 @@ pub enum FailureScope {
     SharedHistory(u64),
     SharedHistoryOpen(u64),
     GlobalSearch(Scope, u64, u64),
+    Pins(Scope, u8, u64, PeerId),
     Answered(PeerId, u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
@@ -1496,6 +1550,13 @@ impl FailureScope {
                 request,
                 error,
                 retryable: false,
+            },
+            Self::Pins(scope, pane, request, peer) => Event::PinsFailed {
+                scope,
+                pane,
+                request,
+                peer,
+                error,
             },
             Self::Answered(peer, request) => Event::Answered {
                 request,
@@ -1587,6 +1648,7 @@ impl Event {
             | Self::EditFailed { error, .. }
             | Self::SearchFailed { error, .. }
             | Self::GlobalSearchFailed { error, .. }
+            | Self::PinsFailed { error, .. }
             | Self::DialogsFailed { error, .. }
             | Self::ContactsFailed { error, .. }
             | Self::PeerDialogFailed { error, .. }
@@ -1709,6 +1771,20 @@ impl Command {
             } => FailureScope::GlobalSearch(scope, search, request),
             Self::SharedHistory { id, .. } => FailureScope::SharedHistory(id),
             Self::SharedHistoryOpen { id, .. } => FailureScope::SharedHistoryOpen(id),
+            Self::ReadPins {
+                scope,
+                pane,
+                request,
+                peer,
+                ..
+            }
+            | Self::ClosePins {
+                scope,
+                pane,
+                request,
+                peer,
+                ..
+            } => FailureScope::Pins(scope, pane, request, peer),
             Self::Answered { peer, request, .. } => FailureScope::Answered(peer, request),
             Self::Send { peer, request, .. } => FailureScope::Send(peer, request),
             Self::Read {
@@ -1782,6 +1858,20 @@ impl Command {
                     && *search > 0
                     && *request > 0
             }
+            Self::ReadPins {
+                scope,
+                pane,
+                request,
+                peer,
+                ..
+            }
+            | Self::ClosePins {
+                scope,
+                pane,
+                request,
+                peer,
+                ..
+            } => *pane < 2 && *request > 0 && pinned_state::actor::key(*scope, *peer).is_some(),
             Self::SearchContext { around, .. } => around.0 > 0,
             Self::SharedHistory { id, request, .. } => *id > 0 && request.offset() >= 0,
             Self::SharedHistoryOpen { id, jump, .. } => *id > 0 && jump.id() > 0,
