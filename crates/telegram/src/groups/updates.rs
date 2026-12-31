@@ -90,6 +90,17 @@ impl Loaded {
         changed.then(|| Event::Groups(vec![(peer, current.clone())]))
     }
 
+    /// What a direct answer of the server says about one chat right now.
+    pub(crate) fn settle(&mut self, peer: PeerId, info: GroupInfo) -> Option<Event> {
+        let current = self.0.get_mut(&peer).filter(|old| ***old != info)?;
+        *current = Arc::new(info);
+        Some(Event::Groups(vec![(peer, current.clone())]))
+    }
+
+    pub(crate) fn forget(&mut self, peer: PeerId) {
+        self.0.remove(&peer);
+    }
+
     pub(crate) fn unavailable(&self, peer: PeerId) -> bool {
         matches!(
             self.0.get(&peer).map(Arc::as_ref),

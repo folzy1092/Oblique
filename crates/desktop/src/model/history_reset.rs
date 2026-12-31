@@ -119,18 +119,12 @@ impl Model {
                 requested = true;
             }
         }
-        let mut notice = if requested {
-            String::from("Часть обновлений пропущена. Загружаем историю заново.")
+        let notice = if requested {
+            "Часть обновлений пропущена. Загружаем историю заново."
         } else {
-            String::from("Часть обновлений пропущена. История обновится при открытии чата.")
+            "Часть обновлений пропущена. История обновится при открытии чата."
         };
-        let warning = crate::chats::forward::UNCERTAIN;
-        if self.notice.as_deref().is_some_and(|s| s.ends_with(warning)) {
-            notice.push(' ');
-            notice.push_str(warning);
-        }
-        self.error = true;
-        self.notice = Some(notice);
+        self.tell(true, notice);
     }
 
     // A snapshot is not a new incoming message. Update the preview and the

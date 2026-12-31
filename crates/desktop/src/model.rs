@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
+mod chat_menu;
 pub(crate) mod contacts;
 mod deleted;
 mod find;
@@ -89,6 +90,8 @@ struct Reading {
     request: u64,
     through: MessageId,
     failed: bool,
+    /// Everything that was in the chat, whether or not it is loaded here.
+    whole: bool,
 }
 
 pub struct Pending {
@@ -336,6 +339,7 @@ pub struct Model {
     pub forward: Option<crate::chats::forward::Forward>,
     pub shot: Option<crate::chats::shot::Shot>,
     pub poll: Option<crate::chats::poll::Panel>,
+    pub(crate) removal: Option<crate::chats::removal::Removal>,
     pub auth: Auth,
     pub qr: Option<QrImage>,
     /// What chats inherit, as far as this connection knows.
@@ -345,6 +349,8 @@ pub struct Model {
     notify_retry: (Option<Instant>, u8),
     /// Chats whose own mute setting is being changed, with the request.
     pub(crate) muting: HashMap<PeerId, u64>,
+    /// The same for the manual unread mark.
+    marking: HashMap<PeerId, u64>,
     pub(crate) clock: oblique_telegram::ServerClock,
     pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
@@ -401,12 +407,14 @@ impl Model {
             forward: None,
             shot: None,
             poll: None,
+            removal: None,
             auth: Auth::Offline,
             qr: None,
             notify_defaults: Default::default(),
             notify_asked: false,
             notify_retry: Default::default(),
             muting: Default::default(),
+            marking: Default::default(),
             clock: Default::default(),
             typing: Default::default(),
             incoming_call: None,
@@ -745,17 +753,19 @@ impl Model {
         crate::chats::forward::cancel(self);
         self.shot = None;
         self.save_document = None;
-        self.error = true;
+        self.tell(true, message);
+    }
+    pub(crate) fn tell(&mut self, error: bool, message: impl Into<String>) {
         // Worker loss can arrive as Offline followed by a generic failure.
         // Keep the advice visible until the user dismisses the notice.
         let mut message = message.into();
-        let warning = crate::chats::forward::UNCERTAIN;
-        if self.notice.as_deref().is_some_and(|s| s.ends_with(warning))
-            && !message.ends_with(warning)
+        if let Some(advice) = crate::chats::removal::advice(self.notice.as_deref())
+            && !message.ends_with(advice)
         {
             message.push(' ');
-            message.push_str(warning);
+            message.push_str(advice);
         }
+        self.error = error;
         self.notice = Some(message);
     }
     pub(crate) fn change_mute(&mut self, peer: PeerId, change: oblique_telegram::MuteChange) {
@@ -859,6 +869,11 @@ impl Model {
         }
     }
     fn enqueue_send(&mut self, peer: PeerId, force_silent: bool) {
+        // The message would open the chat again right after its deletion.
+        if self.removal.as_ref().is_some_and(|r| r.pending(peer)) {
+            self.tell(true, "Дождитесь ответа о чате, прежде чем писать в него.");
+            return;
+        }
         let selected = self.send_options(peer);
         // Modal confirmation can arrive long after the time was selected.
         if let Err(error) = selected.check_schedule() {
@@ -956,6 +971,7 @@ impl Model {
                 request,
                 through,
                 failed: false,
+                whole: false,
             },
         );
         self.commands.push(Command::Read {
@@ -1093,8 +1109,7 @@ impl Model {
     }
 
     pub(crate) fn network_error(&mut self, error: oblique_telegram::Failure) {
-        self.error = true;
-        self.notice = Some(crate::errors::network(error));
+        self.tell(true, crate::errors::network(error));
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1114,7 +1129,9 @@ impl Model {
                 if auth != Auth::Authorized {
                     self.sync_delayed = false;
                     self.muting.clear();
+                    self.marking.clear();
                     crate::chats::forward::cancel(self);
+                    crate::chats::removal::cancel(self);
                     crate::chats::poll::cancel(self);
                     self.shot = None;
                     self.typing.clear();
@@ -1217,6 +1234,12 @@ impl Model {
             | Event::ContactsFailed { error, .. }
             | Event::Muted {
                 result: Err(error), ..
+            }
+            | Event::UnreadMarked {
+                result: Err(error), ..
+            }
+            | Event::ChatRemoved {
+                result: Err(error), ..
             } if self.auth == Auth::Offline => self.network_error(error),
             // Without this the account would go offline and never say why.
             Event::NotifyDefaultsFailed(
@@ -1241,12 +1264,18 @@ impl Model {
                 request,
                 through,
             } => {
-                if self
+                if let Some(whole) = self
                     .reads
                     .get(&peer)
-                    .is_some_and(|r| !r.failed && r.request == request && r.through == through)
+                    .filter(|r| !r.failed && r.request == request && r.through == through)
+                    .map(|r| r.whole)
                 {
-                    self.inbox(peer, through, None);
+                    // The answer has no count, but what came later is known.
+                    let later = self.dialog(peer).filter(|_| whole).map(|d| {
+                        let known = self.recent.known_count(peer, through, d.unread as usize);
+                        known as u32
+                    });
+                    self.inbox(peer, through, later);
                 }
             }
             Event::Inbox {
@@ -1426,20 +1455,17 @@ impl Model {
                 request,
                 error,
             } => self.find_failed(peer, request, error),
-            Event::DialogUnreadMark { peer, marked } => {
-                if let Some(&index) = self.indices.get(&peer)
-                    && !self.group_unavailable(peer)
-                {
-                    let dialog = &mut self.dialogs[index];
-                    let was_unread = has_unread(dialog);
-                    dialog.unread_mark = marked;
-                    if self.dialog_filter == DialogFilter::Unread
-                        && was_unread != has_unread(dialog)
-                    {
-                        self.refresh_filter_row(index);
-                    }
-                }
-            }
+            Event::DialogUnreadMark { peer, marked } => self.unread_marked(peer, marked),
+            Event::UnreadMarked {
+                request,
+                peer,
+                result,
+            } => self.finish_marking(request, peer, result),
+            Event::ChatRemoved {
+                request,
+                peer,
+                result,
+            } => crate::chats::removal::finished(self, request, peer, result),
             Event::Muted {
                 request,
                 peer,
@@ -1630,6 +1656,7 @@ impl Model {
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
         crate::chats::poll::revoke(self);
+        crate::chats::removal::revoke(self);
     }
 }
 
@@ -1721,7 +1748,7 @@ pub mod fixture {
                 archived: i % 17 == 16,
             })
             .map(|mut row| {
-                use oblique_telegram::{GroupDetails, GroupInfo, GroupKind};
+                use oblique_telegram::{GroupDetails, GroupInfo, GroupKind, GroupRole};
                 if demo {
                     let kind = match row.peer.0 {
                         3 => GroupKind::Group,
@@ -1739,7 +1766,11 @@ pub mod fixture {
                         GroupInfo::Active(GroupDetails {
                             kind,
                             members: None,
-                            role: None,
+                            // Leaving has a different answer for an owner.
+                            role: Some(match kind {
+                                GroupKind::Supergroup => GroupRole::Owner,
+                                _ => GroupRole::Member,
+                            }),
                             protected: false,
                             admin: Box::new([]),
                             personal: None,

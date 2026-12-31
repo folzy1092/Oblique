@@ -109,6 +109,12 @@ impl Model {
         }
     }
 
+    /// Neither draft is wanted any more, because their chat is gone.
+    pub(super) fn erase_pair(&mut self, peer: PeerId) {
+        self.pairs.first.remove(&peer);
+        self.erase_next_during_submission(peer);
+    }
+
     fn restore_choices_for_first(&mut self, peer: PeerId, choices: Choices) {
         // These are the saved draft's own choices, not a change made by
         // the transient editor that may still cover it.

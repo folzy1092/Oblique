@@ -47,6 +47,21 @@ impl Loaded {
         }
     }
 
+    // The outcome of this account's own change, None when the server may or may
+    // not have made it. See `mute::Loaded::settle`.
+    pub(crate) fn settle(&mut self, peer: PeerId, marked: Option<bool>, stamp: Stamp) {
+        if let Some(current) = self.0.get_mut(&peer)
+            && !current.unavailable
+        {
+            current.marked = marked;
+            current.stamp.advance(stamp);
+        }
+    }
+
+    pub(crate) fn forget(&mut self, peer: PeerId) {
+        self.0.remove(&peer);
+    }
+
     pub(crate) fn groups(&mut self, event: &Event, stamp: Stamp) {
         let Event::Groups(groups) = event else { return };
         for (peer, info) in groups {

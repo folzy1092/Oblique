@@ -233,6 +233,7 @@ impl App {
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
+            crate::chats::removal::close(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
@@ -389,6 +390,7 @@ impl App {
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
+            crate::chats::removal::withdraw(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
         }
         // Do not snapshot the still-editable composer while the worker may
@@ -575,6 +577,7 @@ impl App {
         self.model.typing.clear();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
+        crate::chats::removal::withdraw(&mut self.model);
         crate::chats::poll::cancel(&mut self.model);
         self.player = Default::default();
         forget_inputs(ctx);
@@ -735,7 +738,9 @@ impl App {
                         users: Some(tg::dialog_mute::MuteSetting::Audible),
                         groups: Some(tg::dialog_mute::MuteSetting::Forever),
                         channels: Some(tg::dialog_mute::MuteSetting::Forever),
-                        owner: None,
+                        // Nobody in the list, so that no chat could still be
+                        // Saved Messages.
+                        owner: Some(tg::PeerId(900_000)),
                     }),
                 ),
                 Command::Contacts { request } => {
@@ -908,6 +913,43 @@ impl App {
                         request,
                         peer,
                         result: Ok(mute),
+                    };
+                    self.model.ingest(scope, answer);
+                }
+                Command::MarkUnread {
+                    request,
+                    peer,
+                    unread,
+                } => self.model.ingest(
+                    scope,
+                    tg::Event::UnreadMarked {
+                        request,
+                        peer,
+                        result: Ok(unread),
+                    },
+                ),
+                Command::RemoveChat {
+                    request,
+                    peer,
+                    ref ticket,
+                    ..
+                } => {
+                    // Only an ordinary group stays in the list after leaving.
+                    let group = self.model.dialog(peer).and_then(|d| d.group.as_deref());
+                    let stays = matches!(group, Some(tg::GroupInfo::Active(group))
+                        if group.kind == tg::GroupKind::Group);
+                    let result = match ticket.strong_count() {
+                        0 => Err(tg::Failure::Stale),
+                        _ => Ok(!stays),
+                    };
+                    if result == Ok(false) {
+                        let left = vec![(peer, tg::GroupInfo::Left.into())];
+                        self.model.ingest(scope, tg::Event::Groups(left));
+                    }
+                    let answer = tg::Event::ChatRemoved {
+                        request,
+                        peer,
+                        result,
                     };
                     self.model.ingest(scope, answer);
                 }
@@ -2129,6 +2171,7 @@ impl eframe::App for App {
                 &mut self.wallpaper,
             );
             crate::actions::confirm(&ctx, &mut self.model, p);
+            crate::chats::removal::show(&ctx, &mut self.model, p);
             match action {
                 Some(chats::Route::Player) => self.go(Page::Player),
                 Some(chats::Route::Accounts) => self.go(Page::Accounts),
@@ -2220,6 +2263,7 @@ mod tests {
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
 
     mod account_keys;
+    mod chat_removal;
     mod contacts;
     mod login;
     mod migration_layout;

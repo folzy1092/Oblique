@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod channel_updates;
+mod chat_removal;
 mod common_updates;
 mod login;
 mod recovery;
@@ -629,26 +630,15 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::History(..)
                     | crate::FailureScope::Contacts(..)
                     | crate::FailureScope::Mute(..)
+                    | crate::FailureScope::UnreadMark(..)
+                    | crate::FailureScope::Removal(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }
                     _ => Ok(()),
                 }
             }
-            Input::Update(mut update) if self.auth == Auth::Authorized => {
-                // Stamp live activity before sorting, caching or waiting for the UI.
-                let now = Instant::now();
-                let wall = SystemTime::now();
-                let observed = self.typing.observed(&update, now, wall);
-                let stamp = self.mutes.stamp(wall, now).live(&update);
-                chats::check_socket_update(&update, &mut self.restrictions)?;
-                channel_updates::socket(&self.boxes, &mut update, &mut self.inboxes)?;
-                if let Some(batch) = self.recovery.process(&mut self.boxes, *update)? {
-                    self.batch(batch, observed, stamp, None, Default::default())
-                        .await?;
-                }
-                Ok(())
-            }
+            Input::Update(update) if self.auth == Auth::Authorized => self.update(update).await,
             Input::Update(update) if self.auth == Auth::Qr && auth::refresh_requested(&update) => {
                 self.renew_qr().await
             }
@@ -656,6 +646,29 @@ impl<'a> Connected<'a> {
             Input::Deadline if self.auth == Auth::Qr => self.renew_qr().await,
             Input::Deadline => self.sync().await,
         }
+    }
+
+    /// Boxed here to keep the futures of its two callers small.
+    fn update(
+        &mut self,
+        update: Box<UpdatesLike>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), Failure>> + '_>> {
+        Box::pin(self.receive(update))
+    }
+
+    async fn receive(&mut self, mut update: Box<UpdatesLike>) -> Result<(), Failure> {
+        // Stamp live activity before sorting, caching or waiting for the UI.
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let observed = self.typing.observed(&update, now, wall);
+        let stamp = self.mutes.stamp(wall, now).live(&update);
+        chats::check_socket_update(&update, &mut self.restrictions)?;
+        channel_updates::socket(&self.boxes, &mut update, &mut self.inboxes)?;
+        if let Some(batch) = self.recovery.process(&mut self.boxes, *update)? {
+            self.batch(batch, observed, stamp, None, Default::default())
+                .await?;
+        }
+        Ok(())
     }
 
     async fn renew_qr(&mut self) -> Result<(), Failure> {
@@ -1001,6 +1014,34 @@ impl<'a> Connected<'a> {
                     result: Ok(mute.await?),
                 }
             }
+            Command::MarkUnread {
+                request,
+                peer,
+                unread,
+            } => {
+                // As with mutes: a forum keeps marks in its topics, and a
+                // community has none.
+                if !self.groups.can_mute(peer) {
+                    return Err(Failure::Unsupported);
+                }
+                let marks = &mut self.unread_marks;
+                let set = crate::unread_change::set(&self.wire, &self.mutes, marks, peer, unread);
+                Event::UnreadMarked {
+                    request,
+                    peer,
+                    result: Ok(set.await?),
+                }
+            }
+            Command::RemoveChat {
+                request,
+                peer,
+                removal,
+                ref ticket,
+            } => Event::ChatRemoved {
+                request,
+                peer,
+                result: Ok(self.remove_chat(peer, removal, ticket).await?),
+            },
             Command::Archive { peer, archived } => {
                 actions::archive(&self.wire, peer, archived).await?
             }
